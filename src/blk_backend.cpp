@@ -65,14 +65,50 @@ bool user_data_is_zero(const RawstorObjectConfig& config) noexcept {
     return true;
 }
 
-int hex_digit(char c) noexcept {
-    if (c >= '0' && c <= '9') {
-        return c - '0';
+// Base64 (RFC 4648), whose alphabet and padding an LVM tag and a ZFS property
+// both take; hex would not fit META_MAX_SIZE.
+const char base64_digits[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+std::string base64_encode(const uint8_t* data, size_t size) {
+    std::string ret;
+    ret.reserve((size + 2) / 3 * 4);
+    for (size_t i = 0; i < size; i += 3) {
+        const size_t n = std::min<size_t>(size - i, 3);
+        uint32_t group = 0;
+        for (size_t j = 0; j < 3; ++j) {
+            group = group << 8 | (j < n ? data[i + j] : 0);
+        }
+        for (size_t j = 0; j < 4; ++j) {
+            ret += j <= n ? base64_digits[group >> (18 - 6 * j) & 0x3f] : '=';
+        }
     }
-    if (c >= 'a' && c <= 'f') {
-        return c - 'a' + 10;
+    return ret;
+}
+
+// Fills `data` with the `size` bytes `text` encodes; false unless `text` is
+// exactly their encoding.
+bool base64_decode(const std::string& text, uint8_t* data, size_t size) {
+    if (text.size() != (size + 2) / 3 * 4) {
+        return false;
     }
-    return -1;
+    uint32_t bits = 0;
+    unsigned int count = 0;
+    size_t filled = 0;
+    for (char c : text) {
+        const char* digit = c == '\0' ? nullptr : strchr(base64_digits, c);
+        if (digit == nullptr) {
+            break;
+        }
+        bits = bits << 6 | static_cast<uint32_t>(digit - base64_digits);
+        count += 6;
+        if (count >= 8 && filled < size) {
+            count -= 8;
+            data[filled++] = static_cast<uint8_t>(bits >> count);
+        }
+    }
+    // Rejects what the loop let through: padding and stray low bits.
+    return filled == size && base64_encode(data, size) == text;
 }
 
 #if defined(RAWSTD_ON_LINUX)
@@ -411,11 +447,7 @@ std::string Backend::meta_encode(
     }
     if (!user_data_is_zero(c)) {
         ret += user_data_field;
-        static const char digits[] = "0123456789abcdef";
-        for (uint8_t byte : c.user_data) {
-            ret += digits[byte >> 4];
-            ret += digits[byte & 0xf];
-        }
+        ret += base64_encode(c.user_data, sizeof(c.user_data));
     }
     if (ret.size() >= META_MAX_SIZE) {
         RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
@@ -514,24 +546,14 @@ void Backend::meta_decode(
     }
     // What follows is nothing, or the user data: written only when set (after
     // a version_size, if there is one).
-    const char* tail = v.c_str() + consumed + rest;
     if (static_cast<size_t>(consumed + rest) != v.size()) {
+        const std::string tail = v.substr(consumed + rest);
         const size_t prefix = strlen(user_data_field);
-        if (strncmp(tail, user_data_field, prefix) != 0 ||
-            strlen(tail + prefix) != 2 * sizeof(c.user_data) ||
-            static_cast<size_t>(consumed + rest) + prefix +
-                    2 * sizeof(c.user_data) !=
-                v.size()) {
+        if (tail.compare(0, prefix, user_data_field) != 0 ||
+            !base64_decode(
+                tail.substr(prefix), c.user_data, sizeof(c.user_data)
+            )) {
             RAWSTD_THROW_SYSTEM_ERROR(EILSEQ);
-        }
-        tail += prefix;
-        for (size_t i = 0; i < sizeof(c.user_data); ++i) {
-            int hi = hex_digit(tail[2 * i]);
-            int lo = hex_digit(tail[2 * i + 1]);
-            if (hi < 0 || lo < 0) {
-                RAWSTD_THROW_SYSTEM_ERROR(EILSEQ);
-            }
-            c.user_data[i] = static_cast<uint8_t>(hi << 4 | lo);
         }
     }
 

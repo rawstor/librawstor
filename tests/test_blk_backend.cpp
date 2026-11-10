@@ -516,7 +516,8 @@ TEST(BlkBackendTest, meta_commit_adds_the_version_size) {
 }
 
 // The widest record -- every field at its widest, every member's role --
-// still fits a file:// copy's fixed-size record (META_MAX_SIZE).
+// still fits a file:// copy's fixed-size record (META_MAX_SIZE), the user data
+// included.
 TEST(BlkBackendTest, meta_encode_fits_the_widest_record) {
     RawstorObjectSyncStateValue state{};
     RawstorObjectConfig config{};
@@ -606,14 +607,18 @@ TEST(BlkBackendTest, meta_decode_rejects_malformed_user_data) {
         );
     };
     EXPECT_NO_THROW(decode(good));
-    // Too short, too long, a non-hex digit, an upper-case digit and an
-    // unknown trailing field.
-    EXPECT_THROW(decode(good.substr(0, good.size() - 2)), std::system_error);
-    EXPECT_THROW(decode(good + "00"), std::system_error);
+    // Too short, too long, a character outside base64, a missing padding
+    // and stray bits under it.
+    EXPECT_THROW(decode(good.substr(0, good.size() - 4)), std::system_error);
+    EXPECT_THROW(decode(good + "AAAA"), std::system_error);
     std::string bad = good;
-    bad.back() = 'g';
+    bad[good.size() - 5] = '*';
     EXPECT_THROW(decode(bad), std::system_error);
+    bad = good;
     bad.back() = 'A';
+    EXPECT_THROW(decode(bad), std::system_error);
+    bad = good;
+    bad[good.size() - 3] = 'B';
     EXPECT_THROW(decode(bad), std::system_error);
     EXPECT_THROW(
         decode(good.substr(0, good.find(":user_data=")) + ":other=1"),

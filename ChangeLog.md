@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An mds:// object opened for writing replaces the members `rawstor-mds` has no address for by itself.
 - An mds:// object can be created with `chunk_size` 0, one chunk of any size that cannot be resized; upgrade `rawstor-mds` and clients together.
 - `rawstor-mds` ends by itself, with the OSTs, the chunk changes a run that died left halfway, so the object takes a version or a removal again; upgrade `rawstor-mds` before the OSTs.
-- `rawstor_object_user_data_get()` and `rawstor_object_user_data_cas()` keep 64 application bytes in a chunk's configuration register, read and swapped with the register's own consistency; a change moves the epoch, so the writer it replaces is refused with `-ESTALE` ([design](docs/multiattach.md#user-data)).
+- `rawstor_object_user_data_get()` and `rawstor_object_user_data_cas()` keep 256 application bytes in a chunk's configuration register, read and swapped with the register's own consistency; a change moves the epoch, so the writer it replaces is refused with `-ESTALE` ([design](docs/multiattach.md#user-data)); pyrawstor carries the bytes in `ObjectConfig.user_data` and `ObjectMeta.user_data`.
 
 ### Changed
 

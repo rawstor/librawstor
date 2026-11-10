@@ -190,7 +190,7 @@ protected:
     // whitespace). meta_encode() throws EINVAL for a configuration whose
     // membership is not well formed (rawstor_object_membership_valid()).
     // A nonzero version_size is one field more, ":version_size=100000".
-    // ":user_data=<hex digits>" follows when the configuration's user data is
+    // ":user_data=<base64>" follows when the configuration's user data is
     // not all zero.
     //
     // meta_decode() reverses meta_encode(), throwing EILSEQ if value is
