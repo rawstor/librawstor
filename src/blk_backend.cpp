@@ -52,6 +52,29 @@ bool uuid_parse(const char* text, uint8_t bytes[16]) {
     return true;
 }
 
+// The record carries the user data as a trailing field, only when it is set:
+// a record without it holds none.
+const char* const user_data_field = ":user_data=";
+
+bool user_data_is_zero(const RawstorObjectConfig& config) noexcept {
+    for (uint8_t byte : config.user_data) {
+        if (byte != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+int hex_digit(char c) noexcept {
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    }
+    return -1;
+}
+
 #if defined(RAWSTD_ON_LINUX)
 // Either errno a fallocate() mode can fail with when the underlying
 // filesystem/backing store just doesn't implement it -- distinct from a
@@ -385,9 +408,17 @@ std::string Backend::meta_encode(
             identity.version_size
         );
         ret += field;
-        if (ret.size() >= META_MAX_SIZE) {
-            RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
+    }
+    if (!user_data_is_zero(c)) {
+        ret += user_data_field;
+        static const char digits[] = "0123456789abcdef";
+        for (uint8_t byte : c.user_data) {
+            ret += digits[byte >> 4];
+            ret += digits[byte & 0xf];
         }
+    }
+    if (ret.size() >= META_MAX_SIZE) {
+        RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
     }
     return ret;
 }
@@ -474,14 +505,36 @@ void Backend::meta_decode(
             rest += tail;
         }
     }
-    if (m != 12 || static_cast<size_t>(consumed + rest) != v.size() ||
-        phase > RAWSTOR_OBJECT_PHASE_JOINT ||
+    if (m != 12 || phase > RAWSTOR_OBJECT_PHASE_JOINT ||
         !uuid_parse(revision_text, c.revision) ||
         !uuid_parse(plan_text, c.plan_id) ||
         !uuid_parse(source_text, c.source.revision) ||
         !uuid_parse(target_text, c.target.revision)) {
         RAWSTD_THROW_SYSTEM_ERROR(EILSEQ);
     }
+    // What follows is nothing, or the user data: written only when set (after
+    // a version_size, if there is one).
+    const char* tail = v.c_str() + consumed + rest;
+    if (static_cast<size_t>(consumed + rest) != v.size()) {
+        const size_t prefix = strlen(user_data_field);
+        if (strncmp(tail, user_data_field, prefix) != 0 ||
+            strlen(tail + prefix) != 2 * sizeof(c.user_data) ||
+            static_cast<size_t>(consumed + rest) + prefix +
+                    2 * sizeof(c.user_data) !=
+                v.size()) {
+            RAWSTD_THROW_SYSTEM_ERROR(EILSEQ);
+        }
+        tail += prefix;
+        for (size_t i = 0; i < sizeof(c.user_data); ++i) {
+            int hi = hex_digit(tail[2 * i]);
+            int lo = hex_digit(tail[2 * i + 1]);
+            if (hi < 0 || lo < 0) {
+                RAWSTD_THROW_SYSTEM_ERROR(EILSEQ);
+            }
+            c.user_data[i] = static_cast<uint8_t>(hi << 4 | lo);
+        }
+    }
+
     for (unsigned int field :
          {source[0], source[1], source[2], target[0], target[1], target[2]}) {
         if (field > UINT8_MAX) {

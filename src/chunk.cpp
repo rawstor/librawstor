@@ -215,6 +215,10 @@ bool member_has_config(
                member.config.sync_history, config.sync_history,
                sizeof(config.sync_history)
            ) == 0 &&
+           memcmp(
+               member.config.user_data, config.user_data,
+               sizeof(config.user_data)
+           ) == 0 &&
            rawstor_object_same_membership(&member.config, &config, 0);
 }
 
@@ -1182,6 +1186,10 @@ public:
             sizeof(configuration.config.sync_history)
         );
         copy_membership(configuration.config, _configuration.config);
+        memcpy(
+            configuration.config.user_data, _configuration.config.user_data,
+            sizeof(configuration.config.user_data)
+        );
         if (bump) {
             ++configuration.config.epoch;
             begin_sync_set(configuration.config);
@@ -2993,6 +3001,125 @@ rawstd::Task<void> Chunk::_lose_quorum() {
 }
 
 /*
+ * Reads the user data of the chunk's register, or changes it when it holds
+ * `expected`, with the register's own consistency: the answer is a value a
+ * majority of the members decided. The change is a function of the value the
+ * register holds -- made only if that is `expected` (any value when it is
+ * null, which makes this a read) and not already `desired` -- so that another
+ * writer's decision is neither undone nor repeated. A changed value moves the
+ * epoch: every writer that stamps its writes with the epoch it knew gets
+ * `-ESTALE` and takes the decision over, which is what fences a writer whose
+ * user data was replaced. The sync set and the roles stay the ones decided.
+ * Returns whether the value matched `expected` (true for a read).
+ */
+rawstd::Task<bool> Chunk::_user_data_change(
+    const uint8_t* expected, const uint8_t* desired, uint8_t* current,
+    uint64_t* epoch
+) {
+    if (_readonly) {
+        RAWSTD_THROW_SYSTEM_ERROR(EROFS);
+    }
+    MirrorControl& c = *_control;
+    co_await _lock();
+    bool matched = false;
+    std::vector<size_t> failed;
+    try {
+        std::vector<bool> accepting;
+        {
+            std::lock_guard<std::mutex> guard(c.mutex());
+            accepting = _in_sync_members();
+            for (size_t i = 0; i < _members.size(); ++i) {
+                accepting[i] = accepting[i] || c.leaving_locked(i);
+            }
+            if (_below_write_quorum(accepting)) {
+                c.freeze_locked();
+                RAWSTD_THROW_SYSTEM_ERROR(EIO);
+            }
+        }
+        RegisterTransport transport{
+            *this, accepting, std::vector<bool>(_members.size(), false)
+        };
+        transport.data_first = true;
+        MirrorConfig decided;
+        try {
+            decided = co_await c.proposer().change(
+                transport,
+                [&](const MirrorConfig& value) -> std::optional<MirrorConfig> {
+                    if (value.config.epoch > c.epoch()) {
+                        _expect_membership(value);
+                    }
+                    const uint8_t* held = value.config.user_data;
+                    matched =
+                        expected == nullptr ||
+                        memcmp(held, expected, RAWSTOR_OBJECT_USER_DATA_SIZE) ==
+                            0;
+                    if (!matched || desired == nullptr ||
+                        memcmp(held, desired, RAWSTOR_OBJECT_USER_DATA_SIZE) ==
+                            0) {
+                        return std::nullopt;
+                    }
+                    MirrorConfig next = value;
+                    if (next.config.epoch == UINT64_MAX) {
+                        RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
+                    }
+                    ++next.config.epoch;
+                    memcpy(
+                        next.config.user_data, desired,
+                        RAWSTOR_OBJECT_USER_DATA_SIZE
+                    );
+                    return next;
+                }
+            );
+        } catch (const std::system_error& e) {
+            if (e.code().value() != EHOSTUNREACH) {
+                throw;
+            }
+            std::lock_guard<std::mutex> guard(c.mutex());
+            c.freeze_locked();
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        }
+        {
+            std::lock_guard<std::mutex> guard(c.mutex());
+            if (decided.config.epoch > c.epoch_locked()) {
+                _adopt_locked(decided);
+            }
+        }
+        for (size_t i = 0; i < _members.size(); ++i) {
+            if (transport.failed[i] && !c.leaving(i)) {
+                failed.push_back(i);
+            }
+        }
+        memcpy(
+            current, decided.config.user_data, RAWSTOR_OBJECT_USER_DATA_SIZE
+        );
+        if (epoch != nullptr) {
+            *epoch = decided.config.epoch;
+        }
+    } catch (...) {
+        _unlock();
+        throw;
+    }
+    _unlock();
+    // A member that did not take the decision is out of the set, like one
+    // that fails a write.
+    if (!failed.empty()) {
+        co_await _degrade(failed);
+    }
+    co_return matched;
+}
+
+rawstd::Task<void> Chunk::user_data_get(uint8_t* data, uint64_t* epoch) {
+    co_await _user_data_change(nullptr, nullptr, data, epoch);
+}
+
+rawstd::Task<bool> Chunk::user_data_cas(
+    const uint8_t* expected, const uint8_t* desired, uint8_t* current,
+    uint64_t* epoch
+) {
+    co_return co_await _user_data_change(expected, desired, current, epoch);
+}
+
+/*
  * The members of a Chunk stay the ones it was opened on. A register that names
  * another membership -- other members, or other voters among them -- is not
  * taken over: the chunk is superseded and the transition refused (EIO), and
@@ -3498,6 +3625,10 @@ void Chunk::_reconcile_sync_set() {
     configuration.config.resync_owner = current ? current->resync_owner : 0;
     if (current) {
         copy_membership(configuration.config, *current);
+        memcpy(
+            configuration.config.user_data, current->user_data,
+            sizeof(current->user_data)
+        );
     }
     if (!_record_configs.empty() &&
         rawstor_object_uuid_nil(configuration.config.revision)) {

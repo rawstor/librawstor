@@ -70,6 +70,7 @@ const RawstorFrameMetaPayload clean_meta_1mb = {
             .plan_gen = 0,
             .source = {},
             .target = {},
+            .user_data = {},
         },
     .promised = {},
     .accepted = {},
