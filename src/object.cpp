@@ -374,13 +374,12 @@ rawstd::Task<void> SingleChunkObject::flush() {
     return _flush([this] { return std::array{&_chunk}; });
 }
 
-rawstd::Task<void> SingleChunkObject::user_data_get(
-    uint64_t offset, uint8_t* value, uint64_t* epoch
-) {
+rawstd::Task<void>
+SingleChunkObject::user_data(uint64_t offset, uint8_t* value, uint64_t* epoch) {
     _check_offset(offset);
     Operation operation(_operations);
     auto op = [=](Chunk& chunk) -> rawstd::Task<size_t> {
-        co_await chunk.user_data_get(value, epoch);
+        co_await chunk.user_data(value, epoch);
         co_return 0;
     };
     co_await _run(_chunk, IO::Write, op);
@@ -766,15 +765,14 @@ rawstd::Task<void> MultiChunkObject::flush() {
     return _flush([this] { return _open_chunks(); });
 }
 
-rawstd::Task<void> MultiChunkObject::user_data_get(
-    uint64_t offset, uint8_t* value, uint64_t* epoch
-) {
+rawstd::Task<void>
+MultiChunkObject::user_data(uint64_t offset, uint8_t* value, uint64_t* epoch) {
     _check_offset(offset);
     Operation operation(_operations);
     ChunkRef* ref =
         co_await _chunk(static_cast<uint32_t>(offset / _chunk_size));
     auto op = [=](Chunk& chunk) -> rawstd::Task<size_t> {
-        co_await chunk.user_data_get(value, epoch);
+        co_await chunk.user_data(value, epoch);
         co_return 0;
     };
     co_await _run(*ref, IO::Write, op);
@@ -1146,7 +1144,7 @@ int rawstor_object_write_zeroes(
     }
 }
 
-int rawstor_object_user_data_get(
+int rawstor_object_user_data(
     RawstorObject* object, uint64_t offset, uint8_t* value, uint64_t* epoch,
     int (*cb)(ssize_t result, void* data), void* data
 ) noexcept {
@@ -1155,7 +1153,7 @@ int rawstor_object_user_data_get(
     }
     try {
         launch_flush_op(
-            static_cast<rawstor::Object*>(object)->user_data_get(
+            static_cast<rawstor::Object*>(object)->user_data(
                 offset, value, epoch
             ),
             cb, data
