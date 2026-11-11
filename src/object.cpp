@@ -22,6 +22,7 @@
 
 #include <cerrno>
 #include <cstddef>
+#include <cstring>
 
 namespace rawstor {
 
@@ -143,7 +144,9 @@ rawstd::Task<void> Object::_reopen(ChunkRef& ref) {
     ref.reopening.begin();
     bool replaced = false;
     try {
-        ref.chunk = co_await stale->reopen();
+        std::shared_ptr<Chunk> fresh = co_await stale->reopen();
+        fresh->inherit_user_data(*stale);
+        ref.chunk = std::move(fresh);
         replaced = true;
         // What was written through the stale Chunk is flushed by this one.
         ref.chunk->owe_flush();
@@ -785,7 +788,28 @@ rawstd::Task<bool> MultiChunkObject::user_data_cas(
             expected, desired, current, epoch
         );
     };
-    co_return co_await _run(*ref, IO::Write, op) != 0;
+    bool swapped = co_await _run(*ref, IO::Write, op) != 0;
+    // The first chunk decides who holds the object. Every other chunk is
+    // given the value as well, before the caller goes on: a writer that held
+    // the previous value is refused on a chunk once that chunk's register
+    // has moved to the new one, and not before. Confirming the value held
+    // (`expected` equal to `desired`) changes nothing to hand on.
+    if (swapped && memcmp(expected, desired, RAWSTOR_OBJECT_USER_DATA_SIZE)) {
+        co_await rawstd::gather(_chunks.size() - 1, [&](size_t i) {
+            return _set_user_data(static_cast<uint32_t>(i + 1), desired);
+        });
+    }
+    co_return swapped;
+}
+
+rawstd::Task<void>
+MultiChunkObject::_set_user_data(uint32_t index, const uint8_t* desired) {
+    ChunkRef* ref = co_await _chunk(index);
+    auto op = [=](Chunk& chunk) -> rawstd::Task<size_t> {
+        co_await chunk.user_data_set(desired);
+        co_return 0;
+    };
+    co_await _run(*ref, IO::Write, op);
 }
 
 rawstd::Task<void> MultiChunkObject::close(bool clean) {
