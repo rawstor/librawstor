@@ -1411,6 +1411,11 @@ public:
     bool fenced() const noexcept {
         return _fenced.load(std::memory_order_acquire);
     }
+    // Whether this process set `value` and has not found it replaced since.
+    bool holds_locked(const uint8_t* value) const noexcept {
+        return _held && !fenced() &&
+               memcmp(value, _held->data(), _held->size()) == 0;
+    }
     void adopt_locked(const MirrorConfig& configuration) {
         _check_held_locked(configuration.config);
         _configuration = configuration;
@@ -3274,6 +3279,11 @@ rawstd::Task<bool> Chunk::user_data_accept(
         *epoch = next.config.epoch;
     }
     co_return true;
+}
+
+bool Chunk::user_data_held(const uint8_t* value) const {
+    std::lock_guard<std::mutex> guard(_control->mutex());
+    return _control->holds_locked(value);
 }
 
 rawstd::Task<void> Chunk::user_data_unlock() {

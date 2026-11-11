@@ -782,17 +782,28 @@ rawstd::Task<bool> MultiChunkObject::user_data_cas(
     const uint8_t* expected, const uint8_t* desired, uint8_t* current,
     uint64_t* epoch
 ) {
-    // Confirming the value held changes nothing, so there is nothing to
-    // decide on the other chunks.
+    // Confirming a value this process holds on every chunk changes nothing,
+    // so only the first chunk is asked. A process that does not hold it
+    // there -- it never set it, or lost it on a chunk -- is not held to it
+    // on the other chunks, and a confirmation is the swap that makes it so.
     if (memcmp(expected, desired, RAWSTOR_OBJECT_USER_DATA_SIZE) == 0) {
         Operation operation(_operations);
-        ChunkRef* ref = co_await _chunk(0);
-        auto op = [=](Chunk& chunk) -> rawstd::Task<size_t> {
-            co_return co_await chunk.user_data_cas(
-                expected, desired, current, epoch
-            );
-        };
-        co_return co_await _run(*ref, IO::Write, op) != 0;
+        std::vector<ChunkRef*> refs(_chunks.size());
+        co_await rawstd::gather(
+            refs.size(), [&](size_t i) -> rawstd::Task<void> {
+                refs[i] = co_await _chunk(static_cast<uint32_t>(i));
+            }
+        );
+        if (std::all_of(refs.begin(), refs.end(), [&](ChunkRef* ref) {
+                return ref->chunk->user_data_held(desired);
+            })) {
+            auto op = [=](Chunk& chunk) -> rawstd::Task<size_t> {
+                co_return co_await chunk.user_data_cas(
+                    expected, desired, current, epoch
+                );
+            };
+            co_return co_await _run(*refs[0], IO::Write, op) != 0;
+        }
     }
     co_return co_await _user_data_swap(expected, desired, current, epoch);
 }
