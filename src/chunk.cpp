@@ -3050,12 +3050,11 @@ rawstd::Task<void> Chunk::_lose_quorum() {
  * - a read (`desired` null) changes nothing;
  * - a swap (`expected` and `desired`) is made only if the register holds
  *   `expected`, and counts as made when it already holds `desired`;
- * - a set (`expected` null, `desired`) is made whatever the register holds.
  * A value other than the one held moves the epoch; the sync set and the roles
- * stay the ones decided. A swap or a set that holds `desired` afterwards makes
+ * stay the ones decided. A swap that holds `desired` afterwards makes
  * this process the holder of it: once it finds the register holding another
  * value, every write of it is refused with `-ESTALE` until it holds one again.
- * Returns whether the register holds `desired` (true for a read and a set).
+ * Returns whether the register holds `desired` (true for a read).
  */
 rawstd::Task<bool> Chunk::_user_data_change(
     const uint8_t* expected, const uint8_t* desired, uint8_t* current,
@@ -3175,9 +3174,124 @@ void Chunk::inherit_user_data(const Chunk& stale) {
     _control->inherit_held(*stale._control);
 }
 
-rawstd::Task<void> Chunk::user_data_set(const uint8_t* desired) {
-    uint8_t current[RAWSTOR_OBJECT_USER_DATA_SIZE];
-    co_await _user_data_change(nullptr, desired, current, nullptr);
+struct Chunk::UserDataTxn {
+    RegisterTransport transport;
+    std::optional<rawstd::caspaxos::Prepared<MirrorConfig>> prepared;
+};
+
+rawstd::Task<void> Chunk::user_data_lock() {
+    if (_readonly) {
+        RAWSTD_THROW_SYSTEM_ERROR(EROFS);
+    }
+    co_await _lock();
+}
+
+rawstd::Task<void> Chunk::user_data_prepare(uint8_t* current) {
+    MirrorControl& c = *_control;
+    std::vector<bool> accepting;
+    {
+        std::lock_guard<std::mutex> guard(c.mutex());
+        accepting = _in_sync_members();
+        for (size_t i = 0; i < _members.size(); ++i) {
+            accepting[i] = accepting[i] || c.leaving_locked(i);
+        }
+        if (_below_write_quorum(accepting)) {
+            c.freeze_locked();
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        }
+    }
+    std::shared_ptr<UserDataTxn> txn(new UserDataTxn{
+        RegisterTransport{
+            *this, accepting, std::vector<bool>(_members.size(), false)
+        },
+        std::nullopt
+    });
+    txn->transport.data_first = true;
+    try {
+        txn->prepared = co_await c.proposer().prepare(txn->transport);
+    } catch (const std::system_error& e) {
+        if (e.code().value() != EHOSTUNREACH) {
+            throw;
+        }
+        std::lock_guard<std::mutex> guard(c.mutex());
+        c.freeze_locked();
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
+    const MirrorConfig& value = txn->prepared->value;
+    if (value.config.epoch > c.epoch()) {
+        _expect_membership(value);
+    }
+    memcpy(current, value.config.user_data, RAWSTOR_OBJECT_USER_DATA_SIZE);
+    _user_data_txn = std::move(txn);
+}
+
+rawstd::Task<bool> Chunk::user_data_accept(
+    const uint8_t* desired, uint8_t* current, uint64_t* epoch
+) {
+    if (!_user_data_txn || !_user_data_txn->prepared) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    MirrorControl& c = *_control;
+    UserDataTxn& txn = *_user_data_txn;
+    MirrorConfig next = txn.prepared->value;
+    if (desired != nullptr &&
+        memcmp(next.config.user_data, desired, RAWSTOR_OBJECT_USER_DATA_SIZE) !=
+            0) {
+        if (next.config.epoch == UINT64_MAX) {
+            RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
+        }
+        ++next.config.epoch;
+        memcpy(next.config.user_data, desired, RAWSTOR_OBJECT_USER_DATA_SIZE);
+    }
+    bool decided = false;
+    try {
+        decided =
+            co_await c.proposer().accept(txn.transport, *txn.prepared, next);
+    } catch (const std::system_error& e) {
+        if (e.code().value() != EHOSTUNREACH) {
+            throw;
+        }
+        std::lock_guard<std::mutex> guard(c.mutex());
+        c.freeze_locked();
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
+    if (!decided) {
+        co_return false;
+    }
+    {
+        std::lock_guard<std::mutex> guard(c.mutex());
+        // Holding the value first: taking over the decision that set it must
+        // not find it replaced.
+        if (desired != nullptr) {
+            c.hold_locked(desired);
+        }
+        if (next.config.epoch > c.epoch_locked()) {
+            _adopt_locked(next);
+        }
+    }
+    memcpy(current, next.config.user_data, RAWSTOR_OBJECT_USER_DATA_SIZE);
+    if (epoch != nullptr) {
+        *epoch = next.config.epoch;
+    }
+    co_return true;
+}
+
+rawstd::Task<void> Chunk::user_data_unlock() {
+    // A member that did not take the decision is out of the set, like one
+    // that fails a write.
+    std::vector<size_t> failed;
+    if (_user_data_txn) {
+        for (size_t i = 0; i < _members.size(); ++i) {
+            if (_user_data_txn->transport.failed[i] && !_control->leaving(i)) {
+                failed.push_back(i);
+            }
+        }
+        _user_data_txn.reset();
+    }
+    _unlock();
+    if (!failed.empty()) {
+        co_await _degrade(failed);
+    }
 }
 
 /*

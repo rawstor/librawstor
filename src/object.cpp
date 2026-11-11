@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <exception>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -781,35 +782,139 @@ rawstd::Task<bool> MultiChunkObject::user_data_cas(
     const uint8_t* expected, const uint8_t* desired, uint8_t* current,
     uint64_t* epoch
 ) {
-    Operation operation(_operations);
-    ChunkRef* ref = co_await _chunk(0);
-    auto op = [=](Chunk& chunk) -> rawstd::Task<size_t> {
-        co_return co_await chunk.user_data_cas(
-            expected, desired, current, epoch
-        );
-    };
-    bool swapped = co_await _run(*ref, IO::Write, op) != 0;
-    // The first chunk decides who holds the object. Every other chunk is
-    // given the value as well, before the caller goes on: a writer that held
-    // the previous value is refused on a chunk once that chunk's register
-    // has moved to the new one, and not before. Confirming the value held
-    // (`expected` equal to `desired`) changes nothing to hand on.
-    if (swapped && memcmp(expected, desired, RAWSTOR_OBJECT_USER_DATA_SIZE)) {
-        co_await rawstd::gather(_chunks.size() - 1, [&](size_t i) {
-            return _set_user_data(static_cast<uint32_t>(i + 1), desired);
-        });
+    // Confirming the value held changes nothing, so there is nothing to
+    // decide on the other chunks.
+    if (memcmp(expected, desired, RAWSTOR_OBJECT_USER_DATA_SIZE) == 0) {
+        Operation operation(_operations);
+        ChunkRef* ref = co_await _chunk(0);
+        auto op = [=](Chunk& chunk) -> rawstd::Task<size_t> {
+            co_return co_await chunk.user_data_cas(
+                expected, desired, current, epoch
+            );
+        };
+        co_return co_await _run(*ref, IO::Write, op) != 0;
     }
-    co_return swapped;
+    co_return co_await _user_data_swap(expected, desired, current, epoch);
 }
 
-rawstd::Task<void>
-MultiChunkObject::_set_user_data(uint32_t index, const uint8_t* desired) {
-    ChunkRef* ref = co_await _chunk(index);
-    auto op = [=](Chunk& chunk) -> rawstd::Task<size_t> {
-        co_await chunk.user_data_set(desired);
-        co_return 0;
-    };
-    co_await _run(*ref, IO::Write, op);
+/*
+ * One decision over the registers of every chunk. A writer that held the
+ * previous value is refused on a chunk once that chunk's register has moved to
+ * the new one, so the new value is set on all of them before the caller goes
+ * on -- and set by one decision, not chunk after chunk: two proposers racing
+ * each other would otherwise leave each chunk with whichever wrote last.
+ *
+ * With the transition lock of every chunk taken, in ascending order, so that
+ * two swaps never wait for each other, the first phase prepares every
+ * register, which also makes them refuse a lower ballot. The first chunk's
+ * value decides: `expected`, or `desired` already, and the value goes on. The
+ * second phase accepts `desired` on every register under the ballot it
+ * prepared. A register that refuses has promised a higher ballot meanwhile:
+ * another proposer is at work, and the swap starts over from what it left. So
+ * it does over chunks opened anew when a membership changed under it.
+ */
+rawstd::Task<bool> MultiChunkObject::_user_data_swap(
+    const uint8_t* expected, const uint8_t* desired, uint8_t* current,
+    uint64_t* epoch
+) {
+    constexpr size_t size = RAWSTOR_OBJECT_USER_DATA_SIZE;
+    const size_t n = _chunks.size();
+    Operation operation(_operations);
+    std::vector<ChunkRef*> refs(n);
+    co_await rawstd::gather(n, [&](size_t i) -> rawstd::Task<void> {
+        refs[i] = co_await _chunk(static_cast<uint32_t>(i));
+    });
+
+    using Value = std::array<uint8_t, size>;
+
+    unsigned int pause_us = reopen_pause_min_us;
+    for (size_t attempt = 0; attempt < 16; ++attempt) {
+        co_await rawstd::gather(n, [&](size_t i) -> rawstd::Task<void> {
+            if (refs[i]->chunk->superseded()) {
+                co_await _reopen(*refs[i]);
+            }
+        });
+        std::vector<std::shared_ptr<Chunk>> chunks(n);
+        for (size_t i = 0; i < n; ++i) {
+            chunks[i] = refs[i]->chunk;
+        }
+        size_t locked = 0;
+        std::exception_ptr error;
+        bool finished = false;
+        bool swapped = false;
+        try {
+            for (; locked < n; ++locked) {
+                co_await chunks[locked]->user_data_lock();
+            }
+            std::vector<Value> held(n);
+            co_await rawstd::gather(n, [&](size_t i) {
+                return chunks[i]->user_data_prepare(held[i].data());
+            });
+            Value decided{};
+            uint64_t decided_epoch = 0;
+            if (memcmp(held[0].data(), desired, size) != 0 &&
+                memcmp(held[0].data(), expected, size) != 0) {
+                // The answer is the first chunk's value, decided as it is.
+                finished = co_await chunks[0]->user_data_accept(
+                    nullptr, decided.data(), &decided_epoch
+                );
+            } else {
+                std::vector<Value> values(n);
+                std::vector<uint64_t> epochs(n);
+                std::vector<bool> accepted =
+                    co_await rawstd::gather(n, [&](size_t i) {
+                        return chunks[i]->user_data_accept(
+                            desired, values[i].data(), &epochs[i]
+                        );
+                    });
+                if (std::all_of(accepted.begin(), accepted.end(), [](bool ok) {
+                        return ok;
+                    })) {
+                    decided = values[0];
+                    decided_epoch = epochs[0];
+                    swapped = true;
+                    finished = true;
+                }
+            }
+            if (finished) {
+                memcpy(current, decided.data(), size);
+                if (epoch != nullptr) {
+                    *epoch = decided_epoch;
+                }
+            }
+        } catch (...) {
+            error = std::current_exception();
+        }
+        for (size_t i = locked; i-- > 0;) {
+            try {
+                co_await chunks[i]->user_data_unlock();
+            } catch (...) {
+                if (!error) {
+                    error = std::current_exception();
+                }
+            }
+        }
+        bool superseded = false;
+        for (size_t i = 0; i < n; ++i) {
+            superseded = superseded || chunks[i]->superseded();
+            if (chunks[i] != refs[i]->chunk && chunks[i].use_count() == 1) {
+                co_await close_superseded(*chunks[i]);
+            }
+            chunks[i].reset();
+        }
+        if (finished && !error) {
+            co_return swapped;
+        }
+        if (error) {
+            if (!superseded || !_mds) {
+                std::rethrow_exception(error);
+            }
+            // The change the chunk is to follow may still be under way.
+            co_await _queue.timeout(pause_us);
+            pause_us = std::min(pause_us * 2, reopen_pause_max_us);
+        }
+    }
+    RAWSTD_THROW_SYSTEM_ERROR(EAGAIN);
 }
 
 rawstd::Task<void> MultiChunkObject::close(bool clean) {
