@@ -669,19 +669,22 @@ request.
 - It is the **compare-and-set token** of the MDS mutations.
 - It is the **validator of a client's cached map**: a client that sees a higher
   value than the one it holds knows its map is older.
-- It is **not a fence.** No member stores it, no I/O frame carries it, and a
-  write is never refused for it. A writer under an outdated configuration is
-  refused by the register epoch of the chunk (`-ESTALE`) and adopts the
-  decided value, which names the members ([Migration](migration.md)).
+- Writes carry the chunk's register epoch. A stale writer receives
+  `-ESTALE` and reads the register to adopt the current configuration.
 
-The two counters differ in scope and writer. `map_version` is per object, issued
-by the MDS and versions the *placement*. The register epoch is per chunk,
-decided by the writers without the MDS on the I/O path, and versions the
-*membership and its health*; it is part of the durable consistency tuple on
-every member and witness ([Mirroring](mirroring.md), [Multi-attach](multiattach.md)).
-A change of members moves the map once, after the register's commit
-([Migration](migration.md#the-change-as-register-decisions)); a client with the
-old map still reaches a member that holds the newest value.
+**Planned reconfiguration.** Each managed chunk's configuration will retain
+the object `map_version` at which the MDS recorded its ordered slot layout.
+The MDS assigns layout revisions from the existing object counter. A health
+change such as excluding an unreachable OST advances the chunk epoch while
+preserving this reference. In a referenced layout, each dense index selects
+one slot target.
+
+Ordinary `RESOLVE` supplies the published map for open. A writer that needs
+another revision asks for the object, chunk and exact `map_version`. Begin
+persists the transition and final layouts before returning. Finalize publishes
+the final map, and recording the decided settle retires the old and transition
+layouts for that chunk. A request for a retired layout returns `-ESTALE`.
+See [Resolving slots during a change](migration.md#resolving-slots-during-a-change).
 
 If the old owner of a slot is unreachable, which is the usual reason to move
 it, nothing has to be written there: the slot is reassigned by the register's
@@ -1169,6 +1172,12 @@ This same scan doubles as a scrub / consistency check. Witness records are
 **not** reconstructed (see the two state classes); after a from-scratch
 database replacement every lost witness abstains until clients re-attach records in the course
 of normal opens/closes.
+
+For the planned versioned chunk maps, reconstruction may abandon the
+operator's unfinished migration. Recovery preserves decided voter changes
+and resolves a partial commit through the register. Recovering a positional
+configuration requires durable evidence of the ordering for its map revision.
+See [Reconstructing after loss of the MDS database](migration.md#reconstructing-after-loss-of-the-mds-database).
 
 **v1 notes (shipped as `rawstor-mds --reconstruct`, scan before serving):**
 
