@@ -43,7 +43,7 @@ struct ObjectDescriptor {
     uint64_t logical_size;
     uint64_t chunk_size;
     PlacementPolicy policy;
-    uint64_t map_version;
+    uint64_t revision;
 };
 
 struct ObjectMap {
@@ -69,11 +69,11 @@ struct ScanRecord {
 };
 
 /*
- * What resize() did: the new map_version, the chunk count it grew from and the
+ * What resize() did: the new revision, the chunk count it grew from and the
  * owner of the object now (nil if it is gone).
  */
 struct ResizeResult {
-    uint64_t map_version;
+    uint64_t revision;
     uint64_t old_nchunks;
     RawstdUUID account;
 };
@@ -398,7 +398,7 @@ public:
      * for the live version) and not already registered (EEXIST). Every
      * chunk of the object must be covered (an unreadable version is
      * never registered — EINVAL). The object's logical size is frozen
-     * into the version. Returns the bumped map_version.
+     * into the version. Returns the bumped revision.
      */
     uint64_t commit_version(
         const RawstdUUID& idempotency_key, const RawstdUUID& id,

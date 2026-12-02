@@ -71,7 +71,7 @@ constexpr const char* SCHEMA =
     "  failure_domain INTEGER NOT NULL,"
     "  stripe_width INTEGER NOT NULL,"
     "  placement_seed INTEGER NOT NULL,"
-    "  map_version INTEGER NOT NULL,"
+    "  revision INTEGER NOT NULL,"
     "  created_at INTEGER NOT NULL"
     ");"
     "CREATE TABLE IF NOT EXISTS chunk_map ("
@@ -304,7 +304,7 @@ encode_map(const rawstor::mdsserver::ObjectMap& map) {
         .put(static_cast<uint64_t>(d.policy.failure_domain))
         .put(d.policy.stripe_width)
         .put(d.policy.seed)
-        .put(d.map_version)
+        .put(d.revision)
         .put(static_cast<uint64_t>(map.chunks.size()));
     for (const auto& slots : map.chunks) {
         w.put(static_cast<uint64_t>(slots.size()));
@@ -328,7 +328,7 @@ decode_map(const std::vector<unsigned char>& data) {
         rawstor::mdsserver::level_of(static_cast<unsigned>(r.get<uint64_t>()));
     d.policy.stripe_width = r.get<uint64_t>();
     d.policy.seed = r.get<uint64_t>();
-    d.map_version = r.get<uint64_t>();
+    d.revision = r.get<uint64_t>();
     map.chunks.resize(r.get<uint64_t>());
     for (auto& slots : map.chunks) {
         slots.resize(r.get<uint64_t>());
@@ -489,7 +489,7 @@ void ObjectStore::_require_account(const RawstdUUID& account) {
 ObjectDescriptor ObjectStore::_descriptor(const RawstdUUID& id) {
     auto select = _db->prepare(
         "SELECT logical_size, chunk_size, width, failure_domain,"
-        " stripe_width, placement_seed, map_version"
+        " stripe_width, placement_seed, revision"
         " FROM objects WHERE id = ?;"
     );
     select->bind_blob(1, id.bytes, sizeof(id.bytes));
@@ -507,7 +507,7 @@ ObjectDescriptor ObjectStore::_descriptor(const RawstdUUID& id) {
         level_of(static_cast<unsigned>(select->column_int64(3)));
     ret.policy.stripe_width = select->column_int64(4);
     ret.policy.seed = select->column_int64(5);
-    ret.map_version = select->column_int64(6);
+    ret.revision = select->column_int64(6);
     return ret;
 }
 
@@ -1445,7 +1445,7 @@ ObjectDescriptor ObjectStore::create(
     ret.logical_size = logical_size;
     ret.chunk_size = chunk_size;
     ret.policy = policy;
-    ret.map_version = 1;
+    ret.revision = 1;
 
     uint64_t nchunks = nchunks_of(logical_size, chunk_size);
 
@@ -1460,7 +1460,7 @@ ObjectDescriptor ObjectStore::create(
         auto insert = _db->prepare(
             "INSERT INTO objects"
             " (id, account_id, logical_size, chunk_size, width,"
-            " failure_domain, stripe_width, placement_seed, map_version,"
+            " failure_domain, stripe_width, placement_seed, revision,"
             " created_at)"
             " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"
         );
@@ -1472,7 +1472,7 @@ ObjectDescriptor ObjectStore::create(
             .bind_int64(6, static_cast<uint64_t>(policy.failure_domain))
             .bind_int64(7, policy.stripe_width)
             .bind_int64(8, policy.seed)
-            .bind_int64(9, ret.map_version)
+            .bind_int64(9, ret.revision)
             .bind_int64(10, static_cast<uint64_t>(time(nullptr)))
             .step();
     }
@@ -1557,7 +1557,7 @@ ResizeResult ObjectStore::resize(
             replay_mutation(*_db, idempotency_key, MutationType::resize, id)) {
         ResultReader r(*recorded);
         ResizeResult ret{};
-        ret.map_version = r.get<uint64_t>();
+        ret.revision = r.get<uint64_t>();
         ret.old_nchunks = r.get<uint64_t>();
         // Not recorded: the owner may have changed since.
         ret.account = object_owner(*_db, id);
@@ -1577,15 +1577,15 @@ ResizeResult ObjectStore::resize(
     uint64_t old_chunks =
         nchunks_of(descriptor.logical_size, descriptor.chunk_size);
     uint64_t new_chunks = nchunks_of(new_size, descriptor.chunk_size);
-    uint64_t map_version = descriptor.map_version + 1;
+    uint64_t revision = descriptor.revision + 1;
 
     {
         auto update = _db->prepare(
-            "UPDATE objects SET logical_size = ?, map_version = ?"
+            "UPDATE objects SET logical_size = ?, revision = ?"
             " WHERE id = ?;"
         );
         update->bind_int64(1, new_size)
-            .bind_int64(2, map_version)
+            .bind_int64(2, revision)
             .bind_blob(3, id.bytes, sizeof(id.bytes))
             .step();
     }
@@ -1597,10 +1597,10 @@ ResizeResult ObjectStore::resize(
 
     record_mutation(
         *_db, idempotency_key, MutationType::resize, id,
-        ResultWriter().put(map_version).put(old_chunks).data()
+        ResultWriter().put(revision).put(old_chunks).data()
     );
 
-    ResizeResult result{map_version, old_chunks, object_owner(*_db, id)};
+    ResizeResult result{revision, old_chunks, object_owner(*_db, id)};
     tx.commit();
     return result;
 }
@@ -1743,7 +1743,7 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
                 "INSERT INTO objects"
                 " (id, account_id, logical_size, chunk_size, width,"
                 " failure_domain, stripe_width, placement_seed,"
-                " map_version, created_at)"
+                " revision, created_at)"
                 " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"
             );
             insert->bind_blob(1, id.bytes, sizeof(id.bytes))
@@ -1962,7 +1962,7 @@ uint64_t ObjectStore::commit_version(
         }
     }
 
-    uint64_t map_version = descriptor.map_version + 1;
+    uint64_t revision = descriptor.revision + 1;
 
     {
         auto insert = _db->prepare(
@@ -1995,20 +1995,20 @@ uint64_t ObjectStore::commit_version(
 
     {
         auto update =
-            _db->prepare("UPDATE objects SET map_version = ? WHERE id = ?;");
-        update->bind_int64(1, map_version)
+            _db->prepare("UPDATE objects SET revision = ? WHERE id = ?;");
+        update->bind_int64(1, revision)
             .bind_blob(2, id.bytes, sizeof(id.bytes))
             .step();
     }
 
     record_mutation(
         *_db, idempotency_key, MutationType::commit_version, id,
-        ResultWriter().put(map_version).data()
+        ResultWriter().put(revision).data()
     );
 
     tx.commit();
 
-    return map_version;
+    return revision;
 }
 
 std::vector<VersionMember> ObjectStore::remove_version(
