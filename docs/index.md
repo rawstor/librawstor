@@ -21,7 +21,7 @@ object stored on the network.
   backend store, and a *Target* adds an object UUID. Comma-separated lists
   mean mirroring or data locality. See [Concepts](concepts.md).
 - **Small moving parts.** `rawstor-ost` stores the data, `rawstor-mds`
-  optionally keeps the map from an object to its chunks, and both speak one
+  optionally stores object layouts for routing to chunks, and both speak one
   binary [wire protocol](protocol.md).
 
 ```mermaid

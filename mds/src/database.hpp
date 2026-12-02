@@ -53,7 +53,7 @@ public:
 enum class TransactionMode { read, write };
 
 /*
- * One connection to the database the MDS store keeps its map in. It is not
+ * One connection to the database the MDS store keeps its layout in. It is not
  * thread-safe: the caller serializes every call on it.
  *
  * A committed transaction is durable before commit() returns.

@@ -202,7 +202,7 @@ out that operation: the batch is not atomic with ownership transfer. Account
 clients cannot remove the account registry or transfer ownership; their object
 operations are checked against their own account and role.
 
-`--reconstruct` rebuilds the map from what the OSTs hold, and the owner is part
+`--reconstruct` rebuilds the object layouts from what the OSTs hold, and the owner is part
 of a chunk's metadata, so owners come back with it; an account found as an owner is
 registered again.
 

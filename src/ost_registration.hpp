@@ -12,10 +12,10 @@
 namespace rawstor {
 
 /*
- * The members an OST holds, summed up so that the MDS can tell whether its map
- * agrees without listing them (docs/mds.md, "Member digest"): how many there
- * are and the sum, modulo 2^64, of a hash of each one's object id and chunk
- * offset. The sum does not depend on the order they are added in.
+ * The members an OST holds, summed up so that the MDS can tell whether its
+ * placement index agrees without listing them (docs/mds.md, "Member digest"):
+ * how many there are and the sum, modulo 2^64, of a hash of each one's object
+ * id and chunk offset. The sum does not depend on the order they are added in.
  */
 struct MemberDigest {
     uint64_t count = 0;

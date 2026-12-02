@@ -220,7 +220,7 @@ class Target:
     def slots(self) -> list["Target"]:
         """Physical member targets, ordered by chunk offset then member index.
 
-        Resolve logical MDS object/chunk targets through their placement map.
+        Resolve logical MDS object/chunk targets through their placement layout.
         Each returned target contains one URI, including any witness member;
         listing does not require the physical members to be reachable.
         """

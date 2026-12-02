@@ -121,7 +121,7 @@ SqliteDatabase::SqliteDatabase(const std::string& path) : _db(nullptr) {
     try {
         /*
          * WAL + synchronous=FULL: every committed mutation is durable —
-         * required for witness votes and object-map mutations.
+         * required for witness votes and object-layout mutations.
          */
         exec("PRAGMA journal_mode=WAL;");
         exec("PRAGMA synchronous=FULL;");

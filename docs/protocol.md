@@ -132,7 +132,7 @@ role), `0x01..0x1f` data (OST), `0x20..0x3f` metadata shared by OST and MDS,
 | `0x40` | `OBJ_CREATE` | MDS | ObjCreate | ObjCreated |
 | `0x41` | `RESOLVE` | MDS | Basic (`version_id`, nil = live) | ObjDescriptor + chunks |
 | `0x42` | `OBJ_RESIZE` | MDS | ObjOp (`val` = new size) | ObjResized |
-| `0x43` | `OBJ_REMOVE` | MDS | ObjOp | ObjDescriptor + chunks (the removed map) |
+| `0x43` | `OBJ_REMOVE` | MDS | ObjOp | ObjDescriptor + chunks (the removed layout) |
 | `0x45` | `OBJ_COMMIT_VERSION` | MDS | ObjCommitVersion + members | ObjVersionCommitted |
 | `0x46` | `OBJ_REMOVE_VERSION` | MDS | ObjOp (`version_id`) | ObjVersionMember records |
 | `0x47` | `ACCOUNT_CREATE` | MDS | AccountOp | — |
@@ -152,7 +152,7 @@ repeat of it with that same result instead of applying it again, so a
 request resent after a lost reply is safe (see
 [MDS design](mds.md), "Idempotent mutations"). Replies that a retry needs
 in order to finish the client's side of the operation carry it:
-`OBJ_RESIZE` the chunk count it grew from and the owner, `OBJ_REMOVE` the map
+`OBJ_RESIZE` the chunk count it grew from and the owner, `OBJ_REMOVE` the layout
 the object had, `OBJ_TRANSFER` the owner the object has.
 
 ## Responses
@@ -837,9 +837,9 @@ from, so a retried resize still knows which chunks it has to create, and the
      +-------------------------------------------+
 ```
 
-### ObjDescriptor — 56 bytes, then the chunk map
+### ObjDescriptor — 56 bytes, then the chunk layout
 
-`RESOLVE`'s reply (and `OBJ_REMOVE`'s: the map the object had): the
+`RESOLVE`'s reply (and `OBJ_REMOVE`'s: the layout the object had): the
 descriptor, then `nchunks` chunk entries, each a
 `uint8_t width` followed by `width` slots. A slot is 19 bytes followed by
 `location_len` bytes of its OST's location URI (e.g. `ost://host:7777`, not
@@ -875,7 +875,7 @@ OST.
 The descriptor policy width counts DATA copies. A live chunk with a newly
 placed even DATA width has one additional witness; its slot index equals the
 policy width, after all DATA slots. The chunk entry width counts every slot,
-including that witness. Version maps contain DATA members only.
+including that witness. Version layouts contain DATA members only.
 
 Each chunk entry:
 
@@ -1049,7 +1049,7 @@ transitions and persisted before the reply. `config.roles` records all
 members in the target's stable order; the witness entry is IN_SYNC while it
 takes part and EXCLUDED when the data quorum continues without it. A
 witness holds no copy and no writer session: its `state` stays as created.
-MDS accepts these operations independently of its `OBJ_*` map registry.
+MDS accepts these operations independently of its `OBJ_*` layout registry.
 `width` is data-copy redundancy; the configuration role array includes the
 witness. One witness per chunk is allowed only with an even data-member count.
 
@@ -1069,7 +1069,7 @@ address was listed.
 ## Authorization
 
 MDS and OST read the access policy from the authenticated leaf certificate.
-No authorization payload is added to `RESOLVE` or `OBJ_REMOVE` maps; their
+No authorization payload is added to `RESOLVE` or `OBJ_REMOVE` layouts; their
 chunk slots contain the member identity and location. Both services check
 certificate expiry for new account commands, the closed command table in
 [Security](security.md#roles-and-permissions-per-command), object restrictions and
@@ -1108,5 +1108,5 @@ itself requires a usable policy for account access and parses it strictly.
 The CA signs it along with the identity, expiry and other certificate fields.
 
 A removal retry checks the certificate's current policy and the account saved
-with the removal record. It can return the recorded map only to the owning
+with the removal record. It can return the recorded layout only to the owning
 account or provider admin; OST independently checks the owner of each member.

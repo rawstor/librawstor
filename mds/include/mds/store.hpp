@@ -46,7 +46,7 @@ struct ObjectDescriptor {
     uint64_t revision;
 };
 
-struct ObjectMap {
+struct ObjectLayout {
     ObjectDescriptor descriptor;
     /* DATA slots followed by one witness for newly placed even widths. */
     std::vector<std::vector<PlacementSlot>> chunks;
@@ -78,7 +78,7 @@ struct ResizeResult {
     RawstdUUID account;
 };
 
-/* One live member the map places on an OST: a chunk of an object. */
+/* One live member the layout places on an OST: a chunk of an object. */
 struct Member {
     RawstdUUID id;
     uint64_t offset;
@@ -91,9 +91,9 @@ struct VersionMember {
 };
 
 /*
- * The explicit chunk map, stored in a database (docs/mds.md, "MDS
+ * The explicit chunk layout, stored in a database (docs/mds.md, "MDS
  * server, v1") whose every committed transaction is durable — crash-safety
- * by construction rather than by our own fsync protocol. The map is an index
+ * by construction rather than by our own fsync protocol. The layout is an index
  * over the OST-side truth and can be rebuilt by scan; single instance,
  * no replication in v1.
  *
@@ -117,8 +117,8 @@ private:
         bool leaving = false;
     };
 
-    // An OST's member digest against the map's: the last one it sent, the
-    // map's at the time, since when they disagree, and whether that has
+    // An OST's member digest against the layout's: the last one it sent, the
+    // layout's at the time, since when they disagree, and whether that has
     // been reported.
     struct Digests {
         MemberDigest reported;
@@ -160,8 +160,9 @@ private:
         Clock::time_point now
     );
     ObjectDescriptor _descriptor(const RawstdUUID& id);
-    ObjectMap _open_live(const RawstdUUID& id);
-    ObjectMap _open_version(const RawstdUUID& id, const RawstdUUID& version_id);
+    ObjectLayout _open_live(const RawstdUUID& id);
+    ObjectLayout
+    _open_version(const RawstdUUID& id, const RawstdUUID& version_id);
     // The caller holds _mutex, and a transaction when it stores.
     RawstorObjectMeta _load_witness(const RawstdUUID& id, uint64_t offset);
     void _store_witness(
@@ -329,20 +330,20 @@ public:
     std::vector<TopologyOST> available_osts();
 
     /*
-     * While --reconstruct waits for the OSTs and rebuilds the map
+     * While --reconstruct waits for the OSTs and rebuilds the layout
      * (docs/mds.md, "Reconstruct / DR"), every request but a registration
-     * fails with EAGAIN: the map it would answer from is the one being
+     * fails with EAGAIN: the layout it would answer from is the one being
      * replaced.
      */
     void set_reconstructing(bool reconstructing);
 
-    /* The members the map places on `ost`: every slot of a live chunk on it,
+    /* The members the layout places on `ost`: every slot of a live chunk on it,
      * at its chunk offset. */
     std::vector<Member> members_on(const RawstdUUID& ost);
 
     /*
      * Called, under the store's lock, with an OST whose member digest has
-     * disagreed with the map's for a lease (docs/mds.md, "Member digest"):
+     * disagreed with the layout's for a lease (docs/mds.md, "Member digest"):
      * once for one disagreement, again only once the two have changed. It
      * must be quick and must not call back into the store.
      */
@@ -375,7 +376,7 @@ public:
      * A non-nil version_id opens the registered version view: the logical
      * size frozen at commit, chunks routed to the recorded members only.
      */
-    ObjectMap open(const RawstdUUID& id, const RawstdUUID& version_id);
+    ObjectLayout open(const RawstdUUID& id, const RawstdUUID& version_id);
 
     /* Grow-only in v1. */
     ResizeResult resize(
@@ -385,10 +386,11 @@ public:
 
     /*
      * EBUSY while versions exist: they must be removed explicitly.
-     * Returns the map the object had, for the caller's fan-out destroy
+     * Returns the layout the object had, for the caller's fan-out destroy
      * of its chunks.
      */
-    ObjectMap remove(const RawstdUUID& idempotency_key, const RawstdUUID& id);
+    ObjectLayout
+    remove(const RawstdUUID& idempotency_key, const RawstdUUID& id);
 
     /*
      * Registers the version: members = exactly the chunk copies that
@@ -421,9 +423,9 @@ public:
     );
 
     /*
-     * Rebuilds the whole map from a scan of every OST in the topology
+     * Rebuilds the whole layout from a scan of every OST in the topology
      * (docs/mds.md, "Reconstruct / DR"): the stored chunk identity
-     * is the truth, the map is an index over it. Replaces every stored
+     * is the truth, the layout is an index over it. Replaces every stored
      * object in one transaction.
      *
      * Witness records are skipped; every remaining record groups by
@@ -444,7 +446,7 @@ public:
      * The placement policy knobs (failure_domain, stripe_width, seed) are
      * deliberately not persisted on chunks: the rebuilt descriptor gets
      * the weakest constraints (per-OST domain, spread) and width from the
-     * records. The map itself is explicit, so existing chunks keep their
+     * records. The layout itself is explicit, so existing chunks keep their
      * placement; only a later resize places new chunks under the reset
      * policy.
      */

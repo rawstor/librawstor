@@ -28,7 +28,7 @@ struct WireSlot {
     std::string location; /* location URI; empty = unresolved */
 };
 
-struct WireMap {
+struct WireLayout {
     RawstdUUID id;
     uint64_t logical_size;
     uint64_t chunk_size;
@@ -60,7 +60,7 @@ struct WireVersionMember {
  *
  * A peer of file/lvm/ost/zfs::Backend as far as Slot is concerned, but it
  * holds no data and serves no data-path I/O (every such method fails with
- * ENOTSUP). `mds://host:port/<id>` names a whole object whose chunk map
+ * ENOTSUP). `mds://host:port/<id>` names a whole object whose chunk layout
  * lives on the MDS: resolve_targets() turns it into the ordinary
  * multi-chunk target string of that object's real members (see target.hpp),
  * which Target::open() then opens like any other -- the object's I/O never
@@ -76,7 +76,7 @@ private:
         const RawstorFrameObjPolicy& policy, const RawstdUUID& owner
     );
 
-    rawstd::Task<WireMap>
+    rawstd::Task<WireLayout>
     _resolve(const RawstdUUID& id, const RawstdUUID& version_id);
 
     rawstd::Task<WireResized> _obj_resize(
@@ -90,11 +90,11 @@ private:
     );
 
     rawstd::Task<void> _set_members_owner(
-        const WireMap& map, uint64_t first_chunk, const RawstdUUID& owner
+        const WireLayout& layout, uint64_t first_chunk, const RawstdUUID& owner
     );
 
-    /* Returns the map the object had, for the fan-out destroy. */
-    rawstd::Task<WireMap>
+    /* Returns the layout the object had, for the fan-out destroy. */
+    rawstd::Task<WireLayout>
     _obj_remove(const RawstdUUID& idempotency_key, const RawstdUUID& id);
 
     /*
@@ -124,7 +124,7 @@ private:
     // by the caller: the CoW of each chunk, then the commit.
     rawstd::Task<void> _create_version_frozen(
         const RawstdUUID& idempotency_key, const RawstdUUID& id,
-        const RawstdUUID& version_id, const WireMap& map
+        const RawstdUUID& version_id, const WireLayout& layout
     );
 
     // Shared by remove_version() below.
@@ -137,7 +137,7 @@ public:
     Backend(Private p, rawio::Queue& queue, const rawstd::URI& location);
 
     // Id-filtered form only (a nil `id` is ENOTSUP): that one object's
-    // own real chunk offsets, off its own WireMap.
+    // own real chunk offsets, off its own WireLayout.
     rawstd::Task<void> list_chunks(
         RawstdUUID id, unsigned int limit, std::vector<ChunkGroup>& chunks,
         RawstdUUID& token, RawstdUUID account = {}, RawstdUUID version_id = {},
@@ -236,7 +236,7 @@ public:
     ) override;
 
     // Resolves `offset` to one of this object's own real chunks (its
-    // own WireMap), then reports every one of that chunk's own real
+    // own WireLayout), then reports every one of that chunk's own real
     // members' real mirror consistency state -- querying every one of
     // that chunk's own real member locations concurrently, the same
     // resolve_meta() (target.hpp) a plain target's mirror set uses.
@@ -274,7 +274,7 @@ public:
         int flags
     ) override;
 
-    // The whole object's current WireMap (that of `version_id` when it is
+    // The whole object's current WireLayout (that of `version_id` when it is
     // not nil) as the multi-chunk target string of its real members: every
     // chunk's own member URIs, each one "<ost>/<id>/<offset>[/<version_id>]"
     // (chunk_slot_target() in mds_backend.cpp).

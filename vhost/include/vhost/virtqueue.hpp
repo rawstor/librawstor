@@ -118,7 +118,7 @@ private:
     struct Resume {};
     // Closes and reopens this VirtQueue's RawstorObject on its own
     // thread, so the object picks up the target's current size and
-    // chunk map. `done` runs on that thread once the reopen finished
+    // chunk layout. `done` runs on that thread once the reopen finished
     // (or failed).
     struct Reopen {
         std::function<void(std::exception_ptr)> done;
