@@ -82,6 +82,7 @@ constexpr const char* SCHEMA =
     "  offset INTEGER NOT NULL,"
     "  slot_index INTEGER NOT NULL,"
     "  ost_id BLOB NOT NULL,"
+    "  revision INTEGER NOT NULL,"
     "  PRIMARY KEY (object_id, offset, slot_index)"
     ") WITHOUT ROWID;"
     "CREATE INDEX IF NOT EXISTS objects_by_origin ON objects(origin_id, id);"
@@ -127,12 +128,12 @@ void validate_geometry(uint64_t logical_size, uint64_t chunk_size) {
 void insert_chunks(
     Database& db, const rawstor::mdsserver::Topology& topology,
     const rawstor::mdsserver::ObjectDescriptor& descriptor,
-    uint64_t first_index, uint64_t end_index
+    uint64_t first_index, uint64_t end_index, uint64_t revision
 ) {
     auto insert = db.prepare(
         "INSERT INTO slots"
-        " (object_id, offset, slot_index, ost_id)"
-        " VALUES (?, ?, ?, ?);"
+        " (object_id, offset, slot_index, ost_id, revision)"
+        " VALUES (?, ?, ?, ?, ?);"
     );
 
     for (uint64_t index = first_index; index < end_index; ++index) {
@@ -148,6 +149,7 @@ void insert_chunks(
                 .bind_int64(2, offset)
                 .bind_int64(3, slot.slot_index)
                 .bind_blob(4, slot.ost_id.bytes, sizeof(slot.ost_id.bytes))
+                .bind_int64(5, revision)
                 .step();
         }
     }
@@ -290,7 +292,9 @@ encode_layout(const rawstor::mdsserver::ObjectLayout& layout) {
         .put(d.policy.seed)
         .put(d.revision)
         .put(static_cast<uint64_t>(layout.chunks.size()));
-    for (const auto& slots : layout.chunks) {
+    for (const auto& chunk : layout.chunks) {
+        const auto& slots = chunk.slots;
+        w.put(chunk.revision);
         w.put(static_cast<uint64_t>(slots.size()));
         for (const rawstor::mdsserver::PlacementSlot& slot : slots) {
             w.put(slot.slot_index).put(slot.ost_id);
@@ -314,7 +318,9 @@ decode_layout(const std::vector<unsigned char>& data) {
     d.policy.seed = r.get<uint64_t>();
     d.revision = r.get<uint64_t>();
     layout.chunks.resize(r.get<uint64_t>());
-    for (auto& slots : layout.chunks) {
+    for (auto& chunk : layout.chunks) {
+        auto& slots = chunk.slots;
+        chunk.revision = r.get<uint64_t>();
         slots.resize(r.get<uint64_t>());
         for (rawstor::mdsserver::PlacementSlot& slot : slots) {
             slot.slot_index = r.get<uint8_t>();
@@ -496,7 +502,7 @@ ObjectStore::_descriptor(const RawstdUUID& id, const RawstdUUID& version_id) {
 
 void ObjectStore::create_witness(
     const RawstdUUID& account, const RawstdUUID& id, uint64_t offset,
-    const RawstorObjectSpec& spec
+    const RawstorObjectSpec& spec, uint64_t revision
 ) {
     if (rawstd_uuid_is_nil(&id) || spec.width == 0 ||
         spec.width > RAWSTOR_OBJECT_MAX_WIDTH ||
@@ -508,6 +514,7 @@ void ObjectStore::create_witness(
     memcpy(meta.account_id, account.bytes, sizeof(meta.account_id));
     meta.spec = spec;
     meta.member_role = RAWSTOR_MEMBER_WITNESS;
+    meta.config.revision = revision;
     meta.state = RAWSTOR_OBJECT_SYNC_STATE_CLEAN;
     RawstorFrameMetaPayload record{};
     if (int error = rawstor_frame_meta_encode(&record, &meta)) {
@@ -1458,7 +1465,7 @@ ObjectDescriptor ObjectStore::create(
             .step();
     }
 
-    insert_chunks(*_db, available, ret, 0, nchunks);
+    insert_chunks(*_db, available, ret, 0, nchunks, ret.revision);
 
     record_mutation(*_db, idempotency_key, MutationType::create, id, {});
 
@@ -1467,17 +1474,25 @@ ObjectDescriptor ObjectStore::create(
     return ret;
 }
 
-ObjectLayout
-ObjectStore::open(const RawstdUUID& id, const RawstdUUID& version_id) {
+ObjectLayout ObjectStore::open(
+    const RawstdUUID& id, const RawstdUUID& version_id, uint64_t offset,
+    uint64_t revision
+) {
+    if ((offset && !revision) ||
+        (revision && !rawstd_uuid_is_nil(&version_id))) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
     std::lock_guard<std::recursive_mutex> lock(_mutex);
     Transaction tx(*_db, db::TransactionMode::read);
-    ObjectLayout layout = _open_layout(id, version_id);
+    ObjectLayout layout = _open_layout(id, version_id, offset, revision);
     tx.commit();
     return layout;
 }
 
-ObjectLayout
-ObjectStore::_open_layout(const RawstdUUID& id, const RawstdUUID& version_id) {
+ObjectLayout ObjectStore::_open_layout(
+    const RawstdUUID& id, const RawstdUUID& version_id, uint64_t offset,
+    uint64_t revision
+) {
     ObjectLayout ret{};
     ret.descriptor = _descriptor(id, version_id);
     bool live = rawstd_uuid_is_nil(&version_id);
@@ -1485,14 +1500,20 @@ ObjectStore::_open_layout(const RawstdUUID& id, const RawstdUUID& version_id) {
 
     uint64_t chunk_size = ret.descriptor.chunk_size;
     uint64_t nchunks = nchunks_of(ret.descriptor.logical_size, chunk_size);
-    ret.chunks.resize(nchunks);
+    if (revision && (offset % chunk_size || offset / chunk_size >= nchunks)) {
+        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+    }
+    const uint64_t first = offset / chunk_size;
+    ret.chunks.resize(revision ? 1 : nchunks);
 
     auto select = _db->prepare(
-        "SELECT offset, slot_index, ost_id FROM slots"
-        " WHERE object_id = ?"
+        "SELECT offset, slot_index, ost_id, revision FROM slots"
+        " WHERE object_id = ? AND (? = 0 OR offset = ?)"
         " ORDER BY offset, slot_index;"
     );
-    select->bind_blob(1, row_id.bytes, sizeof(row_id.bytes));
+    select->bind_blob(1, row_id.bytes, sizeof(row_id.bytes))
+        .bind_int64(2, revision)
+        .bind_int64(3, offset);
 
     while (select->step()) {
         uint64_t offset = select->column_int64(0);
@@ -1504,7 +1525,12 @@ ObjectStore::_open_layout(const RawstdUUID& id, const RawstdUUID& version_id) {
         PlacementSlot slot{};
         slot.slot_index = static_cast<uint8_t>(select->column_int64(1));
         select->column_uuid(2, &slot.ost_id);
-        ret.chunks[index].push_back(slot);
+        auto& chunk = ret.chunks[index - first];
+        chunk.revision = select->column_int64(3);
+        if (revision && chunk.revision != revision) {
+            RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+        }
+        chunk.slots.push_back(slot);
     }
 
     /*
@@ -1514,16 +1540,16 @@ ObjectStore::_open_layout(const RawstdUUID& id, const RawstdUUID& version_id) {
      * reduced redundancy.
      */
     for (size_t index = 0; index < ret.chunks.size(); ++index) {
-        if (ret.chunks[index].empty()) {
+        if (ret.chunks[index].slots.empty()) {
             rawstd_error("MDS store: chunk layout is missing a chunk\n");
             RAWSTD_THROW_SYSTEM_ERROR(EIO);
         }
         const auto width = ret.descriptor.policy.width;
         const auto expected = width + (width % 2 == 0 ? 1u : 0u);
-        if (live && ret.chunks[index].size() != expected) {
+        if (live && ret.chunks[index].slots.size() != expected) {
             rawstd_warning(
                 "MDS store: chunk %zu has %zu of %u slots\n", index,
-                ret.chunks[index].size(), expected
+                ret.chunks[index].slots.size(), expected
             );
         }
     }
@@ -1574,7 +1600,8 @@ ResizeResult ObjectStore::resize(
     }
 
     insert_chunks(
-        *_db, _available_topology(), descriptor, old_chunks, new_chunks
+        *_db, _available_topology(), descriptor, old_chunks, new_chunks,
+        revision
     );
 
     record_mutation(
@@ -1598,6 +1625,7 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
         unsigned width;
         RawstdUUID account;
         std::map<uint64_t, Chunk> chunks;
+        uint64_t revision = 1;
     };
 
     std::map<std::string, Object> objects;
@@ -1651,6 +1679,7 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
             RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
         }
 
+        o.revision = std::max(o.revision, r.meta.config.revision);
         Chunk& c = o.chunks[r.offset];
 
         bool duplicate = false;
@@ -1728,15 +1757,15 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
                 )
                 .bind_int64(7, STRIPE_ALL)
                 .bind_int64(8, 0)
-                .bind_int64(9, 1)
+                .bind_int64(9, o.revision)
                 .step();
         }
 
         {
             auto insert = _db->prepare(
                 "INSERT INTO slots"
-                " (object_id, offset, slot_index, ost_id)"
-                " VALUES (?, ?, ?, ?);"
+                " (object_id, offset, slot_index, ost_id, revision)"
+                " VALUES (?, ?, ?, ?, 0);"
             );
             for (const auto& [offset, chunk] : o.chunks) {
                 for (size_t slot = 0; slot < chunk.ost_ids.size(); ++slot) {
@@ -1889,8 +1918,9 @@ uint64_t ObjectStore::commit_version(
 
     {
         auto insert = _db->prepare(
-            "INSERT INTO slots (object_id, offset, slot_index, ost_id)"
-            " VALUES (?, ?, ?, ?);"
+            "INSERT INTO slots (object_id, offset, slot_index, ost_id, "
+            "revision)"
+            " VALUES (?, ?, ?, ?, 0);"
         );
         std::vector<VersionMember> ordered = members;
         std::sort(

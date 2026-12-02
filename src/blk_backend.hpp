@@ -170,7 +170,8 @@ protected:
     // (the latter stamped at create, its owner changed only by set_owner()) as
     // a compact colon-separated string of hex fields, the roles one digit per
     // member (enum RawstorObjectMemberRole), "-" when none are recorded, and a
-    // ballot as "counter.proposer", e.g. "version=1:state=1:epoch=0:sync_id=0:
+    // ballot as "counter.proposer", e.g.
+    // "version=1:state=1:epoch=0:revision=0:sync_id=0:
     // h0=0:h1=0:h2=0:h3=0:resync_owner=0:promised=0.0:accepted=0.0:
     // roles=-:member_role=1:width=0:chunk_size=0:size=0" -- shared by every
     // blk-backed subclass's own native per-copy metadata storage:

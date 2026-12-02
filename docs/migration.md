@@ -14,6 +14,7 @@ document's own numbering (see [Implementation stages](#implementation-stages));
 | List the objects with a slot or a version member on one location | 0 | ✅ | `LIST` of an MDS limited by a location URI: `mds/src/store.cpp`, `rawstor object list --held-by`, `rawstor_location_list_held()`, pyrawstor `Location.objects(ost_id=)`; [MDS side](#mds-side) |
 | `plan_seq`/`plan_gen` in the value; `RELEASE` bounded by `plan_seq`; a leftover never adopted | 1 | ❌ | [Idempotency](#idempotency) |
 | A one-member chunk keeps a register; epoch 0 refused once recorded | 1 | ✅ | [One copy](#a-one-copy-chunk); `src/target.cpp` (`initialize_members()`), `src/slot.cpp` (`Admission::admit()`) |
+| Fixed chunk layout revisions in `META` and `RESOLVE` | 1 | ✅ | [Resolving slots](#resolving-slots-during-a-change) |
 | Positional membership in the register: `revision`, `member_role`, voter | 1 | ❌ | [Members in the value](#members-in-the-register-value) |
 | Quorum over voters; joint decision for a change of voters | 1 | ❌ | [The change](#the-change-as-register-decisions) |
 | A running writer follows a member change (`-ESTALE`, refresh `RESOLVE`) | 1 | ❌ | [Following a change](#how-a-writer-follows-a-change) |
@@ -454,13 +455,8 @@ rounding do not matter (F11).
 The same holds for the `chunk_meta` format: the added member is `ALLOCATE`d on
 a location served by newer software and writes its record in the newer format; the
 register value is carried over by the decisions. There is no in-place
-conversion tool. It needs from elsewhere:
-
-- servers (`rawstor-ost`, `rawstor-mds`) upgraded before clients, and members
-  at different format versions in one chunk while a change runs;
-- a capability bit of `HANDSHAKE` for each wire change, so that a server and a
-  client that do not share it refuse each other instead of misreading a frame
-  ([Breaking changes](#breaking-changes)).
+conversion tool. Upgrade clients and servers together before using a changed
+wire layout ([Breaking changes](#breaking-changes)).
 
 ## Versions
 
@@ -533,6 +529,8 @@ Stage 2 adds to the MDS database and protocol:
   reports are a query of their own, with the drain status.
 
 ### Resolving slots during a change
+
+Fixed layouts already carry their revision in slot META and RESOLVE. Qualified RESOLVE serves the current recorded layout and returns ESTALE for a different revision. Retained transition layouts are part of the future reconfiguration work.
 
 Ordinary `RESOLVE` returns the published layout for bootstrap, with each chunk's
 layout revision. A request specifying the object, chunk and `revision`
@@ -736,31 +734,35 @@ intact, an unattended plan stays pending until an executor resumes or aborts it.
 
 ## Breaking changes
 
+Fixed layout revisions use the updated wire payloads and MDS schema 1. Slot
+metadata format 1 includes a required `revision` field. C and Python
+consumers must use the updated configuration layouts. The table also includes
+planned reconfiguration changes.
+
 There are no live installations ([Compatibility stance](mds.md#compatibility-stance)),
 so none of these needs a compatibility layer; each is listed so that the stages
 know what they break, and test stands know what to rebuild.
 
 | Area | Change | Who breaks | How it is handled |
 |---|---|---|---|
-| Wire: `RawstorFrameConfig` | Carries the layout revision, indexed member roles and voter bits, previous voters and plan stamps. Update the sizes of the containing `META` and `SYNC_*` payloads with the encoding | Every `META`, `SYNC_PREPARE` and `SYNC_ACCEPT` between an old and a new side, plain targets included | A `HANDSHAKE` capability bit (`RAWSTOR_FEATURES_SUPPORTED` is 0 today). A new server requires it and refuses a client without it; no dual layout is kept |
-| Wire: `ALLOCATE` | Carries `plan_seq` (`RawstorFrameAllocatePayload`, 60 bytes now) | Old clients creating copies on new servers | The same bit |
+| Wire: `RawstorFrameConfig` | Carries the layout revision, indexed member roles and voter bits, previous voters and plan stamps. Update the sizes of the containing `META` and `SYNC_*` payloads with the encoding | Every `META`, `SYNC_PREPARE` and `SYNC_ACCEPT` between an old and a new side, plain targets included | Upgrade clients and servers together |
+| Wire: `ALLOCATE` | Carries `revision` (68 bytes today). A later step adds `plan_seq` | Old clients creating copies on new servers | Upgrade clients and servers together |
 | Wire: `RELEASE` | `val` is a `plan_seq` bound, 0 meaning none | Nothing: every caller sends 0 today | — |
 | Wire: epoch 0 | Refused by a member with a recorded epoch | A writer that does not stamp its epoch: an old client | `reconfigure` refuses chunks without a register |
-| Wire: `RESOLVE` | A qualified request returns the ordered slots for one live chunk at its recorded layout revision | Clients and MDS using different reply layouts | The same capability bit; the wire layout lands in stage 1, and stage 2 serves retained revisions |
+| Wire: `RESOLVE` | A qualified request returns the ordered slots for one live chunk at its recorded layout revision | Clients and MDS using different reply layouts | Upgrade clients and servers together. Stage 2 serves retained revisions |
 | Wire: new opcodes | `OBJ_OPERATION_*`, `OBJ_RECONFIGURE_*` | Nothing: an old server answers `-ENOSYS` | — |
-| Record on the members | New fields (`revision`, members, `prev_voters`, `plan_seq`, `plan_gen`), `META_FORMAT_VERSION` 1 → 2, in the `file://` meta file, the LVM tag and the ZFS property alike | An old binary reading a version-2 record refuses it (`meta_decode()` requires the whole record to parse): no downgrade once a chunk is written by stage-1 code | The new code reads version 1 as a legacy positional record and writes version 2 at the first decision |
+| Record on the members | New fields (`revision`, members, `prev_voters`, `plan_seq`, `plan_gen`), `META_FORMAT_VERSION` 1, in the `file://` meta file, the LVM tag and the ZFS property alike | Readers require the fields of their build | Recreate records with the current field layout |
 | Record size | At most 16 members for a chunk with a versioned slot layout (`META_MAX_SIZE` is 1024), at most 15 at rest with the witness | `mds://` objects wider than 15 (odd) or 14 (even, plus the witness); plain targets keep up to 255 | `mirrors` and create refuse a wider `mds://` width with `-EINVAL`; a larger change is made in steps |
-| MDS database | New tables and the per-chunk `plan_seq` counter require a new schema version | MDS checks `user_version` at startup | See the [current database schema](mds-database.md) for the version accepted today |
-| C API and ABI (`<rawstor/target.h>`) | `struct RawstorObjectConfig` gains the layout revision, indexed members, `prev_voters`, `plan_seq`, `plan_gen`, and `RAWSTOR_OBJECT_MAX_MEMBERS`; it is embedded in `RawstorObjectMeta` and passed to `rawstor_target_sync_prepare()` / `_accept()` | Every program built against `librawstor`, and `pyrawstor` (`object_bindings.c` mirrors the config) | A soname bump of `librawstor`; `pyrawstor` updated in the same stage |
+| MDS database | New tables and the per-chunk `plan_seq` counter: a newer `user_version` | An old MDS refuses the new database | See the [current database schema](mds-database.md) for the version accepted today |
+| C API and ABI (`<rawstor/target.h>`) | `struct RawstorObjectConfig` gains the layout revision, indexed members, `prev_voters`, `plan_seq`, `plan_gen`, and `RAWSTOR_OBJECT_MAX_MEMBERS`; it is embedded in `RawstorObjectMeta` and passed to `rawstor_target_sync_prepare()` / `_accept()` | Every program built against `librawstor`, and `pyrawstor` (`object_bindings.c` mirrors the config) | Rebuild C consumers and use the matching `pyrawstor` bindings |
 | API semantics: member order | For a versioned chunk, `rawstor_target_meta()` order and `member_index` use the layout referenced by its register value. Each witness has `member_role = WITNESS` | Callers of the register API by index; `rawstor object resolve --winner=N`; `rawstor object slots` | The CLI is updated in stage 1; the C API documents the order |
 | API semantics: `width` | Taken from the value for a chunk with a versioned slot layout, no longer compared across the copies' spec at open (F11) | Nothing visible: an agreed chunk reports the same width | — |
 | API semantics: `-EBUSY` | Resize, version and removal of an object refused while one of its chunk plans is in flight | Scripts and scheduled snapshots that do not retry | Documented; the CLI retries for a bounded time |
 | Contract: the MDS after open | A writer keeps the MDS location and refreshes `RESOLVE` when the register references an uncached layout revision | Deployments that treat the MDS as needed only at open | Writes pause if the writer needs that refresh and the MDS is unreachable ([How a writer follows](#how-a-writer-follows-a-change)) |
 | Documentation | `mds.md` describes `revision` as the version of an object's layout, not as a fence | — | — |
 
-The register wire, record and ABI changes land in stage 1, together, behind one
-capability bit and one format version: a stand is upgraded servers first, then
-every client, and is not downgraded afterwards.
+The register wire, record and ABI changes land together in stage 1. Upgrade
+the servers and every client on a test stand together.
 
 ## Permissions and capacity
 

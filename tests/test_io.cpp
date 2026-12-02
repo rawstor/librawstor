@@ -48,6 +48,7 @@ const RawstorFrameMetaPayload clean_meta_1mb = {
             .sync_id = 0,
             .sync_id_history = {},
             .resync_owner = 0,
+            .revision = 0,
             .nroles = 0,
             .roles = {},
         },

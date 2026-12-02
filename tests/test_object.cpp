@@ -1712,10 +1712,27 @@ TEST(AutomaticWitnessTest, mds_witness_is_created_grown_listed_and_deleted) {
     EXPECT_EQ(object_resize(*queue, uri, 2 * spec.chunk_size), 0);
     auto chunks = run(*queue, target.chunks(*queue));
     ASSERT_EQ(chunks.size(), 2u);
-    for (const auto& chunk : chunks) {
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        const auto& chunk = chunks[i];
         auto records = run(*queue, chunk.meta(*queue));
         ASSERT_EQ(records.size(), 3u);
         EXPECT_EQ(records.back().member_role, RAWSTOR_MEMBER_WITNESS);
+        for (const auto& record : records) {
+            EXPECT_EQ(record.config.revision, i == 0 ? 1u : 3u);
+        }
+        auto resolved =
+            run(*queue, chunk.slots(*queue, records.front().config.revision));
+        ASSERT_EQ(resolved.size(), 3u);
+        EXPECT_EQ(
+            resolved.front().uris().front().path().str(),
+            run(*queue, chunk.slots(*queue)).front().uris().front().path().str()
+        );
+        try {
+            run(*queue, chunk.slots(*queue, 99));
+            FAIL() << "Expected ESTALE for an unknown map revision";
+        } catch (const std::system_error& error) {
+            EXPECT_EQ(error.code().value(), ESTALE);
+        }
     }
     auto object = run(*queue, target.open(*queue, 0));
     std::string value(4096, 'w');

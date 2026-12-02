@@ -47,9 +47,14 @@ struct ObjectDescriptor {
 };
 
 struct ObjectLayout {
+    struct Chunk {
+        uint64_t revision = 0;
+        std::vector<PlacementSlot> slots;
+    };
+
     ObjectDescriptor descriptor;
     /* DATA slots followed by one witness for newly placed even widths. */
-    std::vector<std::vector<PlacementSlot>> chunks;
+    std::vector<Chunk> chunks;
 };
 
 /*
@@ -160,8 +165,10 @@ private:
     );
     ObjectDescriptor
     _descriptor(const RawstdUUID& id, const RawstdUUID& version_id = {});
-    ObjectLayout
-    _open_layout(const RawstdUUID& id, const RawstdUUID& version_id);
+    ObjectLayout _open_layout(
+        const RawstdUUID& id, const RawstdUUID& version_id, uint64_t offset = 0,
+        uint64_t revision = 0
+    );
     // The caller holds _mutex, and a transaction when it stores.
     RawstorObjectMeta _load_witness(const RawstdUUID& id, uint64_t offset);
     void _store_witness(
@@ -204,7 +211,7 @@ public:
     // `account` owns the object (docs/accounts.md); nil for none.
     void create_witness(
         const RawstdUUID& account, const RawstdUUID& id, uint64_t offset,
-        const RawstorObjectSpec& spec
+        const RawstorObjectSpec& spec, uint64_t revision = 0
     );
     RawstorObjectMeta witness_meta(const RawstdUUID& id, uint64_t offset);
     void remove_witness(const RawstdUUID& id, uint64_t offset);
@@ -375,7 +382,10 @@ public:
      * A non-nil version_id opens the registered version view: the logical
      * size frozen at commit, chunks routed to the recorded members only.
      */
-    ObjectLayout open(const RawstdUUID& id, const RawstdUUID& version_id);
+    ObjectLayout open(
+        const RawstdUUID& id, const RawstdUUID& version_id, uint64_t offset = 0,
+        uint64_t revision = 0
+    );
 
     /* Grow-only in v1. */
     ResizeResult resize(

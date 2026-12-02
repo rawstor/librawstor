@@ -168,6 +168,7 @@ Every copy's record keeps, next to its own `state`:
 | value: `epoch` | Configuration version; changes with every transition |
 | value: `sync_id`, `sync_id_history[4]` | The sync set, as in [Mirroring](mirroring.md#per-copy-metadata); changes together with `epoch` |
 | value: `roles` | One per member of the chunk, in member order: in-sync, syncing, excluded (`RawstorObjectMemberRole`) |
+| value: `revision` | MDS slot layout revision, preserved by health and resync decisions |
 | value: `resync_owner` | The resync's owner, 0 when none: the proposer running it (high 48 bits) and the number of the run (low 16 bits), which is new with every resync that starts |
 
 The value is `RawstorObjectConfig`; the ballots are `RawstorObjectMeta`'s
@@ -521,15 +522,14 @@ record or frames, so both change in place. Details in
     `-ESTALE` from a copy past it; flag `RESYNC` on
     `WRITE`/`WRITE_ZEROES`.
 - `include/rawstor/target.h`: `RawstorObjectConfig` carries
-  `resync_owner`, `RawstorObjectMeta` the ballots (`RawstorObjectBallot`).
+  `revision` and `resync_owner`. `RawstorObjectMeta` carries the ballots (`RawstorObjectBallot`).
   `rawstor_target_sync_prepare()` and `rawstor_target_sync_accept()` apply
   the requests to one member of a target, with `member_index` as its
   position.
 - The epoch and the `RESYNC` flag need no C API: `rawstor-ost` checks them
   in the server's `Slot`.
-- `src/blk_backend.cpp`: the record's encoding carries the ballots and
-  `resync_owner` -- colon-separated fields, valid in an LVM tag and a ZFS
-  property. `META_MAX_SIZE` is 1024: a width-255 record with every field
+- `src/blk_backend.cpp`: the record's encoding stores the ballots, `revision` and
+  `resync_owner` as colon-separated fields valid in LVM tags and ZFS properties. `META_MAX_SIZE` is 1024: a width-255 record with every field
   at its largest fits (`tests/test_blk_backend.cpp`), well within a ZFS
   user property's 8192 bytes.
 

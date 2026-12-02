@@ -15,6 +15,7 @@
 
 #include <chrono>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -230,9 +231,10 @@ public:
 
     // The same, for `owner`, the account the object belongs to, rather than
     // the one the URIs of this target stand for (docs/accounts.md).
+    // For an MDS layout, revisions are indexed by logical chunk index.
     rawstd::Task<void> create(
         rawio::Queue& queue, const RawstorObjectSpec& sp,
-        const RawstdUUID& owner
+        const RawstdUUID& owner, std::span<const uint64_t> revisions = {}
     ) const;
 
     // Creates a native CoW version of the live object as the version
@@ -279,7 +281,8 @@ public:
     // their own URIs (or one logical chunk) yields them unchanged.
     rawstd::Task<std::vector<Target>> chunks(rawio::Queue& queue) const;
     // One physical member URI per target, in chunk offset/member order.
-    rawstd::Task<std::vector<Target>> slots(rawio::Queue& queue) const;
+    rawstd::Task<std::vector<Target>>
+    slots(rawio::Queue& queue, uint64_t revision = 0) const;
     // Every version this object has, oldest first
     // (version ids are UUID v7). Asks the backend, whichever version
     // `this` is bound to: the MDS for an mds:// target, otherwise every

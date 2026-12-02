@@ -87,10 +87,9 @@ WireLayout decode_object_layout(const std::vector<unsigned char>& data) {
     for (uint32_t i = 0; i < descriptor.nchunks; ++i) {
         RawstorFrameObjChunkEntry entry;
         take(&entry, sizeof(entry));
-        // entry.width is all an entry carries: a chunk is always opened at
-        // the object's own version, so there is no per-chunk version_id.
+        layout.chunks[i].revision = entry.revision;
 
-        std::vector<WireSlot>& slots = layout.chunks[i];
+        std::vector<WireSlot>& slots = layout.chunks[i].slots;
         slots.resize(entry.width);
         for (uint8_t s = 0; s < entry.width; ++s) {
             RawstorFrameObjChunkSlot wire_slot;
@@ -182,8 +181,8 @@ rawstd::URI chunk_slot_target(
 std::vector<rawstd::URI>
 chunk_locations(const WireLayout& layout, uint64_t index) {
     std::vector<rawstd::URI> ret;
-    ret.reserve(layout.chunks[index].size());
-    for (const WireSlot& slot : layout.chunks[index]) {
+    ret.reserve(layout.chunks[index].slots.size());
+    for (const WireSlot& slot : layout.chunks[index].slots) {
         ret.push_back(slot_location(slot));
     }
     return ret;
@@ -208,8 +207,8 @@ std::vector<rawstd::URI> chunk_targets(
     const WireLayout& layout, uint64_t index, const RawstdUUID& version_id = {}
 ) {
     std::vector<rawstd::URI> ret;
-    ret.reserve(layout.chunks[index].size());
-    for (const WireSlot& slot : layout.chunks[index]) {
+    ret.reserve(layout.chunks[index].slots.size());
+    for (const WireSlot& slot : layout.chunks[index].slots) {
         ret.push_back(chunk_slot_target(
             layout.id, index, slot, layout.chunk_size, version_id
         ));
@@ -310,8 +309,10 @@ rawstd::Task<uint64_t> Backend::_obj_create(
     co_return out.revision;
 }
 
-rawstd::Task<WireLayout>
-Backend::_resolve(const RawstdUUID& id, const RawstdUUID& version_id) {
+rawstd::Task<WireLayout> Backend::_resolve(
+    const RawstdUUID& id, const RawstdUUID& version_id, uint64_t offset,
+    uint64_t revision
+) {
     RawstorFrameBasic request{
         .head =
             {
@@ -319,7 +320,9 @@ Backend::_resolve(const RawstdUUID& id, const RawstdUUID& version_id) {
                 .cmd = RAWSTOR_CMD_RESOLVE,
                 .cid = 0,
             },
-        .payload = {.object_id = {}, .offset = 0, .version_id = {}, .val = 0},
+        .payload = {
+            .object_id = {}, .offset = offset, .version_id = {}, .val = revision
+        },
     };
     uuid_to_bytes(id, request.payload.object_id);
     uuid_to_bytes(version_id, request.payload.version_id);
@@ -665,9 +668,9 @@ rawstd::Task<void> Backend::remove_account(
 rawstd::Task<void> Backend::create(
     const RawstdUUID& idempotency_key, const RawstdUUID& id, uint64_t offset,
     const RawstorObjectSpec& sp, RawstorMemberRole member_role,
-    const RawstdUUID& owner
+    const RawstdUUID& owner, uint64_t revision
 ) {
-    if (member_role != RAWSTOR_MEMBER_DATA || offset != 0) {
+    if (member_role != RAWSTOR_MEMBER_DATA || offset != 0 || revision != 0) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
     // An mds:// object is always chunked: the MDS layout is per-chunk, and
@@ -698,8 +701,13 @@ rawstd::Task<void> Backend::create(
         // flat string, and already rolls back whatever chunks it managed
         // to create before a later one's own failure -- only the object
         // layout registration itself is left for this call to roll back.
+        std::vector<uint64_t> revisions;
+        revisions.reserve(layout.chunks.size());
+        for (const auto& chunk : layout.chunks) {
+            revisions.push_back(chunk.revision);
+        }
         co_await Target(build_target_uris(layout, RawstdUUID{}))
-            .create(_queue, object_spec(layout), owner);
+            .create(_queue, object_spec(layout), owner, revisions);
     } catch (...) {
         error = std::current_exception();
     }
@@ -822,8 +830,12 @@ rawstd::Task<void> Backend::resize(
      * chunks are in the layout either way, and retrying the same
      * idempotency_key finishes the job.
      */
-    for (uint64_t i = resized.old_nchunks; i < after.chunks.size(); ++i) {
-        for (const auto& member : after.chunks[i]) {
+    if (new_size > after.logical_size) {
+        RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+    }
+    for (uint64_t i = resized.old_nchunks; i < new_size / after.chunk_size;
+         ++i) {
+        for (const auto& member : after.chunks[i].slots) {
             auto slot = co_await Slot::create(_queue, slot_location(member));
             std::exception_ptr error;
             try {
@@ -833,7 +845,7 @@ rawstd::Task<void> Backend::resize(
                                       : RAWSTOR_MEMBER_DATA;
                 co_await slot->create(
                     after.id, i * after.chunk_size, chunk_spec(after), role,
-                    owner
+                    owner, after.chunks[i].revision
                 );
             } catch (const std::system_error& e) {
                 if (e.code().value() != EEXIST) {
@@ -914,7 +926,7 @@ rawstd::Task<void> Backend::_set_members_owner(
 ) {
     bool unaddressed = false;
     for (uint64_t i = first_chunk; i < layout.chunks.size(); ++i) {
-        for (const auto& member : layout.chunks[i]) {
+        for (const auto& member : layout.chunks[i].slots) {
             // A member the topology has no address for cannot be reached:
             // the others are done first, then the transfer fails, so that
             // the caller does not take it for complete.
@@ -991,7 +1003,7 @@ rawstd::Task<void> Backend::create_version(
      */
     std::vector<Target> barrier;
     for (uint64_t i = 0; i < layout.chunks.size(); ++i) {
-        for (const WireSlot& slot : layout.chunks[i]) {
+        for (const WireSlot& slot : layout.chunks[i].slots) {
             if (slot.location.empty() ||
                 (layout.policy.width % 2 == 0 &&
                  slot.slot_index == layout.policy.width)) {
@@ -1084,7 +1096,7 @@ rawstd::Task<void> Backend::_create_version_frozen(
     for (uint64_t i = layout.chunks.size(); i-- > 0;) {
         bool any = false;
         std::exception_ptr last_error;
-        for (const WireSlot& slot : layout.chunks[i]) {
+        for (const WireSlot& slot : layout.chunks[i].slots) {
             if (slot.location.empty() ||
                 (layout.policy.width % 2 == 0 &&
                  slot.slot_index == layout.policy.width)) {
@@ -1168,7 +1180,8 @@ rawstd::Task<void> Backend::_remove_version(
         if (m.logical_index >= layout.chunks.size()) {
             continue;
         }
-        const std::vector<WireSlot>& slots = layout.chunks[m.logical_index];
+        const std::vector<WireSlot>& slots =
+            layout.chunks[m.logical_index].slots;
         auto it =
             std::find_if(slots.begin(), slots.end(), [&m](const WireSlot& s) {
                 return memcmp(
@@ -1258,9 +1271,26 @@ Backend::set_object(const RawstdUUID&, const RawstdUUID&, uint64_t, int) {
     co_return;
 }
 
-rawstd::Task<std::vector<rawstd::URI>>
-Backend::resolve_targets(const RawstdUUID& id, const RawstdUUID& version_id) {
-    WireLayout layout = co_await _resolve(id, version_id);
+rawstd::Task<std::vector<rawstd::URI>> Backend::resolve_targets(
+    const RawstdUUID& id, const RawstdUUID& version_id, uint64_t offset,
+    uint64_t revision
+) {
+    WireLayout layout = co_await _resolve(id, version_id, offset, revision);
+    if (revision) {
+        if (layout.chunks.size() != 1 ||
+            layout.chunks.front().revision != revision ||
+            offset % layout.chunk_size || offset >= layout.logical_size) {
+            RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+        }
+        std::vector<rawstd::URI> targets;
+        for (const WireSlot& slot : layout.chunks.front().slots) {
+            targets.push_back(chunk_slot_target(
+                id, offset / layout.chunk_size, slot, layout.chunk_size,
+                version_id
+            ));
+        }
+        co_return targets;
+    }
     co_return build_target_uris(layout, version_id);
 }
 

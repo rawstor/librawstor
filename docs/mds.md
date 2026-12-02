@@ -160,7 +160,7 @@ in four places and spent on one addition:
   overloading `res`, resolving the standing TODO in `protocol.h`. (This is,
   amusingly, the response frame of the rejected separate MDS protocol — the
   frame survives, the magic does not.)
-- **No legacy acceptance**: `chunk_meta` starts at `format_version` 1; the
+- **No legacy acceptance**: `chunk_meta` uses `format_version` 1; the
   `.spec` v0 (size-only) acceptance/migration in librawstor is dropped rather
   than carried into the chunked world. Note: `sync_id == 0` is **not** a
   legacy shim and stays — it is the live "blank copy, never part of a sync
@@ -272,7 +272,7 @@ chunk_meta {
                            // and are excluded from the layout reconstruct
   created_at, project_id
   // per-slot consistency (exists today, per mirroring.md)
-  size, state, mirror_epoch, sync_id, sync_id_history[4]
+  size, state, mirror_epoch, revision, sync_id, sync_id_history[4]
   data_checksum            // per-slot, v3+ (scrub); reserved
   versions[]               // version list present on this slot; reserved for stage 2
 }
@@ -306,6 +306,7 @@ object_descriptor {
 }
 
 chunk_layout[logical_index] = {
+  revision                           // revision of this ordered slot list
   slots: [ {slot_index, ost_id} * width ] // who holds each copy/shard
   // physical existence ("materialized") is an OST fact, not tracked strictly
 }
@@ -508,11 +509,11 @@ member on a plain `rawstor-ost` already speaks the witness subset.
 
 Example `CMD_RESOLVE`:
 ```
-req  body: { id[16], version_id[16] }                      // nil = live
+req  body: { id[16], offset u64, version_id[16], val u64 } // val = layout revision or 0
 resp: { res, len, hash }; body:
       { descriptor{...}, nchunks u32,
-        entry[nchunks] { width u8,
-                         (slot_index u8, ost_id[16], location_len u16,
+        entry[nchunks] { revision u64, width u8,
+                         (ost_id[16], location_len u16, slot_index u8,
                           location[location_len]) * width } }
 ```
 
@@ -661,6 +662,8 @@ sequenceDiagram
 ```
 
 ## revision
+
+Create and resize persist each new chunk’s layout revision. Ordinary RESOLVE returns it per chunk. A qualified RESOLVE checks the requested live chunk revision. Snapshot layouts and scan-order reconstructed layouts report zero. SQLite schema version 2 stores the revisions.
 
 The MDS advances `object.revision` when the object layout or descriptor
 changes, for example on resize, version commit, or a change of members.

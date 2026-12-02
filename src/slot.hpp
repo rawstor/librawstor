@@ -261,7 +261,8 @@ public:
 
     rawstd::Task<void> create(
         const RawstdUUID& id, uint64_t offset, const RawstorObjectSpec& sp,
-        RawstorMemberRole member_role, const RawstdUUID& owner
+        RawstorMemberRole member_role, const RawstdUUID& owner,
+        uint64_t revision = 0
     );
 
     rawstd::Task<void> remove(const RawstdUUID& id, uint64_t offset);
@@ -278,8 +279,10 @@ public:
         const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id = {}
     );
 
-    rawstd::Task<std::vector<rawstd::URI>>
-    resolve_targets(const RawstdUUID& id, const RawstdUUID& version_id = {});
+    rawstd::Task<std::vector<rawstd::URI>> resolve_targets(
+        const RawstdUUID& id, const RawstdUUID& version_id = {},
+        uint64_t offset = 0, uint64_t revision = 0
+    );
 
     rawstd::Task<bool> sync_prepare(
         const RawstdUUID& id, uint64_t offset,

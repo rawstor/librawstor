@@ -331,17 +331,19 @@ std::string Backend::meta_encode(
     char buf[META_MAX_SIZE];
     int n = snprintf(
         buf, sizeof(buf),
-        "version=%u:state=%u:epoch=%" PRIx64 ":sync_id=%" PRIx64 ":h0=%" PRIx64
-        ":h1=%" PRIx64 ":h2=%" PRIx64 ":h3=%" PRIx64 ":resync_owner=%" PRIx64
-        ":promised=%" PRIx64 ".%" PRIx64 ":accepted=%" PRIx64 ".%" PRIx64
+        "version=%u:state=%u:epoch=%" PRIx64 ":revision=%" PRIx64
+        ":sync_id=%" PRIx64 ":h0=%" PRIx64 ":h1=%" PRIx64 ":h2=%" PRIx64
+        ":h3=%" PRIx64 ":resync_owner=%" PRIx64 ":promised=%" PRIx64 ".%" PRIx64
+        ":accepted=%" PRIx64 ".%" PRIx64
         ":roles=%s:member_role=%u:width=%u:chunk_size=%" PRIx64 ":size=%" PRIx64
         ":account=%s",
-        META_FORMAT_VERSION, (unsigned int)state, c.epoch, c.sync_id,
-        c.sync_id_history[0], c.sync_id_history[1], c.sync_id_history[2],
-        c.sync_id_history[3], c.resync_owner, promised.counter,
-        promised.proposer, accepted.counter, accepted.proposer, roles.c_str(),
-        (unsigned int)identity.member_role, (unsigned int)identity.width,
-        identity.chunk_size, identity.size, account_text
+        META_FORMAT_VERSION, (unsigned int)state, c.epoch, c.revision,
+        c.sync_id, c.sync_id_history[0], c.sync_id_history[1],
+        c.sync_id_history[2], c.sync_id_history[3], c.resync_owner,
+        promised.counter, promised.proposer, accepted.counter,
+        accepted.proposer, roles.c_str(), (unsigned int)identity.member_role,
+        (unsigned int)identity.width, identity.chunk_size, identity.size,
+        account_text
     );
     if (n < 0 || static_cast<size_t>(n) >= sizeof(buf)) {
         RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
@@ -371,18 +373,20 @@ void Backend::meta_decode(
     std::string v = trim(value);
     int n = sscanf(
         v.c_str(),
-        "version=%u:state=%u:epoch=%" SCNx64 ":sync_id=%" SCNx64 ":h0=%" SCNx64
-        ":h1=%" SCNx64 ":h2=%" SCNx64 ":h3=%" SCNx64 ":resync_owner=%" SCNx64
-        ":promised=%" SCNx64 ".%" SCNx64 ":accepted=%" SCNx64 ".%" SCNx64
+        "version=%u:state=%u:epoch=%" SCNx64 ":revision=%" SCNx64
+        ":sync_id=%" SCNx64 ":h0=%" SCNx64 ":h1=%" SCNx64 ":h2=%" SCNx64
+        ":h3=%" SCNx64 ":resync_owner=%" SCNx64 ":promised=%" SCNx64 ".%" SCNx64
+        ":accepted=%" SCNx64 ".%" SCNx64
         ":roles=%256[0-9-]:member_role=%u:width=%u:chunk_size=%" SCNx64
         ":size=%" SCNx64 ":account=%36[0-9a-fA-F-]%n",
-        &version, &parsed_state, &c.epoch, &c.sync_id, &c.sync_id_history[0],
-        &c.sync_id_history[1], &c.sync_id_history[2], &c.sync_id_history[3],
-        &c.resync_owner, &(*promised).counter, &(*promised).proposer,
-        &(*accepted).counter, &(*accepted).proposer, roles, &member_role,
-        &width, &identity->chunk_size, &identity->size, account_text, &consumed
+        &version, &parsed_state, &c.epoch, &c.revision, &c.sync_id,
+        &c.sync_id_history[0], &c.sync_id_history[1], &c.sync_id_history[2],
+        &c.sync_id_history[3], &c.resync_owner, &(*promised).counter,
+        &(*promised).proposer, &(*accepted).counter, &(*accepted).proposer,
+        roles, &member_role, &width, &identity->chunk_size, &identity->size,
+        account_text, &consumed
     );
-    if (n != 19 ||
+    if (n != 20 ||
         rawstd_uuid_from_string(&identity->account, account_text) < 0 ||
         static_cast<size_t>(consumed) != v.size() ||
         version != META_FORMAT_VERSION ||

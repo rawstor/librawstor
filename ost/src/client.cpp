@@ -1095,7 +1095,8 @@ rawstd::DetachedTask Client::_allocate(
             client->_server.meta_cache(),
             [&](rawstor::Slot& slot) -> rawstd::Task<void> {
                 co_await slot.create(
-                    uuid, payload.chunk_offset, spec, role, account
+                    uuid, payload.chunk_offset, spec, role, account,
+                    payload.revision
                 );
             }
         );

@@ -1347,7 +1347,7 @@ Slot::resize(const RawstdUUID& id, uint64_t offset, uint64_t new_size) {
 
 rawstd::Task<void> Slot::create(
     const RawstdUUID& id, uint64_t offset, const RawstorObjectSpec& sp,
-    RawstorMemberRole member_role, const RawstdUUID& owner
+    RawstorMemberRole member_role, const RawstdUUID& owner, uint64_t revision
 ) {
     // Every object has an owner (docs/accounts.md).
     if (rawstd_uuid_is_nil(&owner)) {
@@ -1365,7 +1365,7 @@ rawstd::Task<void> Slot::create(
         MetaCache::Write write(_meta_cache.get(), id, offset);
         co_await _with_retry(
             func_name, trace_event, &Backend::create, new_idempotency_key(), id,
-            offset, sp, member_role, owner
+            offset, sp, member_role, owner, revision
         );
         _finish(t_call);
     } catch (...) {
@@ -1996,8 +1996,10 @@ rawstd::Task<std::vector<RawstorObjectMeta>> Slot::meta(
     }
 }
 
-rawstd::Task<std::vector<rawstd::URI>>
-Slot::resolve_targets(const RawstdUUID& id, const RawstdUUID& version_id) {
+rawstd::Task<std::vector<rawstd::URI>> Slot::resolve_targets(
+    const RawstdUUID& id, const RawstdUUID& version_id, uint64_t offset,
+    uint64_t revision
+) {
     const char* func_name = __FUNCTION__;
     rawstd::TraceEvent trace_event =
         RAWSTD_TRACE_EVENT('c', "%s()\n", func_name);
@@ -2005,7 +2007,8 @@ Slot::resolve_targets(const RawstdUUID& id, const RawstdUUID& version_id) {
 
     try {
         std::vector<rawstd::URI> result = co_await _with_retry(
-            func_name, trace_event, &Backend::resolve_targets, id, version_id
+            func_name, trace_event, &Backend::resolve_targets, id, version_id,
+            offset, revision
         );
         _finish(t_call);
         co_return result;

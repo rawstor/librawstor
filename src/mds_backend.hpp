@@ -29,12 +29,17 @@ struct WireSlot {
 };
 
 struct WireLayout {
+    struct Chunk {
+        uint64_t revision = 0;
+        std::vector<WireSlot> slots;
+    };
+
     RawstdUUID id;
     uint64_t logical_size;
     uint64_t chunk_size;
     RawstorFrameObjPolicy policy;
     uint64_t revision;
-    std::vector<std::vector<WireSlot>> chunks;
+    std::vector<Chunk> chunks;
 };
 
 /*
@@ -76,8 +81,10 @@ private:
         const RawstorFrameObjPolicy& policy, const RawstdUUID& owner
     );
 
-    rawstd::Task<WireLayout>
-    _resolve(const RawstdUUID& id, const RawstdUUID& version_id);
+    rawstd::Task<WireLayout> _resolve(
+        const RawstdUUID& id, const RawstdUUID& version_id, uint64_t offset = 0,
+        uint64_t revision = 0
+    );
 
     rawstd::Task<WireResized> _obj_resize(
         const RawstdUUID& idempotency_key, const RawstdUUID& id,
@@ -178,7 +185,8 @@ public:
     rawstd::Task<void> create(
         const RawstdUUID& idempotency_key, const RawstdUUID& id,
         uint64_t offset, const RawstorObjectSpec& sp,
-        RawstorMemberRole member_role, const RawstdUUID& owner
+        RawstorMemberRole member_role, const RawstdUUID& owner,
+        uint64_t revision = 0
     ) override;
 
     // Unregisters and destroys the whole object (docs/mds.md, deletion
@@ -279,7 +287,8 @@ public:
     // chunk's own member URIs, each one "<ost>/<id>/<offset>[/<version_id>]"
     // (chunk_slot_target() in mds_backend.cpp).
     rawstd::Task<std::vector<rawstd::URI>> resolve_targets(
-        const RawstdUUID& id, const RawstdUUID& version_id = {}
+        const RawstdUUID& id, const RawstdUUID& version_id = {},
+        uint64_t offset = 0, uint64_t revision = 0
     ) override;
 
     rawstd::Task<void> close() override;

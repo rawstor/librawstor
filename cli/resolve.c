@@ -244,6 +244,7 @@ static int resolve_chunk(
     /* The winners in-sync, every other mirror excluded until its resync. */
     struct RawstorObjectConfig new_config;
     memset(&new_config, 0, sizeof(new_config));
+    new_config.revision = metas[winners[0]].config.revision;
     new_config.epoch = max_epoch + 1;
     new_config.sync_id = random_sync_id();
     memcpy(new_config.sync_id_history, history, sizeof(history));

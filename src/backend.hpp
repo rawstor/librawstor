@@ -189,7 +189,8 @@ public:
     virtual rawstd::Task<void> create(
         const RawstdUUID& idempotency_key, const RawstdUUID& id,
         uint64_t offset, const RawstorObjectSpec& sp,
-        RawstorMemberRole member_role, const RawstdUUID& owner
+        RawstorMemberRole member_role, const RawstdUUID& owner,
+        uint64_t revision = 0
     ) = 0;
 
     // Removes the live version of `id`/`offset`. A version
@@ -250,8 +251,10 @@ public:
     // caller can open the object's members directly instead of going
     // through this backend. Only a placement authority (mds::Backend) has
     // one to give; default: ENOTSUP.
-    virtual rawstd::Task<std::vector<rawstd::URI>>
-    resolve_targets(const RawstdUUID& id, const RawstdUUID& version_id = {});
+    virtual rawstd::Task<std::vector<rawstd::URI>> resolve_targets(
+        const RawstdUUID& id, const RawstdUUID& version_id = {},
+        uint64_t offset = 0, uint64_t revision = 0
+    );
 
     // The two requests of the chunk's configuration register
     // (docs/multiattach.md, "The register"), applied to this copy's record

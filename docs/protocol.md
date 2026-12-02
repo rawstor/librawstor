@@ -130,7 +130,7 @@ role), `0x01..0x1f` data (OST), `0x20..0x3f` metadata shared by OST and MDS,
 | `0x20` | `LIST_ACCOUNTS` | MDS | ListAccounts | Account rows |
 | `0x21` | `LIST_LOCATIONS` | MDS | ListLocations | Location rows |
 | `0x40` | `OBJ_CREATE` | MDS | ObjCreate | ObjCreated |
-| `0x41` | `RESOLVE` | MDS | Basic (`version_id`, nil = live) | ObjDescriptor + chunks |
+| `0x41` | `RESOLVE` | MDS | Basic (`version_id` or live `offset` and `val`) | ObjDescriptor + chunks |
 | `0x42` | `OBJ_RESIZE` | MDS | ObjOp (`val` = new size) | ObjResized |
 | `0x43` | `OBJ_REMOVE` | MDS | ObjOp | ObjDescriptor + chunks (the removed layout) |
 | `0x45` | `OBJ_COMMIT_VERSION` | MDS | ObjCommitVersion + members | ObjVersionCommitted |
@@ -389,14 +389,14 @@ client sends back the one the previous page returned and does not read it.
      +-------------------------------------------+
 ```
 
-### Config — 312 bytes
+### Config — 320 bytes
 
 The chunk's configuration (`RawstorObjectConfig`): its sync set, the
 writer running the resync of the syncing member and its run (`resync_owner`:
 the proposer in the high 48 bits, the number of the run in the low 16, 0 when
 none) and every member's role, `nroles` entries of `enum RawstorObjectMemberRole` (0
 unknown, 1 in-sync, 2 syncing, 3 excluded), the rest zero. Carried in
-SyncPropose and Meta; see [mirroring](mirroring.md#states-and-roles).
+SyncPropose and Meta. `revision` identifies the chunk layout and is zero for unversioned slots. See [mirroring](mirroring.md#states-and-roles).
 
 ```text
      +0         +1         +2         +3         +4         +5         +6         +7
@@ -412,11 +412,14 @@ SyncPropose and Meta; see [mirroring](mirroring.md#states-and-roles).
      +---------------------------------------------------------------------------------------+
  48  |                                 uint64_t resync_owner                                 |
      |                                                                                       |
+     +---------------------------------------------------------------------------------------+
+ 56  |                                   uint64_t revision                                   |
+     |                                                                                       |
      +----------+----------------------------------------------------------------------------+
- 56  |  nroles  |                              uint8_t roles[255]                            |
+ 64  |  nroles  |                              uint8_t roles[255]                            |
      |          |                                    ...                                     |
      +----------+----------------------------------------------------------------------------+
-312
+320
 ```
 
 ### Ballot — 16 bytes
@@ -466,15 +469,15 @@ allowing the final consistency state to reach storage.
  16  |                                 uint64_t chunk_offset                                 |
      |                                                                                       |
      +---------------------------------------------------------------------------------------+
- 24  Config (312 bytes)
+ 24  Config (320 bytes)
      +----------+----------+----------+
-336  |  flags   | member_  |  state   |
+344  |  flags   | member_  |  state   |
      |          |  index   |          |
      +----------+----------+----------+
-339
+347
 ```
 
-### SyncPropose — 369 bytes
+### SyncPropose — 377 bytes
 
 The two requests of a chunk's configuration register
 ([multi-attach](multiattach.md#the-register-caspaxos),
@@ -500,15 +503,17 @@ support). `member_index` is the copy's position among the chunk's members, which
      +---------------------------------------------------------------------------------------+
  24  Ballot ballot (16 bytes)
  40  Ballot next (16 bytes)
- 56  Config (312 bytes)
+ 56  Config (320 bytes)
      +----------+
-368  | member_  |
+376  | member_  |
      |  index   |
      +----------+
-369
+377
 ```
 
-### Allocate — 60 bytes
+### Allocate — 68 bytes
+
+`revision` initializes the slot metadata with its MDS layout revision. Zero selects an unversioned layout.
 
 Creates one copy of one chunk. `account_id` is the account that owns the
 object (nil for none), recorded in the copy's metadata. `chunk_shift` is `log2(chunk_size)`, 0 for an
@@ -538,11 +543,14 @@ chunk's placement identity, stored with it.
      +---------------------------------------------------------------------------------------+
  48  |                                 uint64_t stripe_width                                 |
      |                                                                                       |
+     +---------------------------------------------------------------------------------------+
+ 56  |                                   uint64_t revision                                   |
+     |                                                                                       |
      +----------+----------+----------+----------+-------------------------------------------+
- 56  |  chunk_  | failure_ |  width   | member_  |
+ 64  |  chunk_  | failure_ |  width   | member_  |
      |  shift   |  domain  |          |   role   |
      +----------+----------+----------+----------+
-60
+ 68
 ```
 
 ## Response payloads
@@ -639,13 +647,13 @@ null-terminated. An OST answers `-ENOSYS`.
      +---------------------+
 ```
 
-### Meta — 376 bytes
+### Meta — 384 bytes
 
 Everything about one stored copy: the account that owns its object
 (`account_id`), its size, its placement identity, its own
 state (`CLEAN`, `DIRTY`, `LOST`), how many sessions have it open for
 writing right now (`writers`), and the chunk's configuration as last set on
-it (a [Config](#config--312-bytes), at offset 32), and the copy's
+it (a [Config](#config--320-bytes), at offset 32), and the copy's
 replica of the register's ballots: the highest it promised and the one
 its Config was accepted under. OST reports the record of its one backend Slot.
 `width` is the non-zero number of data members; witness members are excluded
@@ -668,13 +676,13 @@ is reserved for an unknown role in an unavailable member's local placeholder.
  24  |  state   |  chunk_  |  width   | member_  |              uint32_t writers             |
      |          |  shift   |          |   role   |                                           |
      +----------+----------+----------+----------+-------------------------------------------+
- 32  Config (312 bytes)
-344  Ballot promised (16 bytes)
-360  Ballot accepted (16 bytes)
-376
+ 32  Config (320 bytes)
+352  Ballot promised (16 bytes)
+368  Ballot accepted (16 bytes)
+384
 ```
 
-### SyncReply — 377 bytes
+### SyncReply — 385 bytes
 
 The C API writes the member's record into `RawstorObjectMeta* meta` and
 reports acceptance through the callback's `ssize_t result`: 1 for acceptance,
@@ -684,16 +692,16 @@ nonnegative results. Internally, register methods return `bool` and fill a
 
 `SYNC_PREPARE`/`SYNC_ACCEPT`'s reply, sent whether the member promised or
 accepted (`ok` = 1) or refused (`ok` = 0): its whole record, a
-[Meta](#meta--376-bytes), follows at offset 1, so a refused proposer sees
+[Meta](#meta--384-bytes), follows at offset 1, so a refused proposer sees
 the actual value.
 
 ```text
      +0         +1         +2         +3         +4         +5         +6         +7
      +----------+----------------------------------------------------------------------------+
-  0  |    ok    |                              Meta (376 bytes)                              |
+  0  |    ok    |                              Meta (384 bytes)                              |
      |          |                                                                            |
      +----------+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~+
-377
+385
 ```
 
 ### RawstorLocationInfo — 16 bytes
@@ -840,8 +848,8 @@ from, so a retried resize still knows which chunks it has to create, and the
 ### ObjDescriptor — 56 bytes, then the chunk layout
 
 `RESOLVE`'s reply (and `OBJ_REMOVE`'s: the layout the object had): the
-descriptor, then `nchunks` chunk entries, each a
-`uint8_t width` followed by `width` slots. A slot is 19 bytes followed by
+descriptor, then `nchunks` chunk entries, each a 9-byte header followed by
+`width` slots. A slot is 19 bytes followed by
 `location_len` bytes of its OST's location URI (e.g. `ost://host:7777`, not
 null-terminated); `location_len` is 0 when the topology no longer lists that
 OST.
@@ -877,15 +885,27 @@ placed even DATA width has one additional witness; its slot index equals the
 policy width, after all DATA slots. The chunk entry width counts every slot,
 including that witness. Version layouts contain DATA members only.
 
-Each chunk entry:
+The chunk entry layout is shown below. A zero `revision` means the
+layout has no revision, as with snapshot layouts and scan-order recovery layouts.
 
 ```text
      +0         +1         +2         +3         +4         +5         +6         +7
+     +---------------------------------------------------------------------------------------+
+  0  |                                   uint64_t revision                                   |
+     |                                                                                       |
      +----------+----------------------------------------------------------------------------+
-  0  |  width   |                               width slots...                               |
+  8  |  width   |                               width slots...                               |
      |          |                                                                            |
      +----------+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~+
 ```
+
+`RESOLVE` uses Basic payload. With `val = 0`, set `offset = 0` and use
+`version_id` to select a snapshot or nil for the live layout. With nonzero
+`val`, set `version_id` to nil, `offset` to the live chunk's aligned byte
+offset and `val` to its layout revision. The response descriptor identifies
+the object and reports `nchunks = 1`. Its single entry describes the
+requested chunk. An unknown chunk returns `-ENOENT` and a revision mismatch
+returns `-ESTALE`.
 
 Each slot:
 

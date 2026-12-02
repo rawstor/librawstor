@@ -83,7 +83,8 @@ bool member_has_config(
     const RawstorObjectMeta& member, const RawstorObjectConfig& config,
     size_t members
 ) noexcept {
-    return member.config.sync_id == config.sync_id &&
+    return member.config.revision == config.revision &&
+           member.config.sync_id == config.sync_id &&
            member.config.epoch == config.epoch &&
            member.config.resync_owner == config.resync_owner &&
            member.config.nroles == config.nroles &&
@@ -687,6 +688,7 @@ public:
     configuration_locked(bool bump = false, bool joining = false) const {
         RawstorObjectConfig config{};
         _fill_roles(config);
+        config.revision = _config.revision;
         config.epoch = _config.epoch;
         config.sync_id = _config.sync_id;
         memcpy(
@@ -1258,7 +1260,7 @@ rawstd::Task<void> recreate_missing(
             co_await slot->create(
                 id, offset, sp,
                 data ? RAWSTOR_MEMBER_DATA : RAWSTOR_MEMBER_WITNESS,
-                survivor_owner
+                survivor_owner, survivor->config.revision
             );
             meta = co_await open_member(
                 *slot, id, offset, flags, version_id, data
@@ -2103,6 +2105,7 @@ void Chunk::_reconcile_sync_set() {
         records.push_back(member.meta.config);
     }
     RawstorObjectConfig config{};
+    config.revision = current->revision;
     config.epoch = epoch;
     config.sync_id = sync_id;
     memcpy(
@@ -4100,6 +4103,11 @@ rawstd::DetachedTask Chunk::_probe_tick() {
     const bool data_io = !_members[idx].witness;
     const RawstorObjectSpec spec = _spec;
     const RawstdUUID owner = _owner;
+    uint64_t revision;
+    {
+        std::lock_guard<std::mutex> guard(_control->mutex());
+        revision = _control->configuration_locked().revision;
+    }
     // The replacement serves the session of the Slot it replaces.
     const RawstdUUID session =
         _members[idx].slot ? _members[idx].slot->session_id() : RawstdUUID{};
@@ -4134,7 +4142,8 @@ rawstd::DetachedTask Chunk::_probe_tick() {
             }
             co_await slot->create(
                 id, offset, spec,
-                data_io ? RAWSTOR_MEMBER_DATA : RAWSTOR_MEMBER_WITNESS, owner
+                data_io ? RAWSTOR_MEMBER_DATA : RAWSTOR_MEMBER_WITNESS, owner,
+                revision
             );
             meta = co_await open_member(
                 *slot, id, offset, 0, RawstdUUID{}, data_io, session

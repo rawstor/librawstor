@@ -194,8 +194,10 @@ struct RawstorObjectBallot {
  * @see RawstorObjectMeta
  */
 struct RawstorObjectConfig {
-    uint64_t epoch;   /**< Bumped on every mirror-set health change. */
-    uint64_t sync_id; /**< Id of the sync set this copy belongs to. */
+    uint64_t revision; /**< Revision of this chunk's MDS slot layout, 0 if
+                             unversioned. */
+    uint64_t epoch;    /**< Bumped on every mirror-set health change. */
+    uint64_t sync_id;  /**< Id of the sync set this copy belongs to. */
     /** Ancestor sync ids, newest first; 0 marks unused entries. */
     uint64_t sync_id_history[RAWSTOR_OBJECT_SYNC_ID_HISTORY];
     /** Writer running the resync of the syncing member, 0 when none. */
@@ -852,6 +854,17 @@ int rawstor_target_chunks(
 int rawstor_target_slots(
     RawIOQueue* queue, const char* target, RawstorStringList** slots,
     int (*cb)(ssize_t result, void* data), void* data
+) RAWSTOR_NOEXCEPT;
+
+/**
+ * Resolve a live mds:// chunk target at its recorded map revision.
+ * A nonzero revision selects exactly one ordered slot list. A stale
+ * revision returns -ESTALE. Zero selects ordinary rawstor_target_slots().
+ * Map revisions belong to the live layout; version_id identifies a snapshot.
+ */
+int rawstor_target_slots_at_version(
+    RawIOQueue* queue, const char* target, uint64_t revision,
+    RawstorStringList** slots, int (*cb)(ssize_t result, void* data), void* data
 ) RAWSTOR_NOEXCEPT;
 
 /**

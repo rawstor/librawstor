@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- MDS chunk layout revisions are persisted in slot metadata and available through versioned `RESOLVE`.
+
+### Changed
+
+- Wire payloads, slot metadata and the MDS database use new formats for chunk layout revisions.
+
 ## [0.3.7] - 2026-11-27
 
 ### Added

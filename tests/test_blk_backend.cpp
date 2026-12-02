@@ -434,6 +434,7 @@ TEST(BlkBackendTest, meta_encode_decode_round_trip) {
     c.sync_id_history[2] = 2;
     c.sync_id_history[3] = 3;
     c.resync_owner = 0x77;
+    c.revision = 0x123456789abcdef0ull;
     c.nroles = 3;
     c.roles[0] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
     c.roles[1] = RAWSTOR_OBJECT_MEMBER_SYNCING;
@@ -468,6 +469,7 @@ TEST(BlkBackendTest, meta_encode_decode_round_trip) {
         EXPECT_EQ(d.sync_id_history[i], c.sync_id_history[i]);
     }
     EXPECT_EQ(d.resync_owner, 0x77u);
+    EXPECT_EQ(d.revision, c.revision);
     EXPECT_EQ(decoded_promised.counter, 0x12u);
     EXPECT_EQ(decoded_promised.proposer, 0x34u);
     EXPECT_EQ(decoded_accepted.counter, 0x56u);
@@ -577,10 +579,13 @@ TEST(BlkBackendTest, meta_decode_rejects_invalid_width) {
         RawstorObjectBallot accepted{};
         rawstor::blk::Backend::ChunkIdentity identity;
         std::string encoded =
-            "version=1:state=1:epoch=0:sync_id=0:h0=0:h1=0:h2=0:h3=0:"
+            "version=1:state=1:epoch=0:revision=0:sync_id=0:h0=0:h1=0:h2=0:"
+            "h3=0:"
             "resync_owner=0:promised=0.0:accepted=0.0:roles=-:member_role=1:"
             "width=" +
-            std::to_string(width) + ":chunk_size=0:size=1000";
+            std::to_string(width) +
+            ":chunk_size=0:size=1000:account=00000000-0000-0000-0000-"
+            "000000000000";
         try {
             MetadataBackend::meta_decode(
                 encoded, &state, &config, &promised, &accepted, &identity
@@ -625,9 +630,11 @@ TEST(BlkBackendTest, meta_decode_rejects_wrong_version) {
     rawstor::blk::Backend::ChunkIdentity identity;
     EXPECT_THROW(
         MetadataBackend::meta_decode(
-            "version=999:state=0:epoch=0:sync_id=0:h0=0:h1=0:h2=0:h3=0:"
+            "version=999:state=0:epoch=0:revision=0:sync_id=0:h0=0:h1=0:h2="
+            "0:h3=0:"
             "resync_owner=0:promised=0.0:accepted=0.0:roles=-:member_role=1:"
-            "width=1:chunk_size=0:size=0",
+            "width=1:chunk_size=0:size=0:account=00000000-0000-0000-0000-"
+            "000000000000",
             &state, &config, &promised, &accepted, &identity
         ),
         std::system_error

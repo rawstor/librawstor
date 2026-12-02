@@ -102,8 +102,10 @@ encode_object_layout(const Topology& topology, const ObjectLayout& layout) {
     std::vector<unsigned char> data(sizeof(descriptor));
     memcpy(data.data(), &descriptor, sizeof(descriptor));
 
-    for (const std::vector<PlacementSlot>& slots : layout.chunks) {
+    for (const auto& chunk : layout.chunks) {
+        const auto& slots = chunk.slots;
         RawstorFrameObjChunkEntry entry{
+            .revision = chunk.revision,
             .width = static_cast<uint8_t>(slots.size()),
         };
         size_t off = data.size();
@@ -441,7 +443,8 @@ rawstd::Task<void> Client::_dispatch(
                 RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
             }
             store.create_witness(
-                owner, uuid_of(payload.object_id), payload.chunk_offset, spec
+                owner, uuid_of(payload.object_id), payload.chunk_offset, spec,
+                payload.revision
             );
         } catch (const std::system_error& e) {
             res = -e.code().value();
@@ -627,7 +630,8 @@ rawstd::Task<void> Client::_dispatch(
                 uuid_of(payload.object_id), {}
             );
             ObjectLayout layout = store.open(
-                uuid_of(payload.object_id), uuid_of(payload.version_id)
+                uuid_of(payload.object_id), uuid_of(payload.version_id),
+                payload.offset, payload.val
             );
             data = encode_object_layout(*store.topology(), layout);
         } catch (const std::system_error& e) {
