@@ -730,7 +730,7 @@ struct RawstorFrameObjCreate {
 
 /* OBJ_CREATE response payload. */
 struct RawstorFrameObjCreatedPayload {
-    uint64_t map_version;
+    uint64_t revision;
 } RAWSTOR_PACKED;
 
 /*
@@ -758,9 +758,9 @@ struct RawstorFrameObjOp {
  * chunks it adds are created for.
  */
 struct RawstorFrameObjResizedPayload {
-    uint64_t map_version;
-    uint32_t old_nchunks;
+    uint64_t revision;
     uint8_t account_id[16];
+    uint32_t old_nchunks;
 } RAWSTOR_PACKED;
 
 /* OBJ_TRANSFER response payload: the owner of the object now. */
@@ -778,7 +778,7 @@ struct RawstorFrameObjTransferredPayload {
 struct RawstorFrameObjDescriptorPayload {
     uint8_t id[16];
     uint64_t logical_size;
-    uint64_t map_version;
+    uint64_t revision;
     struct RawstorFrameObjPolicy policy;
     uint8_t chunk_shift; /* log2(chunk_size), see OBJ_CREATE's */
     uint32_t nchunks;
@@ -832,7 +832,7 @@ struct RawstorFrameObjVersionMemberPayload {
 
 /* OBJ_COMMIT_VERSION response payload. */
 struct RawstorFrameObjVersionCommittedPayload {
-    uint64_t map_version;
+    uint64_t revision;
 } RAWSTOR_PACKED;
 
 /* Conversions copy between wire records and native structures. Fallible

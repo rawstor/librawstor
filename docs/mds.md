@@ -17,7 +17,7 @@ numbers its stages separately.
 | Topology in the database, entered by OST registration (`OST_REGISTER`), heartbeat lease | 1 | ✅ | `mds/src/store.cpp`, `ost/src/registrar.cpp`, [OST registration](#ost-registration) |
 | Idempotent mutations (`idempotency_key`, `applied_mutations`, 1-day expiry) | 1 | ✅ | `mds/src/store.cpp` |
 | Grow-only resize | 1 | ✅ | `mds/src/store.cpp` (shrink refused) |
-| `map_version` per object: the version of its map, not a fence | 1 | ✅ | stored and returned by `OBJ_*`; [map_version](#map_version) |
+| `revision` per object: the version of its map, not a fence | 1 | ✅ | stored and returned by `OBJ_*`; [revision](#revision) |
 | `updatePlacement` / migration / rebalance | 1 | ❌ | [Migration design](migration.md) |
 | One connection per (OST, object) serving all its chunks | 1 | 🟡 | one connection pool per chunk slot (`SET_OBJECT` with the chunk offset) |
 | `--reconstruct`: rebuild the live map from `LIST` + `META` | 1 | ✅ | `mds/src/main.cpp` |
@@ -190,7 +190,7 @@ in four places and spent on one addition:
 | Hand-rolled packed structs, count prefixes, `format_version` | Keep | codebase idiom, no new dependency |
 | Chunk identity rides `RawstorFrameBasicPayload` unchanged | Keep | see *Chunk identity* |
 | Opaque stable `ost_id` (UUID), resolved via topology | Keep | required for HRW stability |
-| epoch-fence (client cache vs per-chunk hard gate) | **Dropped** | the chunk's register epoch is the hard gate ([Migration](migration.md)); `map_version` per object is only the version of the map, see [map_version](#map_version) |
+| epoch-fence (client cache vs per-chunk hard gate) | **Dropped** | the chunk's register epoch is the hard gate ([Migration](migration.md)); `revision` per object is only the version of the map, see [revision](#revision) |
 | Shard by `id`; primary + replicated log per shard; reads from any replica | **Replaced in v1: single MDS instance** | witness availability does not require MDS replication (a dead witness = one lost vote); the map is rebuildable by scan; replication is v2, the epoch/CAS model below is compatible with primary+log |
 
 ## Chunk identity
@@ -298,7 +298,7 @@ object_descriptor {
     placement_seed
   },
   project_id, created_at,
-  map_version                              // monotonic, ++ on any map/descriptor
+  revision                              // monotonic, ++ on any map/descriptor
                                          // change (incl. version, resize)
 }
 
@@ -339,7 +339,7 @@ classDiagram
       id
       logical_size
       chunk_size
-      map_version
+      revision
     }
     class policy {
       redundancy: mirror R | ec k+m
@@ -394,8 +394,8 @@ which is what *Reconstruct / DR* waits for.
 
 | Method | When | Hot? |
 |--------|------|------|
-| `createObject(size, chunk_size, policy) -> {id, map_version}` | once | no |
-| `openObject(id) -> {descriptor, map_version, chunk_map}` | at open | **only hot read**, client-cached |
+| `createObject(size, chunk_size, policy) -> {id, revision}` | once | no |
+| `openObject(id) -> {descriptor, revision, chunk_map}` | at open | **only hot read**, client-cached |
 | `resizeObject(id, new_size)` | grow (v1: grow-only) | no |
 | `version(id, version_id)` | version -- `version_id` is client-generated, like `id` itself | no |
 | `updatePlacement(id, index, slots)` | rebalance/recovery | rare |
@@ -659,9 +659,9 @@ sequenceDiagram
     B-->>C: res
 ```
 
-## map_version
+## revision
 
-One counter per object: the version of its map (`object.map_version`). The MDS
+One counter per object: the version of its map (`object.revision`). The MDS
 increments it on every change of the map or the descriptor (resize, a version
 committed, a change of members) and returns it in the answer of every `OBJ_*`
 request.
@@ -673,14 +673,14 @@ request.
   `-ESTALE` and reads the register to adopt the current configuration.
 
 **Planned reconfiguration.** Each managed chunk's configuration will retain
-the object `map_version` at which the MDS recorded its ordered slot layout.
+the object `revision` at which the MDS recorded its ordered slot layout.
 The MDS assigns layout revisions from the existing object counter. A health
 change such as excluding an unreachable OST advances the chunk epoch while
 preserving this reference. In a referenced layout, each dense index selects
 one slot target.
 
 Ordinary `RESOLVE` supplies the published map for open. A writer that needs
-another revision asks for the object, chunk and exact `map_version`. Begin
+another revision asks for the object, chunk and exact `revision`. Begin
 persists the transition and final layouts before returning. Finalize publishes
 the final map, and recording the decided settle retires the old and transition
 layouts for that chunk. A request for a retired layout returns `-ESTALE`.
@@ -714,7 +714,7 @@ create_version(id, version_id):
   OST*:   FREEZE -> new writes wait, admitted ones drain, the member is flushed, then it answers
   OST*:   each IN-SYNC member -> backend CoW (zfs snapshot zvol@s<version_id> / lvcreate -s)
   MDS:    OBJ_COMMIT_VERSION -> record versions[version_id] { members = the IN-SYNC set },
-                             map_version++ -- rejects a version_id already registered (EEXIST,
+                             revision++ -- rejects a version_id already registered (EEXIST,
                              the versions table's own primary key) or nil (EINVAL, reserved
                              for the live version)
   client: THAW every member                               (writes resume; ESTALE = lease ran
@@ -738,7 +738,7 @@ sequenceDiagram
     C->>A: CREATE_VERSION(version_id): native CoW
     C->>B: CREATE_VERSION(version_id): native CoW
     C->>M: OBJ_COMMIT_VERSION(id, version_id, members = {a, b})
-    M-->>C: map_version++
+    M-->>C: revision++
     C->>A: THAW(version_id)
     C->>B: THAW(version_id)
     Note over C,M: later: SET_OBJECT(id, version_id) reads that version
@@ -1106,7 +1106,7 @@ One `rawstor-mds` process, no replication in v1. Justification: the map is
 rebuildable by scan; witness loss costs one vote (availability), not
 correctness; and a witness for the *data* quorum does not itself need to be
 replicated. Replication (primary + log shipping, reads from any replica with
-the `map_version` of an answer telling a client its map is lagging) is reserved for v2 — the
+the `revision` of an answer telling a client its map is lagging) is reserved for v2 — the
 epoch/CAS data model here is already compatible with it.
 
 Within that one process, `-w/--workers N` (default 4) worker threads each
@@ -1240,14 +1240,14 @@ witness shares the UUID. Native ost:// access lists the witness records. No data
 I/O or CoW operation is issued to a witness.
 
 Wire changes are negotiated by `HANDSHAKE` feature bits; a protocol version
-is not planned. An I/O `map_version` fence is not planned either: a member
+is not planned. An I/O `revision` fence is not planned either: a member
 change is fenced by the register epoch instead ([Migration](migration.md)).
 Interprocess mirror coordination is [multi-attach](multiattach.md).
 
 ## Implementation stages
 
 1. **Chunking**: `CMD_OBJ_CREATE/OPEN/RESIZE/REMOVE`, HRW placement + the topology the OSTs register in,
-   explicit map in MDS (SQLite), client-side routing, `map_version`,
+   explicit map in MDS (SQLite), client-side routing, `revision`,
    `LIST` + per-object `META` reconstruct scan.
 2. **Versions**: `CMD_OBJ_COMMIT_VERSION/REMOVE_VERSION/LIST_VERSIONS`, client-generated UUID
    `version`/`version_id` in chunk identity, member-set registry, deletion,
