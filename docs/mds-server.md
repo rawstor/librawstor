@@ -15,6 +15,9 @@ domain and its weight, and keeps registering every heartbeat interval (see
 [OST registration](mds.md#ost-registration)). New chunks are placed only on the
 OSTs that have registered within the last three intervals.
 
+See the [MDS database schema](mds-database.md) for the SQLite tables, keys,
+and schema version accepted at startup.
+
 ## Usage
 
 `rawstor-mds [options] -b ADDR -d URI`

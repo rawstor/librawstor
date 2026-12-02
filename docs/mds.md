@@ -243,6 +243,9 @@ addresses it -- comma-separated, same as any plain mirrored target --
 rather than a naming-scheme component; `-` is LVM's own separator since
 its naming forbids `:`.)
 
+For the physical SQLite tables and constraints, see the
+[MDS database schema](mds-database.md).
+
 ### `chunk_meta` — one schema, two layers
 
 Mirroring (implemented) already stores a per-copy consistency tuple on every
@@ -302,7 +305,7 @@ object_descriptor {
                                          // change (incl. version, resize)
 }
 
-chunk_map[logical_index] = {
+chunk_layout[logical_index] = {
   slots: [ {slot_index, ost_id} * width ] // who holds each copy/shard
   // physical existence ("materialized") is an OST fact, not tracked strictly
 }
@@ -320,7 +323,7 @@ witness[id, chunk_offset] = {
 }
 ```
 
-The same model as a diagram: one descriptor per object, a `chunk_map`
+The same model as a diagram: one descriptor per object, a `chunk_layout`
 entry per chunk with `width` slots, each slot naming one OST from the
 topology; a version records which slots hold it.
 
@@ -328,8 +331,8 @@ topology; a version records which slots hold it.
 classDiagram
     direction TB
     object_descriptor "1" *-- "1" policy
-    object_descriptor "1" *-- "nchunks" chunk_map : logical_index
-    chunk_map "1" *-- "width" slot
+    object_descriptor "1" *-- "nchunks" chunk_layout : logical_index
+    chunk_layout "1" *-- "width" slot
     object_descriptor "1" *-- "*" version : version_id
     version "1" o-- "*" slot : members
     object_descriptor "1" *-- "0..*" witness
@@ -347,7 +350,7 @@ classDiagram
       stripe_width
       placement_seed
     }
-    class chunk_map {
+    class chunk_layout {
       <<one per chunk>>
       logical_index
     }
@@ -376,7 +379,7 @@ classDiagram
 
 Two classes of state, by recoverability:
 
-- `object_descriptor` / `chunk_map` / `versions` — an **index**; DR = rebuild
+- `object_descriptor` / `chunk_layout` / `versions` — an **index**; DR = rebuild
   by OST scan (below).
 - `witness` records (SQLite `witnesses` table) — **not** rebuildable by scan (they *are* the extra vote).
   Losing them degrades availability (auto-start requires a data majority
@@ -395,7 +398,7 @@ which is what *Reconstruct / DR* waits for.
 | Method | When | Hot? |
 |--------|------|------|
 | `createObject(size, chunk_size, policy) -> {id, revision}` | once | no |
-| `openObject(id) -> {descriptor, revision, chunk_map}` | at open | **only hot read**, client-cached |
+| `openObject(id) -> {descriptor, revision, chunk_layout}` | at open | **only hot read**, client-cached |
 | `resizeObject(id, new_size)` | grow (v1: grow-only) | no |
 | `version(id, version_id)` | version -- `version_id` is client-generated, like `id` itself | no |
 | `updatePlacement(id, index, slots)` | rebalance/recovery | rare |
@@ -1139,7 +1142,7 @@ rebuild the layout:
   wait a lease (three heartbeat intervals) for the OSTs to register
   for each OST registered: LIST -> physical ids, then per id: META -> chunk_meta
   drop member_role = WITNESS records (metadata-only, not slots)
-  group by (id, version): nil version -> live chunk_map,
+  group by (id, version): nil version -> live chunk_layout,
                                  version = version_id -> version view
   within each group: order by logical_index
   -> reassembled layouts (+ version views)
@@ -1155,7 +1158,7 @@ flowchart TB
     Scan --> W{"member_role<br/>= WITNESS?"}
     W -- yes --> Drop["dropped: metadata only, not a slot"]
     W -- no --> G["group by (id, version)"]
-    G -- "nil version" --> Live["live chunk_map<br/>ordered by logical_index"]
+    G -- "nil version" --> Live["live chunk_layout<br/>ordered by logical_index"]
     G -- "version_id" --> Version["version view"]
     Live --> DB[("rebuilt MDS index")]
     Version --> DB

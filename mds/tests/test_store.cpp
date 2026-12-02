@@ -156,6 +156,33 @@ TEST_F(ObjectStoreTest, an_sqlite_connection_string_opens_the_file) {
     EXPECT_TRUE(std::filesystem::exists(path));
 }
 
+TEST_F(ObjectStoreTest, rejects_legacy_chunk_map_schema) {
+    std::string path = (dir.path() / "mds.db").string();
+    sqlite3* db = nullptr;
+    int rc = sqlite3_open(path.c_str(), &db);
+    std::unique_ptr<sqlite3, decltype(&sqlite3_close)> connection(
+        db, sqlite3_close
+    );
+    ASSERT_EQ(rc, SQLITE_OK);
+    ASSERT_EQ(
+        sqlite3_exec(
+            db,
+            "CREATE TABLE objects(id BLOB PRIMARY KEY);"
+            "CREATE TABLE chunk_map(id BLOB NOT NULL);"
+            "PRAGMA user_version=1;",
+            nullptr, nullptr, nullptr
+        ),
+        SQLITE_OK
+    );
+    EXPECT_EQ(errno_of([&] { ObjectStore store(dir.db_uri()); }), EPROTO);
+
+    ASSERT_EQ(
+        sqlite3_exec(db, "PRAGMA user_version=2;", nullptr, nullptr, nullptr),
+        SQLITE_OK
+    );
+    EXPECT_EQ(errno_of([&] { ObjectStore store(dir.db_uri()); }), EPROTO);
+}
+
 TEST_F(ObjectStoreTest, a_connection_string_it_does_not_take_is_refused) {
     std::string path = (dir.path() / "mds.db").string();
     const std::vector<std::string> uris = {
