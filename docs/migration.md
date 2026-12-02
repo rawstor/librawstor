@@ -14,7 +14,7 @@ document's own numbering (see [Implementation stages](#implementation-stages));
 | List the objects with a slot or a version member on one location | 0 | ✅ | `LIST` of an MDS limited by a location URI: `mds/src/store.cpp`, `rawstor object list --held-by`, `rawstor_location_list_held()`, pyrawstor `Location.objects(ost_id=)`; [MDS side](#mds-side) |
 | `plan_seq`/`plan_gen` in the value; `RELEASE` bounded by `plan_seq`; a leftover never adopted | 1 | ❌ | [Idempotency](#idempotency) |
 | A one-member chunk keeps a register; epoch 0 refused once recorded | 1 | ✅ | [One copy](#a-one-copy-chunk); `src/target.cpp` (`initialize_members()`), `src/slot.cpp` (`Admission::admit()`) |
-| Positional membership in the register: `map_version`, `member_role`, voter | 1 | ❌ | [Members in the value](#members-in-the-register-value) |
+| Positional membership in the register: `revision`, `member_role`, voter | 1 | ❌ | [Members in the value](#members-in-the-register-value) |
 | Quorum over voters; joint decision for a change of voters | 1 | ❌ | [The change](#the-change-as-register-decisions) |
 | A running writer follows a member change (`-ESTALE`, refresh `RESOLVE`) | 1 | ❌ | [Following a change](#how-a-writer-follows-a-change) |
 | Placement of added slots next to kept ones | 2 | ❌ | [MDS side](#mds-side) |
@@ -101,7 +101,7 @@ like a live one, except that it is not asked and not released
 once no chunk refers to it, removing it from the topology is accepted. The
 migration sequence with a `fence` watermark and a *decommissioned* mark is not
 used: a member change is fenced by the register epoch of the chunk, and
-`map_version` is not a fence ([MDS design](mds.md#map_version)).
+`revision` is not a fence ([MDS design](mds.md#revision)).
 
 ## Members in the register value
 
@@ -115,7 +115,7 @@ For an MDS-managed chunk the value records the following fields:
 
 | Field | Meaning |
 |---|---|
-| `map_version` | Revision of this chunk's ordered slot map, drawn from the existing per-object MDS counter. The pair (revision, index) selects a target within this chunk. |
+| `revision` | Revision of this chunk's ordered slot map, drawn from the existing per-object MDS counter. The pair (revision, index) selects a target within this chunk. |
 | `members[i].member_role` | `DATA` or `WITNESS` for the target at index `i` in that revision. |
 | `members[i].voter` | Whether the member counts in the quorum denominator. |
 | `members[i].role` | Its synchronization state: in-sync, syncing or excluded. |
@@ -535,7 +535,7 @@ Stage 2 adds to the MDS database and protocol:
 ### Resolving slots during a change
 
 Ordinary `RESOLVE` returns the published map for bootstrap, with each chunk's
-layout revision. A request specifying the object, chunk and `map_version`
+layout revision. A request specifying the object, chunk and `revision`
 returns exactly one ordered list of slots for that revision. Both forms use
 the existing slot addresses and TLS peer information. The MDS allocates
 distinct revisions for the transition and final layouts from the object's
@@ -748,7 +748,7 @@ know what they break, and test stands know what to rebuild.
 | Wire: epoch 0 | Refused by a member with a recorded epoch | A writer that does not stamp its epoch: an old client | `reconfigure` refuses chunks without a register |
 | Wire: `RESOLVE` | A qualified request returns the ordered slots for one live chunk at its recorded map revision | Clients and MDS using different reply layouts | The same capability bit; the wire layout lands in stage 1, and stage 2 serves retained revisions |
 | Wire: new opcodes | `OBJ_OPERATION_*`, `OBJ_RECONFIGURE_*` | Nothing: an old server answers `-ENOSYS` | — |
-| Record on the members | New fields (`map_version`, members, `prev_voters`, `plan_seq`, `plan_gen`), `META_FORMAT_VERSION` 1 → 2, in the `file://` meta file, the LVM tag and the ZFS property alike | An old binary reading a version-2 record refuses it (`meta_decode()` requires the whole record to parse): no downgrade once a chunk is written by stage-1 code | The new code reads version 1 as a legacy positional record and writes version 2 at the first decision |
+| Record on the members | New fields (`revision`, members, `prev_voters`, `plan_seq`, `plan_gen`), `META_FORMAT_VERSION` 1 → 2, in the `file://` meta file, the LVM tag and the ZFS property alike | An old binary reading a version-2 record refuses it (`meta_decode()` requires the whole record to parse): no downgrade once a chunk is written by stage-1 code | The new code reads version 1 as a legacy positional record and writes version 2 at the first decision |
 | Record size | At most 16 members for a chunk with a versioned slot map (`META_MAX_SIZE` is 1024), at most 15 at rest with the witness | `mds://` objects wider than 15 (odd) or 14 (even, plus the witness); plain targets keep up to 255 | `mirrors` and create refuse a wider `mds://` width with `-EINVAL`; a larger change is made in steps |
 | MDS database | New tables and the per-chunk `plan_seq` counter: `user_version` 1 → 2 | An old MDS refuses the new database (`_check_layout()` accepts only 1): no downgrade | The first schema migration of the MDS: version 1 is upgraded in place at start |
 | C API and ABI (`<rawstor/target.h>`) | `struct RawstorObjectConfig` gains the map revision, indexed members, `prev_voters`, `plan_seq`, `plan_gen`, and `RAWSTOR_OBJECT_MAX_MEMBERS`; it is embedded in `RawstorObjectMeta` and passed to `rawstor_target_sync_prepare()` / `_accept()` | Every program built against `librawstor`, and `pyrawstor` (`object_bindings.c` mirrors the config) | A soname bump of `librawstor`; `pyrawstor` updated in the same stage |
@@ -756,7 +756,7 @@ know what they break, and test stands know what to rebuild.
 | API semantics: `width` | Taken from the value for a chunk with a versioned slot map, no longer compared across the copies' spec at open (F11) | Nothing visible: an agreed chunk reports the same width | — |
 | API semantics: `-EBUSY` | Resize, version and removal of an object refused while one of its chunk plans is in flight | Scripts and scheduled snapshots that do not retry | Documented; the CLI retries for a bounded time |
 | Contract: the MDS after open | A writer keeps the MDS location and refreshes `RESOLVE` when the register references an uncached map revision | Deployments that treat the MDS as needed only at open | Writes pause if the writer needs that refresh and the MDS is unreachable ([How a writer follows](#how-a-writer-follows-a-change)) |
-| Documentation | `mds.md` describes `map_version` as the version of an object's map, not as a fence | — | — |
+| Documentation | `mds.md` describes `revision` as the version of an object's map, not as a fence | — | — |
 
 The register wire, record and ABI changes land in stage 1, together, behind one
 capability bit and one format version: a stand is upgraded servers first, then

@@ -334,7 +334,7 @@ with `-EINVAL`.
      +0         +1         +2         +3         +4         +5         +6         +7
      +---------------------------------------------------------------------------------------+
   0  |                                                                                       |
-     |                                 uint8_t account_id[16]                                 |
+     |                                 uint8_t account_id[16]                                |
      |                                                                                       |
   8  |                                                                                       |
      |                                                                                       |
@@ -519,7 +519,7 @@ chunk's placement identity, stored with it.
      +0         +1         +2         +3         +4         +5         +6         +7
      +---------------------------------------------------------------------------------------+
   0  |                                                                                       |
-     |                                 uint8_t account_id[16]                                 |
+     |                                 uint8_t account_id[16]                                |
      |                                                                                       |
   8  |                                                                                       |
      |                                                                                       |
@@ -568,7 +568,7 @@ never a result. An empty payload means the far end is already exhausted.
      |                                                                                       |
      +---------------------------------------------------------------------------------------+
  16  |                                                                                       |
-     |                                 uint8_t account_id[16]                                 |
+     |                                 uint8_t account_id[16]                                |
      |                                                                                       |
  24  |                                                                                       |
      |                                                                                       |
@@ -610,7 +610,7 @@ already exhausted. An OST answers `-ENOSYS`.
      +0         +1         +2         +3         +4         +5         +6         +7
      +---------------------------------------------------------------------------------------+
   0  |                                                                                       |
-     |                                 uint8_t account_id[16]                                 |
+     |                                 uint8_t account_id[16]                                |
      |                                                                                       |
   8  |                                                                                       |
      |                                                                                       |
@@ -657,7 +657,7 @@ is reserved for an unknown role in an unavailable member's local placeholder.
      +0         +1         +2         +3         +4         +5         +6         +7
      +---------------------------------------------------------------------------------------+
   0  |                                                                                       |
-     |                                 uint8_t account_id[16]                                 |
+     |                                 uint8_t account_id[16]                                |
      |                                                                                       |
   8  |                                                                                       |
      |                                                                                       |
@@ -731,7 +731,7 @@ a nonzero power of two, so 0 (and anything from 64 on) is rejected.
      +0         +1         +2         +3         +4         +5         +6         +7
      +---------------------------------------------------------------------------------------+
   0  |                                                                                       |
-     |                                 uint8_t account_id[16]                                 |
+     |                                 uint8_t account_id[16]                                |
      |                                                                                       |
   8  |                                                                                       |
      |                                                                                       |
@@ -762,7 +762,7 @@ a nonzero power of two, so 0 (and anything from 64 on) is rejected.
      +----------+----------+----------+----------+
 ```
 
-ObjCreated and ObjVersionCommitted are a single `uint64_t map_version`.
+ObjCreated and ObjVersionCommitted are a single `uint64_t revision`.
 
 ### ObjOp — 56 bytes
 
@@ -807,7 +807,7 @@ transfer has come in since its own.
      +0         +1         +2         +3         +4         +5         +6         +7
      +---------------------------------------------------------------------------------------+
   0  |                                                                                       |
-     |                                 uint8_t account_id[16]                                 |
+     |                                 uint8_t account_id[16]                                |
      |                                                                                       |
   8  |                                                                                       |
      |                                                                                       |
@@ -816,23 +816,23 @@ transfer has come in since its own.
 
 ### ObjResized — 28 bytes
 
-`OBJ_RESIZE`'s reply: the new `map_version` and the chunk count the object grew
+`OBJ_RESIZE`'s reply: the new `revision` and the chunk count the object grew
 from, so a retried resize still knows which chunks it has to create, and the
 `account_id` that owns the object now, which they are created for.
 
 ```text
      +0         +1         +2         +3         +4         +5         +6         +7
      +---------------------------------------------------------------------------------------+
-  0  |                                 uint64_t map_version                                  |
+  0  |                                   uint64_t revision                                   |
+     |                                                                                       |
+     +---------------------------------------------------------------------------------------+
+  8  |                                                                                       |
+     |                                 uint8_t account_id[16]                                |
+     |                                                                                       |
+ 16  |                                                                                       |
      |                                                                                       |
      +-------------------------------------------+-------------------------------------------+
-  8  |           uint32_t old_nchunks            |           account_id[0..3]     |
-     |                                           |                               |
-     +-------------------------------------------+-------------------------------+
- 16  |                                 uint8_t account_id[4..11]                              |
-     |                                                                                       |
-     +-------------------------------------------+-------------------------------------------+
- 24  |         uint8_t account_id[12..15]         |
+ 24  |            uint32_t old_nchunks           |
      |                                           |
      +-------------------------------------------+
 ```
@@ -858,7 +858,7 @@ OST.
  16  |                                 uint64_t logical_size                                 |
      |                                                                                       |
      +---------------------------------------------------------------------------------------+
- 24  |                                 uint64_t map_version                                  |
+ 24  |                                   uint64_t revision                                   |
      |                                                                                       |
      +---------------------------------------------------------------------------------------+
  32  |                                  policy.stripe_width                                  |
@@ -963,7 +963,7 @@ through `idempotency_key`, like every mutating `OBJ_*` request.
      +0         +1         +2         +3         +4         +5         +6         +7
      +---------------------------------------------------------------------------------------+
   0  |                                                                                       |
-     |                                 uint8_t account_id[16]                                 |
+     |                                 uint8_t account_id[16]                                |
      |                                                                                       |
   8  |                                                                                       |
      |                                                                                       |
