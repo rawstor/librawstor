@@ -1,50 +1,109 @@
 # MDS database schema
 
-[rawstor-mds](mds-server.md) stores its placement and witness state in SQLite.
-It enables write-ahead logging (WAL), `synchronous=FULL`, and foreign-key
-enforcement on each connection. UUIDs are stored as 16-byte `BLOB` values.
+[rawstor-mds](mds-server.md) stores the object layouts, topology and
+MDS-hosted witness records in SQLite. The diagrams show the physical tables.
+Solid links are SQLite foreign keys. Dashed arrows show references resolved
+by MDS. `PK` marks the primary-key columns.
 
-The schema uses `PRAGMA user_version = 3`. On startup, MDS initializes a new
-database or opens a database at this version. It rejects older and newer
-versions. Databases with the former `chunk_map` table require a new database
-file. See [reconstruction](mds.md#reconstruct--dr) for which live object
-metadata can be recovered from OSTs.
+## Objects and placement
 
-## Tables
+An object is routed through `chunk_layout`. Each row identifies one slot
+by chunk index and slot index, and names its location in `topology`.
+A committed version records its own size and DATA member locations.
 
-All columns are required. The table below lists primary-key columns separately
-from the other columns. All tables except `objects` use `WITHOUT ROWID`.
+```mermaid
+classDiagram
+    direction TB
+    objects "*" ..> "0..1" accounts : account_id
+    objects "1" *-- "*" chunk_layout : id, cascade
+    objects "1" -- "*" versions : id
+    versions "1" *-- "*" version_members : id and version_id, cascade
+    chunk_layout "*" ..> "1" topology : ost_id
+    version_members "*" ..> "1" topology : ost_id
+    class accounts {
+      id PK
+      created_at
+    }
+    class objects {
+      id PK
+      account_id
+      logical_size, chunk_size
+      width, failure_domain, stripe_width
+      placement_seed
+      revision, created_at
+    }
+    class chunk_layout {
+      id, logical_index, slot_index PK
+      ost_id
+    }
+    class versions {
+      id, version_id PK
+      logical_size, created_at
+    }
+    class version_members {
+      id, version_id, logical_index, ost_id PK
+    }
+    class topology {
+      id PK
+      location, weight, roles, domain
+      used, total, members, members_hash
+    }
+```
 
-| Table | Primary key | Other columns | Purpose |
-|---|---|---|---|
-| `accounts` | `id` | `created_at` | Account registry, including the default account. |
-| `topology` | `id` | `location`, `weight`, `roles`, `domain`, `used`, `total`, `members`, `members_hash` | Registered OSTs and the MDS's own witness location, with placement policy and the latest reported space and membership sample. |
-| `objects` | `id` | `account_id`, `logical_size`, `chunk_size`, `width`, `failure_domain`, `stripe_width`, `placement_seed`, `revision`, `created_at` | Live object descriptor, owner and placement policy. `revision` is the object-level counter. |
-| `chunk_layout` | `id, logical_index, slot_index` | `ost_id` | One row per slot of a live chunk. `logical_index` identifies the chunk, and `slot_index` orders its slots. |
-| `versions` | `id, version_id` | `logical_size`, `created_at` | Registered object versions with their sizes at commit. |
-| `version_members` | `id, version_id, logical_index, ost_id` | | Locations of the DATA copies belonging to a version. |
-| `witnesses` | `id, chunk_offset` | `record`, `account_id` | Durable records of witnesses hosted by the MDS. The key uses a byte offset. `record` is the encoded member metadata. |
-| `applied_mutations` | `idempotency_key` | `type`, `id`, `result`, `created_at` | Idempotent mutation results. MDS stores a mutation and its replay result in the same transaction. |
-| `removed_owners` | `idempotency_key` | `id`, `account_id` | Former owner used to authorize a removal retry after the object or version was deleted. |
+`objects.revision` tracks changes to the object descriptor and layout.
+The foreign key from `versions` prevents deleting an object with registered
+versions. MDS reports `EBUSY` in that case.
 
-Most fields besides UUIDs are SQLite `INTEGER` values. `topology.location`
-and `topology.domain` are `TEXT`. `witnesses.record` and
-`applied_mutations.result` are encoded `BLOB` values.
+Both `chunk_layout_by_ost` and `version_members_by_ost` index `(ost_id, id)`.
+MDS uses them to find the live slots and version members held at a location.
 
-## Relationships and indexes
+## Witnesses and mutation replay
 
-| Referencing columns | Referenced columns | On delete |
-|---|---|---|
-| `chunk_layout.id` | `objects.id` | Cascade |
-| `versions.id` | `objects.id` | No action. MDS reports `EBUSY` when versions remain. |
-| `version_members.(id, version_id)` | `versions.(id, version_id)` | Cascade |
-| `removed_owners.idempotency_key` | `applied_mutations.idempotency_key` | Cascade |
+A witness record is addressed by object ID and byte offset. It has its own
+lifecycle and can exist independently of the object's placement rows.
+MDS records a mutation and its replay result in the same transaction. For
+removals, it also records the former owner so it can authorize retries after
+the object or version has been deleted.
 
-The placement rows' `ost_id` values refer to `topology.id` in the application.
-Account IDs refer to the account registry, with the nil UUID representing an
-unowned record where applicable. These references have no SQL foreign keys.
-MDS-hosted witness records are independent of live placement and version
-records.
+```mermaid
+classDiagram
+    direction TB
+    witnesses "*" ..> "0..1" accounts : account_id
+    removed_owners "*" ..> "0..1" accounts : account_id
+    applied_mutations "1" *-- "0..1" removed_owners : idempotency_key, cascade
+    class accounts {
+      id PK
+      created_at
+    }
+    class witnesses {
+      id, chunk_offset PK
+      account_id
+      record
+    }
+    class applied_mutations {
+      idempotency_key PK
+      type, id
+      result, created_at
+    }
+    class removed_owners {
+      idempotency_key PK
+      id, account_id
+    }
+```
 
-`chunk_layout_by_ost` and `version_members_by_ost` index `(ost_id, id)`.
-They support looking up the slots and version members held by a topology entry.
+A nil account UUID represents an unowned record where applicable.
+`witnesses.record` holds encoded member metadata, and
+`applied_mutations.result` holds the encoded result of the operation.
+
+## SQLite storage
+
+MDS enables WAL, `synchronous=FULL` and foreign-key enforcement. UUIDs are
+16-byte `BLOB` values. The encoded witness and replay records are also
+`BLOB` values. `topology.location` and `topology.domain` are `TEXT`.
+The remaining columns are `INTEGER`. All tables except `objects` use
+`WITHOUT ROWID`.
+
+The schema uses `PRAGMA user_version = 3`. MDS initializes a new database
+file or opens one at this version. Databases with the former `chunk_map`
+table require a new file. See [reconstruction](mds.md#reconstruct--dr) for
+which live object metadata can be recovered from OSTs.
