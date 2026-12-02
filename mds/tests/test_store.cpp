@@ -794,9 +794,7 @@ TEST_F(ObjectStoreTest, resize_grows_chunk_count_and_bumps_epoch) {
     }
     EXPECT_EQ(layout.chunks[0].revision, 1u);
     EXPECT_EQ(layout.chunks[1].revision, 2u);
-    EXPECT_EQ(store.open(id, {}, 0, 1).chunks.size(), 1u);
-    EXPECT_EQ(store.open(id, {}, chunk_size, 2).chunks.front().revision, 2u);
-    EXPECT_EQ(errno_of([&] { store.open(id, {}, chunk_size, 1); }), ESTALE);
+    EXPECT_EQ(layout.chunks[2].revision, 2u);
 }
 
 TEST_F(ObjectStoreTest, resize_rejects_shrink) {

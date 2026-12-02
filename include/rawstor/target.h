@@ -857,17 +857,6 @@ int rawstor_target_slots(
 ) RAWSTOR_NOEXCEPT;
 
 /**
- * Resolve a live mds:// chunk target at its recorded map revision.
- * A nonzero revision selects exactly one ordered slot list. A stale
- * revision returns -ESTALE. Zero selects ordinary rawstor_target_slots().
- * Map revisions belong to the live layout; version_id identifies a snapshot.
- */
-int rawstor_target_slots_at_version(
-    RawIOQueue* queue, const char* target, uint64_t revision,
-    RawstorStringList** slots, int (*cb)(ssize_t result, void* data), void* data
-) RAWSTOR_NOEXCEPT;
-
-/**
  * @brief Extract the byte offset of a single chunk target.
  *
  * This is a synchronous syntax-only operation: no backend is contacted and

@@ -516,12 +516,6 @@ line.
 URI per entry; free it with `rawstor_string_list_delete()`. Python exposes the
 same operation as `Target.slots()`, returning a list of single-URI `Target`s.
 
-For a live `mds://…/UUID/OFFSET` chunk, pass the nonzero layout revision from
-`RawstorObjectMeta.config.revision` to `rawstor_target_slots_at_version()`.
-Python exposes the revision through `ObjectMeta.revision` and accepts it
-in `Target.slots(revision=…)`. The result is ordered by slot index.
-A revision mismatch returns `ESTALE`.
-
 A logical `mds://host:port/UUID/OFFSET` resolves to that chunk's physical slots.
 Without an offset, all chunks are enumerated in offset order, then member order.
 A physical comma-separated target is split without querying the members;

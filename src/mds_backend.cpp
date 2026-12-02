@@ -309,10 +309,8 @@ rawstd::Task<uint64_t> Backend::_obj_create(
     co_return out.revision;
 }
 
-rawstd::Task<WireLayout> Backend::_resolve(
-    const RawstdUUID& id, const RawstdUUID& version_id, uint64_t offset,
-    uint64_t revision
-) {
+rawstd::Task<WireLayout>
+Backend::_resolve(const RawstdUUID& id, const RawstdUUID& version_id) {
     RawstorFrameBasic request{
         .head =
             {
@@ -320,9 +318,7 @@ rawstd::Task<WireLayout> Backend::_resolve(
                 .cmd = RAWSTOR_CMD_RESOLVE,
                 .cid = 0,
             },
-        .payload = {
-            .object_id = {}, .offset = offset, .version_id = {}, .val = revision
-        },
+        .payload = {.object_id = {}, .offset = 0, .version_id = {}, .val = 0},
     };
     uuid_to_bytes(id, request.payload.object_id);
     uuid_to_bytes(version_id, request.payload.version_id);
@@ -1271,26 +1267,9 @@ Backend::set_object(const RawstdUUID&, const RawstdUUID&, uint64_t, int) {
     co_return;
 }
 
-rawstd::Task<std::vector<rawstd::URI>> Backend::resolve_targets(
-    const RawstdUUID& id, const RawstdUUID& version_id, uint64_t offset,
-    uint64_t revision
-) {
-    WireLayout layout = co_await _resolve(id, version_id, offset, revision);
-    if (revision) {
-        if (layout.chunks.size() != 1 ||
-            layout.chunks.front().revision != revision ||
-            offset % layout.chunk_size || offset >= layout.logical_size) {
-            RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
-        }
-        std::vector<rawstd::URI> targets;
-        for (const WireSlot& slot : layout.chunks.front().slots) {
-            targets.push_back(chunk_slot_target(
-                id, offset / layout.chunk_size, slot, layout.chunk_size,
-                version_id
-            ));
-        }
-        co_return targets;
-    }
+rawstd::Task<std::vector<rawstd::URI>>
+Backend::resolve_targets(const RawstdUUID& id, const RawstdUUID& version_id) {
+    WireLayout layout = co_await _resolve(id, version_id);
     co_return build_target_uris(layout, version_id);
 }
 

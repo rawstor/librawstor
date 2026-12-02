@@ -130,7 +130,7 @@ role), `0x01..0x1f` data (OST), `0x20..0x3f` metadata shared by OST and MDS,
 | `0x20` | `LIST_ACCOUNTS` | MDS | ListAccounts | Account rows |
 | `0x21` | `LIST_LOCATIONS` | MDS | ListLocations | Location rows |
 | `0x40` | `OBJ_CREATE` | MDS | ObjCreate | ObjCreated |
-| `0x41` | `RESOLVE` | MDS | Basic (`version_id` or live `offset` and `val`) | ObjDescriptor + chunks |
+| `0x41` | `RESOLVE` | MDS | Basic (`version_id`, nil = live) | ObjDescriptor + chunks |
 | `0x42` | `OBJ_RESIZE` | MDS | ObjOp (`val` = new size) | ObjResized |
 | `0x43` | `OBJ_REMOVE` | MDS | ObjOp | ObjDescriptor + chunks (the removed layout) |
 | `0x45` | `OBJ_COMMIT_VERSION` | MDS | ObjCommitVersion + members | ObjVersionCommitted |
@@ -899,13 +899,8 @@ layout has no revision, as with snapshot layouts and scan-order recovery layouts
      +----------+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~+
 ```
 
-`RESOLVE` uses Basic payload. With `val = 0`, set `offset = 0` and use
-`version_id` to select a snapshot or nil for the live layout. With nonzero
-`val`, set `version_id` to nil, `offset` to the live chunk's aligned byte
-offset and `val` to its layout revision. The response descriptor identifies
-the object and reports `nchunks = 1`. Its single entry describes the
-requested chunk. An unknown chunk returns `-ENOENT` and a revision mismatch
-returns `-ESTALE`.
+`RESOLVE` uses Basic payload with zero `offset` and `val`. Set `version_id`
+to select a snapshot, or leave it nil for the live layout.
 
 Each slot:
 

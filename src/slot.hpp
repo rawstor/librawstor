@@ -279,10 +279,8 @@ public:
         const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id = {}
     );
 
-    rawstd::Task<std::vector<rawstd::URI>> resolve_targets(
-        const RawstdUUID& id, const RawstdUUID& version_id = {},
-        uint64_t offset = 0, uint64_t revision = 0
-    );
+    rawstd::Task<std::vector<rawstd::URI>>
+    resolve_targets(const RawstdUUID& id, const RawstdUUID& version_id = {});
 
     rawstd::Task<bool> sync_prepare(
         const RawstdUUID& id, uint64_t offset,

@@ -663,7 +663,9 @@ sequenceDiagram
 
 ## revision
 
-Create and resize persist each new chunk’s layout revision. Ordinary RESOLVE returns it per chunk. A qualified RESOLVE checks the requested live chunk revision. Snapshot layouts and scan-order reconstructed layouts report zero. SQLite schema version 2 stores the revisions.
+Create and resize persist each new chunk’s layout revision in SQLite schema 1.
+Ordinary `RESOLVE` returns the revision per chunk. Snapshot layouts and scan-order
+reconstructed layouts report zero.
 
 The MDS advances `object.revision` when the object layout or descriptor
 changes, for example on resize, version commit, or a change of members.

@@ -753,14 +753,14 @@ remove_many(rawio::Queue& queue, const std::vector<rawstd::URI>& targets) {
 // meta_one() above, for Slot::resolve_targets().
 rawstd::Task<std::vector<rawstd::URI>> targets_one(
     rawio::Queue& queue, rawstd::URI location, RawstdUUID id,
-    RawstdUUID version_id, uint64_t offset = 0, uint64_t revision = 0
+    RawstdUUID version_id
 ) {
     std::unique_ptr<rawstor::Slot> slot =
         co_await rawstor::Slot::create(queue, location);
     std::vector<rawstd::URI> ret;
     std::exception_ptr error;
     try {
-        ret = co_await slot->resolve_targets(id, version_id, offset, revision);
+        ret = co_await slot->resolve_targets(id, version_id);
     } catch (...) {
         error = std::current_exception();
     }
@@ -1027,16 +1027,20 @@ rawstd::DetachedTask launch_meta_op_coro(
 }
 
 // Converts an enumeration of targets into an owned C string list.
-template <class Method, class... Args>
+using TargetListMethod =
+    rawstd::Task<std::vector<rawstor::Target>> (rawstor::Target::*)(
+        rawio::Queue&
+    ) const;
+
 rawstd::DetachedTask launch_targets_op_coro(
     rawstor::Target t, rawio::Queue* queue, RawstorStringList** output,
-    Method enumerate, int (*cb)(ssize_t result, void* data), void* data,
-    Args... args
+    TargetListMethod enumerate, int (*cb)(ssize_t result, void* data),
+    void* data
 ) {
     ssize_t result = 0;
     RawstorStringList* list = nullptr;
     try {
-        auto targets = co_await (t.*enumerate)(*queue, args...);
+        auto targets = co_await (t.*enumerate)(*queue);
         list = (RawstorStringList*)rawstd_list_create(sizeof(const char*));
         if (list == nullptr) {
             throw std::bad_alloc();
@@ -1849,22 +1853,7 @@ rawstd::Task<Target> Target::_expand(rawio::Queue& queue) const {
     co_return Target(members);
 }
 
-rawstd::Task<std::vector<Target>>
-Target::slots(rawio::Queue& queue, uint64_t revision) const {
-    if (revision) {
-        if (!is_logical_chunk(_uris) || !rawstd_uuid_is_nil(&_version_id)) {
-            RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
-        }
-        auto members = co_await targets_one(
-            queue, strip_path(_uris.front()), object_id(), _version_id,
-            extract_offset(_uris.front()), revision
-        );
-        std::vector<Target> slots;
-        for (const auto& member : members) {
-            slots.emplace_back(std::vector<rawstd::URI>{member});
-        }
-        co_return slots;
-    }
+rawstd::Task<std::vector<Target>> Target::slots(rawio::Queue& queue) const {
     auto chunks = co_await this->_physical_chunks(queue);
     std::vector<Target> slots;
     for (const auto& chunk : chunks) {
@@ -2483,18 +2472,11 @@ int rawstor_target_slots(
     RawIOQueue* queue, const char* target, RawstorStringList** slots,
     int (*cb)(ssize_t result, void* data), void* data
 ) noexcept {
-    return rawstor_target_slots_at_version(queue, target, 0, slots, cb, data);
-}
-
-int rawstor_target_slots_at_version(
-    RawIOQueue* queue, const char* target, uint64_t revision,
-    RawstorStringList** slots, int (*cb)(ssize_t result, void* data), void* data
-) noexcept {
     try {
         rawstor::Target t(rawstd::URI::uriv(target));
         launch_targets_op_coro(
             std::move(t), static_cast<rawio::Queue*>(queue), slots,
-            &rawstor::Target::slots, cb, data, revision
+            &rawstor::Target::slots, cb, data
         );
         rawstd::DetachedTask::rethrow_if_pending();
         return 0;

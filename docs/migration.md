@@ -530,7 +530,9 @@ Stage 2 adds to the MDS database and protocol:
 
 ### Resolving slots during a change
 
-Fixed layouts already carry their revision in slot META and RESOLVE. Qualified RESOLVE serves the current recorded layout and returns ESTALE for a different revision. Retained transition layouts are part of the future reconfiguration work.
+Fixed layouts already carry their revision in slot `META` and ordinary
+`RESOLVE`. Stage 2 adds requests for a specific chunk and revision alongside
+retained transition layouts.
 
 Ordinary `RESOLVE` returns the published layout for bootstrap, with each chunk's
 layout revision. A request specifying the object, chunk and `revision`
@@ -749,7 +751,7 @@ know what they break, and test stands know what to rebuild.
 | Wire: `ALLOCATE` | Carries `revision` (68 bytes today). A later step adds `plan_seq` | Old clients creating copies on new servers | Upgrade clients and servers together |
 | Wire: `RELEASE` | `val` is a `plan_seq` bound, 0 meaning none | Nothing: every caller sends 0 today | — |
 | Wire: epoch 0 | Refused by a member with a recorded epoch | A writer that does not stamp its epoch: an old client | `reconfigure` refuses chunks without a register |
-| Wire: `RESOLVE` | A qualified request returns the ordered slots for one live chunk at its recorded layout revision | Clients and MDS using different reply layouts | Upgrade clients and servers together. Stage 2 serves retained revisions |
+| Wire: `RESOLVE` | Each chunk entry carries its layout revision | Clients and MDS using different reply layouts | Upgrade clients and servers together. Stage 2 adds qualified requests for retained revisions |
 | Wire: new opcodes | `OBJ_OPERATION_*`, `OBJ_RECONFIGURE_*` | Nothing: an old server answers `-ENOSYS` | — |
 | Record on the members | New fields (`revision`, members, `prev_voters`, `plan_seq`, `plan_gen`), `META_FORMAT_VERSION` 1, in the `file://` meta file, the LVM tag and the ZFS property alike | Readers require the fields of their build | Recreate records with the current field layout |
 | Record size | At most 16 members for a chunk with a versioned slot layout (`META_MAX_SIZE` is 1024), at most 15 at rest with the witness | `mds://` objects wider than 15 (odd) or 14 (even, plus the witness); plain targets keep up to 255 | `mirrors` and create refuse a wider `mds://` width with `-EINVAL`; a larger change is made in steps |

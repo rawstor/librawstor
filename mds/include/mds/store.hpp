@@ -165,10 +165,8 @@ private:
     );
     ObjectDescriptor
     _descriptor(const RawstdUUID& id, const RawstdUUID& version_id = {});
-    ObjectLayout _open_layout(
-        const RawstdUUID& id, const RawstdUUID& version_id, uint64_t offset = 0,
-        uint64_t revision = 0
-    );
+    ObjectLayout
+    _open_layout(const RawstdUUID& id, const RawstdUUID& version_id);
     // The caller holds _mutex, and a transaction when it stores.
     RawstorObjectMeta _load_witness(const RawstdUUID& id, uint64_t offset);
     void _store_witness(
@@ -382,10 +380,7 @@ public:
      * A non-nil version_id opens the registered version view: the logical
      * size frozen at commit, chunks routed to the recorded members only.
      */
-    ObjectLayout open(
-        const RawstdUUID& id, const RawstdUUID& version_id, uint64_t offset = 0,
-        uint64_t revision = 0
-    );
+    ObjectLayout open(const RawstdUUID& id, const RawstdUUID& version_id);
 
     /* Grow-only in v1. */
     ResizeResult resize(

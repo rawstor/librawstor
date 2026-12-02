@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- MDS chunk layout revisions are persisted in slot metadata and available through versioned `RESOLVE`.
+- MDS chunk layout revisions are persisted in slot metadata and returned per chunk by `RESOLVE`.
 
 ### Changed
 

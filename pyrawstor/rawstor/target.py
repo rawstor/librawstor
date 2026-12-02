@@ -217,17 +217,14 @@ class Target:
         """Addressable physical chunk targets, in ascending offset order."""
         return [Target(uri) for uri in librawstor.object_chunks(self._uri)]
 
-    def slots(self, revision: int = 0) -> list["Target"]:
+    def slots(self) -> list["Target"]:
         """Physical member targets, ordered by chunk offset then member index.
 
         Resolve logical MDS object/chunk targets through their placement layout.
-        Pass a nonzero revision to resolve a live MDS chunk at the
-        revision reported by ObjectMeta.revision.
-
         Each returned target contains one URI, including any witness member;
         listing does not require the physical members to be reachable.
         """
-        return [Target(uri) for uri in librawstor.object_slots(self._uri, revision)]
+        return [Target(uri) for uri in librawstor.object_slots(self._uri)]
 
     def versions(self) -> Iterator["Target"]:
         """Every version of this target's object, oldest first, each as

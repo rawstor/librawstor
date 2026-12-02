@@ -81,10 +81,8 @@ private:
         const RawstorFrameObjPolicy& policy, const RawstdUUID& owner
     );
 
-    rawstd::Task<WireLayout> _resolve(
-        const RawstdUUID& id, const RawstdUUID& version_id, uint64_t offset = 0,
-        uint64_t revision = 0
-    );
+    rawstd::Task<WireLayout>
+    _resolve(const RawstdUUID& id, const RawstdUUID& version_id);
 
     rawstd::Task<WireResized> _obj_resize(
         const RawstdUUID& idempotency_key, const RawstdUUID& id,
@@ -287,8 +285,7 @@ public:
     // chunk's own member URIs, each one "<ost>/<id>/<offset>[/<version_id>]"
     // (chunk_slot_target() in mds_backend.cpp).
     rawstd::Task<std::vector<rawstd::URI>> resolve_targets(
-        const RawstdUUID& id, const RawstdUUID& version_id = {},
-        uint64_t offset = 0, uint64_t revision = 0
+        const RawstdUUID& id, const RawstdUUID& version_id = {}
     ) override;
 
     rawstd::Task<void> close() override;

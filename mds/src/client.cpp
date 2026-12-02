@@ -630,8 +630,7 @@ rawstd::Task<void> Client::_dispatch(
                 uuid_of(payload.object_id), {}
             );
             ObjectLayout layout = store.open(
-                uuid_of(payload.object_id), uuid_of(payload.version_id),
-                payload.offset, payload.val
+                uuid_of(payload.object_id), uuid_of(payload.version_id)
             );
             data = encode_object_layout(*store.topology(), layout);
         } catch (const std::system_error& e) {

@@ -1474,25 +1474,17 @@ ObjectDescriptor ObjectStore::create(
     return ret;
 }
 
-ObjectLayout ObjectStore::open(
-    const RawstdUUID& id, const RawstdUUID& version_id, uint64_t offset,
-    uint64_t revision
-) {
-    if ((offset && !revision) ||
-        (revision && !rawstd_uuid_is_nil(&version_id))) {
-        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
-    }
+ObjectLayout
+ObjectStore::open(const RawstdUUID& id, const RawstdUUID& version_id) {
     std::lock_guard<std::recursive_mutex> lock(_mutex);
     Transaction tx(*_db, db::TransactionMode::read);
-    ObjectLayout layout = _open_layout(id, version_id, offset, revision);
+    ObjectLayout layout = _open_layout(id, version_id);
     tx.commit();
     return layout;
 }
 
-ObjectLayout ObjectStore::_open_layout(
-    const RawstdUUID& id, const RawstdUUID& version_id, uint64_t offset,
-    uint64_t revision
-) {
+ObjectLayout
+ObjectStore::_open_layout(const RawstdUUID& id, const RawstdUUID& version_id) {
     ObjectLayout ret{};
     ret.descriptor = _descriptor(id, version_id);
     bool live = rawstd_uuid_is_nil(&version_id);
@@ -1500,20 +1492,14 @@ ObjectLayout ObjectStore::_open_layout(
 
     uint64_t chunk_size = ret.descriptor.chunk_size;
     uint64_t nchunks = nchunks_of(ret.descriptor.logical_size, chunk_size);
-    if (revision && (offset % chunk_size || offset / chunk_size >= nchunks)) {
-        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
-    }
-    const uint64_t first = offset / chunk_size;
-    ret.chunks.resize(revision ? 1 : nchunks);
+    ret.chunks.resize(nchunks);
 
     auto select = _db->prepare(
         "SELECT offset, slot_index, ost_id, revision FROM slots"
-        " WHERE object_id = ? AND (? = 0 OR offset = ?)"
+        " WHERE object_id = ?"
         " ORDER BY offset, slot_index;"
     );
-    select->bind_blob(1, row_id.bytes, sizeof(row_id.bytes))
-        .bind_int64(2, revision)
-        .bind_int64(3, offset);
+    select->bind_blob(1, row_id.bytes, sizeof(row_id.bytes));
 
     while (select->step()) {
         uint64_t offset = select->column_int64(0);
@@ -1525,11 +1511,8 @@ ObjectLayout ObjectStore::_open_layout(
         PlacementSlot slot{};
         slot.slot_index = static_cast<uint8_t>(select->column_int64(1));
         select->column_uuid(2, &slot.ost_id);
-        auto& chunk = ret.chunks[index - first];
+        auto& chunk = ret.chunks[index];
         chunk.revision = select->column_int64(3);
-        if (revision && chunk.revision != revision) {
-            RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
-        }
         chunk.slots.push_back(slot);
     }
 

@@ -1441,9 +1441,11 @@ typedef int (*TargetListFunction)(
     void*
 );
 
-static PyObject* target_list(
-    const char* target, TargetListFunction enumerate, uint64_t revision
-) {
+static PyObject* target_list(PyObject* args, TargetListFunction enumerate) {
+    const char* target;
+    if (!PyArg_ParseTuple(args, "s", &target)) {
+        return NULL;
+    }
 
     RawstorSyncOp op;
     int ires = rawstor_sync_op_init(&op);
@@ -1452,12 +1454,7 @@ static PyObject* target_list(
         return NULL;
     }
     RawstorStringList* list = NULL;
-    int sres =
-        revision
-            ? rawstor_target_slots_at_version(
-                  op.queue, target, revision, &list, rawstor_sync_op_cb, &op
-              )
-            : enumerate(op.queue, target, &list, rawstor_sync_op_cb, &op);
+    int sres = enumerate(op.queue, target, &list, rawstor_sync_op_cb, &op);
     ssize_t res = rawstor_sync_op_wait(&op, sres);
     rawstor_sync_op_destroy(&op);
     if (res < 0) {
@@ -1559,18 +1556,11 @@ PyObject* py_rawstor_target_account(PyObject* Py_UNUSED(self), PyObject* args) {
 }
 
 PyObject* py_rawstor_object_chunks(PyObject* Py_UNUSED(self), PyObject* args) {
-    const char* target;
-    if (!PyArg_ParseTuple(args, "s", &target))
-        return NULL;
-    return target_list(target, rawstor_target_chunks, 0);
+    return target_list(args, rawstor_target_chunks);
 }
 
 PyObject* py_rawstor_object_slots(PyObject* Py_UNUSED(self), PyObject* args) {
-    const char* target;
-    unsigned long long revision = 0;
-    if (!PyArg_ParseTuple(args, "s|K", &target, &revision))
-        return NULL;
-    return target_list(target, rawstor_target_slots, revision);
+    return target_list(args, rawstor_target_slots);
 }
 
 PyObject*

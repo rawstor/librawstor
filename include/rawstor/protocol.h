@@ -180,8 +180,6 @@ extern "C" {
  * client's idempotency key (docs/mds.md, "Idempotent mutations"): OBJ_RESIZE
  * (val = the new size) and OBJ_REMOVE ride RawstorFrameObjOpPayload,
  * OBJ_CREATE its own payload.
- * With val set to a layout revision, offset selects one live chunk and
- * version_id must be nil. The reply contains that chunk's ordered slots.
  */
 #define RAWSTOR_CMD_OBJ_CREATE 0x40
 #define RAWSTOR_CMD_RESOLVE 0x41
