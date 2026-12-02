@@ -27,26 +27,43 @@ classDiagram
     class objects {
       id PK
       account_id
-      logical_size, chunk_size
-      width, failure_domain, stripe_width
+      logical_size
+      chunk_size
+      width
+      failure_domain
+      stripe_width
       placement_seed
-      revision, created_at
+      revision
+      created_at
     }
     class chunk_layout {
-      id, logical_index, slot_index PK
+      id PK
+      logical_index PK
+      slot_index PK
       ost_id
     }
     class versions {
-      id, version_id PK
-      logical_size, created_at
+      id PK
+      version_id PK
+      logical_size
+      created_at
     }
     class version_members {
-      id, version_id, logical_index, ost_id PK
+      id PK
+      version_id PK
+      logical_index PK
+      ost_id PK
     }
     class topology {
       id PK
-      location, weight, roles, domain
-      used, total, members, members_hash
+      location
+      weight
+      roles
+      domain
+      used
+      total
+      members
+      members_hash
     }
 ```
 
@@ -76,18 +93,22 @@ classDiagram
       created_at
     }
     class witnesses {
-      id, chunk_offset PK
+      id PK
+      chunk_offset PK
       account_id
       record
     }
     class applied_mutations {
       idempotency_key PK
-      type, id
-      result, created_at
+      type
+      id
+      result
+      created_at
     }
     class removed_owners {
       idempotency_key PK
-      id, account_id
+      id
+      account_id
     }
 ```
 
