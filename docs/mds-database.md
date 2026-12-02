@@ -11,10 +11,14 @@ An object is routed through `chunk_layout`. Each row identifies one slot
 by chunk index and slot index, and names its location in `topology`.
 A committed version records its own size and DATA member locations.
 
+A witness record is addressed by object ID and byte offset. It has its own
+lifecycle and can exist independently of the object's placement rows.
+
 ```mermaid
 classDiagram
     direction TB
     objects "*" ..> "0..1" accounts : account_id
+    witnesses "*" ..> "0..1" accounts : account_id
     objects "1" *-- "*" chunk_layout : id, cascade
     objects "1" -- "*" versions : id
     versions "1" *-- "*" version_members : id and version_id, cascade
@@ -54,6 +58,12 @@ classDiagram
       logical_index PK
       ost_id PK
     }
+    class witnesses {
+      id PK
+      chunk_offset PK
+      account_id
+      record
+    }
     class topology {
       id PK
       location
@@ -67,6 +77,8 @@ classDiagram
     }
 ```
 
+`witnesses.record` holds encoded member metadata.
+
 `objects.revision` tracks changes to the object descriptor and layout.
 The foreign key from `versions` prevents deleting an object with registered
 versions. MDS reports `EBUSY` in that case.
@@ -74,10 +86,8 @@ versions. MDS reports `EBUSY` in that case.
 Both `chunk_layout_by_ost` and `version_members_by_ost` index `(ost_id, id)`.
 MDS uses them to find the live slots and version members held at a location.
 
-## Witnesses and mutation replay
+## Mutation replay
 
-A witness record is addressed by object ID and byte offset. It has its own
-lifecycle and can exist independently of the object's placement rows.
 MDS records a mutation and its replay result in the same transaction. For
 removals, it also records the former owner so it can authorize retries after
 the object or version has been deleted.
@@ -85,18 +95,11 @@ the object or version has been deleted.
 ```mermaid
 classDiagram
     direction TB
-    witnesses "*" ..> "0..1" accounts : account_id
     removed_owners "*" ..> "0..1" accounts : account_id
     applied_mutations "1" *-- "0..1" removed_owners : idempotency_key, cascade
     class accounts {
       id PK
       created_at
-    }
-    class witnesses {
-      id PK
-      chunk_offset PK
-      account_id
-      record
     }
     class applied_mutations {
       idempotency_key PK
@@ -113,7 +116,6 @@ classDiagram
 ```
 
 A nil account UUID represents an unowned record where applicable.
-`witnesses.record` holds encoded member metadata, and
 `applied_mutations.result` holds the encoded result of the operation.
 
 ## SQLite storage
