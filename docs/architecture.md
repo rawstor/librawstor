@@ -12,7 +12,7 @@ The table maps the page's components to what exists today.
 | OST ops: create / read / write / erase / delete | ✅ | `ALLOCATE` / `READ` / `WRITE` / `DISCARD`, `WRITE_ZEROES` / `RELEASE` ([Protocol](protocol.md)) |
 | Chunk size is a power of two | ✅ | `chunk_shift` in `include/rawstor/protocol.h` |
 | Chunk id with a version | ✅ | `version_id`, see [MDS design](mds.md) |
-| MDS (object → chunks map) | ✅ | `mds/` (`rawstor-mds`) |
+| MDS (object layouts) | ✅ | `mds/` (`rawstor-mds`) |
 | `getObj` / `getObjPart` / `getFreeOst` | ✅ | replaced by `RESOLVE` + HRW placement (`mds/src/placement.cpp`) |
 | MDS sharding / clustering | ❌ | v1 is a single instance |
 | MGS (management/config server) | ❌ | replaced by OST registration with the MDS |

@@ -210,7 +210,7 @@ chunk_uris_at_offset(const std::vector<rawstd::URI>& uris, uint64_t offset) {
 }
 
 // MDS targets name logical resources; their physical members come from the
-// placement map. An explicit offset selects one logical chunk, not a native
+// placement layout. An explicit offset selects one logical chunk, not a native
 // metadata record on the MDS server.
 bool is_opaque(const std::vector<rawstd::URI>& uris) {
     return uris.size() == 1 && uris.front().scheme() == "mds";
@@ -675,7 +675,7 @@ namespace rawstor {
 // exactly one entry either way, answering or not, so the result's own
 // index still ties an entry back to its location. An mds:// location's
 // own vector, when it does answer, is instead flattened in -- every one
-// of that one real chunk's own real members, in their own WireMap order
+// of that one real chunk's own real members, in their own WireLayout order
 // (mds_backend.cpp) -- so `locations` and the result no longer
 // correspond index-for-index once one of them is mds://, same as any
 // other multi-entry-per-location case would. Every answering entry's own
@@ -1904,7 +1904,7 @@ Target::versions(rawio::Queue& queue) const {
 // with no explicit --offset) loops over every chunk's own offset itself.
 // Writes to exactly one real member: `member_index` into that chunk's
 // own real member list -- an opaque (mds://) target resolves it by
-// expanding to its real members first (_expand(), one WireMap round
+// expanding to its real members first (_expand(), one WireLayout round
 // trip); a non-opaque target's own member list is already fully described by
 // chunk_uris_at_offset() itself, no backend needed. Either way, this is
 // the same list rawstor_target_meta()'s own per-chunk result reports

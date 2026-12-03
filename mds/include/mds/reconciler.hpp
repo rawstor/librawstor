@@ -18,12 +18,12 @@ namespace rawstor {
 namespace mdsserver {
 
 /*
- * Lists the OSTs whose member digest disagrees with the map (docs/mds.md,
+ * Lists the OSTs whose member digest disagrees with the layout (docs/mds.md,
  * "Member digest"), one at a time on a thread of its own, and logs what
- * differs: the members an OST holds that the map does not place on it, and
- * the ones the map places there that it does not hold. The map is left as it
- * is. request() and stop() may be called from any thread, request() under the
- * store's lock too.
+ * differs: the members an OST holds that the layout does not place on it, and
+ * the ones the layout places there that it does not hold. The layout is left as
+ * it is. request() and stop() may be called from any thread, request() under
+ * the store's lock too.
  */
 class Reconciler final {
 private:

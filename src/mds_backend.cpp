@@ -31,7 +31,7 @@ std::chrono::milliseconds version_freeze_lease(size_t chunks) {
     return std::chrono::milliseconds(std::min<uint64_t>(ms, 600000));
 }
 
-using rawstor::mds::WireMap;
+using rawstor::mds::WireLayout;
 using rawstor::mds::WireSlot;
 namespace mds = rawstor::mds;
 
@@ -47,9 +47,9 @@ RawstdUUID uuid_from_bytes(const uint8_t bytes[16]) {
 
 // Deserializes an RESOLVE response payload (descriptor + per-chunk
 // entries + slots -- docs/mds.md, "Wire protocol"; the exact inverse of
-// mds/client.cpp's encode_object_map()) into a WireMap.
-WireMap decode_object_map(const std::vector<unsigned char>& data) {
-    WireMap map;
+// mds/client.cpp's encode_object_layout()) into a WireLayout.
+WireLayout decode_object_layout(const std::vector<unsigned char>& data) {
+    WireLayout layout;
     size_t off = 0;
 
     // Every read below is bounds-checked against the payload: a truncated
@@ -65,16 +65,16 @@ WireMap decode_object_map(const std::vector<unsigned char>& data) {
     RawstorFrameObjDescriptorPayload descriptor;
     take(&descriptor, sizeof(descriptor));
 
-    map.id = uuid_from_bytes(descriptor.id);
-    map.logical_size = descriptor.logical_size;
+    layout.id = uuid_from_bytes(descriptor.id);
+    layout.logical_size = descriptor.logical_size;
     // An mds:// object's chunk_size is a nonzero power of two;
     // 1ull << chunk_shift is undefined from 64 on.
     if (descriptor.chunk_shift == 0 || descriptor.chunk_shift >= 64) {
         RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
     }
-    map.chunk_size = 1ull << descriptor.chunk_shift;
-    map.policy = descriptor.policy;
-    map.revision = descriptor.revision;
+    layout.chunk_size = 1ull << descriptor.chunk_shift;
+    layout.policy = descriptor.policy;
+    layout.revision = descriptor.revision;
     // Every chunk entry takes at least sizeof(RawstorFrameObjChunkEntry)
     // bytes, so a count the remaining payload can't hold is malformed --
     // rejected before it sizes an allocation.
@@ -82,7 +82,7 @@ WireMap decode_object_map(const std::vector<unsigned char>& data) {
         (data.size() - off) / sizeof(RawstorFrameObjChunkEntry)) {
         RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
     }
-    map.chunks.resize(descriptor.nchunks);
+    layout.chunks.resize(descriptor.nchunks);
 
     for (uint32_t i = 0; i < descriptor.nchunks; ++i) {
         RawstorFrameObjChunkEntry entry;
@@ -90,7 +90,7 @@ WireMap decode_object_map(const std::vector<unsigned char>& data) {
         // entry.width is all an entry carries: a chunk is always opened at
         // the object's own version, so there is no per-chunk version_id.
 
-        std::vector<WireSlot>& slots = map.chunks[i];
+        std::vector<WireSlot>& slots = layout.chunks[i];
         slots.resize(entry.width);
         for (uint8_t s = 0; s < entry.width; ++s) {
             RawstorFrameObjChunkSlot wire_slot;
@@ -110,7 +110,7 @@ WireMap decode_object_map(const std::vector<unsigned char>& data) {
         }
     }
 
-    return map;
+    return layout;
 }
 
 /* The wire policy from spec fields; zeros are the documented defaults. */
@@ -179,57 +179,58 @@ rawstd::URI chunk_slot_target(
 // Backend::meta() below, unlike chunk_targets() below
 // (identity-bearing target URIs, for the client-facing multi-chunk
 // Target build_target_uris() builds).
-std::vector<rawstd::URI> chunk_locations(const WireMap& map, uint64_t index) {
+std::vector<rawstd::URI>
+chunk_locations(const WireLayout& layout, uint64_t index) {
     std::vector<rawstd::URI> ret;
-    ret.reserve(map.chunks[index].size());
-    for (const WireSlot& slot : map.chunks[index]) {
+    ret.reserve(layout.chunks[index].size());
+    for (const WireSlot& slot : layout.chunks[index]) {
         ret.push_back(slot_location(slot));
     }
     return ret;
 }
 
 // `offset` resolved to its own real chunk index, for meta() below. Not landing
-// on a real chunk boundary (including a WireMap whose own chunk_size is somehow
-// 0) is -ENOENT, same as a plain target's own chunk_uris_at_offset()
+// on a real chunk boundary (including a WireLayout whose own chunk_size is
+// somehow 0) is -ENOENT, same as a plain target's own chunk_uris_at_offset()
 // (target.cpp) finding no chunk there.
-uint64_t chunk_index_at(const WireMap& map, uint64_t offset) {
-    if (map.chunk_size == 0 || offset % map.chunk_size != 0) {
+uint64_t chunk_index_at(const WireLayout& layout, uint64_t offset) {
+    if (layout.chunk_size == 0 || offset % layout.chunk_size != 0) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
     }
-    uint64_t index = offset / map.chunk_size;
-    if (index >= map.chunks.size()) {
+    uint64_t index = offset / layout.chunk_size;
+    if (index >= layout.chunks.size()) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
     }
     return index;
 }
 
 std::vector<rawstd::URI> chunk_targets(
-    const WireMap& map, uint64_t index, const RawstdUUID& version_id = {}
+    const WireLayout& layout, uint64_t index, const RawstdUUID& version_id = {}
 ) {
     std::vector<rawstd::URI> ret;
-    ret.reserve(map.chunks[index].size());
-    for (const WireSlot& slot : map.chunks[index]) {
-        ret.push_back(
-            chunk_slot_target(map.id, index, slot, map.chunk_size, version_id)
-        );
+    ret.reserve(layout.chunks[index].size());
+    for (const WireSlot& slot : layout.chunks[index]) {
+        ret.push_back(chunk_slot_target(
+            layout.id, index, slot, layout.chunk_size, version_id
+        ));
     }
     return ret;
 }
 
 // Every chunk is exactly chunk_size (the object's own size is always a
 // whole number of them -- Target::create()'s own check).
-RawstorObjectSpec chunk_spec(const WireMap& map) {
+RawstorObjectSpec chunk_spec(const WireLayout& layout) {
     RawstorObjectSpec sp{};
-    sp.size = map.chunk_size;
+    sp.size = layout.chunk_size;
     // The chunk's own placement identity is the target string's own
     // id/offset segment (chunk_slot_target() above), not a field of the
     // spec (RawstorObjectSpec's own doc comment in target.h). member_role
     // itself lives on RawstorObjectMeta, not here (its own doc comment)
     // -- create_one() (target.cpp) always creates RAWSTOR_MEMBER_DATA.
-    sp.chunk_size = map.chunk_size;
-    sp.width = map.policy.width;
-    sp.failure_domain = map.policy.failure_domain;
-    sp.stripe_width = map.policy.stripe_width;
+    sp.chunk_size = layout.chunk_size;
+    sp.width = layout.policy.width;
+    sp.failure_domain = layout.policy.failure_domain;
+    sp.stripe_width = layout.policy.stripe_width;
     return sp;
 }
 
@@ -239,13 +240,13 @@ RawstorObjectSpec chunk_spec(const WireMap& map) {
 // segment), so create() below only has to build this once instead of one
 // chunk_spec() per chunk. Same fields Backend::meta() below already
 // reports for an open object.
-RawstorObjectSpec object_spec(const WireMap& map) {
+RawstorObjectSpec object_spec(const WireLayout& layout) {
     RawstorObjectSpec sp{};
-    sp.size = map.logical_size;
-    sp.chunk_size = map.chunk_size;
-    sp.width = map.policy.width;
-    sp.failure_domain = map.policy.failure_domain;
-    sp.stripe_width = map.policy.stripe_width;
+    sp.size = layout.logical_size;
+    sp.chunk_size = layout.chunk_size;
+    sp.width = layout.policy.width;
+    sp.failure_domain = layout.policy.failure_domain;
+    sp.stripe_width = layout.policy.stripe_width;
     return sp;
 }
 
@@ -256,10 +257,10 @@ RawstorObjectSpec object_spec(const WireMap& map) {
 // here needs to mark where one chunk's own group ends and the next
 // begins.
 std::vector<rawstd::URI>
-build_target_uris(const WireMap& map, const RawstdUUID& version_id) {
+build_target_uris(const WireLayout& layout, const RawstdUUID& version_id) {
     std::vector<rawstd::URI> uris;
-    for (uint64_t i = 0; i < map.chunks.size(); ++i) {
-        std::vector<rawstd::URI> chunk = chunk_targets(map, i, version_id);
+    for (uint64_t i = 0; i < layout.chunks.size(); ++i) {
+        std::vector<rawstd::URI> chunk = chunk_targets(layout, i, version_id);
         uris.insert(uris.end(), chunk.begin(), chunk.end());
     }
     return uris;
@@ -309,7 +310,7 @@ rawstd::Task<uint64_t> Backend::_obj_create(
     co_return out.revision;
 }
 
-rawstd::Task<WireMap>
+rawstd::Task<WireLayout>
 Backend::_resolve(const RawstdUUID& id, const RawstdUUID& version_id) {
     RawstorFrameBasic request{
         .head =
@@ -326,7 +327,7 @@ Backend::_resolve(const RawstdUUID& id, const RawstdUUID& version_id) {
     std::vector<unsigned char> data = co_await exchange(
         &request, sizeof(request), RAWSTOR_CMD_RESOLVE, SIZE_MAX
     );
-    co_return decode_object_map(data);
+    co_return decode_object_layout(data);
 }
 
 rawstd::Task<WireResized> Backend::_obj_resize(
@@ -362,7 +363,7 @@ rawstd::Task<WireResized> Backend::_obj_resize(
     co_return ret;
 }
 
-rawstd::Task<WireMap>
+rawstd::Task<WireLayout>
 Backend::_obj_remove(const RawstdUUID& idempotency_key, const RawstdUUID& id) {
     RawstorFrameObjOp request{
         .head =
@@ -381,7 +382,7 @@ Backend::_obj_remove(const RawstdUUID& idempotency_key, const RawstdUUID& id) {
     std::vector<unsigned char> data = co_await exchange(
         &request, sizeof(request), RAWSTOR_CMD_OBJ_REMOVE, SIZE_MAX
     );
-    co_return decode_object_map(data);
+    co_return decode_object_layout(data);
 }
 
 rawstd::Task<uint64_t> Backend::_obj_commit_version(
@@ -504,7 +505,7 @@ rawstd::Task<void> Backend::_connect() {
 // LIST reports registered objects as whole-object rows (no offsets) and
 // native members as chunk rows at their physical chunk offsets; the row
 // type alone tells them apart. Filtered whole-object queries resolve the
-// object's WireMap.
+// object's WireLayout.
 rawstd::Task<void> Backend::list_chunks(
     RawstdUUID id, unsigned int limit, std::vector<ChunkGroup>& chunks,
     RawstdUUID& token, RawstdUUID account, RawstdUUID version_id,
@@ -536,9 +537,9 @@ rawstd::Task<void> Backend::list_chunks(
     }
     token = {};
 
-    WireMap map;
+    WireLayout layout;
     try {
-        map = co_await _resolve(id, version_id);
+        layout = co_await _resolve(id, version_id);
     } catch (const std::system_error& e) {
         if (e.code().value() != ENOENT) {
             throw;
@@ -547,9 +548,9 @@ rawstd::Task<void> Backend::list_chunks(
     }
 
     ChunkGroup group{id, {}, {}};
-    group.offsets.reserve(map.chunks.size());
-    for (uint64_t i = 0; i < map.chunks.size(); ++i) {
-        group.offsets.push_back(i * map.chunk_size);
+    group.offsets.reserve(layout.chunks.size());
+    for (uint64_t i = 0; i < layout.chunks.size(); ++i) {
+        group.offsets.push_back(i * layout.chunk_size);
     }
     if (!group.offsets.empty()) {
         chunks.push_back(std::move(group));
@@ -669,7 +670,7 @@ rawstd::Task<void> Backend::create(
     if (member_role != RAWSTOR_MEMBER_DATA || offset != 0) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
-    // An mds:// object is always chunked: the MDS map is per-chunk, and
+    // An mds:// object is always chunked: the MDS layout is per-chunk, and
     // there is no single-chunk layout for it to fall back on.
     if (sp.size == 0 || sp.chunk_size == 0) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
@@ -685,7 +686,7 @@ rawstd::Task<void> Backend::create(
     );
 
     /* Materialize every chunk object on its OSTs. */
-    WireMap map = co_await _resolve(id, RawstdUUID{});
+    WireLayout layout = co_await _resolve(id, RawstdUUID{});
 
     // co_await isn't allowed inside a catch block, so the failure is only
     // recorded here; rolling back happens just below, outside the
@@ -696,9 +697,9 @@ rawstd::Task<void> Backend::create(
         // out across every chunk group in build_target_uris()'s own
         // flat string, and already rolls back whatever chunks it managed
         // to create before a later one's own failure -- only the object
-        // map registration itself is left for this call to roll back.
-        co_await Target(build_target_uris(map, RawstdUUID{}))
-            .create(_queue, object_spec(map), owner);
+        // layout registration itself is left for this call to roll back.
+        co_await Target(build_target_uris(layout, RawstdUUID{}))
+            .create(_queue, object_spec(layout), owner);
     } catch (...) {
         error = std::current_exception();
     }
@@ -728,7 +729,7 @@ rawstd::Task<void> Backend::remove(
     /*
      * The versions go first, each exactly as remove_version() removes it:
      * unregistered at the MDS, then destroyed on the members it recorded,
-     * which are found through the object's map -- still there at this
+     * which are found through the object's layout -- still there at this
      * point. A crash in between leaves the object registered with the
      * versions that remain, and a retry removes those.
      */
@@ -757,22 +758,22 @@ rawstd::Task<void> Backend::remove(
 
     /*
      * Then unregister the object (docs/mds.md, deletion order): an
-     * unregistered map means no new opens while the chunks below are
+     * unregistered layout means no new opens while the chunks below are
      * destroyed. The MDS still refuses with EBUSY -- before any data is
      * touched -- if a version was created since the versions above were
      * removed. A crash in between leaves unregistered chunk objects: the
-     * same garbage class as a crashed version removal. The map to destroy
+     * same garbage class as a crashed version removal. The layout to destroy
      * comes back with the reply -- also on a retry whose first reply got
      * lost, when the object is already gone (the MDS replays it by
      * idempotency_key).
      */
-    WireMap map = co_await _obj_remove(idempotency_key, id);
+    WireLayout layout = co_await _obj_remove(idempotency_key, id);
 
     // Target::remove() (target.hpp's own doc comment) already fans out
     // across every URI of every chunk group in build_target_uris()'s
     // own flat string.
     try {
-        co_await Target(build_target_uris(map, RawstdUUID{})).remove(_queue);
+        co_await Target(build_target_uris(layout, RawstdUUID{})).remove(_queue);
     } catch (const std::system_error& e) {
         if (e.code().value() != ENOENT) {
             throw;
@@ -789,7 +790,7 @@ rawstd::Task<void> Backend::resize(
     }
 
     /* For the chunk_size to validate new_size against. */
-    WireMap before = co_await _resolve(id, RawstdUUID{});
+    WireLayout before = co_await _resolve(id, RawstdUUID{});
 
     // Growth only ever adds whole chunks (create()'s own invariant: every
     // chunk is exactly chunk_size), and an object without a chunk_size
@@ -808,8 +809,8 @@ rawstd::Task<void> Backend::resize(
     mds::WireResized resized =
         co_await _obj_resize(idempotency_key, id, new_size);
 
-    /* Re-fetch: the map now has whatever new chunks the MDS reserved. */
-    WireMap after = co_await _resolve(id, RawstdUUID{});
+    /* Re-fetch: the layout now has whatever new chunks the MDS reserved. */
+    WireLayout after = co_await _resolve(id, RawstdUUID{});
 
     /* The new chunks belong to the object's own owner, as the MDS has it. */
     RawstdUUID owner = resized.owner;
@@ -818,8 +819,8 @@ rawstd::Task<void> Backend::resize(
      * Materialize the new chunks, one copy at a time: a copy that already
      * exists was made by an earlier attempt of this same resize, so a
      * retry only fills in what's still missing. No rollback -- the new
-     * chunks are in the map either way, and retrying the same idempotency_key
-     * finishes the job.
+     * chunks are in the layout either way, and retrying the same
+     * idempotency_key finishes the job.
      */
     for (uint64_t i = resized.old_nchunks; i < after.chunks.size(); ++i) {
         for (const auto& member : after.chunks[i]) {
@@ -849,7 +850,7 @@ rawstd::Task<void> Backend::resize(
     }
 
     // A transfer meanwhile writes the members of the chunks it finds in the
-    // map, and these were not there yet, or did not exist. So the owner is
+    // layout, and these were not there yet, or did not exist. So the owner is
     // asked again after they are created (the same OBJ_RESIZE, which applies
     // nothing and reports the owner as it is then), and the new chunks follow
     // it until the owner is the one they were written with.
@@ -906,14 +907,14 @@ rawstd::Task<RawstdUUID> Backend::_obj_transfer(
     co_return ret;
 }
 
-// Records `owner` with every member of the chunks of `map` from `first_chunk`
-// on, one at a time.
+// Records `owner` with every member of the chunks of `layout` from
+// `first_chunk` on, one at a time.
 rawstd::Task<void> Backend::_set_members_owner(
-    const WireMap& map, uint64_t first_chunk, const RawstdUUID& owner
+    const WireLayout& layout, uint64_t first_chunk, const RawstdUUID& owner
 ) {
     bool unaddressed = false;
-    for (uint64_t i = first_chunk; i < map.chunks.size(); ++i) {
-        for (const auto& member : map.chunks[i]) {
+    for (uint64_t i = first_chunk; i < layout.chunks.size(); ++i) {
+        for (const auto& member : layout.chunks[i]) {
             // A member the topology has no address for cannot be reached:
             // the others are done first, then the transfer fails, so that
             // the caller does not take it for complete.
@@ -924,7 +925,9 @@ rawstd::Task<void> Backend::_set_members_owner(
             auto slot = co_await Slot::create(_queue, slot_location(member));
             std::exception_ptr error;
             try {
-                co_await slot->set_owner(map.id, i * map.chunk_size, owner);
+                co_await slot->set_owner(
+                    layout.id, i * layout.chunk_size, owner
+                );
             } catch (...) {
                 error = std::current_exception();
             }
@@ -954,8 +957,8 @@ rawstd::Task<void> Backend::set_owner(
     // A transfer storm can go on, but not forever.
     const unsigned int max_rounds = 16;
     for (unsigned int round = 0; round < max_rounds; ++round) {
-        WireMap map = co_await _resolve(id, RawstdUUID{});
-        co_await _set_members_owner(map, 0, written);
+        WireLayout layout = co_await _resolve(id, RawstdUUID{});
+        co_await _set_members_owner(layout, 0, written);
 
         RawstdUUID current = co_await _obj_transfer(idempotency_key, id, owner);
         if (rawstd_uuid_is_nil(&current)) {
@@ -979,7 +982,7 @@ rawstd::Task<void> Backend::create_version(
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
 
-    WireMap map = co_await _resolve(id, RawstdUUID{});
+    WireLayout layout = co_await _resolve(id, RawstdUUID{});
 
     /*
      * The write barrier (docs/mds.md, "Versions"): every DATA member of
@@ -987,16 +990,16 @@ rawstd::Task<void> Backend::create_version(
      * or none.
      */
     std::vector<Target> barrier;
-    for (uint64_t i = 0; i < map.chunks.size(); ++i) {
-        for (const WireSlot& slot : map.chunks[i]) {
+    for (uint64_t i = 0; i < layout.chunks.size(); ++i) {
+        for (const WireSlot& slot : layout.chunks[i]) {
             if (slot.location.empty() ||
-                (map.policy.width % 2 == 0 &&
-                 slot.slot_index == map.policy.width)) {
+                (layout.policy.width % 2 == 0 &&
+                 slot.slot_index == layout.policy.width)) {
                 continue;
             }
             barrier.emplace_back(
                 std::vector<rawstd::URI>{chunk_slot_target(
-                    map.id, i, slot, map.chunk_size, version_id
+                    layout.id, i, slot, layout.chunk_size, version_id
                 )}
             );
         }
@@ -1005,7 +1008,7 @@ rawstd::Task<void> Backend::create_version(
     freezes.reserve(barrier.size());
     for (const Target& t : barrier) {
         freezes.push_back(
-            t.freeze(_queue, version_freeze_lease(map.chunks.size()))
+            t.freeze(_queue, version_freeze_lease(layout.chunks.size()))
         );
     }
     std::vector<size_t> frozen;
@@ -1024,7 +1027,7 @@ rawstd::Task<void> Backend::create_version(
     if (!error) {
         try {
             co_await _create_version_frozen(
-                idempotency_key, id, version_id, map
+                idempotency_key, id, version_id, layout
             );
         } catch (...) {
             error = std::current_exception();
@@ -1068,7 +1071,7 @@ rawstd::Task<void> Backend::create_version(
 
 rawstd::Task<void> Backend::_create_version_frozen(
     const RawstdUUID& idempotency_key, const RawstdUUID& id,
-    const RawstdUUID& version_id, const WireMap& map
+    const RawstdUUID& version_id, const WireLayout& layout
 ) {
 
     /*
@@ -1078,18 +1081,18 @@ rawstd::Task<void> Backend::_create_version_frozen(
      * (legitimately shorter, pre-resize) version.
      */
     std::vector<mds::WireVersionMember> members;
-    for (uint64_t i = map.chunks.size(); i-- > 0;) {
+    for (uint64_t i = layout.chunks.size(); i-- > 0;) {
         bool any = false;
         std::exception_ptr last_error;
-        for (const WireSlot& slot : map.chunks[i]) {
+        for (const WireSlot& slot : layout.chunks[i]) {
             if (slot.location.empty() ||
-                (map.policy.width % 2 == 0 &&
-                 slot.slot_index == map.policy.width)) {
+                (layout.policy.width % 2 == 0 &&
+                 slot.slot_index == layout.policy.width)) {
                 continue;
             }
             try {
                 Target t({chunk_slot_target(
-                    map.id, i, slot, map.chunk_size, version_id
+                    layout.id, i, slot, layout.chunk_size, version_id
                 )});
                 // `t`'s own path already carries version_id -- Target::
                 // create_version()'s own already-bound branch takes it,
@@ -1158,14 +1161,14 @@ rawstd::Task<void> Backend::_remove_version(
      * members it recorded -- a member that no longer resolves (location
      * changed, OST replaced) is left for the reconstruct scan.
      */
-    WireMap map = co_await _resolve(id, RawstdUUID{});
+    WireLayout layout = co_await _resolve(id, RawstdUUID{});
 
     std::exception_ptr error;
     for (const mds::WireVersionMember& m : members) {
-        if (m.logical_index >= map.chunks.size()) {
+        if (m.logical_index >= layout.chunks.size()) {
             continue;
         }
-        const std::vector<WireSlot>& slots = map.chunks[m.logical_index];
+        const std::vector<WireSlot>& slots = layout.chunks[m.logical_index];
         auto it =
             std::find_if(slots.begin(), slots.end(), [&m](const WireSlot& s) {
                 return memcmp(
@@ -1182,7 +1185,7 @@ rawstd::Task<void> Backend::_remove_version(
         }
         try {
             Target t({chunk_slot_target(
-                map.id, m.logical_index, *it, map.chunk_size, version_id
+                layout.id, m.logical_index, *it, layout.chunk_size, version_id
             )});
             co_await t.remove(_queue);
         } catch (const std::exception& e) {
@@ -1199,27 +1202,27 @@ rawstd::Task<void> Backend::_remove_version(
 // queries every one of that chunk's own real member locations
 // concurrently through Target's own resolve_meta() (target.cpp): every
 // location queried, a zero-filled entry for one that doesn't answer. A
-// non-nil `version_id` resolves that version's own map and members.
+// non-nil `version_id` resolves that version's own layout and members.
 // Every location here is already a bare ost:// member, never itself
 // mds://, so there's no further flattening to do. `offset` not landing on a
-// real chunk boundary (including a WireMap whose own chunk_size is somehow 0)
-// is -ENOENT, same as a plain target's own chunk_uris_at_offset() (target.cpp)
-// finding no chunk there. A member persists only its own chunk's shape, not
-// the object's placement policy, so every answering entry gets
-// failure_domain/stripe_width from the map -- which is also what
+// real chunk boundary (including a WireLayout whose own chunk_size is somehow
+// 0) is -ENOENT, same as a plain target's own chunk_uris_at_offset()
+// (target.cpp) finding no chunk there. A member persists only its own chunk's
+// shape, not the object's placement policy, so every answering entry gets
+// failure_domain/stripe_width from the layout -- which is also what
 // rawstor_target_spec() reports, through resolve_spec().
 rawstd::Task<std::vector<RawstorObjectMeta>> Backend::meta(
     const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id
 ) {
-    WireMap map = co_await _resolve(id, version_id);
-    uint64_t index = chunk_index_at(map, offset);
+    WireLayout layout = co_await _resolve(id, version_id);
+    uint64_t index = chunk_index_at(layout, offset);
     std::vector<RawstorObjectMeta> ret = co_await resolve_meta(
-        _queue, chunk_locations(map, index), id, offset, version_id
+        _queue, chunk_locations(layout, index), id, offset, version_id
     );
     for (RawstorObjectMeta& m : ret) {
         if (m.state != RAWSTOR_OBJECT_SYNC_STATE_UNREACHABLE) {
-            m.spec.failure_domain = map.policy.failure_domain;
-            m.spec.stripe_width = map.policy.stripe_width;
+            m.spec.failure_domain = layout.policy.failure_domain;
+            m.spec.stripe_width = layout.policy.stripe_width;
         }
     }
     co_return ret;
@@ -1257,8 +1260,8 @@ Backend::set_object(const RawstdUUID&, const RawstdUUID&, uint64_t, int) {
 
 rawstd::Task<std::vector<rawstd::URI>>
 Backend::resolve_targets(const RawstdUUID& id, const RawstdUUID& version_id) {
-    WireMap map = co_await _resolve(id, version_id);
-    co_return build_target_uris(map, version_id);
+    WireLayout layout = co_await _resolve(id, version_id);
+    co_return build_target_uris(layout, version_id);
 }
 
 rawstd::Task<void> Backend::close() {

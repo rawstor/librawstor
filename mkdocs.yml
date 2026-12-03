@@ -38,6 +38,7 @@ nav:
   - Services:
       - rawstor-ost: ost.md
       - rawstor-mds: mds-server.md
+      - MDS database schema: mds-database.md
       - rawstor-vhost: vhost.md
       - rawstor-vduse: vduse.md
       - Configuration: configuration.md

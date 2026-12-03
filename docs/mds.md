@@ -11,16 +11,16 @@ numbers its stages separately.
 | `rawstor-mds` server, `-w/--workers` threads | 1 | ✅ | `mds/src/main.cpp`, `mds/src/server.cpp` |
 | SQLite store (WAL, `synchronous=FULL`) | 1 | ✅ | `mds/src/store.cpp`, `mds/src/sqlite_database.cpp` |
 | `OBJ_CREATE` / `RESOLVE` / `OBJ_RESIZE` / `OBJ_REMOVE` | 1 | ✅ | `mds/src/client.cpp`, `src/mds_backend.cpp` |
-| Explicit chunk map, client-side routing by chunk | 1 | ✅ | `src/mds_backend.cpp`, `src/object.cpp` |
+| Explicit chunk layout, client-side routing by chunk | 1 | ✅ | `src/mds_backend.cpp`, `src/object.cpp` |
 | Weighted HRW placement, `failure_domain`, `stripe_width` | 1 | ✅ | `mds/src/placement.cpp` |
 | Unsatisfiable topology hard-fails | 1 | ✅ | `mds/src/placement.cpp` |
 | Topology in the database, entered by OST registration (`OST_REGISTER`), heartbeat lease | 1 | ✅ | `mds/src/store.cpp`, `ost/src/registrar.cpp`, [OST registration](#ost-registration) |
 | Idempotent mutations (`idempotency_key`, `applied_mutations`, 1-day expiry) | 1 | ✅ | `mds/src/store.cpp` |
 | Grow-only resize | 1 | ✅ | `mds/src/store.cpp` (shrink refused) |
-| `revision` per object: the version of its map, not a fence | 1 | ✅ | stored and returned by `OBJ_*`; [revision](#revision) |
+| `revision` per object: the version of its layout, not a fence | 1 | ✅ | stored and returned by `OBJ_*`; [revision](#revision) |
 | `updatePlacement` / migration / rebalance | 1 | ❌ | [Migration design](migration.md) |
 | One connection per (OST, object) serving all its chunks | 1 | 🟡 | one connection pool per chunk slot (`SET_OBJECT` with the chunk offset) |
-| `--reconstruct`: rebuild the live map from `LIST` + `META` | 1 | ✅ | `mds/src/main.cpp` |
+| `--reconstruct`: rebuild the live layout from `LIST` + `META` | 1 | ✅ | `mds/src/main.cpp` |
 | `LIST` limited to one location of the topology, told by its URI: the objects with a slot or a version member on it | 1 | ✅ | `mds/src/store.cpp`, `rawstor_location_list_held()`, [Migration](migration.md#mds-side) |
 | `--reconstruct`: register complete versions, collect garbage | 2 | ❌ | version records are skipped |
 | Scrub: full MDS serving the same scan from its own index | — | ❌ | — |
@@ -38,7 +38,7 @@ numbers its stages separately.
 | Version redundancy status surfacing | 2 | ❌ | TODO |
 | vhost/QEMU flush hook for versions | 2 | ❌ | the CLI assumes no concurrent writer |
 | Space samples sent by the OSTs, `LOCATION_INFO` from them | — | ✅ | `ost/src/registrar.cpp`, `mds/src/store.cpp` |
-| Member digest against the map; a lasting disagreement lists the OST and logs the difference | — | ✅ | `mds/src/store.cpp`, `mds/src/reconciler.cpp`, [Member digest](#space-and-the-member-digest) |
+| Member digest against the layout; a lasting disagreement lists the OST and logs the difference | — | ✅ | `mds/src/store.cpp`, `mds/src/reconciler.cpp`, [Member digest](#space-and-the-member-digest) |
 | `LIST_LOCATIONS`: the locations of the topology, paged like `LIST`; `rawstor location list` | — | ✅ | `mds/src/client.cpp`, `src/wire_backend.cpp`, `cli/locations.c` |
 | `HANDSHAKE`: feature bits, the first request of every connection (no protocol version) | — | ✅ | [Protocol](protocol.md), `src/wire_backend.cpp`, `ost/src/client.cpp`, `mds/src/client.cpp` |
 | Unified response frame `{res, len, hash}` | — | ❌ | — |
@@ -66,7 +66,7 @@ never passes through it.
 ```mermaid
 flowchart TB
     Client(["Client<br/>librawstor, mds://mds:7776/U"])
-    MDS[("rawstor-mds<br/>object map, versions<br/>(SQLite)")]
+    MDS[("rawstor-mds<br/>object layout, versions<br/>(SQLite)")]
     Topo[/"topology table<br/>OST roster, domains, weights"/]
     subgraph OSTs ["rawstor-ost servers: the data"]
         direction LR
@@ -78,7 +78,7 @@ flowchart TB
     OSTs -. "OST_REGISTER every heartbeat:<br/>location, domain, weight, sample" .-> Topo
     Topo --- MDS
     Client -- "control: OBJ_CREATE / RESOLVE / OBJ_RESIZE /<br/>OBJ_REMOVE / OBJ_*_VERSION*" --> MDS
-    MDS -- "chunk map: slots + OST locations" --> Client
+    MDS -- "chunk layout: slots + OST locations" --> Client
     Client == "data: READ / WRITE / ... to each chunk's OSTs<br/>(MDS not involved)" ==> OSTs
     MDS -. "reconstruct: LIST + META" .-> OSTs
 ```
@@ -87,7 +87,7 @@ The client-side `mds::Backend` and `ost::Backend` inherit their shared network
 transport and member commands from `wire::Backend` (`src/wire_backend.*`).
 MDS encodes object commands and decodes their responses directly in
 `mds::Backend`, using that same connection and CID response dispatcher. MDS overrides whole-object operations to resolve
-its chunk map; `Target::open()` expands an `mds://` target through
+its chunk layout; `Target::open()` expands an `mds://` target through
 `Backend::resolve_targets()` into the ordinary multi-chunk target of the
 object's real members and opens that, so the MDS is not involved in the
 object's I/O after open. Native witness metadata
@@ -118,12 +118,12 @@ redesign.
 
 - **OST side is the durable ground truth.** Every chunk is *self-describing*:
   alongside the chunk data the OST keeps metadata about that chunk itself
-  (`chunk_meta`). Losing the MDS map is therefore **not** fatal — it can be
+  (`chunk_meta`). Losing the MDS layout is therefore **not** fatal — it can be
   rebuilt by scanning all OSTs.
 - **MDS is an index over that truth.** It is the normal source for
   `openObject`, but it is recoverable, so v1 runs a single instance.
 - **MDS is off the hot path — including the moment of a disk failure.** The
-  map is read once at object open and cached; degrade decisions during I/O are
+  layout is read once at object open and cached; degrade decisions during I/O are
   made and recorded by the client on surviving members through synchronous
   configuration barriers, including the witness when declared. The witness
   is updated on first write, degradation, resync completion and clean close;
@@ -136,16 +136,16 @@ redesign.
   (the shared metadata subset), and a full MDS is a server speaking the same
   protocol without the data opcodes.
 
-Why the explicit map works for block storage: with 1 GiB chunks a 1 TiB object
-has **≤ 1024** map entries (a few KiB), so the map is stored **explicitly**
+Why the explicit layout works for block storage: with 1 GiB chunks a 1 TiB object
+has **≤ 1024** layout entries (a few KiB), so the layout is stored **explicitly**
 rather than computed (unlike Ceph/CRUSH). The deterministic placement function
 is only the *generator* of placements at create/grow time and the reference
 used when rebuilding by scan.
 
 | | Ceph (4 MiB objects) | rawstor block (1+ GiB chunks) |
 |---|---|---|
-| 1 TiB object | ~256 000 objects | **≤ 1024 map entries** |
-| Per-object map | huge, computed (CRUSH) | **tiny, stored explicitly** |
+| 1 TiB object | ~256 000 objects | **≤ 1024 layout entries** |
+| Per-object layout | huge, computed (CRUSH) | **tiny, stored explicitly** |
 | MDS on hot path | — | **no, allocation only** |
 
 ## Compatibility stance
@@ -185,13 +185,13 @@ in four places and spent on one addition:
 | Draft decision | Verdict | Why |
 |---|---|---|
 | Separate MDS wire protocol, distinct magic `rsmd` | **Changed: single protocol with OST** | An OST doubles as a partial MDS (the witness subset — `META` and the register's requests — already exists on OSTs today); one framing/parsing stack; misconnection safety comes from `-ENOSYS` on unknown opcodes instead of a magic mismatch |
-| Explicit stored map (not CRUSH-computed) | Keep | ≤ 1024 entries/TiB; placement function stays the generator |
+| Explicit stored layout (not CRUSH-computed) | Keep | ≤ 1024 entries/TiB; placement function stays the generator |
 | Weighted rendezvous (HRW) placement | Keep | deterministic, minimal reshuffle, stateless, O(N) fine at this scale |
 | Hand-rolled packed structs, count prefixes, `format_version` | Keep | codebase idiom, no new dependency |
 | Chunk identity rides `RawstorFrameBasicPayload` unchanged | Keep | see *Chunk identity* |
 | Opaque stable `ost_id` (UUID), resolved via topology | Keep | required for HRW stability |
-| epoch-fence (client cache vs per-chunk hard gate) | **Dropped** | the chunk's register epoch is the hard gate ([Migration](migration.md)); `revision` per object is only the version of the map, see [revision](#revision) |
-| Shard by `id`; primary + replicated log per shard; reads from any replica | **Replaced in v1: single MDS instance** | witness availability does not require MDS replication (a dead witness = one lost vote); the map is rebuildable by scan; replication is v2, the epoch/CAS model below is compatible with primary+log |
+| epoch-fence (client cache vs per-chunk hard gate) | **Dropped** | the chunk's register epoch is the hard gate ([Migration](migration.md)); `revision` per object is only the version of the layout, see [revision](#revision) |
+| Shard by `id`; primary + replicated log per shard; reads from any replica | **Replaced in v1: single MDS instance** | witness availability does not require MDS replication (a dead witness = one lost vote); the layout is rebuildable by scan; replication is v2, the epoch/CAS model below is compatible with primary+log |
 
 ## Chunk identity
 
@@ -243,6 +243,9 @@ addresses it -- comma-separated, same as any plain mirrored target --
 rather than a naming-scheme component; `-` is LVM's own separator since
 its naming forbids `:`.)
 
+For the physical SQLite tables and constraints, see the
+[MDS database schema](mds-database.md).
+
 ### `chunk_meta` — one schema, two layers
 
 Mirroring (implemented) already stores a per-copy consistency tuple on every
@@ -266,7 +269,7 @@ chunk_meta {
   redundancy               // mirror{R} | ec{k,m} — how to decode
   slot_index
   member_role              // DATA = 1 | WITNESS = 2 — witness records are metadata-only
-                           // and are excluded from the map reconstruct
+                           // and are excluded from the layout reconstruct
   created_at, project_id
   // per-slot consistency (exists today, per mirroring.md)
   size, state, mirror_epoch, sync_id, sync_id_history[4]
@@ -298,11 +301,11 @@ object_descriptor {
     placement_seed
   },
   project_id, created_at,
-  revision                              // monotonic, ++ on any map/descriptor
+  revision                              // monotonic, ++ on any layout or descriptor
                                          // change (incl. version, resize)
 }
 
-chunk_map[logical_index] = {
+chunk_layout[logical_index] = {
   slots: [ {slot_index, ost_id} * width ] // who holds each copy/shard
   // physical existence ("materialized") is an OST fact, not tracked strictly
 }
@@ -320,7 +323,7 @@ witness[id, chunk_offset] = {
 }
 ```
 
-The same model as a diagram: one descriptor per object, a `chunk_map`
+The same model as a diagram: one descriptor per object, a `chunk_layout`
 entry per chunk with `width` slots, each slot naming one OST from the
 topology; a version records which slots hold it.
 
@@ -328,8 +331,8 @@ topology; a version records which slots hold it.
 classDiagram
     direction TB
     object_descriptor "1" *-- "1" policy
-    object_descriptor "1" *-- "nchunks" chunk_map : logical_index
-    chunk_map "1" *-- "width" slot
+    object_descriptor "1" *-- "nchunks" chunk_layout : logical_index
+    chunk_layout "1" *-- "width" slot
     object_descriptor "1" *-- "*" version : version_id
     version "1" o-- "*" slot : members
     object_descriptor "1" *-- "0..*" witness
@@ -347,7 +350,7 @@ classDiagram
       stripe_width
       placement_seed
     }
-    class chunk_map {
+    class chunk_layout {
       <<one per chunk>>
       logical_index
     }
@@ -376,7 +379,7 @@ classDiagram
 
 Two classes of state, by recoverability:
 
-- `object_descriptor` / `chunk_map` / `versions` — an **index**; DR = rebuild
+- `object_descriptor` / `chunk_layout` / `versions` — an **index**; DR = rebuild
   by OST scan (below).
 - `witness` records (SQLite `witnesses` table) — **not** rebuildable by scan (they *are* the extra vote).
   Losing them degrades availability (auto-start requires a data majority
@@ -395,7 +398,7 @@ which is what *Reconstruct / DR* waits for.
 | Method | When | Hot? |
 |--------|------|------|
 | `createObject(size, chunk_size, policy) -> {id, revision}` | once | no |
-| `openObject(id) -> {descriptor, revision, chunk_map}` | at open | **only hot read**, client-cached |
+| `openObject(id) -> {descriptor, revision, chunk_layout}` | at open | **only hot read**, client-cached |
 | `resizeObject(id, new_size)` | grow (v1: grow-only) | no |
 | `version(id, version_id)` | version -- `version_id` is client-generated, like `id` itself | no |
 | `updatePlacement(id, index, slots)` | rebalance/recovery | rare |
@@ -408,7 +411,7 @@ ad hoc).
 
 > Optimization (optional, v2+): with deterministic placement the client can
 > derive placement locally from `{descriptor + exception-list + topology}`,
-> pushing MDS even further off the path. Base design returns the explicit map.
+> pushing MDS even further off the path. Base design returns the explicit layout.
 
 ## Idempotent mutations
 
@@ -416,7 +419,7 @@ A control connection can drop after the MDS committed a mutation but before
 its reply reached the client. The client's `Slot` then reconnects and retries
 the whole operation -- which, applied a second time, either fails for no real
 reason (`OBJ_CREATE` -> `EEXIST`, `OBJ_REMOVE` -> `ENOENT`) or, worse, silently
-does the wrong thing (a resize that already grew the map "sees" no chunks left
+does the wrong thing (a resize that already grew the layout "sees" no chunks left
 to create). So every mutating request is made idempotent:
 
 - **`idempotency_key`.** `Slot` generates a UUID once per mutating call (create, remove,
@@ -424,7 +427,7 @@ to create). So every mutating request is made idempotent:
   and every attempt carries that same one. `OBJ_CREATE`, `OBJ_RESIZE`,
   `OBJ_REMOVE`, `OBJ_COMMIT_VERSION`, `OBJ_REMOVE_VERSION` and `OBJ_TRANSFER`
   send it ([protocol](protocol.md)).
-- **The MDS records what it applied.** An `applied_mutations` table maps `idempotency_key` to the
+- **The MDS records what it applied.** An `applied_mutations` table associates `idempotency_key` with the
   command, the object and the reply's result, written in the same SQLite
   transaction as the mutation itself -- a committed mutation always has its
   record. A request whose `idempotency_key` is recorded is not applied again: it gets the
@@ -432,7 +435,7 @@ to create). So every mutating request is made idempotent:
   `EINVAL`. Only successes are recorded (a failed request changed nothing, so a
   retry of it simply runs); records expire after a day, far beyond any retry.
 - **Replies carry what a retry needs to finish.** `OBJ_RESIZE` returns the
-  chunk count the object grew from, `OBJ_REMOVE` the map the object had --
+  chunk count the object grew from, `OBJ_REMOVE` the layout the object had --
   both are gone from the MDS's live state once the first attempt applied them.
 - **The client's own part is resumable.**
   - *create*: a failure while creating the chunks rolls back (copies, then the
@@ -440,8 +443,8 @@ to create). So every mutating request is made idempotent:
     gone creates it afresh.
   - *resize*: creates the chunks from the returned count on, one copy at a
     time; an `EEXIST` copy was made by an earlier attempt and counts as done.
-    No rollback: the chunks are in the map, and a retry fills in the rest.
-  - *remove*: destroys the chunks of the returned map (`ENOENT` tolerated).
+    No rollback: the chunks are in the layout, and a retry fills in the rest.
+  - *remove*: destroys the chunks of the returned layout (`ENOENT` tolerated).
   - *version*: a CoW copy that already exists (`EEXIST`) was taken by an
     earlier attempt (the `version_id` is unique to the call); the commit then
     replays.
@@ -455,14 +458,14 @@ sequenceDiagram
     participant O as OSTs
     Note over C: idempotency_key generated once, before the retry loop
     C->>M: OBJ_RESIZE(id, idempotency_key, new_size)
-    M->>M: grow the map, record (idempotency_key -> epoch, old_nchunks)<br/>in the same transaction
+    M->>M: grow the layout, record (idempotency_key -> revision, old_nchunks)<br/>in the same transaction
     M--xC: reply lost (connection drops)
     Note over C: reconnect, retry the same operation
     C->>M: OBJ_RESIZE(id, idempotency_key, new_size)
     M->>M: idempotency_key already applied: replay
-    M-->>C: the recorded epoch, old_nchunks
+    M-->>C: the recorded revision, old_nchunks
     C->>M: RESOLVE(id)
-    M-->>C: map with the new chunks
+    M-->>C: layout with the new chunks
     C->>O: create chunks old_nchunks.. (EEXIST = already there)
 ```
 
@@ -527,7 +530,7 @@ i.e. one member with one vote in the mirror quorum.
 
 Role: `place(id, index, topology) -> [ (slot_index, ost_id) * width ]`.
 Used only at create/grow (generate the plan) and at rebalance/recovery (where
-to put a rebuilt slot). The MDS map stays authoritative; the function is a
+to put a rebuilt slot). The MDS layout stays authoritative; the function is a
 generator.
 
 - **Algorithm: weighted rendezvous (HRW)** hashing — deterministic, capacity-
@@ -624,7 +627,7 @@ reads them per the scheme (encode/decode is client-side):
 ## I/O path (MDS not involved)
 
 ```
-client holds the cached map: which OST owns which (logical_index, slot)
+client holds the cached layout: which OST owns which (logical_index, slot)
   |
   |- splits the request at chunk boundaries ONLY to pick owning OST(s)
   |- encodes per redundancy (mirror: copy; EC: shards)
@@ -646,8 +649,8 @@ sequenceDiagram
     participant A as OST a
     participant B as OST b
     C->>M: RESOLVE(id)
-    M-->>C: descriptor + chunk map (slots, locations)
-    Note over C: map cached, MDS is off the I/O path from here
+    M-->>C: descriptor + chunk layout (slots, locations)
+    Note over C: layout cached, MDS is off the I/O path from here
     par one connection per OST and object
         C->>A: SET_OBJECT(id, chunk_offset)
         C->>A: WRITE(offset, len) ... pipelined by cid
@@ -661,14 +664,13 @@ sequenceDiagram
 
 ## revision
 
-One counter per object: the version of its map (`object.revision`). The MDS
-increments it on every change of the map or the descriptor (resize, a version
-committed, a change of members) and returns it in the answer of every `OBJ_*`
-request.
+The MDS advances `object.revision` when the object layout or descriptor
+changes, for example on resize, version commit, or a change of members.
+A chunk layout revision identifies the ordered slots of one chunk.
 
 - It is the **compare-and-set token** of the MDS mutations.
-- It is the **validator of a client's cached map**: a client that sees a higher
-  value than the one it holds knows its map is older.
+- It is the **validator of a client's cached layout**: a client that sees a higher
+  value than the one it holds knows its layout is older.
 - Writes carry the chunk's register epoch. A stale writer receives
   `-ESTALE` and reads the register to adopt the current configuration.
 
@@ -679,10 +681,10 @@ change such as excluding an unreachable OST advances the chunk epoch while
 preserving this reference. In a referenced layout, each dense index selects
 one slot target.
 
-Ordinary `RESOLVE` supplies the published map for open. A writer that needs
+Ordinary `RESOLVE` supplies the published layout for open. A writer that needs
 another revision asks for the object, chunk and exact `revision`. Begin
 persists the transition and final layouts before returning. Finalize publishes
-the final map, and recording the decided settle retires the old and transition
+the final layout, and recording the decided settle retires the old and transition
 layouts for that chunk. A request for a retired layout returns `-ESTALE`.
 See [Resolving slots during a change](migration.md#resolving-slots-during-a-change).
 
@@ -925,7 +927,7 @@ visible once the orchestrator has verified its barrier:
 - **Object deletion removes the versions first**: the client removes each
   of the object's versions as `remove_version` does (unregistered at the
   MDS, then destroyed on the members it recorded, found through the
-  object's still-present map), then the MDS unregisters the map, then the
+  object's still-present layout), then the MDS unregisters the layout, then the
   chunk objects are destroyed. The MDS still refuses with `-EBUSY` *before*
   any data is touched if a version was created after the client removed
   them; a retry removes it. A crash in between leaves the object
@@ -950,7 +952,7 @@ depend on the recorded configuration, and no extra position field is stored.
 One witness per chunk is supported, only alongside an even number of data
 members (2, 4, 6, ...). Odd data-member counts are rejected with `EINVAL`.
 The ordinary create path creates it with the other members; `width` counts
-only data copies, while `config.nroles` includes the witness. MDS witness records are independent of the object map:
+only data copies, while `config.nroles` includes the witness. MDS witness records are independent of the object layout:
 a witness can serve an explicitly addressed chunk without an MDS object
 registration. New `mds://` chunks automatically receive one witness when
 `width` is even; `width` continues to count DATA copies only.
@@ -1086,7 +1088,7 @@ before acknowledging another write.
 
 Metadata durability assumes acknowledged records are never rolled back.
 When replacing an MDS database from backup, discard backed-up witness
-records, reconstruct the object map, and re-attach empty witnesses through a
+records, reconstruct the object layout, and re-attach empty witnesses through a
 data majority. Reconstructing a current database preserves its witnesses.
 `rawstor object resolve` records EXCLUDED for every non-winner before establishing
 the operator's new generation, and aborts if an exclusion cannot be persisted.
@@ -1102,11 +1104,11 @@ same schema, decided at descriptor level).
 
 ## MDS server, v1: single instance
 
-One `rawstor-mds` process, no replication in v1. Justification: the map is
+One `rawstor-mds` process, no replication in v1. Justification: the layout is
 rebuildable by scan; witness loss costs one vote (availability), not
 correctness; and a witness for the *data* quorum does not itself need to be
 replicated. Replication (primary + log shipping, reads from any replica with
-the `revision` of an answer telling a client its map is lagging) is reserved for v2 — the
+the `revision` of an answer telling a client its layout is lagging) is reserved for v2 — the
 epoch/CAS data model here is already compatible with it.
 
 Within that one process, `-w/--workers N` (default 4) worker threads each
@@ -1127,23 +1129,23 @@ binary.
 |---|---|
 | PostgreSQL | **Rejected.** An external server and its operational surface for kilobytes of state; breaks "MDS = one binary"; v2 replication must follow the epoch model anyway, not a DBMS's |
 | Own format (append-log + version, or per-object files à la `.spec`) | Viable, zero dependencies, codebase style — but the fsync-ordering / torn-write / atomic-rename protocol must be designed and proven by us, and every schema change is manual |
-| **SQLite** (WAL mode; `synchronous=FULL` for witness and map mutations) | **Chosen.** Crash-safety and transactional atomicity by construction rather than by our own proof; trivial schema migrations; ubiquitous, dependency-wise in the same class as liburing/xxhash. Mutations are rare and synchronous under the shared store mutex on the MDS worker handling the request |
+| **SQLite** (WAL mode; `synchronous=FULL` for witness and layout mutations) | **Chosen.** Crash-safety and transactional atomicity by construction rather than by our own proof; trivial schema migrations; ubiquitous, dependency-wise in the same class as liburing/xxhash. Mutations are rare and synchronous under the shared store mutex on the MDS worker handling the request |
 
-The asymmetry of the two state classes (map = recoverable cache, witness =
+The asymmetry of the two state classes (layout = recoverable cache, witness =
 authoritative votes) does not force a hybrid: SQLite serves both, with the
 witness tables being the reason `synchronous=FULL` is non-negotiable.
 
 ## Reconstruct / DR
 
 ```
-rebuild the map:
+rebuild the layout:
   wait a lease (three heartbeat intervals) for the OSTs to register
   for each OST registered: LIST -> physical ids, then per id: META -> chunk_meta
   drop member_role = WITNESS records (metadata-only, not slots)
-  group by (id, version): nil version -> live chunk_map,
+  group by (id, version): nil version -> live chunk_layout,
                                  version = version_id -> version view
   within each group: order by logical_index
-  -> reassembled maps (+ version views)
+  -> reassembled layouts (+ version views)
 ```
 
 ```mermaid
@@ -1156,7 +1158,7 @@ flowchart TB
     Scan --> W{"member_role<br/>= WITNESS?"}
     W -- yes --> Drop["dropped: metadata only, not a slot"]
     W -- no --> G["group by (id, version)"]
-    G -- "nil version" --> Live["live chunk_map<br/>ordered by logical_index"]
+    G -- "nil version" --> Live["live chunk_layout<br/>ordered by logical_index"]
     G -- "version_id" --> Version["version view"]
     Live --> DB[("rebuilt MDS index")]
     Version --> DB
@@ -1173,37 +1175,37 @@ This same scan doubles as a scrub / consistency check. Witness records are
 database replacement every lost witness abstains until clients re-attach records in the course
 of normal opens/closes.
 
-For the planned versioned chunk maps, reconstruction may abandon the
+For the planned versioned chunk layouts, reconstruction may abandon the
 operator's unfinished migration. Recovery preserves decided voter changes
 and resolves a partial commit through the register. Recovering a positional
-configuration requires durable evidence of the ordering for its map revision.
+configuration requires durable evidence of the ordering for its layout revision.
 See [Reconstructing after loss of the MDS database](migration.md#reconstructing-after-loss-of-the-mds-database).
 
 **v1 notes (shipped as `rawstor-mds --reconstruct`, scan before serving):**
 
 - **Wait for the OSTs, then scan.** The MDS listens from the start, so the
   OSTs can register, but answers every other request with `-EAGAIN` until the
-  map is rebuilt (witness records are not part of the map and stay served).
+  layout is rebuilt (witness records are not part of the layout and stay served).
   It waits one lease, three heartbeat intervals, in which every OST that runs
   registers (an OST gives each registration one interval, so it is back within
   two of the MDS), and scans the OSTs that have. One that has not is left out,
   as a dead one is while the MDS runs: the OSTs of the topology table — a
-  database whose map is corrupt still has it — that did not register are
-  logged. An OST that was only down meanwhile comes back to a map without its
-  slots, and the members it holds are reported as the map's disagreement with
+  database whose layout is corrupt still has it — that did not register are
+  logged. An OST that was only down meanwhile comes back to a layout without its
+  slots, and the members it holds are reported as the layout's disagreement with
   it ([Member digest](#space-and-the-member-digest)).
 - **No partial scans, by construction:** every OST scanned must answer
   `LIST` or the reconstruct aborts outright, and the MDS exits. A half scan
-  would silently drop the unanswered OST's live copies from the map. One
+  would silently drop the unanswered OST's live copies from the layout. One
   object's own `META` failing on an OST that otherwise answered is a softer
   case: that one record is skipped (logged), the same "salvage the readable
   copies" tolerance the next bullet's degraded-chunk handling already relies
   on.
-- **The map is restored, the policy knobs are not.** `failure_domain`,
+- **The layout is restored, the policy knobs are not.** `failure_domain`,
   `stripe_width` and the placement seed are deliberately not persisted on
   chunks (descriptor-only state); the rebuilt descriptor gets the weakest
   constraints (per-OST domain, spread), `width` comes from the records.
-  Existing chunks keep their placement — the map is explicit — so only a
+  Existing chunks keep their placement — the layout is explicit — so only a
   post-disaster resize places new chunks under the reset policy.
 - **Degraded chunks reconstruct degraded:** a chunk with some copies lost
   keeps its surviving slots and `RESOLVE` serves them (the mirror layer
@@ -1247,7 +1249,7 @@ Interprocess mirror coordination is [multi-attach](multiattach.md).
 ## Implementation stages
 
 1. **Chunking**: `CMD_OBJ_CREATE/OPEN/RESIZE/REMOVE`, HRW placement + the topology the OSTs register in,
-   explicit map in MDS (SQLite), client-side routing, `revision`,
+   explicit layout in MDS (SQLite), client-side routing, `revision`,
    `LIST` + per-object `META` reconstruct scan.
 2. **Versions**: `CMD_OBJ_COMMIT_VERSION/REMOVE_VERSION/LIST_VERSIONS`, client-generated UUID
    `version`/`version_id` in chunk identity, member-set registry, deletion,
@@ -1319,22 +1321,22 @@ little-endian))` over them, as its `LIST` reports them. The sum does not depend
 on the order of the members. The MDS never computes the space a slot takes:
 that is the OST's business (sparse files, compression and so on).
 
-The MDS compares the digest with its own over the slots its map places on the
+The MDS compares the digest with its own over the slots its layout places on the
 OST (every live chunk's, witnesses included: the store lists those too). It
 reads the current slots from the database to compute its digest whenever a
 registration carries a sample. A disagreement is reported only once it has
 lasted three heartbeat intervals: between a create's reply and the
-client creating the chunks, the map places members the OST does not have yet.
-Then the MDS logs it (`OST ... disagrees with the map: ...`), lists the OST
+client creating the chunks, the layout places members the OST does not have yet.
+Then the MDS logs it (`OST ... disagrees with the layout: ...`), lists the OST
 with `LIST`, once -- an `ost://` location only, and with TLS only the server
 there with that OST's certificate: the MDS opens no local path, nor another
-OST, on an OST's word -- and logs the members it holds that the map does not place on
+OST, on an OST's word -- and logs the members it holds that the layout does not place on
 it -- leftovers of a remove made while it was away, for one -- and the ones the
-map places there that it lacks, up to eight of each. A member created or
-removed during the listing is not counted either way: the map is read before
-the listing and after it. Nothing is changed: the map stays as it is, and so
+layout places there that it lacks, up to eight of each. A member created or
+removed during the listing is not counted either way: the layout is read before
+the listing and after it. Nothing is changed: the layout stays as it is, and so
 does the OST. The OST is listed again only once the two digests have changed,
-and `OST ... agrees with the map again` is logged once they agree. All the
+and `OST ... agrees with the layout again` is logged once they agree. All the
 members of an OST registered with an MDS are taken to be of its cluster.
 
 An OST samples its store when it starts, every `RAWSTOR_MDS_OPTS_INFO_INTERVAL`,
@@ -1363,9 +1365,9 @@ the MDS logs the effective values at startup.
 
 ### Logical objects and physical members
 
-`mds://host:port/UUID` resolves the registered object's placement map.
+`mds://host:port/UUID` resolves the registered object's placement layout.
 `mds://host:port/UUID/OFFSET` selects one logical chunk and resolves its
-physical members from that map. Offsets are hexadecimal byte offsets.
+physical members from that layout. Offsets are hexadecimal byte offsets.
 `ost://host:port/UUID/OFFSET` addresses a physical member directly, including
 when that member is a witness stored on the MDS server. MDS serves the native
 member commands over the same wire protocol; the URI scheme selects the client
@@ -1387,7 +1389,7 @@ backends. Witness selection reserves enough other DATA domains for the required
 width; DATA copies are then placed outside the witness domain. All DATA
 members and the witness must occupy distinct domains at the requested level;
 insufficient eligible domains fail the operation instead of omitting the vote.
-Odd mirror counts do not add a witness. Existing chunk maps are not rewritten.
+Odd mirror counts do not add a witness. Existing chunk layouts are not rewritten.
 
 DATA placement uses the OSTs, and witness placement the OSTs and the witness
 the MDS hosts itself, which takes no data. A physical URI does not select the
@@ -1405,12 +1407,12 @@ host3. The MDS witness is always available, and its capacity is not counted as
 storage capacity. Returned physical witness URIs use
 `ost://host3:7776/UUID/OFFSET`, including in `rawstor object slots`.
 
-Witness slots are last in each live chunk map and are created and removed with
+Witness slots are last in each live chunk layout and are created and removed with
 their chunk. They take part in configuration barriers and quorum, but receive
-no data I/O or CoW versions. Version maps contain DATA members only. Witnesses
+no data I/O or CoW versions. Version layouts contain DATA members only. Witnesses
 must not turn a failed DATA snapshot into a successful version.
 
-`--reconstruct` recovers maps from DATA records; witness-only candidates
+`--reconstruct` recovers layouts from DATA records; witness-only candidates
 are skipped during the startup scan. Reconstruction does not recreate witness
 placement or votes. This is distinct from restarting with the existing MDS
-database, which preserves both chunk maps and native witness records.
+database, which preserves both chunk layouts and native witness records.

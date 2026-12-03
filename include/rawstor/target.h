@@ -20,7 +20,7 @@
  * @brief Object, logical chunk and physical member target APIs.
  *
  * The URI scheme selects how a target is accessed. An mds:// URI resolves
- * a logical object through its placement map; an explicit hexadecimal
+ * a logical object through its placement layout; an explicit hexadecimal
  * offset selects one logical chunk. An ost:// URI addresses a physical
  * member directly, including a witness hosted by the MDS server. The
  * server endpoint may be the same while the access semantics differ.
@@ -811,9 +811,9 @@ int rawstor_target_chunks(
  * including a witness. Native witnesses hosted by MDS use ost:// URIs.
  *
  * A logical MDS chunk URI, mds://host:port/UUID/OFFSET, is resolved through
- * its placement map to the physical slots of that chunk. An offset-free
+ * its placement layout to the physical slots of that chunk. An offset-free
  * MDS object URI enumerates the slots of every chunk. Bound versions are
- * preserved in the returned URIs and resolved using their version's map.
+ * preserved in the returned URIs and resolved using their version's layout.
  * Entries are ordered by ascending chunk byte offset and then by member
  * order within the chunk, matching rawstor_target_meta() indices for that
  * chunk. Slots on the same backend in different chunks remain separate.
@@ -1055,7 +1055,7 @@ int rawstor_target_create_version(
  * with -EINVAL (docs/mds.md -- shrink interacts with GC and
  * versions, deferred past v1). Reserves placement for whatever new
  * chunks the larger size needs on the MDS, then materializes exactly
- * those (not the whole map) on their OSTs -- existing chunks and their
+ * those (not the whole layout) on their OSTs -- existing chunks and their
  * data are untouched.
  *
  * @param queue     Queue used to drive the asynchronous resize.

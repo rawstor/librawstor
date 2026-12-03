@@ -30,7 +30,7 @@ namespace {
 
 using rawstor::mdsserver::Level;
 using rawstor::mdsserver::ObjectDescriptor;
-using rawstor::mdsserver::ObjectMap;
+using rawstor::mdsserver::ObjectLayout;
 using rawstor::mdsserver::ObjectStore;
 using rawstor::mdsserver::PlacementPolicy;
 using rawstor::mdsserver::ResizeResult;
@@ -156,6 +156,33 @@ TEST_F(ObjectStoreTest, an_sqlite_connection_string_opens_the_file) {
     EXPECT_TRUE(std::filesystem::exists(path));
 }
 
+TEST_F(ObjectStoreTest, rejects_legacy_chunk_map_schema) {
+    std::string path = (dir.path() / "mds.db").string();
+    sqlite3* db = nullptr;
+    int rc = sqlite3_open(path.c_str(), &db);
+    std::unique_ptr<sqlite3, decltype(&sqlite3_close)> connection(
+        db, sqlite3_close
+    );
+    ASSERT_EQ(rc, SQLITE_OK);
+    ASSERT_EQ(
+        sqlite3_exec(
+            db,
+            "CREATE TABLE objects(id BLOB PRIMARY KEY);"
+            "CREATE TABLE chunk_map(id BLOB NOT NULL);"
+            "PRAGMA user_version=1;",
+            nullptr, nullptr, nullptr
+        ),
+        SQLITE_OK
+    );
+    EXPECT_EQ(errno_of([&] { ObjectStore store(dir.db_uri()); }), EPROTO);
+
+    ASSERT_EQ(
+        sqlite3_exec(db, "PRAGMA user_version=2;", nullptr, nullptr, nullptr),
+        SQLITE_OK
+    );
+    EXPECT_EQ(errno_of([&] { ObjectStore store(dir.db_uri()); }), EPROTO);
+}
+
 TEST_F(ObjectStoreTest, a_connection_string_it_does_not_take_is_refused) {
     std::string path = (dir.path() / "mds.db").string();
     const std::vector<std::string> uris = {
@@ -173,7 +200,7 @@ TEST_F(ObjectStoreTest, a_connection_string_it_does_not_take_is_refused) {
     EXPECT_TRUE(std::filesystem::is_empty(dir.path()));
 }
 
-TEST_F(ObjectStoreTest, create_populates_chunk_map) {
+TEST_F(ObjectStoreTest, create_populates_chunk_layout) {
     ObjectStore& store = make_store();
     RawstdUUID id = make_id();
 
@@ -186,9 +213,9 @@ TEST_F(ObjectStoreTest, create_populates_chunk_map) {
     EXPECT_EQ(descriptor.chunk_size, chunk_size);
     EXPECT_EQ(descriptor.revision, 1u);
 
-    ObjectMap map = store.open(id, RawstdUUID{});
-    ASSERT_EQ(map.chunks.size(), 3u);
-    for (const auto& slots : map.chunks) {
+    ObjectLayout layout = store.open(id, RawstdUUID{});
+    ASSERT_EQ(layout.chunks.size(), 3u);
+    for (const auto& slots : layout.chunks) {
         EXPECT_EQ(slots.size(), 1u);
     }
 }
@@ -425,7 +452,7 @@ TEST_F(ObjectStoreTest, a_new_domain_or_weight_is_taken) {
     ObjectStore& store = make_store();
     RawstdUUID id = make_id();
     store.create(RawstdUUID{}, {}, id, chunk_size, chunk_size, make_policy(3));
-    ObjectMap before = store.open(id, {});
+    ObjectLayout before = store.open(id, {});
 
     TopologyOST changed = make_topology().osts()[0];
     changed.path[2] = "rack2";
@@ -435,7 +462,7 @@ TEST_F(ObjectStoreTest, a_new_domain_or_weight_is_taken) {
     const TopologyOST entry = store.topology()->osts()[0];
     EXPECT_EQ(entry.path[2], "rack2");
     EXPECT_EQ(entry.weight, 7u);
-    ObjectMap after = store.open(id, {});
+    ObjectLayout after = store.open(id, {});
     ASSERT_EQ(after.chunks[0].size(), before.chunks[0].size());
     for (size_t i = 0; i < after.chunks[0].size(); ++i) {
         EXPECT_EQ(
@@ -505,7 +532,7 @@ TEST_F(ObjectStoreTest, only_an_ost_registers_and_only_as_itself) {
     );
 }
 
-// While the map is rebuilt, only the OSTs it is rebuilt from get through:
+// While the layout is rebuilt, only the OSTs it is rebuilt from get through:
 // they connect and register, everything else is answered later.
 TEST_F(ObjectStoreTest, a_reconstruct_holds_back_everything_but_registration) {
     ObjectStore& store = make_store();
@@ -580,8 +607,8 @@ TEST(MemberDigestTest, the_order_of_the_members_does_not_matter) {
     EXPECT_NE(forward, other);
 }
 
-// A member digest that disagrees with the map is reported once it has done so
-// for a lease, and once only; agreeing again clears it.
+// A member digest that disagrees with the layout is reported once it has done
+// so for a lease, and once only; agreeing again clears it.
 TEST_F(ObjectStoreTest, a_lasting_disagreement_is_reported_once) {
     rawstor::mdsserver::Opts opts;
     opts.heartbeat_interval = 1;
@@ -678,7 +705,7 @@ TEST_F(ObjectStoreTest, resize_replays_repeated_idempotency_key) {
     EXPECT_EQ(store.open(id, RawstdUUID{}).descriptor.revision, first.revision);
 }
 
-TEST_F(ObjectStoreTest, remove_replays_the_removed_map) {
+TEST_F(ObjectStoreTest, remove_replays_the_removed_layout) {
     ObjectStore& store = make_store();
     RawstdUUID id = make_id();
     RawstdUUID idempotency_key = make_id();
@@ -687,8 +714,8 @@ TEST_F(ObjectStoreTest, remove_replays_the_removed_map) {
         make_policy(1)
     );
 
-    ObjectMap first = store.remove(idempotency_key, id);
-    ObjectMap again = store.remove(idempotency_key, id);
+    ObjectLayout first = store.remove(idempotency_key, id);
+    ObjectLayout again = store.remove(idempotency_key, id);
 
     ASSERT_EQ(first.chunks.size(), 2u);
     ASSERT_EQ(again.chunks.size(), 2u);
@@ -714,8 +741,8 @@ TEST_F(ObjectStoreTest, versions_replay_repeated_idempotency_key) {
     store.create(
         RawstdUUID{}, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
     );
-    ObjectMap map = store.open(id, RawstdUUID{});
-    std::vector<VersionMember> members{{0, map.chunks[0][0].ost_id}};
+    ObjectLayout layout = store.open(id, RawstdUUID{});
+    std::vector<VersionMember> members{{0, layout.chunks[0][0].ost_id}};
 
     RawstdUUID commit_op = make_id();
     uint64_t first = store.commit_version(commit_op, id, version_id, members);
@@ -764,11 +791,11 @@ TEST_F(ObjectStoreTest, resize_grows_chunk_count_and_bumps_epoch) {
     uint64_t revision = store.resize(RawstdUUID{}, id, 3 * chunk_size).revision;
 
     EXPECT_EQ(revision, 2u);
-    ObjectMap map = store.open(id, RawstdUUID{});
-    EXPECT_EQ(map.descriptor.logical_size, 3 * chunk_size);
-    EXPECT_EQ(map.descriptor.revision, 2u);
-    ASSERT_EQ(map.chunks.size(), 3u);
-    for (const auto& slots : map.chunks) {
+    ObjectLayout layout = store.open(id, RawstdUUID{});
+    EXPECT_EQ(layout.descriptor.logical_size, 3 * chunk_size);
+    EXPECT_EQ(layout.descriptor.revision, 2u);
+    ASSERT_EQ(layout.chunks.size(), 3u);
+    for (const auto& slots : layout.chunks) {
         EXPECT_EQ(slots.size(), 1u);
     }
 }
@@ -795,9 +822,9 @@ TEST_F(ObjectStoreTest, resize_rejects_size_not_chunk_multiple) {
         store.resize(RawstdUUID{}, id, 2 * chunk_size + 4096), std::system_error
     );
 
-    ObjectMap map = store.open(id, RawstdUUID{});
-    EXPECT_EQ(map.descriptor.logical_size, chunk_size);
-    EXPECT_EQ(map.descriptor.revision, 1u);
+    ObjectLayout layout = store.open(id, RawstdUUID{});
+    EXPECT_EQ(layout.descriptor.logical_size, chunk_size);
+    EXPECT_EQ(layout.descriptor.revision, 1u);
 }
 
 TEST_F(ObjectStoreTest, resize_rejects_zero_size) {
@@ -835,10 +862,10 @@ TEST_F(ObjectStoreTest, remove_rejects_while_version_exists) {
         RawstdUUID{}, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
     );
     RawstdUUID version_id = make_id();
-    ObjectMap map = store.open(id, RawstdUUID{});
+    ObjectLayout layout = store.open(id, RawstdUUID{});
     std::vector<VersionMember> members;
-    for (size_t index = 0; index < map.chunks.size(); ++index) {
-        for (const auto& slot : map.chunks[index]) {
+    for (size_t index = 0; index < layout.chunks.size(); ++index) {
+        for (const auto& slot : layout.chunks[index]) {
             members.push_back(VersionMember{index, slot.ost_id});
         }
     }
@@ -858,7 +885,7 @@ TEST_F(ObjectStoreTest, commit_version_and_open_round_trip) {
         RawstdUUID{}, RawstdUUID{}, id, 2 * chunk_size, chunk_size,
         make_policy(1)
     );
-    ObjectMap live = store.open(id, RawstdUUID{});
+    ObjectLayout live = store.open(id, RawstdUUID{});
     RawstdUUID version_id = make_id();
 
     std::vector<VersionMember> members;
@@ -871,14 +898,14 @@ TEST_F(ObjectStoreTest, commit_version_and_open_round_trip) {
         store.commit_version(RawstdUUID{}, id, version_id, members);
     EXPECT_EQ(revision, 2u);
 
-    ObjectMap version_map = store.open(id, version_id);
-    EXPECT_EQ(version_map.descriptor.logical_size, 2 * chunk_size);
-    ASSERT_EQ(version_map.chunks.size(), 2u);
-    for (size_t index = 0; index < version_map.chunks.size(); ++index) {
-        ASSERT_EQ(version_map.chunks[index].size(), 1u);
+    ObjectLayout version_layout = store.open(id, version_id);
+    EXPECT_EQ(version_layout.descriptor.logical_size, 2 * chunk_size);
+    ASSERT_EQ(version_layout.chunks.size(), 2u);
+    for (size_t index = 0; index < version_layout.chunks.size(); ++index) {
+        ASSERT_EQ(version_layout.chunks[index].size(), 1u);
         EXPECT_EQ(
             rawstd_uuid_cmp(
-                &version_map.chunks[index][0].ost_id,
+                &version_layout.chunks[index][0].ost_id,
                 &live.chunks[index][0].ost_id
             ),
             0
@@ -983,8 +1010,8 @@ TEST_F(ObjectStoreTest, list_objects_on_a_location_counts_version_members) {
     store.create(
         RawstdUUID{}, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
     );
-    ObjectMap map = store.open(id, RawstdUUID{});
-    RawstdUUID slot_ost = map.chunks[0][0].ost_id;
+    ObjectLayout layout = store.open(id, RawstdUUID{});
+    RawstdUUID slot_ost = layout.chunks[0][0].ost_id;
     // A location that holds no slot of the object, but one of its versions.
     RawstdUUID other{};
     auto topology = store.topology();
@@ -1031,7 +1058,7 @@ TEST_F(ObjectStoreTest, list_versions_oldest_first) {
     store.create(
         RawstdUUID{}, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
     );
-    ObjectMap live = store.open(id, RawstdUUID{});
+    ObjectLayout live = store.open(id, RawstdUUID{});
     std::vector<VersionMember> members;
     for (const auto& slot : live.chunks[0]) {
         members.push_back(VersionMember{0, slot.ost_id});
@@ -1078,7 +1105,7 @@ TEST_F(ObjectStoreTest, commit_version_rejects_uncovered_chunk) {
         RawstdUUID{}, RawstdUUID{}, id, 2 * chunk_size, chunk_size,
         make_policy(1)
     );
-    ObjectMap live = store.open(id, RawstdUUID{});
+    ObjectLayout live = store.open(id, RawstdUUID{});
 
     // Only chunk 0's own member -- chunk 1 is left uncovered.
     std::vector<VersionMember> members{
@@ -1097,7 +1124,7 @@ TEST_F(ObjectStoreTest, commit_version_freezes_size_across_a_later_resize) {
     store.create(
         RawstdUUID{}, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
     );
-    ObjectMap live = store.open(id, RawstdUUID{});
+    ObjectLayout live = store.open(id, RawstdUUID{});
     RawstdUUID version_id = make_id();
     store.commit_version(
         RawstdUUID{}, id, version_id,
@@ -1106,9 +1133,9 @@ TEST_F(ObjectStoreTest, commit_version_freezes_size_across_a_later_resize) {
 
     store.resize(RawstdUUID{}, id, 3 * chunk_size);
 
-    ObjectMap version_map = store.open(id, version_id);
-    EXPECT_EQ(version_map.descriptor.logical_size, chunk_size);
-    EXPECT_EQ(version_map.chunks.size(), 1u);
+    ObjectLayout version_layout = store.open(id, version_id);
+    EXPECT_EQ(version_layout.descriptor.logical_size, chunk_size);
+    EXPECT_EQ(version_layout.chunks.size(), 1u);
 }
 
 TEST_F(ObjectStoreTest, remove_version_returns_members_and_unregisters) {
@@ -1117,7 +1144,7 @@ TEST_F(ObjectStoreTest, remove_version_returns_members_and_unregisters) {
     store.create(
         RawstdUUID{}, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
     );
-    ObjectMap live = store.open(id, RawstdUUID{});
+    ObjectLayout live = store.open(id, RawstdUUID{});
     RawstdUUID version_id = make_id();
     RawstdUUID ost_id = live.chunks[0][0].ost_id;
     store.commit_version(
@@ -1164,13 +1191,13 @@ TEST_F(ObjectStoreTest, reconstruct_rebuilds_single_chunk_object) {
     };
     store.reconstruct(records);
 
-    ObjectMap map = store.open(id, RawstdUUID{});
-    EXPECT_EQ(map.descriptor.logical_size, chunk_size);
-    EXPECT_EQ(map.descriptor.chunk_size, chunk_size);
-    EXPECT_EQ(map.descriptor.policy.width, 1u);
-    ASSERT_EQ(map.chunks.size(), 1u);
-    ASSERT_EQ(map.chunks[0].size(), 1u);
-    EXPECT_EQ(rawstd_uuid_cmp(&map.chunks[0][0].ost_id, &ost_id), 0);
+    ObjectLayout layout = store.open(id, RawstdUUID{});
+    EXPECT_EQ(layout.descriptor.logical_size, chunk_size);
+    EXPECT_EQ(layout.descriptor.chunk_size, chunk_size);
+    EXPECT_EQ(layout.descriptor.policy.width, 1u);
+    ASSERT_EQ(layout.chunks.size(), 1u);
+    ASSERT_EQ(layout.chunks[0].size(), 1u);
+    EXPECT_EQ(rawstd_uuid_cmp(&layout.chunks[0][0].ost_id, &ost_id), 0);
 }
 
 TEST_F(ObjectStoreTest, reconstruct_rebuilds_multi_chunk_object) {
@@ -1188,11 +1215,11 @@ TEST_F(ObjectStoreTest, reconstruct_rebuilds_multi_chunk_object) {
     };
     store.reconstruct(records);
 
-    ObjectMap map = store.open(id, RawstdUUID{});
-    EXPECT_EQ(map.descriptor.logical_size, 2 * chunk_size);
-    ASSERT_EQ(map.chunks.size(), 2u);
-    EXPECT_EQ(rawstd_uuid_cmp(&map.chunks[0][0].ost_id, &ost0), 0);
-    EXPECT_EQ(rawstd_uuid_cmp(&map.chunks[1][0].ost_id, &ost1), 0);
+    ObjectLayout layout = store.open(id, RawstdUUID{});
+    EXPECT_EQ(layout.descriptor.logical_size, 2 * chunk_size);
+    ASSERT_EQ(layout.chunks.size(), 2u);
+    EXPECT_EQ(rawstd_uuid_cmp(&layout.chunks[0][0].ost_id, &ost0), 0);
+    EXPECT_EQ(rawstd_uuid_cmp(&layout.chunks[1][0].ost_id, &ost1), 0);
 }
 
 TEST_F(ObjectStoreTest, reconstruct_skips_witness_records) {
@@ -1331,7 +1358,8 @@ TEST_F(
 } // namespace
 
 TEST_F(
-    ObjectStoreTest, witness_records_are_durable_and_independent_of_object_map
+    ObjectStoreTest,
+    witness_records_are_durable_and_independent_of_object_layout
 ) {
     RawstdUUID id = make_id();
     RawstorObjectSpec spec{};
@@ -1412,7 +1440,7 @@ TEST_F(ObjectStoreTest, list_chunks_merges_objects_and_native_members) {
         RawstdUUID{}, RawstdUUID{}, object, chunk_size, chunk_size,
         make_policy(1)
     );
-    // A reconstructed object map can also index a native member's id.
+    // A reconstructed object layout can also index a native member's id.
     store.create(
         RawstdUUID{}, RawstdUUID{}, witness, chunk_size, chunk_size,
         make_policy(1)
@@ -1853,7 +1881,7 @@ TEST_F(
     EXPECT_EQ(all_accounts(store).size(), 2u);
 }
 
-// The owner is part of the chunk's own metadata, so a rebuilt map has it.
+// The owner is part of the chunk's own metadata, so a rebuilt layout has it.
 TEST_F(ObjectStoreTest, reconstruct_restores_the_owner) {
     ObjectStore& store = make_store();
     RawstdUUID acme = make_id();
