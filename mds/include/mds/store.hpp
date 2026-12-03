@@ -146,7 +146,6 @@ private:
     std::unordered_map<std::string, Digests> _digests;
     std::function<void(const TopologyOST&)> _on_disagreement;
 
-    void _check_layout();
     // ENOENT unless `account` is registered; the nil account (none) always is.
     void _require_account(const RawstdUUID& account);
     void _register_default_account();
@@ -159,10 +158,10 @@ private:
         const TopologyOST& ost, const MemberDigest& reported,
         Clock::time_point now
     );
-    ObjectDescriptor _descriptor(const RawstdUUID& id);
-    ObjectLayout _open_live(const RawstdUUID& id);
+    ObjectDescriptor
+    _descriptor(const RawstdUUID& id, const RawstdUUID& version_id = {});
     ObjectLayout
-    _open_version(const RawstdUUID& id, const RawstdUUID& version_id);
+    _open_layout(const RawstdUUID& id, const RawstdUUID& version_id);
     // The caller holds _mutex, and a transaction when it stores.
     RawstorObjectMeta _load_witness(const RawstdUUID& id, uint64_t offset);
     void _store_witness(
@@ -396,11 +395,10 @@ public:
      * Registers the version: members = exactly the chunk copies that
      * hold it. `version_id` is the caller's own already-generated version
      * id (like every object id -- client-generated, single point of
-     * generation, see docs/mds.md) -- never nil (EINVAL; nil is reserved
-     * for the live version) and not already registered (EEXIST). Every
-     * chunk of the object must be covered (an unreadable version is
-     * never registered — EINVAL). The object's logical size is frozen
-     * into the version. Returns the bumped revision.
+     * generation, see docs/mds.md). Nil is reserved for the live version
+     * (EINVAL), and a UUID already used by an object or version returns
+     * EEXIST. Every chunk must be covered (EINVAL). The version stores
+     * the descriptor at commit time. Returns the bumped revision.
      */
     uint64_t commit_version(
         const RawstdUUID& idempotency_key, const RawstdUUID& id,
