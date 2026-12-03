@@ -14,25 +14,20 @@ descriptor at commit time. A transfer updates the owner of the live
 object and its versions together.
 
 MDS routes objects and versions using `slots`. Each row names a location
-in `topology` for one byte offset and slot index. Live objects record
+in `osts` for one byte offset and slot index. Live objects record
 their placement slots. Versions record the DATA copies that hold the
 snapshot. The OST addresses a snapshot by the origin UUID, byte offset
 and version UUID.
-
-A witness record is addressed by object ID and byte offset. It has its own
-lifecycle and can exist independently of the object's placement rows.
 
 ```mermaid
 classDiagram
     direction TB
     objects "*" ..> "0..1" accounts : account_id
-    witnesses "*" ..> "0..1" accounts : account_id
-    objects "1" *-- "*" slots : id, cascade
+    objects "1" *-- "*" slots : object_id, cascade
     objects "0..1" -- "*" objects : origin_id, restrict
-    slots "*" ..> "1" topology : ost_id
+    slots "*" ..> "1" osts : ost_id
     class accounts {
       id PK
-      created_at
     }
     class objects {
       id PK
@@ -45,21 +40,14 @@ classDiagram
       stripe_width
       placement_seed
       revision
-      created_at
     }
     class slots {
-      id PK
+      object_id PK
       offset PK
       slot_index PK
       ost_id
     }
-    class witnesses {
-      id PK
-      chunk_offset PK
-      account_id
-      record
-    }
-    class topology {
+    class osts {
       id PK
       location
       weight
@@ -72,16 +60,36 @@ classDiagram
     }
 ```
 
-`witnesses.record` holds encoded member metadata.
-
 A live object's `revision` tracks changes to its descriptor and layout.
 A version keeps the revision assigned when it was committed. The
 `origin_id` foreign key prevents deleting a live object with versions.
 MDS reports `EBUSY` in that case.
 
 `objects_by_origin` indexes `(origin_id, id)` for listing versions.
-`slots_by_ost` indexes `(ost_id, id)` to find live and version slots
+`slots_by_ost` indexes `(ost_id, object_id)` to find live and version slots
 held at a location.
+
+## Local witness state
+
+When MDS hosts a witness, it persists that member's quorum state in
+`witnesses.record`. The witness is addressed by object ID and byte offset.
+It can serve a directly addressed chunk and keeps its state when MDS
+reconstructs the placement index.
+
+```mermaid
+classDiagram
+    direction TB
+    witnesses "*" ..> "0..1" accounts : account_id
+    class witnesses {
+      object_id PK
+      chunk_offset PK
+      account_id
+      record
+    }
+    class accounts {
+      id PK
+    }
+```
 
 ## Mutation replay
 
@@ -96,7 +104,6 @@ classDiagram
     applied_mutations "1" *-- "0..1" removed_owners : idempotency_key, cascade
     class accounts {
       id PK
-      created_at
     }
     class applied_mutations {
       idempotency_key PK
@@ -114,19 +121,20 @@ classDiagram
 
 A nil account UUID represents an unowned record where applicable.
 `applied_mutations.result` holds the encoded result of the operation.
+When recording a new result, MDS uses `created_at` to remove replay
+records older than 24 hours.
 
 ## SQLite storage
 
 MDS enables WAL, `synchronous=FULL` and foreign-key enforcement. UUIDs are
 16-byte `BLOB` values. The encoded witness and replay records are also
-`BLOB` values. `topology.location` and `topology.domain` are `TEXT`.
+`BLOB` values. `osts.location` and `osts.domain` are `TEXT`.
 The remaining columns are `INTEGER`. All tables except `objects` use
 `WITHOUT ROWID`.
 
 MDS uses `PRAGMA user_version` to decide whether to initialize or open a
 database. Version 0 triggers initialization and version 1 identifies the
-current schema. Other versions are rejected. Databases created with
-separate `versions` and `version_members` tables require a new file.
-See
-[reconstruction](mds.md#reconstruct--dr) for which live object metadata
-can be recovered from OSTs.
+current schema. Other versions are rejected. Databases created with an
+earlier schema require a new file, even if they also report version 1.
+See [reconstruction](mds.md#reconstruct--dr) for which live object
+metadata can be recovered from OSTs.
