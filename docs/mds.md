@@ -715,10 +715,10 @@ create_version(id, version_id):
           all chunks before the first CoW)                  token = version_id, lease 30 s)
   OST*:   FREEZE -> new writes wait, admitted ones drain, the member is flushed, then it answers
   OST*:   each IN-SYNC member -> backend CoW (zfs snapshot zvol@s<version_id> / lvcreate -s)
-  MDS:    OBJ_COMMIT_VERSION -> record versions[version_id] { members = the IN-SYNC set },
-                             revision++ -- rejects a version_id already registered (EEXIST,
-                             the versions table's own primary key) or nil (EINVAL, reserved
-                             for the live version)
+  MDS:    OBJ_COMMIT_VERSION -> add objects[version_id] with origin_id = id and the
+                             descriptor at commit, and slots for the IN-SYNC set
+                             revision++ -- EEXIST for any UUID already in objects,
+                             EINVAL for a nil version_id (reserved for the live version)
   client: THAW every member                               (writes resume; ESTALE = lease ran
                                                            out, the version is removed again
                                                            and the call fails)

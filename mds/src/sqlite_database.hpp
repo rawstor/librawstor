@@ -60,8 +60,6 @@ public:
 
     uint64_t schema_version() override;
     void set_schema_version(uint64_t version) override;
-
-    bool has_table(const char* name) override;
 };
 
 } // namespace db

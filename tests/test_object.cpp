@@ -284,6 +284,10 @@ TEST(ObjectVersionTest, version_leaves_object_intact) {
     ASSERT_EQ(target_spec(*queue, target, &read_spec), 0);
     EXPECT_EQ(read_spec.size, spec.size);
 
+    ASSERT_EQ(object_resize(*queue, target, 2 * spec.size), 0);
+    ASSERT_EQ(target_spec(*queue, version_target, &read_spec), 0);
+    EXPECT_EQ(read_spec.size, spec.size);
+
     EXPECT_EQ(target_remove(*queue, version_target), 0);
     EXPECT_EQ(target_remove(*queue, target), 0);
 }
