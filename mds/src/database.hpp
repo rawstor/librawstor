@@ -99,6 +99,7 @@ public:
     virtual void set_schema_version(uint64_t version) = 0;
 
     virtual bool has_table(const char* name) = 0;
+    virtual bool has_column(const char* table, const char* column) = 0;
 };
 
 /* Scoped transaction: rolls back unless committed. */

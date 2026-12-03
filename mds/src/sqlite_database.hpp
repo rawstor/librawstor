@@ -62,6 +62,7 @@ public:
     void set_schema_version(uint64_t version) override;
 
     bool has_table(const char* name) override;
+    bool has_column(const char* table, const char* column) override;
 };
 
 } // namespace db

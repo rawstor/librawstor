@@ -7,8 +7,9 @@ by MDS. `PK` marks the primary-key columns.
 
 ## Objects and placement
 
-MDS routes objects using `slots`. Each row identifies one slot by chunk
-index and slot index, and names its location in `topology`.
+MDS routes objects using `slots`. Each row identifies one slot by the
+chunk's byte offset within the object and the slot index within that chunk.
+The row names the slot's location in `topology`.
 A committed version records its own size and DATA member locations.
 
 A witness record is addressed by object ID and byte offset. It has its own
@@ -42,7 +43,7 @@ classDiagram
     }
     class slots {
       id PK
-      logical_index PK
+      offset PK
       slot_index PK
       ost_id
     }
@@ -127,7 +128,7 @@ The remaining columns are `INTEGER`. All tables except `objects` use
 `WITHOUT ROWID`.
 
 The schema uses `PRAGMA user_version = 1`. MDS initializes a new database
-file or opens one at version 1 with the `slots` table. Databases with
-`chunk_map` or `chunk_layout` require a new file. See
+file or opens one at version 1 with `slots.offset`. Older placement
+schemas require a new file. See
 [reconstruction](mds.md#reconstruct--dr) for which live object metadata
 can be recovered from OSTs.

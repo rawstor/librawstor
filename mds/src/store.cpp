@@ -79,10 +79,10 @@ constexpr const char* SCHEMA =
     "CREATE TABLE IF NOT EXISTS slots ("
     "  id BLOB NOT NULL"
     "    REFERENCES objects(id) ON DELETE CASCADE,"
-    "  logical_index INTEGER NOT NULL,"
+    "  offset INTEGER NOT NULL,"
     "  slot_index INTEGER NOT NULL,"
     "  ost_id BLOB NOT NULL,"
-    "  PRIMARY KEY (id, logical_index, slot_index)"
+    "  PRIMARY KEY (id, offset, slot_index)"
     ") WITHOUT ROWID;"
     /*
      * No ON DELETE CASCADE from objects: an object with versions must
@@ -148,22 +148,26 @@ void validate_geometry(uint64_t logical_size, uint64_t chunk_size) {
 
 void insert_chunks(
     Database& db, const rawstor::mdsserver::Topology& topology,
-    const RawstdUUID& id, uint64_t first_index, uint64_t end_index,
-    const PlacementPolicy& policy
+    const rawstor::mdsserver::ObjectDescriptor& descriptor,
+    uint64_t first_index, uint64_t end_index
 ) {
     auto insert = db.prepare(
         "INSERT INTO slots"
-        " (id, logical_index, slot_index, ost_id)"
+        " (id, offset, slot_index, ost_id)"
         " VALUES (?, ?, ?, ?);"
     );
 
     for (uint64_t index = first_index; index < end_index; ++index) {
         std::vector<rawstor::mdsserver::PlacementSlot> slots =
-            rawstor::mdsserver::place_chunk(topology, id, index, policy);
+            rawstor::mdsserver::place_chunk(
+                topology, descriptor.id, index, descriptor.policy
+            );
+        uint64_t offset = index * descriptor.chunk_size;
         for (const rawstor::mdsserver::PlacementSlot& slot : slots) {
             insert->reset();
-            insert->bind_blob(1, id.bytes, sizeof(id.bytes))
-                .bind_int64(2, index)
+            insert
+                ->bind_blob(1, descriptor.id.bytes, sizeof(descriptor.id.bytes))
+                .bind_int64(2, offset)
                 .bind_int64(3, slot.slot_index)
                 .bind_blob(4, slot.ost_id.bytes, sizeof(slot.ost_id.bytes))
                 .step();
@@ -372,10 +376,7 @@ rawstor::mdsserver::TopologyOST read_ost(Statement& row) {
 
 std::unique_ptr<Statement>
 select_members_on(Database& db, const RawstdUUID& ost) {
-    auto select = db.prepare(
-        "SELECT c.id, c.logical_index * o.chunk_size FROM slots c"
-        " JOIN objects o ON o.id = c.id WHERE c.ost_id = ?;"
-    );
+    auto select = db.prepare("SELECT id, offset FROM slots WHERE ost_id = ?;");
     select->bind_blob(1, ost.bytes, sizeof(ost.bytes));
     return select;
 }
@@ -457,7 +458,7 @@ void ObjectStore::_check_layout() {
     if (version == 0 && !_db->has_table("objects")) {
         return;
     }
-    if (version == SCHEMA_VERSION && _db->has_table("slots")) {
+    if (version == SCHEMA_VERSION && _db->has_column("slots", "offset")) {
         return;
     }
     rawstd_error("MDS store has an unsupported layout\n");
@@ -1481,7 +1482,7 @@ ObjectDescriptor ObjectStore::create(
             .step();
     }
 
-    insert_chunks(*_db, available, ret.id, 0, nchunks, ret.policy);
+    insert_chunks(*_db, available, ret, 0, nchunks);
 
     record_mutation(*_db, idempotency_key, MutationType::create, id, {});
 
@@ -1505,21 +1506,22 @@ ObjectLayout ObjectStore::_open_live(const RawstdUUID& id) {
     ObjectLayout ret{};
     ret.descriptor = _descriptor(id);
 
-    uint64_t nchunks =
-        nchunks_of(ret.descriptor.logical_size, ret.descriptor.chunk_size);
+    uint64_t chunk_size = ret.descriptor.chunk_size;
+    uint64_t nchunks = nchunks_of(ret.descriptor.logical_size, chunk_size);
     ret.chunks.resize(nchunks);
 
     auto select = _db->prepare(
-        "SELECT logical_index, slot_index, ost_id FROM slots"
+        "SELECT offset, slot_index, ost_id FROM slots"
         " WHERE id = ?"
-        " ORDER BY logical_index, slot_index;"
+        " ORDER BY offset, slot_index;"
     );
     select->bind_blob(1, id.bytes, sizeof(id.bytes));
 
     while (select->step()) {
-        uint64_t index = select->column_int64(0);
-        if (index >= nchunks) {
-            rawstd_error("MDS store: chunk index out of object bounds\n");
+        uint64_t offset = select->column_int64(0);
+        uint64_t index = offset / chunk_size;
+        if (index >= nchunks || offset % chunk_size != 0) {
+            rawstd_error("MDS store: invalid chunk offset\n");
             RAWSTD_THROW_SYSTEM_ERROR(EIO);
         }
         PlacementSlot slot{};
@@ -1595,8 +1597,7 @@ ResizeResult ObjectStore::resize(
     }
 
     insert_chunks(
-        *_db, _available_topology(), id, old_chunks, new_chunks,
-        descriptor.policy
+        *_db, _available_topology(), descriptor, old_chunks, new_chunks
     );
 
     record_mutation(
@@ -1667,13 +1668,13 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
             RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
         }
 
-        // logical_index is not carried on the wire -- it's derived from
-        // the chunk's own byte offset (rawstor_target_offset(),
-        // ScanRecord's own doc comment), the inverse of the formula
-        // chunk_slot_target() in mds_backend.cpp stamps the offset with.
-        uint64_t logical_index = r.offset / o.chunk_size;
+        if (r.offset % o.chunk_size != 0 ||
+            r.offset > UINT64_MAX - o.chunk_size) {
+            rawstd_error("reconstruct: %s: invalid chunk offset\n", obj_str);
+            RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+        }
 
-        Chunk& c = o.chunks[logical_index];
+        Chunk& c = o.chunks[r.offset];
 
         bool duplicate = false;
         for (const RawstdUUID& ost : c.ost_ids) {
@@ -1718,23 +1719,18 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
                 .step();
         }
 
-        /* std::map is ordered: the last key is the highest index. */
-        uint64_t max_index = o.chunks.rbegin()->first;
-        if (o.chunks.size() != max_index + 1) {
+        uint64_t logical_size = o.chunks.rbegin()->first + o.chunk_size;
+        uint64_t nchunks = logical_size / o.chunk_size;
+        if (o.chunks.size() != nchunks) {
             rawstd_error(
                 "reconstruct: %s: no surviving copy of %llu of %llu "
                 "chunks\n",
                 id_str,
-                static_cast<unsigned long long>(
-                    max_index + 1 - o.chunks.size()
-                ),
-                static_cast<unsigned long long>(max_index + 1)
+                static_cast<unsigned long long>(nchunks - o.chunks.size()),
+                static_cast<unsigned long long>(nchunks)
             );
             RAWSTD_THROW_SYSTEM_ERROR(EIO);
         }
-
-        /* Every chunk is exactly chunk_size (validate_geometry()). */
-        uint64_t logical_size = (max_index + 1) * o.chunk_size;
 
         /*
          * The policy knobs are not persisted on chunks: existing chunks
@@ -1768,14 +1764,14 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
         {
             auto insert = _db->prepare(
                 "INSERT INTO slots"
-                " (id, logical_index, slot_index, ost_id)"
+                " (id, offset, slot_index, ost_id)"
                 " VALUES (?, ?, ?, ?);"
             );
-            for (const auto& [index, chunk] : o.chunks) {
+            for (const auto& [offset, chunk] : o.chunks) {
                 for (size_t slot = 0; slot < chunk.ost_ids.size(); ++slot) {
                     insert->reset();
                     insert->bind_blob(1, id.bytes, sizeof(id.bytes))
-                        .bind_int64(2, index)
+                        .bind_int64(2, offset)
                         .bind_int64(3, slot)
                         .bind_blob(
                             4, chunk.ost_ids[slot].bytes,

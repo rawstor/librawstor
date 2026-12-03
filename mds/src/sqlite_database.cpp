@@ -187,6 +187,14 @@ bool SqliteDatabase::has_table(const char* name) {
     return tables.column_int64(0) != 0;
 }
 
+bool SqliteDatabase::has_column(const char* table, const char* column) {
+    SqliteStatement columns(
+        _db, "SELECT 1 FROM pragma_table_info(?) WHERE name=?;"
+    );
+    columns.bind_text(1, table).bind_text(2, column);
+    return columns.step();
+}
+
 } // namespace db
 } // namespace mdsserver
 } // namespace rawstor

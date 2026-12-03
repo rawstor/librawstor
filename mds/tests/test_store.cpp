@@ -192,6 +192,18 @@ TEST_F(ObjectStoreTest, rejects_legacy_placement_schemas) {
         SQLITE_OK
     );
     EXPECT_EQ(errno_of([&] { ObjectStore store(dir.db_uri()); }), EPROTO);
+
+    ASSERT_EQ(
+        sqlite3_exec(
+            db,
+            "DROP TABLE chunk_layout;"
+            "CREATE TABLE slots(logical_index INTEGER NOT NULL);"
+            "PRAGMA user_version=1;",
+            nullptr, nullptr, nullptr
+        ),
+        SQLITE_OK
+    );
+    EXPECT_EQ(errno_of([&] { ObjectStore store(dir.db_uri()); }), EPROTO);
 }
 
 TEST_F(ObjectStoreTest, a_connection_string_it_does_not_take_is_refused) {
@@ -1247,6 +1259,16 @@ TEST_F(ObjectStoreTest, reconstruct_skips_witness_records) {
     // A witness-only record contributes no data slot -- the object never
     // gets rebuilt at all.
     EXPECT_THROW(store.open(id, RawstdUUID{}), std::system_error);
+}
+
+TEST_F(ObjectStoreTest, reconstruct_rejects_unaligned_chunk_offsets) {
+    ObjectStore& store = make_store();
+    RawstdUUID id = make_id();
+    std::vector<ScanRecord> records{
+        ScanRecord{make_id(), id, chunk_size - 1, make_meta(chunk_size, 1)},
+    };
+
+    EXPECT_EQ(errno_of([&] { store.reconstruct(records); }), EINVAL);
 }
 
 TEST_F(ObjectStoreTest, reconstruct_fails_on_missing_chunk_hole) {
