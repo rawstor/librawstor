@@ -156,62 +156,6 @@ TEST_F(ObjectStoreTest, an_sqlite_connection_string_opens_the_file) {
     EXPECT_TRUE(std::filesystem::exists(path));
 }
 
-TEST_F(ObjectStoreTest, migrates_creation_timestamps) {
-    auto owner = make_id();
-    auto id = make_id();
-    auto version_id = make_id();
-    auto commit_key = make_id();
-    auto& store = make_store();
-    store.create_account({}, owner);
-    store.create(owner, {}, id, chunk_size, chunk_size, make_policy(1));
-    RawstdUUID ost_id = store.open(id, {}).chunks[0][0].ost_id;
-    uint64_t revision =
-        store.commit_version(commit_key, id, version_id, {{0, ost_id}});
-    _store.reset();
-
-    {
-        auto path = dir.path() / "mds.db";
-        sqlite3* db = nullptr;
-        int rc = sqlite3_open(path.c_str(), &db);
-        std::unique_ptr<sqlite3, decltype(&sqlite3_close)> connection(
-            db, sqlite3_close
-        );
-        ASSERT_EQ(rc, SQLITE_OK);
-        ASSERT_EQ(
-            sqlite3_exec(
-                db,
-                "ALTER TABLE accounts ADD COLUMN created_at INTEGER NOT NULL"
-                " DEFAULT 1;"
-                "ALTER TABLE objects ADD COLUMN created_at INTEGER NOT NULL"
-                " DEFAULT 1;"
-                "PRAGMA user_version=1;",
-                nullptr, nullptr, nullptr
-            ),
-            SQLITE_OK
-        );
-    }
-
-    ObjectStore migrated(dir.db_uri());
-    RawstdUUID token{};
-    auto entries = migrated.list_chunks(owner, token, 0);
-    ASSERT_EQ(entries.size(), 1u);
-    EXPECT_EQ(rawstd_uuid_cmp(&entries[0].id, &id), 0);
-    auto version = migrated.open(id, version_id);
-    ASSERT_EQ(version.chunks.size(), 1u);
-    ASSERT_EQ(version.chunks[0].size(), 1u);
-    EXPECT_EQ(rawstd_uuid_cmp(&version.chunks[0][0].ost_id, &ost_id), 0);
-    EXPECT_EQ(
-        migrated.commit_version(commit_key, id, version_id, {{0, ost_id}}),
-        revision
-    );
-    EXPECT_EQ(errno_of([&] { migrated.remove({}, id); }), EBUSY);
-
-    auto new_owner = make_id();
-    migrated.create_account({}, new_owner);
-    migrated.transfer({}, id, new_owner);
-    migrated.remove_account({}, owner);
-}
-
 TEST_F(ObjectStoreTest, rejects_unsupported_schema_version) {
     std::string path = (dir.path() / "mds.db").string();
     sqlite3* db = nullptr;

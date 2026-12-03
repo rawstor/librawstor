@@ -132,9 +132,9 @@ MDS enables WAL, `synchronous=FULL` and foreign-key enforcement. UUIDs are
 The remaining columns are `INTEGER`. All tables except `objects` use
 `WITHOUT ROWID`.
 
-MDS initializes an unversioned file with schema version 5. On opening a
-version 1 database with live objects and versions in the same table,
-MDS upgrades it in a transaction. Databases created with separate
-`versions` and `version_members` tables require a new file. See
-[reconstruction](mds.md#reconstruct--dr) for which live object metadata
-can be recovered from OSTs.
+MDS uses `PRAGMA user_version` to decide whether to initialize or open a
+database. Version 0 triggers initialization and version 1 identifies the
+current schema. Other versions are rejected. Databases created with an
+earlier schema require a new file, even if they also report version 1.
+See [reconstruction](mds.md#reconstruct--dr) for which live object
+metadata can be recovered from OSTs.

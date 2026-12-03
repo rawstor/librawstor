@@ -33,8 +33,7 @@ using rawstor::mdsserver::db::Database;
 using rawstor::mdsserver::db::Statement;
 using rawstor::mdsserver::db::Transaction;
 
-constexpr uint64_t SCHEMA_VERSION = 5;
-constexpr uint64_t UNIFIED_OBJECTS_SCHEMA_VERSION = 1;
+constexpr uint64_t SCHEMA_VERSION = 1;
 
 /*
  * An object has one account, its owner, recorded when it is created
@@ -100,36 +99,6 @@ constexpr const char* SCHEMA =
     "applied_mutations(idempotency_key) ON DELETE CASCADE,"
     " id BLOB NOT NULL, account_id BLOB NOT NULL"
     ") WITHOUT ROWID;";
-
-void migrate_creation_timestamps(Database& db) {
-    db.exec(
-        "CREATE TEMP TABLE saved_accounts AS SELECT id FROM accounts;"
-        "CREATE TEMP TABLE saved_objects AS"
-        " SELECT id, origin_id, account_id, logical_size, chunk_size, width,"
-        " failure_domain, stripe_width, placement_seed, revision FROM objects;"
-        "CREATE TEMP TABLE saved_slots AS"
-        " SELECT id, offset, slot_index, ost_id FROM slots;"
-        "DROP TABLE slots;"
-        "DELETE FROM objects WHERE origin_id IS NOT NULL;"
-        "DROP TABLE objects;"
-        "DROP TABLE accounts;"
-    );
-    db.exec(SCHEMA);
-    db.exec(
-        "INSERT INTO accounts (id) SELECT id FROM saved_accounts;"
-        "INSERT INTO objects"
-        " (id, origin_id, account_id, logical_size, chunk_size, width,"
-        " failure_domain, stripe_width, placement_seed, revision)"
-        " SELECT id, origin_id, account_id, logical_size, chunk_size, width,"
-        " failure_domain, stripe_width, placement_seed, revision"
-        " FROM saved_objects;"
-        "INSERT INTO slots (id, offset, slot_index, ost_id)"
-        " SELECT id, offset, slot_index, ost_id FROM saved_slots;"
-        "DROP TABLE saved_slots;"
-        "DROP TABLE saved_objects;"
-        "DROP TABLE saved_accounts;"
-    );
-}
 
 uint64_t nchunks_of(uint64_t logical_size, uint64_t chunk_size) {
     return (logical_size + chunk_size - 1) / chunk_size;
@@ -458,9 +427,6 @@ ObjectStore::ObjectStore(const std::string& uri, const Opts& opts) :
     uint64_t version = _db->schema_version();
     if (version == 0) {
         _db->exec(SCHEMA);
-        _db->set_schema_version(SCHEMA_VERSION);
-    } else if (version == UNIFIED_OBJECTS_SCHEMA_VERSION) {
-        migrate_creation_timestamps(*_db);
         _db->set_schema_version(SCHEMA_VERSION);
     } else if (version != SCHEMA_VERSION) {
         rawstd_error("MDS store has an unsupported layout\n");
