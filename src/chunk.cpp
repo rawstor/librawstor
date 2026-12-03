@@ -1867,6 +1867,42 @@ rawstd::Task<void> Chunk::_adopt() {
     }
 }
 
+rawstd::Task<void> Chunk::advance_revision(uint64_t revision) {
+    assert(!_readonly);
+    co_await _lock();
+    std::exception_ptr error;
+    try {
+        MirrorControl& control = *_control;
+        RegisterTransport transport{
+            *this, std::vector<bool>(_members.size(), true),
+            std::vector<bool>(_members.size(), false)
+        };
+        RawstorObjectConfig decided = co_await control.proposer().change(
+            transport,
+            [revision](const RawstorObjectConfig& current)
+                -> std::optional<RawstorObjectConfig> {
+                if (current.revision >= revision) {
+                    return std::nullopt;
+                }
+                RawstorObjectConfig next = current;
+                ++next.epoch;
+                next.revision = revision;
+                return next;
+            }
+        );
+        std::lock_guard<std::mutex> guard(control.mutex());
+        if (decided.epoch > control.epoch_locked()) {
+            _adopt_locked(decided);
+        }
+    } catch (...) {
+        error = std::current_exception();
+    }
+    _unlock();
+    if (error) {
+        std::rethrow_exception(error);
+    }
+}
+
 bool Chunk::_below_write_quorum(size_t votes) const noexcept {
     return votes * 2 <= _members.size();
 }

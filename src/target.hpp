@@ -15,7 +15,6 @@
 
 #include <chrono>
 #include <memory>
-#include <span>
 #include <string>
 #include <vector>
 
@@ -231,10 +230,9 @@ public:
 
     // The same, for `owner`, the account the object belongs to, rather than
     // the one the URIs of this target stand for (docs/accounts.md).
-    // For an MDS layout, revisions are indexed by logical chunk index.
     rawstd::Task<void> create(
         rawio::Queue& queue, const RawstorObjectSpec& sp,
-        const RawstdUUID& owner, std::span<const uint64_t> revisions = {}
+        const RawstdUUID& owner, uint64_t revision = 0
     ) const;
 
     // Creates a native CoW version of the live object as the version

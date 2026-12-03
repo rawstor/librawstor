@@ -29,17 +29,12 @@ struct WireSlot {
 };
 
 struct WireLayout {
-    struct Chunk {
-        uint64_t revision = 0;
-        std::vector<WireSlot> slots;
-    };
-
     RawstdUUID id;
     uint64_t logical_size;
     uint64_t chunk_size;
     RawstorFrameObjPolicy policy;
     uint64_t revision;
-    std::vector<Chunk> chunks;
+    std::vector<std::vector<WireSlot>> chunks;
 };
 
 /*
@@ -125,9 +120,13 @@ private:
 
     rawstd::Task<void> _connect() override;
 
+    rawstd::Task<void> _advance_revision(
+        const WireLayout& layout, uint64_t nchunks, uint64_t revision
+    );
+
     // create_version() below with every member's write barrier already held
     // by the caller: the CoW of each chunk, then the commit.
-    rawstd::Task<void> _create_version_frozen(
+    rawstd::Task<uint64_t> _create_version_frozen(
         const RawstdUUID& idempotency_key, const RawstdUUID& id,
         const RawstdUUID& version_id, const WireLayout& layout
     );

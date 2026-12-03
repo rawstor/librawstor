@@ -14,7 +14,7 @@ document's own numbering (see [Implementation stages](#implementation-stages));
 | List the objects with a slot or a version member on one location | 0 | ✅ | `LIST` of an MDS limited by a location URI: `mds/src/store.cpp`, `rawstor object list --held-by`, `rawstor_location_list_held()`, pyrawstor `Location.objects(ost_id=)`; [MDS side](#mds-side) |
 | `plan_seq`/`plan_gen` in the value; `RELEASE` bounded by `plan_seq`; a leftover never adopted | 1 | ❌ | [Idempotency](#idempotency) |
 | A one-member chunk keeps a register; epoch 0 refused once recorded | 1 | ✅ | [One copy](#a-one-copy-chunk); `src/target.cpp` (`initialize_members()`), `src/slot.cpp` (`Admission::admit()`) |
-| Fixed chunk layout revisions in `META` and `RESOLVE` | 1 | ✅ | [Resolving slots](#resolving-slots-during-a-change) |
+| Object layout revision in `META` and `RESOLVE` | 1 | ✅ | [Resolving slots](#resolving-slots-during-a-change) |
 | Positional membership in the register: `revision`, `member_role`, voter | 1 | ❌ | [Members in the value](#members-in-the-register-value) |
 | Quorum over voters; joint decision for a change of voters | 1 | ❌ | [The change](#the-change-as-register-decisions) |
 | A running writer follows a member change (`-ESTALE`, refresh `RESOLVE`) | 1 | ❌ | [Following a change](#how-a-writer-follows-a-change) |
@@ -116,7 +116,7 @@ For an MDS-managed chunk the value records the following fields:
 
 | Field | Meaning |
 |---|---|
-| `revision` | Revision of this chunk's ordered slot layout, drawn from the existing per-object MDS counter. The pair (revision, index) selects a target within this chunk. |
+| `revision` | Revision of the object layout used by this chunk. The chunk offset and slot index select a target within that revision. |
 | `members[i].member_role` | `DATA` or `WITNESS` for the target at index `i` in that revision. |
 | `members[i].voter` | Whether the member counts in the quorum denominator. |
 | `members[i].role` | Its synchronization state: in-sync, syncing or excluded. |
@@ -215,15 +215,15 @@ sequenceDiagram
     X->>L: accept commit on every added member first
     X->>S: accept same commit on S, require majorities of S and S'
     Note over S: members of S \ S' that accept it are fenced
-    X->>M: OBJ_RECONFIGURE_FINALIZE: layout = S', leaving members out of version records
-    X->>S: decide on S': prev_voters = none, members = S'   [majority of S']
-    X->>M: record settle, retire this chunk's old and transition layouts
+    X->>M: OBJ_RECONFIGURE_FINALIZE: publish final object layout after all commits
+    X->>S: decide final revision, prev_voters = none, members = S' [majority of S']
+    X->>M: record settle, retire old object layouts after all settles
     X->>S: RELEASE the members that left
 ```
 
-1. **Begin.** The MDS places the added slots and persists the plan with both
-   new layouts before replying. Ordinary opens still get the published
-   layout (see [Resolving slots](#resolving-slots-during-a-change)).
+1. **Begin.** The MDS places the added slots and persists the operation with
+   transition and final revisions of the object layout before replying.
+   Ordinary opens still get the published layout (see [Resolving slots](#resolving-slots-during-a-change)).
 2. **Allocate** blank copies on the added locations (a witness is a minimum-size
    volume, as today), each record naming the plan's `plan_seq`; a copy left
    there by another plan is released first ([Idempotency](#idempotency)).
@@ -247,15 +247,14 @@ sequenceDiagram
    conditional decision of `S` that drops the added members or, if the commit is
    found in its majority, completes it instead
    ([Completing a commit](#completing-a-commit)).
-6. **Finalize.** In one MDS transaction the chunk's layout becomes `S'` and the
-   leaving members are removed from the records of the chunk's versions (which
-   by then name the added members instead, [Versions](#versions)).
-7. **Settle.** A decision of `S'` alone clears `prev_voters` and drops the
-   leaving members from the list. Once the executor reports that decision,
-   the MDS records settle and retires the chunk's old and transition layouts in
-   one transaction. If the executor dies before reporting settle, its
-   successor can read the settled value and repeat the report. The plan keeps
-   the information needed to release the leaving volumes.
+6. **Finalize.** After all affected chunks commit, MDS publishes the final
+   object layout in one transaction and updates the version placement records.
+7. **Settle.** For a changed chunk, a decision of `S'` clears `prev_voters`
+   and drops leaving members. Every chunk also adopts the final object
+   revision, including chunks whose slots stayed in place. MDS records the
+   decisions and retires the old and transition revisions after all chunks
+   settle. A successor can repeat reports from the decided registers.
+   The plan keeps the targets needed for release.
 8. **Release.** The volumes of the members that left, versions included, are
    destroyed, later and without hurry.
 
@@ -495,10 +494,10 @@ Stage 2 adds to the MDS database and protocol:
 - an `operations` table, at most one row per object: the operation id
   (client-generated), what it asks for (`migrate --from L [--to D]`,
   `mirrors N`, or the drain of `L`), its state (`running`, `aborting`, `done`)
-  and the chunks it failed on with their last error;
+  its source, transition and final object layout revisions, and the chunks
+  it failed on with their last error;
 - a `reconfigurations` table, one row per chunk in flight: the operation, the
-  chunk index, source, transition and final layout revisions, the phase, and its
-  ownership: `owner` (a random id an executor draws once per run), `lease_until`
+  chunk index, phase and ownership: `owner` (a random id an executor draws once per run), `lease_until`
   and `generation`; written in the same transaction as the mutation, like
   `applied_mutations`;
 - `OBJ_OPERATION_START` (creates the object's operation, or returns the one
@@ -508,15 +507,14 @@ Stage 2 adds to the MDS database and protocol:
   `OBJ_RECONFIGURE_CLAIM` (takes over a plan whose lease ran out, `generation++`),
   `OBJ_RECONFIGURE_RENEW` (extends the lease; answers the operation's state, so
   an executor learns of an abort), `OBJ_RECONFIGURE_FINALIZE` (publish the
-  recorded final layout, update the chunk's snapshot member records and advance
-  the object descriptor version),
+  recorded final object layout after all affected chunks commit and update
+  the snapshot member records),
   `OBJ_RECONFIGURE_ABORT` (drops a plan whose abort was decided in the
   register). Every request about a plan carries its `generation`; an older one
   is refused `-ESTALE`. All are idempotent
-  ([Idempotent mutations](mds.md#idempotent-mutations)). A chunk plan in flight
-  refuses a resize, a version and a removal of its object with `-EBUSY`, so
-  these never meet a half-changed chunk on the MDS side;
-- retained ordered slot layouts keyed by object, chunk and revision, and the
+  ([Idempotent mutations](mds.md#idempotent-mutations)). An operation in flight
+  makes resize, version commit and removal of that object return `-EBUSY`;
+- retained object layouts keyed by object and revision, and the
   versioned `RESOLVE` request described below;
 - a placement function for added slots next to `place_chunk()` in
   `mds/src/placement.cpp`: the same hierarchical HRW, with the kept members'
@@ -530,24 +528,21 @@ Stage 2 adds to the MDS database and protocol:
 
 ### Resolving slots during a change
 
-Fixed layouts already carry their revision in slot `META` and ordinary
-`RESOLVE`. Stage 2 adds requests for a specific chunk and revision alongside
-retained transition layouts.
-
-Ordinary `RESOLVE` returns the published layout for bootstrap, with each chunk's
-layout revision. A request specifying the object, chunk and `revision`
-returns exactly one ordered list of slots for that revision. Both forms use
-the existing slot addresses and TLS peer information. The MDS allocates
-distinct revisions for the transition and final layouts from the object's
-existing counter in the begin transaction, before either can appear in
-`META`. Retries reuse those revisions. Other chunks and later object changes
-can advance the counter while this chunk still refers to an earlier revision.
+Ordinary `RESOLVE` returns the published layout and its object revision.
+Each live register records the object revision it uses. During an operation,
+different chunks may still refer to different revisions of the same object.
+Stage 2 adds an exact lookup by object, revision and chunk offset. It
+returns the ordered slots for that chunk in the requested object layout.
+MDS records the transition and final layouts at begin, before their
+revisions can appear in `META`. Retries reuse the recorded revisions.
+The transition layout contains the old and added slots for each affected
+chunk and carries forward the existing slots of every unaffected chunk.
 
 For example, the operator runs `rawstor object mirrors TARGET 3` while the VM
 continues using the same `mds://` target through `rawstor-vhost`. For one
 chunk the layouts might be 40 = `[A, B, W]`, 41 = `[A, B, C, W]`, and
-42 = `[A, B, C]`. These numbers identify layouts. The register epoch advances
-independently.
+42 = `[A, B, C]`. These numbers identify object layouts, shown here for one
+chunk. The register epoch advances independently.
 
 | After | Ordinary open | Layout in the decided register value | Current voters |
 |---|---|---|---|
@@ -561,11 +556,13 @@ Slot 2 in layout 40 reaches W, while slot 2 in layout 41 reaches C. The
 revision in the accepted value determines which address to use. The register
 decides quorum and I/O eligibility. No per-slot plan flag is needed.
 
-After the MDS records the decided settle, only layout 42 is needed for this
-chunk. A recorded abort keeps the source layout and retires the unused plan
-layouts. Retiring a layout makes qualified requests for it return `-ESTALE`.
-Cleanup is scoped to the chunk. The plan retains the targets needed for
-idempotent release. Snapshot resolves use the snapshot's recorded slots.
+MDS keeps the source and transition revisions until every live chunk
+settles on the final revision. An abort before any commit can restore the
+source layout once affected registers return to it. If some chunks already
+committed, the executor finishes those decisions and publishes a new object
+revision with their final placements and the source placements of aborted
+chunks. An exact lookup of a retired revision returns `-ESTALE`.
+Snapshot resolves use the snapshot's recorded slots.
 
 ### Reconstructing after loss of the MDS database
 
@@ -751,7 +748,7 @@ know what they break, and test stands know what to rebuild.
 | Wire: `ALLOCATE` | Carries `revision` (68 bytes today). A later step adds `plan_seq` | Old clients creating copies on new servers | Upgrade clients and servers together |
 | Wire: `RELEASE` | `val` is a `plan_seq` bound, 0 meaning none | Nothing: every caller sends 0 today | — |
 | Wire: epoch 0 | Refused by a member with a recorded epoch | A writer that does not stamp its epoch: an old client | `reconfigure` refuses chunks without a register |
-| Wire: `RESOLVE` | Each chunk entry carries its layout revision | Clients and MDS using different reply layouts | Upgrade clients and servers together. Stage 2 adds qualified requests for retained revisions |
+| Wire: `RESOLVE` | Stage 2 adds qualified requests for retained object layouts | Clients following an in-progress migration | Use the revision named by the chunk register |
 | Wire: new opcodes | `OBJ_OPERATION_*`, `OBJ_RECONFIGURE_*` | Nothing: an old server answers `-ENOSYS` | — |
 | Record on the members | New fields (`revision`, members, `prev_voters`, `plan_seq`, `plan_gen`), `META_FORMAT_VERSION` 1, in the `file://` meta file, the LVM tag and the ZFS property alike | Readers require the fields of their build | Recreate records with the current field layout |
 | Record size | At most 16 members for a chunk with a versioned slot layout (`META_MAX_SIZE` is 1024), at most 15 at rest with the witness | `mds://` objects wider than 15 (odd) or 14 (even, plus the witness); plain targets keep up to 255 | `mirrors` and create refuse a wider `mds://` width with `-EINVAL`; a larger change is made in steps |
@@ -797,10 +794,11 @@ Each stage is tested at the layer it adds, through existing interfaces:
   one location; plan rows, idempotent replay, one operation per object and one
   owner per plan, a claim after the lease and `-ESTALE` for the old owner,
   `-EBUSY` for resize and versions. Open between begin and add, and between
-  finalize and settle. Resolve an older revision after another chunk advances
-  the counter. Repeat settle reporting after a crash and verify `-ESTALE` for
-  retired revisions. Exercise reconstruct before, during and after commit,
-  including unavailable targets and chunks recovered at different widths;
+  finalize and settle. Resolve the source and transition revisions while
+  chunks adopt the final revision at different times. Repeat settle reporting
+  after a crash and verify `-ESTALE` for retired revisions. Exercise
+  reconstruct before, during and after commit, including unavailable targets
+  and chunks recovered at different widths;
 - stage 3 also: every step repeated after a lost reply and by a second run; a
   decision of an old owner and of a finished plan refused by the register; a
   release from an old plan of a member placed there again by a newer one

@@ -102,10 +102,8 @@ encode_object_layout(const Topology& topology, const ObjectLayout& layout) {
     std::vector<unsigned char> data(sizeof(descriptor));
     memcpy(data.data(), &descriptor, sizeof(descriptor));
 
-    for (const auto& chunk : layout.chunks) {
-        const auto& slots = chunk.slots;
+    for (const auto& slots : layout.chunks) {
         RawstorFrameObjChunkEntry entry{
-            .revision = chunk.revision,
             .width = static_cast<uint8_t>(slots.size()),
         };
         size_t off = data.size();

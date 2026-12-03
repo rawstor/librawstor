@@ -208,7 +208,7 @@ TEST_F(ObjectStoreTest, create_populates_slots) {
     ObjectLayout layout = store.open(id, RawstdUUID{});
     ASSERT_EQ(layout.chunks.size(), 3u);
     for (const auto& chunk : layout.chunks) {
-        EXPECT_EQ(chunk.slots.size(), 1u);
+        EXPECT_EQ(chunk.size(), 1u);
     }
 }
 
@@ -455,12 +455,11 @@ TEST_F(ObjectStoreTest, a_new_domain_or_weight_is_taken) {
     EXPECT_EQ(entry.path[2], "rack2");
     EXPECT_EQ(entry.weight, 7u);
     ObjectLayout after = store.open(id, {});
-    ASSERT_EQ(after.chunks[0].slots.size(), before.chunks[0].slots.size());
-    for (size_t i = 0; i < after.chunks[0].slots.size(); ++i) {
+    ASSERT_EQ(after.chunks[0].size(), before.chunks[0].size());
+    for (size_t i = 0; i < after.chunks[0].size(); ++i) {
         EXPECT_EQ(
             rawstd_uuid_cmp(
-                &after.chunks[0].slots[i].ost_id,
-                &before.chunks[0].slots[i].ost_id
+                &after.chunks[0][i].ost_id, &before.chunks[0][i].ost_id
             ),
             0
         );
@@ -713,11 +712,10 @@ TEST_F(ObjectStoreTest, remove_replays_the_removed_layout) {
     ASSERT_EQ(first.chunks.size(), 2u);
     ASSERT_EQ(again.chunks.size(), 2u);
     for (size_t i = 0; i < 2; ++i) {
-        ASSERT_EQ(again.chunks[i].slots.size(), first.chunks[i].slots.size());
+        ASSERT_EQ(again.chunks[i].size(), first.chunks[i].size());
         EXPECT_EQ(
             rawstd_uuid_cmp(
-                &again.chunks[i].slots[0].ost_id,
-                &first.chunks[i].slots[0].ost_id
+                &again.chunks[i][0].ost_id, &first.chunks[i][0].ost_id
             ),
             0
         );
@@ -736,7 +734,7 @@ TEST_F(ObjectStoreTest, versions_replay_repeated_idempotency_key) {
         RawstdUUID{}, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
     );
     ObjectLayout layout = store.open(id, RawstdUUID{});
-    std::vector<VersionMember> members{{0, layout.chunks[0].slots[0].ost_id}};
+    std::vector<VersionMember> members{{0, layout.chunks[0][0].ost_id}};
 
     RawstdUUID commit_op = make_id();
     uint64_t first = store.commit_version(commit_op, id, version_id, members);
@@ -790,11 +788,8 @@ TEST_F(ObjectStoreTest, resize_grows_chunk_count_and_bumps_epoch) {
     EXPECT_EQ(layout.descriptor.revision, 2u);
     ASSERT_EQ(layout.chunks.size(), 3u);
     for (const auto& chunk : layout.chunks) {
-        EXPECT_EQ(chunk.slots.size(), 1u);
+        EXPECT_EQ(chunk.size(), 1u);
     }
-    EXPECT_EQ(layout.chunks[0].revision, 1u);
-    EXPECT_EQ(layout.chunks[1].revision, 2u);
-    EXPECT_EQ(layout.chunks[2].revision, 2u);
 }
 
 TEST_F(ObjectStoreTest, resize_rejects_shrink) {
@@ -862,7 +857,7 @@ TEST_F(ObjectStoreTest, remove_rejects_while_version_exists) {
     ObjectLayout layout = store.open(id, RawstdUUID{});
     std::vector<VersionMember> members;
     for (size_t index = 0; index < layout.chunks.size(); ++index) {
-        for (const auto& slot : layout.chunks[index].slots) {
+        for (const auto& slot : layout.chunks[index]) {
             members.push_back(VersionMember{index, slot.ost_id});
         }
     }
@@ -887,7 +882,7 @@ TEST_F(ObjectStoreTest, commit_version_and_open_round_trip) {
 
     std::vector<VersionMember> members;
     for (size_t index = 0; index < live.chunks.size(); ++index) {
-        for (const auto& slot : live.chunks[index].slots) {
+        for (const auto& slot : live.chunks[index]) {
             members.push_back(VersionMember{index, slot.ost_id});
         }
     }
@@ -899,11 +894,11 @@ TEST_F(ObjectStoreTest, commit_version_and_open_round_trip) {
     EXPECT_EQ(version_layout.descriptor.logical_size, 2 * chunk_size);
     ASSERT_EQ(version_layout.chunks.size(), 2u);
     for (size_t index = 0; index < version_layout.chunks.size(); ++index) {
-        ASSERT_EQ(version_layout.chunks[index].slots.size(), 1u);
+        ASSERT_EQ(version_layout.chunks[index].size(), 1u);
         EXPECT_EQ(
             rawstd_uuid_cmp(
-                &version_layout.chunks[index].slots[0].ost_id,
-                &live.chunks[index].slots[0].ost_id
+                &version_layout.chunks[index][0].ost_id,
+                &live.chunks[index][0].ost_id
             ),
             0
         );
@@ -984,8 +979,7 @@ TEST_F(ObjectStoreTest, list_objects_on_a_location) {
         std::vector<RawstdUUID> expected;
         for (const auto& id : ids) {
             if (rawstd_uuid_cmp(
-                    &store.open(id, RawstdUUID{}).chunks[0].slots[0].ost_id,
-                    &ost.id
+                    &store.open(id, RawstdUUID{}).chunks[0][0].ost_id, &ost.id
                 ) == 0) {
                 expected.push_back(id);
             }
@@ -1009,7 +1003,7 @@ TEST_F(ObjectStoreTest, list_objects_on_a_location_counts_version_members) {
         RawstdUUID{}, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
     );
     ObjectLayout layout = store.open(id, RawstdUUID{});
-    RawstdUUID slot_ost = layout.chunks[0].slots[0].ost_id;
+    RawstdUUID slot_ost = layout.chunks[0][0].ost_id;
     // A location that holds no slot of the object, but one of its versions.
     RawstdUUID other{};
     auto topology = store.topology();
@@ -1030,8 +1024,8 @@ TEST_F(ObjectStoreTest, list_objects_on_a_location_counts_version_members) {
     );
     ObjectLayout version = store.open(id, version_id);
     ASSERT_EQ(version.chunks.size(), 1u);
-    ASSERT_EQ(version.chunks[0].slots.size(), 1u);
-    EXPECT_EQ(rawstd_uuid_cmp(&version.chunks[0].slots[0].ost_id, &other), 0);
+    ASSERT_EQ(version.chunks[0].size(), 1u);
+    EXPECT_EQ(rawstd_uuid_cmp(&version.chunks[0][0].ost_id, &other), 0);
     EXPECT_TRUE(store.members_on(other).empty());
     ASSERT_EQ(list_on(store, other_location, 0).size(), 1u);
     EXPECT_EQ(rawstd_uuid_cmp(&list_on(store, other_location, 0)[0], &id), 0);
@@ -1063,7 +1057,7 @@ TEST_F(ObjectStoreTest, list_versions_oldest_first) {
     );
     ObjectLayout live = store.open(id, RawstdUUID{});
     std::vector<VersionMember> members;
-    for (const auto& slot : live.chunks[0].slots) {
+    for (const auto& slot : live.chunks[0]) {
         members.push_back(VersionMember{0, slot.ost_id});
     }
 
@@ -1096,8 +1090,8 @@ TEST_F(ObjectStoreTest, objects_and_versions_share_global_ids) {
     for (const RawstdUUID& id : {first, second}) {
         store.create({}, {}, id, chunk_size, chunk_size, make_policy(1));
     }
-    const auto first_ost = store.open(first, {}).chunks[0].slots[0].ost_id;
-    const auto second_ost = store.open(second, {}).chunks[0].slots[0].ost_id;
+    const auto first_ost = store.open(first, {}).chunks[0][0].ost_id;
+    const auto second_ost = store.open(second, {}).chunks[0][0].ost_id;
     store.commit_version({}, first, version, {{0, first_ost}});
 
     EXPECT_EQ(
@@ -1160,7 +1154,7 @@ TEST_F(ObjectStoreTest, commit_version_rejects_uncovered_chunk) {
 
     // Only chunk 0's own member -- chunk 1 is left uncovered.
     std::vector<VersionMember> members{
-        VersionMember{0, live.chunks[0].slots[0].ost_id},
+        VersionMember{0, live.chunks[0][0].ost_id},
     };
 
     EXPECT_THROW(
@@ -1179,7 +1173,7 @@ TEST_F(ObjectStoreTest, commit_version_freezes_size_across_a_later_resize) {
     RawstdUUID version_id = make_id();
     uint64_t revision = store.commit_version(
         RawstdUUID{}, id, version_id,
-        {VersionMember{0, live.chunks[0].slots[0].ost_id}}
+        {VersionMember{0, live.chunks[0][0].ost_id}}
     );
 
     store.resize(RawstdUUID{}, id, 3 * chunk_size);
@@ -1200,7 +1194,7 @@ TEST_F(ObjectStoreTest, remove_version_returns_members_and_unregisters) {
     );
     ObjectLayout live = store.open(id, RawstdUUID{});
     RawstdUUID version_id = make_id();
-    RawstdUUID ost_id = live.chunks[0].slots[0].ost_id;
+    RawstdUUID ost_id = live.chunks[0][0].ost_id;
     store.commit_version(
         RawstdUUID{}, id, version_id, {VersionMember{0, ost_id}}
     );
@@ -1250,8 +1244,8 @@ TEST_F(ObjectStoreTest, reconstruct_rebuilds_single_chunk_object) {
     EXPECT_EQ(layout.descriptor.chunk_size, chunk_size);
     EXPECT_EQ(layout.descriptor.policy.width, 1u);
     ASSERT_EQ(layout.chunks.size(), 1u);
-    ASSERT_EQ(layout.chunks[0].slots.size(), 1u);
-    EXPECT_EQ(rawstd_uuid_cmp(&layout.chunks[0].slots[0].ost_id, &ost_id), 0);
+    ASSERT_EQ(layout.chunks[0].size(), 1u);
+    EXPECT_EQ(rawstd_uuid_cmp(&layout.chunks[0][0].ost_id, &ost_id), 0);
 }
 
 TEST_F(ObjectStoreTest, reconstruct_rebuilds_multi_chunk_object) {
@@ -1272,8 +1266,8 @@ TEST_F(ObjectStoreTest, reconstruct_rebuilds_multi_chunk_object) {
     ObjectLayout layout = store.open(id, RawstdUUID{});
     EXPECT_EQ(layout.descriptor.logical_size, 2 * chunk_size);
     ASSERT_EQ(layout.chunks.size(), 2u);
-    EXPECT_EQ(rawstd_uuid_cmp(&layout.chunks[0].slots[0].ost_id, &ost0), 0);
-    EXPECT_EQ(rawstd_uuid_cmp(&layout.chunks[1].slots[0].ost_id, &ost1), 0);
+    EXPECT_EQ(rawstd_uuid_cmp(&layout.chunks[0][0].ost_id, &ost0), 0);
+    EXPECT_EQ(rawstd_uuid_cmp(&layout.chunks[1][0].ost_id, &ost1), 0);
 }
 
 TEST_F(ObjectStoreTest, reconstruct_skips_witness_records) {
@@ -1336,7 +1330,7 @@ TEST_F(ObjectStoreTest, reconstruct_replaces_every_existing_object) {
     );
 
     RawstdUUID stale_version = make_id();
-    auto stale_ost = store.open(stale_id, {}).chunks[0].slots[0].ost_id;
+    auto stale_ost = store.open(stale_id, {}).chunks[0][0].ost_id;
     store.commit_version({}, stale_id, stale_version, {{0, stale_ost}});
 
     RawstdUUID rebuilt_id = make_id();
@@ -1394,15 +1388,15 @@ TEST_F(ObjectStoreTest, unavailable_osts_are_excluded_from_create_and_resize) {
     RawstdUUID id = make_id();
     store.create(RawstdUUID{}, {}, id, chunk_size, chunk_size, make_policy(1));
     auto before = store.open(id, {});
-    EXPECT_EQ(rawstd_uuid_cmp(&before.chunks[0].slots[0].ost_id, &first.id), 0);
+    EXPECT_EQ(rawstd_uuid_cmp(&before.chunks[0][0].ost_id, &first.id), 0);
     leave(store, first);
     EXPECT_THROW(store.resize({}, id, 2 * chunk_size), std::system_error);
     EXPECT_EQ(store.open(id, {}).descriptor.logical_size, chunk_size);
     store.register_ost(registration_of(second));
     store.resize({}, id, 2 * chunk_size);
     auto after = store.open(id, {});
-    EXPECT_EQ(rawstd_uuid_cmp(&after.chunks[0].slots[0].ost_id, &first.id), 0);
-    EXPECT_EQ(rawstd_uuid_cmp(&after.chunks[1].slots[0].ost_id, &second.id), 0);
+    EXPECT_EQ(rawstd_uuid_cmp(&after.chunks[0][0].ost_id, &first.id), 0);
+    EXPECT_EQ(rawstd_uuid_cmp(&after.chunks[1][0].ost_id, &second.id), 0);
     EXPECT_THROW(
         store.create(
             RawstdUUID{}, {}, make_id(), chunk_size, chunk_size, make_policy(2)
@@ -1648,10 +1642,10 @@ TEST_F(
     EXPECT_EQ(store.info().used, 20u);
     auto id = make_id();
     store.create(RawstdUUID{}, {}, id, chunk_size, chunk_size, make_policy(2));
-    ASSERT_EQ(store.open(id, {}).chunks.front().slots.size(), 3u);
+    ASSERT_EQ(store.open(id, {}).chunks.front().size(), 3u);
     EXPECT_EQ(
         rawstd_uuid_cmp(
-            &store.open(id, {}).chunks.front().slots.back().ost_id, &mds.id
+            &store.open(id, {}).chunks.front().back().ost_id, &mds.id
         ),
         0
     );
@@ -1810,7 +1804,7 @@ TEST_F(ObjectStoreTest, an_object_is_transferred_to_another_account) {
         errno_of([&] { store.remove_account(RawstdUUID{}, acme); }), EBUSY
     );
 
-    auto ost = store.open(id, {}).chunks[0].slots[0].ost_id;
+    auto ost = store.open(id, {}).chunks[0][0].ost_id;
     auto version_id = make_id();
     store.commit_version({}, id, version_id, {{0, ost}});
 

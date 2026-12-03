@@ -9,11 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- MDS chunk layout revisions are persisted in slot metadata and returned per chunk by `RESOLVE`.
+- MDS persists the object layout revision in each live chunk register.
 
 ### Changed
 
-- Wire payloads, slot metadata and the MDS database use new formats for chunk layout revisions.
+- Allocation and register messages and slot metadata carry the object layout revision.
 
 ## [0.3.7] - 2026-11-27
 

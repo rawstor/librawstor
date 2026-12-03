@@ -306,7 +306,6 @@ object_descriptor {
 }
 
 chunk_layout[logical_index] = {
-  revision                           // revision of this ordered slot list
   slots: [ {slot_index, ost_id} * width ] // who holds each copy/shard
   // physical existence ("materialized") is an OST fact, not tracked strictly
 }
@@ -663,33 +662,24 @@ sequenceDiagram
 
 ## revision
 
-Create and resize persist each new chunk’s layout revision in SQLite schema 1.
-Ordinary `RESOLVE` returns the revision per chunk. Snapshot layouts and scan-order
-reconstructed layouts report zero.
+MDS stores one layout revision per object in `objects.revision` and returns
+it in the descriptor of `RESOLVE`. Resize and version commit advance it.
+The revision identifies the published layout and lets clients validate a
+cached copy. Writes carry the chunk's register epoch and stale writers
+receive `-ESTALE`.
 
-The MDS advances `object.revision` when the object layout or descriptor
-changes, for example on resize, version commit, or a change of members.
-A chunk layout revision identifies the ordered slots of one chunk.
+The live chunk register records which revision of the object layout it uses.
+Create initializes it from the resolved descriptor. After publishing an
+append-only resize or committing a version, the client advances the
+affected live registers by quorum. A retry can finish an interrupted
+update. The existing slot addresses and their order remain valid in both
+revisions for those operations. A health change can advance the epoch
+while preserving the layout revision.
 
-- It is the **compare-and-set token** of the MDS mutations.
-- It is the **validator of a client's cached layout**: a client that sees a higher
-  value than the one it holds knows its layout is older.
-- Writes carry the chunk's register epoch. A stale writer receives
-  `-ESTALE` and reads the register to adopt the current configuration.
-
-**Planned reconfiguration.** Each managed chunk's configuration will retain
-the object `revision` at which the MDS recorded its ordered slot layout.
-The MDS assigns layout revisions from the existing object counter. A health
-change such as excluding an unreachable OST advances the chunk epoch while
-preserving this reference. In a referenced layout, each dense index selects
-one slot target.
-
-Ordinary `RESOLVE` supplies the published layout for open. A writer that needs
-another revision asks for the object, chunk and exact `revision`. Begin
-persists the transition and final layouts before returning. Finalize publishes
-the final layout, and recording the decided settle retires the old and transition
-layouts for that chunk. A request for a retired layout returns `-ESTALE`.
-See [Resolving slots during a change](migration.md#resolving-slots-during-a-change).
+Planned reconfiguration retains object layouts while registers can still
+refer to them. A writer resolves the slots of its chunk at the exact
+revision read from the register. See
+[Resolving slots during a change](migration.md#resolving-slots-during-a-change).
 
 If the old owner of a slot is unreachable, which is the usual reason to move
 it, nothing has to be written there: the slot is reassigned by the register's

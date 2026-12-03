@@ -1385,7 +1385,7 @@ Target::create(rawio::Queue& queue, const RawstorObjectSpec& sp) const {
 
 rawstd::Task<void> Target::create(
     rawio::Queue& queue, const RawstorObjectSpec& sp, const RawstdUUID& owner,
-    std::span<const uint64_t> revisions
+    uint64_t revision
 ) const {
     if (is_logical_chunk(_uris)) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
@@ -1466,18 +1466,6 @@ rawstd::Task<void> Target::create(
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
 
-    if (!revisions.empty()) {
-        if (sp.chunk_size == 0 || revisions.size() != chunks.size()) {
-            RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
-        }
-        for (size_t i = 0; i < chunks.size(); ++i) {
-            const uint64_t offset = extract_offset(chunks[i].front());
-            if (offset % sp.chunk_size != 0 || offset / sp.chunk_size != i) {
-                RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
-            }
-        }
-    }
-
     // Every URI actually created so far, across every chunk -- rolled
     // back as one flat list on any later failure (below), so a chunk
     // that fails partway through still gets its own already-created
@@ -1485,9 +1473,7 @@ rawstd::Task<void> Target::create(
     std::vector<rawstd::URI> created;
     std::exception_ptr eptr;
 
-    for (size_t i = 0; i < chunks.size(); ++i) {
-        const auto& uris = chunks[i];
-        const uint64_t revision = revisions.empty() ? 0 : revisions[i];
+    for (const auto& uris : chunks) {
         // A single chunk (the ordinary case, including a single mds://
         // URI -- sp.chunk_size there is just the volume's own future
         // chunking policy, not a statement that *this* call's own size

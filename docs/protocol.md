@@ -396,7 +396,7 @@ writer running the resync of the syncing member and its run (`resync_owner`:
 the proposer in the high 48 bits, the number of the run in the low 16, 0 when
 none) and every member's role, `nroles` entries of `enum RawstorObjectMemberRole` (0
 unknown, 1 in-sync, 2 syncing, 3 excluded), the rest zero. Carried in
-SyncPropose and Meta. `revision` identifies the chunk layout and is zero for unversioned slots. See [mirroring](mirroring.md#states-and-roles).
+SyncPropose and Meta. `revision` identifies the MDS object layout and is zero for unversioned slots. See [mirroring](mirroring.md#states-and-roles).
 
 ```text
      +0         +1         +2         +3         +4         +5         +6         +7
@@ -513,7 +513,7 @@ support). `member_index` is the copy's position among the chunk's members, which
 
 ### Allocate — 68 bytes
 
-`revision` initializes the slot metadata with its MDS layout revision. Zero selects an unversioned layout.
+`revision` initializes the slot metadata with the MDS object layout revision. Zero selects an unversioned layout.
 
 Creates one copy of one chunk. `account_id` is the account that owns the
 object (nil for none), recorded in the copy's metadata. `chunk_shift` is `log2(chunk_size)`, 0 for an
@@ -848,8 +848,8 @@ from, so a retried resize still knows which chunks it has to create, and the
 ### ObjDescriptor — 56 bytes, then the chunk layout
 
 `RESOLVE`'s reply (and `OBJ_REMOVE`'s: the layout the object had): the
-descriptor, then `nchunks` chunk entries, each a 9-byte header followed by
-`width` slots. A slot is 19 bytes followed by
+descriptor, then `nchunks` chunk entries, each a
+`uint8_t width` followed by `width` slots. A slot is 19 bytes followed by
 `location_len` bytes of its OST's location URI (e.g. `ost://host:7777`, not
 null-terminated); `location_len` is 0 when the topology no longer lists that
 OST.
@@ -885,22 +885,15 @@ placed even DATA width has one additional witness; its slot index equals the
 policy width, after all DATA slots. The chunk entry width counts every slot,
 including that witness. Version layouts contain DATA members only.
 
-The chunk entry layout is shown below. A zero `revision` means the
-layout has no revision, as with snapshot layouts and scan-order recovery layouts.
+Each chunk entry:
 
 ```text
      +0         +1         +2         +3         +4         +5         +6         +7
-     +---------------------------------------------------------------------------------------+
-  0  |                                   uint64_t revision                                   |
-     |                                                                                       |
      +----------+----------------------------------------------------------------------------+
-  8  |  width   |                               width slots...                               |
+  0  |  width   |                               width slots...                               |
      |          |                                                                            |
      +----------+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~+
 ```
-
-`RESOLVE` uses Basic payload with zero `offset` and `val`. Set `version_id`
-to select a snapshot, or leave it nil for the live layout.
 
 Each slot:
 

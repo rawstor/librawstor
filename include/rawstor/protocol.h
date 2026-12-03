@@ -790,8 +790,7 @@ struct RawstorFrameObjDescriptorPayload {
  * New even-width live chunks append a witness at slot_index == policy.width;
  * DATA indices precede it. Version layouts contain DATA members only. */
 struct RawstorFrameObjChunkEntry {
-    uint64_t revision; /* layout revision, 0 for an unversioned layout */
-    uint8_t width;     /* slots that follow */
+    uint8_t width; /* slots that follow */
 } RAWSTOR_PACKED;
 
 /*
@@ -1013,7 +1012,6 @@ RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjOpPayload, 56);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjResizedPayload, 28);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjTransferredPayload, 16);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjDescriptorPayload, 56);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjChunkEntry, 9);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjChunkSlot, 19);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjCommitVersionPayload, 52);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjVersionMemberPayload, 24);

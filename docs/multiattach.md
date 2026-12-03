@@ -168,7 +168,7 @@ Every copy's record keeps, next to its own `state`:
 | value: `epoch` | Configuration version; changes with every transition |
 | value: `sync_id`, `sync_id_history[4]` | The sync set, as in [Mirroring](mirroring.md#per-copy-metadata); changes together with `epoch` |
 | value: `roles` | One per member of the chunk, in member order: in-sync, syncing, excluded (`RawstorObjectMemberRole`) |
-| value: `revision` | MDS slot layout revision, preserved by health and resync decisions |
+| value: `revision` | MDS object layout revision, preserved by health and resync decisions |
 | value: `resync_owner` | The resync's owner, 0 when none: the proposer running it (high 48 bits) and the number of the run (low 16 bits), which is new with every resync that starts |
 
 The value is `RawstorObjectConfig`; the ballots are `RawstorObjectMeta`'s

@@ -46,7 +46,6 @@ classDiagram
       offset PK
       slot_index PK
       ost_id
-      revision
     }
     class osts {
       id PK
@@ -65,9 +64,6 @@ A live object's `revision` tracks changes to its descriptor and layout.
 A version keeps the revision assigned when it was committed. The
 `origin_id` foreign key prevents deleting a live object with versions.
 MDS reports `EBUSY` in that case.
-
-`slots.revision` identifies the ordered slots of one live chunk. Slots of
-committed versions and layouts rebuilt from a scan have revision zero.
 
 `objects_by_origin` indexes `(origin_id, id)` for listing versions.
 `slots_by_ost` indexes `(ost_id, object_id)` to find live and version slots

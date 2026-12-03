@@ -47,14 +47,9 @@ struct ObjectDescriptor {
 };
 
 struct ObjectLayout {
-    struct Chunk {
-        uint64_t revision = 0;
-        std::vector<PlacementSlot> slots;
-    };
-
     ObjectDescriptor descriptor;
     /* DATA slots followed by one witness for newly placed even widths. */
-    std::vector<Chunk> chunks;
+    std::vector<std::vector<PlacementSlot>> chunks;
 };
 
 /*

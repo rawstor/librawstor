@@ -1708,21 +1708,29 @@ TEST(AutomaticWitnessTest, mds_witness_is_created_grown_listed_and_deleted) {
     );
     std::string version_uri;
     EXPECT_GT(object_create_version(*queue, uri, nullptr, &version_uri), 0);
+    for (const auto& record : run(*queue, target.meta(*queue))) {
+        EXPECT_EQ(record.config.revision, 2u);
+    }
     EXPECT_EQ(target_remove(*queue, version_uri), 0);
+    auto attached = run(*queue, target.open(*queue, 0));
     EXPECT_EQ(object_resize(*queue, uri, 2 * spec.chunk_size), 0);
     auto chunks = run(*queue, target.chunks(*queue));
     ASSERT_EQ(chunks.size(), 2u);
-    for (size_t i = 0; i < chunks.size(); ++i) {
-        const auto& chunk = chunks[i];
+    for (const auto& chunk : chunks) {
         auto records = run(*queue, chunk.meta(*queue));
         ASSERT_EQ(records.size(), 3u);
         EXPECT_EQ(records.back().member_role, RAWSTOR_MEMBER_WITNESS);
         for (const auto& record : records) {
-            EXPECT_EQ(record.config.revision, i == 0 ? 1u : 3u);
+            EXPECT_EQ(record.config.revision, 3u);
         }
     }
     auto object = run(*queue, target.open(*queue, 0));
     std::string value(4096, 'w');
+    EXPECT_EQ(
+        run(*queue, attached->pwrite(value.data(), value.size(), 0, true)),
+        value.size()
+    );
+    run(*queue, attached->close(true));
     EXPECT_EQ(
         run(*queue,
             object->pwrite(value.data(), value.size(), spec.chunk_size, true)),
