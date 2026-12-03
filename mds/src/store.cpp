@@ -42,12 +42,12 @@ constexpr uint64_t SCHEMA_VERSION = 1;
  */
 constexpr const char* SCHEMA =
     "CREATE TABLE IF NOT EXISTS accounts ("
-    " id BLOB PRIMARY KEY, created_at INTEGER NOT NULL"
+    " id BLOB PRIMARY KEY"
     ") WITHOUT ROWID;"
     "CREATE TABLE IF NOT EXISTS witnesses ("
-    " id BLOB NOT NULL, chunk_offset INTEGER NOT NULL, record BLOB NOT NULL,"
-    " account_id BLOB NOT NULL,"
-    " PRIMARY KEY(id, chunk_offset)"
+    " object_id BLOB NOT NULL, chunk_offset INTEGER NOT NULL,"
+    " record BLOB NOT NULL, account_id BLOB NOT NULL,"
+    " PRIMARY KEY(object_id, chunk_offset)"
     ") WITHOUT ROWID;"
     /*
      * The topology: every OST that has registered (docs/mds.md, "OST
@@ -56,7 +56,7 @@ constexpr const char* SCHEMA =
      * ("[[[dc/]row/]rack/]server"), and `used`, `total`, `members` and
      * `members_hash` its latest sample (all 0 for none).
      */
-    "CREATE TABLE IF NOT EXISTS topology ("
+    "CREATE TABLE IF NOT EXISTS osts ("
     " id BLOB PRIMARY KEY, location TEXT NOT NULL,"
     " weight INTEGER NOT NULL DEFAULT 0, roles INTEGER NOT NULL DEFAULT 3,"
     " domain TEXT NOT NULL DEFAULT '',"
@@ -74,19 +74,18 @@ constexpr const char* SCHEMA =
     "  failure_domain INTEGER NOT NULL,"
     "  stripe_width INTEGER NOT NULL,"
     "  placement_seed INTEGER NOT NULL,"
-    "  revision INTEGER NOT NULL,"
-    "  created_at INTEGER NOT NULL"
+    "  revision INTEGER NOT NULL"
     ");"
     "CREATE TABLE IF NOT EXISTS slots ("
-    "  id BLOB NOT NULL"
+    "  object_id BLOB NOT NULL"
     "    REFERENCES objects(id) ON DELETE CASCADE,"
     "  offset INTEGER NOT NULL,"
     "  slot_index INTEGER NOT NULL,"
     "  ost_id BLOB NOT NULL,"
-    "  PRIMARY KEY (id, offset, slot_index)"
+    "  PRIMARY KEY (object_id, offset, slot_index)"
     ") WITHOUT ROWID;"
     "CREATE INDEX IF NOT EXISTS objects_by_origin ON objects(origin_id, id);"
-    "CREATE INDEX IF NOT EXISTS slots_by_ost ON slots(ost_id, id);"
+    "CREATE INDEX IF NOT EXISTS slots_by_ost ON slots(ost_id, object_id);"
     /* Applied mutations by idempotency_key, for replaying a retried request. */
     "CREATE TABLE IF NOT EXISTS applied_mutations ("
     "  idempotency_key BLOB PRIMARY KEY,"
@@ -132,7 +131,7 @@ void insert_chunks(
 ) {
     auto insert = db.prepare(
         "INSERT INTO slots"
-        " (id, offset, slot_index, ost_id)"
+        " (object_id, offset, slot_index, ost_id)"
         " VALUES (?, ?, ?, ?);"
     );
 
@@ -325,7 +324,7 @@ decode_layout(const std::vector<unsigned char>& data) {
     return layout;
 }
 
-/* The bits of the topology table's `roles`. */
+/* The bits of `osts.roles`. */
 constexpr uint64_t role_data = 1;
 constexpr uint64_t role_witness = 2;
 
@@ -356,7 +355,8 @@ rawstor::mdsserver::TopologyOST read_ost(Statement& row) {
 std::unique_ptr<Statement>
 select_members_on(Database& db, const RawstdUUID& ost) {
     auto select = db.prepare(
-        "SELECT s.id, s.offset FROM slots s JOIN objects o ON o.id = s.id"
+        "SELECT s.object_id, s.offset FROM slots s"
+        " JOIN objects o ON o.id = s.object_id"
         " WHERE s.ost_id = ? AND o.origin_id IS NULL;"
     );
     select->bind_blob(1, ost.bytes, sizeof(ost.bytes));
@@ -444,12 +444,9 @@ ObjectStore::~ObjectStore() = default;
 void ObjectStore::_register_default_account() {
     RawstdUUID account;
     rawstd_uuid_from_string(&account, RAWSTOR_DEFAULT_ACCOUNT);
-    auto insert = _db->prepare(
-        "INSERT OR IGNORE INTO accounts (id, created_at) VALUES (?, ?);"
-    );
-    insert->bind_blob(1, account.bytes, sizeof(account.bytes))
-        .bind_int64(2, static_cast<uint64_t>(time(nullptr)))
-        .step();
+    auto insert =
+        _db->prepare("INSERT OR IGNORE INTO accounts (id) VALUES (?);");
+    insert->bind_blob(1, account.bytes, sizeof(account.bytes)).step();
 }
 
 /* A nil account is none; any other is registered. */
@@ -518,7 +515,7 @@ void ObjectStore::create_witness(
     }
     std::lock_guard<std::recursive_mutex> guard(_mutex);
     auto stmt = _db->prepare(
-        "INSERT INTO witnesses(id,chunk_offset,record,account_id) "
+        "INSERT INTO witnesses(object_id,chunk_offset,record,account_id) "
         "VALUES(?,?,?,?)"
     );
     stmt->bind_blob(1, id.bytes, sizeof(id.bytes))
@@ -531,7 +528,7 @@ void ObjectStore::create_witness(
 RawstorObjectMeta
 ObjectStore::_load_witness(const RawstdUUID& id, uint64_t offset) {
     auto stmt = _db->prepare(
-        "SELECT record FROM witnesses WHERE id=? AND chunk_offset=?"
+        "SELECT record FROM witnesses WHERE object_id=? AND chunk_offset=?"
     );
     stmt->bind_blob(1, id.bytes, sizeof(id.bytes)).bind_int64(2, offset);
     if (!stmt->step()) {
@@ -558,7 +555,7 @@ void ObjectStore::_store_witness(
         RAWSTD_THROW_SYSTEM_ERROR(error);
     }
     auto update = _db->prepare(
-        "UPDATE witnesses SET record=? WHERE id=? AND chunk_offset=?"
+        "UPDATE witnesses SET record=? WHERE object_id=? AND chunk_offset=?"
     );
     update->bind_blob(1, &record, sizeof(record))
         .bind_blob(2, id.bytes, sizeof(id.bytes))
@@ -627,8 +624,9 @@ RawstorObjectMeta ObjectStore::sync_accept(
 
 void ObjectStore::remove_witness(const RawstdUUID& id, uint64_t offset) {
     std::lock_guard<std::recursive_mutex> guard(_mutex);
-    auto stmt =
-        _db->prepare("DELETE FROM witnesses WHERE id=? AND chunk_offset=?");
+    auto stmt = _db->prepare(
+        "DELETE FROM witnesses WHERE object_id=? AND chunk_offset=?"
+    );
     stmt->bind_blob(1, id.bytes, sizeof(id.bytes)).bind_int64(2, offset).step();
     if (_db->changes() == 0) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
@@ -865,7 +863,7 @@ void ObjectStore::set_witness_owner(
     memcpy(meta.account_id, account.bytes, sizeof(meta.account_id));
     _store_witness(id, offset, meta);
     auto update = _db->prepare(
-        "UPDATE witnesses SET account_id=? WHERE id=? AND chunk_offset=?"
+        "UPDATE witnesses SET account_id=? WHERE object_id=? AND chunk_offset=?"
     );
     update->bind_blob(1, account.bytes, sizeof(account.bytes))
         .bind_blob(2, id.bytes, sizeof(id.bytes))
@@ -912,12 +910,12 @@ std::vector<ChunkEntry> ObjectStore::list_chunks(
     }
     const std::string sql =
         "WITH entries AS ("
-        "SELECT id,chunk_offset,1 AS type,account_id FROM witnesses "
-        "WHERE ?=0 "
+        "SELECT object_id AS id,chunk_offset,1 AS type,account_id "
+        "FROM witnesses WHERE ?=0 "
         "UNION ALL SELECT id,0,2,account_id FROM objects "
         "WHERE origin_id IS NULL AND (?=0 OR id IN ("
         "SELECT COALESCE(o.origin_id,o.id) FROM slots s "
-        "JOIN objects o ON o.id = s.id WHERE s.ost_id IN (" +
+        "JOIN objects o ON o.id = s.object_id WHERE s.ost_id IN (" +
         in +
         ")))) "
         "SELECT id,chunk_offset,type,account_id FROM entries WHERE id>? AND "
@@ -975,7 +973,7 @@ std::vector<TopologyOST>
 ObjectStore::list_locations(RawstdUUID& token, unsigned int limit) {
     std::lock_guard<std::recursive_mutex> guard(_mutex);
     auto select = _db->prepare(
-        "SELECT id, location, weight, roles, domain FROM topology"
+        "SELECT id, location, weight, roles, domain FROM osts"
         " WHERE id > ? ORDER BY id LIMIT CASE WHEN ? = 0 THEN -1 ELSE ? END;"
     );
     select->bind_blob(1, token.bytes, sizeof(token.bytes))
@@ -999,9 +997,8 @@ std::shared_ptr<const Topology> ObjectStore::topology() {
 }
 
 Topology ObjectStore::_load_topology() {
-    auto select = _db->prepare(
-        "SELECT id, location, weight, roles, domain FROM topology;"
-    );
+    auto select =
+        _db->prepare("SELECT id, location, weight, roles, domain FROM osts;");
     Topology topology;
     while (select->step()) {
         topology.add(read_ost(*select));
@@ -1044,7 +1041,7 @@ void ObjectStore::set_local_witness(const TopologyOST& witness) {
     check_location(witness.location);
     std::lock_guard<std::recursive_mutex> lock(_mutex);
     auto upsert = _db->prepare(
-        "INSERT INTO topology (id, location, weight, roles, domain)"
+        "INSERT INTO osts (id, location, weight, roles, domain)"
         " VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET"
         " location = excluded.location, weight = excluded.weight,"
         " roles = excluded.roles, domain = excluded.domain;"
@@ -1091,7 +1088,7 @@ void ObjectStore::register_ost(const OstRegistration& registration) {
     auto read_entry = [&]() -> std::optional<Entry> {
         auto select = _db->prepare(
             "SELECT location, weight, roles, domain, used, total, members,"
-            " members_hash FROM topology WHERE id = ?;"
+            " members_hash FROM osts WHERE id = ?;"
         );
         select->bind_blob(1, ost.id.bytes, sizeof(ost.id.bytes));
         if (!select->step()) {
@@ -1171,7 +1168,7 @@ void ObjectStore::register_ost(const OstRegistration& registration) {
         const bool resampled = sample_changed(entry);
         if (topology_changed(entry)) {
             auto upsert = _db->prepare(
-                "INSERT INTO topology (id, location, weight, roles, domain)"
+                "INSERT INTO osts (id, location, weight, roles, domain)"
                 " VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET"
                 " location = excluded.location, weight = excluded.weight,"
                 " roles = excluded.roles, domain = excluded.domain;"
@@ -1185,7 +1182,7 @@ void ObjectStore::register_ost(const OstRegistration& registration) {
         }
         if (resampled) {
             auto update = _db->prepare(
-                "UPDATE topology SET used = ?, total = ?, members = ?,"
+                "UPDATE osts SET used = ?, total = ?, members = ?,"
                 " members_hash = ? WHERE id = ?;"
             );
             update->bind_int64(1, registration.info.used)
@@ -1257,7 +1254,7 @@ void ObjectStore::_sweep(Clock::time_point now, bool force) {
     }
     Transaction tx(*_db);
     gone = find_gone();
-    auto del = _db->prepare("DELETE FROM topology WHERE id = ?;");
+    auto del = _db->prepare("DELETE FROM osts WHERE id = ?;");
     for (const RawstdUUID& id : gone) {
         del->reset();
         del->bind_blob(1, id.bytes, sizeof(id.bytes)).step();
@@ -1277,7 +1274,7 @@ bool ObjectStore::backend_available(const RawstdUUID& id) {
     if (!_alive(id, Clock::now())) {
         return false;
     }
-    auto select = _db->prepare("SELECT 1 FROM topology WHERE id = ?;");
+    auto select = _db->prepare("SELECT 1 FROM osts WHERE id = ?;");
     select->bind_blob(1, id.bytes, sizeof(id.bytes));
     return select->step();
 }
@@ -1377,8 +1374,7 @@ RawstorLocationInfo ObjectStore::info() {
     std::lock_guard<std::recursive_mutex> lock(_mutex);
     RawstorLocationInfo result{};
     // A witness holds no data: the MDS's own counts no storage.
-    auto select =
-        _db->prepare("SELECT used, total FROM topology WHERE roles & ?;");
+    auto select = _db->prepare("SELECT used, total FROM osts WHERE roles & ?;");
     select->bind_int64(1, role_data);
     while (select->step()) {
         uint64_t used = select->column_int64(0);
@@ -1447,9 +1443,8 @@ ObjectDescriptor ObjectStore::create(
         auto insert = _db->prepare(
             "INSERT INTO objects"
             " (id, account_id, logical_size, chunk_size, width,"
-            " failure_domain, stripe_width, placement_seed, revision,"
-            " created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"
+            " failure_domain, stripe_width, placement_seed, revision)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);"
         );
         insert->bind_blob(1, ret.id.bytes, sizeof(ret.id.bytes))
             .bind_blob(2, account.bytes, sizeof(account.bytes))
@@ -1460,7 +1455,6 @@ ObjectDescriptor ObjectStore::create(
             .bind_int64(7, policy.stripe_width)
             .bind_int64(8, policy.seed)
             .bind_int64(9, ret.revision)
-            .bind_int64(10, static_cast<uint64_t>(time(nullptr)))
             .step();
     }
 
@@ -1495,7 +1489,7 @@ ObjectStore::_open_layout(const RawstdUUID& id, const RawstdUUID& version_id) {
 
     auto select = _db->prepare(
         "SELECT offset, slot_index, ost_id FROM slots"
-        " WHERE id = ?"
+        " WHERE object_id = ?"
         " ORDER BY offset, slot_index;"
     );
     select->bind_blob(1, row_id.bytes, sizeof(row_id.bytes));
@@ -1691,13 +1685,10 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
 
         /* An account the scan found as an owner is registered again. */
         if (!rawstd_uuid_is_nil(&o.account)) {
-            auto account_insert = _db->prepare(
-                "INSERT OR IGNORE INTO accounts (id, created_at) "
-                "VALUES (?, ?);"
-            );
+            auto account_insert =
+                _db->prepare("INSERT OR IGNORE INTO accounts (id) VALUES (?);");
             account_insert
                 ->bind_blob(1, o.account.bytes, sizeof(o.account.bytes))
-                .bind_int64(2, static_cast<uint64_t>(time(nullptr)))
                 .step();
         }
 
@@ -1724,9 +1715,8 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
             auto insert = _db->prepare(
                 "INSERT INTO objects"
                 " (id, account_id, logical_size, chunk_size, width,"
-                " failure_domain, stripe_width, placement_seed,"
-                " revision, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"
+                " failure_domain, stripe_width, placement_seed, revision)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);"
             );
             insert->bind_blob(1, id.bytes, sizeof(id.bytes))
                 .bind_blob(2, o.account.bytes, sizeof(o.account.bytes))
@@ -1739,14 +1729,13 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
                 .bind_int64(7, STRIPE_ALL)
                 .bind_int64(8, 0)
                 .bind_int64(9, 1)
-                .bind_int64(10, static_cast<uint64_t>(time(nullptr)))
                 .step();
         }
 
         {
             auto insert = _db->prepare(
                 "INSERT INTO slots"
-                " (id, offset, slot_index, ost_id)"
+                " (object_id, offset, slot_index, ost_id)"
                 " VALUES (?, ?, ?, ?);"
             );
             for (const auto& [offset, chunk] : o.chunks) {
@@ -1887,22 +1876,20 @@ uint64_t ObjectStore::commit_version(
         auto insert = _db->prepare(
             "INSERT INTO objects"
             " (id, origin_id, account_id, logical_size, chunk_size, width,"
-            " failure_domain, stripe_width, placement_seed, revision,"
-            " created_at)"
+            " failure_domain, stripe_width, placement_seed, revision)"
             " SELECT ?, id, account_id, logical_size, chunk_size, width,"
-            " failure_domain, stripe_width, placement_seed, ?, ?"
+            " failure_domain, stripe_width, placement_seed, ?"
             " FROM objects WHERE id = ?;"
         );
         insert->bind_blob(1, version_id.bytes, sizeof(version_id.bytes))
             .bind_int64(2, revision)
-            .bind_int64(3, static_cast<uint64_t>(time(nullptr)))
-            .bind_blob(4, id.bytes, sizeof(id.bytes))
+            .bind_blob(3, id.bytes, sizeof(id.bytes))
             .step();
     }
 
     {
         auto insert = _db->prepare(
-            "INSERT INTO slots (id, offset, slot_index, ost_id)"
+            "INSERT INTO slots (object_id, offset, slot_index, ost_id)"
             " VALUES (?, ?, ?, ?);"
         );
         std::vector<VersionMember> ordered = members;
@@ -1982,7 +1969,7 @@ std::vector<VersionMember> ObjectStore::remove_version(
     const ObjectDescriptor descriptor = _descriptor(id, version_id);
     {
         auto select = _db->prepare(
-            "SELECT offset, ost_id FROM slots WHERE id = ?"
+            "SELECT offset, ost_id FROM slots WHERE object_id = ?"
             " ORDER BY offset, slot_index;"
         );
         select->bind_blob(1, version_id.bytes, sizeof(version_id.bytes));
@@ -2034,11 +2021,8 @@ void ObjectStore::create_account(
         }
     }
 
-    auto insert =
-        _db->prepare("INSERT INTO accounts (id, created_at) VALUES (?, ?);");
-    insert->bind_blob(1, account.bytes, sizeof(account.bytes))
-        .bind_int64(2, static_cast<uint64_t>(time(nullptr)))
-        .step();
+    auto insert = _db->prepare("INSERT INTO accounts (id) VALUES (?);");
+    insert->bind_blob(1, account.bytes, sizeof(account.bytes)).step();
     record_mutation(
         *_db, idempotency_key, MutationType::create_account, account, {}
     );
