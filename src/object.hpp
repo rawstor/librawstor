@@ -53,7 +53,7 @@ class Chunk;
  * mds::Backend building the same multi-chunk target string this class
  * already knows how to open (see target.hpp) and handing back the
  * resulting MultiChunkObject -- neither subclass itself needs to know
- * anything about MDS or WireMap.
+ * anything about MDS or WireLayout.
  *
  * Two concrete subclasses, not one class dispatching through an
  * internal strategy object: SingleChunkObject (a plain, single-chunk

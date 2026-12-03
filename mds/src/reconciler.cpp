@@ -104,7 +104,7 @@ void Reconciler::stop() noexcept {
 }
 
 /*
- * The map's members are read before the listing and after it: one that is in
+ * The layout's members are read before the listing and after it: one that is in
  * neither is one the OST holds alone, one that is in both one it lacks. A
  * member created or removed meanwhile is in one of them only, and is not a
  * difference.
@@ -164,10 +164,10 @@ rawstd::Task<void> Reconciler::_reconcile(TopologyOST ost) {
             }
         }
         if (orphans.empty() && missing.empty()) {
-            rawstd_info("OST %s agrees with the map\n", name);
+            rawstd_info("OST %s agrees with the layout\n", name);
         }
-        log_members(name, "holds, not in the map,", orphans);
-        log_members(name, "lacks, placed on it by the map,", missing);
+        log_members(name, "holds, not in the layout,", orphans);
+        log_members(name, "lacks, placed on it by the layout,", missing);
     } catch (const std::exception& e) {
         if (!cancelled(e)) {
             rawstd_warning(

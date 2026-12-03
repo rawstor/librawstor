@@ -33,6 +33,8 @@ using rawstor::mdsserver::db::Database;
 using rawstor::mdsserver::db::Statement;
 using rawstor::mdsserver::db::Transaction;
 
+constexpr uint64_t SCHEMA_VERSION = 3;
+
 /*
  * An object has one account, its owner, recorded when it is created
  * (docs/accounts.md); 16 zero bytes for none. The accounts table is the
@@ -74,7 +76,7 @@ constexpr const char* SCHEMA =
     "  revision INTEGER NOT NULL,"
     "  created_at INTEGER NOT NULL"
     ");"
-    "CREATE TABLE IF NOT EXISTS chunk_map ("
+    "CREATE TABLE IF NOT EXISTS chunk_layout ("
     "  id BLOB NOT NULL"
     "    REFERENCES objects(id) ON DELETE CASCADE,"
     "  logical_index INTEGER NOT NULL,"
@@ -103,7 +105,8 @@ constexpr const char* SCHEMA =
     "    REFERENCES versions(id, version_id) ON DELETE CASCADE"
     ") WITHOUT ROWID;"
     /* The slots and version members one topology entry holds. */
-    "CREATE INDEX IF NOT EXISTS chunk_map_by_ost ON chunk_map(ost_id, id);"
+    "CREATE INDEX IF NOT EXISTS chunk_layout_by_ost ON chunk_layout(ost_id, "
+    "id);"
     "CREATE INDEX IF NOT EXISTS version_members_by_ost "
     "ON version_members(ost_id, id);"
     /* Applied mutations by idempotency_key, for replaying a retried request. */
@@ -150,7 +153,7 @@ void insert_chunks(
     const PlacementPolicy& policy
 ) {
     auto insert = db.prepare(
-        "INSERT INTO chunk_map"
+        "INSERT INTO chunk_layout"
         " (id, logical_index, slot_index, ost_id)"
         " VALUES (?, ?, ?, ?);"
     );
@@ -294,9 +297,9 @@ void record_mutation(
 }
 
 std::vector<unsigned char>
-encode_map(const rawstor::mdsserver::ObjectMap& map) {
+encode_layout(const rawstor::mdsserver::ObjectLayout& layout) {
     ResultWriter w;
-    const rawstor::mdsserver::ObjectDescriptor& d = map.descriptor;
+    const rawstor::mdsserver::ObjectDescriptor& d = layout.descriptor;
     w.put(d.id)
         .put(d.logical_size)
         .put(d.chunk_size)
@@ -305,8 +308,8 @@ encode_map(const rawstor::mdsserver::ObjectMap& map) {
         .put(d.policy.stripe_width)
         .put(d.policy.seed)
         .put(d.revision)
-        .put(static_cast<uint64_t>(map.chunks.size()));
-    for (const auto& slots : map.chunks) {
+        .put(static_cast<uint64_t>(layout.chunks.size()));
+    for (const auto& slots : layout.chunks) {
         w.put(static_cast<uint64_t>(slots.size()));
         for (const rawstor::mdsserver::PlacementSlot& slot : slots) {
             w.put(slot.slot_index).put(slot.ost_id);
@@ -315,11 +318,11 @@ encode_map(const rawstor::mdsserver::ObjectMap& map) {
     return w.data();
 }
 
-rawstor::mdsserver::ObjectMap
-decode_map(const std::vector<unsigned char>& data) {
+rawstor::mdsserver::ObjectLayout
+decode_layout(const std::vector<unsigned char>& data) {
     ResultReader r(data);
-    rawstor::mdsserver::ObjectMap map{};
-    rawstor::mdsserver::ObjectDescriptor& d = map.descriptor;
+    rawstor::mdsserver::ObjectLayout layout{};
+    rawstor::mdsserver::ObjectDescriptor& d = layout.descriptor;
     d.id = r.get<RawstdUUID>();
     d.logical_size = r.get<uint64_t>();
     d.chunk_size = r.get<uint64_t>();
@@ -329,15 +332,15 @@ decode_map(const std::vector<unsigned char>& data) {
     d.policy.stripe_width = r.get<uint64_t>();
     d.policy.seed = r.get<uint64_t>();
     d.revision = r.get<uint64_t>();
-    map.chunks.resize(r.get<uint64_t>());
-    for (auto& slots : map.chunks) {
+    layout.chunks.resize(r.get<uint64_t>());
+    for (auto& slots : layout.chunks) {
         slots.resize(r.get<uint64_t>());
         for (rawstor::mdsserver::PlacementSlot& slot : slots) {
             slot.slot_index = r.get<uint8_t>();
             slot.ost_id = r.get<RawstdUUID>();
         }
     }
-    return map;
+    return layout;
 }
 
 /* The bits of the topology table's `roles`. */
@@ -371,7 +374,7 @@ rawstor::mdsserver::TopologyOST read_ost(Statement& row) {
 std::unique_ptr<Statement>
 select_members_on(Database& db, const RawstdUUID& ost) {
     auto select = db.prepare(
-        "SELECT c.id, c.logical_index * o.chunk_size FROM chunk_map c"
+        "SELECT c.id, c.logical_index * o.chunk_size FROM chunk_layout c"
         " JOIN objects o ON o.id = c.id WHERE c.ost_id = ?;"
     );
     select->bind_blob(1, ost.bytes, sizeof(ost.bytes));
@@ -442,19 +445,18 @@ ObjectStore::ObjectStore(const std::string& uri, const Opts& opts) :
     _check_layout();
     _db->exec(SCHEMA);
     _register_default_account();
-    _db->set_schema_version(1);
+    _db->set_schema_version(SCHEMA_VERSION);
 }
 
 ObjectStore::~ObjectStore() = default;
 
 /*
- * A store written before objects had an account has tables without it; it is
- * refused rather than misread.
+ * The database must have the current schema or be empty.
  */
 void ObjectStore::_check_layout() {
     uint64_t version = _db->schema_version();
     bool existing = _db->has_table("objects");
-    if (version != 1 && (version != 0 || existing)) {
+    if (version != SCHEMA_VERSION && (version != 0 || existing)) {
         rawstd_error("MDS store has an unsupported layout\n");
         RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
     }
@@ -668,7 +670,7 @@ ObjectStore::Access ObjectStore::authorize(
     Access result{
         std::unique_lock<std::recursive_mutex>(_mutex), RAWSTOR_PERM_ALL, {}
     };
-    // The map is being replaced: answered later. A control connection is
+    // The layout is being replaced: answered later. A control connection is
     // still acknowledged, so that an OST can connect to register.
     if (_reconstructing && command != RAWSTOR_CMD_SET_OBJECT) {
         RAWSTD_THROW_SYSTEM_ERROR(EAGAIN);
@@ -923,7 +925,7 @@ std::vector<ChunkEntry> ObjectStore::list_chunks(
         "SELECT id,chunk_offset,1 AS type,account_id FROM witnesses "
         "WHERE ?=0 "
         "UNION ALL SELECT id,0,2,account_id FROM objects "
-        "WHERE ?=0 OR id IN (SELECT id FROM chunk_map WHERE ost_id IN (" +
+        "WHERE ?=0 OR id IN (SELECT id FROM chunk_layout WHERE ost_id IN (" +
         in + ")) OR id IN (SELECT id FROM version_members WHERE ost_id IN (" +
         in +
         "))) "
@@ -1207,7 +1209,7 @@ void ObjectStore::register_ost(const OstRegistration& registration) {
         tx.commit();
     }
 
-    // Not with a map that is being replaced.
+    // Not with a layout that is being replaced.
     if (registration.sampled && !registration.leaving && !_reconstructing) {
         _check_members(ost, registration.members, now);
     }
@@ -1234,7 +1236,7 @@ void ObjectStore::_sweep(Clock::time_point now, bool force) {
     }
     auto find_gone = [&]() {
         auto held = _db->prepare(
-            "SELECT 1 FROM chunk_map WHERE ost_id = ?"
+            "SELECT 1 FROM chunk_layout WHERE ost_id = ?"
             " UNION ALL SELECT 1 FROM version_members WHERE ost_id = ?"
             " LIMIT 1;"
         );
@@ -1336,8 +1338,8 @@ void ObjectStore::set_disagreement_listener(
 
 /*
  * A disagreement is given a lease to go away before it is reported: between
- * a create's reply and the client creating the chunks, the map places members
- * the OST does not have yet, until its next sample.
+ * a create's reply and the client creating the chunks, the layout places
+ * members the OST does not have yet, until its next sample.
  */
 void ObjectStore::_check_members(
     const TopologyOST& ost, const MemberDigest& reported, Clock::time_point now
@@ -1360,7 +1362,7 @@ void ObjectStore::_check_members(
             if (digests.reported_disagreement) {
                 RawstdUUIDString name;
                 rawstd_uuid_to_string(&ost.id, &name);
-                rawstd_info("OST %s agrees with the map again\n", name);
+                rawstd_info("OST %s agrees with the layout again\n", name);
             }
             digests.disagreeing.reset();
             digests.reported_disagreement = false;
@@ -1375,8 +1377,8 @@ void ObjectStore::_check_members(
         RawstdUUIDString name;
         rawstd_uuid_to_string(&ost.id, &name);
         rawstd_warning(
-            "OST %s disagrees with the map: it holds %llu member(s), the "
-            "map places %llu on it; listing it\n",
+            "OST %s disagrees with the layout: it holds %llu member(s), the "
+            "layout places %llu on it; listing it\n",
             name, (unsigned long long)digests.reported.count,
             (unsigned long long)digests.expected.count
         );
@@ -1486,19 +1488,19 @@ ObjectDescriptor ObjectStore::create(
     return ret;
 }
 
-ObjectMap
+ObjectLayout
 ObjectStore::open(const RawstdUUID& id, const RawstdUUID& version_id) {
     std::lock_guard<std::recursive_mutex> lock(_mutex);
     Transaction tx(*_db, db::TransactionMode::read);
-    ObjectMap map = rawstd_uuid_is_nil(&version_id)
-                        ? _open_live(id)
-                        : _open_version(id, version_id);
+    ObjectLayout layout = rawstd_uuid_is_nil(&version_id)
+                              ? _open_live(id)
+                              : _open_version(id, version_id);
     tx.commit();
-    return map;
+    return layout;
 }
 
-ObjectMap ObjectStore::_open_live(const RawstdUUID& id) {
-    ObjectMap ret{};
+ObjectLayout ObjectStore::_open_live(const RawstdUUID& id) {
+    ObjectLayout ret{};
     ret.descriptor = _descriptor(id);
 
     uint64_t nchunks =
@@ -1506,7 +1508,7 @@ ObjectMap ObjectStore::_open_live(const RawstdUUID& id) {
     ret.chunks.resize(nchunks);
 
     auto select = _db->prepare(
-        "SELECT logical_index, slot_index, ost_id FROM chunk_map"
+        "SELECT logical_index, slot_index, ost_id FROM chunk_layout"
         " WHERE id = ?"
         " ORDER BY logical_index, slot_index;"
     );
@@ -1526,13 +1528,13 @@ ObjectMap ObjectStore::_open_live(const RawstdUUID& id) {
 
     /*
      * A chunk with no slots at all is unroutable: hard error. Fewer slots
-     * than the policy width is a degraded but usable map (a reconstruct
+     * than the policy width is a degraded but usable layout (a reconstruct
      * scan that could not find every copy); the mirror layer handles the
      * reduced redundancy.
      */
     for (size_t index = 0; index < ret.chunks.size(); ++index) {
         if (ret.chunks[index].empty()) {
-            rawstd_error("MDS store: chunk map is missing a chunk\n");
+            rawstd_error("MDS store: chunk layout is missing a chunk\n");
             RAWSTD_THROW_SYSTEM_ERROR(EIO);
         }
         const auto width = ret.descriptor.policy.width;
@@ -1734,7 +1736,7 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
 
         /*
          * The policy knobs are not persisted on chunks: existing chunks
-         * keep their placement (the map below is explicit), the rebuilt
+         * keep their placement (the layout below is explicit), the rebuilt
          * descriptor constrains only future resizes — weakest domain, so
          * a reduced post-disaster topology never fails validation.
          */
@@ -1763,7 +1765,7 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
 
         {
             auto insert = _db->prepare(
-                "INSERT INTO chunk_map"
+                "INSERT INTO chunk_layout"
                 " (id, logical_index, slot_index, ost_id)"
                 " VALUES (?, ?, ?, ?);"
             );
@@ -1792,13 +1794,13 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
     );
 }
 
-ObjectMap
+ObjectLayout
 ObjectStore::remove(const RawstdUUID& idempotency_key, const RawstdUUID& id) {
     std::lock_guard<std::recursive_mutex> lock(_mutex);
     Transaction tx(*_db);
     if (std::optional<std::vector<unsigned char>> recorded =
             replay_mutation(*_db, idempotency_key, MutationType::remove, id)) {
-        return decode_map(*recorded);
+        return decode_layout(*recorded);
     }
 
     {
@@ -1814,7 +1816,7 @@ ObjectStore::remove(const RawstdUUID& idempotency_key, const RawstdUUID& id) {
     }
 
     // ENOENT if there is no such object.
-    ObjectMap ret = _open_live(id);
+    ObjectLayout ret = _open_live(id);
     RawstdUUID owner = object_owner(*_db, id);
 
     {
@@ -1823,7 +1825,7 @@ ObjectStore::remove(const RawstdUUID& idempotency_key, const RawstdUUID& id) {
     }
 
     record_mutation(
-        *_db, idempotency_key, MutationType::remove, id, encode_map(ret)
+        *_db, idempotency_key, MutationType::remove, id, encode_layout(ret)
     );
     if (!rawstd_uuid_is_nil(&idempotency_key)) {
         auto saved = _db->prepare(
@@ -1861,9 +1863,9 @@ std::vector<RawstdUUID> ObjectStore::list_versions(const RawstdUUID& id) {
     return ret;
 }
 
-ObjectMap
+ObjectLayout
 ObjectStore::_open_version(const RawstdUUID& id, const RawstdUUID& version_id) {
-    ObjectMap ret{};
+    ObjectLayout ret{};
     ret.descriptor = _descriptor(id);
 
     {

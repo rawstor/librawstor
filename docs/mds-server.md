@@ -5,15 +5,18 @@ targets: a logical object split into fixed-size chunks, each independently
 placed (and optionally mirrored) across the OSTs registered with it, opened/
 read/written through the same `rawstor_target_*()`/`rawstor` CLI surface
 as a plain object (see [MDS design](mds.md)). A single instance owns the explicit
-chunk map and the topology of its own cluster (SQLite, WAL journal); it is not
+chunk layout and the topology of its own cluster (SQLite, WAL journal); it is not
 in the data path -- `rawstor_target_open()` talks to the placed OSTs directly
-once it has resolved an object's own chunk map.
+once it has resolved an object's own chunk layout.
 
 The MDS keeps no OST list of its own: every OST started with `--mds` pointing
 at it registers itself, with the location the clients reach it at, its failure
 domain and its weight, and keeps registering every heartbeat interval (see
 [OST registration](mds.md#ost-registration)). New chunks are placed only on the
 OSTs that have registered within the last three intervals.
+
+See the [MDS database schema](mds-database.md) for the SQLite tables, keys,
+and schema version accepted at startup.
 
 ## Usage
 
@@ -26,10 +29,10 @@ OSTs that have registered within the last three intervals.
 | `-h, --help` | Show help message and exit. |
 | `--insecure` | Run without TLS: plaintext, and no peer is authenticated. Without it the process needs [TLS settings](configuration.md#tls) and refuses to start without them. |
 | `-b, --bind ADDR` | Bind address in `<ip>[:<port>]` format (e.g., `127.0.0.1:7776`); the port defaults to 7776. |
-| `-d, --db URI` | Connection string of the database holding the chunk map and the topology, created if missing; its scheme names the database. Only SQLite is supported: `sqlite:///path/to/file`. |
+| `-d, --db URI` | Connection string of the database holding the chunk layout and the topology, created if missing; its scheme names the database. Only SQLite is supported: `sqlite:///path/to/file`. |
 | `--queue-size SIZE` | RawIO queue (`io_uring`) depth. Default: `4096`. |
 | `-w, --workers N` | Number of worker threads, each with its own client connections and I/O queue, all accepting on the same listening socket and sharing one database (default: `4`). |
-| `-r, --reconstruct` | Rebuild the chunk map from a LIST+META scan of the OSTs -- for recovering from a lost or corrupted database. The MDS waits a lease (three heartbeat intervals) for the OSTs to register and scans the ones that have, answering only registrations meanwhile; an OST of its topology that did not register is logged (see [Reconstruct / DR](mds.md#reconstruct--dr)). |
+| `-r, --reconstruct` | Rebuild the chunk layout from a LIST+META scan of the OSTs -- for recovering from a lost or corrupted database. The MDS waits a lease (three heartbeat intervals) for the OSTs to register and scans the ones that have, answering only registrations meanwhile; an OST of its topology that did not register is logged (see [Reconstruct / DR](mds.md#reconstruct--dr)). |
 | `--advertise LOCATION` | Host a witness: the location the clients reach it at, `ost://<this host>:<port>` (see [Automatic witness placement](mds.md#automatic-witness-placement)). Empty or absent: no witness. |
 | `--domain-path PATH` | The witness's failure domain, `[[[dc/]row/]rack/]server`; required with `--advertise`. |
 | `--weight N` | The witness's share of new witnesses (default: `100`). |

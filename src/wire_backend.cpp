@@ -961,7 +961,7 @@ rawstd::Task<void> Backend::_wire_list_chunks(
 
     // LIST only ever lists live objects (RawstorFrameListEntry's own doc
     // comment, protocol.h). A version's own chunks are only ever asked
-    // for of an mds:// target, whose own map answers it instead.
+    // for of an mds:// target, whose own layout answers it instead.
     if (!rawstd_uuid_is_nil(&version_id)) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
     }
@@ -1036,7 +1036,7 @@ rawstd::Task<void> Backend::_wire_list_chunks(
     // protocol.h) are grouped back into one ChunkGroup here -- the far
     // end already sends every one of an id's own rows consecutively, so
     // appending to `chunks`' own last entry when its id matches is
-    // enough, no map needed.
+    // enough, no layout needed.
     for (size_t i = 0; i + 1 < entries.size(); ++i) {
         const RawstorFrameListEntry& entry = entries[i];
         RawstdUUID entry_id;
@@ -1046,7 +1046,7 @@ rawstd::Task<void> Backend::_wire_list_chunks(
             entry_account.bytes, entry.account_id, sizeof(entry_account.bytes)
         );
         if (entry.type == RAWSTOR_LIST_ENTRY_OBJECT) {
-            // Native access exposes physical members, never logical maps.
+            // Native access exposes physical members, never logical layouts.
             if (location().scheme() == "ost") {
                 continue;
             }

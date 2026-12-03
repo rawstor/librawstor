@@ -29,7 +29,7 @@ struct PlacementSlot {
 /*
  * Deterministic placement generator (docs/mds.md, "Placement
  * function"): weighted rendezvous (HRW) over the topology tree. Used only
- * at create/grow and rebalance/recovery; the MDS map stays authoritative.
+ * at create/grow and rebalance/recovery; the MDS layout stays authoritative.
  *
  * The stripe_width knob is the HRW key shape:
  *   K=1    keys carry the object only: every chunk lands on the same OSTs

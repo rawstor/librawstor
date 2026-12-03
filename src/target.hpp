@@ -102,7 +102,7 @@ class Object;
 // form (see docs/concepts.md): always a single, plain
 // `,`-separated URI list, one or more mirrored slots of a single chunk
 // for the ordinary, user-facing case. mds::Backend's own internal
-// multi-chunk target (built from its own WireMap, never something a
+// multi-chunk target (built from its own WireLayout, never something a
 // caller types by hand) is the exact same flat, comma-only list -- every
 // chunk's own mirrors, one after another, with no second separator
 // marking where one chunk's own uris end and the next chunk's begin.
@@ -139,12 +139,12 @@ private:
     std::vector<rawstd::URI> _uris;
     rawstd::Task<std::vector<uint64_t>> _offsets(rawio::Queue& queue) const;
     // Every chunk addressed by its members' own URIs: an mds:// chunk is
-    // resolved through the placement map to its backends' URIs.
+    // resolved through the placement layout to its backends' URIs.
     rawstd::Task<std::vector<Target>>
     _physical_chunks(rawio::Queue& queue) const;
 
     // An opaque (mds://) target as the ordinary multi-chunk target of its
-    // real members, off the placement map -- one MDS round trip, after
+    // real members, off the placement layout -- one MDS round trip, after
     // which the MDS is no longer involved in the object's I/O.
     rawstd::Task<Target> _expand(rawio::Queue& queue) const;
 

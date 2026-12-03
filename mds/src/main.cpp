@@ -81,7 +81,7 @@ void usage() {
         << std::endl
         << "  --queue-size SIZE     RawIO queue size (default: "
         << DEFAULT_QUEUE_SIZE << ")" << std::endl
-        << "  -r, --reconstruct     Rebuild the map from a LIST+META scan"
+        << "  -r, --reconstruct     Rebuild the layout from a LIST+META scan"
         << std::endl
         << "                        of the OSTs registered once a lease has"
         << std::endl
@@ -278,14 +278,14 @@ void scan_ost(
 
 // rawstor-mds --reconstruct (docs/mds.md, "Reconstruct / DR"): waits a lease,
 // three heartbeat intervals from the start, in which every OST that runs
-// registers, then rebuilds the whole map from a scan of the OSTs that have.
+// registers, then rebuilds the whole layout from a scan of the OSTs that have.
 // An OST that has not is left out, as a dead one would be: the OSTs of the
 // topology of the database, if it has one, that are missing are logged. No
 // partial scans of an OST, by construction (see ObjectStore::reconstruct()'s
 // own doc comment): any OST scanned that doesn't answer LIST at all aborts the
-// whole reconstruct rather than silently dropping its live copies from the map
-// (see scan_ost()'s own doc comment for the softer per-object tolerance on
-// META). `stop` gives the wait up.
+// whole reconstruct rather than silently dropping its live copies from the
+// layout (see scan_ost()'s own doc comment for the softer per-object tolerance
+// on META). `stop` gives the wait up.
 void reconstruct(
     rawstor::mdsserver::ObjectStore& store,
     const std::vector<RawstdUUID>& known, std::chrono::milliseconds lease,
@@ -359,7 +359,7 @@ void reconstruct(
     rawio_queue_delete(queue);
 
     rawstd_info(
-        "reconstruct: %zu chunk records from %zu OST(s), rebuilding map\n",
+        "reconstruct: %zu chunk records from %zu OST(s), rebuilding layout\n",
         records.size(), osts.size()
     );
     store.reconstruct(records);
@@ -453,8 +453,8 @@ void mds(
             witness.domain.c_str()
         );
     }
-    // The workers serve registrations while the map is rebuilt: the OSTs it is
-    // rebuilt from register with them.
+    // The workers serve registrations while the layout is rebuilt: the OSTs it
+    // is rebuilt from register with them.
     std::vector<RawstdUUID> known;
     if (do_reconstruct) {
         known = known_osts(store);

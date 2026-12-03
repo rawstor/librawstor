@@ -111,7 +111,7 @@ classDiagram
 The same layers on a concrete object: a 1.5 GiB `mds://` object with
 512 MiB chunks, two copies each. The caller only ever sees the Target at
 the top; everything below it is built by the library from the MDS's chunk
-map, and the leaves are plain `ost://` servers:
+layout, and the leaves are plain `ost://` servers:
 
 ```mermaid
 flowchart TB
@@ -271,7 +271,7 @@ them back into their chunk groups itself, by each URI's own internal
 offset path segment (a chunk's byte offset within the object, `logical_
 index * chunk_size` — URIs sharing one offset are mirrors of the same
 chunk, distinct chunks always differ). This form only ever exists inside
-the library (built by the MDS backend from the object's chunk map) — it
+the library (built by the MDS backend from the object's chunk layout) — it
 is never part of the target syntax a caller types, appears in the CLI,
 or is returned by any `rawstor_target_*()` call. It is documented here
 only so the internal model below is unambiguous about where a
@@ -440,7 +440,7 @@ version anywhere in the path. A chunk's own offset is always spelled
 out explicitly (one of the two physical shapes) since it's never
 0-and-absent-by-convention the way a plain target's own implied offset
 is. Like the internal multi-chunk form above, this is built only by
-`mds::Backend` from its own chunk map and never something a caller
+`mds::Backend` from its own chunk layout and never something a caller
 types — `Target`'s own constructor reads it back out to reconstruct
 chunk grouping. `rawstor_target_chunks()` returns one chunk target string per
 chunk, with its offset in the URI: `mds://host:port/UUID/OFFSET` for an
@@ -489,7 +489,7 @@ and member order. See [Witness](mds.md#witness).
 ### Addressing metadata operations
 
 A logical `mds://host:port/UUID` addresses a whole object through its placement
-map. `mds://host:port/UUID/OFFSET` selects a logical chunk through that map.
+layout. `mds://host:port/UUID/OFFSET` selects a logical chunk through that layout.
 A physical member always uses its native backend scheme: `ost://host:port/UUID/OFFSET`
 also addresses a witness stored on MDS, whose server speaks the member protocol.
 Routing follows the URI scheme, without probing for witness records.

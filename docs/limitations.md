@@ -35,9 +35,9 @@ deciding how to deploy.
 
 ## Metadata server
 
-- **A single instance, no replication.** The chunk map lives in one SQLite
+- **A single instance, no replication.** The chunk layout lives in one SQLite
   database owned by one `rawstor-mds` per cluster. It is not in the data path,
-  and the map can be rebuilt from the OSTs with `rawstor-mds --reconstruct`.
+  and the layout can be rebuilt from the OSTs with `rawstor-mds --reconstruct`.
   See [MDS design](mds.md#mds-server-v1-single-instance).
 - **Membership by heartbeat only.** The topology is the OSTs that register
   with the MDS; one that has not registered for three heartbeat intervals is
@@ -73,7 +73,7 @@ deciding how to deploy.
   takes longer fails with `-ESTALE` and its version is removed.
 - **No thin LVM backend.** `lvm://` versions are classic snapshots.
 - **Confirming a version** after the fact is not implemented, and a
-  reconstruct of the chunk map skips version records.
+  reconstruct of the chunk layout skips version records.
 
 ## Front ends
 
