@@ -66,6 +66,7 @@ constexpr const char* SCHEMA =
     ") WITHOUT ROWID;"
     "CREATE TABLE IF NOT EXISTS objects ("
     "  id BLOB PRIMARY KEY,"
+    "  origin_id BLOB REFERENCES objects(id) ON DELETE RESTRICT,"
     "  account_id BLOB NOT NULL,"
     "  logical_size INTEGER NOT NULL,"
     "  chunk_size INTEGER NOT NULL,"
@@ -84,30 +85,8 @@ constexpr const char* SCHEMA =
     "  ost_id BLOB NOT NULL,"
     "  PRIMARY KEY (id, offset, slot_index)"
     ") WITHOUT ROWID;"
-    /*
-     * No ON DELETE CASCADE from objects: an object with versions must
-     * not silently disappear — remove() refuses with EBUSY.
-     */
-    "CREATE TABLE IF NOT EXISTS versions ("
-    "  id BLOB NOT NULL REFERENCES objects(id),"
-    "  version_id BLOB NOT NULL,"
-    "  logical_size INTEGER NOT NULL,"
-    "  created_at INTEGER NOT NULL,"
-    "  PRIMARY KEY (id, version_id)"
-    ") WITHOUT ROWID;"
-    "CREATE TABLE IF NOT EXISTS version_members ("
-    "  id BLOB NOT NULL,"
-    "  version_id BLOB NOT NULL,"
-    "  logical_index INTEGER NOT NULL,"
-    "  ost_id BLOB NOT NULL,"
-    "  PRIMARY KEY (id, version_id, logical_index, ost_id),"
-    "  FOREIGN KEY (id, version_id)"
-    "    REFERENCES versions(id, version_id) ON DELETE CASCADE"
-    ") WITHOUT ROWID;"
-    /* The slots and version members one topology entry holds. */
+    "CREATE INDEX IF NOT EXISTS objects_by_origin ON objects(origin_id, id);"
     "CREATE INDEX IF NOT EXISTS slots_by_ost ON slots(ost_id, id);"
-    "CREATE INDEX IF NOT EXISTS version_members_by_ost "
-    "ON version_members(ost_id, id);"
     /* Applied mutations by idempotency_key, for replaying a retried request. */
     "CREATE TABLE IF NOT EXISTS applied_mutations ("
     "  idempotency_key BLOB PRIMARY KEY,"
@@ -376,7 +355,10 @@ rawstor::mdsserver::TopologyOST read_ost(Statement& row) {
 
 std::unique_ptr<Statement>
 select_members_on(Database& db, const RawstdUUID& ost) {
-    auto select = db.prepare("SELECT id, offset FROM slots WHERE ost_id = ?;");
+    auto select = db.prepare(
+        "SELECT s.id, s.offset FROM slots s JOIN objects o ON o.id = s.id"
+        " WHERE s.ost_id = ? AND o.origin_id IS NULL;"
+    );
     select->bind_blob(1, ost.bytes, sizeof(ost.bytes));
     return select;
 }
@@ -483,19 +465,26 @@ void ObjectStore::_require_account(const RawstdUUID& account) {
     }
 }
 
-ObjectDescriptor ObjectStore::_descriptor(const RawstdUUID& id) {
+ObjectDescriptor
+ObjectStore::_descriptor(const RawstdUUID& id, const RawstdUUID& version_id) {
+    bool live = rawstd_uuid_is_nil(&version_id);
+    const RawstdUUID& row_id = live ? id : version_id;
     auto select = _db->prepare(
         "SELECT logical_size, chunk_size, width, failure_domain,"
         " stripe_width, placement_seed, revision"
-        " FROM objects WHERE id = ?;"
+        " FROM objects WHERE id = ?"
+        " AND CASE WHEN ? THEN origin_id IS NULL ELSE origin_id = ? END;"
     );
-    select->bind_blob(1, id.bytes, sizeof(id.bytes));
+    select->bind_blob(1, row_id.bytes, sizeof(row_id.bytes))
+        .bind_int64(2, live)
+        .bind_blob(3, id.bytes, sizeof(id.bytes));
 
     if (!select->step()) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
     }
 
     ObjectDescriptor ret{};
+    // OSTs address the version under its origin's UUID.
     ret.id = id;
     ret.logical_size = select->column_int64(0);
     ret.chunk_size = select->column_int64(1);
@@ -648,7 +637,9 @@ void ObjectStore::remove_witness(const RawstdUUID& id, uint64_t offset) {
 
 /* The owner of the object, nil if there is none. */
 static RawstdUUID object_owner(Database& db, const RawstdUUID& id) {
-    auto select = db.prepare("SELECT account_id FROM objects WHERE id = ?;");
+    auto select = db.prepare(
+        "SELECT account_id FROM objects WHERE id = ? AND origin_id IS NULL;"
+    );
     select->bind_blob(1, id.bytes, sizeof(id.bytes));
     RawstdUUID ret{};
     if (select->step()) {
@@ -846,9 +837,13 @@ RawstdUUID ObjectStore::transfer(
         return object_owner(*_db, id);
     }
     _require_account(account);
-    auto update = _db->prepare("UPDATE objects SET account_id=? WHERE id=?");
+    auto update = _db->prepare(
+        "UPDATE objects SET account_id = ?"
+        " WHERE (id = ? AND origin_id IS NULL) OR origin_id = ?;"
+    );
     update->bind_blob(1, account.bytes, sizeof(account.bytes))
         .bind_blob(2, id.bytes, sizeof(id.bytes))
+        .bind_blob(3, id.bytes, sizeof(id.bytes))
         .step();
     if (_db->changes() == 0) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
@@ -920,10 +915,11 @@ std::vector<ChunkEntry> ObjectStore::list_chunks(
         "SELECT id,chunk_offset,1 AS type,account_id FROM witnesses "
         "WHERE ?=0 "
         "UNION ALL SELECT id,0,2,account_id FROM objects "
-        "WHERE ?=0 OR id IN (SELECT id FROM slots WHERE ost_id IN (" +
-        in + ")) OR id IN (SELECT id FROM version_members WHERE ost_id IN (" +
+        "WHERE origin_id IS NULL AND (?=0 OR id IN ("
+        "SELECT COALESCE(o.origin_id,o.id) FROM slots s "
+        "JOIN objects o ON o.id = s.id WHERE s.ost_id IN (" +
         in +
-        "))) "
+        ")))) "
         "SELECT id,chunk_offset,type,account_id FROM entries WHERE id>? AND "
         "(?=1 OR account_id=?) "
         "ORDER BY id,type DESC,chunk_offset";
@@ -931,10 +927,8 @@ std::vector<ChunkEntry> ObjectStore::list_chunks(
     int position = 1;
     stmt->bind_int64(position++, held ? 1 : 0);
     stmt->bind_int64(position++, held ? 1 : 0);
-    for (int pass = 0; pass < 2; ++pass) {
-        for (const RawstdUUID& holder : holders) {
-            stmt->bind_blob(position++, holder.bytes, sizeof(holder.bytes));
-        }
+    for (const RawstdUUID& holder : holders) {
+        stmt->bind_blob(position++, holder.bytes, sizeof(holder.bytes));
     }
     RawstdUUID after = token;
     stmt->bind_blob(position++, after.bytes, sizeof(after.bytes));
@@ -1230,11 +1224,8 @@ void ObjectStore::_sweep(Clock::time_point now, bool force) {
         return;
     }
     auto find_gone = [&]() {
-        auto held = _db->prepare(
-            "SELECT 1 FROM slots WHERE ost_id = ?"
-            " UNION ALL SELECT 1 FROM version_members WHERE ost_id = ?"
-            " LIMIT 1;"
-        );
+        auto held =
+            _db->prepare("SELECT 1 FROM slots WHERE ost_id = ? LIMIT 1;");
         std::vector<RawstdUUID> gone;
         const Topology topology = _load_topology();
         for (const TopologyOST& ost : topology.osts()) {
@@ -1246,8 +1237,7 @@ void ObjectStore::_sweep(Clock::time_point now, bool force) {
                 continue;
             }
             held->reset();
-            held->bind_blob(1, ost.id.bytes, sizeof(ost.id.bytes))
-                .bind_blob(2, ost.id.bytes, sizeof(ost.id.bytes));
+            held->bind_blob(1, ost.id.bytes, sizeof(ost.id.bytes));
             if (held->step()) {
                 continue;
             }
@@ -1487,16 +1477,17 @@ ObjectLayout
 ObjectStore::open(const RawstdUUID& id, const RawstdUUID& version_id) {
     std::lock_guard<std::recursive_mutex> lock(_mutex);
     Transaction tx(*_db, db::TransactionMode::read);
-    ObjectLayout layout = rawstd_uuid_is_nil(&version_id)
-                              ? _open_live(id)
-                              : _open_version(id, version_id);
+    ObjectLayout layout = _open_layout(id, version_id);
     tx.commit();
     return layout;
 }
 
-ObjectLayout ObjectStore::_open_live(const RawstdUUID& id) {
+ObjectLayout
+ObjectStore::_open_layout(const RawstdUUID& id, const RawstdUUID& version_id) {
     ObjectLayout ret{};
-    ret.descriptor = _descriptor(id);
+    ret.descriptor = _descriptor(id, version_id);
+    bool live = rawstd_uuid_is_nil(&version_id);
+    const RawstdUUID& row_id = live ? id : version_id;
 
     uint64_t chunk_size = ret.descriptor.chunk_size;
     uint64_t nchunks = nchunks_of(ret.descriptor.logical_size, chunk_size);
@@ -1507,7 +1498,7 @@ ObjectLayout ObjectStore::_open_live(const RawstdUUID& id) {
         " WHERE id = ?"
         " ORDER BY offset, slot_index;"
     );
-    select->bind_blob(1, id.bytes, sizeof(id.bytes));
+    select->bind_blob(1, row_id.bytes, sizeof(row_id.bytes));
 
     while (select->step()) {
         uint64_t offset = select->column_int64(0);
@@ -1535,7 +1526,7 @@ ObjectLayout ObjectStore::_open_live(const RawstdUUID& id) {
         }
         const auto width = ret.descriptor.policy.width;
         const auto expected = width + (width % 2 == 0 ? 1u : 0u);
-        if (ret.chunks[index].size() != expected) {
+        if (live && ret.chunks[index].size() != expected) {
             rawstd_warning(
                 "MDS store: chunk %zu has %zu of %u slots\n", index,
                 ret.chunks[index].size(), expected
@@ -1688,8 +1679,7 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
     Transaction tx(*_db);
 
     _db->exec(
-        "DELETE FROM version_members;"
-        "DELETE FROM versions;"
+        "DELETE FROM objects WHERE origin_id IS NOT NULL;"
         "DELETE FROM objects;"
     );
 
@@ -1795,9 +1785,8 @@ ObjectStore::remove(const RawstdUUID& idempotency_key, const RawstdUUID& id) {
 
     {
         /* An object with versions must not silently disappear. */
-        auto busy = _db->prepare(
-            "SELECT version_id FROM versions WHERE id = ? LIMIT 1;"
-        );
+        auto busy =
+            _db->prepare("SELECT 1 FROM objects WHERE origin_id = ? LIMIT 1;");
         busy->bind_blob(1, id.bytes, sizeof(id.bytes));
         if (busy->step()) {
             rawstd_error("Object has versions; remove them first\n");
@@ -1806,7 +1795,7 @@ ObjectStore::remove(const RawstdUUID& idempotency_key, const RawstdUUID& id) {
     }
 
     // ENOENT if there is no such object.
-    ObjectLayout ret = _open_live(id);
+    ObjectLayout ret = _open_layout(id, {});
     RawstdUUID owner = object_owner(*_db, id);
 
     {
@@ -1838,10 +1827,8 @@ std::vector<RawstdUUID> ObjectStore::list_versions(const RawstdUUID& id) {
     Transaction tx(*_db, db::TransactionMode::read);
     _descriptor(id);
 
-    auto select = _db->prepare(
-        "SELECT version_id FROM versions WHERE id = ?"
-        " ORDER BY version_id;"
-    );
+    auto select =
+        _db->prepare("SELECT id FROM objects WHERE origin_id = ? ORDER BY id;");
     select->bind_blob(1, id.bytes, sizeof(id.bytes));
     std::vector<RawstdUUID> ret;
     while (select->step()) {
@@ -1850,66 +1837,6 @@ std::vector<RawstdUUID> ObjectStore::list_versions(const RawstdUUID& id) {
         ret.push_back(version_id);
     }
     tx.commit();
-    return ret;
-}
-
-ObjectLayout
-ObjectStore::_open_version(const RawstdUUID& id, const RawstdUUID& version_id) {
-    ObjectLayout ret{};
-    ret.descriptor = _descriptor(id);
-
-    {
-        auto select = _db->prepare(
-            "SELECT logical_size FROM versions"
-            " WHERE id = ? AND version_id = ?;"
-        );
-        select->bind_blob(1, id.bytes, sizeof(id.bytes))
-            .bind_blob(2, version_id.bytes, sizeof(version_id.bytes));
-        if (!select->step()) {
-            RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
-        }
-        /* The size the object had when the version was taken. */
-        ret.descriptor.logical_size = select->column_int64(0);
-    }
-
-    uint64_t nchunks =
-        nchunks_of(ret.descriptor.logical_size, ret.descriptor.chunk_size);
-    ret.chunks.resize(nchunks);
-
-    auto select = _db->prepare(
-        "SELECT logical_index, ost_id FROM version_members"
-        " WHERE id = ? AND version_id = ?"
-        " ORDER BY logical_index, ost_id;"
-    );
-    select->bind_blob(1, id.bytes, sizeof(id.bytes))
-        .bind_blob(2, version_id.bytes, sizeof(version_id.bytes));
-
-    uint64_t prev_index = 0;
-    uint8_t slot = 0;
-    while (select->step()) {
-        uint64_t index = select->column_int64(0);
-        if (index >= nchunks) {
-            rawstd_error("MDS store: version member out of bounds\n");
-            RAWSTD_THROW_SYSTEM_ERROR(EIO);
-        }
-        if (index != prev_index) {
-            prev_index = index;
-            slot = 0;
-        }
-        PlacementSlot member{};
-        member.slot_index = slot++;
-        select->column_uuid(1, &member.ost_id);
-        ret.chunks[index].push_back(member);
-    }
-
-    /* commit_version() never registers a version with an uncovered chunk. */
-    for (size_t index = 0; index < ret.chunks.size(); ++index) {
-        if (ret.chunks[index].empty()) {
-            rawstd_error("MDS store: version is missing a chunk\n");
-            RAWSTD_THROW_SYSTEM_ERROR(EIO);
-        }
-    }
-
     return ret;
 }
 
@@ -1958,30 +1885,57 @@ uint64_t ObjectStore::commit_version(
 
     {
         auto insert = _db->prepare(
-            "INSERT INTO versions"
-            " (id, version_id, logical_size, created_at)"
-            " VALUES (?, ?, ?, ?);"
+            "INSERT INTO objects"
+            " (id, origin_id, account_id, logical_size, chunk_size, width,"
+            " failure_domain, stripe_width, placement_seed, revision,"
+            " created_at)"
+            " SELECT ?, id, account_id, logical_size, chunk_size, width,"
+            " failure_domain, stripe_width, placement_seed, ?, ?"
+            " FROM objects WHERE id = ?;"
         );
-        insert->bind_blob(1, id.bytes, sizeof(id.bytes))
-            .bind_blob(2, version_id.bytes, sizeof(version_id.bytes))
-            .bind_int64(3, descriptor.logical_size)
-            .bind_int64(4, static_cast<uint64_t>(time(nullptr)))
+        insert->bind_blob(1, version_id.bytes, sizeof(version_id.bytes))
+            .bind_int64(2, revision)
+            .bind_int64(3, static_cast<uint64_t>(time(nullptr)))
+            .bind_blob(4, id.bytes, sizeof(id.bytes))
             .step();
     }
 
     {
         auto insert = _db->prepare(
-            "INSERT INTO version_members"
-            " (id, version_id, logical_index, ost_id)"
+            "INSERT INTO slots (id, offset, slot_index, ost_id)"
             " VALUES (?, ?, ?, ?);"
         );
-        for (const VersionMember& m : members) {
+        std::vector<VersionMember> ordered = members;
+        std::sort(
+            ordered.begin(), ordered.end(),
+            [](const VersionMember& a, const VersionMember& b) {
+                if (a.logical_index != b.logical_index) {
+                    return a.logical_index < b.logical_index;
+                }
+                return rawstd_uuid_cmp(&a.ost_id, &b.ost_id) < 0;
+            }
+        );
+        const VersionMember* previous = nullptr;
+        unsigned int slot_index = 0;
+        for (const VersionMember& member : ordered) {
+            if (previous && previous->logical_index == member.logical_index) {
+                if (rawstd_uuid_cmp(&previous->ost_id, &member.ost_id) == 0) {
+                    RAWSTD_THROW_SYSTEM_ERROR(EEXIST);
+                }
+                if (++slot_index > UINT8_MAX) {
+                    RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+                }
+            } else {
+                slot_index = 0;
+            }
+
             insert->reset();
-            insert->bind_blob(1, id.bytes, sizeof(id.bytes))
-                .bind_blob(2, version_id.bytes, sizeof(version_id.bytes))
-                .bind_int64(3, m.logical_index)
-                .bind_blob(4, m.ost_id.bytes, sizeof(m.ost_id.bytes))
+            insert->bind_blob(1, version_id.bytes, sizeof(version_id.bytes))
+                .bind_int64(2, member.logical_index * descriptor.chunk_size)
+                .bind_int64(3, slot_index)
+                .bind_blob(4, member.ost_id.bytes, sizeof(member.ost_id.bytes))
                 .step();
+            previous = &member;
         }
     }
 
@@ -2022,35 +1976,27 @@ std::vector<VersionMember> ObjectStore::remove_version(
         return ret;
     }
 
+    if (rawstd_uuid_is_nil(&version_id)) {
+        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+    }
+    const ObjectDescriptor descriptor = _descriptor(id, version_id);
     {
         auto select = _db->prepare(
-            "SELECT logical_index, ost_id FROM version_members"
-            " WHERE id = ? AND version_id = ?"
-            " ORDER BY logical_index, ost_id;"
+            "SELECT offset, ost_id FROM slots WHERE id = ?"
+            " ORDER BY offset, slot_index;"
         );
-        select->bind_blob(1, id.bytes, sizeof(id.bytes))
-            .bind_blob(2, version_id.bytes, sizeof(version_id.bytes));
+        select->bind_blob(1, version_id.bytes, sizeof(version_id.bytes));
         while (select->step()) {
-            VersionMember m{};
-            m.logical_index = select->column_int64(0);
-            select->column_uuid(1, &m.ost_id);
-            ret.push_back(m);
+            VersionMember member{};
+            member.logical_index =
+                select->column_int64(0) / descriptor.chunk_size;
+            select->column_uuid(1, &member.ost_id);
+            ret.push_back(member);
         }
     }
 
-    {
-        auto del = _db->prepare(
-            "DELETE FROM versions"
-            " WHERE id = ? AND version_id = ?;"
-        );
-        del->bind_blob(1, id.bytes, sizeof(id.bytes))
-            .bind_blob(2, version_id.bytes, sizeof(version_id.bytes))
-            .step();
-    }
-
-    if (_db->changes() == 0) {
-        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
-    }
+    auto del = _db->prepare("DELETE FROM objects WHERE id = ?;");
+    del->bind_blob(1, version_id.bytes, sizeof(version_id.bytes)).step();
 
     ResultWriter w;
     w.put(static_cast<uint64_t>(ret.size()));

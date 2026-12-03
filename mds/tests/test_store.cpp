@@ -1018,6 +1018,11 @@ TEST_F(ObjectStoreTest, list_objects_on_a_location_counts_version_members) {
     store.commit_version(
         make_id(), id, version_id, std::vector<VersionMember>{{0, other}}
     );
+    ObjectLayout version = store.open(id, version_id);
+    ASSERT_EQ(version.chunks.size(), 1u);
+    ASSERT_EQ(version.chunks[0].size(), 1u);
+    EXPECT_EQ(rawstd_uuid_cmp(&version.chunks[0][0].ost_id, &other), 0);
+    EXPECT_TRUE(store.members_on(other).empty());
     ASSERT_EQ(list_on(store, other_location, 0).size(), 1u);
     EXPECT_EQ(rawstd_uuid_cmp(&list_on(store, other_location, 0)[0], &id), 0);
     EXPECT_EQ(list_on(store, slot_location, 0).size(), 1u);
@@ -1073,6 +1078,54 @@ TEST_F(ObjectStoreTest, list_versions_oldest_first) {
     }
 }
 
+TEST_F(ObjectStoreTest, objects_and_versions_share_global_ids) {
+    ObjectStore& store = make_store();
+    RawstdUUID first = make_id();
+    RawstdUUID second = make_id();
+    RawstdUUID version = make_id();
+    for (const RawstdUUID& id : {first, second}) {
+        store.create({}, {}, id, chunk_size, chunk_size, make_policy(1));
+    }
+    const auto first_ost = store.open(first, {}).chunks[0][0].ost_id;
+    const auto second_ost = store.open(second, {}).chunks[0][0].ost_id;
+    store.commit_version({}, first, version, {{0, first_ost}});
+
+    EXPECT_EQ(
+        errno_of([&] {
+            store.commit_version({}, second, version, {{0, second_ost}});
+        }),
+        EEXIST
+    );
+    EXPECT_EQ(
+        errno_of([&] {
+            store.commit_version({}, first, second, {{0, first_ost}});
+        }),
+        EEXIST
+    );
+    EXPECT_EQ(
+        errno_of([&] {
+            store.create(
+                {}, {}, version, chunk_size, chunk_size, make_policy(1)
+            );
+        }),
+        EEXIST
+    );
+
+    EXPECT_EQ(errno_of([&] { store.open(second, version); }), ENOENT);
+    EXPECT_EQ(errno_of([&] { store.open(version, {}); }), ENOENT);
+    EXPECT_EQ(errno_of([&] { store.open(first, first); }), ENOENT);
+    EXPECT_EQ(
+        errno_of([&] { store.remove_version({}, second, version); }), ENOENT
+    );
+    EXPECT_EQ(
+        errno_of([&] {
+            store.commit_version({}, version, make_id(), {{0, first_ost}});
+        }),
+        ENOENT
+    );
+    EXPECT_NO_THROW(store.open(first, version));
+}
+
 TEST_F(ObjectStoreTest, commit_version_rejects_nil_version_id) {
     ObjectStore& store = make_store();
     RawstdUUID id = make_id();
@@ -1114,7 +1167,7 @@ TEST_F(ObjectStoreTest, commit_version_freezes_size_across_a_later_resize) {
     );
     ObjectLayout live = store.open(id, RawstdUUID{});
     RawstdUUID version_id = make_id();
-    store.commit_version(
+    uint64_t revision = store.commit_version(
         RawstdUUID{}, id, version_id,
         {VersionMember{0, live.chunks[0][0].ost_id}}
     );
@@ -1122,7 +1175,10 @@ TEST_F(ObjectStoreTest, commit_version_freezes_size_across_a_later_resize) {
     store.resize(RawstdUUID{}, id, 3 * chunk_size);
 
     ObjectLayout version_layout = store.open(id, version_id);
+    EXPECT_EQ(rawstd_uuid_cmp(&version_layout.descriptor.id, &id), 0);
     EXPECT_EQ(version_layout.descriptor.logical_size, chunk_size);
+    EXPECT_EQ(version_layout.descriptor.chunk_size, chunk_size);
+    EXPECT_EQ(version_layout.descriptor.revision, revision);
     EXPECT_EQ(version_layout.chunks.size(), 1u);
 }
 
@@ -1269,6 +1325,10 @@ TEST_F(ObjectStoreTest, reconstruct_replaces_every_existing_object) {
         make_policy(1)
     );
 
+    RawstdUUID stale_version = make_id();
+    auto stale_ost = store.open(stale_id, {}).chunks[0][0].ost_id;
+    store.commit_version({}, stale_id, stale_version, {{0, stale_ost}});
+
     RawstdUUID rebuilt_id = make_id();
     std::vector<ScanRecord> records{
         ScanRecord{make_id(), rebuilt_id, 0, make_meta(chunk_size, 1)},
@@ -1279,6 +1339,7 @@ TEST_F(ObjectStoreTest, reconstruct_replaces_every_existing_object) {
     // doc comment, store.hpp) -- an object created before it that isn't
     // among the scanned records is gone.
     EXPECT_THROW(store.open(stale_id, RawstdUUID{}), std::system_error);
+    EXPECT_THROW(store.open(stale_id, stale_version), std::system_error);
     EXPECT_NO_THROW(store.open(rebuilt_id, RawstdUUID{}));
 }
 
@@ -1738,6 +1799,10 @@ TEST_F(ObjectStoreTest, an_object_is_transferred_to_another_account) {
     EXPECT_EQ(
         errno_of([&] { store.remove_account(RawstdUUID{}, acme); }), EBUSY
     );
+
+    auto ost = store.open(id, {}).chunks[0][0].ost_id;
+    auto version_id = make_id();
+    store.commit_version({}, id, version_id, {{0, ost}});
 
     store.transfer(RawstdUUID{}, id, other);
     // Idempotent.
