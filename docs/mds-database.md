@@ -126,8 +126,8 @@ MDS enables WAL, `synchronous=FULL` and foreign-key enforcement. UUIDs are
 The remaining columns are `INTEGER`. All tables except `objects` use
 `WITHOUT ROWID`.
 
-The schema uses `PRAGMA user_version = 4`. MDS initializes a new database
-file or opens one at this version. Databases with `chunk_map` (versions 1
-and 2) or `chunk_layout` (version 3) require a new file. See
+The schema uses `PRAGMA user_version = 1`. MDS initializes a new database
+file or opens one at version 1 with the `slots` table. Databases with
+`chunk_map` or `chunk_layout` require a new file. See
 [reconstruction](mds.md#reconstruct--dr) for which live object metadata
 can be recovered from OSTs.

@@ -33,7 +33,7 @@ using rawstor::mdsserver::db::Database;
 using rawstor::mdsserver::db::Statement;
 using rawstor::mdsserver::db::Transaction;
 
-constexpr uint64_t SCHEMA_VERSION = 4;
+constexpr uint64_t SCHEMA_VERSION = 1;
 
 /*
  * An object has one account, its owner, recorded when it is created
@@ -454,11 +454,14 @@ ObjectStore::~ObjectStore() = default;
  */
 void ObjectStore::_check_layout() {
     uint64_t version = _db->schema_version();
-    bool existing = _db->has_table("objects");
-    if (version != SCHEMA_VERSION && (version != 0 || existing)) {
-        rawstd_error("MDS store has an unsupported layout\n");
-        RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+    if (version == 0 && !_db->has_table("objects")) {
+        return;
     }
+    if (version == SCHEMA_VERSION && _db->has_table("slots")) {
+        return;
+    }
+    rawstd_error("MDS store has an unsupported layout\n");
+    RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
 }
 
 /* Every store registers the default account, which can neither be created nor
