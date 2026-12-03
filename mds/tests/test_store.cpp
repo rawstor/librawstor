@@ -156,7 +156,7 @@ TEST_F(ObjectStoreTest, an_sqlite_connection_string_opens_the_file) {
     EXPECT_TRUE(std::filesystem::exists(path));
 }
 
-TEST_F(ObjectStoreTest, rejects_legacy_chunk_map_schema) {
+TEST_F(ObjectStoreTest, rejects_legacy_placement_schemas) {
     std::string path = (dir.path() / "mds.db").string();
     sqlite3* db = nullptr;
     int rc = sqlite3_open(path.c_str(), &db);
@@ -181,6 +181,17 @@ TEST_F(ObjectStoreTest, rejects_legacy_chunk_map_schema) {
         SQLITE_OK
     );
     EXPECT_EQ(errno_of([&] { ObjectStore store(dir.db_uri()); }), EPROTO);
+
+    ASSERT_EQ(
+        sqlite3_exec(
+            db,
+            "ALTER TABLE chunk_map RENAME TO chunk_layout;"
+            "PRAGMA user_version=3;",
+            nullptr, nullptr, nullptr
+        ),
+        SQLITE_OK
+    );
+    EXPECT_EQ(errno_of([&] { ObjectStore store(dir.db_uri()); }), EPROTO);
 }
 
 TEST_F(ObjectStoreTest, a_connection_string_it_does_not_take_is_refused) {
@@ -200,7 +211,7 @@ TEST_F(ObjectStoreTest, a_connection_string_it_does_not_take_is_refused) {
     EXPECT_TRUE(std::filesystem::is_empty(dir.path()));
 }
 
-TEST_F(ObjectStoreTest, create_populates_chunk_layout) {
+TEST_F(ObjectStoreTest, create_populates_slots) {
     ObjectStore& store = make_store();
     RawstdUUID id = make_id();
 

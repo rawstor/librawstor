@@ -33,7 +33,7 @@ using rawstor::mdsserver::db::Database;
 using rawstor::mdsserver::db::Statement;
 using rawstor::mdsserver::db::Transaction;
 
-constexpr uint64_t SCHEMA_VERSION = 3;
+constexpr uint64_t SCHEMA_VERSION = 4;
 
 /*
  * An object has one account, its owner, recorded when it is created
@@ -76,7 +76,7 @@ constexpr const char* SCHEMA =
     "  revision INTEGER NOT NULL,"
     "  created_at INTEGER NOT NULL"
     ");"
-    "CREATE TABLE IF NOT EXISTS chunk_layout ("
+    "CREATE TABLE IF NOT EXISTS slots ("
     "  id BLOB NOT NULL"
     "    REFERENCES objects(id) ON DELETE CASCADE,"
     "  logical_index INTEGER NOT NULL,"
@@ -105,8 +105,7 @@ constexpr const char* SCHEMA =
     "    REFERENCES versions(id, version_id) ON DELETE CASCADE"
     ") WITHOUT ROWID;"
     /* The slots and version members one topology entry holds. */
-    "CREATE INDEX IF NOT EXISTS chunk_layout_by_ost ON chunk_layout(ost_id, "
-    "id);"
+    "CREATE INDEX IF NOT EXISTS slots_by_ost ON slots(ost_id, id);"
     "CREATE INDEX IF NOT EXISTS version_members_by_ost "
     "ON version_members(ost_id, id);"
     /* Applied mutations by idempotency_key, for replaying a retried request. */
@@ -153,7 +152,7 @@ void insert_chunks(
     const PlacementPolicy& policy
 ) {
     auto insert = db.prepare(
-        "INSERT INTO chunk_layout"
+        "INSERT INTO slots"
         " (id, logical_index, slot_index, ost_id)"
         " VALUES (?, ?, ?, ?);"
     );
@@ -374,7 +373,7 @@ rawstor::mdsserver::TopologyOST read_ost(Statement& row) {
 std::unique_ptr<Statement>
 select_members_on(Database& db, const RawstdUUID& ost) {
     auto select = db.prepare(
-        "SELECT c.id, c.logical_index * o.chunk_size FROM chunk_layout c"
+        "SELECT c.id, c.logical_index * o.chunk_size FROM slots c"
         " JOIN objects o ON o.id = c.id WHERE c.ost_id = ?;"
     );
     select->bind_blob(1, ost.bytes, sizeof(ost.bytes));
@@ -925,7 +924,7 @@ std::vector<ChunkEntry> ObjectStore::list_chunks(
         "SELECT id,chunk_offset,1 AS type,account_id FROM witnesses "
         "WHERE ?=0 "
         "UNION ALL SELECT id,0,2,account_id FROM objects "
-        "WHERE ?=0 OR id IN (SELECT id FROM chunk_layout WHERE ost_id IN (" +
+        "WHERE ?=0 OR id IN (SELECT id FROM slots WHERE ost_id IN (" +
         in + ")) OR id IN (SELECT id FROM version_members WHERE ost_id IN (" +
         in +
         "))) "
@@ -1236,7 +1235,7 @@ void ObjectStore::_sweep(Clock::time_point now, bool force) {
     }
     auto find_gone = [&]() {
         auto held = _db->prepare(
-            "SELECT 1 FROM chunk_layout WHERE ost_id = ?"
+            "SELECT 1 FROM slots WHERE ost_id = ?"
             " UNION ALL SELECT 1 FROM version_members WHERE ost_id = ?"
             " LIMIT 1;"
         );
@@ -1508,7 +1507,7 @@ ObjectLayout ObjectStore::_open_live(const RawstdUUID& id) {
     ret.chunks.resize(nchunks);
 
     auto select = _db->prepare(
-        "SELECT logical_index, slot_index, ost_id FROM chunk_layout"
+        "SELECT logical_index, slot_index, ost_id FROM slots"
         " WHERE id = ?"
         " ORDER BY logical_index, slot_index;"
     );
@@ -1765,7 +1764,7 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
 
         {
             auto insert = _db->prepare(
-                "INSERT INTO chunk_layout"
+                "INSERT INTO slots"
                 " (id, logical_index, slot_index, ost_id)"
                 " VALUES (?, ?, ?, ?);"
             );

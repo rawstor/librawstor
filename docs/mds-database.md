@@ -7,8 +7,8 @@ by MDS. `PK` marks the primary-key columns.
 
 ## Objects and placement
 
-An object is routed through `chunk_layout`. Each row identifies one slot
-by chunk index and slot index, and names its location in `topology`.
+MDS routes objects using `slots`. Each row identifies one slot by chunk
+index and slot index, and names its location in `topology`.
 A committed version records its own size and DATA member locations.
 
 A witness record is addressed by object ID and byte offset. It has its own
@@ -19,10 +19,10 @@ classDiagram
     direction TB
     objects "*" ..> "0..1" accounts : account_id
     witnesses "*" ..> "0..1" accounts : account_id
-    objects "1" *-- "*" chunk_layout : id, cascade
+    objects "1" *-- "*" slots : id, cascade
     objects "1" -- "*" versions : id
     versions "1" *-- "*" version_members : id and version_id, cascade
-    chunk_layout "*" ..> "1" topology : ost_id
+    slots "*" ..> "1" topology : ost_id
     version_members "*" ..> "1" topology : ost_id
     class accounts {
       id PK
@@ -40,7 +40,7 @@ classDiagram
       revision
       created_at
     }
-    class chunk_layout {
+    class slots {
       id PK
       logical_index PK
       slot_index PK
@@ -83,7 +83,7 @@ classDiagram
 The foreign key from `versions` prevents deleting an object with registered
 versions. MDS reports `EBUSY` in that case.
 
-Both `chunk_layout_by_ost` and `version_members_by_ost` index `(ost_id, id)`.
+Both `slots_by_ost` and `version_members_by_ost` index `(ost_id, id)`.
 MDS uses them to find the live slots and version members held at a location.
 
 ## Mutation replay
@@ -126,7 +126,8 @@ MDS enables WAL, `synchronous=FULL` and foreign-key enforcement. UUIDs are
 The remaining columns are `INTEGER`. All tables except `objects` use
 `WITHOUT ROWID`.
 
-The schema uses `PRAGMA user_version = 3`. MDS initializes a new database
-file or opens one at this version. Databases with the former `chunk_map`
-table require a new file. See [reconstruction](mds.md#reconstruct--dr) for
-which live object metadata can be recovered from OSTs.
+The schema uses `PRAGMA user_version = 4`. MDS initializes a new database
+file or opens one at this version. Databases with `chunk_map` (versions 1
+and 2) or `chunk_layout` (version 3) require a new file. See
+[reconstruction](mds.md#reconstruct--dr) for which live object metadata
+can be recovered from OSTs.
