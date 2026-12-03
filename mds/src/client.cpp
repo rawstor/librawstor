@@ -25,7 +25,7 @@
 
 namespace {
 
-using rawstor::mdsserver::ObjectMap;
+using rawstor::mdsserver::ObjectLayout;
 using rawstor::mdsserver::ObjectStore;
 using rawstor::mdsserver::PlacementSlot;
 using rawstor::mdsserver::Topology;
@@ -76,33 +76,33 @@ std::string ost_location(const Topology& topology, const RawstdUUID& ost_id) {
     return std::string(); // no longer in the topology -- unreachable
 }
 
-// Serializes an ObjectMap into an RESOLVE response payload: descriptor,
+// Serializes an ObjectLayout into an RESOLVE response payload: descriptor,
 // then one RawstorFrameObjChunkEntry + its width RawstorFrameObjChunkSlot
 // records per chunk (docs/mds.md, "Wire protocol").
 std::vector<unsigned char>
-encode_object_map(const Topology& topology, const ObjectMap& map) {
+encode_object_layout(const Topology& topology, const ObjectLayout& layout) {
     RawstorFrameObjDescriptorPayload descriptor{};
-    memcpy(descriptor.id, map.descriptor.id.bytes, sizeof(descriptor.id));
-    descriptor.logical_size = map.descriptor.logical_size;
-    descriptor.revision = map.descriptor.revision;
+    memcpy(descriptor.id, layout.descriptor.id.bytes, sizeof(descriptor.id));
+    descriptor.logical_size = layout.descriptor.logical_size;
+    descriptor.revision = layout.descriptor.revision;
     descriptor.policy = RawstorFrameObjPolicy{
-        .stripe_width = map.descriptor.policy.stripe_width,
-        .placement_seed = map.descriptor.policy.seed,
+        .stripe_width = layout.descriptor.policy.stripe_width,
+        .placement_seed = layout.descriptor.policy.seed,
         .redundancy = RAWSTOR_OBJ_REDUNDANCY_MIRROR,
-        .width = static_cast<uint8_t>(map.descriptor.policy.width),
+        .width = static_cast<uint8_t>(layout.descriptor.policy.width),
         .failure_domain =
-            static_cast<uint8_t>(map.descriptor.policy.failure_domain),
+            static_cast<uint8_t>(layout.descriptor.policy.failure_domain),
     };
     // The store only ever holds a nonzero power-of-two chunk_size
     // (validate_geometry(), store.cpp).
     descriptor.chunk_shift =
-        static_cast<uint8_t>(__builtin_ctzll(map.descriptor.chunk_size));
-    descriptor.nchunks = static_cast<uint32_t>(map.chunks.size());
+        static_cast<uint8_t>(__builtin_ctzll(layout.descriptor.chunk_size));
+    descriptor.nchunks = static_cast<uint32_t>(layout.chunks.size());
 
     std::vector<unsigned char> data(sizeof(descriptor));
     memcpy(data.data(), &descriptor, sizeof(descriptor));
 
-    for (const std::vector<PlacementSlot>& slots : map.chunks) {
+    for (const std::vector<PlacementSlot>& slots : layout.chunks) {
         RawstorFrameObjChunkEntry entry{
             .width = static_cast<uint8_t>(slots.size()),
         };
@@ -626,10 +626,10 @@ rawstd::Task<void> Client::_dispatch(
                 client->_transport->peer(), head.cmd,
                 uuid_of(payload.object_id), {}
             );
-            ObjectMap map = store.open(
+            ObjectLayout layout = store.open(
                 uuid_of(payload.object_id), uuid_of(payload.version_id)
             );
-            data = encode_object_map(*store.topology(), map);
+            data = encode_object_layout(*store.topology(), layout);
         } catch (const std::system_error& e) {
             res = -e.code().value();
         }
@@ -824,10 +824,10 @@ rawstd::Task<void> Client::_dispatch(
                 client->_transport->peer(), head.cmd, uuid_of(payload.id), {},
                 uuid_of(payload.idempotency_key)
             );
-            ObjectMap map = store.remove(
+            ObjectLayout layout = store.remove(
                 uuid_of(payload.idempotency_key), uuid_of(payload.id)
             );
-            data = encode_object_map(*store.topology(), map);
+            data = encode_object_layout(*store.topology(), layout);
         } catch (const std::system_error& e) {
             res = -e.code().value();
         }

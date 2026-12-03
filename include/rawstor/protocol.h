@@ -769,7 +769,7 @@ struct RawstorFrameObjTransferredPayload {
 } RAWSTOR_PACKED;
 
 /*
- * RESOLVE (and OBJ_REMOVE: the map the object had, for the client's
+ * RESOLVE (and OBJ_REMOVE: the layout the object had, for the client's
  * fan-out destroy of its chunks) response payload: the descriptor
  * followed by nchunks chunk entries, each entry followed by its width slots
  * (RawstorFrameObjChunkEntry, then that many RawstorFrameObjChunkSlot
@@ -786,7 +786,7 @@ struct RawstorFrameObjDescriptorPayload {
 
 /* The entry width counts all slots, unlike policy.width (DATA only).
  * New even-width live chunks append a witness at slot_index == policy.width;
- * DATA indices precede it. Version maps contain DATA members only. */
+ * DATA indices precede it. Version layouts contain DATA members only. */
 struct RawstorFrameObjChunkEntry {
     uint8_t width; /* slots that follow */
 } RAWSTOR_PACKED;

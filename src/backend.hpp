@@ -119,7 +119,7 @@ public:
     // spell them out -- only an mds:// target asks the backend this way.
     // mds::Backend answers a nil `id` off the MDS's own object table (one
     // group per object, offset 0) and the filtered form off its own
-    // WireMap.
+    // WireLayout.
     //
     // A non-nil `account` (only with a nil `id`) lists the objects of that
     // account alone (docs/accounts.md); nil lists them all.
@@ -232,7 +232,7 @@ public:
     // anyway. mds::Backend is the one case where a single Backend
     // instance stands for a whole many-chunk object: at a real chunk
     // offset, it resolves that chunk's own real OST members (via its own
-    // WireMap) and reports every one of their real states, via the same
+    // WireLayout) and reports every one of their real states, via the same
     // direct-to-Slot fan-out (mds_backend.cpp).
     //
     // A non-nil `version_id` reports that version's own copy instead of
