@@ -33,7 +33,8 @@ using rawstor::mdsserver::db::Database;
 using rawstor::mdsserver::db::Statement;
 using rawstor::mdsserver::db::Transaction;
 
-constexpr uint64_t SCHEMA_VERSION = 1;
+constexpr uint64_t SCHEMA_VERSION = 5;
+constexpr uint64_t UNIFIED_OBJECTS_SCHEMA_VERSION = 1;
 
 /*
  * An object has one account, its owner, recorded when it is created
@@ -42,7 +43,7 @@ constexpr uint64_t SCHEMA_VERSION = 1;
  */
 constexpr const char* SCHEMA =
     "CREATE TABLE IF NOT EXISTS accounts ("
-    " id BLOB PRIMARY KEY, created_at INTEGER NOT NULL"
+    " id BLOB PRIMARY KEY"
     ") WITHOUT ROWID;"
     "CREATE TABLE IF NOT EXISTS witnesses ("
     " id BLOB NOT NULL, chunk_offset INTEGER NOT NULL, record BLOB NOT NULL,"
@@ -74,8 +75,7 @@ constexpr const char* SCHEMA =
     "  failure_domain INTEGER NOT NULL,"
     "  stripe_width INTEGER NOT NULL,"
     "  placement_seed INTEGER NOT NULL,"
-    "  revision INTEGER NOT NULL,"
-    "  created_at INTEGER NOT NULL"
+    "  revision INTEGER NOT NULL"
     ");"
     "CREATE TABLE IF NOT EXISTS slots ("
     "  id BLOB NOT NULL"
@@ -100,6 +100,36 @@ constexpr const char* SCHEMA =
     "applied_mutations(idempotency_key) ON DELETE CASCADE,"
     " id BLOB NOT NULL, account_id BLOB NOT NULL"
     ") WITHOUT ROWID;";
+
+void migrate_creation_timestamps(Database& db) {
+    db.exec(
+        "CREATE TEMP TABLE saved_accounts AS SELECT id FROM accounts;"
+        "CREATE TEMP TABLE saved_objects AS"
+        " SELECT id, origin_id, account_id, logical_size, chunk_size, width,"
+        " failure_domain, stripe_width, placement_seed, revision FROM objects;"
+        "CREATE TEMP TABLE saved_slots AS"
+        " SELECT id, offset, slot_index, ost_id FROM slots;"
+        "DROP TABLE slots;"
+        "DELETE FROM objects WHERE origin_id IS NOT NULL;"
+        "DROP TABLE objects;"
+        "DROP TABLE accounts;"
+    );
+    db.exec(SCHEMA);
+    db.exec(
+        "INSERT INTO accounts (id) SELECT id FROM saved_accounts;"
+        "INSERT INTO objects"
+        " (id, origin_id, account_id, logical_size, chunk_size, width,"
+        " failure_domain, stripe_width, placement_seed, revision)"
+        " SELECT id, origin_id, account_id, logical_size, chunk_size, width,"
+        " failure_domain, stripe_width, placement_seed, revision"
+        " FROM saved_objects;"
+        "INSERT INTO slots (id, offset, slot_index, ost_id)"
+        " SELECT id, offset, slot_index, ost_id FROM saved_slots;"
+        "DROP TABLE saved_slots;"
+        "DROP TABLE saved_objects;"
+        "DROP TABLE saved_accounts;"
+    );
+}
 
 uint64_t nchunks_of(uint64_t logical_size, uint64_t chunk_size) {
     return (logical_size + chunk_size - 1) / chunk_size;
@@ -429,6 +459,9 @@ ObjectStore::ObjectStore(const std::string& uri, const Opts& opts) :
     if (version == 0) {
         _db->exec(SCHEMA);
         _db->set_schema_version(SCHEMA_VERSION);
+    } else if (version == UNIFIED_OBJECTS_SCHEMA_VERSION) {
+        migrate_creation_timestamps(*_db);
+        _db->set_schema_version(SCHEMA_VERSION);
     } else if (version != SCHEMA_VERSION) {
         rawstd_error("MDS store has an unsupported layout\n");
         RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
@@ -444,12 +477,9 @@ ObjectStore::~ObjectStore() = default;
 void ObjectStore::_register_default_account() {
     RawstdUUID account;
     rawstd_uuid_from_string(&account, RAWSTOR_DEFAULT_ACCOUNT);
-    auto insert = _db->prepare(
-        "INSERT OR IGNORE INTO accounts (id, created_at) VALUES (?, ?);"
-    );
-    insert->bind_blob(1, account.bytes, sizeof(account.bytes))
-        .bind_int64(2, static_cast<uint64_t>(time(nullptr)))
-        .step();
+    auto insert =
+        _db->prepare("INSERT OR IGNORE INTO accounts (id) VALUES (?);");
+    insert->bind_blob(1, account.bytes, sizeof(account.bytes)).step();
 }
 
 /* A nil account is none; any other is registered. */
@@ -1447,9 +1477,8 @@ ObjectDescriptor ObjectStore::create(
         auto insert = _db->prepare(
             "INSERT INTO objects"
             " (id, account_id, logical_size, chunk_size, width,"
-            " failure_domain, stripe_width, placement_seed, revision,"
-            " created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"
+            " failure_domain, stripe_width, placement_seed, revision)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);"
         );
         insert->bind_blob(1, ret.id.bytes, sizeof(ret.id.bytes))
             .bind_blob(2, account.bytes, sizeof(account.bytes))
@@ -1460,7 +1489,6 @@ ObjectDescriptor ObjectStore::create(
             .bind_int64(7, policy.stripe_width)
             .bind_int64(8, policy.seed)
             .bind_int64(9, ret.revision)
-            .bind_int64(10, static_cast<uint64_t>(time(nullptr)))
             .step();
     }
 
@@ -1691,13 +1719,10 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
 
         /* An account the scan found as an owner is registered again. */
         if (!rawstd_uuid_is_nil(&o.account)) {
-            auto account_insert = _db->prepare(
-                "INSERT OR IGNORE INTO accounts (id, created_at) "
-                "VALUES (?, ?);"
-            );
+            auto account_insert =
+                _db->prepare("INSERT OR IGNORE INTO accounts (id) VALUES (?);");
             account_insert
                 ->bind_blob(1, o.account.bytes, sizeof(o.account.bytes))
-                .bind_int64(2, static_cast<uint64_t>(time(nullptr)))
                 .step();
         }
 
@@ -1724,9 +1749,8 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
             auto insert = _db->prepare(
                 "INSERT INTO objects"
                 " (id, account_id, logical_size, chunk_size, width,"
-                " failure_domain, stripe_width, placement_seed,"
-                " revision, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"
+                " failure_domain, stripe_width, placement_seed, revision)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);"
             );
             insert->bind_blob(1, id.bytes, sizeof(id.bytes))
                 .bind_blob(2, o.account.bytes, sizeof(o.account.bytes))
@@ -1739,7 +1763,6 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
                 .bind_int64(7, STRIPE_ALL)
                 .bind_int64(8, 0)
                 .bind_int64(9, 1)
-                .bind_int64(10, static_cast<uint64_t>(time(nullptr)))
                 .step();
         }
 
@@ -1887,16 +1910,14 @@ uint64_t ObjectStore::commit_version(
         auto insert = _db->prepare(
             "INSERT INTO objects"
             " (id, origin_id, account_id, logical_size, chunk_size, width,"
-            " failure_domain, stripe_width, placement_seed, revision,"
-            " created_at)"
+            " failure_domain, stripe_width, placement_seed, revision)"
             " SELECT ?, id, account_id, logical_size, chunk_size, width,"
-            " failure_domain, stripe_width, placement_seed, ?, ?"
+            " failure_domain, stripe_width, placement_seed, ?"
             " FROM objects WHERE id = ?;"
         );
         insert->bind_blob(1, version_id.bytes, sizeof(version_id.bytes))
             .bind_int64(2, revision)
-            .bind_int64(3, static_cast<uint64_t>(time(nullptr)))
-            .bind_blob(4, id.bytes, sizeof(id.bytes))
+            .bind_blob(3, id.bytes, sizeof(id.bytes))
             .step();
     }
 
@@ -2034,11 +2055,8 @@ void ObjectStore::create_account(
         }
     }
 
-    auto insert =
-        _db->prepare("INSERT INTO accounts (id, created_at) VALUES (?, ?);");
-    insert->bind_blob(1, account.bytes, sizeof(account.bytes))
-        .bind_int64(2, static_cast<uint64_t>(time(nullptr)))
-        .step();
+    auto insert = _db->prepare("INSERT INTO accounts (id) VALUES (?);");
+    insert->bind_blob(1, account.bytes, sizeof(account.bytes)).step();
     record_mutation(
         *_db, idempotency_key, MutationType::create_account, account, {}
     );

@@ -19,20 +19,15 @@ their placement slots. Versions record the DATA copies that hold the
 snapshot. The OST addresses a snapshot by the origin UUID, byte offset
 and version UUID.
 
-A witness record is addressed by object ID and byte offset. It has its own
-lifecycle and can exist independently of the object's placement rows.
-
 ```mermaid
 classDiagram
     direction TB
     objects "*" ..> "0..1" accounts : account_id
-    witnesses "*" ..> "0..1" accounts : account_id
     objects "1" *-- "*" slots : id, cascade
     objects "0..1" -- "*" objects : origin_id, restrict
     slots "*" ..> "1" topology : ost_id
     class accounts {
       id PK
-      created_at
     }
     class objects {
       id PK
@@ -45,19 +40,12 @@ classDiagram
       stripe_width
       placement_seed
       revision
-      created_at
     }
     class slots {
       id PK
       offset PK
       slot_index PK
       ost_id
-    }
-    class witnesses {
-      id PK
-      chunk_offset PK
-      account_id
-      record
     }
     class topology {
       id PK
@@ -72,8 +60,6 @@ classDiagram
     }
 ```
 
-`witnesses.record` holds encoded member metadata.
-
 A live object's `revision` tracks changes to its descriptor and layout.
 A version keeps the revision assigned when it was committed. The
 `origin_id` foreign key prevents deleting a live object with versions.
@@ -82,6 +68,28 @@ MDS reports `EBUSY` in that case.
 `objects_by_origin` indexes `(origin_id, id)` for listing versions.
 `slots_by_ost` indexes `(ost_id, id)` to find live and version slots
 held at a location.
+
+## Local witness state
+
+When MDS hosts a witness, it persists that member's quorum state in
+`witnesses.record`. The witness is addressed by object ID and byte offset.
+It can serve a directly addressed chunk and keeps its state when MDS
+reconstructs the placement index.
+
+```mermaid
+classDiagram
+    direction TB
+    witnesses "*" ..> "0..1" accounts : account_id
+    class witnesses {
+      id PK
+      chunk_offset PK
+      account_id
+      record
+    }
+    class accounts {
+      id PK
+    }
+```
 
 ## Mutation replay
 
@@ -96,7 +104,6 @@ classDiagram
     applied_mutations "1" *-- "0..1" removed_owners : idempotency_key, cascade
     class accounts {
       id PK
-      created_at
     }
     class applied_mutations {
       idempotency_key PK
@@ -114,6 +121,8 @@ classDiagram
 
 A nil account UUID represents an unowned record where applicable.
 `applied_mutations.result` holds the encoded result of the operation.
+When recording a new result, MDS uses `created_at` to remove replay
+records older than 24 hours.
 
 ## SQLite storage
 
@@ -123,10 +132,9 @@ MDS enables WAL, `synchronous=FULL` and foreign-key enforcement. UUIDs are
 The remaining columns are `INTEGER`. All tables except `objects` use
 `WITHOUT ROWID`.
 
-MDS uses `PRAGMA user_version` to decide whether to initialize or open a
-database. Version 0 triggers initialization and version 1 identifies the
-current schema. Other versions are rejected. Databases created with
-separate `versions` and `version_members` tables require a new file.
-See
+MDS initializes an unversioned file with schema version 5. On opening a
+version 1 database with live objects and versions in the same table,
+MDS upgrades it in a transaction. Databases created with separate
+`versions` and `version_members` tables require a new file. See
 [reconstruction](mds.md#reconstruct--dr) for which live object metadata
 can be recovered from OSTs.

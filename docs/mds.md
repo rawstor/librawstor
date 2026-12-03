@@ -300,7 +300,7 @@ object_descriptor {
     stripe_width  = K | all,               // locality: over how many OSTs spread
     placement_seed
   },
-  project_id, created_at,
+  project_id,
   revision                              // monotonic, ++ on any layout or descriptor
                                          // change (incl. version, resize)
 }
@@ -311,7 +311,6 @@ chunk_layout[logical_index] = {
 }
 
 versions[version_id] = {                   // version_id: UUID, client-generated
-  created_at,
   members: [ost_id],                     // who actually holds it (see Versions)
   view: { logical_index -> version }     // cache over OST-side versions
 }
@@ -361,7 +360,6 @@ classDiagram
     class version {
       <<registered after CoW>>
       version_id
-      created_at
     }
     class witness {
       <<metadata-only member>>
