@@ -14,7 +14,7 @@ descriptor at commit time. A transfer updates the owner of the live
 object and its versions together.
 
 MDS routes objects and versions using `slots`. Each row names a location
-in `topology` for one byte offset and slot index. Live objects record
+in `osts` for one byte offset and slot index. Live objects record
 their placement slots. Versions record the DATA copies that hold the
 snapshot. The OST addresses a snapshot by the origin UUID, byte offset
 and version UUID.
@@ -23,9 +23,9 @@ and version UUID.
 classDiagram
     direction TB
     objects "*" ..> "0..1" accounts : account_id
-    objects "1" *-- "*" slots : id, cascade
+    objects "1" *-- "*" slots : object_id, cascade
     objects "0..1" -- "*" objects : origin_id, restrict
-    slots "*" ..> "1" topology : ost_id
+    slots "*" ..> "1" osts : ost_id
     class accounts {
       id PK
     }
@@ -42,12 +42,12 @@ classDiagram
       revision
     }
     class slots {
-      id PK
+      object_id PK
       offset PK
       slot_index PK
       ost_id
     }
-    class topology {
+    class osts {
       id PK
       location
       weight
@@ -66,7 +66,7 @@ A version keeps the revision assigned when it was committed. The
 MDS reports `EBUSY` in that case.
 
 `objects_by_origin` indexes `(origin_id, id)` for listing versions.
-`slots_by_ost` indexes `(ost_id, id)` to find live and version slots
+`slots_by_ost` indexes `(ost_id, object_id)` to find live and version slots
 held at a location.
 
 ## Local witness state
@@ -81,7 +81,7 @@ classDiagram
     direction TB
     witnesses "*" ..> "0..1" accounts : account_id
     class witnesses {
-      id PK
+      object_id PK
       chunk_offset PK
       account_id
       record
@@ -128,7 +128,7 @@ records older than 24 hours.
 
 MDS enables WAL, `synchronous=FULL` and foreign-key enforcement. UUIDs are
 16-byte `BLOB` values. The encoded witness and replay records are also
-`BLOB` values. `topology.location` and `topology.domain` are `TEXT`.
+`BLOB` values. `osts.location` and `osts.domain` are `TEXT`.
 The remaining columns are `INTEGER`. All tables except `objects` use
 `WITHOUT ROWID`.
 
