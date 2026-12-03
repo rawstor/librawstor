@@ -189,7 +189,8 @@ public:
     virtual rawstd::Task<void> create(
         const RawstdUUID& idempotency_key, const RawstdUUID& id,
         uint64_t offset, const RawstorObjectSpec& sp,
-        RawstorMemberRole member_role, const RawstdUUID& owner
+        RawstorMemberRole member_role, const RawstdUUID& owner,
+        uint64_t revision = 0
     ) = 0;
 
     // Removes the live version of `id`/`offset`. A version

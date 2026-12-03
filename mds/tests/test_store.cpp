@@ -164,11 +164,15 @@ TEST_F(ObjectStoreTest, rejects_unsupported_schema_version) {
         db, sqlite3_close
     );
     ASSERT_EQ(rc, SQLITE_OK);
-    ASSERT_EQ(
-        sqlite3_exec(db, "PRAGMA user_version=2;", nullptr, nullptr, nullptr),
-        SQLITE_OK
-    );
-    EXPECT_EQ(errno_of([&] { ObjectStore store(dir.db_uri()); }), EPROTO);
+    for (unsigned int version : {2u, 3u, 4u}) {
+        SCOPED_TRACE(version);
+        std::string pragma = "PRAGMA user_version=" + std::to_string(version);
+        ASSERT_EQ(
+            sqlite3_exec(db, pragma.c_str(), nullptr, nullptr, nullptr),
+            SQLITE_OK
+        );
+        EXPECT_EQ(errno_of([&] { ObjectStore store(dir.db_uri()); }), EPROTO);
+    }
 }
 
 TEST_F(ObjectStoreTest, a_connection_string_it_does_not_take_is_refused) {
@@ -203,8 +207,8 @@ TEST_F(ObjectStoreTest, create_populates_slots) {
 
     ObjectLayout layout = store.open(id, RawstdUUID{});
     ASSERT_EQ(layout.chunks.size(), 3u);
-    for (const auto& slots : layout.chunks) {
-        EXPECT_EQ(slots.size(), 1u);
+    for (const auto& chunk : layout.chunks) {
+        EXPECT_EQ(chunk.size(), 1u);
     }
 }
 
@@ -783,8 +787,8 @@ TEST_F(ObjectStoreTest, resize_grows_chunk_count_and_bumps_epoch) {
     EXPECT_EQ(layout.descriptor.logical_size, 3 * chunk_size);
     EXPECT_EQ(layout.descriptor.revision, 2u);
     ASSERT_EQ(layout.chunks.size(), 3u);
-    for (const auto& slots : layout.chunks) {
-        EXPECT_EQ(slots.size(), 1u);
+    for (const auto& chunk : layout.chunks) {
+        EXPECT_EQ(chunk.size(), 1u);
     }
 }
 

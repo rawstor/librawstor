@@ -69,6 +69,7 @@ Each backend stores, next to the chunk's data, a metadata record (an extension o
 | `state` | enum | `CLEAN` \| `DIRTY` \| `LOST`: the copy's own, kept by the copy (*DIRTY, CLEAN and LOST*) |
 | `epoch` | uint64 | Monotonic counter; bumped on every change of mirror-set health/membership |
 | `sync_id` | uint64 | Random id of the current sync set; regenerated only when the set's membership changes (see *When `sync_id` changes*) |
+| `revision` | uint64 | MDS object layout revision, zero for an unversioned layout |
 | `sync_id_history[4]` | uint64[] | Previous `sync_id`s (ancestry), DRBD-generation-UUID style |
 | `roles` | uint8[] | Every member's role in the chunk's configuration, in member order: in-sync \| syncing \| excluded (*States and roles*) |
 

@@ -286,7 +286,7 @@ void validate_same_uuid(
 // exception with a second one.
 rawstd::Task<void> create_one(
     rawio::Queue& queue, const rawstd::URI& target, const RawstorObjectSpec& sp,
-    const RawstdUUID& owner, RawstorMemberRole role = RAWSTOR_MEMBER_DATA
+    const RawstdUUID& owner, RawstorMemberRole role, uint64_t revision
 ) {
     RawstdUUID id = uuid_from_target(target);
     uint64_t offset = extract_offset(target);
@@ -294,7 +294,7 @@ rawstd::Task<void> create_one(
         co_await rawstor::Slot::create(queue, strip_path(target));
     std::exception_ptr error;
     try {
-        co_await slot->create(id, offset, sp, role, owner);
+        co_await slot->create(id, offset, sp, role, owner, revision);
     } catch (...) {
         error = std::current_exception();
     }
@@ -305,7 +305,8 @@ rawstd::Task<void> create_one(
 }
 
 rawstd::Task<void> initialize_members(
-    rawio::Queue& queue, const std::vector<rawstd::URI>& members
+    rawio::Queue& queue, const std::vector<rawstd::URI>& members,
+    uint64_t revision
 ) {
     RawstdUUID generation{};
     if (rawstd_uuid7_init(&generation) != 0) {
@@ -314,6 +315,7 @@ rawstd::Task<void> initialize_members(
     const RawstorObjectBallot initial_ballot{1, 1};
     RawstorObjectConfig config{};
     config.epoch = 1;
+    config.revision = revision;
     memcpy(&config.sync_id, generation.bytes + 8, sizeof(config.sync_id));
     config.nroles = static_cast<uint8_t>(members.size());
     for (size_t i = 0; i < members.size(); ++i) {
@@ -1382,7 +1384,8 @@ Target::create(rawio::Queue& queue, const RawstorObjectSpec& sp) const {
 }
 
 rawstd::Task<void> Target::create(
-    rawio::Queue& queue, const RawstorObjectSpec& sp, const RawstdUUID& owner
+    rawio::Queue& queue, const RawstorObjectSpec& sp, const RawstdUUID& owner,
+    uint64_t revision
 ) const {
     if (is_logical_chunk(_uris)) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
@@ -1470,7 +1473,7 @@ rawstd::Task<void> Target::create(
     std::vector<rawstd::URI> created;
     std::exception_ptr eptr;
 
-    for (const std::vector<rawstd::URI>& uris : chunks) {
+    for (const auto& uris : chunks) {
         // A single chunk (the ordinary case, including a single mds://
         // URI -- sp.chunk_size there is just the volume's own future
         // chunking policy, not a statement that *this* call's own size
@@ -1512,7 +1515,7 @@ rawstd::Task<void> Target::create(
                                          ? RAWSTOR_MEMBER_WITNESS
                                          : RAWSTOR_MEMBER_DATA;
             tasks.push_back(
-                create_one(queue, uris[index], chunk_sp, owner, role)
+                create_one(queue, uris[index], chunk_sp, owner, role, revision)
             );
         }
 
@@ -1545,7 +1548,7 @@ rawstd::Task<void> Target::create(
                 // An mds:// target names a logical object: the chunks the
                 // MDS creates on its locations record their own register.
                 if (!is_opaque(uris)) {
-                    co_await initialize_members(queue, uris);
+                    co_await initialize_members(queue, uris, revision);
                 }
             } catch (...) {
                 eptr = std::current_exception();

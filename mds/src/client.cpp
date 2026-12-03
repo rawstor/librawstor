@@ -102,7 +102,7 @@ encode_object_layout(const Topology& topology, const ObjectLayout& layout) {
     std::vector<unsigned char> data(sizeof(descriptor));
     memcpy(data.data(), &descriptor, sizeof(descriptor));
 
-    for (const std::vector<PlacementSlot>& slots : layout.chunks) {
+    for (const auto& slots : layout.chunks) {
         RawstorFrameObjChunkEntry entry{
             .width = static_cast<uint8_t>(slots.size()),
         };
@@ -441,7 +441,8 @@ rawstd::Task<void> Client::_dispatch(
                 RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
             }
             store.create_witness(
-                owner, uuid_of(payload.object_id), payload.chunk_offset, spec
+                owner, uuid_of(payload.object_id), payload.chunk_offset, spec,
+                payload.revision
             );
         } catch (const std::system_error& e) {
             res = -e.code().value();

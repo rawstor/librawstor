@@ -166,6 +166,37 @@ TEST(MultiChunkTest, create_open_read_write_across_chunk_boundary) {
     run(*queue, target.remove(*queue));
 }
 
+TEST(MultiChunkTest, create_persists_object_revision_on_every_chunk) {
+    rawstor::tests::TmpDir dir;
+    rawstd::URI location(dir.uri());
+    auto queue = rawio::Queue::create(4);
+
+    RawstdUUID id;
+    ASSERT_EQ(rawstd_uuid7_init(&id), 0);
+    RawstdUUIDString uuid_string;
+    rawstd_uuid_to_string(&id, &uuid_string);
+
+    const uint64_t chunk_size = 64 * 1024;
+    const RawstorObjectSpec spec{
+        .size = 2 * chunk_size,
+        .width = 1,
+        .chunk_size = chunk_size,
+        .stripe_width = 0,
+        .failure_domain = 0,
+    };
+
+    const auto uris = two_chunk_target(location, uuid_string, chunk_size);
+    const uint64_t revision = 3;
+    rawstor::Target target(uris);
+    run(*queue, target.create(*queue, spec, target.owner(), revision));
+
+    for (size_t i = 0; i < uris.size(); ++i) {
+        auto records = run(*queue, rawstor::Target({uris[i]}).meta(*queue));
+        ASSERT_EQ(records.size(), 1u);
+        EXPECT_EQ(records.front().config.revision, revision);
+    }
+}
+
 TEST(MultiChunkTest, rejects_wrapping_io_range) {
     rawstor::tests::TmpDir dir;
     rawstd::URI location(dir.uri());

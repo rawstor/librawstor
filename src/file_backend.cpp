@@ -318,7 +318,7 @@ rawstd::Task<void> Backend::list_chunks(
 rawstd::Task<void> Backend::create(
     const RawstdUUID&, const RawstdUUID& id, uint64_t offset,
     const RawstorObjectSpec& sp, RawstorMemberRole member_role,
-    const RawstdUUID& owner
+    const RawstdUUID& owner, uint64_t revision
 ) {
     std::string location_path = get_location_path(location());
     mkdir_or_exist(location_path);
@@ -441,6 +441,7 @@ rawstd::Task<void> Backend::create(
         try {
             RawstorObjectSyncStateValue state{};
             RawstorObjectConfig config{};
+            config.revision = revision;
             RawstorObjectBallot promised{};
             RawstorObjectBallot accepted{};
             state = RAWSTOR_OBJECT_SYNC_STATE_CLEAN;

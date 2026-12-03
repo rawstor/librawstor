@@ -194,8 +194,10 @@ struct RawstorObjectBallot {
  * @see RawstorObjectMeta
  */
 struct RawstorObjectConfig {
-    uint64_t epoch;   /**< Bumped on every mirror-set health change. */
-    uint64_t sync_id; /**< Id of the sync set this copy belongs to. */
+    uint64_t revision; /**< Revision of this chunk's MDS slot layout, 0 if
+                             unversioned. */
+    uint64_t epoch;    /**< Bumped on every mirror-set health change. */
+    uint64_t sync_id;  /**< Id of the sync set this copy belongs to. */
     /** Ancestor sync ids, newest first; 0 marks unused entries. */
     uint64_t sync_id_history[RAWSTOR_OBJECT_SYNC_ID_HISTORY];
     /** Writer running the resync of the syncing member, 0 when none. */

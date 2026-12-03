@@ -1,5 +1,6 @@
 #include "mds_backend.hpp"
 
+#include "chunk.hpp"
 #include "slot.hpp"
 #include "target.hpp"
 #include "tls.hpp"
@@ -87,8 +88,6 @@ WireLayout decode_object_layout(const std::vector<unsigned char>& data) {
     for (uint32_t i = 0; i < descriptor.nchunks; ++i) {
         RawstorFrameObjChunkEntry entry;
         take(&entry, sizeof(entry));
-        // entry.width is all an entry carries: a chunk is always opened at
-        // the object's own version, so there is no per-chunk version_id.
 
         std::vector<WireSlot>& slots = layout.chunks[i];
         slots.resize(entry.width);
@@ -665,9 +664,9 @@ rawstd::Task<void> Backend::remove_account(
 rawstd::Task<void> Backend::create(
     const RawstdUUID& idempotency_key, const RawstdUUID& id, uint64_t offset,
     const RawstorObjectSpec& sp, RawstorMemberRole member_role,
-    const RawstdUUID& owner
+    const RawstdUUID& owner, uint64_t revision
 ) {
-    if (member_role != RAWSTOR_MEMBER_DATA || offset != 0) {
+    if (member_role != RAWSTOR_MEMBER_DATA || offset != 0 || revision != 0) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
     // An mds:// object is always chunked: the MDS layout is per-chunk, and
@@ -699,7 +698,7 @@ rawstd::Task<void> Backend::create(
         // to create before a later one's own failure -- only the object
         // layout registration itself is left for this call to roll back.
         co_await Target(build_target_uris(layout, RawstdUUID{}))
-            .create(_queue, object_spec(layout), owner);
+            .create(_queue, object_spec(layout), owner, layout.revision);
     } catch (...) {
         error = std::current_exception();
     }
@@ -781,6 +780,38 @@ rawstd::Task<void> Backend::remove(
     }
 }
 
+rawstd::Task<void> Backend::_advance_revision(
+    const WireLayout& layout, uint64_t nchunks, uint64_t revision
+) {
+    for (uint64_t i = 0; i < nchunks; ++i) {
+        auto locations = chunk_targets(layout, i);
+        for (auto& location : locations) {
+            // Use the same location spelling as Target::open() for a live
+            // target with an object ID and byte offset.
+            location = location.parent().parent();
+        }
+        auto chunk = co_await Chunk::create(
+            _queue, locations, layout.id, i * layout.chunk_size, 0, {}
+        );
+        std::exception_ptr error;
+        try {
+            co_await chunk->advance_revision(revision);
+        } catch (...) {
+            error = std::current_exception();
+        }
+        try {
+            co_await chunk->close();
+        } catch (...) {
+            if (!error) {
+                throw;
+            }
+        }
+        if (error) {
+            std::rethrow_exception(error);
+        }
+    }
+}
+
 rawstd::Task<void> Backend::resize(
     const RawstdUUID& idempotency_key, const RawstdUUID& id, uint64_t,
     uint64_t new_size
@@ -822,7 +853,11 @@ rawstd::Task<void> Backend::resize(
      * chunks are in the layout either way, and retrying the same
      * idempotency_key finishes the job.
      */
-    for (uint64_t i = resized.old_nchunks; i < after.chunks.size(); ++i) {
+    if (new_size > after.logical_size) {
+        RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+    }
+    for (uint64_t i = resized.old_nchunks; i < new_size / after.chunk_size;
+         ++i) {
         for (const auto& member : after.chunks[i]) {
             auto slot = co_await Slot::create(_queue, slot_location(member));
             std::exception_ptr error;
@@ -833,7 +868,7 @@ rawstd::Task<void> Backend::resize(
                                       : RAWSTOR_MEMBER_DATA;
                 co_await slot->create(
                     after.id, i * after.chunk_size, chunk_spec(after), role,
-                    owner
+                    owner, after.revision
                 );
             } catch (const std::system_error& e) {
                 if (e.code().value() != EEXIST) {
@@ -863,6 +898,11 @@ rawstd::Task<void> Backend::resize(
             RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
         }
         if (rawstd_uuid_cmp(&again.owner, &owner) == 0) {
+            // A retry can finish an interrupted register update after
+            // MDS published the resize.
+            co_await _advance_revision(
+                after, new_size / after.chunk_size, resized.revision
+            );
             co_return;
         }
         owner = again.owner;
@@ -1024,9 +1064,10 @@ rawstd::Task<void> Backend::create_version(
         }
     }
 
+    uint64_t revision = 0;
     if (!error) {
         try {
-            co_await _create_version_frozen(
+            revision = co_await _create_version_frozen(
                 idempotency_key, id, version_id, layout
             );
         } catch (...) {
@@ -1067,9 +1108,11 @@ rawstd::Task<void> Backend::create_version(
         }
         std::rethrow_exception(thaw_error);
     }
+
+    co_await _advance_revision(layout, layout.chunks.size(), revision);
 }
 
-rawstd::Task<void> Backend::_create_version_frozen(
+rawstd::Task<uint64_t> Backend::_create_version_frozen(
     const RawstdUUID& idempotency_key, const RawstdUUID& id,
     const RawstdUUID& version_id, const WireLayout& layout
 ) {
@@ -1139,7 +1182,9 @@ rawstd::Task<void> Backend::_create_version_frozen(
         }
     }
 
-    co_await _obj_commit_version(idempotency_key, id, version_id, members);
+    co_return co_await _obj_commit_version(
+        idempotency_key, id, version_id, members
+    );
 }
 
 // Fan-out destroy of a previously committed version -- the `version_id`

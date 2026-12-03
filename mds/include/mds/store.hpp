@@ -204,7 +204,7 @@ public:
     // `account` owns the object (docs/accounts.md); nil for none.
     void create_witness(
         const RawstdUUID& account, const RawstdUUID& id, uint64_t offset,
-        const RawstorObjectSpec& spec
+        const RawstorObjectSpec& spec, uint64_t revision = 0
     );
     RawstorObjectMeta witness_meta(const RawstdUUID& id, uint64_t offset);
     void remove_witness(const RawstdUUID& id, uint64_t offset);

@@ -160,7 +160,7 @@ in four places and spent on one addition:
   overloading `res`, resolving the standing TODO in `protocol.h`. (This is,
   amusingly, the response frame of the rejected separate MDS protocol — the
   frame survives, the magic does not.)
-- **No legacy acceptance**: `chunk_meta` starts at `format_version` 1; the
+- **No legacy acceptance**: `chunk_meta` uses `format_version` 1; the
   `.spec` v0 (size-only) acceptance/migration in librawstor is dropped rather
   than carried into the chunked world. Note: `sync_id == 0` is **not** a
   legacy shim and stays — it is the live "blank copy, never part of a sync
@@ -272,7 +272,7 @@ chunk_meta {
                            // and are excluded from the layout reconstruct
   created_at, project_id
   // per-slot consistency (exists today, per mirroring.md)
-  size, state, mirror_epoch, sync_id, sync_id_history[4]
+  size, state, mirror_epoch, revision, sync_id, sync_id_history[4]
   data_checksum            // per-slot, v3+ (scrub); reserved
   versions[]               // version list present on this slot; reserved for stage 2
 }
@@ -508,11 +508,11 @@ member on a plain `rawstor-ost` already speaks the witness subset.
 
 Example `CMD_RESOLVE`:
 ```
-req  body: { id[16], version_id[16] }                      // nil = live
+req  body: { id[16], offset u64, version_id[16], val u64 } // val = layout revision or 0
 resp: { res, len, hash }; body:
       { descriptor{...}, nchunks u32,
-        entry[nchunks] { width u8,
-                         (slot_index u8, ost_id[16], location_len u16,
+        entry[nchunks] { revision u64, width u8,
+                         (ost_id[16], location_len u16, slot_index u8,
                           location[location_len]) * width } }
 ```
 
@@ -662,29 +662,24 @@ sequenceDiagram
 
 ## revision
 
-The MDS advances `object.revision` when the object layout or descriptor
-changes, for example on resize, version commit, or a change of members.
-A chunk layout revision identifies the ordered slots of one chunk.
+MDS stores one layout revision per object in `objects.revision` and returns
+it in the descriptor of `RESOLVE`. Resize and version commit advance it.
+The revision identifies the published layout and lets clients validate a
+cached copy. Writes carry the chunk's register epoch and stale writers
+receive `-ESTALE`.
 
-- It is the **compare-and-set token** of the MDS mutations.
-- It is the **validator of a client's cached layout**: a client that sees a higher
-  value than the one it holds knows its layout is older.
-- Writes carry the chunk's register epoch. A stale writer receives
-  `-ESTALE` and reads the register to adopt the current configuration.
+The live chunk register records which revision of the object layout it uses.
+Create initializes it from the resolved descriptor. After publishing an
+append-only resize or committing a version, the client advances the
+affected live registers by quorum. A retry can finish an interrupted
+update. The existing slot addresses and their order remain valid in both
+revisions for those operations. A health change can advance the epoch
+while preserving the layout revision.
 
-**Planned reconfiguration.** Each managed chunk's configuration will retain
-the object `revision` at which the MDS recorded its ordered slot layout.
-The MDS assigns layout revisions from the existing object counter. A health
-change such as excluding an unreachable OST advances the chunk epoch while
-preserving this reference. In a referenced layout, each dense index selects
-one slot target.
-
-Ordinary `RESOLVE` supplies the published layout for open. A writer that needs
-another revision asks for the object, chunk and exact `revision`. Begin
-persists the transition and final layouts before returning. Finalize publishes
-the final layout, and recording the decided settle retires the old and transition
-layouts for that chunk. A request for a retired layout returns `-ESTALE`.
-See [Resolving slots during a change](migration.md#resolving-slots-during-a-change).
+Planned reconfiguration retains object layouts while registers can still
+refer to them. A writer resolves the slots of its chunk at the exact
+revision read from the register. See
+[Resolving slots during a change](migration.md#resolving-slots-during-a-change).
 
 If the old owner of a slot is unreachable, which is the usual reason to move
 it, nothing has to be written there: the slot is reassigned by the register's

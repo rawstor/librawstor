@@ -279,7 +279,7 @@ rawstd::Task<void> Backend::list_chunks(
 rawstd::Task<void> Backend::create(
     const RawstdUUID&, const RawstdUUID& id, uint64_t offset,
     const RawstorObjectSpec& sp, RawstorMemberRole member_role,
-    const RawstdUUID& owner
+    const RawstdUUID& owner, uint64_t revision
 ) {
     // zfs-create(8) rejects volume sizes that are not a multiple of
     // volblocksize (16 KiB by default, 8 KiB on older OpenZFS), so round
@@ -329,6 +329,7 @@ rawstd::Task<void> Backend::create(
     // the zvol exists without one.
     RawstorObjectSyncStateValue state{};
     RawstorObjectConfig config{};
+    config.revision = revision;
     RawstorObjectBallot promised{};
     RawstorObjectBallot accepted{};
     state = RAWSTOR_OBJECT_SYNC_STATE_CLEAN;

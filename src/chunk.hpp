@@ -561,6 +561,8 @@ public:
     // caller deletes this Chunk after the returned Task completes) has
     // nothing left to close -- the async counterpart to ~Chunk()'s own
     // run()-pumped connection cleanup.
+    rawstd::Task<void> advance_revision(uint64_t revision);
+
     rawstd::Task<void> close(bool clean = true);
 
     // For tests/ to verify flush()'s wait for in-flight writes (see

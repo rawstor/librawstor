@@ -232,7 +232,7 @@ public:
     // the one the URIs of this target stand for (docs/accounts.md).
     rawstd::Task<void> create(
         rawio::Queue& queue, const RawstorObjectSpec& sp,
-        const RawstdUUID& owner
+        const RawstdUUID& owner, uint64_t revision = 0
     ) const;
 
     // Creates a native CoW version of the live object as the version

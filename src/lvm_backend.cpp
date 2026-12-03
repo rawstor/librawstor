@@ -60,7 +60,7 @@ const char* const lvm_config =
 
 // Prefix of the LVM tag this backend stores native per-copy mirror
 // metadata under (see blk::Backend::meta_encode()) -- e.g.
-// "rawstor.meta=version=1:state=0:epoch=0:...".
+// "rawstor.meta=version=1:state=0:epoch=0:revision=0:...".
 const char* const rawstor_tag_prefix = "rawstor.meta=";
 
 // Prefix of the LVM tag create_version() puts on its snapshot LV, with an
@@ -517,7 +517,7 @@ rawstd::Task<void> Backend::_cleanup_staging_lvs() {
 rawstd::Task<void> Backend::create(
     const RawstdUUID&, const RawstdUUID& id, uint64_t offset,
     const RawstorObjectSpec& sp, RawstorMemberRole member_role,
-    const RawstdUUID& owner
+    const RawstdUUID& owner, uint64_t revision
 ) {
     if (sp.size == 0 && member_role != RAWSTOR_MEMBER_WITNESS) {
         rawstd_error("lvm: object size must be positive\n");
@@ -585,6 +585,7 @@ rawstd::Task<void> Backend::create(
     // window -- staged or revealed -- where the LV exists without one.
     RawstorObjectSyncStateValue state{};
     RawstorObjectConfig config{};
+    config.revision = revision;
     RawstorObjectBallot promised{};
     RawstorObjectBallot accepted{};
     state = RAWSTOR_OBJECT_SYNC_STATE_CLEAN;

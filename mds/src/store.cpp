@@ -496,7 +496,7 @@ ObjectStore::_descriptor(const RawstdUUID& id, const RawstdUUID& version_id) {
 
 void ObjectStore::create_witness(
     const RawstdUUID& account, const RawstdUUID& id, uint64_t offset,
-    const RawstorObjectSpec& spec
+    const RawstorObjectSpec& spec, uint64_t revision
 ) {
     if (rawstd_uuid_is_nil(&id) || spec.width == 0 ||
         spec.width > RAWSTOR_OBJECT_MAX_WIDTH ||
@@ -508,6 +508,7 @@ void ObjectStore::create_witness(
     memcpy(meta.account_id, account.bytes, sizeof(meta.account_id));
     meta.spec = spec;
     meta.member_role = RAWSTOR_MEMBER_WITNESS;
+    meta.config.revision = revision;
     meta.state = RAWSTOR_OBJECT_SYNC_STATE_CLEAN;
     RawstorFrameMetaPayload record{};
     if (int error = rawstor_frame_meta_encode(&record, &meta)) {
@@ -1598,6 +1599,7 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
         unsigned width;
         RawstdUUID account;
         std::map<uint64_t, Chunk> chunks;
+        uint64_t revision = 1;
     };
 
     std::map<std::string, Object> objects;
@@ -1651,6 +1653,7 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
             RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
         }
 
+        o.revision = std::max(o.revision, r.meta.config.revision);
         Chunk& c = o.chunks[r.offset];
 
         bool duplicate = false;
@@ -1728,7 +1731,7 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
                 )
                 .bind_int64(7, STRIPE_ALL)
                 .bind_int64(8, 0)
-                .bind_int64(9, 1)
+                .bind_int64(9, o.revision)
                 .step();
         }
 

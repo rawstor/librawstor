@@ -88,6 +88,7 @@ uint16_t Client::send_allocate_for(
             .chunk_offset = 0,
             .size = size,
             .stripe_width = 0,
+            .revision = 0,
             .chunk_shift = 0,
             .failure_domain = 0,
             .width = static_cast<uint8_t>(width),

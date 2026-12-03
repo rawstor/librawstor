@@ -131,7 +131,8 @@ public:
         const std::shared_ptr<rawstor::wire::Backend>& backend, uint16_t cid,
         const RawstdUUID& id, uint64_t chunk_offset,
         const RawstorObjectSpec& sp, RawstorMemberRole member_role,
-        const RawstdUUID& owner, const rawstd::TraceEvent& trace_event
+        const RawstdUUID& owner, uint64_t revision,
+        const rawstd::TraceEvent& trace_event
     ) :
         BackendOp(backend, cid, trace_event, "create", 0, 0),
         _request({
@@ -143,6 +144,7 @@ public:
                 },
             .payload = {},
         }) {
+        _request.payload.revision = revision;
         _request.payload.chunk_offset = chunk_offset;
         if (int error = rawstor_frame_allocate_encode(
                 &_request.payload, &sp, member_role
@@ -1189,13 +1191,13 @@ rawstd::Task<void> Backend::_wire_list_locations(
 rawstd::Task<void> Backend::_wire_create(
     const RawstdUUID&, const RawstdUUID& id, uint64_t offset,
     const RawstorObjectSpec& sp, RawstorMemberRole member_role,
-    const RawstdUUID& owner
+    const RawstdUUID& owner, uint64_t revision
 ) {
     rawstd::TraceEvent trace_event = RAWSTD_TRACE_EVENT('c', "fd = %d\n", fd());
 
     std::shared_ptr<BackendOpAllocate> op = std::make_shared<BackendOpAllocate>(
         std::static_pointer_cast<Backend>(shared_from_this()), _cid_counter++,
-        id, offset, sp, member_role, owner, trace_event
+        id, offset, sp, member_role, owner, revision, trace_event
     );
     _add_op(op);
 
