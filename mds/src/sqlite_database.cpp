@@ -175,26 +175,6 @@ void SqliteDatabase::set_schema_version(uint64_t version) {
     exec(("PRAGMA user_version=" + std::to_string(version) + ";").c_str());
 }
 
-bool SqliteDatabase::has_table(const char* name) {
-    SqliteStatement tables(
-        _db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND "
-             "name=?;"
-    );
-    tables.bind_text(1, name);
-    if (!tables.step()) {
-        RAWSTD_THROW_SYSTEM_ERROR(EIO);
-    }
-    return tables.column_int64(0) != 0;
-}
-
-bool SqliteDatabase::has_column(const char* table, const char* column) {
-    SqliteStatement columns(
-        _db, "SELECT 1 FROM pragma_table_info(?) WHERE name=?;"
-    );
-    columns.bind_text(1, table).bind_text(2, column);
-    return columns.step();
-}
-
 } // namespace db
 } // namespace mdsserver
 } // namespace rawstor

@@ -146,7 +146,6 @@ private:
     std::unordered_map<std::string, Digests> _digests;
     std::function<void(const TopologyOST&)> _on_disagreement;
 
-    void _check_layout();
     // ENOENT unless `account` is registered; the nil account (none) always is.
     void _require_account(const RawstdUUID& account);
     void _register_default_account();

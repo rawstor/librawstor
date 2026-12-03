@@ -127,8 +127,9 @@ MDS enables WAL, `synchronous=FULL` and foreign-key enforcement. UUIDs are
 The remaining columns are `INTEGER`. All tables except `objects` use
 `WITHOUT ROWID`.
 
-The schema uses `PRAGMA user_version = 1`. MDS initializes a new database
-file or opens one at version 1 with `slots.offset`. Older placement
-schemas require a new file. See
+MDS uses `PRAGMA user_version` to decide whether to initialize or open a
+database. Version 0 triggers initialization and version 1 identifies the
+current schema. Other versions are rejected. Older placement schemas
+require a new file. See
 [reconstruction](mds.md#reconstruct--dr) for which live object metadata
 can be recovered from OSTs.

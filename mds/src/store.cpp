@@ -442,28 +442,20 @@ ObjectStore::ObjectStore(const std::string& uri, const Opts& opts) :
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
     _db = Database::open(uri);
-    _check_layout();
-    _db->exec(SCHEMA);
+    Transaction tx(*_db);
+    uint64_t version = _db->schema_version();
+    if (version == 0) {
+        _db->exec(SCHEMA);
+        _db->set_schema_version(SCHEMA_VERSION);
+    } else if (version != SCHEMA_VERSION) {
+        rawstd_error("MDS store has an unsupported layout\n");
+        RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+    }
     _register_default_account();
-    _db->set_schema_version(SCHEMA_VERSION);
+    tx.commit();
 }
 
 ObjectStore::~ObjectStore() = default;
-
-/*
- * The database must have the current schema or be empty.
- */
-void ObjectStore::_check_layout() {
-    uint64_t version = _db->schema_version();
-    if (version == 0 && !_db->has_table("objects")) {
-        return;
-    }
-    if (version == SCHEMA_VERSION && _db->has_column("slots", "offset")) {
-        return;
-    }
-    rawstd_error("MDS store has an unsupported layout\n");
-    RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
-}
 
 /* Every store registers the default account, which can neither be created nor
  * removed. */

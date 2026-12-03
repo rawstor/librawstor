@@ -156,7 +156,7 @@ TEST_F(ObjectStoreTest, an_sqlite_connection_string_opens_the_file) {
     EXPECT_TRUE(std::filesystem::exists(path));
 }
 
-TEST_F(ObjectStoreTest, rejects_legacy_placement_schemas) {
+TEST_F(ObjectStoreTest, rejects_unsupported_schema_version) {
     std::string path = (dir.path() / "mds.db").string();
     sqlite3* db = nullptr;
     int rc = sqlite3_open(path.c_str(), &db);
@@ -165,42 +165,7 @@ TEST_F(ObjectStoreTest, rejects_legacy_placement_schemas) {
     );
     ASSERT_EQ(rc, SQLITE_OK);
     ASSERT_EQ(
-        sqlite3_exec(
-            db,
-            "CREATE TABLE objects(id BLOB PRIMARY KEY);"
-            "CREATE TABLE chunk_map(id BLOB NOT NULL);"
-            "PRAGMA user_version=1;",
-            nullptr, nullptr, nullptr
-        ),
-        SQLITE_OK
-    );
-    EXPECT_EQ(errno_of([&] { ObjectStore store(dir.db_uri()); }), EPROTO);
-
-    ASSERT_EQ(
         sqlite3_exec(db, "PRAGMA user_version=2;", nullptr, nullptr, nullptr),
-        SQLITE_OK
-    );
-    EXPECT_EQ(errno_of([&] { ObjectStore store(dir.db_uri()); }), EPROTO);
-
-    ASSERT_EQ(
-        sqlite3_exec(
-            db,
-            "ALTER TABLE chunk_map RENAME TO chunk_layout;"
-            "PRAGMA user_version=3;",
-            nullptr, nullptr, nullptr
-        ),
-        SQLITE_OK
-    );
-    EXPECT_EQ(errno_of([&] { ObjectStore store(dir.db_uri()); }), EPROTO);
-
-    ASSERT_EQ(
-        sqlite3_exec(
-            db,
-            "DROP TABLE chunk_layout;"
-            "CREATE TABLE slots(logical_index INTEGER NOT NULL);"
-            "PRAGMA user_version=1;",
-            nullptr, nullptr, nullptr
-        ),
         SQLITE_OK
     );
     EXPECT_EQ(errno_of([&] { ObjectStore store(dir.db_uri()); }), EPROTO);
