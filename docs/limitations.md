@@ -57,9 +57,11 @@ deciding how to deploy.
   `RAWSTOR_MDS_OPTS_INFO_REFRESH_DELAY` after a member was created or removed
   on it, and the MDS sees it with the next heartbeat. See
   [Configuration](configuration.md).
-- **Host names are resolved to IPv4 only.** A host name in a location,
-  `--advertise` or listen address is looked up (blocking) when connecting or
-  binding, and only its IPv4 address is used. A client-local location such as
+- **Host name lookups are blocking.** The client resolves both IPv4 and IPv6
+  addresses when connecting and tries up to 16 addresses in resolver order.
+  Each server opens one listening socket. When `--bind` names a host, the server
+  tries its IPv4 addresses before its IPv6 addresses.
+- **Client-local locations are single-host.** A client-local location such as
   `file://` only makes sense on a single host.
 
 ## Versions

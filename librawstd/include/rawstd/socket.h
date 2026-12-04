@@ -22,16 +22,26 @@
 extern "C" {
 #endif
 
+struct RawstdSocketAddress {
+    struct sockaddr_storage addr;
+    socklen_t len;
+};
+
+#define RAWSTD_SOCKET_MAX_ADDRESSES 16
+
 /**
- * Resolves `host` (a dotted IPv4 address or a host name) to its IPv4 socket
- * addresses with `port` (host byte order), in resolver order, storing at most
- * `capacity` of them in `addrs`. Blocks while a name is looked up. Returns the
- * number of addresses stored (at least 1) or a negative errno value.
+ * Resolves `host` to IPv4 and IPv6 socket addresses with `port` (host byte
+ * order), in resolver order, storing at most `capacity` of them in `addrs`.
+ * Blocks while a name is looked up. Returns the number of addresses stored
+ * (at least 1) or a negative errno value.
  */
 int rawstd_socket_resolve(
-    const char* host, unsigned int port, struct sockaddr_in* addrs,
+    const char* host, unsigned int port, struct RawstdSocketAddress* addrs,
     size_t capacity
 );
+
+/** Returns a listening TCP socket or a negative errno value. */
+int rawstd_socket_listen(const char* host, unsigned int port);
 
 int rawstd_socket_set_nonblock(int fd);
 
