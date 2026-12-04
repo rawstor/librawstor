@@ -231,10 +231,6 @@ public:
         std::string held_by = {}
     );
 
-    rawstd::Task<void> list_accounts(
-        unsigned int limit, std::vector<RawstdUUID>& accounts, RawstdUUID& token
-    );
-
     rawstd::Task<void> list_locations(
         unsigned int limit, std::vector<std::string>& locations,
         RawstdUUID& token
@@ -247,10 +243,6 @@ public:
     // record lock like every other rewrite of its metadata.
     rawstd::Task<void>
     set_owner(const RawstdUUID& id, uint64_t offset, const RawstdUUID& owner);
-
-    rawstd::Task<void> create_account(const RawstdUUID& account);
-
-    rawstd::Task<void> remove_account(const RawstdUUID& account);
 
     rawstd::Task<void> create_version(
         const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id

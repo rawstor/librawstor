@@ -31,8 +31,7 @@ using rawstor::mdsserver::PlacementSlot;
 using rawstor::mdsserver::Topology;
 using rawstor::mdsserver::VersionMember;
 
-// The most objects (or accounts) one LIST (LIST_ACCOUNTS) page carries; a
-// request asking for more (or for no particular number, 0) gets this many.
+// Cap listing pages. A request for zero or more than the cap gets this limit.
 const unsigned int list_limit = 1024;
 
 // Reads exactly `size` bytes of the next part of a request into `buf`. The
@@ -292,70 +291,6 @@ rawstd::Task<void> Client::_dispatch(
         co_await client->_send_response(
             head.cmd, head.cid, sizeof(reply), &reply, sizeof(reply)
         );
-        break;
-    }
-    case RAWSTOR_CMD_LIST_ACCOUNTS: {
-        RawstorFrameListAccountsPayload payload{};
-        co_await recv_all(stream, &payload, sizeof(payload));
-        RawstdUUID token = uuid_of(payload.token_id);
-        unsigned int limit = payload.limit == 0 || payload.limit > list_limit
-                                 ? list_limit
-                                 : payload.limit;
-        std::vector<RawstorFrameAccountEntry> entries;
-        int32_t res = 0;
-        try {
-            auto access =
-                store.authorize(client->_transport->peer(), head.cmd, {}, {});
-            std::vector<RawstdUUID> accounts =
-                store.list_accounts(token, limit);
-            entries.resize(accounts.size() + 1);
-            for (size_t i = 0; i < accounts.size(); ++i) {
-                memcpy(
-                    entries[i].account_id, accounts[i].bytes,
-                    sizeof(entries[i].account_id)
-                );
-            }
-            memcpy(
-                entries.back().account_id, token.bytes,
-                sizeof(entries.back().account_id)
-            );
-        } catch (const std::system_error& e) {
-            res = -e.code().value();
-        }
-        if (res < 0) {
-            co_await client->_send_response(head.cmd, head.cid, res);
-        } else {
-            co_await client->_send_response(
-                head.cmd, head.cid,
-                static_cast<int32_t>(entries.size() * sizeof(entries[0])),
-                entries.data(), entries.size() * sizeof(entries[0])
-            );
-        }
-        break;
-    }
-    case RAWSTOR_CMD_ACCOUNT_CREATE:
-    case RAWSTOR_CMD_ACCOUNT_REMOVE: {
-        RawstorFrameAccountOpPayload payload;
-        co_await recv_all(stream, &payload, sizeof(payload));
-        int32_t res = 0;
-        try {
-            auto access =
-                store.authorize(client->_transport->peer(), head.cmd, {}, {});
-            if (head.cmd == RAWSTOR_CMD_ACCOUNT_CREATE) {
-                store.create_account(
-                    uuid_of(payload.idempotency_key),
-                    uuid_of(payload.account_id)
-                );
-            } else {
-                store.remove_account(
-                    uuid_of(payload.idempotency_key),
-                    uuid_of(payload.account_id)
-                );
-            }
-        } catch (const std::system_error& e) {
-            res = -e.code().value();
-        }
-        co_await client->_send_response(head.cmd, head.cid, res);
         break;
     }
     case RAWSTOR_CMD_LOCATION_INFO: {

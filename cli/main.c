@@ -1,4 +1,3 @@
-#include "account.h"
 #include "chunks.h"
 #include "create.h"
 #include "create_version.h"
@@ -8,6 +7,7 @@
 #include "locations.h"
 #include "output.h"
 #include "pki.h"
+#include "rawio_sync.h"
 #include "remove.h"
 #include "resize.h"
 #include "resolve.h"
@@ -37,7 +37,8 @@
 
 #define DEFAULT_QUEUE_SIZE 4096
 
-static struct sigaction sact = {};
+static struct RawstorOpts storage_opts = {};
+static int storage_initialized = 0;
 
 /* The unit chosen by a global option (one of "bkmgtpe"), 0 for the default;
  * every command that prints sizes starts its output options from it. */
@@ -78,7 +79,6 @@ static void usage(void) {
         "  location              Show information about a location\n"
         "  object                Work with rawstor objects\n"
         "  pki                   Issue the certificates TLS needs\n"
-        "  account                Work with accounts\n"
         "  testio                Test rawstor IO routines\n"
         "  version               Work with versions of an object\n"
         "\n"
@@ -209,6 +209,39 @@ static void version(void) {
 }
 
 static void sact_handler(int RAWSTD_UNUSED s) {
+}
+
+/* Called by storage commands after parsing and validating their arguments. */
+static int initialize_storage(void) {
+    struct sigaction sact = {.sa_handler = sact_handler};
+    sigemptyset(&sact.sa_mask);
+    if (sigaction(SIGINT, &sact, NULL) == -1) {
+        int errsv = errno;
+        errno = 0;
+        fprintf(
+            stderr, "Failed to register SIGINT handler: %s\n", strerror(errsv)
+        );
+        return rawstd_exitcode_for_errno(errsv);
+    }
+    if (sigaction(SIGTERM, &sact, NULL) == -1) {
+        int errsv = errno;
+        errno = 0;
+        fprintf(
+            stderr, "Failed to register SIGTERM handler: %s\n", strerror(errsv)
+        );
+        return rawstd_exitcode_for_errno(errsv);
+    }
+
+    int res = rawstor_initialize(&storage_opts);
+    if (res) {
+        fprintf(stderr, "rawstor_initialize() failed: %s\n", strerror(-res));
+        // rawstor_initialize() fails with EINVAL only on invalid
+        // configuration.
+        return res == -EINVAL ? EX_CONFIG : rawstd_exitcode_for_errno(-res);
+    }
+
+    storage_initialized = 1;
+    return EXIT_SUCCESS;
 }
 
 static char* resolved_target = NULL;
@@ -550,6 +583,11 @@ static int command_create(int argc, char** argv) {
         return policy;
     }
 
+    int status = initialize_storage();
+    if (status != EXIT_SUCCESS) {
+        return status;
+    }
+
     if (target_arg != NULL) {
         return rawstor_cli_create(
             target_arg, size, chunk_size, mirrors, failure_domain, stripe_width,
@@ -653,6 +691,11 @@ static int command_export(int argc, char** argv, enum TargetType type) {
     int checked = check_target_type(target, type);
     if (checked != 0) {
         return checked;
+    }
+
+    int status = initialize_storage();
+    if (status != EXIT_SUCCESS) {
+        return status;
     }
 
     return rawstor_cli_export(target, path, force);
@@ -996,6 +1039,11 @@ command_image_create(int argc, char** argv, enum ImageSourceType type) {
         goto done;
     }
 
+    ret = initialize_storage();
+    if (ret != EXIT_SUCCESS) {
+        goto done;
+    }
+
     ret = rawstor_cli_import(
         target, location, uuid_arg, file, source, size, chunk_size, mirrors,
         failure_domain, stripe_width, &output_arg
@@ -1102,75 +1150,15 @@ static int command_remove(int argc, char** argv, enum TargetType type) {
         return checked;
     }
 
+    int status = initialize_storage();
+    if (status != EXIT_SUCCESS) {
+        return status;
+    }
+
     return rawstor_cli_remove(target_arg, type == TARGET_VERSION);
 }
 
-static void command_account_create_usage(void) {
-    fprintf(
-        stdout,
-        "Rawstor CLI " PACKAGE_VERSION "\n"
-        "\n"
-        "usage: rawstor [options] account create LOCATION [-u UUID]\n"
-        "\n"
-        "Registers an account in the MDS at LOCATION and prints its id.\n"
-        "\n"
-        "  LOCATION              An mds:// location. If omitted, falls back "
-        "to the\n"
-        "                        RAWSTOR_LOCATION environment variable.\n"
-        "  -u, --uuid UUID       Register this UUID instead of a new one.\n"
-        "\n"
-        "command options:\n"
-        "  -h, --help            Show this help message and "
-        "exit\n" RAWSTOR_CLI_OUTPUT_USAGE
-    );
-}
-
-static void command_account_list_usage(void) {
-    fprintf(
-        stdout,
-        "Rawstor CLI " PACKAGE_VERSION "\n"
-        "\n"
-        "usage: rawstor [options] account list(ls) LOCATION\n"
-        "\n"
-        "Lists the accounts registered in the MDS at LOCATION, one id per "
-        "line.\n"
-        "\n"
-        "  LOCATION              An mds:// location. If omitted, falls back "
-        "to the\n"
-        "                        RAWSTOR_LOCATION environment variable.\n"
-        "\n"
-        "command options:\n"
-        "  -h, --help            Show this help message and "
-        "exit\n" RAWSTOR_CLI_OUTPUT_USAGE
-    );
-}
-
-static void command_account_remove_usage(void) {
-    fprintf(
-        stdout,
-        "Rawstor CLI " PACKAGE_VERSION "\n"
-        "\n"
-        "usage: rawstor [options] account remove(rm) [LOCATION] ACCOUNT\n"
-        "\n"
-        "Removes an account from the MDS at LOCATION together with the "
-        "objects it\n"
-        "owns, each with its versions. The default account is never "
-        "removed, and\n"
-        "nothing is removed in that case.\n"
-        "\n"
-        "  LOCATION              An mds:// location. If omitted, falls back "
-        "to the\n"
-        "                        RAWSTOR_LOCATION environment variable.\n"
-        "  ACCOUNT                The UUID of the account to remove.\n"
-        "\n"
-        "command options:\n"
-        "  -h, --help            Show this help message and exit\n"
-    );
-}
-
-/* The positional arguments after the options: at most `max` of them, put into
- * args[]. Returns 0, or EX_USAGE. */
-static int account_args(int argc, char** argv, char** args, int max) {
+static int positional_args(int argc, char** argv, char** args, int max) {
     int n = 0;
     while (optind < argc) {
         if (n == max) {
@@ -1182,8 +1170,8 @@ static int account_args(int argc, char** argv, char** args, int max) {
     return 0;
 }
 
-/* The location an account command works on: `arg`, or RAWSTOR_LOCATION. */
-static const char* account_location(const char* arg) {
+/* The location to use: `arg`, or RAWSTOR_LOCATION. */
+static const char* location_or_default(const char* arg) {
     if (arg == NULL) {
         arg = getenv("RAWSTOR_LOCATION");
     }
@@ -1191,164 +1179,6 @@ static const char* account_location(const char* arg) {
         fprintf(stderr, "location required\n");
     }
     return arg;
-}
-
-static int command_account_create(int argc, char** argv) {
-    const char* optstring = "hu:";
-    struct option longopts[] = {
-        {"help", no_argument, NULL, 'h'},
-        {"uuid", required_argument, NULL, 'u'},
-        {"format", required_argument, NULL, RAWSTOR_CLI_OPT_FORMAT},
-        {"column", required_argument, NULL, RAWSTOR_CLI_OPT_COLUMN},
-        {},
-    };
-
-    const char* uuid_arg = NULL;
-    RawstorCliOutput output_arg = {.unit = global_unit};
-    optind = 0;
-    while (1) {
-        int c = getopt_long(argc, argv, optstring, longopts, NULL);
-        if (c == -1) {
-            break;
-        }
-
-        switch (c) {
-        case 'h':
-            command_account_create_usage();
-            return EXIT_SUCCESS;
-
-        case 'u':
-            uuid_arg = optarg;
-            break;
-
-        case RAWSTOR_CLI_OPT_FORMAT:
-            if (rawstor_cli_output_set_format(&output_arg, optarg) != 0) {
-                fprintf(
-                    stderr, "Unknown format: %s (table, json or value)\n",
-                    optarg
-                );
-                return EX_USAGE;
-            }
-            break;
-
-        case RAWSTOR_CLI_OPT_COLUMN:
-            output_arg.columns = optarg;
-            break;
-
-        default:
-            return EX_USAGE;
-        }
-    }
-
-    char* args[1] = {NULL};
-    int res = account_args(argc, argv, args, 1);
-    if (res != 0) {
-        return res;
-    }
-    const char* location = account_location(args[0]);
-    if (location == NULL) {
-        return EX_USAGE;
-    }
-
-    return rawstor_cli_account_create(location, uuid_arg, &output_arg);
-}
-
-static int command_account_list(int argc, char** argv) {
-    const char* optstring = "h";
-    struct option longopts[] = {
-        {"help", no_argument, NULL, 'h'},
-        {"format", required_argument, NULL, RAWSTOR_CLI_OPT_FORMAT},
-        {"column", required_argument, NULL, RAWSTOR_CLI_OPT_COLUMN},
-        {},
-    };
-
-    RawstorCliOutput output_arg = {.unit = global_unit};
-    optind = 0;
-    while (1) {
-        int c = getopt_long(argc, argv, optstring, longopts, NULL);
-        if (c == -1) {
-            break;
-        }
-
-        switch (c) {
-        case 'h':
-            command_account_list_usage();
-            return EXIT_SUCCESS;
-
-        case RAWSTOR_CLI_OPT_FORMAT:
-            if (rawstor_cli_output_set_format(&output_arg, optarg) != 0) {
-                fprintf(
-                    stderr, "Unknown format: %s (table, json or value)\n",
-                    optarg
-                );
-                return EX_USAGE;
-            }
-            break;
-
-        case RAWSTOR_CLI_OPT_COLUMN:
-            output_arg.columns = optarg;
-            break;
-
-        default:
-            return EX_USAGE;
-        }
-    }
-
-    char* args[1] = {NULL};
-    int res = account_args(argc, argv, args, 1);
-    if (res != 0) {
-        return res;
-    }
-    const char* location = account_location(args[0]);
-    if (location == NULL) {
-        return EX_USAGE;
-    }
-
-    return rawstor_cli_account_list(location, &output_arg);
-}
-
-static int command_account_remove(int argc, char** argv) {
-    const char* optstring = "h";
-    struct option longopts[] = {
-        {"help", no_argument, NULL, 'h'},
-        {},
-    };
-
-    optind = 0;
-    while (1) {
-        int c = getopt_long(argc, argv, optstring, longopts, NULL);
-        if (c == -1) {
-            break;
-        }
-
-        switch (c) {
-        case 'h':
-            command_account_remove_usage();
-            return EXIT_SUCCESS;
-
-        default:
-            return EX_USAGE;
-        }
-    }
-
-    char* args[2] = {NULL, NULL};
-    int res = account_args(argc, argv, args, 2);
-    if (res != 0) {
-        return res;
-    }
-    /* A lone argument is the account: the location is then the environment's.
-     */
-    char* account = args[1] != NULL ? args[1] : args[0];
-    const char* location = account_location(args[1] != NULL ? args[0] : NULL);
-    if (location == NULL) {
-        return EX_USAGE;
-    }
-    if (account == NULL) {
-        fprintf(stderr, "account required\n");
-        return EX_USAGE;
-    }
-
-    return rawstor_cli_account_remove(location, account);
 }
 
 static void command_resize_usage(void) {
@@ -1442,6 +1272,11 @@ static int command_resize(int argc, char** argv) {
         return EX_USAGE;
     }
 
+    int status = initialize_storage();
+    if (status != EXIT_SUCCESS) {
+        return status;
+    }
+
     return rawstor_cli_resize(target_arg, new_size);
 }
 
@@ -1454,11 +1289,9 @@ static void command_transfer_usage(void) {
         "\n"
         "Makes ACCOUNT the owner of the object: its record on every copy "
         "of every\n"
-        "chunk, and for an mds:// object the MDS's own, which refuses a "
-        "account it\n"
-        "does not know (-ENOENT). If a copy is unreachable the transfer "
-        "fails\n"
-        "part-way; run it again to finish.\n"
+        "chunk, and in the MDS for an mds:// object. If a copy is "
+        "unreachable,\n"
+        "run the command again to finish the transfer.\n"
         "\n"
         "  TARGET                The object.\n"
         "  ACCOUNT                The UUID of the new owner.\n"
@@ -1500,7 +1333,7 @@ static int command_transfer(int argc, char** argv) {
         }
     }
     char* args[1] = {NULL};
-    if (account_args(argc, argv, args, 1) != 0) {
+    if (positional_args(argc, argv, args, 1) != 0) {
         return EX_USAGE;
     }
     if (target_arg == NULL) {
@@ -1512,7 +1345,36 @@ static int command_transfer(int argc, char** argv) {
         return EX_USAGE;
     }
 
-    return rawstor_cli_transfer(target_arg, args[0]);
+    int status = initialize_storage();
+    if (status != EXIT_SUCCESS) {
+        return status;
+    }
+
+    const char* account = args[0];
+    fprintf(stderr, "Transferring object to account %s\n", account);
+
+    RawstorCliOp op;
+    int res = rawstor_cli_op_init(&op);
+    if (res < 0) {
+        fprintf(stderr, "Failed to create queue: %s\n", strerror(-res));
+        return rawstd_exitcode_for_errno(-res);
+    }
+
+    int sres = rawstor_target_transfer(
+        op.queue, target_arg, account, rawstor_cli_op_cb, &op
+    );
+    ssize_t result = rawstor_cli_op_wait(&op, sres);
+    rawstor_cli_op_destroy(&op);
+    if (result < 0) {
+        fprintf(
+            stderr, "rawstor_target_transfer() failed: %s\n",
+            strerror((int)-result)
+        );
+        return rawstd_exitcode_for_errno((int)-result);
+    }
+
+    fprintf(stderr, "Object transferred\n");
+    return EXIT_SUCCESS;
 }
 
 /* Getopt code of `object list --held-by`. */
@@ -1617,6 +1479,11 @@ static int command_list(int argc, char** argv) {
         return EX_USAGE;
     }
 
+    int status = initialize_storage();
+    if (status != EXIT_SUCCESS) {
+        return status;
+    }
+
     return rawstor_cli_list(location_arg, held_by_arg, &output_arg);
 }
 
@@ -1718,6 +1585,11 @@ static int command_info(int argc, char** argv) {
     if (location_arg == NULL) {
         fprintf(stderr, "location required\n");
         return EX_USAGE;
+    }
+
+    int status = initialize_storage();
+    if (status != EXIT_SUCCESS) {
+        return status;
     }
 
     return rawstor_cli_info(location_arg, logical_arg, &output_arg);
@@ -1830,6 +1702,11 @@ static int command_show(int argc, char** argv, enum TargetType type) {
     int checked = check_target_type(target_arg, type);
     if (checked != 0) {
         return checked;
+    }
+
+    int status = initialize_storage();
+    if (status != EXIT_SUCCESS) {
+        return status;
     }
 
     return rawstor_cli_show(target_arg, &output_arg);
@@ -1985,6 +1862,11 @@ static int command_resolve(int argc, char** argv) {
         return EX_USAGE;
     }
 
+    int status = initialize_storage();
+    if (status != EXIT_SUCCESS) {
+        return status;
+    }
+
     return rawstor_cli_resolve(target_arg, winners, num_winners, &output_arg);
 }
 
@@ -2092,6 +1974,11 @@ static int command_create_version(int argc, char** argv) {
         return EX_USAGE;
     }
 
+    int status = initialize_storage();
+    if (status != EXIT_SUCCESS) {
+        return status;
+    }
+
     return rawstor_cli_create_version(target_arg, uuid_arg, &output_arg);
 }
 
@@ -2170,6 +2057,11 @@ static int command_list_versions(int argc, char** argv) {
     if (target_arg == NULL) {
         fprintf(stderr, "target required\n");
         return EX_USAGE;
+    }
+
+    int status = initialize_storage();
+    if (status != EXIT_SUCCESS) {
+        return status;
     }
 
     return rawstor_cli_list_versions(target_arg, &output_arg);
@@ -2256,6 +2148,11 @@ static int command_chunks(int argc, char** argv) {
     if (target_arg == NULL) {
         fprintf(stderr, "target required\n");
         return EX_USAGE;
+    }
+
+    int status = initialize_storage();
+    if (status != EXIT_SUCCESS) {
+        return status;
     }
 
     return rawstor_cli_chunks(target_arg, &output_arg);
@@ -2347,6 +2244,11 @@ static int command_slots(int argc, char** argv) {
     if (target_arg == NULL) {
         fprintf(stderr, "target required\n");
         return EX_USAGE;
+    }
+
+    int status = initialize_storage();
+    if (status != EXIT_SUCCESS) {
+        return status;
     }
 
     return rawstor_cli_slots(target_arg, &output_arg);
@@ -2498,60 +2400,14 @@ static int command_testio(int argc, char** argv) {
         return EX_USAGE;
     }
 
+    int status = initialize_storage();
+    if (status != EXIT_SUCCESS) {
+        return status;
+    }
+
     return rawstor_cli_testio(
         queue_size, target_arg, block_size, count, io_depth, vector_mode, sync
     );
-}
-
-static void account_usage(void) {
-    fprintf(
-        stdout,
-        "Rawstor CLI " PACKAGE_VERSION "\n"
-        "\n"
-        "usage: rawstor [options] account <subcommand> [command_options]\n"
-        "\n"
-        "An object has one account, its owner. A location names an account as "
-        "optional\n"
-        "user information: mds://ACCOUNT@host:port. `object create` through "
-        "it makes\n"
-        "objects owned by that account, `object list` shows the objects it "
-        "owns; without\n"
-        "one, `object list` shows every object, and `object create` makes "
-        "them for the\n"
-        "default account. The accounts themselves are registered in an "
-        "MDS.\n"
-        "\n"
-        "subcommand:\n"
-        "  create                Register an account in an MDS\n"
-        "  list(ls)              List the accounts registered in an MDS\n"
-        "  remove(rm)            Remove an empty account from an MDS\n"
-        "\n"
-        "Run `rawstor account <subcommand> --help` to show its usage.\n"
-    );
-}
-
-static int run_account(int argc, char** argv) {
-    if (argc < 2) {
-        account_usage();
-        return EX_USAGE;
-    }
-    const char* sub = argv[1];
-    if (strcmp(sub, "-h") == 0 || strcmp(sub, "--help") == 0 ||
-        strcmp(sub, "help") == 0) {
-        account_usage();
-        return EXIT_SUCCESS;
-    }
-    argc--;
-    argv++;
-    if (strcmp(sub, "create") == 0) {
-        return command_account_create(argc, argv);
-    } else if (strcmp(sub, "list") == 0 || strcmp(sub, "ls") == 0) {
-        return command_account_list(argc, argv);
-    } else if (strcmp(sub, "remove") == 0 || strcmp(sub, "rm") == 0) {
-        return command_account_remove(argc, argv);
-    }
-    fprintf(stderr, "Unexpected account subcommand: %s\n", sub);
-    return EX_USAGE;
 }
 
 static void command_location_list_usage(void) {
@@ -2617,13 +2473,18 @@ static int command_location_list(int argc, char** argv) {
     }
 
     char* args[1] = {NULL};
-    int res = account_args(argc, argv, args, 1);
+    int res = positional_args(argc, argv, args, 1);
     if (res != 0) {
         return res;
     }
-    const char* location = account_location(args[0]);
+    const char* location = location_or_default(args[0]);
     if (location == NULL) {
         return EX_USAGE;
+    }
+
+    int status = initialize_storage();
+    if (status != EXIT_SUCCESS) {
+        return status;
     }
 
     return rawstor_cli_location_list(location, &output_arg);
@@ -2738,53 +2599,36 @@ static int run_version(int argc, char** argv) {
     return EX_USAGE;
 }
 
-static int run_command(
-    const char* command, const struct RawstorOpts* opts, int argc, char** argv
-) {
+static int run_command(int argc, char** argv) {
+    const char* command = argv[0];
     // The CA makes the certificates TLS needs, so it cannot need TLS itself.
     if (strcmp(command, "pki") == 0) {
         return rawstor_cli_pki(argc, argv);
     }
 
-    int res = rawstor_initialize(opts);
-    if (res) {
-        fprintf(stderr, "rawstor_initialize() failed: %s\n", strerror(-res));
-        // rawstor_initialize() fails with EINVAL only on invalid
-        // configuration.
-        return res == -EINVAL ? EX_CONFIG : rawstd_exitcode_for_errno(-res);
-    }
-
-    int ret;
     if (strcmp(command, "location") == 0) {
-        ret = run_location(argc, argv);
+        return run_location(argc, argv);
     } else if (strcmp(command, "object") == 0) {
-        ret = run_object(argc, argv);
+        return run_object(argc, argv);
     } else if (strcmp(command, "create") == 0) {
-        ret = command_create(argc, argv);
+        return command_create(argc, argv);
     } else if (strcmp(command, "copy") == 0 || strcmp(command, "cp") == 0) {
-        ret = command_copy(argc, argv);
+        return command_copy(argc, argv);
     } else if (strcmp(command, "list") == 0 || strcmp(command, "ls") == 0) {
-        ret = command_list(argc, argv);
+        return command_list(argc, argv);
     } else if (strcmp(command, "remove") == 0 || strcmp(command, "rm") == 0) {
-        ret = command_remove(argc, argv, TARGET_OBJECT);
+        return command_remove(argc, argv, TARGET_OBJECT);
     } else if (strcmp(command, "show") == 0) {
-        ret = command_show(argc, argv, TARGET_OBJECT);
+        return command_show(argc, argv, TARGET_OBJECT);
     } else if (strcmp(command, "info") == 0) {
-        ret = command_info(argc, argv);
-    } else if (strcmp(command, "account") == 0) {
-        ret = run_account(argc, argv);
+        return command_info(argc, argv);
     } else if (strcmp(command, "testio") == 0) {
-        ret = command_testio(argc, argv);
+        return command_testio(argc, argv);
     } else if (strcmp(command, "version") == 0) {
-        ret = run_version(argc, argv);
-    } else {
-        fprintf(stderr, "Unexpected command: %s\n", command);
-        ret = EX_USAGE;
+        return run_version(argc, argv);
     }
-
-    rawstor_terminate();
-
-    return ret;
+    fprintf(stderr, "Unexpected command: %s\n", command);
+    return EX_USAGE;
 }
 
 int main(int argc, char** argv) {
@@ -2802,7 +2646,6 @@ int main(int argc, char** argv) {
         {"insecure", no_argument, NULL, RAWSTOR_CLI_OPT_INSECURE},
         {},
     };
-    int insecure = 0;
 
     while (1) {
         int c = getopt_long(argc, argv, optstring, longopts, NULL);
@@ -2833,7 +2676,7 @@ int main(int argc, char** argv) {
             break;
 
         case RAWSTOR_CLI_OPT_INSECURE:
-            insecure = 1;
+            storage_opts.insecure = 1;
             break;
 
         default:
@@ -2846,29 +2689,10 @@ int main(int argc, char** argv) {
         return EX_USAGE;
     }
 
-    struct RawstorOpts opts = {};
-    opts.insecure = insecure ? 1u : 0u;
-
-    sact.sa_handler = sact_handler;
-    sigemptyset(&sact.sa_mask);
-    if (sigaction(SIGINT, &sact, NULL) == -1) {
-        int errsv = errno;
-        errno = 0;
-        fprintf(
-            stderr, "Failed to register SIGINT handler: %s\n", strerror(errsv)
-        );
-        return rawstd_exitcode_for_errno(errsv);
+    int ret = run_command(argc - optind, &argv[optind]);
+    if (storage_initialized) {
+        rawstor_terminate();
     }
-    if (sigaction(SIGTERM, &sact, NULL) == -1) {
-        int errsv = errno;
-        errno = 0;
-        fprintf(
-            stderr, "Failed to register SIGTERM handler: %s\n", strerror(errsv)
-        );
-        return rawstd_exitcode_for_errno(errsv);
-    }
-
-    int ret = run_command(argv[optind], &opts, argc - optind, &argv[optind]);
 
     return ret;
 }

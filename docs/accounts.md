@@ -18,9 +18,8 @@ Legend: ✅ implemented · 🟡 partial · ❌ not implemented yet.
 | Owner recorded with every chunk (`ALLOCATE`, chunk metadata, `META`) | ✅ | `src/blk_backend.cpp`, `include/rawstor/protocol.h` |
 | `LIST` by owner, every row carrying its owner; no account lists every object | ✅ | `src/blk_backend.cpp`, `mds/src/store.cpp` |
 | The caller's certificate account owns unnamed creates; providers/insecure clients use the default account | ✅ | `src/location.cpp`, `mds/src/store.cpp` |
-| MDS: owner of an object, account registry, `ACCOUNT_CREATE` / `ACCOUNT_REMOVE` / `LIST_ACCOUNTS` | ✅ | `mds/src/store.cpp`, `mds/src/client.cpp` |
-| `--reconstruct` restores owners and registers their accounts | ✅ | `mds/src/store.cpp` |
-| CLI: `rawstor account create/list/remove` | ✅ | `cli/account.c` |
+| MDS: owner of an object and owner recovery with `--reconstruct` | ✅ | `mds/src/store.cpp` |
+| Account provisioning through the CA or identity service | ✅ | [Authorization](configuration.md#authorization) |
 | Transfer of an object to another account: `SET_OWNER`, `OBJ_TRANSFER`, `rawstor object transfer` | ✅ | `src/target.cpp`, `src/blk_backend.cpp`, `mds/src/store.cpp` |
 | Transfer by mutual consent of two account clients, without admin credentials | ❌ | [Implementation plan](#planned-transfer-by-mutual-consent) |
 | Checking the caller's permissions against the owner | ✅ | Independent MDS and OST certificate policy checks |
@@ -30,10 +29,10 @@ Legend: ✅ implemented · 🟡 partial · ❌ not implemented yet.
 ## Model
 
 - An object has **one account**, its owner, set when it is created and changed
-  only by a [transfer](#transfer). It is 16 bytes, a UUID. An object created without naming an account
-  belongs to the **default account** (`00000000-0000-0000-0000-000000000001`),
-  which every MDS registers and nobody can create or remove. The nil UUID
-  owns nothing: in a `LIST` it means **no filter**, and creating an object for
+  only by a [transfer](#transfer). The owner is a UUID. On creation without an
+  explicit account, a TLS account client uses its certificate account. An admin
+  or insecure client uses the **default account**
+  (`00000000-0000-0000-0000-000000000001`). The nil UUID owns nothing: in a `LIST` it means **no filter**, and creating an object for
   it, or transferring one to it, is refused with `-EINVAL`.
 - An object id is **globally unique**: the account is not part of an address,
   a path on disk or a database key. Creating an id that exists is `-EEXIST`
@@ -114,7 +113,7 @@ sequenceDiagram
     participant O as OST
 
     C->>M: OBJ_CREATE (account_id = acme)
-    M->>M: acme registered? (-ENOENT if not)
+    M->>M: Check certificate permissions and record owner
     M-->>C: descriptor: OST locations
     C->>O: ALLOCATE (account_id = acme)
     O->>O: chunk metadata: owner = acme
@@ -136,13 +135,6 @@ carry it: `RawstorFrameAllocatePayload` and `RawstorFrameObjCreatePayload`
 (the owner), `RawstorFrameListPayload` (the filter, nil = every object).
 `META`'s answer (`RawstorFrameMetaPayload`) reports the owner. Every other
 frame names an object by its id alone.
-
-Three commands concern the registry ([protocol](protocol.md)), all of them on
-the MDS: `LIST_ACCOUNTS`, `ACCOUNT_CREATE` and `ACCOUNT_REMOVE`. An OST answers
-`-ENOSYS`. `LIST_ACCOUNTS` is paginated like `LIST`: a page in ascending
-order after a token, and a trailing row that resumes it (`RawstorFrameListAccountsPayload`);
-`rawstor_location_accounts()` takes a limit and a token the same way, and
-`Location.accounts()` yields every page.
 
 Frame layouts and the metadata record are not compatible with earlier ones, and
 no older format is read or written.
@@ -172,39 +164,18 @@ flowchart LR
 
 ## MDS
 
-An object's owner is a column of the `objects` table (16 zero bytes for none)
-and of a witness, and `LIST` filters on it. An MDS database written before
-accounts is refused at start (`-EPROTO`) instead of being misread: there are no
-installations to migrate.
+MDS stores the owner UUID with each object, version and witness and uses it
+to filter `LIST`. The control plane assigns the UUID and the CA issues client
+certificates for it. MDS authorizes account clients using the signed account
+UUID and permissions. An administrator may assign objects to a non-nil
+account UUID before its client certificates are issued.
 
-The **account registry** holds the accounts an object can be created for. An
-object can be created for a registered account; any other account is `-ENOENT`.
-The default account is registered when the database is created.
-`ACCOUNT_CREATE` registers an id (`-EEXIST` if it is, the default account
-included, `-EINVAL` for nil), `ACCOUNT_REMOVE` removes an account that owns no
-object (`-EBUSY` while it owns one, `-EPERM` for the default account). Both are idempotent, and a retried creation of an account removed in
-between registers it again. Accounts have no names in rawstor: the control plane
-that creates them keeps its own.
+To retire an account, stop issuing credentials for its UUID and revoke its
+certificates or let them expire. Objects keep their owners until an
+administrator transfers or removes them explicitly.
 
-Removing an account removes its objects, the way removing an object removes its
-versions: `rawstor account remove`, `rawstor_location_remove_account()` and
-pyrawstor `remove_account()` list the objects the account owns a page at a time
-and remove each one (with its versions, from the MDS and from every OST), and
-only then send `ACCOUNT_REMOVE`, which itself still answers `-EBUSY` while the
-account owns an object. The default account is refused (`-EPERM`) before any
-object is touched. A failure part-way leaves the objects not yet removed and
-the account registered, and running the removal again finishes it. An object
-removed by someone else meanwhile is skipped. An object created for the account
-meanwhile can make the last step answer `-EBUSY`. The removal acts on the
-objects by their ids: an object transferred out of the account between the
-listing and its removal can still be removed by the provider admin carrying
-out that operation: the batch is not atomic with ownership transfer. Account
-clients cannot remove the account registry or transfer ownership; their object
-operations are checked against their own account and role.
-
-`--reconstruct` rebuilds the object layouts from what the OSTs hold, and the owner is part
-of a chunk's metadata, so owners come back with it; an account found as an owner is
-registered again.
+`--reconstruct` reads each live object's owner UUID from chunk metadata on
+the OSTs and restores it with the placement layout.
 
 ## Transfer
 
@@ -213,14 +184,13 @@ registered again.
 a field of every copy's own metadata record, and for an `mds://` object also a
 column of the MDS, so a transfer writes all of them:
 
-- on an `mds://` target the MDS goes first (`OBJ_TRANSFER`: `-ENOENT` for a
-  account it does not know, `-EINVAL` for the nil one), then the client records
-  the owner with every member of every chunk, witnesses included, one at a
-  time;
-- on any other target the client records it with every URI of the target
+- On an `mds://` target, the MDS updates the object and its versions first
+  (`OBJ_TRANSFER`). The client then records the owner with every member of
+  every chunk, including witnesses. An unknown object returns `-ENOENT` and
+  a nil owner returns `-EINVAL`.
+- On any other target the client records it with every URI of the target
   (`SET_OWNER`; a `file://`, `lvm://` or `zfs://` member rewrites its
-  record, an `ost://` one asks its server to), and no registry is consulted:
-  only an MDS has one.
+  record, and an `ost://` member asks its server to update it).
 
 Both commands are idempotent. `SET_OWNER` is by its nature, like the commands
 on a copy: setting the owner a copy already has changes nothing, and nothing
@@ -440,13 +410,11 @@ Keep `rawstor object transfer TARGET ACCOUNT` as the provider-admin operation.
 
 ## CLI
 
-```bash
-rawstor account create mds://10.0.0.2:7776            # prints the new account_id
-rawstor account create mds://10.0.0.2:7776 --uuid <uuid>
-rawstor account create mds://10.0.0.2:7776 --format value   # just the id
-rawstor account list   mds://10.0.0.2:7776
-rawstor account remove mds://10.0.0.2:7776 <uuid>       # with every object it owns
+Use the UUID assigned by your identity service or CA. See the certificate
+issuance example in [Authorization](configuration.md#authorization). The
+following commands assume provider admin credentials.
 
+```bash
 rawstor object create mds://<account>@10.0.0.2:7776 --size 10G ...   # owned by <account>
 rawstor object create mds://10.0.0.2:7776 ...                       # owned by the default account
 rawstor object list   mds://<account>@10.0.0.2:7776                  # what <account> owns
@@ -463,11 +431,7 @@ it names none, none is added to the target.
 ## Python
 
 ```python
-admin = rawstor.Location("mds://10.0.0.2:7776")
-account = admin.create_account()            # a random UUID, or create_account(uuid)
-admin.accounts()                           # yields the registered accounts, as strings
-admin.remove_account(account)
-
+account = "018f4e2a-2222-7000-8000-000000000001"
 mine = rawstor.Location(f"mds://{account}@10.0.0.2:7776")
 target = mine.create(size=10 << 30, width=1, chunk_size=256 << 20)
 target.account                             # the owner named by the target
@@ -479,8 +443,7 @@ rawstor.DEFAULT_ACCOUNT                    # the owner when none is named
 `Target.transfer(account)` is a transfer; it returns nothing, and the target that
 names the new owner is the old one with `<account>@` as user information.
 `Target.account` reads the address only. `ObjectMeta.account` is the owner a copy
-records. `Location.accounts()`, `create_account()` and `remove_account()` raise
-`OSError` (`ENOTSUP`) for a location that is not an `mds://` one.
+records.
 
 ## Not here
 

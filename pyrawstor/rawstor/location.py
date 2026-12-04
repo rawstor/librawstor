@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable, Iterator
-from uuid import uuid4
 
 from . import librawstor
 from .constants import OBJ_DOMAIN_DEFAULT
@@ -110,18 +109,6 @@ class Location:
     def info(self) -> librawstor.LocationInfo:
         return librawstor.location_info(self._uri)
 
-    def accounts(self) -> Iterator[str]:
-        """Yield the accounts registered in the MDS this location names, as
-        UUID strings in ascending order, a page at a time. Raises OSError
-        (ENOTSUP) for a location that is not an mds:// one: only an MDS
-        keeps an account registry (docs/accounts.md)."""
-        token = None
-        while True:
-            page, token = librawstor.account_list(self._uri, 0, token)
-            yield from page
-            if token is None:
-                break
-
     def locations(self) -> Iterator[str]:
         """Yield the location URIs of the topology of the MDS this location
         names, in ascending order of their topology ids, a page at a time.
@@ -134,21 +121,6 @@ class Location:
             yield from page
             if token is None:
                 break
-
-    def create_account(self, account: str | None = None) -> str:
-        """Register `account`, a UUID string (a random one if None), in the
-        MDS this location names, and return it. Raises OSError: EEXIST if
-        it is registered, EINVAL if it is not a UUID or is the nil one."""
-        if account is None:
-            account = str(uuid4())
-        librawstor.account_create(self._uri, account)
-        return account
-
-    def remove_account(self, account: str) -> None:
-        """Remove `account` from the MDS this location names. Raises
-        OSError: ENOENT if it is not registered, EPERM for the default
-        account (refused before anything is removed)."""
-        librawstor.account_remove(self._uri, account)
 
     def objects(self, held_by: str | None = None) -> Iterator[Target]:
         """Yield the objects of this location, a page at a time. A location

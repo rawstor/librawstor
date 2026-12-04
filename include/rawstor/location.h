@@ -191,76 +191,10 @@ int rawstor_location_info(
  * @brief The account that owns an object created without naming one, as a UUID
  *        string (docs/accounts.md).
  *
- * Every MDS registers it, and it can be neither created nor removed. A target
- * names its owner as user information and names none for this account: an
- * address without one stands for it.
+ * A target names its owner as user information. An address without user
+ * information stands for the default account.
  */
 #define RAWSTOR_DEFAULT_ACCOUNT "00000000-0000-0000-0000-000000000001"
-
-/**
- * @brief Asynchronously list a page of the accounts registered in an MDS.
- *
- * Every URI of @p location must be an `mds://` one: only an MDS keeps an
- * account registry, and any other store answers -ENOTSUP. The accounts come as
- * UUID strings in ascending order, in a list the caller releases with
- * @ref rawstor_string_list_delete. An account is named in a location by
- * optional user information (`mds://<account>@host:port`).
- *
- * Paginated like @ref rawstor_location_list: start with an empty token, and
- * pass the token returned by a call to the next one until
- * @ref rawstor_pagination_token_empty says nothing is left.
- *
- * @param queue     RawIO queue.
- * @param location  Location, comma-separated like every location.
- * @param limit     Most accounts to return; 0 means the library default.
- * @param accounts   Receives the list on success.
- * @param token     In: where to resume (empty to start). Out: where the next
- *                  page resumes, empty after the last one. Must stay valid
- *                  until @p cb runs.
- * @param cb        Completion callback; @c result is 0 or a negative errno.
- * @param data      Passed to @p cb.
- *
- * @return 0 if the operation was started, a negative errno otherwise.
- *
- * @see https://github.com/rawstor/librawstor/blob/main/docs/accounts.md
- */
-int rawstor_location_accounts(
-    RawIOQueue* queue, const char* location, unsigned int limit,
-    RawstorStringList** accounts, RawstorPaginationToken* token,
-    int (*cb)(ssize_t result, void* data), void* data
-) RAWSTOR_NOEXCEPT;
-
-/**
- * @brief Asynchronously register an account in an MDS.
- *
- * @p location must name exactly one `mds://` URI. @p account is a UUID string
- * (not the nil UUID); the MDS answers -EEXIST if it is registered already.
- * The default account is registered with every MDS.
- *
- * @return 0 if the operation was started, a negative errno otherwise.
- */
-int rawstor_location_create_account(
-    RawIOQueue* queue, const char* location, const char* account,
-    int (*cb)(ssize_t result, void* data), void* data
-) RAWSTOR_NOEXCEPT;
-
-/**
- * @brief Asynchronously remove an account from an MDS, with its objects.
- *
- * @p location must name exactly one `mds://` URI. Every object the account owns
- * is removed first, each with its versions, then the account itself: -EPERM
- * for the default account, which is refused before anything is removed, and
- * -ENOENT for an unknown account. A failure part-way leaves the objects not
- * yet removed and the account registered; repeating the call finishes the job.
- * An object created for the account while it is being removed can make the
- * last step answer -EBUSY.
- *
- * @return 0 if the operation was started, a negative errno otherwise.
- */
-int rawstor_location_remove_account(
-    RawIOQueue* queue, const char* location, const char* account,
-    int (*cb)(ssize_t result, void* data), void* data
-) RAWSTOR_NOEXCEPT;
 
 /**
  * @brief Asynchronously list the locations of an MDS topology: the places an

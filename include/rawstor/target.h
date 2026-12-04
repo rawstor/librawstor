@@ -1216,8 +1216,7 @@ int rawstor_target_create_from_target(
  *
  * @param queue     Queue used to drive the asynchronous operation.
  * @param target    The object.
- * @param account    UUID string of the new owner, not the nil UUID. An MDS
- *                  answers @c -ENOENT for an account it does not know.
+ * @param account   Non-nil UUID string of the new owner.
  * @param cb        Callback invoked on completion; @p result is zero on
  *                  success, or a negative errno.
  * @param data      Passed to @p cb.

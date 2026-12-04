@@ -825,16 +825,6 @@ static int list_topology(
     );
 }
 
-static int list_accounts(
-    RawIOQueue* queue, const char* location, const char* Py_UNUSED(arg),
-    unsigned int limit, RawstorStringList** accounts,
-    RawstorPaginationToken* token, int (*cb)(ssize_t, void*), void* data
-) {
-    return rawstor_location_accounts(
-        queue, location, limit, accounts, token, cb, data
-    );
-}
-
 // One page of strings and the token that resumes after it (None on the last
 // page), from a paginated rawstor_location_*() listing.
 static PyObject* location_page(
@@ -1449,16 +1439,6 @@ static PyObject* target_list(PyObject* args, TargetListFunction enumerate) {
     return py_list;
 }
 
-PyObject* py_rawstor_account_list(PyObject* Py_UNUSED(self), PyObject* args) {
-    const char* location;
-    unsigned int limit;
-    PyObject* py_token;
-    if (!PyArg_ParseTuple(args, "sIO", &location, &limit, &py_token)) {
-        return NULL;
-    }
-    return location_page(location, NULL, limit, py_token, list_accounts);
-}
-
 PyObject*
 py_rawstor_location_topology(PyObject* Py_UNUSED(self), PyObject* args) {
     const char* location;
@@ -1468,43 +1448,6 @@ py_rawstor_location_topology(PyObject* Py_UNUSED(self), PyObject* args) {
         return NULL;
     }
     return location_page(location, NULL, limit, py_token, list_topology);
-}
-
-static PyObject* account_mutation(
-    PyObject* args,
-    int (*mutate)(
-        RawIOQueue*, const char*, const char*, int (*)(ssize_t, void*), void*
-    )
-) {
-    const char* location;
-    const char* account;
-    if (!PyArg_ParseTuple(args, "ss", &location, &account)) {
-        return NULL;
-    }
-
-    RawstorSyncOp op;
-    int ires = rawstor_sync_op_init(&op);
-    if (ires < 0) {
-        set_os_error(-ires);
-        return NULL;
-    }
-    int sres = mutate(op.queue, location, account, rawstor_sync_op_cb, &op);
-    ssize_t res = rawstor_sync_op_wait(&op, sres);
-    rawstor_sync_op_destroy(&op);
-    if (res < 0) {
-        set_os_error((int)-res);
-        return NULL;
-    }
-
-    Py_RETURN_NONE;
-}
-
-PyObject* py_rawstor_account_create(PyObject* Py_UNUSED(self), PyObject* args) {
-    return account_mutation(args, rawstor_location_create_account);
-}
-
-PyObject* py_rawstor_account_remove(PyObject* Py_UNUSED(self), PyObject* args) {
-    return account_mutation(args, rawstor_location_remove_account);
 }
 
 PyObject* py_rawstor_target_account(PyObject* Py_UNUSED(self), PyObject* args) {

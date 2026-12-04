@@ -39,7 +39,7 @@ document's own numbering (see [Implementation stages](#implementation-stages)).
 |---|---|---|---|
 | Benchmark: TLS 1.3 / kTLS on the io_uring hot path | 0 | ✅ | [Measurements](#measurements) |
 | `HANDSHAKE`: feature bits, the first request of every connection (no protocol version) | 1 | ✅ | [Protocol](protocol.md) |
-| Owner account of an object in the protocol, chunk metadata, `LIST` and the MDS store; account registry; a default account | 1 | ✅ | [Accounts](accounts.md) |
+| Owner account of an object in the protocol, chunk metadata, `LIST` and the MDS store; a default account | 1 | ✅ | [Accounts](accounts.md) |
 | mTLS (OpenSSL) on every port: OST, MDS, witness, client side | 2 | ✅ | `librawtls`; the client library and every service speak it, and refuse to start without [TLS settings](configuration.md#tls) unless run with `--insecure` |
 | Limit on concurrent TLS handshakes per listener | 2 | ✅ | `RAWSTOR_OPTS_TLS_HANDSHAKE_LIMIT`, [Configuration](configuration.md) |
 | kTLS offload of the data path | 2 | ❌ | optional, off by default (stage 0) |
@@ -365,7 +365,6 @@ MDS commands:
 | `OBJ_CREATE`, `OBJ_RESIZE`, `OBJ_REMOVE`, `OBJ_COMMIT_VERSION`, `OBJ_REMOVE_VERSION` | `manager` | — | — | yes |
 | `ALLOCATE`, `RELEASE`, `META`, `SET_OWNER`, `SYNC_PREPARE`, `SYNC_ACCEPT` on a witness hosted by the MDS | as the same command on an OST (`SYNC_*`: `write`), by certificate | — | — | as on an OST |
 | `LOCATION_INFO`, `LIST_LOCATIONS` | — | — | — | yes |
-| `LIST_ACCOUNTS`, `ACCOUNT_CREATE`, `ACCOUNT_REMOVE` | — | — | — | yes |
 | `OBJ_TRANSFER` (changes the owner of an object) | — | — | — | yes |
 | `OST_REGISTER` (enters the OST in the topology) | — | yes: its own id only | — | — |
 
@@ -396,9 +395,7 @@ Rules that apply to every row:
 - The type of a principal comes from the SPIFFE identity; account roles and masks come
   from the signed policy. `LIST` on an OST filters account clients to their
   own readable objects. Only providers may inspect location-wide statistics.
-- Accounts own objects and nothing else: only an `admin` changes the owner of
-  an object or touches the registry, so an account cannot give an object away
-  or create an account.
+- Changing an object's owner requires an `admin` certificate.
 
 Initial allocation has a known unresolved namespace gap: an account-wide client
 certificate does not prove global ownership of a UUID when the requested OST
@@ -409,32 +406,22 @@ separate from intentional direct OST access and resource quotas.
 
 ## Accounts
 
-An account is the unit of isolation, ownership and (later) quota. MDS stores the
-account registry and each object's owner. The control plane creates accounts
-through the provider admin API and requests client certificates with a role
-and object restrictions from the CA. No principal registry is needed in MDS.
-An external identity service can issue the same certificate policy without
-adding an online authorization dependency to either storage service.
+An account is the unit of isolation, ownership and (later) quota. The control
+plane assigns account UUIDs and the CA issues certificates with signed account
+identities and permissions. MDS and OST authorize requests locally using those
+certificates and the stored object owner UUIDs.
 
-Stage 1 is in place ([Accounts](accounts.md), [Protocol](protocol.md)):
+- The owner UUID is recorded in MDS and in the on-disk metadata of each
+  chunk. `META` and `LIST` also report it. The default account has a fixed
+  UUID. Each object has a globally unique ID.
+- An administrator changes the owner through `OBJ_TRANSFER` and `SET_OWNER`.
+- `LIST` limits an account client to its own account. An administrator may
+  name an account in the location to filter the listing or omit it to list
+  all objects.
+- `--reconstruct` uses the MDS certificate to scan `LIST` and `META` on the
+  OSTs and restore live object layouts with their owner UUIDs.
 
-- an object has one owner account (128 bit UUID, `default` is a fixed one that
-  every MDS registers), recorded in the MDS store, in the on-disk metadata of
-  every chunk, in `META` and in the rows of `LIST`. An object id is unique on
-  its own: the account is not part of an address, a path or a key;
-- the MDS keeps the account registry (`LIST_ACCOUNTS`, `ACCOUNT_CREATE`,
-  `ACCOUNT_REMOVE`), and an object changes owner by `OBJ_TRANSFER` and
-  `SET_OWNER`;
-- the first request of every connection is `HANDSHAKE`, which negotiates
-  feature bits so a mixed cluster can be upgraded; there is no protocol
-  version;
-- `LIST` takes the account to filter by (nil = every object), named by the
-  location the caller uses. Stage 3 takes the account from the caller's
-  certificate instead: an `admin` may name an account or ask for all, and
-  an account principal gets only its own;
-- `--reconstruct` is a provider operation: it runs as `mds`, scans `LIST` and
-  `META` of every OST and rebuilds the objects of all accounts at once,
-  restoring their owners and registering the accounts.
+See [Accounts](accounts.md) and [Protocol](protocol.md).
 
 Quotas, rate limits and noisy-neighbour control are a separate task.
 
@@ -767,8 +754,8 @@ require re-doing earlier ones.
    see [Measurements](#measurements); the minimum kernel is not established,
    only 7.0 was tested.
 1. **Protocol groundwork.** Feature bits in `HANDSHAKE`; the owner account in
-   protocol, MDS store, chunk metadata and `LIST`, with a registry and a
-   default account (done); `crypto_params` reserved in the object record.
+   protocol, MDS store, chunk metadata and `LIST`, with a default account
+   (done); `crypto_params` reserved in the object record.
 2. **Transport (done).** An OpenSSL layer under `rawio` (client and server
    side), mTLS, identity extraction from the SAN, reload on `SIGHUP`,
    `--insecure`. The TLS settings are environment entries, like every other
