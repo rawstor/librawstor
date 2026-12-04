@@ -120,6 +120,40 @@ TEST(URITest, empty_path) {
     EXPECT_EQ(uri.path().filename(), "");
 }
 
+TEST(URITest, ipv6_authority) {
+    const rawstd::URI uri("ost://user:secret@[2001:db8::1]:7777/obj");
+    EXPECT_EQ(uri.hostname(), "2001:db8::1");
+    EXPECT_EQ(uri.port(), 7777u);
+    EXPECT_EQ(uri.host(), "[2001:db8::1]:7777");
+    EXPECT_EQ(uri.str(), "ost://user@[2001:db8::1]:7777/obj");
+    EXPECT_EQ(uri.parent().host(), "[2001:db8::1]:7777");
+
+    const rawstd::URI mds("mds://[::1]");
+    EXPECT_EQ(mds.hostname(), "::1");
+    EXPECT_EQ(mds.port(), 0u);
+    EXPECT_EQ(mds.host(), "[::1]");
+}
+
+TEST(URITest, ipv6_bind_address) {
+    std::string hostname;
+    unsigned int port;
+    ASSERT_TRUE(
+        rawstd::parse_bind_address("[::1]:8888", 7777, &hostname, &port)
+    );
+    EXPECT_EQ(hostname, "::1");
+    EXPECT_EQ(port, 8888u);
+    ASSERT_TRUE(rawstd::parse_bind_address("[::]", 7777, &hostname, &port));
+    EXPECT_EQ(hostname, "::");
+    EXPECT_EQ(port, 7777u);
+
+    for (const char* address :
+         {"[::1", "[::1]extra", "[::1]:", "[::1]:65536"}) {
+        EXPECT_FALSE(
+            rawstd::parse_bind_address(address, 7777, &hostname, &port)
+        ) << address;
+    }
+}
+
 TEST(URITest, canonical_leaves_a_trailing_slash_out) {
     EXPECT_EQ(
         rawstd::URI("ost://127.0.0.1:7777/").canonical(),

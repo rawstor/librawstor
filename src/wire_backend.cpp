@@ -555,10 +555,10 @@ namespace {
 // Connects a new non-blocking socket to `servaddr`; closes it again and
 // throws when the connection cannot be established.
 rawstd::Task<int>
-connect_socket(rawio::Queue& queue, const sockaddr_in& servaddr) {
+connect_socket(rawio::Queue& queue, const RawstdSocketAddress& servaddr) {
     int res;
 
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd = socket(servaddr.addr.ss_family, SOCK_STREAM, 0);
     if (fd == -1) {
         RAWSTD_THROW_ERRNO();
     }
@@ -594,7 +594,9 @@ connect_socket(rawio::Queue& queue, const sockaddr_in& servaddr) {
             }
         }
 
-        co_await queue.connect(fd, (sockaddr*)&servaddr, sizeof(servaddr));
+        co_await queue.connect(
+            fd, reinterpret_cast<const sockaddr*>(&servaddr.addr), servaddr.len
+        );
     } catch (...) {
         // co_await is not permitted inside a catch handler -- stash the
         // exception and rethrow it once out of the handler, below, after
@@ -633,9 +635,17 @@ rawstd::Task<void> Backend::_wire_connect() {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
 
-    sockaddr_in servaddrs[8];
+    std::string hostname = location().hostname();
+    const size_t zone = hostname.find('%');
+    if (zone != hostname.npos && hostname.find(':') < zone &&
+        hostname.compare(zone, 3, "%25") == 0) {
+        // getaddrinfo() expects the literal '%' before the IPv6 scope ID.
+        hostname.erase(zone + 1, 2);
+    }
+
+    RawstdSocketAddress servaddrs[RAWSTD_SOCKET_MAX_ADDRESSES];
     int count = rawstd_socket_resolve(
-        location().hostname().c_str(), location_port(location()), servaddrs,
+        hostname.c_str(), location_port(location()), servaddrs,
         sizeof(servaddrs) / sizeof(servaddrs[0])
     );
     if (count < 0) {
