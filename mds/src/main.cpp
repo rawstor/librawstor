@@ -112,10 +112,10 @@ void usage() {
         << std::endl
         << std::endl
         << "required arguments:" << std::endl
-        << "  -b, --bind ADDR       Bind address in the format <ip>[:<port>]"
+        << "  -b, --bind ADDR       Bind address as host[:port] or "
+           "[IPv6][:port]"
         << std::endl
-        << "                        (the port defaults to " << DEFAULT_PORT
-        << ")." << std::endl
+        << "                        Default port: " << DEFAULT_PORT << std::endl
         << "  -d, --db URI          Database connection string, created if"
         << std::endl
         << "                        missing: sqlite:///path/to/file"
@@ -463,8 +463,8 @@ void mds(
 
     ScopedFd listen_fd(rawstor::mdsserver::Server::bind_listen(addr, port));
     rawstd_info(
-        "Waiting for connections on %s:%u with %u worker(s)\n", addr.c_str(),
-        port, workers
+        "Waiting for connections on %s port %u with %u worker(s)\n",
+        addr.c_str(), port, workers
     );
 
     std::vector<rawstd::Pipe> wake_pipes;
@@ -562,27 +562,6 @@ void mds(
 
 void version() {
     std::cout << "Rawstor MDS server " << PACKAGE_VERSION << std::endl;
-}
-
-void parse_addr(
-    const std::string& addr, std::string* name, unsigned int* port
-) {
-    size_t colon_delim = addr.find(":");
-    if (colon_delim != addr.npos) {
-        *name = addr.substr(0, colon_delim);
-        colon_delim += 1;
-        std::istringstream iss(addr.substr(colon_delim));
-        if (iss.peek() < '0' || iss.peek() > '9') {
-            *port = 0;
-        } else {
-            if (!(iss >> *port) || !iss.eof() || *port > 65535) {
-                *port = 0;
-            }
-        }
-    } else {
-        *name = addr;
-        *port = DEFAULT_PORT;
-    }
 }
 
 } // namespace
@@ -736,10 +715,9 @@ int main(int argc, char** argv) {
 
     std::string name;
     unsigned int port;
-    parse_addr(bind_arg, &name, &port);
-    if (port == 0) {
-        std::cerr << "Invalid bind address: port is missing or invalid in \""
-                  << bind_arg << "\"" << std::endl;
+    if (!rawstd::parse_bind_address(bind_arg, DEFAULT_PORT, &name, &port)) {
+        std::cerr << "Invalid bind address: \"" << bind_arg << "\""
+                  << std::endl;
         return EX_USAGE;
     }
 

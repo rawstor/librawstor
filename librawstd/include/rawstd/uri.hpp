@@ -2,9 +2,15 @@
 #define RAWSTD_URI_HPP
 
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace rawstd {
+
+bool parse_bind_address(
+    std::string_view address, unsigned int default_port, std::string* hostname,
+    unsigned int* port
+);
 
 class URIPath {
 private:

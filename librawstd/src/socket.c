@@ -10,6 +10,7 @@
 
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <unistd.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -17,17 +18,18 @@
 #include <string.h>
 
 int rawstd_socket_resolve(
-    const char* host, unsigned int port, struct sockaddr_in* addrs,
+    const char* host, unsigned int port, struct RawstdSocketAddress* addrs,
     size_t capacity
 ) {
     struct addrinfo hints = {
-        .ai_family = AF_INET,
+        .ai_family = AF_UNSPEC,
         .ai_socktype = SOCK_STREAM,
+        .ai_flags = AI_NUMERICSERV,
     };
     struct addrinfo* res = NULL;
 
     char service[8];
-    if (port > 65535) {
+    if (host == NULL || *host == '\0' || port > 65535) {
         return -EINVAL;
     }
     snprintf(service, sizeof(service), "%u", port);
@@ -55,10 +57,12 @@ int rawstd_socket_resolve(
     size_t n = 0;
     for (struct addrinfo* ai = res; ai != NULL && n < capacity;
          ai = ai->ai_next) {
-        if (ai->ai_addrlen != sizeof(*addrs)) {
+        if ((ai->ai_family != AF_INET && ai->ai_family != AF_INET6) ||
+            ai->ai_addrlen > sizeof(addrs[n].addr)) {
             continue;
         }
-        memcpy(&addrs[n], ai->ai_addr, sizeof(*addrs));
+        memcpy(&addrs[n].addr, ai->ai_addr, ai->ai_addrlen);
+        addrs[n].len = ai->ai_addrlen;
         ++n;
     }
     freeaddrinfo(res);
@@ -68,6 +72,56 @@ int rawstd_socket_resolve(
     }
 
     return (int)n;
+}
+
+static int socket_listen(const struct RawstdSocketAddress* addr) {
+    int fd = socket(addr->addr.ss_family, SOCK_STREAM, 0);
+    if (fd == -1) {
+        return -errno;
+    }
+
+    int res = rawstd_socket_set_cloexec(fd);
+    if (res == 0) {
+        res = rawstd_socket_set_reuse(fd);
+    }
+    if (res == 0 &&
+        bind(fd, (const struct sockaddr*)&addr->addr, addr->len) == -1) {
+        res = -errno;
+    }
+    if (res == 0 && listen(fd, SOMAXCONN) == -1) {
+        res = -errno;
+    }
+    if (res < 0) {
+        close(fd);
+        return res;
+    }
+    return fd;
+}
+
+int rawstd_socket_listen(const char* host, unsigned int port) {
+    struct RawstdSocketAddress addrs[8];
+    int count = rawstd_socket_resolve(
+        host, port, addrs, sizeof(addrs) / sizeof(addrs[0])
+    );
+    if (count < 0) {
+        return count;
+    }
+
+    // Keep an IPv4 listener for names that resolve to both address families
+    // when an IPv4 address can be bound.
+    const int families[] = {AF_INET, AF_INET6};
+    int res = -EADDRNOTAVAIL;
+    for (size_t i = 0; i < sizeof(families) / sizeof(families[0]); ++i) {
+        for (int j = 0; j < count; ++j) {
+            if (addrs[j].addr.ss_family == families[i]) {
+                res = socket_listen(&addrs[j]);
+                if (res >= 0) {
+                    return res;
+                }
+            }
+        }
+    }
+    return res;
 }
 
 static int socket_add_flag(int fd, int flag) {

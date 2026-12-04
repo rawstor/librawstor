@@ -166,6 +166,7 @@ Currently, five URI schemes are supported:
 ### Single backend examples
 
 - `ost://<host>:<port>` – an OST server at the given host and port.
+- `ost://[2001:db8::1]:7777` and `mds://[2001:db8::2]:7776` – remote servers with bracketed IPv6 addresses.
 - `file://<path_to_folder>` – a folder on the local filesystem.
 
 ### Account
