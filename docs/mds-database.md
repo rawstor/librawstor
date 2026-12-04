@@ -21,7 +21,7 @@ and version UUID.
 
 ```mermaid
 classDiagram
-    direction TB
+    direction LR
     objects "1" *-- "*" slots : object_id, cascade
     objects "0..1" -- "*" objects : origin_id, restrict
     slots "*" ..> "1" osts : ost_id
@@ -74,7 +74,7 @@ reconstructs the placement index.
 
 ```mermaid
 classDiagram
-    direction TB
+    direction LR
     class witnesses {
       object_id PK
       chunk_offset PK
@@ -91,7 +91,7 @@ the object or version has been deleted.
 
 ```mermaid
 classDiagram
-    direction TB
+    direction LR
     applied_mutations "1" *-- "0..1" removed_owners : idempotency_key, cascade
     class applied_mutations {
       idempotency_key PK
