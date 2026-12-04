@@ -1138,12 +1138,9 @@ witness tables being the reason `synchronous=FULL` is non-negotiable.
 ```
 rebuild the layout:
   wait a lease (three heartbeat intervals) for the OSTs to register
-  for each OST registered: LIST -> physical ids, then per id: META -> chunk_meta
-  drop member_role = WITNESS records (metadata-only, not slots)
-  group by (id, version): nil version -> live chunk_layout,
-                                 version = version_id -> version view
-  within each group: order by logical_index
-  -> reassembled layouts (+ version views)
+  for each registered OST: LIST -> live objects, then META for each chunk
+  keep DATA records and group them by object ID and byte offset
+  restore each object's owner UUID and placement slots from the chunk metadata
 ```
 
 ```mermaid
@@ -1151,15 +1148,11 @@ flowchart TB
     T[/"OSTs registered within a lease"/] --> Scan
     subgraph Scan ["for each OST"]
         direction LR
-        L["LIST: physical ids"] --> Me["META per id: chunk_meta"]
+        L["LIST live objects"] --> Me["META for each chunk"]
     end
-    Scan --> W{"member_role<br/>= WITNESS?"}
-    W -- yes --> Drop["dropped: metadata only, not a slot"]
-    W -- no --> G["group by (id, version)"]
-    G -- "nil version" --> Live["live chunk_layout<br/>ordered by logical_index"]
-    G -- "version_id" --> Version["version view"]
-    Live --> DB[("rebuilt MDS index")]
-    Version --> DB
+    Scan --> D{"DATA member?"}
+    D -- yes --> G["Group by object ID and byte offset"]
+    G --> DB[("MDS layouts and owner UUIDs")]
 ```
 
 No dedicated batch scan opcode: this is the same `LIST` + per-object `META`
@@ -1210,6 +1203,8 @@ See [Reconstructing after loss of the MDS database](migration.md#reconstructing-
   owns the redundancy question). A chunk with **no** surviving copy fails
   the whole reconstruct loudly — the MDS must not pretend the object is
   whole, and it cannot invent data.
+- The MDS restores each live object's owner UUID from the surviving chunk
+  metadata and rejects conflicting owners.
 - Every chunk is exactly `chunk_size` (an object's size is always a
   multiple of it, checked at create and resize), so the reconstructed
   `logical_size` is simply the chunk count times `chunk_size` — a copy's

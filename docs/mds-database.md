@@ -21,14 +21,10 @@ and version UUID.
 
 ```mermaid
 classDiagram
-    direction TB
-    objects "*" ..> "0..1" accounts : account_id
+    direction LR
     objects "1" *-- "*" slots : object_id, cascade
     objects "0..1" -- "*" objects : origin_id, restrict
     slots "*" ..> "1" osts : ost_id
-    class accounts {
-      id PK
-    }
     class objects {
       id PK
       origin_id
@@ -78,16 +74,12 @@ reconstructs the placement index.
 
 ```mermaid
 classDiagram
-    direction TB
-    witnesses "*" ..> "0..1" accounts : account_id
+    direction LR
     class witnesses {
       object_id PK
       chunk_offset PK
       account_id
       record
-    }
-    class accounts {
-      id PK
     }
 ```
 
@@ -99,12 +91,8 @@ the object or version has been deleted.
 
 ```mermaid
 classDiagram
-    direction TB
-    removed_owners "*" ..> "0..1" accounts : account_id
+    direction LR
     applied_mutations "1" *-- "0..1" removed_owners : idempotency_key, cascade
-    class accounts {
-      id PK
-    }
     class applied_mutations {
       idempotency_key PK
       type
@@ -119,7 +107,8 @@ classDiagram
     }
 ```
 
-A nil account UUID represents an unowned record where applicable.
+The `account_id` columns store owner UUIDs issued through the PKI. A nil UUID
+represents an unowned record where applicable.
 `applied_mutations.result` holds the encoded result of the operation.
 When recording a new result, MDS uses `created_at` to remove replay
 records older than 24 hours.

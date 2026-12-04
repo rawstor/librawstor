@@ -48,15 +48,6 @@ public:
         RawstorPaginationToken& token, const std::string& held_by = {}
     ) const;
 
-    // One page of the accounts registered in the MDS this location names
-    // (docs/accounts.md), ascending; ENOTSUP for a store without a registry.
-    // `token` resumes the listing like list()'s: empty to start, and empty
-    // again on return once nothing is left.
-    rawstd::Task<void> accounts(
-        rawio::Queue& queue, unsigned int limit,
-        std::vector<RawstdUUID>& accounts, RawstorPaginationToken& token
-    ) const;
-
     // One page of the location URIs of the topology of the MDS this location
     // names (exactly one mds:// URI; ENOTSUP otherwise), in ascending order of
     // their topology ids. `token` resumes the listing like list()'s: empty to
@@ -65,13 +56,6 @@ public:
         rawio::Queue& queue, unsigned int limit,
         std::vector<std::string>& locations, RawstorPaginationToken& token
     ) const;
-
-    // Registers / removes `account` in the MDS this location names (exactly
-    // one mds:// URI; ENOTSUP otherwise).
-    rawstd::Task<void>
-    create_account(rawio::Queue& queue, const RawstdUUID& account) const;
-    rawstd::Task<void>
-    remove_account(rawio::Queue& queue, const RawstdUUID& account) const;
 
     // Creates a new object at this location under a fresh UUID v7 and
     // returns the Target addressing it.

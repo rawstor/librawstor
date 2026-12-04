@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.8] - Unreleased
+
+### Removed
+
+- PKI handles account provisioning, replacing the MDS account registry and its CLI, C and Python APIs.
+
+### Fixed
+
+- CLI help and usage errors are reported before TLS initialization.
+
 ## [0.3.7] - 2026-11-27
 
 ### Added

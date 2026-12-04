@@ -173,9 +173,10 @@ Currently, five URI schemes are supported:
 A location may name an **account** as user information: `ost://<account>@host:port`,
 `file://<account>@/path`; it is optional. An object has one account, its owner, and
 an object id is unique on its own, so the account is not part of an address. A
-location with an account creates objects for it and lists the objects it owns; one
-without creates them for the default account and lists every object. See
-[Accounts](accounts.md).
+location with an account selects that owner for creation and listing. With
+no account in the location, a TLS account client uses its certificate account.
+An administrator or insecure client creates objects for the default account
+and lists all objects. See [Accounts](accounts.md).
 
 ### Multiple backends (comma‑separated)
 

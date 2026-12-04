@@ -1799,24 +1799,6 @@ TEST(OstClientTest, an_object_id_is_unique_across_accounts) {
     expect_response(queue, client, RAWSTOR_CMD_ALLOCATE, -EEXIST);
 }
 
-// The account registry is the MDS's: an OST has none.
-TEST(OstClientTest, an_ost_has_no_account_registry) {
-    rawstor::ostserver::tests::TmpDir dir;
-    int listen_fd = rawstor::ostserver::Server::bind_listen("127.0.0.1", 0);
-    rawstor::ostserver::Server server(256, listen_fd, dir.uri().c_str());
-
-    rawstor::ostserver::tests::Queue queue;
-    auto [raw_client, client_fd] = connect_client(server, queue);
-    ClientCleanup server_client(std::move(raw_client), queue);
-    rawstor::ostserver::tests::Client client(client_fd);
-
-    client.send_list_accounts();
-    ASSERT_TRUE(pump_until(queue, [&] {
-        return client.bytes_available() >= sizeof(RawstorFrameResponse);
-    }));
-    EXPECT_EQ(client.recv_response().body.res, -ENOSYS);
-}
-
 // The topology is the MDS's: an OST has none.
 TEST(OstClientTest, an_ost_has_no_topology) {
     rawstor::ostserver::tests::TmpDir dir;

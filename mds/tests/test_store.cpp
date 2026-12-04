@@ -78,19 +78,6 @@ PlacementPolicy make_policy(unsigned width) {
     return PlacementPolicy{width, Level::OST, 1, 0};
 }
 
-// Every account of the registry, read a page at a time.
-std::vector<RawstdUUID>
-all_accounts(ObjectStore& store, unsigned int limit = 2) {
-    std::vector<RawstdUUID> ret;
-    RawstdUUID token{};
-    do {
-        std::vector<RawstdUUID> page = store.list_accounts(token, limit);
-        EXPECT_LE(page.size(), limit);
-        ret.insert(ret.end(), page.begin(), page.end());
-    } while (!rawstd_uuid_is_nil(&token));
-    return ret;
-}
-
 // What `ost` sends when it registers, with `info` as its sample if given.
 rawstor::OstRegistration registration_of(
     const TopologyOST& ost, const RawstorLocationInfo* info = nullptr,
@@ -1656,7 +1643,6 @@ TEST_F(
 TEST_F(ObjectStoreTest, an_object_is_owned_by_the_account_that_created_it) {
     ObjectStore& store = make_store();
     RawstdUUID acme = make_id();
-    store.create_account(RawstdUUID{}, acme);
     RawstdUUID owned = make_id();
     RawstdUUID unowned = make_id();
 
@@ -1687,8 +1673,6 @@ TEST_F(ObjectStoreTest, listing_shows_the_objects_a_account_owns) {
     ObjectStore& store = make_store();
     RawstdUUID acme = make_id();
     RawstdUUID other = make_id();
-    store.create_account(RawstdUUID{}, acme);
-    store.create_account(RawstdUUID{}, other);
     RawstdUUID in_acme = make_id();
     RawstdUUID in_other = make_id();
     RawstdUUID in_none = make_id();
@@ -1727,59 +1711,10 @@ TEST_F(ObjectStoreTest, listing_shows_the_objects_a_account_owns) {
     EXPECT_TRUE(store.list_chunks(make_id(), token, 0).empty());
 }
 
-TEST_F(ObjectStoreTest, an_owner_is_a_registered_account) {
-    ObjectStore& store = make_store();
-    RawstdUUID acme = make_id();
-
-    EXPECT_EQ(
-        errno_of([&] {
-            store.create(
-                acme, RawstdUUID{}, make_id(), chunk_size, chunk_size,
-                make_policy(1)
-            );
-        }),
-        ENOENT
-    );
-
-    store.create_account(RawstdUUID{}, acme);
-    store.create(
-        acme, RawstdUUID{}, make_id(), chunk_size, chunk_size, make_policy(1)
-    );
-}
-
-// A page ends where the next one starts: every account once, in order, and no
-// token after the last page; limit 0 is everything.
-TEST_F(ObjectStoreTest, accounts_are_listed_a_page_at_a_time) {
-    ObjectStore& store = make_store();
-    for (int i = 0; i < 4; ++i) {
-        store.create_account(RawstdUUID{}, make_id());
-    }
-
-    std::vector<RawstdUUID> paged = all_accounts(store, 2);
-    ASSERT_EQ(paged.size(), 5u);
-    for (size_t i = 1; i < paged.size(); ++i) {
-        EXPECT_LT(rawstd_uuid_cmp(&paged[i - 1], &paged[i]), 0);
-    }
-
-    RawstdUUID token{};
-    std::vector<RawstdUUID> page = store.list_accounts(token, 0);
-    EXPECT_EQ(page.size(), 5u);
-    EXPECT_TRUE(rawstd_uuid_is_nil(&token));
-
-    token = {};
-    page = store.list_accounts(token, 2);
-    EXPECT_EQ(page.size(), 2u);
-    EXPECT_EQ(rawstd_uuid_cmp(&token, &page.back()), 0);
-}
-
-// A transfer moves the object between accounts: listings follow it, the old
-// owner can then be removed, and the new one must be registered.
 TEST_F(ObjectStoreTest, an_object_is_transferred_to_another_account) {
     ObjectStore& store = make_store();
     RawstdUUID acme = make_id();
     RawstdUUID other = make_id();
-    store.create_account(RawstdUUID{}, acme);
-    store.create_account(RawstdUUID{}, other);
     RawstdUUID id = make_id();
     store.create(
         acme, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
@@ -1790,14 +1725,8 @@ TEST_F(ObjectStoreTest, an_object_is_transferred_to_another_account) {
         EINVAL
     );
     EXPECT_EQ(
-        errno_of([&] { store.transfer(RawstdUUID{}, id, make_id()); }), ENOENT
-    );
-    EXPECT_EQ(
         errno_of([&] { store.transfer(RawstdUUID{}, make_id(), other); }),
         ENOENT
-    );
-    EXPECT_EQ(
-        errno_of([&] { store.remove_account(RawstdUUID{}, acme); }), EBUSY
     );
 
     auto ost = store.open(id, {}).chunks[0][0].ost_id;
@@ -1812,7 +1741,6 @@ TEST_F(ObjectStoreTest, an_object_is_transferred_to_another_account) {
     EXPECT_EQ(store.list_chunks(other, token, 0).size(), 1u);
     token = {};
     EXPECT_TRUE(store.list_chunks(acme, token, 0).empty());
-    store.remove_account(RawstdUUID{}, acme);
 }
 
 // A transfer resent after a lost reply is answered, not applied again: it
@@ -1821,8 +1749,6 @@ TEST_F(ObjectStoreTest, a_replayed_transfer_does_not_undo_a_later_one) {
     ObjectStore& store = make_store();
     RawstdUUID first = make_id();
     RawstdUUID second = make_id();
-    store.create_account(RawstdUUID{}, first);
-    store.create_account(RawstdUUID{}, second);
     RawstdUUID id = make_id();
     store.create(
         first, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
@@ -1854,8 +1780,6 @@ TEST_F(ObjectStoreTest, resize_reports_the_owner) {
     ObjectStore& store = make_store();
     RawstdUUID acme = make_id();
     RawstdUUID other = make_id();
-    store.create_account(RawstdUUID{}, acme);
-    store.create_account(RawstdUUID{}, other);
     RawstdUUID id = make_id();
     store.create(
         acme, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
@@ -1878,72 +1802,6 @@ TEST_F(ObjectStoreTest, resize_reports_the_owner) {
     EXPECT_EQ(rawstd_uuid_cmp(&again.account, &acme), 0);
 }
 
-TEST_F(ObjectStoreTest, accounts_are_created_and_removed) {
-    ObjectStore& store = make_store();
-    RawstdUUID acme = make_id();
-
-    // The default account is registered with every store, and stays.
-    ASSERT_EQ(all_accounts(store).size(), 1u);
-    RawstdUUID default_account = all_accounts(store).front();
-    EXPECT_EQ(
-        errno_of([&] { store.create_account(RawstdUUID{}, default_account); }),
-        EEXIST
-    );
-    EXPECT_EQ(
-        errno_of([&] { store.remove_account(RawstdUUID{}, default_account); }),
-        EPERM
-    );
-    EXPECT_EQ(
-        errno_of([&] { store.create_account(RawstdUUID{}, RawstdUUID{}); }),
-        EINVAL
-    );
-
-    store.create_account(RawstdUUID{}, acme);
-    EXPECT_EQ(all_accounts(store).size(), 2u);
-    EXPECT_EQ(
-        errno_of([&] { store.create_account(RawstdUUID{}, acme); }), EEXIST
-    );
-
-    // An account that owns an object is not removed; one that owns none is.
-    RawstdUUID id = make_id();
-    store.create(
-        acme, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
-    );
-    EXPECT_EQ(
-        errno_of([&] { store.remove_account(RawstdUUID{}, acme); }), EBUSY
-    );
-    store.remove(RawstdUUID{}, id);
-    store.remove_account(RawstdUUID{}, acme);
-    EXPECT_EQ(all_accounts(store).size(), 1u);
-    EXPECT_EQ(
-        errno_of([&] { store.remove_account(RawstdUUID{}, acme); }), ENOENT
-    );
-}
-
-// A retried ACCOUNT_CREATE answers from its record, but an account removed
-// since is registered again instead of being reported created and left missing.
-TEST_F(
-    ObjectStoreTest, a_replayed_account_creation_restores_a_removed_account
-) {
-    ObjectStore& store = make_store();
-    RawstdUUID acme = make_id();
-    RawstdUUID key = make_id();
-
-    store.create_account(key, acme);
-    store.remove_account(RawstdUUID{}, acme);
-    EXPECT_EQ(all_accounts(store).size(), 1u);
-
-    store.create_account(key, acme);
-    EXPECT_EQ(all_accounts(store).size(), 2u);
-    store.create(
-        acme, RawstdUUID{}, make_id(), chunk_size, chunk_size, make_policy(1)
-    );
-
-    // Replayed again while it exists: still just the one account.
-    store.create_account(key, acme);
-    EXPECT_EQ(all_accounts(store).size(), 2u);
-}
-
 // The owner is part of the chunk's own metadata, so a rebuilt layout has it.
 TEST_F(ObjectStoreTest, reconstruct_restores_the_owner) {
     ObjectStore& store = make_store();
@@ -1956,15 +1814,12 @@ TEST_F(ObjectStoreTest, reconstruct_restores_the_owner) {
     std::vector<ScanRecord> records{ScanRecord{ost_id, id, 0, meta}};
     store.reconstruct(records);
 
-    // The account is registered again, and owns the object.
-    ASSERT_EQ(all_accounts(store).size(), 2u);
+    // Listing the recovered object uses the owner in chunk metadata.
     RawstdUUID token{};
     auto entries = store.list_chunks(acme, token, 0);
     ASSERT_EQ(entries.size(), 1u);
     EXPECT_EQ(rawstd_uuid_cmp(&entries[0].id, &id), 0);
-    EXPECT_EQ(
-        errno_of([&] { store.remove_account(RawstdUUID{}, acme); }), EBUSY
-    );
+    EXPECT_EQ(rawstd_uuid_cmp(&entries[0].account, &acme), 0);
 }
 
 TEST_F(
@@ -1973,8 +1828,6 @@ TEST_F(
 ) {
     ObjectStore& store = make_store();
     RawstdUUID account = make_id(), other = make_id(), object = make_id();
-    store.create_account(make_id(), account);
-    store.create_account(make_id(), other);
     store.create(
         account, make_id(), object, chunk_size, chunk_size, make_policy(1)
     );
@@ -2003,8 +1856,8 @@ TEST_F(
     error(ENOENT, [&] {
         store.authorize(&peer, RAWSTOR_CMD_OBJ_CREATE, {}, other);
     });
-    error(EACCES, [&] { store.authorize(&peer, RAWSTOR_CMD_ACCOUNT_CREATE); });
     peer.permissions({RAWSTOR_ROLE_MANAGER, {}});
+    error(EACCES, [&] { store.authorize(&peer, RAWSTOR_CMD_OBJ_TRANSFER); });
     EXPECT_EQ(
         store.authorize(&peer, RAWSTOR_CMD_OBJ_REMOVE, object).permissions,
         RAWSTOR_PERM_ALL
@@ -2046,7 +1899,6 @@ TEST_F(
 ) {
     ObjectStore& store = make_store();
     RawstdUUID account = make_id(), object = make_id(), mutation = make_id();
-    store.create_account(make_id(), account);
     RawstdUUIDString text;
     rawstd_uuid_to_string(&account, &text);
     std::string identity = std::string("spiffe://cluster.example/account/") +
@@ -2132,7 +1984,6 @@ TEST_F(
 ) {
     ObjectStore& store = make_store();
     RawstdUUID account = make_id(), object = make_id(), other = make_id();
-    store.create_account(make_id(), account);
     for (const auto& id : {object, other}) {
         store.create(
             account, make_id(), id, chunk_size, chunk_size, make_policy(1)
@@ -2221,7 +2072,6 @@ TEST_F(ObjectStoreTest, only_an_admin_lists_the_locations) {
     EXPECT_NO_THROW(store.authorize(&admin, RAWSTOR_CMD_LIST_LOCATIONS));
 
     RawstdUUID account = make_id();
-    store.create_account(make_id(), account);
     RawstdUUIDString account_text;
     rawstd_uuid_to_string(&account, &account_text);
     rawtls::SpiffeId client(
