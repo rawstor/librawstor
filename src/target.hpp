@@ -348,9 +348,8 @@ public:
     rawstd::Task<void> resize(rawio::Queue& queue, uint64_t new_size) const;
 
     // Makes `account` the owner of the object (docs/accounts.md): of every
-    // member's own record, and, for an mds:// target, of the MDS's too (which
-    // answers ENOENT for an account it does not know). EINVAL for the nil
-    // account. Repeating it after a failure finishes the job.
+    // member's own record and the MDS layout for an mds:// target. EINVAL for
+    // the nil account. Repeating it after a failure finishes the job.
     rawstd::Task<void>
     transfer(rawio::Queue& queue, const RawstdUUID& account) const;
 };

@@ -148,15 +148,6 @@ public:
         uint64_t offset, const RawstdUUID& owner
     ) = 0;
 
-    // One page of the accounts registered in an MDS, ascending, strictly
-    // after `token` (nil = from the start). `token` comes back as the last
-    // account of the page while more follow, nil on the last page. A `limit`
-    // of 0 is the server's own cap. ENOTSUP elsewhere: only an MDS keeps a
-    // registry.
-    virtual rawstd::Task<void> list_accounts(
-        unsigned int limit, std::vector<RawstdUUID>& accounts, RawstdUUID& token
-    );
-
     // One page of the location URIs of the MDS's topology, in ascending order
     // of the topology ids of its entries, strictly after `token` (nil = from
     // the start). `token` comes back as the last id of the page while more
@@ -171,15 +162,6 @@ public:
     // (OST_REGISTER, docs/mds.md "OST registration"); ENOTSUP elsewhere.
     virtual rawstd::Task<OstRegistered>
     register_ost(const OstRegistration& registration);
-
-    // Registers / removes an account (docs/accounts.md); only an MDS keeps a
-    // account registry, so the default is ENOTSUP.
-    virtual rawstd::Task<void> create_account(
-        const RawstdUUID& idempotency_key, const RawstdUUID& account
-    );
-    virtual rawstd::Task<void> remove_account(
-        const RawstdUUID& idempotency_key, const RawstdUUID& account
-    );
 
     // Creates one data or metadata-only witness member. member_role is
     // placement identity, distinct from the chunk-wide specification. `owner`

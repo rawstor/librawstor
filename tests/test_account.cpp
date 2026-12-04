@@ -532,18 +532,3 @@ TEST(AccountTest, a_transfer_needs_a_account) {
         -EINVAL
     );
 }
-
-// Only an MDS keeps an account registry.
-TEST(AccountTest, a_store_without_a_registry_has_no_accounts) {
-    rawstor::tests::TmpDir dir;
-    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(4);
-    std::vector<RawstdUUID> accounts;
-    RawstorPaginationToken token = {};
-    try {
-        run(*queue, rawstor::Location({rawstd::URI(dir.uri())})
-                        .accounts(*queue, 0, accounts, token));
-        FAIL() << "listed accounts of a store without a registry";
-    } catch (const std::system_error& e) {
-        EXPECT_EQ(e.code().value(), ENOTSUP);
-    }
-}

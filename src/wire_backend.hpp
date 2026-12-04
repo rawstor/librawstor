@@ -137,10 +137,6 @@ protected:
         std::string held_by = {}
     );
 
-    rawstd::Task<void> _wire_list_accounts(
-        unsigned int limit, std::vector<RawstdUUID>& accounts, RawstdUUID& token
-    );
-
     rawstd::Task<void> _wire_list_locations(
         unsigned int limit, std::vector<std::string>& locations,
         RawstdUUID& token

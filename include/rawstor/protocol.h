@@ -34,10 +34,9 @@ extern "C" {
  * Accounts (docs/accounts.md). An object has one account, its owner, recorded
  * when it is created (OBJ_CREATE, ALLOCATE) and reported by META; it is not
  * part of the object's address: an object id is unique on its own. LIST takes
- * an account as a filter. The nil UUID is "no filter" there: a LIST without a
- * account lists every object. A client that names no account when it creates an
- * object creates it for the default account (RAWSTOR_DEFAULT_ACCOUNT,
- * <rawstor/location.h>), which every MDS registers.
+ * an account as a filter. The nil UUID requests all objects visible to the
+ * peer. On creation without an explicit account, the client uses the account
+ * from its certificate or RAWSTOR_DEFAULT_ACCOUNT (<rawstor/location.h>).
  */
 
 /*
@@ -156,15 +155,7 @@ extern "C" {
  */
 #define RAWSTOR_CMD_SET_OWNER 0x14
 
-/*
- * The accounts registered in an MDS (docs/accounts.md): rides RawstorFrameBasic
- * (every field unused), its response payload is a packed array of
- * RawstorFrameAccountEntry (body.res = count *
- * sizeof(RawstorFrameAccountEntry)), in no particular order. An OST answers
- * -ENOSYS.
- */
-#define RAWSTOR_CMD_LIST_ACCOUNTS 0x20
-
+/* 0x20 is reserved. */
 /*
  * The locations of an MDS's topology (docs/mds.md), paged like LIST: rides
  * RawstorFrameListLocations, its response payload is a RawstorFrameLocationPage
@@ -196,20 +187,12 @@ extern "C" {
  */
 #define RAWSTOR_CMD_OBJ_COMMIT_VERSION 0x45
 #define RAWSTOR_CMD_OBJ_REMOVE_VERSION 0x46
-/*
- * Account registry of the MDS (docs/accounts.md): ACCOUNT_CREATE registers a
- * client-generated account id, ACCOUNT_REMOVE removes an empty one (-EBUSY
- * while it has objects, -EPERM for the default account). Both ride
- * RawstorFrameAccountOpPayload and carry an idempotency_key like every
- * mutating OBJ_* request.
- */
-#define RAWSTOR_CMD_ACCOUNT_CREATE 0x47
-#define RAWSTOR_CMD_ACCOUNT_REMOVE 0x48
+/* 0x47 and 0x48 are reserved. */
 /*
  * OBJ_TRANSFER: makes the account in `version_id` the owner of the object `id`
- * (-ENOENT for an unknown object or an unregistered account, -EINVAL for the
- * nil account). Rides RawstorFrameObjOpPayload, so it carries an
- * idempotency_key like every mutating OBJ_* request. Its response is a
+ * (-ENOENT for an unknown object, -EINVAL for the nil account). It rides
+ * RawstorFrameObjOpPayload and carries an idempotency_key like every mutating
+ * OBJ_* request. Its response is a
  * RawstorFrameObjTransferredPayload: the owner the object has when the MDS
  * answers, which a repeat of the request (same idempotency_key) reads without
  * applying anything again, so that the client can see whether another transfer
@@ -378,31 +361,6 @@ struct RawstorFrameListEntry {
 } RAWSTOR_PACKED;
 
 /*
- * LIST_ACCOUNTS' request: `token_id` resumes strictly after the account it
- * names (nil = from the start), `limit` caps the page (0 = the server's own
- * cap).
- */
-struct RawstorFrameListAccountsPayload {
-    uint8_t token_id[16];
-    uint32_t limit;
-} RAWSTOR_PACKED;
-
-struct RawstorFrameListAccounts {
-    struct RawstorFrameHead head;
-    struct RawstorFrameListAccountsPayload payload;
-} RAWSTOR_PACKED;
-
-/*
- * One LIST_ACCOUNTS response row. The rows are the page's accounts in
- * ascending order followed by one more: the resume cursor, a nil account once
- * nothing is left, never a result. An empty body means the far end is
- * exhausted.
- */
-struct RawstorFrameAccountEntry {
-    uint8_t account_id[16];
-} RAWSTOR_PACKED;
-
-/*
  * LIST_LOCATIONS' request: `token` resumes the listing where the page that
  * returned it ended (all 0 = from the start), `limit` caps the page (0 = the
  * server's own cap). The token means something to the server only: the client
@@ -477,17 +435,6 @@ struct RawstorFrameOstRegisteredPayload {
     uint32_t info_interval;
     uint32_t info_refresh_delay;
     uint32_t reserved;
-} RAWSTOR_PACKED;
-
-/* ACCOUNT_CREATE / ACCOUNT_REMOVE request payload. */
-struct RawstorFrameAccountOpPayload {
-    uint8_t account_id[16];
-    uint8_t idempotency_key[16];
-} RAWSTOR_PACKED;
-
-struct RawstorFrameAccountOp {
-    struct RawstorFrameHead head;
-    struct RawstorFrameAccountOpPayload payload;
 } RAWSTOR_PACKED;
 
 /* One LIST_VERSIONS response row. */
@@ -987,13 +934,11 @@ RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameHandshakePayload, 8);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameListPayload, 38);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameListEntry, 48);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameVersionEntry, 16);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameAccountEntry, 16);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameListLocationsPayload, 20);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameLocationPage, 16);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameLocationEntry, 2);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameOstRegisterPayload, 64);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameOstRegisteredPayload, 16);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameAccountOpPayload, 32);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameIOPayload, 29);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorObjectBallot, 16);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameConfig, 312);

@@ -337,16 +337,6 @@ uint16_t Client::send_handshake(uint64_t features) {
     return cid;
 }
 
-uint16_t Client::send_list_accounts() {
-    uint16_t cid = _next_cid++;
-    RawstorFrameBasic frame{};
-    frame.head = {
-        .magic = RAWSTOR_MAGIC, .cmd = RAWSTOR_CMD_LIST_ACCOUNTS, .cid = cid
-    };
-    send_all(_fd, &frame, sizeof(frame));
-    return cid;
-}
-
 uint16_t Client::send_list_locations() {
     uint16_t cid = _next_cid++;
     RawstorFrameListLocations frame{};
