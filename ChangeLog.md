@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.3.8] - Unreleased
 
+### Added
+
+- Clients and servers support IPv6 for OST and MDS connections, using bracketed IPv6 addresses in locations and `--bind`.
+
 ### Removed
 
 - PKI handles account provisioning, replacing the MDS account registry and its CLI, C and Python APIs.

@@ -28,7 +28,7 @@ and schema version accepted at startup.
 |--------|-------------|
 | `-h, --help` | Show help message and exit. |
 | `--insecure` | Run without TLS: plaintext, and no peer is authenticated. Without it the process needs [TLS settings](configuration.md#tls) and refuses to start without them. |
-| `-b, --bind ADDR` | Bind address in `<ip>[:<port>]` format (e.g., `127.0.0.1:7776`); the port defaults to 7776. |
+| `-b, --bind ADDR` | Bind address as `host[:port]` or `[IPv6][:port]`, for example `127.0.0.1:7776` or `[::1]:7776`. The port defaults to 7776. |
 | `-d, --db URI` | Connection string of the database holding the chunk layout and the topology, created if missing; its scheme names the database. Only SQLite is supported: `sqlite:///path/to/file`. |
 | `--queue-size SIZE` | RawIO queue (`io_uring`) depth. Default: `4096`. |
 | `-w, --workers N` | Number of worker threads, each with its own client connections and I/O queue, all accepting on the same listening socket and sharing one database (default: `4`). |
@@ -39,6 +39,9 @@ and schema version accepted at startup.
 | `--id UUID` | The MDS's id, which its witness goes by: required with `--advertise` and `--insecure`; with TLS, that of its certificate, which `--id` must then match. |
 
 ## Examples
+
+Use brackets around IPv6 addresses in locations too, for example `mds://[::1]:7776`.
+Binding to `[::]` opens an IPv6-only listener on all IPv6 interfaces.
 
 Serve two OSTs, which register themselves:
 ```bash

@@ -1,5 +1,8 @@
 #include "rawstd/uri.hpp"
 
+#include <arpa/inet.h>
+
+#include <charconv>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -32,6 +35,47 @@ std::string without_password(
     }
     return uri.substr(0, start) + (username.empty() ? "" : username + "@") +
            uri.substr(start + userinfo.size());
+}
+
+bool parse_host(
+    std::string_view host, unsigned int default_port, std::string* hostname,
+    unsigned int* port
+) {
+    size_t port_delim = host.find(':');
+    std::string_view name = host.substr(0, port_delim);
+    if (host.starts_with('[')) {
+        const size_t end = host.find(']');
+        if (end == host.npos || end == 1) {
+            return false;
+        }
+        name = host.substr(1, end - 1);
+        const std::string address(name.substr(0, name.find('%')));
+        in6_addr ip{};
+        if (inet_pton(AF_INET6, address.c_str(), &ip) != 1) {
+            return false;
+        }
+        port_delim = end + 1;
+        if (port_delim == host.size()) {
+            port_delim = host.npos;
+        } else if (host[port_delim] != ':') {
+            return false;
+        }
+    }
+
+    *hostname = name;
+    *port = default_port;
+    if (port_delim == host.npos) {
+        return true;
+    }
+
+    const std::string_view service = host.substr(port_delim + 1);
+    const char* end = service.data() + service.size();
+    const auto [ptr, error] = std::from_chars(service.data(), end, *port);
+    if (error != std::errc{} || ptr != end || *port > 65535) {
+        *port = 0;
+        return false;
+    }
+    return true;
 }
 
 void parse_uri(
@@ -76,31 +120,15 @@ void parse_uri(
         at_delim = scheme_delim;
     }
 
-    size_t path_delim = uri.find('/', at_delim);
-    if (path_delim == uri.npos) {
-        path_delim = uri.length();
+    const auto host =
+        std::string_view(uri).substr(at_delim, authority_end - at_delim);
+    *port = 0;
+    if (!parse_host(host, 0, hostname, port) && host.starts_with('[')) {
+        // Keep invalid authorities visible to schemes that require an empty
+        // host.
+        *hostname = host;
     }
-
-    size_t colon_delim = uri.find(":", at_delim);
-    if (colon_delim != uri.npos && colon_delim < path_delim) {
-        *hostname = uri.substr(at_delim, colon_delim - at_delim);
-        colon_delim += 1;
-        std::istringstream iss(
-            uri.substr(colon_delim, path_delim - colon_delim)
-        );
-        if (iss.peek() < '0' || iss.peek() > '9') {
-            *port = 0;
-        } else {
-            if (!(iss >> *port) || !iss.eof() || *port > 65535) {
-                *port = 0;
-            }
-        }
-    } else {
-        *hostname = uri.substr(at_delim, path_delim - at_delim);
-        *port = 0;
-    }
-
-    *path = uri.substr(path_delim);
+    *path = uri.substr(authority_end);
 }
 
 std::string
@@ -118,7 +146,11 @@ get_userinfo(const std::string& username, const std::string& password) {
 std::string get_host(const std::string& hostname, unsigned int port) {
     std::ostringstream oss;
 
-    oss << hostname;
+    if (!hostname.starts_with('[') && hostname.find(':') != hostname.npos) {
+        oss << '[' << hostname << ']';
+    } else {
+        oss << hostname;
+    }
     if (port != 0) {
         oss << ":" << port;
     }
@@ -190,6 +222,14 @@ std::string unescape(const std::string& s) {
 } // namespace
 
 namespace rawstd {
+
+bool parse_bind_address(
+    std::string_view address, unsigned int default_port, std::string* hostname,
+    unsigned int* port
+) {
+    return parse_host(address, default_port, hostname, port) &&
+           !hostname->empty() && *port != 0;
+}
 
 URIPath::URIPath(const std::string& path) : _path(path) {
     parse_path(path, &_dirname, &_filename);

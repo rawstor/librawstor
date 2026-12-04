@@ -11,10 +11,6 @@
 #include <rawstd/socket.h>
 #include <rawstd/uri.hpp>
 
-#include <arpa/inet.h>
-
-#include <netinet/tcp.h>
-
 #include <sys/socket.h>
 
 #include <unistd.h>
@@ -77,44 +73,10 @@ namespace rawstor {
 namespace ostserver {
 
 int Server::bind_listen(const std::string& addr, unsigned int port) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd == -1) {
-        RAWSTD_THROW_ERRNO();
+    int fd = rawstd_socket_listen(addr.c_str(), port);
+    if (fd < 0) {
+        RAWSTD_THROW_SYSTEM_ERROR(-fd);
     }
-
-    try {
-        // So this listen socket doesn't leak into a child forked by the
-        // LVM/ZFS storage backends to shell out to lvcreate/zfs/etc.
-        // (src/subprocess.cpp).
-        int res = rawstd_socket_set_cloexec(fd);
-        if (res < 0) {
-            RAWSTD_THROW_SYSTEM_ERROR(-res);
-        }
-
-        res = rawstd_socket_set_reuse(fd);
-        if (res < 0) {
-            RAWSTD_THROW_SYSTEM_ERROR(-res);
-        }
-
-        sockaddr_in sin = {};
-        res = rawstd_socket_resolve(addr.c_str(), port, &sin, 1);
-        if (res < 0) {
-            rawstd_error("Failed to resolve address: %s\n", addr.c_str());
-            RAWSTD_THROW_SYSTEM_ERROR(-res);
-        }
-
-        if (bind(fd, reinterpret_cast<sockaddr*>(&sin), sizeof(sin)) == -1) {
-            RAWSTD_THROW_ERRNO();
-        }
-
-        if (listen(fd, SOMAXCONN) == -1) {
-            RAWSTD_THROW_ERRNO();
-        }
-    } catch (...) {
-        close(fd);
-        throw;
-    }
-
     return fd;
 }
 

@@ -17,7 +17,7 @@
 | `-h, --help` | Show help message and exit. |
 | `--insecure` | Run without TLS: plaintext, and no peer is authenticated. Without it the process needs [TLS settings](configuration.md#tls) and refuses to start without them. |
 | `LOCATION` | Comma‑separated list of backend locations (e.g., `file:///path`, `ost://host:port`). |
-| `-b, --bind ADDR` | Bind address in `<ip>[:<port>]` format (e.g., `127.0.0.1:7777`); the port defaults to 7777. |
+| `-b, --bind ADDR` | Bind address as `host[:port]` or `[IPv6][:port]`, for example `127.0.0.1:7777` or `[::1]:7777`. The port defaults to 7777. |
 | `-w, --workers N` | Number of worker threads, each with its own client connections and I/O queue, all accepting on the same listening socket (default: `12`). |
 | `--meta-cache-ttl MS` | How long, in milliseconds, the member records of a `file://`, `lvm://` or `zfs://` store stay in memory ([Member record cache](#member-record-cache)); `0` reads the store every time (default: `60000`). |
 | `--mds LOCATION` | Register with the MDS of the cluster, `mds://host:port` ([Registration with an MDS](#registration-with-an-mds)). Empty or absent: no registration. |
@@ -27,6 +27,9 @@
 | `--weight N` | The OST's share of new chunks, e.g. its capacity in GiB (default: `100`). |
 
 ## Examples
+
+Use brackets around IPv6 addresses in locations too, for example `ost://[::1]:7777`.
+Binding to `[::]` opens an IPv6-only listener on all IPv6 interfaces.
 
 Serve local directory:
 ```bash
