@@ -505,8 +505,6 @@ TEST(ObjectListTest, a_failed_page_keeps_its_token) {
             rawstor::Backend::create(*queue, rawstd::URI(env->location())));
     env.reset();
     expect_untouched(mds->list_chunks({}, 0, chunks, token));
-    std::vector<RawstdUUID> accounts;
-    expect_untouched(mds->list_accounts(0, accounts, token));
     std::vector<std::string> locations;
     expect_untouched(mds->list_locations(0, locations, token));
 }
@@ -960,7 +958,6 @@ TEST(ObjectResizeTest, new_chunks_belong_to_the_owner_of_the_object) {
     rawstd::URI mds(env.location());
     RawstdUUID owner;
     ASSERT_EQ(rawstd_uuid7_init(&owner), 0);
-    run(*queue, rawstor::Location({mds}).create_account(*queue, owner));
 
     const char* id = "018f4e2a-3000-7000-8000-000000000040";
     RawstorObjectSpec spec{};
@@ -990,52 +987,17 @@ TEST(ObjectResizeTest, new_chunks_belong_to_the_owner_of_the_object) {
     run(*queue, rawstor::Target({rawstd::URI(mds, id)}).remove(*queue));
 }
 
-// The registry is read a page at a time through the MDS: each account once, in
-// ascending order, the default account among them.
-TEST(ObjectAccountTest, the_registry_is_listed_a_page_at_a_time) {
-    rawstor::tests::ObjectEnv env(8900, 8901);
-    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(4);
-
-    rawstor::Location location({rawstd::URI(env.location())});
-    for (int i = 0; i < 4; ++i) {
-        RawstdUUID account;
-        ASSERT_EQ(rawstd_uuid7_init(&account), 0);
-        run(*queue, location.create_account(*queue, account));
-    }
-
-    std::vector<RawstdUUID> all;
-    RawstorPaginationToken token = {};
-    size_t pages = 0;
-    do {
-        std::vector<RawstdUUID> page;
-        run(*queue, location.accounts(*queue, 2, page, token));
-        EXPECT_LE(page.size(), 2u);
-        all.insert(all.end(), page.begin(), page.end());
-        ++pages;
-    } while (!rawstor_pagination_token_empty(&token));
-
-    // The default account and the four created.
-    ASSERT_EQ(all.size(), 5u);
-    EXPECT_GE(pages, 3u);
-    for (size_t i = 1; i < all.size(); ++i) {
-        EXPECT_LT(rawstd_uuid_cmp(&all[i - 1], &all[i]), 0);
-    }
-}
-
 // A transfer through an MDS moves the object, in the MDS and in every chunk
-// on the OSTs; an MDS refuses an account it does not know.
+// on the OSTs.
 TEST(ObjectAccountTest, a_transfer_moves_the_object_and_its_chunks) {
     rawstor::tests::ObjectEnv env(8902, 8903);
     std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(4);
 
     rawstd::URI mds(env.location());
-    rawstor::Location admin({mds});
     RawstdUUID acme;
     RawstdUUID other;
     ASSERT_EQ(rawstd_uuid7_init(&acme), 0);
     ASSERT_EQ(rawstd_uuid7_init(&other), 0);
-    run(*queue, admin.create_account(*queue, acme));
-    run(*queue, admin.create_account(*queue, other));
 
     const char* id = "018f4e2a-3000-7000-8000-000000000041";
     RawstorObjectSpec spec{};
@@ -1046,15 +1008,6 @@ TEST(ObjectAccountTest, a_transfer_moves_the_object_and_its_chunks) {
         {rawstd::URI(rawstor::tests::with_account(mds, acme), id)}
     );
     run(*queue, target.create(*queue, spec));
-
-    RawstdUUID unknown;
-    ASSERT_EQ(rawstd_uuid7_init(&unknown), 0);
-    try {
-        run(*queue, target.transfer(*queue, unknown));
-        FAIL() << "transferred to an unregistered account";
-    } catch (const std::system_error& e) {
-        EXPECT_EQ(e.code().value(), ENOENT);
-    }
 
     run(*queue, target.transfer(*queue, other));
 
@@ -1081,72 +1034,6 @@ TEST(ObjectAccountTest, a_transfer_moves_the_object_and_its_chunks) {
     EXPECT_EQ(count_for(other), 1u);
 
     run(*queue, rawstor::Target({rawstd::URI(mds, id)}).remove(*queue));
-}
-
-// Removing an account removes the objects it owns, each with its chunks; the
-// default account is refused before any object is touched.
-TEST(ObjectAccountTest, removing_a_account_removes_its_objects) {
-    rawstor::tests::ObjectEnv env(8904, 8905);
-    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(4);
-
-    rawstd::URI mds(env.location());
-    rawstor::Location admin({mds});
-    RawstdUUID acme;
-    ASSERT_EQ(rawstd_uuid7_init(&acme), 0);
-    run(*queue, admin.create_account(*queue, acme));
-
-    RawstorObjectSpec spec{};
-    spec.size = 1ull << 20;
-    spec.width = 1;
-    spec.chunk_size = 512ull << 10;
-    const char* ids[] = {
-        "018f4e2a-3000-7000-8000-000000000051",
-        "018f4e2a-3000-7000-8000-000000000052",
-        "018f4e2a-3000-7000-8000-000000000053",
-    };
-    for (const char* id : ids) {
-        run(*queue,
-            rawstor::Target(
-                {rawstd::URI(rawstor::tests::with_account(mds, acme), id)}
-            )
-                .create(*queue, spec));
-    }
-    // An object of the default account stays.
-    const char* kept = "018f4e2a-3000-7000-8000-000000000054";
-    run(*queue, rawstor::Target({rawstd::URI(mds, kept)}).create(*queue, spec));
-
-    auto count_for = [&](const RawstdUUID& account) {
-        std::list<rawstor::Target> targets;
-        RawstorPaginationToken token = {};
-        run(*queue,
-            rawstor::Location({rawstor::tests::with_account(mds, account)})
-                .list(*queue, 0, targets, token));
-        return targets.size();
-    };
-    ASSERT_EQ(count_for(acme), 3u);
-
-    try {
-        run(*queue,
-            admin.remove_account(*queue, rawstor::tests::default_owner()));
-        FAIL() << "removed the default account";
-    } catch (const std::system_error& e) {
-        EXPECT_EQ(e.code().value(), EPERM);
-    }
-    EXPECT_EQ(count_for(rawstor::tests::default_owner()), 1u);
-
-    run(*queue, admin.remove_account(*queue, acme));
-    EXPECT_EQ(count_for(acme), 0u);
-    EXPECT_EQ(count_for(rawstor::tests::default_owner()), 1u);
-
-    // The account is gone too.
-    try {
-        run(*queue, admin.remove_account(*queue, acme));
-        FAIL() << "removed an account twice";
-    } catch (const std::system_error& e) {
-        EXPECT_EQ(e.code().value(), ENOENT);
-    }
-
-    run(*queue, rawstor::Target({rawstd::URI(mds, kept)}).remove(*queue));
 }
 
 // Grow-only: the MDS itself rejects a smaller new_size.

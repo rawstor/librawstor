@@ -146,9 +146,6 @@ private:
     std::unordered_map<std::string, Digests> _digests;
     std::function<void(const TopologyOST&)> _on_disagreement;
 
-    // ENOENT unless `account` is registered; the nil account (none) always is.
-    void _require_account(const RawstdUUID& account);
-    void _register_default_account();
     // The caller holds _mutex.
     Topology _load_topology();
     bool _alive(const RawstdUUID& id, Clock::time_point now) const;
@@ -211,7 +208,7 @@ public:
 
     /*
      * Makes `account` the owner of the object (docs/accounts.md): ENOENT for an
-     * unknown object or an unregistered account, EINVAL for the nil account.
+     * unknown object, EINVAL for the nil account.
      * Idempotent by `idempotency_key` like every mutation: a repeat of it
      * is answered without applying it again. Either way it returns the owner
      * the object has now, which a repeat reports as it is at that time (nil if
@@ -257,27 +254,6 @@ public:
         const RawstdUUID& account, RawstdUUID& token, unsigned int limit,
         const std::string& held_by = {}
     );
-
-    /*
-     * The account registry (docs/accounts.md): the accounts an object can be
-     * created for. create_account: EEXIST for a registered id, EINVAL for the
-     * nil UUID. remove_account: ENOENT for an unknown account, EBUSY while it
-     * owns objects. Both are idempotent like every mutation.
-     */
-    void create_account(
-        const RawstdUUID& idempotency_key, const RawstdUUID& account
-    );
-    void remove_account(
-        const RawstdUUID& idempotency_key, const RawstdUUID& account
-    );
-
-    /*
-     * One page of the registry in ascending order, strictly after `token`
-     * (nil = from the start); `token` is the last account of the page while
-     * more follow and nil on the last page. A `limit` of 0 is no limit.
-     */
-    std::vector<RawstdUUID>
-    list_accounts(RawstdUUID& token, unsigned int limit);
 
     /*
      * One page of the topology's entries in ascending order of their id,

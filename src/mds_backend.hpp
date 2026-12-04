@@ -153,11 +153,6 @@ public:
         uint64_t offset, const RawstdUUID& owner
     ) override;
 
-    // One page of the accounts registered in the MDS.
-    rawstd::Task<void> list_accounts(
-        unsigned int limit, std::vector<RawstdUUID>& accounts, RawstdUUID& token
-    ) override;
-
     // One page of the locations of the MDS's topology.
     rawstd::Task<void> list_locations(
         unsigned int limit, std::vector<std::string>& locations,
@@ -166,13 +161,6 @@ public:
 
     rawstd::Task<OstRegistered>
     register_ost(const OstRegistration& registration) override;
-
-    rawstd::Task<void> create_account(
-        const RawstdUUID& idempotency_key, const RawstdUUID& account
-    ) override;
-    rawstd::Task<void> remove_account(
-        const RawstdUUID& idempotency_key, const RawstdUUID& account
-    ) override;
 
     // DATA creates a whole placed object; WITNESS creates one metadata member.
     rawstd::Task<void> create(

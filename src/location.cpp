@@ -251,29 +251,6 @@ rawstd::Task<std::pair<std::vector<rawstor::ChunkGroup>, RawstdUUID>> list_one(
 // C ABI adapter for rawstor_location_info(): `loc`/`queue` are captured by
 // value/pointer into the coroutine's own frame rather than taken as a
 // pre-built Task<RawstorLocationInfo> -- unlike ost/src/client.cpp's own
-// One URI's worth of Location::accounts() work, shaped like list_one(): the
-// page it found and the token it reported.
-rawstd::Task<std::pair<std::vector<RawstdUUID>, RawstdUUID>> accounts_one(
-    rawio::Queue& queue, const rawstd::URI& location, unsigned int limit,
-    RawstdUUID token
-) {
-    std::pair<std::vector<RawstdUUID>, RawstdUUID> ret;
-    ret.second = token;
-    std::unique_ptr<rawstor::Slot> slot =
-        co_await rawstor::Slot::create(queue, location);
-    std::exception_ptr error;
-    try {
-        co_await slot->list_accounts(limit, ret.first, ret.second);
-    } catch (...) {
-        error = std::current_exception();
-    }
-    co_await slot->close();
-    if (error) {
-        std::rethrow_exception(error);
-    }
-    co_return ret;
-}
-
 // launch-a-Task style adapters, Location::info() itself needs to be
 // *called* from inside a coroutine that survives the whole await (a
 // reference parameter to a coroutine isn't lifetime-extended past the
@@ -389,67 +366,9 @@ void launch_list_op(
     rawstd::DetachedTask::rethrow_if_pending();
 }
 
-// Location::accounts() as a RawstorStringList of UUID strings, for
-// rawstor_location_accounts(); same launch-a-coroutine shape as
-// launch_list_op_coro() above.
-rawstd::DetachedTask launch_accounts_op_coro(
-    rawstor::Location loc, rawio::Queue* queue, unsigned int limit,
-    RawstorStringList** accounts, RawstorPaginationToken* token,
-    int (*cb)(ssize_t result, void* data), void* data
-) {
-    ssize_t result = 0;
-    RawstorStringList* list = nullptr;
-    try {
-        std::vector<RawstdUUID> found;
-        co_await loc.accounts(*queue, limit, found, *token);
-
-        list = (RawstorStringList*)rawstd_list_create(sizeof(const char*));
-        if (list == nullptr) {
-            throw std::bad_alloc();
-        }
-        for (const RawstdUUID& account : found) {
-            RawstdUUIDString text;
-            rawstd_uuid_to_string(&account, &text);
-
-            char* str = (char*)malloc(sizeof(text));
-            if (str == nullptr) {
-                RAWSTD_THROW_ERRNO();
-            }
-            memcpy(str, text, sizeof(text));
-
-            char** it = (char**)rawstd_list_append((RawstdList*)list);
-            if (it == nullptr) {
-                free(str);
-                RAWSTD_THROW_ERRNO();
-            }
-            *it = str;
-        }
-
-        *accounts = list;
-    } catch (const std::system_error& e) {
-        rawstor_string_list_delete(list);
-        result = -e.code().value();
-    } catch (const std::bad_alloc&) {
-        rawstor_string_list_delete(list);
-        result = -ENOMEM;
-    } catch (const std::exception& e) {
-        rawstd_error("%s\n", e.what());
-        rawstor_string_list_delete(list);
-        result = -EINVAL;
-    } catch (...) {
-        rawstd_error("Unexpected error\n");
-        rawstor_string_list_delete(list);
-        result = -EINVAL;
-    }
-    int res = cb(result, data);
-    if (res < 0) {
-        RAWSTD_THROW_SYSTEM_ERROR(-res);
-    }
-}
-
 // Location::locations() as a RawstorStringList of location URIs, for
 // rawstor_location_topology(); same launch-a-coroutine shape as
-// launch_accounts_op_coro() above.
+// launch_list_op_coro() above.
 rawstd::DetachedTask launch_topology_op_coro(
     rawstor::Location loc, rawio::Queue* queue, unsigned int limit,
     RawstorStringList** locations, RawstorPaginationToken* token,
@@ -500,76 +419,6 @@ rawstd::DetachedTask launch_topology_op_coro(
     if (res < 0) {
         RAWSTD_THROW_SYSTEM_ERROR(-res);
     }
-}
-
-// create_account()/remove_account() for rawstor_location_*_account().
-rawstd::DetachedTask launch_account_mutation_coro(
-    rawstor::Location loc, rawio::Queue* queue, RawstdUUID account, bool create,
-    int (*cb)(ssize_t result, void* data), void* data
-) {
-    ssize_t result = 0;
-    try {
-        if (create) {
-            co_await loc.create_account(*queue, account);
-        } else {
-            co_await loc.remove_account(*queue, account);
-        }
-    } catch (const std::system_error& e) {
-        result = -e.code().value();
-    } catch (const std::bad_alloc&) {
-        result = -ENOMEM;
-    } catch (const std::exception& e) {
-        rawstd_error("%s\n", e.what());
-        result = -EINVAL;
-    } catch (...) {
-        rawstd_error("Unexpected error\n");
-        result = -EINVAL;
-    }
-    int res = cb(result, data);
-    if (res < 0) {
-        RAWSTD_THROW_SYSTEM_ERROR(-res);
-    }
-}
-
-int launch_account_mutation(
-    RawIOQueue* queue, const char* location, const char* account, bool create,
-    int (*cb)(ssize_t result, void* data), void* data
-) noexcept {
-    try {
-        RawstdUUID id;
-        if (rawstd_uuid_from_string(&id, account) < 0 ||
-            rawstd_uuid_is_nil(&id)) {
-            return -EINVAL;
-        }
-        rawstor::Location loc(rawstd::URI::uriv(location));
-        launch_account_mutation_coro(
-            std::move(loc), static_cast<rawio::Queue*>(queue), id, create, cb,
-            data
-        );
-        rawstd::DetachedTask::rethrow_if_pending();
-        return 0;
-    } catch (const std::system_error& e) {
-        return -e.code().value();
-    } catch (const std::bad_alloc& e) {
-        return -ENOMEM;
-    } catch (const std::exception& e) {
-        rawstd_error("%s\n", e.what());
-        return -EINVAL;
-    } catch (...) {
-        rawstd_error("Unexpected error\n");
-        return -EINVAL;
-    }
-}
-
-void launch_accounts_op(
-    rawstor::Location loc, rawio::Queue* queue, unsigned int limit,
-    RawstorStringList** accounts, RawstorPaginationToken* token,
-    int (*cb)(ssize_t result, void* data), void* data
-) {
-    launch_accounts_op_coro(
-        std::move(loc), queue, limit, accounts, token, cb, data
-    );
-    rawstd::DetachedTask::rethrow_if_pending();
 }
 
 // C ABI adapter for rawstor_location_create()'s actual object-creation
@@ -684,92 +533,6 @@ int create_from_location(
 
 namespace rawstor {
 
-// Validated once, here: _uris never changes after construction, so
-// nothing past this point can un-validate it, and no public method below
-// needs to re-check it (same pattern as Target's own constructor).
-rawstd::Task<void> Location::accounts(
-    rawio::Queue& queue, unsigned int limit, std::vector<RawstdUUID>& accounts,
-    RawstorPaginationToken& token
-) const {
-    RawstdUUID token_id = decode_token(token);
-
-    std::vector<std::pair<std::vector<RawstdUUID>, RawstdUUID>> listings =
-        co_await rawstd::gather(_uris.size(), [&](size_t i) {
-            return accounts_one(queue, _uris[i], limit, token_id);
-        });
-
-    // Merged across every URI. A URI that has more reports where its page
-    // ended; nothing past the earliest such point is taken, so the next page
-    // starts exactly there.
-    auto id_less = [](const RawstdUUID& lhs, const RawstdUUID& rhs) -> bool {
-        return rawstd_uuid_cmp(&lhs, &rhs) < 0;
-    };
-    std::set<RawstdUUID, decltype(id_less)> merged(id_less);
-    RawstdUUID next{};
-    for (const auto& [page, page_token] : listings) {
-        merged.insert(page.begin(), page.end());
-        if (!rawstd_uuid_is_nil(&page_token) &&
-            (rawstd_uuid_is_nil(&next) || id_less(page_token, next))) {
-            next = page_token;
-        }
-    }
-
-    if (limit == 0) {
-        limit = rawstor_opts_list_limit();
-    } else {
-        limit = std::min(limit, rawstor_opts_list_limit());
-    }
-
-    std::vector<RawstdUUID> ret;
-    for (const RawstdUUID& account : merged) {
-        if (!rawstd_uuid_is_nil(&next) && id_less(next, account)) {
-            break;
-        }
-        if (ret.size() == limit) {
-            next = ret.back();
-            break;
-        }
-        ret.push_back(account);
-    }
-
-    accounts.swap(ret);
-    encode_token(next, token);
-}
-
-} // namespace rawstor
-
-namespace {
-
-// The account registry is the MDS's own: one mds:// URI.
-rawstd::Task<void> account_op(
-    rawio::Queue& queue, const std::vector<rawstd::URI>& uris,
-    const RawstdUUID& account, bool create
-) {
-    if (uris.size() != 1 || uris.front().scheme() != "mds") {
-        RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
-    }
-    std::unique_ptr<rawstor::Slot> slot =
-        co_await rawstor::Slot::create(queue, uris.front());
-    std::exception_ptr error;
-    try {
-        if (create) {
-            co_await slot->create_account(account);
-        } else {
-            co_await slot->remove_account(account);
-        }
-    } catch (...) {
-        error = std::current_exception();
-    }
-    co_await slot->close();
-    if (error) {
-        std::rethrow_exception(error);
-    }
-}
-
-} // namespace
-
-namespace rawstor {
-
 rawstd::Task<void> Location::locations(
     rawio::Queue& queue, unsigned int limit,
     std::vector<std::string>& locations, RawstorPaginationToken& token
@@ -801,49 +564,6 @@ rawstd::Task<void> Location::locations(
         location = rawstd::URI(location).str();
     }
     encode_token(token_id, token);
-}
-
-rawstd::Task<void>
-Location::create_account(rawio::Queue& queue, const RawstdUUID& account) const {
-    return account_op(queue, _uris, account, true);
-}
-
-rawstd::Task<void>
-Location::remove_account(rawio::Queue& queue, const RawstdUUID& account) const {
-    if (_uris.size() != 1 || _uris.front().scheme() != "mds") {
-        RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
-    }
-
-    // Refused before anything is removed.
-    RawstdUUID fallback = default_account();
-    if (rawstd_uuid_cmp(&account, &fallback) == 0) {
-        RAWSTD_THROW_SYSTEM_ERROR(EPERM);
-    }
-
-    // The account goes with its objects, each with its versions, the way
-    // an object goes with its versions: a page at a time, removing what the
-    // page lists, which does not move the listing's resume point.
-    Location owned({with_account(_uris.front(), account)});
-    RawstorPaginationToken token = {};
-    RawstdUUID next{};
-    do {
-        std::list<Target> targets;
-        co_await owned.list(queue, 0, targets, token);
-        for (const Target& target : targets) {
-            try {
-                co_await target.remove(queue);
-            } catch (const std::system_error& e) {
-                // Removed by someone else since it was listed: gone is
-                // what is asked for.
-                if (e.code().value() != ENOENT) {
-                    throw;
-                }
-            }
-        }
-        next = decode_token(token);
-    } while (!rawstd_uuid_is_nil(&next));
-
-    co_await account_op(queue, _uris, account, false);
 }
 
 Location::Location(const std::vector<rawstd::URI>& uris) : _uris(uris) {
@@ -1025,45 +745,6 @@ rawstd::Task<Target> Location::create(
 }
 
 } // namespace rawstor
-
-int rawstor_location_accounts(
-    RawIOQueue* queue, const char* location, unsigned int limit,
-    RawstorStringList** accounts, RawstorPaginationToken* token,
-    int (*cb)(ssize_t result, void* data), void* data
-) noexcept {
-    try {
-        rawstor::Location loc(rawstd::URI::uriv(location));
-        launch_accounts_op(
-            std::move(loc), static_cast<rawio::Queue*>(queue), limit, accounts,
-            token, cb, data
-        );
-        return 0;
-    } catch (const std::system_error& e) {
-        return -e.code().value();
-    } catch (const std::bad_alloc& e) {
-        return -ENOMEM;
-    } catch (const std::exception& e) {
-        rawstd_error("%s\n", e.what());
-        return -EINVAL;
-    } catch (...) {
-        rawstd_error("Unexpected error\n");
-        return -EINVAL;
-    }
-}
-
-int rawstor_location_create_account(
-    RawIOQueue* queue, const char* location, const char* account,
-    int (*cb)(ssize_t result, void* data), void* data
-) noexcept {
-    return launch_account_mutation(queue, location, account, true, cb, data);
-}
-
-int rawstor_location_remove_account(
-    RawIOQueue* queue, const char* location, const char* account,
-    int (*cb)(ssize_t result, void* data), void* data
-) noexcept {
-    return launch_account_mutation(queue, location, account, false, cb, data);
-}
 
 int rawstor_location_list(
     RawIOQueue* queue, const char* location, unsigned int limit,

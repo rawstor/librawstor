@@ -191,17 +191,6 @@ class TestAccounts(unittest.TestCase):
     ACCOUNT = "0197e0a2-7c3b-7d4e-8f10-3a5b6c7d8e9f"
     OTHER = "0197e0a2-7c3b-7d4e-8f10-3a5b6c7d8ea0"
 
-    def test_the_registry_is_the_mds(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            location = rawstor.Location(f"file://{temp_dir}")
-            for call in (
-                    lambda: list(location.accounts()),
-                    lambda: location.create_account(self.ACCOUNT),
-                    lambda: location.remove_account(self.ACCOUNT)):
-                with self.assertRaises(OSError) as error:
-                    call()
-                self.assertEqual(error.exception.errno, errno.ENOTSUP)
-
     def test_an_object_has_the_account_of_its_location(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             location = rawstor.Location(f"file://{self.ACCOUNT}@{temp_dir}")

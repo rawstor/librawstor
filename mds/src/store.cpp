@@ -1,5 +1,4 @@
 #include <mds/store.hpp>
-#include <rawstor/location.h>
 #include <rawstor/pki.h>
 #include <rawstor/protocol.h>
 #include <rawtls/authorization.hpp>
@@ -37,13 +36,9 @@ constexpr uint64_t SCHEMA_VERSION = 1;
 
 /*
  * An object has one account, its owner, recorded when it is created
- * (docs/accounts.md); 16 zero bytes for none. The accounts table is the
- * registry of the accounts an object can be created for.
+ * (docs/accounts.md); 16 zero bytes for none.
  */
 constexpr const char* SCHEMA =
-    "CREATE TABLE IF NOT EXISTS accounts ("
-    " id BLOB PRIMARY KEY"
-    ") WITHOUT ROWID;"
     "CREATE TABLE IF NOT EXISTS witnesses ("
     " object_id BLOB NOT NULL, chunk_offset INTEGER NOT NULL,"
     " record BLOB NOT NULL, account_id BLOB NOT NULL,"
@@ -164,8 +159,6 @@ enum class MutationType : unsigned {
     remove = 3,
     commit_version = 4,
     remove_version = 5,
-    create_account = 6,
-    remove_account = 7,
     transfer = 8,
 };
 
@@ -433,34 +426,10 @@ ObjectStore::ObjectStore(const std::string& uri, const Opts& opts) :
         rawstd_error("MDS store has an unsupported layout\n");
         RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
     }
-    _register_default_account();
     tx.commit();
 }
 
 ObjectStore::~ObjectStore() = default;
-
-/* Every store registers the default account, which can neither be created nor
- * removed. */
-void ObjectStore::_register_default_account() {
-    RawstdUUID account;
-    rawstd_uuid_from_string(&account, RAWSTOR_DEFAULT_ACCOUNT);
-    auto insert =
-        _db->prepare("INSERT OR IGNORE INTO accounts (id) VALUES (?);");
-    insert->bind_blob(1, account.bytes, sizeof(account.bytes)).step();
-}
-
-/* A nil account is none; any other is registered. */
-void ObjectStore::_require_account(const RawstdUUID& account) {
-    if (rawstd_uuid_is_nil(&account)) {
-        return;
-    }
-    auto select = _db->prepare("SELECT 1 FROM accounts WHERE id = ?;");
-    select->bind_blob(1, account.bytes, sizeof(account.bytes));
-    if (!select->step()) {
-        rawstd_error("Unknown account\n");
-        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
-    }
-}
 
 ObjectDescriptor
 ObjectStore::_descriptor(const RawstdUUID& id, const RawstdUUID& version_id) {
@@ -674,10 +643,7 @@ ObjectStore::Access ObjectStore::authorize(
         case RAWSTOR_CMD_OBJ_COMMIT_VERSION:
         case RAWSTOR_CMD_OBJ_REMOVE_VERSION:
         case RAWSTOR_CMD_LOCATION_INFO:
-        case RAWSTOR_CMD_LIST_ACCOUNTS:
         case RAWSTOR_CMD_LIST_LOCATIONS:
-        case RAWSTOR_CMD_ACCOUNT_CREATE:
-        case RAWSTOR_CMD_ACCOUNT_REMOVE:
         case RAWSTOR_CMD_OBJ_TRANSFER:
         case RAWSTOR_CMD_SET_OWNER:
         case RAWSTOR_CMD_ALLOCATE:
@@ -834,7 +800,6 @@ RawstdUUID ObjectStore::transfer(
         // Not applied again: the owner is whoever has it now.
         return object_owner(*_db, id);
     }
-    _require_account(account);
     auto update = _db->prepare(
         "UPDATE objects SET account_id = ?"
         " WHERE (id = ? AND origin_id IS NULL) OR origin_id = ?;"
@@ -1432,9 +1397,6 @@ ObjectDescriptor ObjectStore::create(
 
     uint64_t nchunks = nchunks_of(logical_size, chunk_size);
 
-    /* The owner is a registered account, or none. */
-    _require_account(account);
-
     /* Hard-fails on an unsatisfiable topology before anything lands. */
     Topology available = _available_topology();
     place_chunk(available, ret.id, 0, policy);
@@ -1682,15 +1644,6 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
         memcpy(id.bytes, key.data(), sizeof(id.bytes));
         RawstdUUIDString id_str;
         rawstd_uuid_to_string(&id, &id_str);
-
-        /* An account the scan found as an owner is registered again. */
-        if (!rawstd_uuid_is_nil(&o.account)) {
-            auto account_insert =
-                _db->prepare("INSERT OR IGNORE INTO accounts (id) VALUES (?);");
-            account_insert
-                ->bind_blob(1, o.account.bytes, sizeof(o.account.bytes))
-                .step();
-        }
 
         uint64_t logical_size = o.chunks.rbegin()->first + o.chunk_size;
         uint64_t nchunks = logical_size / o.chunk_size;
@@ -1996,101 +1949,6 @@ std::vector<VersionMember> ObjectStore::remove_version(
 
     tx.commit();
 
-    return ret;
-}
-
-void ObjectStore::create_account(
-    const RawstdUUID& idempotency_key, const RawstdUUID& account
-) {
-    if (rawstd_uuid_is_nil(&account)) {
-        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
-    }
-    std::lock_guard<std::recursive_mutex> lock(_mutex);
-    Transaction tx(*_db);
-    /* The registry's own mutations are recorded under the account they concern.
-     */
-    if (replay_mutation(
-            *_db, idempotency_key, MutationType::create_account, account
-        )) {
-        // Registered, then removed again by a later request: this retry
-        // registers it afresh, as a retried object creation does.
-        auto exists = _db->prepare("SELECT 1 FROM accounts WHERE id = ?;");
-        exists->bind_blob(1, account.bytes, sizeof(account.bytes));
-        if (exists->step()) {
-            return;
-        }
-    }
-
-    auto insert = _db->prepare("INSERT INTO accounts (id) VALUES (?);");
-    insert->bind_blob(1, account.bytes, sizeof(account.bytes)).step();
-    record_mutation(
-        *_db, idempotency_key, MutationType::create_account, account, {}
-    );
-    tx.commit();
-}
-
-void ObjectStore::remove_account(
-    const RawstdUUID& idempotency_key, const RawstdUUID& account
-) {
-    RawstdUUID default_account;
-    rawstd_uuid_from_string(&default_account, RAWSTOR_DEFAULT_ACCOUNT);
-    if (rawstd_uuid_cmp(&account, &default_account) == 0) {
-        RAWSTD_THROW_SYSTEM_ERROR(EPERM);
-    }
-    std::lock_guard<std::recursive_mutex> lock(_mutex);
-    Transaction tx(*_db);
-    if (replay_mutation(
-            *_db, idempotency_key, MutationType::remove_account, account
-        )) {
-        return;
-    }
-
-    auto exists = _db->prepare("SELECT 1 FROM accounts WHERE id = ?;");
-    exists->bind_blob(1, account.bytes, sizeof(account.bytes));
-    if (!exists->step()) {
-        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
-    }
-
-    /* An account that owns an object is not empty. */
-    {
-        auto busy =
-            _db->prepare("SELECT 1 FROM objects WHERE account_id = ? LIMIT 1;");
-        busy->bind_blob(1, account.bytes, sizeof(account.bytes));
-        if (busy->step()) {
-            rawstd_error("The account still owns objects\n");
-            RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
-        }
-    }
-
-    {
-        auto del = _db->prepare("DELETE FROM accounts WHERE id = ?;");
-        del->bind_blob(1, account.bytes, sizeof(account.bytes)).step();
-    }
-    record_mutation(
-        *_db, idempotency_key, MutationType::remove_account, account, {}
-    );
-    tx.commit();
-}
-
-std::vector<RawstdUUID>
-ObjectStore::list_accounts(RawstdUUID& token, unsigned int limit) {
-    std::lock_guard<std::recursive_mutex> lock(_mutex);
-    auto select =
-        _db->prepare("SELECT id FROM accounts WHERE id>? ORDER BY id;");
-    // The statement reads `after` until it is done; `token` is rewritten.
-    const RawstdUUID after = token;
-    select->bind_blob(1, after.bytes, sizeof(after.bytes));
-    std::vector<RawstdUUID> ret;
-    token = {};
-    while (select->step()) {
-        if (limit != 0 && ret.size() == limit) {
-            token = ret.back();
-            break;
-        }
-        RawstdUUID account;
-        select->column_uuid(0, &account);
-        ret.push_back(account);
-    }
     return ret;
 }
 

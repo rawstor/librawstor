@@ -34,7 +34,7 @@ Legend: ✅ implemented · 🟡 partial · ❌ not implemented yet.
 | `idempotency_key` on mutating `OBJ_*` | ✅ | `mds/src/store.cpp` (`applied_mutations`) |
 | `-ENOSYS` for commands outside a server's role | ✅ | `ost/src/client.cpp`, `mds/src/client.cpp` |
 | `HANDSHAKE`: the first request of every connection, feature bits (no protocol version) | ✅ | `include/rawstor/protocol.h`, OST `ost/src/client.cpp`, MDS `mds/src/client.cpp`, `src/wire_backend.cpp` |
-| Account: owner of an object (`ALLOCATE`, `OBJ_CREATE`, `META`), filter of `LIST`; registry `LIST_ACCOUNTS`, `ACCOUNT_CREATE` / `ACCOUNT_REMOVE` on the MDS | ✅ | OST `ost/src/client.cpp`, MDS `mds/src/client.cpp`; [Accounts](accounts.md) |
+| Account: owner of an object (`ALLOCATE`, `OBJ_CREATE`, `META`), filter of `LIST` | ✅ | OST `ost/src/client.cpp`, MDS `mds/src/client.cpp`; [Accounts](accounts.md) |
 | Explicit `len` field in the response (`{res, len, hash}`) | ❌ | `res` still carries the payload size |
 | Authentication: mutual TLS on every connection, identity from the certificate | ✅ | [Security design](security.md) (stage 2) |
 | Authorization: certificate account roles and object restrictions, checked by MDS and OST | ✅ | [Security design](security.md), `librawtls/authorization.hpp`, MDS and OST dispatch |
@@ -127,7 +127,7 @@ role), `0x01..0x1f` data (OST), `0x20..0x3f` metadata shared by OST and MDS,
 | `0x12` | `FREEZE` | OST | Basic (`offset` = chunk offset, `version_id` = the holder's token, `val` = lease in ms) | — |
 | `0x13` | `THAW` | OST | Basic (`offset` = chunk offset, `version_id` = the holder's token) | — |
 | `0x14` | `SET_OWNER` | OST / MDS (witness only) | Basic (`offset` = chunk offset, `version_id` = the new owner) | — |
-| `0x20` | `LIST_ACCOUNTS` | MDS | ListAccounts | Account rows |
+| `0x20` | Reserved | — | — | — |
 | `0x21` | `LIST_LOCATIONS` | MDS | ListLocations | Location rows |
 | `0x40` | `OBJ_CREATE` | MDS | ObjCreate | ObjCreated |
 | `0x41` | `RESOLVE` | MDS | Basic (`version_id`, nil = live) | ObjDescriptor + chunks |
@@ -135,8 +135,8 @@ role), `0x01..0x1f` data (OST), `0x20..0x3f` metadata shared by OST and MDS,
 | `0x43` | `OBJ_REMOVE` | MDS | ObjOp | ObjDescriptor + chunks (the removed layout) |
 | `0x45` | `OBJ_COMMIT_VERSION` | MDS | ObjCommitVersion + members | ObjVersionCommitted |
 | `0x46` | `OBJ_REMOVE_VERSION` | MDS | ObjOp (`version_id`) | ObjVersionMember records |
-| `0x47` | `ACCOUNT_CREATE` | MDS | AccountOp | — |
-| `0x48` | `ACCOUNT_REMOVE` | MDS | AccountOp | — |
+| `0x47` | Reserved | — | — | — |
+| `0x48` | Reserved | — | — | — |
 | `0x49` | `OBJ_TRANSFER` | MDS | ObjOp (`version_id` = the new owner) | ObjTransferred |
 | `0x4a` | `OST_REGISTER` | MDS | OstRegister, then the location and the domain | OstRegistered |
 
@@ -348,25 +348,6 @@ with `-EINVAL`.
  32  |              uint32_t limit               |uint16_t held_by_len |
      |                                           |                     |
      +-------------------------------------------+---------------------+
-```
-
-### ListAccounts — 20 bytes
-
-`limit` accounts per page (0 = the server's own cap), starting after `token_id`
-(nil = from the start).
-
-```text
-     +0         +1         +2         +3         +4         +5         +6         +7
-     +---------------------------------------------------------------------------------------+
-  0  |                                                                                       |
-     |                                  uint8_t token_id[16]                                 |
-     |                                                                                       |
-  8  |                                                                                       |
-     |                                                                                       |
-     +-------------------------------------------+-------------------------------------------+
- 16  |              uint32_t limit               |
-     |                                           |
-     +-------------------------------------------+
 ```
 
 ### ListLocations — 20 bytes
@@ -598,24 +579,6 @@ in no particular order. An empty payload means the object has no versions
      +---------------------------------------------------------------------------------------+
 ```
 
-
-### Account rows — 16 bytes each
-
-`LIST_ACCOUNTS`' answer: one row per account of the page, in ascending order,
-then one more row: the resume cursor, the last account of the page while more
-follow and nil once nothing is left. An empty payload means the registry is
-already exhausted. An OST answers `-ENOSYS`.
-
-```text
-     +0         +1         +2         +3         +4         +5         +6         +7
-     +---------------------------------------------------------------------------------------+
-  0  |                                                                                       |
-     |                                 uint8_t account_id[16]                                |
-     |                                                                                       |
-  8  |                                                                                       |
-     |                                                                                       |
-     +---------------------------------------------------------------------------------------+
-```
 
 ### Location page — 16 bytes, then the locations
 
@@ -951,30 +914,6 @@ ObjVersionMember — 24 bytes:
      +---------------------------------------------------------------------------------------+
 ```
 
-
-### AccountOp — 32 bytes
-
-`ACCOUNT_CREATE` registers `account_id` (a client-generated UUID, never nil;
-`-EEXIST` if registered); `ACCOUNT_REMOVE` removes an account that owns no object
-(`-ENOENT` if unknown, `-EBUSY` while it owns objects). Both are idempotent
-through `idempotency_key`, like every mutating `OBJ_*` request.
-
-```text
-     +0         +1         +2         +3         +4         +5         +6         +7
-     +---------------------------------------------------------------------------------------+
-  0  |                                                                                       |
-     |                                 uint8_t account_id[16]                                |
-     |                                                                                       |
-  8  |                                                                                       |
-     |                                                                                       |
-     +---------------------------------------------------------------------------------------+
- 16  |                                                                                       |
-     |                              uint8_t idempotency_key[16]                              |
-     |                                                                                       |
- 24  |                                                                                       |
-     |                                                                                       |
-     +---------------------------------------------------------------------------------------+
-```
 
 ### OstRegister — 64 bytes, then the location and the domain
 

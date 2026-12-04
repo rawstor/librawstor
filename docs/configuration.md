@@ -4,7 +4,7 @@ Environment variables tuning the RawStor client and servers. Defaults are shown 
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `RAWSTOR_LOCATION` | *(none)* | Fallback `LOCATION` for `rawstor object create`, `rawstor object list`, `rawstor location info`, `rawstor location list` and `rawstor account` when it's omitted from the command line. Also the location a bare object UUID is resolved against wherever a `TARGET` is expected (see [Concepts](concepts.md#object-uuid-instead-of-a-target)). |
+| `RAWSTOR_LOCATION` | *(none)* | Fallback `LOCATION` for `rawstor object create`, `rawstor object list`, `rawstor location info` and `rawstor location list` when it's omitted from the command line. Also the location a bare object UUID is resolved against wherever a `TARGET` is expected (see [Concepts](concepts.md#object-uuid-instead-of-a-target)). |
 | `RAWSTOR_MDS_OPTS_HEARTBEAT_INTERVAL` | `10000` | Milliseconds between two registrations of an OST with the MDS; an OST that has not registered for three of them is unavailable for placement. Must be positive; see [OST registration](mds.md#ost-registration). |
 | `RAWSTOR_MDS_OPTS_INFO_INTERVAL` | `300000` | Milliseconds an OST's space and member sample is good for: the OSTs sample their stores again this long after the last time. Must be positive; see [OST registration](mds.md#space-and-the-member-digest). |
 | `RAWSTOR_MDS_OPTS_INFO_REFRESH_DELAY` | `5000` | Milliseconds after an OST created or removed a member or a version before it samples its store again (`0` samples at once); see [OST registration](mds.md#space-and-the-member-digest). |
@@ -205,7 +205,8 @@ and optional object restrictions. Both MDS and OST authorize it directly:
 there is no client registration, permission database, or signing key on MDS.
 A client can use an OST directly while MDS is unavailable.
 
-Issue client credentials on the CA machine:
+Assign a non-nil UUID to the account in your control plane and use it in the
+client certificate issued by your CA. With the built-in CA, run:
 
 ```sh
 rawstor pki issue --ca ca --cert client.crt --key client.key \
@@ -217,7 +218,7 @@ rawstor pki issue --ca ca --cert client.crt --key client.key \
 adds writes and discards, and `manager` adds creation, deletion and version
 management. The role is that of a client in its account; the `type` column of
 `pki show` tells an account from the processes that have no role. Provider
-`admin` certificates manage accounts, objects and ownership; `mds` certificates
+`admin` certificates manage objects and ownership; `mds` certificates
 scan OST metadata and probe the space of OSTs. Neither provider type may open
 an object, read or write data, and OST certificates grant no provider
 permissions.
@@ -254,12 +255,6 @@ a read-only vhost. `rw-` grants ordinary data I/O, not allocation, removal,
 version management or repair that needs to allocate a replacement member.
 A `none` client uses the supplied object target; account-wide `list` is denied.
 MDS control connections may open to resolve an explicitly permitted object.
-
-With admin credentials, create the account in MDS before creating its objects:
-
-```sh
-rawstor account create mds://mds:7776 --uuid 018f4e2a-2222-7000-8000-000000000001
-```
 
 A location without a named account uses the client certificate's account.
 Naming another account is refused. OST checks the owner in local metadata;

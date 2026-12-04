@@ -557,12 +557,6 @@ rawstd::Task<void> Backend::list_chunks(
     }
 }
 
-rawstd::Task<void> Backend::list_accounts(
-    unsigned int limit, std::vector<RawstdUUID>& accounts, RawstdUUID& token
-) {
-    return _wire_list_accounts(limit, accounts, token);
-}
-
 rawstd::Task<void> Backend::list_locations(
     unsigned int limit, std::vector<std::string>& locations, RawstdUUID& token
 ) {
@@ -626,40 +620,6 @@ Backend::register_ost(const OstRegistration& registration) {
         .info_interval = registered.info_interval,
         .info_refresh_delay = registered.info_refresh_delay,
     };
-}
-
-rawstd::Task<void> Backend::create_account(
-    const RawstdUUID& idempotency_key, const RawstdUUID& account
-) {
-    RawstorFrameAccountOp request{
-        .head =
-            {
-                .magic = RAWSTOR_MAGIC,
-                .cmd = RAWSTOR_CMD_ACCOUNT_CREATE,
-                .cid = 0,
-            },
-        .payload = {.account_id = {}, .idempotency_key = {}},
-    };
-    uuid_to_bytes(account, request.payload.account_id);
-    uuid_to_bytes(idempotency_key, request.payload.idempotency_key);
-    co_await exchange(&request, sizeof(request), RAWSTOR_CMD_ACCOUNT_CREATE, 0);
-}
-
-rawstd::Task<void> Backend::remove_account(
-    const RawstdUUID& idempotency_key, const RawstdUUID& account
-) {
-    RawstorFrameAccountOp request{
-        .head =
-            {
-                .magic = RAWSTOR_MAGIC,
-                .cmd = RAWSTOR_CMD_ACCOUNT_REMOVE,
-                .cid = 0,
-            },
-        .payload = {.account_id = {}, .idempotency_key = {}},
-    };
-    uuid_to_bytes(account, request.payload.account_id);
-    uuid_to_bytes(idempotency_key, request.payload.idempotency_key);
-    co_await exchange(&request, sizeof(request), RAWSTOR_CMD_ACCOUNT_REMOVE, 0);
 }
 
 rawstd::Task<void> Backend::create(
