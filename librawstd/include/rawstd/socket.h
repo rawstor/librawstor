@@ -27,6 +27,8 @@ struct RawstdSocketAddress {
     socklen_t len;
 };
 
+#define RAWSTD_SOCKET_MAX_ADDRESSES 16
+
 /**
  * Resolves `host` to IPv4 and IPv6 socket addresses with `port` (host byte
  * order), in resolver order, storing at most `capacity` of them in `addrs`.

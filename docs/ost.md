@@ -29,6 +29,7 @@
 ## Examples
 
 Use brackets around IPv6 addresses in locations too, for example `ost://[::1]:7777`.
+Binding to `[::]` opens an IPv6-only listener on all IPv6 interfaces.
 
 Serve local directory:
 ```bash

@@ -84,6 +84,12 @@ static int socket_listen(const struct RawstdSocketAddress* addr) {
     if (res == 0) {
         res = rawstd_socket_set_reuse(fd);
     }
+    if (res == 0 && addr->addr.ss_family == AF_INET6) {
+        int on = 1;
+        if (setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof(on)) == -1) {
+            res = -errno;
+        }
+    }
     if (res == 0 &&
         bind(fd, (const struct sockaddr*)&addr->addr, addr->len) == -1) {
         res = -errno;
@@ -99,7 +105,7 @@ static int socket_listen(const struct RawstdSocketAddress* addr) {
 }
 
 int rawstd_socket_listen(const char* host, unsigned int port) {
-    struct RawstdSocketAddress addrs[8];
+    struct RawstdSocketAddress addrs[RAWSTD_SOCKET_MAX_ADDRESSES];
     int count = rawstd_socket_resolve(
         host, port, addrs, sizeof(addrs) / sizeof(addrs[0])
     );

@@ -58,7 +58,7 @@ deciding how to deploy.
   on it, and the MDS sees it with the next heartbeat. See
   [Configuration](configuration.md).
 - **Host name lookups are blocking.** The client resolves both IPv4 and IPv6
-  addresses when connecting and tries up to eight addresses in resolver order.
+  addresses when connecting and tries up to 16 addresses in resolver order.
   Each server opens one listening socket. When `--bind` names a host, the server
   tries its IPv4 addresses before its IPv6 addresses.
 - **Client-local locations are single-host.** A client-local location such as

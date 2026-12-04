@@ -643,7 +643,7 @@ rawstd::Task<void> Backend::_wire_connect() {
         hostname.erase(zone + 1, 2);
     }
 
-    RawstdSocketAddress servaddrs[8];
+    RawstdSocketAddress servaddrs[RAWSTD_SOCKET_MAX_ADDRESSES];
     int count = rawstd_socket_resolve(
         hostname.c_str(), location_port(location()), servaddrs,
         sizeof(servaddrs) / sizeof(servaddrs[0])

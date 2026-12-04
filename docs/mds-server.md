@@ -41,6 +41,7 @@ and schema version accepted at startup.
 ## Examples
 
 Use brackets around IPv6 addresses in locations too, for example `mds://[::1]:7776`.
+Binding to `[::]` opens an IPv6-only listener on all IPv6 interfaces.
 
 Serve two OSTs, which register themselves:
 ```bash
