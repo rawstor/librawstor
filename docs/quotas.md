@@ -1,18 +1,17 @@
 # Account quotas
 
-A **quota** bounds what one [account](accounts.md) may provision on an MDS: how
-many bytes its objects and versions reserve, and how many objects and versions
-it owns. The provider administrator sets it; the MDS enforces it when the
+This design proposes a quota to bound the bytes, objects and versions one
+[account](accounts.md) may provision on an MDS.
+The provider administrator sets it. The MDS enforces it when the
 account's objects are created, grown, versioned or transferred in, and refuses
-the request that would exceed it with `-EDQUOT`. The quota exists only on the
-MDS; an OST has no limits of its own, and what an account allocates on an OST
-directly is a separate problem, see
-[Direct OST allocation](#direct-ost-allocation).
+the request that would exceed it with `-EDQUOT`. Quota enforcement lives
+on the MDS. See [Direct OST allocation](#direct-ost-allocation) for the
+planned handling of direct allocations.
 
 A quota is a **provisioning limit**, not a measure of physical use. It is
 checked against the sizes the MDS records, never against what an OST holds
 (sparse files, compression and ZFS sharing make that unknowable to the MDS, see
-[MDS design](mds.md#backend-health-and-location-information)), and it does not
+[Space and the member digest](mds.md#space-and-the-member-digest)), and it does not
 replace the free-space accounting that placement already uses.
 
 ## Status
@@ -25,11 +24,12 @@ document's own numbering (see [Implementation stages](#implementation-stages)).
 | Quota limits and usage counters of an account in the MDS store | 1 | ❌ | [MDS side](#mds-side) |
 | `OBJ_CREATE`, `OBJ_RESIZE` refused with `-EDQUOT` | 1 | ❌ | [What is charged](#what-is-charged) |
 | Removal and failed creation refund the account | 1 | ❌ | [Usage counters](#usage-counters) |
-| `ACCOUNT_SET_QUOTA`, `ACCOUNT_INFO`; `LIST_ACCOUNTS` rows carry quota and usage | 2 | ❌ | [Wire protocol](#wire-protocol) |
+| `ACCOUNT_SET_QUOTA` and `ACCOUNT_INFO` for one account UUID | 2 | ❌ | [Wire protocol](#wire-protocol) |
 | CLI `rawstor account quota`, C API, pyrawstor | 2 | ❌ | [CLI](#cli) |
 | Versions charged and counted | 3 | ❌ | [Versions](#versions) |
-| Transfer into an account checks its quota; usage moves with the object | 3 | ❌ | [Transfer](#transfer) |
-| `--reconstruct` recomputes usage and closes the account until its limits are restored | 4 | ❌ | [Reconstruct](#reconstruct) |
+| Transfer into an account checks its quota and moves the charge | 1, 3 | ❌ | [Transfer](#transfer) |
+| `--reconstruct` recomputes usage and freezes provisioning until limits are restored | 1 | ❌ | [Reconstruct](#reconstruct) |
+| Startup consistency check and backup/restore verification | 4 | ❌ | [Tests](#tests) |
 | Mirror count change and migration charge the owner | — | ❌ | depends on [Migration](migration.md#permissions-and-capacity) |
 | OST reports per-account usage of the members it holds (no limits) | 5 | ❌ | [Direct OST allocation](#direct-ost-allocation) |
 | MDS-issued allocation grants, charged to the quota and verified by the OST | 6 | ❌ | [Direct OST allocation](#direct-ost-allocation) |
@@ -38,17 +38,18 @@ document's own numbering (see [Implementation stages](#implementation-stages)).
 
 - A quota belongs to an account and has three independent limits, each
   optional: **`bytes`**, **`objects`** and **`versions`**. An account without a
-  limit is unlimited in that dimension; a new account has no limits at all, so
-  adding the feature changes nothing for existing deployments.
+  limit is unlimited in that dimension. Account UUIDs come from the CA or
+  control plane. In a normally initialized database a UUID with no quota
+  row has zero usage and unlimited limits.
 - A limit of `0` means *no new provisioning*, not *unlimited*: the account may
   keep and remove what it has and nothing else. Unlimited is the absence of a
   limit (`NULL` in the store, `-` in the CLI), so a mistyped `0` cannot lift a
   limit by accident, and an account can be frozen without being removed.
 - **Usage** is what the account's objects hold at the moment, kept next to the
   limits. A limit may be set below the current usage: nothing is removed, the
-  account just cannot grow until it is back under it (shrinking, removing and
-  version removal are never refused).
-- Quotas are **per MDS**. An account registered on two MDSes has two
+  account can still remove objects and versions. Each positive delta must
+  fit under the limit for its dimension.
+- Quotas are **per MDS**. The same account UUID on two MDSes has two
   independent quotas; there is no cluster-wide total.
 - Only the provider administrator sets quotas. An account client may read its
   own quota and usage, which is what lets a control plane show the limit
@@ -57,9 +58,10 @@ document's own numbering (see [Implementation stages](#implementation-stages)).
 ## What is charged
 
 The unit of `bytes` is the **provisioned size**, the same number a client asks
-for and the MDS records as `logical_size`, multiplied by the number of **data
-copies** of the object's chunks (the mirror count; a witness stores no data and
-is not counted). So a 10 GiB object mirrored twice charges 20 GiB. The reasons:
+for and the MDS records as `logical_size`, multiplied by the configured
+**data width** (`objects.width`). Witnesses are outside the data width, and
+a degraded layout retains its charge. A 10 GiB object with two data copies
+charges 20 GiB.
 
 - It is known when the request arrives, before anything is allocated, so the
   decision is made once, in the MDS, without asking an OST.
@@ -76,37 +78,35 @@ What each operation does to the counters:
 |---|---|---|---|---|
 | `OBJ_CREATE` | `+ size × copies` | `+ 1` | | either would pass its limit |
 | `OBJ_RESIZE` (grow) | `+ added × copies` | | | `bytes` would pass its limit |
-| `OBJ_REMOVE` | `− size × copies` (and its versions) | `− 1` | `− its versions` | never |
+| `OBJ_REMOVE` | `− size × copies` | `− 1` | | never for quota. Returns `-EBUSY` while versions exist |
 | `OBJ_COMMIT_VERSION` | `+ size × copies` (worst case, see [Versions](#versions)) | | `+ 1` | either would pass its limit |
 | `OBJ_REMOVE_VERSION` | `− version's charge` | | `− 1` | never |
-| `OBJ_TRANSFER` / `SET_OWNER` | moves with the object | moves | moves | the destination would pass a limit |
+| `OBJ_TRANSFER` | moves with the object and versions | moves | moves | the destination would pass a limit |
 
-Sizes are charged in whole chunks, as the map is: a 10 GiB + 1 byte object with
-256 MiB chunks charges 41 chunks. The granularity is the allocation unit, so a
-refused `resize` and a later one never disagree about what fits.
+Create and resize require sizes that are exact multiples of `chunk_size`.
+With 256 MiB chunks, 10 GiB charges 40 chunks per data copy. A size of
+10 GiB + 1 byte returns `-EINVAL`. Resize is grow-only, and charges only
+the added size.
 
-A request that charges nothing (a read, a `LIST`, `META`, a shrink that the
-MDS does not implement) is never refused for a quota. The MDS charges only what
-passes through it; a direct `ALLOCATE` on an OST with no MDS involved is
-not charged, see [Direct OST allocation](#direct-ost-allocation).
+Reads, `LIST` and `META` do not affect quota. Direct OST `ALLOCATE` and
+`SET_OWNER` do not mutate the MDS layout or its counters. See
+[Direct OST allocation](#direct-ost-allocation).
 
 ## Usage counters
 
-The MDS keeps `used_bytes`, `used_objects` and `used_versions` as columns of the
-account's row and updates them **in the same SQLite transaction** as the
-mutation that causes the change: the map row and the counter either both change
-or neither does. The check and the update are one read-modify-write inside that
-transaction, so two concurrent creates cannot both pass a limit that only one
-of them fits under, whichever worker thread serves them (and whichever MDS
-instance, in the [shared-database design](mds.md#mds-server-v1-single-instance)).
+The MDS keeps `used_bytes`, `used_objects` and `used_versions` alongside the
+limits. One SQLite write transaction checks the limit and commits the
+counters together with the object or version rows, placement slots and
+replay result. Two concurrent creates that fit individually but exceed a
+limit together yield one success and one refusal.
 
-Reasons not to compute the usage with `SUM()` over `objects` on every request:
-the cost grows with the account, the check would also need the version members
-and the per-object copy count, and a counter is what `ACCOUNT_INFO` and
-`LIST_ACCOUNTS` should answer cheaply. A counter that drifts is a bug; the
-defence is that `--reconstruct` recomputes it from the map, and a debug check
-compares the counters with the sums at start-up and fails loudly if they
-differ.
+The [MDS schema](mds-database.md#objects-and-placement) stores both live
+objects and versions in `objects`. Count rows with a null `origin_id` as live
+objects and rows with a non-null `origin_id` as versions. Sum
+`logical_size × width` over the rows charged to the account. Use that
+calculation to rebuild usage and to verify the counters at startup. The
+counters keep quota checks and `ACCOUNT_INFO` independent of the number
+of objects the account owns.
 
 [Idempotency](mds.md#idempotent-mutations) already keeps a retried mutation
 from being applied twice, so a replay of `OBJ_CREATE` after a lost reply
@@ -114,12 +114,12 @@ charges once: the recorded result is returned and the counters are not touched.
 
 ### Reserving before the OSTs are touched
 
-`OBJ_CREATE` charges the account when the MDS commits the map, which is before
+`OBJ_CREATE` charges the account when the MDS commits the layout, which is before
 the client `ALLOCATE`s the chunks on the OSTs. The sequence is therefore:
 
 ```mermaid
 sequenceDiagram
-    participant C as client<br/>mds://acme@mds
+    participant C as account client
     participant M as MDS
     participant O as OST
 
@@ -128,9 +128,9 @@ sequenceDiagram
     alt over the limit
         M-->>C: -EDQUOT (nothing recorded)
     else within the limit
-        M->>M: map row and counters, one transaction
+        M->>M: object, slots and counters in one transaction
         M-->>C: descriptor: OST locations
-        C->>O: ALLOCATE (account_id = acme)
+        C->>O: ALLOCATE (account UUID)
         O-->>C: ok / error
         opt allocation failed
             C->>M: OBJ_REMOVE (refund)
@@ -139,11 +139,11 @@ sequenceDiagram
 ```
 
 This is the order the client already follows for any create, and the existing
-cleanup of a half-created object is what refunds the quota. An object whose
-client died between the two steps stays charged until it is removed; it is
-listed like any other, so the administrator sees it and `account remove`
-clears it. The window is the same one that already exists for the object
-itself, and the quota does not widen it.
+rollback refunds the quota when it removes the MDS object. If a client
+dies before allocating the chunks or rolling back, the object remains in
+`LIST` and stays charged until `rawstor object remove` removes it. A resize
+whose OST allocation fails retains its larger layout and charge so the
+client can retry and finish allocating the missing chunks.
 
 ## Versions
 
@@ -153,14 +153,22 @@ nothing until they diverge, while an `lvm://` classic snapshot reserves a
 copy-on-write area the size of the whole origin ([MDS design](mds.md#versions-stage-2)).
 
 The first implementation charges every version the **worst case**,
-`logical_size × copies` of the object when it is committed, and counts it
+`logical_size × width` from the version's stored descriptor, and counts it
 in `versions`. It is backend-independent and never under-charges, at the price
 of over-charging on ZFS. Versions therefore share the `bytes`
 limit with the objects, and there is no way to make snapshots free in bytes
 while limiting objects; `versions` is the separate control, it caps how many
 an account keeps ("at most 5 per account"). A separate byte limit for versions
 is not provided. Whether to let a ZFS-only deployment charge less is an
-[open question](#open-questions).
+[open question](#open-questions). Later changes to the live layout leave
+the version's charge intact. `OBJ_REMOVE_VERSION` refunds the stored charge.
+The client removes versions before sending the live object's `OBJ_REMOVE`.
+
+The client creates native snapshots before sending `OBJ_COMMIT_VERSION`.
+If the MDS refuses the commit with `-EDQUOT`, the quota implementation
+must clean up the native snapshots from that attempt and thaw any frozen
+members. Snapshots on an unreachable OST can remain as unregistered
+leftovers. The charge covers committed versions.
 
 ## Transfer
 
@@ -171,10 +179,9 @@ under the destination's limits, otherwise the transfer is refused with
 the destination in the one MDS transaction that records the new owner
 (`OBJ_TRANSFER`); the members are then updated by the client as today.
 
-The administrator is not exempt. A transfer is how provisioned space moves
-between accounts, and bypassing a limit is better done by raising it first. An
-administrator who really wants to overcommit sets the limit above the usage and
-transfers, and the account stays visible as over its old limit.
+A provider administrator also needs the charge to fit. Raising the
+destination's limits before retrying permits an otherwise over-limit
+transfer. A transfer to the current owner leaves usage unchanged.
 
 The planned [transfer by mutual consent](accounts.md#planned-transfer-by-mutual-consent)
 checks the destination at **accept**, and again at commit, since the quota can
@@ -182,25 +189,26 @@ change while an offer is pending. An offer does not reserve quota.
 
 ## Wire protocol
 
-Two commands on the MDS, in the account range of [Protocol](protocol.md); an
-OST answers `-ENOSYS`:
+Two proposed MDS commands take an explicit non-nil account UUID
+([Protocol](protocol.md)). Both return `-EINVAL` for a nil UUID. An OST
+answers `-ENOSYS` until the usage report stage adds a read handler.
 
 | Command | Who | Does |
 |---|---|---|
-| `ACCOUNT_SET_QUOTA` | `admin` | sets or clears the three limits of an account; `-ENOENT` for an unknown one, `-EINVAL` for the nil account |
-| `ACCOUNT_INFO` | `admin` for any account, an account client for its own | returns the limits and the usage of one account |
+| `ACCOUNT_SET_QUOTA` | `admin` | sets or clears limits for the UUID, including before it owns storage or has a certificate |
+| `ACCOUNT_INFO` | `admin` for any account, an account client for its own | returns effective limits and current usage, including defaults for a UUID with no quota row |
 
-`ACCOUNT_SET_QUOTA` carries, for each of the three limits, one of three
+`ACCOUNT_SET_QUOTA` carries, for each supported limit, one of three
 actions: **keep** it, **set** it to a value, or make it **unlimited**. The MDS
 applies them to the account's row in one transaction, so two administrators
 changing different limits at once both succeed and neither overwrites the
 other; a client never reads a row and writes it back. Setting the same limit
-twice is the last writer's, which is the intent of setting. Like every
-mutating MDS request it carries an `idempotency_key` ([MDS
-design](mds.md#idempotent-mutations)): a request resent after a lost reply is
-answered with its recorded result and is not applied again, so a delayed retry
-of an earlier `set` cannot restore a limit a later one has changed. Unlimited is
-an action, not a magic number.
+twice is the last writer's, which is the intent of setting. Like the object
+mutations, it carries an `idempotency_key` ([MDS design](mds.md#idempotent-mutations)).
+A request resent after a lost reply receives the recorded result, so a delayed retry
+of an earlier `set` cannot restore a limit a later one has changed. The
+replay record uses the command type and account UUID with the existing
+24-hour retention. An explicit action represents unlimited.
 
 A limit is a value of `0` to `INT64_MAX` (2^63 − 1 bytes or items), the range
 of the store's signed 64-bit integers; a larger one is refused with `-EINVAL`.
@@ -210,49 +218,47 @@ limit is checked as `INT64_MAX`: a charge that would take a counter past it is
 refused with `-EDQUOT` like any other, and the size × copies of a request is
 computed with overflow checking, so a counter is always representable.
 
-`LIST_ACCOUNTS` rows grow the limits and the usage, so a provider's console
-lists every account with its figures in one paged call, and the answer to
-`ACCOUNT_INFO` is the row of one account.
+The control plane supplies the UUIDs it wants to query from its identity
+inventory. `ACCOUNT_INFO` reads one UUID at a time.
 
-Refusals use `-EDQUOT` (the standard errno for this) on `OBJ_CREATE`,
-`OBJ_RESIZE`, `OBJ_COMMIT_VERSION` and `OBJ_TRANSFER`. A client that opens a
-mirror, a transfer or a resize through the library gets it back unchanged;
-`rawstor_strerror`-style text and the CLI say "quota exceeded", naming the
-dimension that failed (bytes, objects or versions) in the CLI message so that
-the user does not have to guess.
+`OBJ_CREATE`, `OBJ_RESIZE`, `OBJ_COMMIT_VERSION` and `OBJ_TRANSFER` return
+`-EDQUOT` when a charge exceeds the quota. The library propagates that errno.
+A negotiated error payload identifies the failing dimension (bytes, objects
+or versions) so the CLI can report it. Without the payload the CLI reports
+the errno.
 
-The frame layouts change with the account rows, behind the compatibility rule
-in [MDS design](mds.md#compatibility-stance): a wire change is a feature bit in
-`HANDSHAKE`, and a client and a server that do not share it refuse each
-other.
+Clients send the new commands only when the server accepts the quota
+`HANDSHAKE` feature bit. The server still enforces quota for existing
+object commands over connections that did not negotiate the new payload.
+See [Compatibility stance](mds.md#compatibility-stance).
 
 ## MDS side
 
-The `accounts` table grows six columns: three nullable limits and three usage
-counters, all signed 64-bit integers (`0` to `INT64_MAX`, see
-[Wire protocol](#wire-protocol)):
+Add a quota table keyed by account UUID next to the
+[MDS tables](mds-database.md). The quota table stores limits and counters.
+Object and witness owner UUIDs continue to come from the PKI and require
+no foreign key to quota state.
 
 ```text
-accounts(id, created_at,
-         quota_bytes, quota_objects, quota_versions,      -- NULL = unlimited
-         used_bytes,  used_objects,  used_versions)
+account_quotas(account_id PRIMARY KEY,
+               quota_bytes, quota_objects, quota_versions,
+               used_bytes, used_objects, used_versions)
 ```
 
-The default account is registered at creation with no limits and is charged like
-any other; the administrator can limit it, for it is where unnamed creates of
-providers and insecure clients land. A database written before quotas is
-refused at start (`-EPROTO`) like one written before accounts: there are no
-installations to migrate ([Accounts](accounts.md#mds)).
+The six values use signed 64-bit integers in the range from 0 to
+`INT64_MAX`. A `NULL` limit means unlimited. Create a row on the first
+charge or explicit quota update. A successful update against an unused UUID
+persists policy with zero usage. The default account uses the same quota
+rules and can be limited by its [fixed UUID](accounts.md#model).
 
-`MDSStore` gets one internal function, `charge(account, delta)`, called from
-inside the transaction of every mutation of the table above, and a matching
-refund path; no command updates the counters any other way. Placement does not
-look at quotas: a request that passes the quota is placed as before, and one
-that fails it never reaches placement.
+Bump the SQLite schema version. Opening an older schema fails with
+`-EPROTO`. Plan for the recovery limitations before replacing an older
+database. See [Reconstruct](#reconstruct).
 
-`ACCOUNT_REMOVE` is unchanged: it still answers `-EBUSY` while the account owns
-an object, and so also while any usage is non-zero. A quota does not make
-removal harder.
+`ObjectStore` centralizes charge and refund logic in the write transactions
+for the mutations listed above. Validate inputs and check the quota before
+placement. A transfer applies the destination charge, source refund and
+ownership change in one transaction.
 
 ## Direct OST allocation
 
@@ -276,15 +282,16 @@ What can be done about direct allocation, in the order of cost:
 1. **Visibility (stage 5).** The OST already keeps every member's owner in its
    metadata record, so it can report, per account, how many members and bytes it
    holds, and `ACCOUNT_INFO` on an OST answers with these figures and no limit.
-   The administrator (or a control plane) sums them over the OSTs and compares
-   them with the MDS usage of the account; the difference is what was allocated
-   behind the MDS's back. Nothing is refused; it makes squatting visible and
-   removable.
+   The administrator or control plane can compare these totals with MDS
+   usage to investigate discrepancies. Degraded layouts, outstanding
+   creates or deletes, backend rounding and unregistered versions also
+   affect the comparison. Identifying a specific direct allocation requires
+   comparing member identities with the MDS layout.
 2. **Allocation grants (stage 6).** The MDS issues a signed grant naming the
-   account, the object UUID, the OST, the offset and the size, and charges it to
-   the quota when it issues it (the `OBJ_CREATE` and `OBJ_RESIZE` descriptors
-   would carry them). An OST verifies the signature against a trusted MDS key,
-   the way it verifies a certificate, without an online MDS, and an `ALLOCATE`
+   account, the object UUID, the OST, the offset and the size, and binds it
+   to the quota charge already committed for the MDS layout. Replies to
+   `OBJ_CREATE` and `OBJ_RESIZE` would carry the grants. An OST verifies
+   the signature against a trusted MDS key without an online MDS. An `ALLOCATE`
    that carries a valid grant is within the quota by construction. This is both
    the global bound and the *verifiable ownership evidence* that the
    [namespace plan](accounts.md#planned-allocation-namespace-isolation) asks
@@ -300,35 +307,41 @@ require B to be unable to obstruct A are not met by anything in this document.
 
 ## Reconstruct
 
-`--reconstruct` rebuilds the map from the OSTs, so the **usage** is recomputed
-from the objects it restores (the chunk sizes and copy counts it finds), and
-the counters match the map by construction. The **limits** are
-administration, not a property of a chunk; no OST holds them. A reconstructed
-account therefore comes back **closed**, with every limit `0`, rather than
-unlimited: until the administrator restores its limits with `account quota set`
-(or `--bytes - --objects - --versions -` for an account that never had any), it
-can read, write and remove what it has but cannot provision anything new, so
-the period between the reconstruction and the restoration cannot be used to
-exceed the former quota. The control plane that sets the limits keeps its own
-record, as it already does for account names. A database that is merely
-restored from a backup keeps its limits and is not closed.
+[`--reconstruct`](mds.md#reconstruct--dr) rebuilds the live object layouts
+from the surviving DATA members. Recompute usage from the descriptors in
+the reconstructed database in the same transaction. Use each recovered
+object's `logical_size` and `width`, just as for an ordinary quota check.
+The current scan skips versions, so its rebuilt `used_versions` is zero.
+An operator restoring capacity after recovery must account for OST data
+outside the recovered layout.
+
+OSTs hold no quota limits. Reconstruction sets all limits to zero and
+persists that fallback for UUIDs with no quota row, including accounts that
+owned no recovered objects. Use that fallback until the control plane
+restores the saved policy for each UUID with `account quota set`. This
+includes explicitly setting unlimited limits for accounts that had them.
+Existing data stays accessible under the ordinary permissions and removal
+continues to refund usage. Restoring a database backup without running
+`--reconstruct` preserves its recorded limits and counters.
 
 ## CLI
+
+These commands describe the proposed CLI.
 
 ```bash
 rawstor account quota show mds://10.0.0.2:7776 <uuid>
 rawstor account quota set  mds://10.0.0.2:7776 <uuid> --bytes 1T --objects 100 --versions 20
 rawstor account quota set  mds://10.0.0.2:7776 <uuid> --bytes -        # unlimited again
 rawstor account quota set  mds://10.0.0.2:7776 <uuid> --bytes 0        # no new provisioning
-rawstor account list       mds://10.0.0.2:7776                         # + quota and usage columns
-rawstor account quota show mds://<uuid>@10.0.0.2:7776                 # an account client: its own
+rawstor account quota show mds://10.0.0.2:7776                        # own account from the certificate
 ```
 
 `set` changes only the limits it names and leaves the rest as they are; the
 MDS applies the named ones atomically (see [Wire protocol](#wire-protocol)),
-so concurrent `set`s of different limits do not interfere. Sizes use the suffixes `object create --size` already
-takes. `show` prints each limit, the usage and what remains. `-` means
-unlimited, `0` means none.
+so concurrent updates to different limits do not interfere. Sizes use the
+same suffixes as `object create --size`. `show` prints each limit, its usage
+and what remains. An account client can omit the UUID to query the account
+in its certificate. An administrator supplies the UUID explicitly.
 
 The C API (`rawstor_location_account_quota()`, `rawstor_location_set_account_quota()`)
 and pyrawstor (`Location.account_quota(account)`, `Location.set_account_quota(account,
@@ -336,13 +349,12 @@ bytes=..., objects=..., versions=...)`) take the same fields.
 
 ## Permissions
 
-`ACCOUNT_SET_QUOTA` is a provider `admin` operation, in the class of account
-creation and transfer: an account manager must never be able to raise its own
-limit, so no certificate permission bit enables it for an account client.
-`ACCOUNT_INFO` for the caller's own account needs only a valid account
-certificate of any role, since it reveals nothing the account cannot already
-derive from its own objects. An insecure client is an administrator by
-definition ([Security](security.md)) and can do both.
+`ACCOUNT_SET_QUOTA` requires a provider `admin` certificate. An account
+client can read the limit and usage of its own UUID with `ACCOUNT_INFO`
+regardless of its object permissions. The MDS uses the signed account
+identity and checks the requested UUID against it. In plaintext
+`--insecure` mode, callers can perform both operations without credentials.
+See [Authorization](configuration.md#authorization).
 
 ## Not here
 
@@ -358,38 +370,34 @@ definition ([Security](security.md)) and can do both.
 
 ## Tests
 
-Each stage is tested at the layer it adds, through existing interfaces:
+Each stage is tested through the interfaces it adds.
 
-- stage 1 (MDS store): create and grow up to the limit and refuse the next
-  chunk with `-EDQUOT` leaving the map and the counters untouched; the limit
-  `0` freezes an account and an absent one lifts it; removal and a failed
-  create refund exactly what was charged; a replayed `OBJ_CREATE` and
-  `OBJ_RESIZE` charge once; counters equal the sum over the map after a mixed
-  run; two concurrent creates that cannot both fit produce one success and one
-  `-EDQUOT`; a limit below the usage refuses growth and allows removal;
-- stage 2: set, clear and merge of limits; an account client reads its own
-  figures and is refused another account's and `ACCOUNT_SET_QUOTA`; an OST
-  answers `-ENOSYS`; `LIST_ACCOUNTS` pages carry the figures; the CLI message
-  names the failing dimension; `show` and `set` over TLS with an account
-  certificate and an admin one;
-- stage 3: a version charges its worst case and counts once, removal refunds
-  it; `versions` limit alone; transfer refused when the destination would
-  overflow and leaving both accounts as they were, accepted when it fits and
-  moving the whole charge, versions included; a transfer replayed after a lost
-  reply does not move the charge twice;
-- stage 2 also: two concurrent `ACCOUNT_SET_QUOTA` naming different limits both
-  take effect; a `set` replayed after a later one is answered from the record
-  and does not undo it; a limit above `INT64_MAX` is `-EINVAL`; an unlimited
-  account refuses a charge that would pass `INT64_MAX`;
-- stage 4: `--reconstruct` yields counters equal to the map and accounts
-  closed (limits `0`) until restored; a restored database keeps both; the start-up consistency
-  check detects a hand-corrupted counter.
-
-- stage 5: an OST reports per-account counters equal to its member records,
-  rebuilt equal after a restart, and an account client reads only its own;
-  the sum over the OSTs matches the MDS usage when nothing was allocated
-  directly and exceeds it by exactly the direct allocations otherwise;
-- stage 6: tests are defined with the grant format and the ownership model.
+- Stage 1. Create and grow up to the limit. The next charge returns `-EDQUOT`
+  and leaves the layout and counters unchanged. Removal and failed create
+  rollback refund the charge once. A failed OST allocation during resize
+  keeps the larger layout charged. Replayed creates and resizes charge once.
+  A live-object transfer moves its charge once, with no change for a
+  same-owner transfer. Test the default account and two concurrent creates
+  that fit separately but cannot both fit. After reconstruction, verify the
+  charge against a degraded live layout and check zero limits for recovered
+  owners and UUIDs with no row. Reopen the database to verify the default
+  persists.
+- Stage 2. Set limits on an unused UUID, clear them and verify default reads
+  for a UUID with no row. Verify nil UUID rejection, own-account reads and
+  cross-account and write authorization. Concurrent partial updates both
+  take effect. A replayed update does not undo a later one. Reject limits
+  above `INT64_MAX` and charges that would overflow an unlimited counter.
+  Verify CLI output with and without the negotiated error payload.
+- Stage 3. Count and charge a version using its committed descriptor,
+  including when the live object later grows. Verify cleanup on quota
+  rejection, refund on removal and `-EBUSY` on direct `OBJ_REMOVE` with
+  versions. A transfer checks and moves the live and version usage once.
+- Stage 4. Restoring a backup keeps the saved quota. The startup check
+  detects corrupted counters.
+- Stage 5. Verify the OST report against member metadata, including direct
+  allocations and a restart. Verify that an account client reads only its
+  own totals.
+- Stage 6. Define tests with the grant format and ownership model.
 
 An end-to-end test creates objects under a vhost-like writer until the quota
 is hit and checks that the writer on the objects it already has is not
@@ -397,33 +405,31 @@ disturbed by the refusal.
 
 ## Implementation stages
 
-1. **The store.** The six columns, `charge`/refund inside the mutations'
-   transactions, `-EDQUOT` on `OBJ_CREATE` and `OBJ_RESIZE`, and the limits set
-   for tests through the store API only. No protocol, no CLI: the value is the
-   enforcement and its tests.
-2. **Administration.** `ACCOUNT_SET_QUOTA`, `ACCOUNT_INFO`, the extended
-   `LIST_ACCOUNTS`, the feature bit; the CLI, C API and pyrawstor; the docs
-   ([Accounts](accounts.md), [Security](security.md), [Protocol](protocol.md),
-   [Known limitations](limitations.md)) updated with the final surface.
-3. **Versions and transfer.** The worst-case charge of a version and the
-   `versions` limit; the destination check and usage move of `OBJ_TRANSFER`.
-4. **Reconstruct and consistency.** Recomputing the usage in `--reconstruct`;
-   the start-up counter check.
-
-5. **OST usage report.** Per-account counters of the members an OST holds,
-   built from their metadata records, `ACCOUNT_INFO` on an OST (usage only, no
-   limits, and `ACCOUNT_SET_QUOTA` is still `-ENOSYS` there). Independent of
-   stages 1-4.
-6. **Allocation grants.** MDS-issued signed grants charged to the quota and
-   verified by the OST, which close squatting and make the quota a bound on
-   direct allocation. Designed with the ownership model of the
+1. **The store.** Add the quota table and charge live objects on create,
+   grow, remove and transfer. Set limits through the store interface in
+   tests. Replays and accounting use the same transaction. Rebuild usage
+   with the live layouts during reconstruction and persist zero defaults.
+2. **Administration.** Add `ACCOUNT_SET_QUOTA`, `ACCOUNT_INFO` and the
+   negotiated error detail. Expose live-object limits and usage through the
+   CLI, C API and pyrawstor. Update [Accounts](accounts.md),
+   [Security](security.md), [Protocol](protocol.md) and
+   [Known limitations](limitations.md).
+3. **Versions.** Add the worst-case version charge to bytes and expose
+   the count and limit. Before enforcing the new accounting, include
+   the version rows already registered in the database. Move version
+   usage together with live usage on transfer.
+4. **Recovery verification.** Add the startup counter check and verify that
+   restoring database backups preserves usage and limits.
+5. **OST usage report.** Read per-account local usage from member metadata
+   through `ACCOUNT_INFO` on OST. This stage is independent of stages 1–4.
+6. **Allocation grants.** Have the OST verify MDS-signed grants bound to
+   charged allocations. Design the grant with the
    [namespace plan](accounts.md#planned-allocation-namespace-isolation).
 
-Stage 1 is the substance; the rest is surface and bookkeeping. Changing the
-number of mirrors and migration ([Migration](migration.md#permissions-and-capacity))
-pick up the same `charge` call when they are implemented: a mirror added
-charges the owner and one that would exceed the quota is refused before
-`OBJ_RECONFIGURE_BEGIN`.
+Mirror count changes and migration use the same accounting when implemented.
+[The migration plan](migration.md#permissions-and-capacity) charges temporary
+copies at `OBJ_RECONFIGURE_BEGIN` before allocating them and releases the
+charge for copies discarded on completion or rollback.
 
 ## Open questions
 

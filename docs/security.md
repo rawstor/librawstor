@@ -401,9 +401,9 @@ Initial allocation has a known unresolved namespace gap: an account-wide client
 certificate does not prove global ownership of a UUID when the requested OST
 member has no local metadata. A manager can occupy another account's future
 member key. See the [allocation namespace plan](accounts.md#planned-allocation-namespace-isolation)
-for the impact, architectural alternatives and acceptance criteria. This is
-separate from intentional direct OST access; account [quotas](quotas.md#direct-ost-allocation)
-do not cover direct allocations until MDS-issued grants exist.
+for the impact, architectural alternatives and acceptance criteria.
+The [quota design](quotas.md#direct-ost-allocation) proposes MDS-issued
+allocation grants as a way to bound direct allocation and prove ownership.
 
 ## Accounts
 
@@ -424,7 +424,8 @@ certificates and the stored object owner UUIDs.
 
 See [Accounts](accounts.md) and [Protocol](protocol.md).
 
-Quotas are designed in [Quotas](quotas.md); rate limits and noisy-neighbour control are a separate task.
+[Account quotas](quotas.md) describes the planned MDS provisioning limits
+and their authorization rules.
 
 ## The cost of TLS on the hot path
 

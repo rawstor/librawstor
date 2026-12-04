@@ -272,11 +272,12 @@ namespace interference and availability.
    who establishes ownership, how an OST verifies it on first allocation, and
    how transfer and revocation update it without requiring MDS on every I/O.
    Neither option is selected or implemented yet.
-2. **Define the scope of local hardening.** Per-account OST usage reports
-   ([Quotas](quotas.md#direct-ost-allocation)) make squatting visible. An object-level owner record on an
-   OST can prevent allocation of a foreign offset when that OST already knows
-   the object. Document that this alone does not protect an OST that has never
-   seen the UUID, and do not treat it as a complete global-namespace fix.
+2. **Define the scope of local hardening.** The proposed per-account OST
+   usage reports ([Quotas](quotas.md#direct-ost-allocation)) help investigate
+   unexpected allocations. An object-level owner record on an OST can prevent
+   allocation of a foreign offset when that OST already knows the object.
+   Document that this alone does not protect an OST that has never seen the
+   UUID, and do not treat it as a complete global-namespace fix.
 3. **Update the affected contracts.** Cover allocation, lookup, listing,
    versions, deletion, mirror repair, reconstruction and provider operations.
    Define explicit account context for privileged requests and compatibility
@@ -453,7 +454,7 @@ records.
 
 ## Not here
 
-TLS authentication, certificate roles and object restrictions enforce
-account access; see [Security](security.md). Per-account quotas are designed
-in [Quotas](quotas.md); rate limits and bandwidth are separate work. An insecure deployment has no authenticated account
-boundary.
+TLS authentication, certificate roles and object restrictions enforce account
+access. See [Security](security.md). An insecure deployment has no authenticated
+account boundary. [Account quotas](quotas.md) describes the planned MDS
+provisioning limits keyed by the account UUID from the identity service.
