@@ -41,6 +41,7 @@ const RawstorFrameMetaPayload clean_meta_1mb = {
     .chunk_shift = 0,
     .width = 1,
     .member_role = RAWSTOR_MEMBER_DATA,
+    .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
     .writers = 0,
     .config =
         {

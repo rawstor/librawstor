@@ -310,6 +310,43 @@ rawstd::Task<uint64_t> Backend::_obj_create(
     co_return out.revision;
 }
 
+rawstd::Task<RawstorObjectConfig>
+Backend::chunk_config(const RawstdUUID& id, uint64_t offset, uint64_t epoch) {
+    RawstorFrameBasic request{};
+    request.head.magic = RAWSTOR_MAGIC;
+    request.head.cmd = RAWSTOR_CMD_GET_CHUNK_CONFIG;
+    uuid_to_bytes(id, request.payload.object_id);
+    request.payload.offset = offset;
+    request.payload.val = epoch;
+    RawstorFrameConfig frame{};
+    auto data = co_await exchange(
+        &request, sizeof(request), request.head.cmd, sizeof(frame)
+    );
+    if (data.size() != sizeof(frame)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+    }
+    memcpy(&frame, data.data(), sizeof(frame));
+    RawstorObjectConfig config{};
+    if (rawstor_frame_config_decode(&frame, &config)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+    }
+    co_return config;
+}
+
+rawstd::Task<void> Backend::set_chunk_config(
+    const RawstdUUID& id, uint64_t offset, const RawstorObjectConfig& config
+) {
+    RawstorFrameSetChunkConfig request{};
+    request.basic.head.magic = RAWSTOR_MAGIC;
+    request.basic.head.cmd = RAWSTOR_CMD_SET_CHUNK_CONFIG;
+    uuid_to_bytes(id, request.basic.payload.object_id);
+    request.basic.payload.offset = offset;
+    if (int err = rawstor_frame_config_encode(&request.config, &config)) {
+        RAWSTD_THROW_SYSTEM_ERROR(err);
+    }
+    co_await exchange(&request, sizeof(request), request.basic.head.cmd, 0);
+}
+
 rawstd::Task<WireLayout>
 Backend::_resolve(const RawstdUUID& id, const RawstdUUID& version_id) {
     RawstorFrameBasic request{
@@ -658,7 +695,7 @@ rawstd::Task<void> Backend::create(
         // flat string, and already rolls back whatever chunks it managed
         // to create before a later one's own failure -- only the object
         // layout registration itself is left for this call to roll back.
-        co_await Target(build_target_uris(layout, RawstdUUID{}))
+        co_await Target(build_target_uris(layout, RawstdUUID{}), location())
             .create(_queue, object_spec(layout), owner);
     } catch (...) {
         error = std::current_exception();
@@ -733,7 +770,8 @@ rawstd::Task<void> Backend::remove(
     // across every URI of every chunk group in build_target_uris()'s
     // own flat string.
     try {
-        co_await Target(build_target_uris(layout, RawstdUUID{})).remove(_queue);
+        co_await Target(build_target_uris(layout, RawstdUUID{}), location())
+            .remove(_queue);
     } catch (const std::system_error& e) {
         if (e.code().value() != ENOENT) {
             throw;
@@ -783,6 +821,11 @@ rawstd::Task<void> Backend::resize(
      * idempotency_key finishes the job.
      */
     for (uint64_t i = resized.old_nchunks; i < after.chunks.size(); ++i) {
+        const uint64_t offset = i * after.chunk_size;
+        std::optional<RawstorObjectConfig> initial;
+        if (after.chunks[i].size() > 1) {
+            initial = co_await chunk_config(id, offset, 1);
+        }
         for (const auto& member : after.chunks[i]) {
             auto slot = co_await Slot::create(_queue, slot_location(member));
             std::exception_ptr error;
@@ -801,6 +844,21 @@ rawstd::Task<void> Backend::resize(
                 }
             } catch (...) {
                 error = std::current_exception();
+            }
+            if (!error && initial) {
+                try {
+                    auto meta = (co_await slot->meta(id, offset, {})).front();
+                    if (!meta.config.epoch &&
+                        !co_await slot->sync_accept(
+                            id, offset, member.slot_index, {1, 1}, {}, *initial,
+                            meta
+                        ) &&
+                        !meta.config.epoch) {
+                        RAWSTD_THROW_SYSTEM_ERROR(EAGAIN);
+                    }
+                } catch (...) {
+                    error = std::current_exception();
+                }
             }
             co_await slot->close();
             if (error) {

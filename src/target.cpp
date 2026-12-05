@@ -3,6 +3,7 @@
 
 #include "chunk.hpp"
 #include "location.hpp"
+#include "mds_backend.hpp"
 #include "object.hpp"
 #include "opts.h"
 #include "slot.hpp"
@@ -305,7 +306,8 @@ rawstd::Task<void> create_one(
 }
 
 rawstd::Task<void> initialize_members(
-    rawio::Queue& queue, const std::vector<rawstd::URI>& members
+    rawio::Queue& queue, const std::vector<rawstd::URI>& members,
+    const std::optional<rawstd::URI>& mds_location
 ) {
     RawstdUUID generation{};
     if (rawstd_uuid7_init(&generation) != 0) {
@@ -318,6 +320,24 @@ rawstd::Task<void> initialize_members(
     config.nroles = static_cast<uint8_t>(members.size());
     for (size_t i = 0; i < members.size(); ++i) {
         config.roles[i] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+    }
+    if (members.size() > 1) {
+        auto backend = std::static_pointer_cast<rawstor::mds::Backend>(
+            co_await rawstor::Backend::create(queue, mds_location.value())
+        );
+        std::exception_ptr error;
+        try {
+            config = co_await backend->chunk_config(
+                uuid_from_target(members.front()),
+                extract_offset(members.front()), 1
+            );
+        } catch (...) {
+            error = std::current_exception();
+        }
+        co_await backend->close();
+        if (error) {
+            std::rethrow_exception(error);
+        }
     }
     // Persist one CLEAN generation on all members. A witness is last in
     // the location list and becomes a voter only after the data members.
@@ -1321,7 +1341,11 @@ TargetPath parse_target_path(const std::string& path) {
 // plain, non-mds:// target's URIs all carry no offset segment at all --
 // extract_offset()'s own default of 0 for all of them puts every one of
 // them in the same single bucket, the ordinary single-chunk case.
-Target::Target(const std::vector<rawstd::URI>& uris) {
+Target::Target(
+    const std::vector<rawstd::URI>& uris,
+    std::optional<rawstd::URI> mds_location
+) :
+    _mds_location(std::move(mds_location)) {
     validate_not_empty(uris);
 
     // The whole target's own identity (Target's own class doc comment,
@@ -1425,6 +1449,10 @@ rawstd::Task<void> Target::create(
                 RAWSTOR_OBJECT_MAX_WIDTH
             );
             RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+        }
+        if (uris.size() > 1 && !_mds_location) {
+            rawstd_error("Mirroring requires an MDS target\n");
+            RAWSTD_THROW_SYSTEM_ERROR(EOPNOTSUPP);
         }
     }
     if (sp.failure_domain > UINT8_MAX) {
@@ -1545,7 +1573,7 @@ rawstd::Task<void> Target::create(
                 // An mds:// target names a logical object: the chunks the
                 // MDS creates on its locations record their own register.
                 if (!is_opaque(uris)) {
-                    co_await initialize_members(queue, uris);
+                    co_await initialize_members(queue, uris, _mds_location);
                 }
             } catch (...) {
                 eptr = std::current_exception();
@@ -1782,7 +1810,7 @@ rawstd::Task<std::vector<Target>> Target::chunks(rawio::Queue& queue) const {
     if (!is_opaque(_uris)) {
         std::vector<Target> targets;
         for (const auto& group : chunk_uris_by_offset(_uris)) {
-            targets.emplace_back(group);
+            targets.emplace_back(group, _mds_location);
         }
         co_return targets;
     }
@@ -1833,7 +1861,7 @@ rawstd::Task<Target> Target::_expand(rawio::Queue& queue) const {
     std::vector<rawstd::URI> members = co_await targets_one(
         queue, strip_path(_uris.front()), object_id(), _version_id
     );
-    co_return Target(members);
+    co_return Target(members, strip_path(_uris.front()));
 }
 
 rawstd::Task<std::vector<Target>> Target::slots(rawio::Queue& queue) const {
@@ -1969,6 +1997,22 @@ rawstd::Task<bool> Target::sync_accept(
         co_await _member_location(queue, offset, member_index);
     RawstdUUID id = uuid_from_target(_uris.front());
 
+    if (is_opaque(_uris) && config.nroles > 1) {
+        auto backend = std::static_pointer_cast<mds::Backend>(
+            co_await Backend::create(queue, strip_path(_uris.front()))
+        );
+        std::exception_ptr error;
+        try {
+            co_await backend->set_chunk_config(id, offset, config);
+        } catch (...) {
+            error = std::current_exception();
+        }
+        co_await backend->close();
+        if (error) {
+            std::rethrow_exception(error);
+        }
+    }
+
     std::unique_ptr<rawstor::Slot> slot =
         co_await rawstor::Slot::create(queue, location);
     bool accepted = false;
@@ -2096,6 +2140,10 @@ Target::open(rawio::Queue& queue, int flags) const {
     std::vector<std::vector<rawstd::URI>> chunk_locations;
     chunk_locations.reserve(chunks.size());
     for (const auto& chunk_uris : chunks) {
+        if (chunk_uris.size() > 1 && !_mds_location) {
+            rawstd_error("Mirroring requires an MDS target\n");
+            RAWSTD_THROW_SYSTEM_ERROR(EOPNOTSUPP);
+        }
         std::vector<rawstd::URI> locations;
         locations.reserve(chunk_uris.size());
         for (const auto& uri : chunk_uris) {
@@ -2109,7 +2157,7 @@ Target::open(rawio::Queue& queue, int flags) const {
     RawstdUUID last_version_id = extract_version_id(chunks.back().front());
     std::unique_ptr<Chunk> last = co_await Chunk::create(
         queue, chunk_locations.back(), last_id, last_offset, flags,
-        last_version_id
+        last_version_id, _mds_location
     );
 
     uint64_t chunk_size = last->spec().chunk_size;
@@ -2172,7 +2220,7 @@ Target::open(rawio::Queue& queue, int flags) const {
 
     co_return std::unique_ptr<Object>(new MultiChunkObject(
         queue, last_id, last_version_id, size, chunk_size, flags,
-        std::move(chunk_locations), std::move(last)
+        std::move(chunk_locations), std::move(last), _mds_location
     ));
 }
 

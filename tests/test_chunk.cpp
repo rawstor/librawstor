@@ -218,6 +218,7 @@ void expect_flush_write_order(bool later_first) {
         .chunk_shift = 0,
         .width = 1,
         .member_role = RAWSTOR_MEMBER_DATA,
+        .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
         .writers = 0,
         .config =
             {
@@ -397,6 +398,7 @@ TEST(ChunkTest, flush_flushes_the_write_it_waited_for) {
         .chunk_shift = 0,
         .width = 1,
         .member_role = RAWSTOR_MEMBER_DATA,
+        .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
         .writers = 0,
         .config =
             {

@@ -1,3 +1,4 @@
+#include "object.hpp"
 #include "target.hpp"
 
 #include <rawstd/uuid.h>
@@ -105,4 +106,29 @@ TEST(TargetParsePathTest, explicit_zero_offset_is_distinct_from_object_uri) {
     EXPECT_FALSE(object.explicit_offset);
     EXPECT_TRUE(chunk.explicit_offset);
     EXPECT_EQ(object.offset, chunk.offset);
+}
+
+TEST(TargetMirrorTest, direct_members_at_same_offset_require_mds) {
+    std::string target_uri =
+        "file:///a/" + id_str + ",file:///b/" + id_str + "/0";
+    auto uris = rawstd::URI::uriv(target_uri.c_str());
+    try {
+        rawstor::Target target(uris);
+        auto queue = rawio::Queue::create(16);
+        auto opened = target.open(*queue, 0);
+        while (!opened.done()) {
+            queue->wait();
+        }
+        opened.get();
+        FAIL() << "direct mirror accepted";
+    } catch (const std::system_error& error) {
+        EXPECT_EQ(error.code().value(), EOPNOTSUPP);
+    }
+}
+
+TEST(TargetMirrorTest, direct_chunks_at_different_offsets_are_supported) {
+    std::string target_uri =
+        "file:///a/" + id_str + "/0,file:///b/" + id_str + "/1000";
+    auto uris = rawstd::URI::uriv(target_uri.c_str());
+    EXPECT_NO_THROW((void)rawstor::Target(uris));
 }

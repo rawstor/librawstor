@@ -1,4 +1,6 @@
 #include "chunk.hpp"
+#include "mds_backend.hpp"
+#include <map>
 #include <rawstor/object.h>
 
 #include "config.h"
@@ -1006,9 +1008,11 @@ void Chunk::_unlock() noexcept {
 Chunk::Chunk(
     Private, rawio::Queue& queue, const RawstdUUID& id, uint64_t offset,
     bool readonly, bool force, RawstorObjectSpec spec, const RawstdUUID& owner,
-    std::vector<Member> members, std::shared_ptr<MirrorControl> control
+    std::vector<Member> members, std::shared_ptr<MirrorControl> control,
+    std::shared_ptr<mds::Backend> mds
 ) :
     _queue(queue),
+    _mds(std::move(mds)),
     _id(id),
     _offset(offset),
     _spec(spec),
@@ -1291,7 +1295,7 @@ namespace rawstor {
 rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     rawio::Queue& queue, const std::vector<rawstd::URI>& locations,
     const RawstdUUID& id, uint64_t offset, int flags,
-    const RawstdUUID& version_id
+    const RawstdUUID& version_id, std::optional<rawstd::URI> mds_location
 ) {
     if ((flags & ~(RAWSTOR_READONLY | RAWSTOR_FORCE)) != 0 ||
         (!rawstd_uuid_is_nil(&version_id) && (flags & RAWSTOR_READONLY) == 0)) {
@@ -1303,6 +1307,15 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     validate_not_empty(locations);
     validate_width(locations);
     validate_different_uris(locations);
+    std::shared_ptr<mds::Backend> mds;
+    if (locations.size() > 1) {
+        if (!mds_location) {
+            RAWSTD_THROW_SYSTEM_ERROR(EOPNOTSUPP);
+        }
+        mds = std::static_pointer_cast<mds::Backend>(
+            co_await Backend::create(queue, *mds_location)
+        );
+    }
     // A writable, live, mirrored open shares the chunk's control with
     // every other one of this process; any other open has one of its own.
     // The transition lock is held across the whole open, so it never reads
@@ -1431,6 +1444,35 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
             }
         }
     }
+    std::map<uint64_t, RawstorObjectConfig> configurations;
+    auto load_roles = [&](RawstorObjectMeta& meta,
+                          size_t index) -> rawstd::Task<void> {
+        if (!mds || !meta.config.epoch || !rawstd_uuid_is_nil(&version_id)) {
+            co_return;
+        }
+        auto it = configurations.find(meta.config.epoch);
+        if (it == configurations.end()) {
+            auto config =
+                co_await mds->chunk_config(id, offset, meta.config.epoch);
+            it = configurations.emplace(config.epoch, config).first;
+        }
+        const auto& expected = it->second;
+        if (index >= expected.nroles ||
+            meta.copy_role != expected.roles[index] ||
+            meta.config.sync_id != expected.sync_id ||
+            meta.config.resync_owner != expected.resync_owner ||
+            memcmp(
+                meta.config.sync_id_history, expected.sync_id_history,
+                sizeof(expected.sync_id_history)
+            ) != 0) {
+            RAWSTD_THROW_SYSTEM_ERROR(ENOTRECOVERABLE);
+        }
+        meta.config.nroles = it->second.nroles;
+        memcpy(meta.config.roles, it->second.roles, it->second.nroles);
+    };
+    for (size_t i = 0; i < metas.size(); ++i) {
+        co_await load_roles(metas[i], i);
+    }
     std::vector<bool> inspected(metas.size());
     for (size_t i = 0; i < metas.size(); ++i) {
         inspected[i] = metas[i].state != RAWSTOR_OBJECT_SYNC_STATE_UNREACHABLE;
@@ -1484,6 +1526,7 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
         bool unavailable = false;
         try {
             metas[i] = co_await *open_tasks[i];
+            co_await load_roles(metas[i], i);
             if (!rawstd_uuid_is_nil(&version_id)) {
                 drop_version_witness(metas[i], locations.size());
             }
@@ -1507,6 +1550,47 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
             rawstd_warning("Chunk::create(): %s\n", e2.what());
         }
         slots[i].reset();
+    }
+
+    if (shared) {
+        const auto latest = co_await mds->chunk_config(id, offset, 0);
+        if (latest.nroles != slots.size()) {
+            RAWSTD_THROW_SYSTEM_ERROR(ENOTRECOVERABLE);
+        }
+        for (size_t i = 0; i < slots.size(); ++i) {
+            auto& meta = metas[i];
+            if (!opened[i] || !meta.config.epoch ||
+                meta.config.epoch >= latest.epoch ||
+                latest.roles[i] == RAWSTOR_OBJECT_MEMBER_EXCLUDED) {
+                continue;
+            }
+            // Only replay an immediate successor on a member that took part
+            // in the preceding generation. A missing generation needs resync.
+            if (latest.epoch - meta.config.epoch != 1 ||
+                meta.copy_role == RAWSTOR_OBJECT_MEMBER_EXCLUDED ||
+                meta.copy_role == RAWSTOR_OBJECT_MEMBER_UNKNOWN ||
+                i >= meta.config.nroles ||
+                meta.config.roles[i] != meta.copy_role) {
+                continue;
+            }
+            const auto counter =
+                std::max(meta.promised.counter, meta.accepted.counter);
+            if (counter == UINT64_MAX) {
+                RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
+            }
+            const RawstorObjectBallot ballot{
+                counter + 1, control->proposer_id()
+            };
+            if (!co_await slots[i]->sync_prepare(id, offset, ballot, meta) ||
+                meta.config.epoch + 1 != latest.epoch ||
+                !co_await slots[i]->sync_accept(
+                    id, offset, static_cast<uint8_t>(i), ballot, {}, latest,
+                    meta
+                )) {
+                RAWSTD_THROW_SYSTEM_ERROR(EAGAIN);
+            }
+            co_await load_roles(meta, i);
+        }
     }
 
     co_await recreate_missing(
@@ -1576,7 +1660,7 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     std::unique_ptr<Chunk> chunk = std::make_unique<Chunk>(
         Private(), queue, id, offset, (flags & RAWSTOR_READONLY) != 0,
         (flags & RAWSTOR_FORCE) != 0, std::move(spec), owner,
-        std::move(members), control
+        std::move(members), control, std::move(mds)
     );
     open_guard.opened = true;
 
@@ -1611,6 +1695,15 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
         chunk->_resync_seen = control->resync_sequence();
     }
 
+    if (shared) {
+        try {
+            co_await chunk->_adopt();
+        } catch (...) {
+            open_guard.control->unlock_transition();
+            open_guard.control.reset();
+            throw;
+        }
+    }
     open_guard.control->unlock_transition();
     open_guard.control.reset();
 
@@ -1764,6 +1857,34 @@ private:
  * decision needs a majority of all the members, so a chunk below it
  * freezes like any other lost quorum.
  */
+rawstd::Task<RawstorObjectConfig>
+Chunk::_change(RegisterTransport& transport, ConfigChange transform) {
+    if (!_mds) {
+        co_return co_await _control->proposer().change(
+            transport, std::move(transform)
+        );
+    }
+    auto current = co_await _mds->chunk_config(_id, _offset, 0);
+    auto proposed = transform(current);
+    if (proposed) {
+        if (proposed->epoch < current.epoch) {
+            RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+        }
+        co_await _mds->set_chunk_config(_id, _offset, *proposed);
+        current = *proposed;
+    }
+    co_return co_await _control->proposer().change(
+        transport,
+        [&](const RawstorObjectConfig& accepted)
+            -> std::optional<RawstorObjectConfig> {
+            if (accepted.epoch > current.epoch) {
+                RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+            }
+            return current;
+        }
+    );
+}
+
 rawstd::Task<void> Chunk::_decide(
     const RawstorObjectConfig& value, const std::vector<bool>& accepting,
     std::vector<size_t>& failed
@@ -1776,7 +1897,7 @@ rawstd::Task<void> Chunk::_decide(
     // overwritten with this process' view of the chunk.
     std::optional<RawstorObjectConfig> foreign;
     try {
-        co_await c.proposer().change(
+        co_await _change(
             transport,
             [&](const RawstorObjectConfig& current)
                 -> std::optional<RawstorObjectConfig> {
@@ -1840,13 +1961,24 @@ void Chunk::_adopt_locked(const RawstorObjectConfig& v) {
  */
 rawstd::Task<void> Chunk::_adopt() {
     MirrorControl& c = *_control;
+    if (_members.size() == 1) {
+        auto meta =
+            (co_await _members.front().slot->meta(_id, _offset, {})).front();
+        std::lock_guard<std::mutex> guard(c.mutex());
+        if (meta.config.epoch > c.epoch_locked()) {
+            meta.config.nroles = 1;
+            meta.config.roles[0] = meta.copy_role;
+            _adopt_locked(meta.config);
+        }
+        co_return;
+    }
     RegisterTransport transport{
         *this, std::vector<bool>(_members.size(), true),
         std::vector<bool>(_members.size(), false)
     };
     RawstorObjectConfig decided;
     try {
-        decided = co_await c.proposer().change(
+        decided = co_await _change(
             transport,
             [](const RawstorObjectConfig&)
                 -> std::optional<RawstorObjectConfig> { return std::nullopt; }
@@ -1893,8 +2025,7 @@ void Chunk::_reconcile_sync_set() {
 
     for (size_t i = 0; i < _members.size(); ++i) {
         const Member& m = _members[i];
-        bool syncing = i < m.meta.config.nroles &&
-                       m.meta.config.roles[i] == RAWSTOR_OBJECT_MEMBER_SYNCING;
+        bool syncing = m.meta.copy_role == RAWSTOR_OBJECT_MEMBER_SYNCING;
         if (m.reachable && syncing) {
             rawstd_warning(
                 "Mirror member with interrupted resync is stale: %s\n",
@@ -2051,8 +2182,7 @@ void Chunk::_reconcile_sync_set() {
         if (state[i] == MemberState::IN_SYNC) {
             continue;
         }
-        bool syncing = i < m.meta.config.nroles &&
-                       m.meta.config.roles[i] == RAWSTOR_OBJECT_MEMBER_SYNCING;
+        bool syncing = m.meta.copy_role == RAWSTOR_OBJECT_MEMBER_SYNCING;
         if (!m.reachable || (m.meta.config.sync_id == sync_id && !syncing)) {
             ++unrecorded_stale;
         }
@@ -3633,7 +3763,7 @@ rawstd::Task<void> Chunk::_exclude_syncing(size_t idx, bool own) {
         *this, accepting, std::vector<bool>(_members.size(), false)
     };
     const size_t n = _members.size();
-    RawstorObjectConfig decided = co_await c.proposer().change(
+    RawstorObjectConfig decided = co_await _change(
         transport,
         [&](const RawstorObjectConfig& current)
             -> std::optional<RawstorObjectConfig> {
@@ -3852,7 +3982,7 @@ rawstd::Task<bool> Chunk::_exclude_for_heal(size_t idx) {
             *this, accepting, std::vector<bool>(_members.size(), false)
         };
         const size_t n = _members.size();
-        RawstorObjectConfig decided = co_await c.proposer().change(
+        RawstorObjectConfig decided = co_await _change(
             transport,
             [&](const RawstorObjectConfig& current)
                 -> std::optional<RawstorObjectConfig> {

@@ -238,6 +238,7 @@ struct RawstorObjectMeta {
     uint8_t account_id[16];
     struct RawstorObjectSpec spec;
     enum RawstorMemberRole member_role;
+    uint8_t copy_role; /**< This copy's mirror role at config.epoch. */
     enum RawstorObjectSyncStateValue state;
     /** Sessions open for writing on the copy right now. */
     uint32_t writers;

@@ -268,7 +268,10 @@ TEST(MemberStateTest, abandoned_writer_loses_the_copy) {
     // A later clean departure does not hide it, and neither does a new
     // configuration.
     write_one(*queue, *b);
-    RawstorObjectConfig config = f.meta(*queue).config;
+    auto copy = f.meta(*queue);
+    RawstorObjectConfig config = copy.config;
+    config.nroles = 1;
+    config.roles[0] = copy.copy_role;
     config.epoch += 1;
     run(*queue, rawstor::tests::force_config(*queue, f.target, 0, config));
     run(*queue, b->close());
@@ -312,8 +315,8 @@ TEST(
     EXPECT_EQ(meta.state, RAWSTOR_OBJECT_SYNC_STATE_DIRTY);
     EXPECT_EQ(meta.config.epoch, 4u);
     EXPECT_EQ(meta.config.sync_id, 0x44u);
-    ASSERT_EQ(meta.config.nroles, 1);
-    EXPECT_EQ(meta.config.roles[0], RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    EXPECT_EQ(meta.config.nroles, 0);
+    EXPECT_EQ(meta.copy_role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
 
     run(*queue, a->close());
 }

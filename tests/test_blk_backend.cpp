@@ -472,10 +472,8 @@ TEST(BlkBackendTest, meta_encode_decode_round_trip) {
     EXPECT_EQ(decoded_promised.proposer, 0x34u);
     EXPECT_EQ(decoded_accepted.counter, 0x56u);
     EXPECT_EQ(decoded_accepted.proposer, 0x78u);
-    ASSERT_EQ(d.nroles, 3);
-    EXPECT_EQ(d.roles[0], RAWSTOR_OBJECT_MEMBER_IN_SYNC);
-    EXPECT_EQ(d.roles[1], RAWSTOR_OBJECT_MEMBER_SYNCING);
-    EXPECT_EQ(d.roles[2], RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    EXPECT_EQ(d.nroles, 0);
+    EXPECT_EQ(decoded_identity.copy_role, identity.copy_role);
     EXPECT_EQ(decoded_identity.member_role, identity.member_role);
     EXPECT_EQ(decoded_identity.width, identity.width);
     EXPECT_EQ(decoded_identity.chunk_size, identity.chunk_size);
@@ -503,9 +501,12 @@ TEST(BlkBackendTest, meta_encode_fits_the_widest_record) {
     for (uint8_t& r : c.roles) {
         r = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
     }
-    rawstor::blk::Backend::ChunkIdentity identity{
-        RAWSTOR_MEMBER_WITNESS, 255, ~0ull, ~0ull, {}
-    };
+    rawstor::blk::Backend::ChunkIdentity identity{RAWSTOR_MEMBER_WITNESS,
+                                                  RAWSTOR_OBJECT_MEMBER_SYNCING,
+                                                  255,
+                                                  ~0ull,
+                                                  ~0ull,
+                                                  {}};
 
     std::string encoded = MetadataBackend::meta_encode(
         state, config, promised, accepted, identity
@@ -519,7 +520,8 @@ TEST(BlkBackendTest, meta_encode_fits_the_widest_record) {
         encoded, &decoded_state, &decoded_config, &decoded_promised,
         &decoded_accepted, &decoded_identity
     );
-    EXPECT_EQ(decoded_config.nroles, RAWSTOR_OBJECT_MAX_WIDTH);
+    EXPECT_EQ(decoded_config.nroles, 0);
+    EXPECT_EQ(decoded_identity.copy_role, RAWSTOR_OBJECT_MEMBER_SYNCING);
 }
 
 TEST(BlkBackendTest, meta_decode_rejects_empty_string) {

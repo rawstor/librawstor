@@ -60,7 +60,8 @@ public:
     // comment on how.
     ObjectEnv(
         unsigned int mds_port, unsigned int ost_port,
-        const std::vector<mdsserver::TopologyOST>& extra_backends = {}
+        const std::vector<mdsserver::TopologyOST>& extra_backends = {},
+        bool register_default_ost = true
     );
     ObjectEnv(const ObjectEnv&) = delete;
     ObjectEnv(ObjectEnv&&) = delete;
