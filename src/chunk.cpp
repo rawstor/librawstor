@@ -86,9 +86,9 @@ bool member_matches_config(
     const RawstorObjectMeta& member, const RawstorObjectConfig& config
 ) noexcept {
     return member_has_config(member, config) &&
-           (member.config.copy_role == RAWSTOR_OBJECT_MEMBER_IN_SYNC ||
+           (member.config.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC ||
             (member.config.epoch == 0 &&
-             member.config.copy_role == RAWSTOR_OBJECT_MEMBER_UNKNOWN));
+             member.config.role == RAWSTOR_OBJECT_MEMBER_UNKNOWN));
 }
 
 // Matching geometry alone does not authorize a record: when shapes conflict,
@@ -1702,8 +1702,8 @@ struct Chunk::RegisterTransport {
                 member.meta.accepted.counter == accepted.counter &&
                 member.meta.accepted.proposer == accepted.proposer &&
                 member_has_config(member.meta, latest) &&
-                member.meta.config.copy_role != RAWSTOR_OBJECT_MEMBER_UNKNOWN) {
-                result.roles[i] = member.meta.config.copy_role;
+                member.meta.config.role != RAWSTOR_OBJECT_MEMBER_UNKNOWN) {
+                result.roles[i] = member.meta.config.role;
             } else {
                 result.roles[i] = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
                 incomplete = true;
@@ -1745,7 +1745,8 @@ struct Chunk::RegisterTransport {
         bool ok = false;
         try {
             auto request = static_cast<const RawstorObjectConfig&>(value);
-            request.copy_role = value.roles[index];
+            request.role =
+                static_cast<RawstorObjectMemberRole>(value.roles[index]);
             ok = co_await member.slot->sync_accept(
                 chunk._id, chunk._offset, static_cast<uint8_t>(index),
                 RawstorObjectBallot{ballot.counter, ballot.proposer},
@@ -1925,7 +1926,7 @@ void Chunk::_reconcile_sync_set() {
 
     for (size_t i = 0; i < _members.size(); ++i) {
         const Member& m = _members[i];
-        bool syncing = m.meta.config.copy_role == RAWSTOR_OBJECT_MEMBER_SYNCING;
+        bool syncing = m.meta.config.role == RAWSTOR_OBJECT_MEMBER_SYNCING;
         if (m.reachable && syncing) {
             rawstd_warning(
                 "Mirror member with interrupted resync is stale: %s\n",
@@ -2089,7 +2090,7 @@ void Chunk::_reconcile_sync_set() {
         if (state[i] == MemberState::IN_SYNC) {
             continue;
         }
-        bool syncing = m.meta.config.copy_role == RAWSTOR_OBJECT_MEMBER_SYNCING;
+        bool syncing = m.meta.config.role == RAWSTOR_OBJECT_MEMBER_SYNCING;
         if (!m.reachable || (m.meta.config.sync_id == sync_id && !syncing)) {
             ++unrecorded_stale;
         }

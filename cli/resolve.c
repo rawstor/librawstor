@@ -247,7 +247,7 @@ static int resolve_chunk(
     new_config.epoch = max_epoch + 1;
     new_config.sync_id = random_sync_id();
     memcpy(new_config.sync_id_history, history, sizeof(history));
-    new_config.copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+    new_config.role = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
 
     /* The operator is the register's only proposer for this one decision:
      * its ballot is above every one any mirror reported. Every reachable
@@ -293,7 +293,7 @@ static int resolve_chunk(
             continue;
         }
         struct RawstorObjectConfig excluded = new_config;
-        excluded.copy_role = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
+        excluded.role = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
         res = accept_config(target, (size_t)i, &ballot, &excluded);
         if (res < 0) {
             fprintf(

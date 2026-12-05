@@ -763,7 +763,7 @@ TEST(FileLifecycleTest, meta_accepted_config) {
     EXPECT_EQ(meta.config.epoch, 1u);
     EXPECT_NE(meta.config.sync_id, 0u);
 
-    EXPECT_EQ(meta.config.copy_role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    EXPECT_EQ(meta.config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     for (size_t i = 0; i < RAWSTOR_OBJECT_SYNC_ID_HISTORY; ++i) {
         EXPECT_EQ(meta.config.sync_id_history[i], 0u);
     }
@@ -812,7 +812,7 @@ TEST(OstLifecycleTest, create_spec_remove) {
                 .sync_id_history = {0xaabbccddeeff0011ull, 0, 0, 0},
                 .resync_owner = 0,
                 .healing = 0,
-                .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
+                .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
             },
         .promised = {},
         .accepted = {},
@@ -924,7 +924,7 @@ TEST(OstLifecycleTest, meta_of_bound_version_carries_version_id) {
                 .sync_id_history = {},
                 .resync_owner = 0,
                 .healing = 0,
-                .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
+                .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
             },
         .promised = {},
         .accepted = {},
@@ -1067,7 +1067,7 @@ TEST(OstLifecycleTest, create_at_default_spec_remove) {
                 .sync_id_history = {},
                 .resync_owner = 0,
                 .healing = 0,
-                .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
+                .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
             },
         .promised = {},
         .accepted = {},
@@ -1150,7 +1150,7 @@ TEST(OstLifecycleTest, create_at_spec_remove) {
                 .sync_id_history = {},
                 .resync_owner = 0,
                 .healing = 0,
-                .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
+                .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
             },
         .promised = {},
         .accepted = {},

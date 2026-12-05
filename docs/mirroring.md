@@ -18,7 +18,7 @@ numbers its stages separately.
 | Degrade & continue (F1), write freeze below quorum | 2 | ✅ | `src/chunk.cpp` |
 | Read failover and read-repair (F2) | 2 | ✅ | `src/chunk.cpp` |
 | Copies keep their own `DIRTY`/`CLEAN`/`LOST`; clean close with `LEAVE`; `rawstor_object_abandon()` | 2 | ✅ | `src/slot.cpp`, `src/blk_backend.cpp`, `src/chunk.cpp` |
-| Each copy persists its own `copy_role`; clients reconstruct membership from local records | 2 | ✅ | `src/slot.cpp`, `src/blk_backend.cpp`, `Chunk::RegisterTransport::recover()` |
+| Each copy persists its own `role`; clients reconstruct membership from local records | 2 | ✅ | `src/slot.cpp`, `src/blk_backend.cpp`, `Chunk::RegisterTransport::recover()` |
 | Shared `healing` state for clearing `LOST` after a heal | 3 | ✅ | `RawstorObjectConfig.healing`, `src/slot.cpp` (`clears_lost()`) |
 | A `rawstor-ost` data session opens one copy through a Slot | 2 | ✅ | `ost/src/client.cpp` |
 | Online resync with in-memory bitmap, region locks, zero-region `write_zeroes` | 3 | ✅ | `src/chunk.cpp` (`RESYNC_CHUNK`) |
@@ -71,15 +71,15 @@ Each backend stores, next to the chunk's data, a metadata record (an extension o
 | `epoch` | uint64 | Monotonic counter; bumped on every change of mirror-set health/membership |
 | `sync_id` | uint64 | Random id of the current sync set; regenerated only when the set's membership changes (see *When `sync_id` changes*) |
 | `sync_id_history[4]` | uint64[] | Previous `sync_id`s (ancestry), DRBD-generation-UUID style |
-| `copy_role` | uint8 | This copy's role at its recorded epoch, in-sync \| syncing \| excluded \| unknown |
+| `role` | RawstorObjectMemberRole | This copy's role at its recorded epoch, in-sync \| syncing \| excluded \| unknown |
 | `resync_owner` | uint64 | Writer and run owning the resync or heal, zero when idle |
 | `healing` | uint8 | Whether the owner is completing a heal of in-sync copies |
 | `promised`, `accepted` | ballot | Durable promises and accepted configuration ballot |
 
 `STALE` is not stored — it is derived by comparing copies. The epoch,
 `sync_id`, its history, `resync_owner` and `healing` are the shared
-configuration fields recorded by the copy. `copy_role` is local to that
-copy. Metadata and register requests contain `config.copy_role`.
+configuration fields recorded by the copy. `role` is local to that
+copy. Metadata and register requests contain `config.role`.
 The complete role vector is stored in the client's internal `ChunkConfig`.
 
 A copy's `state`, kept by the copy itself (the diagram is the table of
@@ -132,7 +132,7 @@ A copy's record says two independent things about it:
 | About | The copy's own data, as its writers left it | The writer's decision about the copy |
 | Values | `CLEAN`, `DIRTY`, `LOST` | in-sync, syncing, excluded (unknown: none recorded) |
 | Written by | The copy itself, from the sessions it serves | The writer, through the register |
-| Where | This copy's record only | This copy's `copy_role`; full vector in client proposals |
+| Where | This copy's record only | This copy's `role`; full vector in client proposals |
 
 They cannot be one field because they are written by different parties at
 different places. A copy is excluded precisely when it cannot be reached,
@@ -148,7 +148,7 @@ never learn of. Any pairing occurs:
 | `LOST` | a writer vanished: copies may differ in its unacknowledged writes | resync onto a copy a writer left `LOST` | a writer vanished, then the copy was excluded |
 
 The client keeps member order in its internal role vector. Each
-`SYNC_ACCEPT` carries `config.copy_role` with the common fields and ballots. A role change requires a higher epoch. An unreachable member
+`SYNC_ACCEPT` carries `config.role` with the common fields and ballots. A role change requires a higher epoch. An unreachable member
 keeps its previous record. A syncing copy is untrusted at open and needs
 resync (F8).
 
@@ -759,7 +759,7 @@ of a vote during a heal is accepted for now.
 
 ### Local membership records
 
-Each member persists its own `copy_role` with the configuration epoch and
+Each member persists its own `role` with the configuration epoch and
 register ballots. A role change requires a higher epoch. After prepare,
 the client reconstructs the role vector from local records matching the
 selected accepted ballot and configuration. Missing or older records become excluded in a higher epoch. An incomplete

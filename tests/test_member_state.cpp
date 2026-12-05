@@ -314,7 +314,7 @@ TEST(
     EXPECT_EQ(meta.config.epoch, 4u);
     EXPECT_EQ(meta.config.sync_id, 0x44u);
 
-    EXPECT_EQ(meta.config.copy_role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    EXPECT_EQ(meta.config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
 
     run(*queue, a->close());
 }
@@ -353,13 +353,13 @@ TEST(MemberStateTest, role_change_requires_a_new_epoch) {
     rawstor::ChunkConfig config = meta.config;
     config.nroles = 1;
     config.roles[0] = RAWSTOR_OBJECT_MEMBER_SYNCING;
-    config.copy_role = RAWSTOR_OBJECT_MEMBER_SYNCING;
+    config.role = RAWSTOR_OBJECT_MEMBER_SYNCING;
     EXPECT_FALSE(
         run(*queue, f.target.sync_accept(
                         *queue, 0, rawstor::tests::above(meta), {}, config, meta
                     ))
     );
-    EXPECT_EQ(meta.config.copy_role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    EXPECT_EQ(meta.config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     ++config.epoch;
     EXPECT_TRUE(
         run(*queue, f.target.sync_accept(
@@ -368,7 +368,7 @@ TEST(MemberStateTest, role_change_requires_a_new_epoch) {
     );
     auto persisted = f.meta(*queue);
     EXPECT_EQ(persisted.config.epoch, config.epoch);
-    EXPECT_EQ(persisted.config.copy_role, RAWSTOR_OBJECT_MEMBER_SYNCING);
+    EXPECT_EQ(persisted.config.role, RAWSTOR_OBJECT_MEMBER_SYNCING);
 }
 
 // An mds:// object passes its writer's departure on to the chunks it
@@ -821,7 +821,7 @@ TEST(ProtocolTest, metadata_round_trip_preserves_members_and_register) {
         input.config.sync_id_history[3] = 19;
         input.config.resync_owner = 11;
         input.config.healing = 1;
-        input.config.copy_role = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
+        input.config.role = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
         input.promised = {5, 7};
         input.accepted = {3, 9};
         RawstorFrameMetaPayload wire{};
@@ -839,7 +839,7 @@ TEST(ProtocolTest, metadata_round_trip_preserves_members_and_register) {
         EXPECT_EQ(output.config.sync_id_history[3], 19u);
         EXPECT_EQ(output.config.resync_owner, 11u);
         EXPECT_EQ(output.config.healing, 1);
-        EXPECT_EQ(output.config.copy_role, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+        EXPECT_EQ(output.config.role, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
         EXPECT_EQ(output.promised.counter, 5u);
         EXPECT_EQ(output.promised.proposer, 7u);
         EXPECT_EQ(output.accepted.counter, 3u);
@@ -864,20 +864,24 @@ TEST(ProtocolTest, conversion_rejects_unrepresentable_metadata) {
     wire.member_role = 0;
     EXPECT_EQ(rawstor_frame_meta_decode(&wire, &meta), EPROTO);
     wire.member_role = RAWSTOR_MEMBER_DATA;
-    wire.config.copy_role = RAWSTOR_OBJECT_MEMBER_EXCLUDED + 1;
+    wire.config.role = static_cast<RawstorObjectMemberRole>(
+        RAWSTOR_OBJECT_MEMBER_EXCLUDED + 1
+    );
     EXPECT_EQ(rawstor_frame_meta_decode(&wire, &meta), EPROTO);
 }
 
 TEST(ProtocolTest, config_encoding_preserves_the_local_role) {
     RawstorObjectConfig config{};
-    config.copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+    config.role = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
     RawstorFrameConfig wire;
     memset(&wire, 0xff, sizeof(wire));
     ASSERT_EQ(rawstor_frame_config_encode(&wire, &config), 0);
-    EXPECT_EQ(wire.copy_role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    EXPECT_EQ(wire.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     EXPECT_EQ(wire.epoch, 0u);
     EXPECT_EQ(sizeof(wire), 58u);
-    config.copy_role = RAWSTOR_OBJECT_MEMBER_EXCLUDED + 1;
+    config.role = static_cast<RawstorObjectMemberRole>(
+        RAWSTOR_OBJECT_MEMBER_EXCLUDED + 1
+    );
     EXPECT_EQ(rawstor_frame_config_encode(&wire, &config), EINVAL);
 }
 

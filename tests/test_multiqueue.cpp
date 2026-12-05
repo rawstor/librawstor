@@ -106,9 +106,9 @@ ssize_t target_set_config(
     }
     if (!config.nroles) {
         config.nroles = 1;
-        config.roles[0] = meta.config.copy_role;
+        config.roles[0] = meta.config.role;
     }
-    config.copy_role = config.roles[0];
+    config.role = static_cast<RawstorObjectMemberRole>(config.roles[0]);
     ssize_t res = rawstor::tests::sync_run(queue, [&](auto cb, void* data) {
         return rawstor_target_sync_accept(
             queue, target.c_str(), 0, &ballot, &next, &config, &meta, cb, data
@@ -555,7 +555,7 @@ void resync_while_queues_write(const char* object_id) {
                     RawstorObjectMeta b{};
                     if (target_meta(queue, members.target(0), &a) == 0 &&
                         target_meta(queue, members.target(1), &b) == 0 &&
-                        b.config.copy_role == RAWSTOR_OBJECT_MEMBER_IN_SYNC &&
+                        b.config.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC &&
                         b.config.epoch == a.config.epoch &&
                         b.config.sync_id == a.config.sync_id) {
                         synced = true;

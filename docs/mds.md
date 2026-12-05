@@ -44,7 +44,7 @@ numbers its stages separately.
 | Unified response frame `{res, len, hash}` | — | ❌ | — |
 | Witness: metadata-only members and quorum | 3 | ✅ | `src/chunk.cpp`, SQLite witness records |
 | Witness: durable states, voting rules, synchronous barriers, re-attach | 3 | ✅ | `src/chunk.cpp` |
-| Witness local-role records and shared healing state | 3 | ✅ | `ObjectStore::sync_accept()`, `RawstorObjectMeta.config.copy_role`, `RawstorObjectConfig.healing` |
+| Witness local-role records and shared healing state | 3 | ✅ | `ObjectStore::sync_accept()`, `RawstorObjectMeta.config.role`, `RawstorObjectConfig.healing` |
 | MDS replication (primary + log) | v2+ | ❌ | — |
 | EC policy | v2+ | ❌ | — |
 | Stored checksums / scrub, version redundancy repair | v2+ | ❌ | — |
@@ -273,7 +273,7 @@ chunk_meta {
                            // and are excluded from the layout reconstruct
   created_at, project_id
   // per-slot consistency (exists today, per mirroring.md)
-  size, state, epoch, sync_id, sync_id_history[4], copy_role,
+  size, state, epoch, sync_id, sync_id_history[4], role,
   resync_owner, healing, promised, accepted
   data_checksum            // per-slot, v3+ (scrub); reserved
   versions[]               // version list present on this slot; reserved for stage 2
@@ -320,7 +320,7 @@ versions[version_id] = {                   // version_id: UUID, client-generated
 witness[id, chunk_offset] = {
   state,                                 // CLEAN | DIRTY | LOST
   sync_id, sync_id_history[4], epoch,
-  copy_role,                             // this witness's role at its epoch
+  role,                             // this witness's role at its epoch
   resync_owner, healing, promised, accepted
 }
 ```
@@ -953,7 +953,7 @@ One witness per chunk is supported, only alongside an even number of data
 members (2, 4, 6, ...). Odd data-member counts are rejected with `EINVAL`.
 The ordinary create path creates it with the other members; `width` counts
 only data copies. The client's internal role vector includes the witness.
-Metadata and register requests carry the receiver's own `config.copy_role`. MDS witness records are independent of the object layout:
+Metadata and register requests carry the receiver's own `config.role`. MDS witness records are independent of the object layout:
 a witness can serve an explicitly addressed chunk without an MDS object
 registration. New `mds://` chunks automatically receive one witness when
 `width` is even; `width` continues to count DATA copies only.
@@ -1228,7 +1228,7 @@ connection, and a `SET_OBJECT` binding with object/chunk/version and open
 flags. I/O offsets are local to the chunk bound by `SET_OBJECT`.
 
 Witness metadata uses the 122-byte Meta record. Each witness persists its
-own `copy_role`, the common configuration fields including `healing`, and
+own `role`, the common configuration fields including `healing`, and
 the register ballots. Clients reconstruct membership from member records.
 `SYNC_PREPARE`/`SYNC_ACCEPT` atomically persist the ballots and the
 configuration using the SyncPropose request layout. Ordinary `LIST`

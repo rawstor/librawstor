@@ -42,9 +42,9 @@ inline rawstd::Task<void> force_config(
     RawstorObjectMeta meta = (co_await slot.meta(id, offset)).front();
     if (!config.nroles) {
         config.nroles = member + 1;
-        config.roles[member] = meta.config.copy_role;
+        config.roles[member] = meta.config.role;
     }
-    config.copy_role = config.roles[member];
+    config.role = static_cast<RawstorObjectMemberRole>(config.roles[member]);
     if (!co_await slot.sync_accept(
             id, offset, member, above(meta), RawstorObjectBallot{}, config, meta
         )) {
@@ -60,9 +60,9 @@ inline rawstd::Task<void> force_config(
     RawstorObjectMeta meta = (co_await target.meta(queue)).at(member);
     if (!config.nroles) {
         config.nroles = static_cast<uint8_t>(member + 1);
-        config.roles[member] = meta.config.copy_role;
+        config.roles[member] = meta.config.role;
     }
-    config.copy_role = config.roles[member];
+    config.role = static_cast<RawstorObjectMemberRole>(config.roles[member]);
     if (!co_await target.sync_accept(
             queue, member, above(meta), RawstorObjectBallot{}, config, meta
         )) {

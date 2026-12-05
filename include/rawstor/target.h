@@ -202,7 +202,7 @@ struct RawstorObjectConfig {
     /** Nonzero while the owner heals copies that remain in-sync. */
     uint8_t healing;
     /** This copy's proposed or recorded RawstorObjectMemberRole. */
-    uint8_t copy_role;
+    enum RawstorObjectMemberRole role;
 };
 
 /**
@@ -213,7 +213,7 @@ struct RawstorObjectConfig {
  * ways), the copy's own member_role, its own `state` and the number of
  * sessions open for writing on it right now (`writers`), both kept by the
  * copy itself, and the chunk's configuration as last accepted by it
- * (`config`). This copy's role is `config.copy_role`.
+ * (`config`). This copy's role is `config.role`.
  * `config` with `promised`/`accepted` is the copy's replica of the chunk's
  * configuration register (docs/multiattach.md, "The register").
  * `spec.width` is that copy's own persisted width -- the width

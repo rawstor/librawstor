@@ -326,13 +326,13 @@ std::string Backend::meta_encode(
         "version=%u:state=%u:epoch=%" PRIx64 ":sync_id=%" PRIx64 ":h0=%" PRIx64
         ":h1=%" PRIx64 ":h2=%" PRIx64 ":h3=%" PRIx64 ":resync_owner=%" PRIx64
         ":healing=%u:promised=%" PRIx64 ".%" PRIx64 ":accepted=%" PRIx64
-        ".%" PRIx64 ":copy_role=%u:member_role=%u:width=%u:chunk_size=%" PRIx64
+        ".%" PRIx64 ":role=%u:member_role=%u:width=%u:chunk_size=%" PRIx64
         ":size=%" PRIx64 ":account=%s",
         META_FORMAT_VERSION, (unsigned int)state, c.epoch, c.sync_id,
         c.sync_id_history[0], c.sync_id_history[1], c.sync_id_history[2],
         c.sync_id_history[3], c.resync_owner, (unsigned int)c.healing,
         promised.counter, promised.proposer, accepted.counter,
-        accepted.proposer, (unsigned int)c.copy_role,
+        accepted.proposer, (unsigned int)c.role,
         (unsigned int)identity.member_role, (unsigned int)identity.width,
         identity.chunk_size, identity.size, account_text
     );
@@ -356,7 +356,7 @@ void Backend::meta_decode(
     unsigned int version = 0;
     unsigned int parsed_state = 0;
     unsigned int member_role = 0;
-    unsigned int copy_role = 0;
+    unsigned int role = 0;
     unsigned int healing = 0;
     unsigned int width = 0;
     char account_text[sizeof(RawstdUUIDString)] = {};
@@ -368,15 +368,15 @@ void Backend::meta_decode(
         "version=%u:state=%u:epoch=%" SCNx64 ":sync_id=%" SCNx64 ":h0=%" SCNx64
         ":h1=%" SCNx64 ":h2=%" SCNx64 ":h3=%" SCNx64 ":resync_owner=%" SCNx64
         ":healing=%u:promised=%" SCNx64 ".%" SCNx64 ":accepted=%" SCNx64
-        ".%" SCNx64 ":copy_role=%u:member_role=%u:width=%u:chunk_size=%" SCNx64
+        ".%" SCNx64 ":role=%u:member_role=%u:width=%u:chunk_size=%" SCNx64
         ":size=%" SCNx64 ":account=%36[0-9a-fA-F-]%n",
         &version, &parsed_state, &c.epoch, &c.sync_id, &c.sync_id_history[0],
         &c.sync_id_history[1], &c.sync_id_history[2], &c.sync_id_history[3],
         &c.resync_owner, &healing, &(*promised).counter, &(*promised).proposer,
-        &(*accepted).counter, &(*accepted).proposer, &copy_role, &member_role,
+        &(*accepted).counter, &(*accepted).proposer, &role, &member_role,
         &width, &identity->chunk_size, &identity->size, account_text, &consumed
     );
-    if (n != 20 || healing > 1 || copy_role > RAWSTOR_OBJECT_MEMBER_EXCLUDED ||
+    if (n != 20 || healing > 1 || role > RAWSTOR_OBJECT_MEMBER_EXCLUDED ||
         rawstd_uuid_from_string(&identity->account, account_text) < 0 ||
         static_cast<size_t>(consumed) != v.size() ||
         version != META_FORMAT_VERSION ||
@@ -390,7 +390,7 @@ void Backend::meta_decode(
     c.healing = static_cast<uint8_t>(healing);
     *state = static_cast<RawstorObjectSyncStateValue>(parsed_state);
     identity->member_role = static_cast<RawstorMemberRole>(member_role);
-    c.copy_role = static_cast<uint8_t>(copy_role);
+    c.role = static_cast<RawstorObjectMemberRole>(role);
     identity->width = static_cast<uint8_t>(width);
 }
 

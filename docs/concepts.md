@@ -484,7 +484,7 @@ even data width, the last location is a witness, whether reachable or not.
 Opening checks each available member's `META.member_role` against its expected
 position; it does not search for a witness by role. `width` counts only data copies;
 The client's internal role vector includes all members. Metadata and
-register requests carry one `config.copy_role`. One witness is supported only with an
+register requests carry one `config.role`. One witness is supported only with an
 even number of data members. It participates in synchronous membership
 barriers and quorum; data I/O and the data-copy phase of resync skip it. Keep the complete target
 and member order. See [Witness](mds.md#witness).

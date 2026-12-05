@@ -83,15 +83,15 @@ bool clears_lost(
     const RawstorObjectMeta& previous, const RawstorObjectConfig& next, uint8_t
 ) noexcept {
     const auto& prev = previous.config;
-    if (next.copy_role != RAWSTOR_OBJECT_MEMBER_IN_SYNC) {
+    if (next.role != RAWSTOR_OBJECT_MEMBER_IN_SYNC) {
         return false;
     }
-    if (previous.config.copy_role == RAWSTOR_OBJECT_MEMBER_SYNCING) {
+    if (previous.config.role == RAWSTOR_OBJECT_MEMBER_SYNCING) {
         return true;
     }
     return prev.healing && prev.resync_owner != 0 && next.resync_owner == 0 &&
            next.sync_id != prev.sync_id &&
-           previous.config.copy_role == RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+           previous.config.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC;
 }
 
 // Releases a member's record lock on every way out of a coroutine.
@@ -2009,8 +2009,8 @@ rawstd::Task<bool> Slot::_sync_accept(
     const RawstorObjectConfig& config, RawstorObjectMeta& meta
 ) {
     if (member_index >= RAWSTOR_OBJECT_MAX_WIDTH ||
-        config.copy_role > RAWSTOR_OBJECT_MEMBER_EXCLUDED ||
-        config.healing > 1 || (config.healing && !config.resync_owner)) {
+        config.role > RAWSTOR_OBJECT_MEMBER_EXCLUDED || config.healing > 1 ||
+        (config.healing && !config.resync_owner)) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
 
@@ -2031,10 +2031,9 @@ rawstd::Task<bool> Slot::_sync_accept(
             !state.within_jump(ballot_from(next))) {
             RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
         }
-        const auto role = config.copy_role;
+        const auto role = config.role;
         ok = config.epoch >= meta.config.epoch &&
-             (role == meta.config.copy_role ||
-              config.epoch > meta.config.epoch) &&
+             (role == meta.config.role || config.epoch > meta.config.epoch) &&
              state.accept(ballot_from(ballot), config, ballot_from(next));
         clear_lost = ok && meta.state == RAWSTOR_OBJECT_SYNC_STATE_LOST &&
                      meta.member_role == RAWSTOR_MEMBER_DATA &&
@@ -2057,7 +2056,7 @@ rawstd::Task<bool> Slot::_sync_accept(
     );
     if (accepted) {
         member->follow_role(
-            static_cast<RawstorObjectMemberRole>(meta.config.copy_role),
+            static_cast<RawstorObjectMemberRole>(meta.config.role),
             meta.config.resync_owner
         );
     }

@@ -315,7 +315,7 @@ rawstd::Task<void> initialize_members(
     RawstorObjectConfig config{};
     config.epoch = 1;
     memcpy(&config.sync_id, generation.bytes + 8, sizeof(config.sync_id));
-    config.copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+    config.role = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
     // Persist one CLEAN generation on all members. A witness is last in
     // the location list and becomes a voter only after the data members.
     // A failure is rolled back with the creation.

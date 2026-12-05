@@ -441,7 +441,7 @@ TEST(BlkBackendTest, meta_encode_decode_round_trip) {
 
     rawstor::blk::Backend::ChunkIdentity identity{};
     identity.member_role = RAWSTOR_MEMBER_WITNESS;
-    c.copy_role = RAWSTOR_OBJECT_MEMBER_SYNCING;
+    c.role = RAWSTOR_OBJECT_MEMBER_SYNCING;
     identity.width = 3;
     identity.chunk_size = 0x1000;
     identity.size = 0x123456789abcdef0ull;
@@ -473,7 +473,7 @@ TEST(BlkBackendTest, meta_encode_decode_round_trip) {
     EXPECT_EQ(decoded_accepted.counter, 0x56u);
     EXPECT_EQ(decoded_accepted.proposer, 0x78u);
 
-    EXPECT_EQ(decoded_config.copy_role, config.copy_role);
+    EXPECT_EQ(decoded_config.role, config.role);
     EXPECT_EQ(decoded_identity.member_role, identity.member_role);
     EXPECT_EQ(decoded_identity.width, identity.width);
     EXPECT_EQ(decoded_identity.chunk_size, identity.chunk_size);
@@ -489,7 +489,7 @@ TEST(BlkBackendTest, meta_encode_fits_the_widest_record) {
     RawstorObjectBallot accepted{};
     state = RAWSTOR_OBJECT_SYNC_STATE_LOST;
     RawstorObjectConfig& c = config;
-    c.copy_role = RAWSTOR_OBJECT_MEMBER_SYNCING;
+    c.role = RAWSTOR_OBJECT_MEMBER_SYNCING;
     c.epoch = ~0ull;
     c.sync_id = ~0ull;
     for (uint64_t& h : c.sync_id_history) {
@@ -516,7 +516,7 @@ TEST(BlkBackendTest, meta_encode_fits_the_widest_record) {
         &decoded_accepted, &decoded_identity
     );
 
-    EXPECT_EQ(decoded_config.copy_role, RAWSTOR_OBJECT_MEMBER_SYNCING);
+    EXPECT_EQ(decoded_config.role, RAWSTOR_OBJECT_MEMBER_SYNCING);
 }
 
 TEST(BlkBackendTest, meta_decode_rejects_empty_string) {

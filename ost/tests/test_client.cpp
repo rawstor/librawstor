@@ -1163,11 +1163,10 @@ TEST(OstClientTest, sync_register_promises_and_accepts) {
     accept.payload.next = {3, 7};
     accept.payload.config.epoch = 5;
     accept.payload.config.sync_id = 0xabc;
-    accept.payload.config.copy_role = RAWSTOR_OBJECT_MEMBER_SYNCING;
+    accept.payload.config.role = RAWSTOR_OBJECT_MEMBER_SYNCING;
     // An invalid role must not change the register or the copy's epoch.
     RawstorFrameSyncPropose invalid_accept = accept;
-    invalid_accept.payload.config.copy_role =
-        RAWSTOR_OBJECT_MEMBER_EXCLUDED + 1;
+    invalid_accept.payload.config.role = RAWSTOR_OBJECT_MEMBER_EXCLUDED + 1;
     invalid_accept.payload.config.epoch = 100;
     client.send_sync(invalid_accept);
     ASSERT_TRUE(pump_until(queue, [&] {
@@ -1181,7 +1180,7 @@ TEST(OstClientTest, sync_register_promises_and_accepts) {
     EXPECT_EQ(reply.meta.accepted.counter, 2u);
     EXPECT_EQ(reply.meta.promised.counter, 3u);
 
-    EXPECT_EQ(reply.meta.config.copy_role, RAWSTOR_OBJECT_MEMBER_SYNCING);
+    EXPECT_EQ(reply.meta.config.role, RAWSTOR_OBJECT_MEMBER_SYNCING);
 
     // The same ballot again: already accepted under it, refused, and the
     // reply carries the value it holds.
@@ -1295,7 +1294,7 @@ TEST(OstClientTest, resync_write_preserves_exact_client_ranges) {
             previous_role = role;
         }
         frame.payload.config.epoch = epoch;
-        frame.payload.config.copy_role = role;
+        frame.payload.config.role = role;
         EXPECT_EQ(sync_round_trip(client, queue, frame).ok, 1);
     };
     auto read_all = [&](size_t size) {

@@ -494,7 +494,7 @@ struct RawstorFrameConfig {
     uint64_t sync_id_history[4];
     uint64_t resync_owner;
     uint8_t healing;
-    uint8_t copy_role;
+    uint8_t role;
 } RAWSTOR_PACKED;
 
 /*
@@ -587,7 +587,7 @@ struct RawstorFrameMetaPayload {
  * the ballot to promise on success (`next`, zero for none), the register's
  * value (`config`). Acceptance is one vote; the caller obtains a majority
  * of register acceptors, including the witness for two data copies.
- * `config.copy_role` is the receiving member's own role. Member selection
+ * `config.role` is the receiving member's own role. Member selection
  * happens at the caller; the request addresses one copy.
  */
 struct RawstorFrameSyncProposePayload {
@@ -800,10 +800,10 @@ static inline int rawstor_frame_config_encode(
     }
     out->resync_owner = in->resync_owner;
     out->healing = in->healing;
-    if (in->copy_role > RAWSTOR_OBJECT_MEMBER_EXCLUDED) {
+    if ((unsigned int)in->role > RAWSTOR_OBJECT_MEMBER_EXCLUDED) {
         return EINVAL;
     }
-    out->copy_role = in->copy_role;
+    out->role = (uint8_t)in->role;
     return 0;
 }
 
@@ -821,17 +821,17 @@ static inline int rawstor_frame_config_decode(
     }
     out->resync_owner = in->resync_owner;
     out->healing = in->healing;
-    if (in->copy_role > RAWSTOR_OBJECT_MEMBER_EXCLUDED) {
+    if ((unsigned int)in->role > RAWSTOR_OBJECT_MEMBER_EXCLUDED) {
         return EINVAL;
     }
-    out->copy_role = in->copy_role;
+    out->role = (enum RawstorObjectMemberRole)in->role;
     return 0;
 }
 
 static inline int rawstor_frame_meta_encode(
     struct RawstorFrameMetaPayload* out, const struct RawstorObjectMeta* in
 ) {
-    if (in->config.copy_role > RAWSTOR_OBJECT_MEMBER_EXCLUDED ||
+    if (in->config.role > RAWSTOR_OBJECT_MEMBER_EXCLUDED ||
         (in->member_role != RAWSTOR_MEMBER_DATA &&
          in->member_role != RAWSTOR_MEMBER_WITNESS) ||
         in->spec.width == 0 || in->spec.width > UINT8_MAX ||
@@ -856,7 +856,7 @@ static inline int rawstor_frame_meta_encode(
 static inline int rawstor_frame_meta_decode(
     const struct RawstorFrameMetaPayload* in, struct RawstorObjectMeta* out
 ) {
-    if (in->config.copy_role > RAWSTOR_OBJECT_MEMBER_EXCLUDED ||
+    if (in->config.role > RAWSTOR_OBJECT_MEMBER_EXCLUDED ||
         in->state > RAWSTOR_OBJECT_SYNC_STATE_LOST) {
         return EPROTO;
     }

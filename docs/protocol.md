@@ -379,7 +379,7 @@ and changes the sync ID, clearing LOST on participating in-sync copies.
 Ordinary resync uses `healing = 0`; its completion clears LOST on the
 returning copy.
 
-SYNC_ACCEPT proposes one member's `copy_role`. The complete role vector
+SYNC_ACCEPT proposes one member's `role`. The complete role vector
 is internal client state. META returns the same per-copy configuration.
 
 | Offset | Field | Bytes |
@@ -389,7 +389,7 @@ is internal client state. META returns the same per-copy configuration.
 | 16 | sync_id_history | 32 |
 | 48 | resync_owner | 8 |
 | 56 | healing | 1 |
-| 57 | copy_role | 1 |
+| 57 | role | 1 |
 
 ### Ballot — 16 bytes
 
@@ -450,7 +450,7 @@ allowing the final consistency state to reach storage.
 
 SYNC_PREPARE uses the object ID, chunk offset and ballot. SYNC_ACCEPT also
 sends `next` and the receiving member's configuration. The role is carried
-in `config.copy_role`.
+in `config.role`.
 
 | Offset | Field | Bytes |
 |---|---|---|
@@ -575,7 +575,7 @@ null-terminated. An OST answers `-ENOSYS`.
 
 ### Meta — 122 bytes
 
-The response describes one copy. `config.copy_role` is its own
+The response describes one copy. `config.role` is its own
 `RawstorObjectMemberRole` at `config.epoch`. Clients reconstruct membership from the
 local roles reported by the members.
 
@@ -925,7 +925,7 @@ metadata-only member, `META` to read it and `RELEASE` to remove it.
 The register's `SYNC_PREPARE` and `SYNC_ACCEPT` requests record the
 configuration and the ballots atomically, serialized with member state
 transitions and persisted before the reply. Proposals list all members in
-the target's stable order. Each receiver persists and returns its own `config.copy_role`. The witness is in-sync while it takes
+the target's stable order. Each receiver persists and returns its own `config.role`. The witness is in-sync while it takes
 part. A witness that misses a transition keeps its preceding epoch and
 requires reattachment when it returns. A
 witness holds no copy and no writer session: its `state` stays as created.
