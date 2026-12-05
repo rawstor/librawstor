@@ -761,8 +761,8 @@ TEST(FileLifecycleTest, meta_accepted_config) {
     // A one-member target has a register like any other.
     EXPECT_EQ(meta.config.epoch, 1u);
     EXPECT_NE(meta.config.sync_id, 0u);
-    EXPECT_EQ(meta.config.nroles, 1u);
-    EXPECT_EQ(meta.config.roles[0], RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    EXPECT_EQ(meta.config.nroles, 0u);
+    EXPECT_EQ(meta.copy_role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     for (size_t i = 0; i < RAWSTOR_OBJECT_SYNC_ID_HISTORY; ++i) {
         EXPECT_EQ(meta.config.sync_id_history[i], 0u);
     }
@@ -802,6 +802,7 @@ TEST(OstLifecycleTest, create_spec_remove) {
         .chunk_shift = 20,
         .width = 1,
         .member_role = RAWSTOR_MEMBER_DATA,
+        .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
         .writers = 0,
         .config =
             {
@@ -809,6 +810,7 @@ TEST(OstLifecycleTest, create_spec_remove) {
                 .sync_id = 0x1122334455667788ull,
                 .sync_id_history = {0xaabbccddeeff0011ull, 0, 0, 0},
                 .resync_owner = 0,
+                .healing = 0,
                 .nroles = 0,
                 .roles = {},
             },
@@ -913,6 +915,7 @@ TEST(OstLifecycleTest, meta_of_bound_version_carries_version_id) {
         .chunk_shift = 0,
         .width = 1,
         .member_role = RAWSTOR_MEMBER_DATA,
+        .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
         .writers = 0,
         .config =
             {
@@ -920,6 +923,7 @@ TEST(OstLifecycleTest, meta_of_bound_version_carries_version_id) {
                 .sync_id = 0x11ull,
                 .sync_id_history = {},
                 .resync_owner = 0,
+                .healing = 0,
                 .nroles = 0,
                 .roles = {},
             },
@@ -1055,6 +1059,7 @@ TEST(OstLifecycleTest, create_at_default_spec_remove) {
         .chunk_shift = 0,
         .width = 1,
         .member_role = RAWSTOR_MEMBER_DATA,
+        .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
         .writers = 0,
         .config =
             {
@@ -1062,6 +1067,7 @@ TEST(OstLifecycleTest, create_at_default_spec_remove) {
                 .sync_id = 0,
                 .sync_id_history = {},
                 .resync_owner = 0,
+                .healing = 0,
                 .nroles = 0,
                 .roles = {},
             },
@@ -1137,6 +1143,7 @@ TEST(OstLifecycleTest, create_at_spec_remove) {
         .chunk_shift = 0,
         .width = 1,
         .member_role = RAWSTOR_MEMBER_DATA,
+        .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
         .writers = 0,
         .config =
             {
@@ -1144,6 +1151,7 @@ TEST(OstLifecycleTest, create_at_spec_remove) {
                 .sync_id = 0,
                 .sync_id_history = {},
                 .resync_owner = 0,
+                .healing = 0,
                 .nroles = 0,
                 .roles = {},
             },

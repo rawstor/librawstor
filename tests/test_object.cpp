@@ -1580,7 +1580,8 @@ TEST(AutomaticWitnessTest, mds_witness_is_created_grown_listed_and_deleted) {
     EXPECT_EQ(metadata[0].member_role, RAWSTOR_MEMBER_DATA);
     EXPECT_EQ(metadata[1].member_role, RAWSTOR_MEMBER_DATA);
     EXPECT_EQ(metadata[2].member_role, RAWSTOR_MEMBER_WITNESS);
-    EXPECT_EQ(metadata[2].config.nroles, 3u);
+    EXPECT_EQ(metadata[2].config.nroles, 0u);
+    EXPECT_EQ(metadata[2].copy_role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     rawstor::Location logical({rawstd::URI(env.location())});
     std::list<rawstor::Target> listed;
     RawstorPaginationToken token{};

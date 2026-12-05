@@ -493,6 +493,7 @@ struct RawstorFrameConfig {
     uint64_t sync_id;
     uint64_t sync_id_history[4];
     uint64_t resync_owner;
+    uint8_t healing;
     uint8_t nroles;
     uint8_t roles[255];
 } RAWSTOR_PACKED;
@@ -573,6 +574,7 @@ struct RawstorFrameMetaPayload {
     /* Rest of the placement identity (docs/mds.md, chunk_meta). */
     uint8_t width;       /* redundancy: copies per chunk */
     uint8_t member_role; /* enum RawstorMemberRole, <rawstor/target.h> */
+    uint8_t copy_role;   /* RawstorObjectMemberRole at config.epoch */
     /* Sessions open for writing on this copy right now. */
     uint32_t writers;
     struct RawstorFrameConfig config;
@@ -801,7 +803,11 @@ static inline int rawstor_frame_config_encode(
     memcpy(
         out->sync_id_history, in->sync_id_history, sizeof(out->sync_id_history)
     );
+    if (in->healing > 1 || (in->healing && !in->resync_owner)) {
+        return EINVAL;
+    }
     out->resync_owner = in->resync_owner;
+    out->healing = in->healing;
     out->nroles = in->nroles;
     memcpy(out->roles, in->roles, in->nroles);
     return 0;
@@ -816,7 +822,11 @@ static inline int rawstor_frame_config_decode(
     memcpy(
         out->sync_id_history, in->sync_id_history, sizeof(out->sync_id_history)
     );
+    if (in->healing > 1 || (in->healing && !in->resync_owner)) {
+        return EINVAL;
+    }
     out->resync_owner = in->resync_owner;
+    out->healing = in->healing;
     out->nroles = in->nroles;
     for (size_t i = 0; i < in->nroles; ++i) {
         if (in->roles[i] > RAWSTOR_OBJECT_MEMBER_EXCLUDED) {
@@ -830,7 +840,8 @@ static inline int rawstor_frame_config_decode(
 static inline int rawstor_frame_meta_encode(
     struct RawstorFrameMetaPayload* out, const struct RawstorObjectMeta* in
 ) {
-    if ((in->member_role != RAWSTOR_MEMBER_DATA &&
+    if (in->copy_role > RAWSTOR_OBJECT_MEMBER_EXCLUDED ||
+        (in->member_role != RAWSTOR_MEMBER_DATA &&
          in->member_role != RAWSTOR_MEMBER_WITNESS) ||
         in->spec.width == 0 || in->spec.width > UINT8_MAX ||
         (in->spec.chunk_size != 0 &&
@@ -844,6 +855,7 @@ static inline int rawstor_frame_meta_encode(
     out->chunk_shift =
         in->spec.chunk_size == 0 ? 0 : __builtin_ctzll(in->spec.chunk_size);
     out->member_role = (uint8_t)in->member_role;
+    out->copy_role = in->copy_role;
     out->writers = in->writers;
     out->state = in->state;
     out->promised = in->promised;
@@ -854,7 +866,8 @@ static inline int rawstor_frame_meta_encode(
 static inline int rawstor_frame_meta_decode(
     const struct RawstorFrameMetaPayload* in, struct RawstorObjectMeta* out
 ) {
-    if (in->state > RAWSTOR_OBJECT_SYNC_STATE_LOST) {
+    if (in->copy_role > RAWSTOR_OBJECT_MEMBER_EXCLUDED ||
+        in->state > RAWSTOR_OBJECT_SYNC_STATE_LOST) {
         return EPROTO;
     }
     memset(out, 0, sizeof(*out));
@@ -866,6 +879,7 @@ static inline int rawstor_frame_meta_decode(
         return EPROTO;
     }
     memcpy(out->account_id, in->account_id, sizeof(out->account_id));
+    out->copy_role = in->copy_role;
     out->writers = in->writers;
     out->spec.size = in->size;
     out->spec.width = in->width;
@@ -941,12 +955,12 @@ RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameOstRegisterPayload, 64);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameOstRegisteredPayload, 16);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameIOPayload, 29);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorObjectBallot, 16);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameConfig, 312);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameSyncProposePayload, 369);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameConfig, 313);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameSyncProposePayload, 370);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameAllocatePayload, 60);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameResponseBody, 12);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameMetaPayload, 376);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameSyncReplyPayload, 377);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameMetaPayload, 378);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameSyncReplyPayload, 379);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjPolicy, 19);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjCreatePayload, 76);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjOpPayload, 56);

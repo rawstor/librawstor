@@ -1443,7 +1443,8 @@ TEST_F(
     EXPECT_EQ(meta.config.sync_id, config.sync_id);
     EXPECT_EQ(meta.config.resync_owner, config.resync_owner);
     EXPECT_EQ(meta.config.sync_id_history[0], 42u);
-    EXPECT_EQ(meta.config.roles[0], RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    EXPECT_EQ(meta.config.nroles, 0);
+    EXPECT_EQ(meta.copy_role, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
     store.remove_witness(id, chunk_size);
     EXPECT_THROW(store.witness_meta(id, chunk_size), std::system_error);
 }
@@ -1593,7 +1594,8 @@ TEST_F(ObjectStoreTest, witness_votes_in_the_configuration_register) {
     EXPECT_EQ(meta.promised.counter, 5u);
     EXPECT_EQ(meta.accepted.counter, 4u);
     EXPECT_EQ(meta.config.epoch, 8u);
-    EXPECT_EQ(meta.config.roles[1], RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    EXPECT_EQ(meta.config.nroles, 0);
+    EXPECT_EQ(meta.copy_role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
 }
 
 // The witness the MDS hosts itself is a witness candidate, always available,

@@ -323,6 +323,7 @@ static int resolve_chunk(
         heal_config.sync_id = 0;
     }
     heal_config.resync_owner = ballot.proposer;
+    heal_config.healing = 1;
     struct RawstorObjectBallot final_ballot = ballot;
     final_ballot.counter++;
     for (size_t i = 0; i < num_winners; i++) {

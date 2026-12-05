@@ -36,9 +36,13 @@ inline RawstorObjectBallot above(const RawstorObjectMeta& meta) {
 
 inline rawstd::Task<void> force_config(
     Slot& slot, const RawstdUUID& id, uint64_t offset, uint8_t member,
-    const RawstorObjectConfig& config
+    RawstorObjectConfig config
 ) {
     RawstorObjectMeta meta = (co_await slot.meta(id, offset)).front();
+    if (!config.nroles) {
+        config.nroles = member + 1;
+        config.roles[member] = meta.copy_role;
+    }
     if (!co_await slot.sync_accept(
             id, offset, member, above(meta), RawstorObjectBallot{}, config, meta
         )) {
@@ -49,9 +53,13 @@ inline rawstd::Task<void> force_config(
 // `target` addresses one chunk; `member` is a position in its meta().
 inline rawstd::Task<void> force_config(
     rawio::Queue& queue, const Target& target, size_t member,
-    const RawstorObjectConfig& config
+    RawstorObjectConfig config
 ) {
     RawstorObjectMeta meta = (co_await target.meta(queue)).at(member);
+    if (!config.nroles) {
+        config.nroles = static_cast<uint8_t>(member + 1);
+        config.roles[member] = meta.copy_role;
+    }
     if (!co_await target.sync_accept(
             queue, member, above(meta), RawstorObjectBallot{}, config, meta
         )) {
@@ -75,9 +83,11 @@ inline void heal_configs(
     config.roles[member] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
     begin = config;
     begin.resync_owner = 7;
+    begin.healing = 1;
     begin.sync_id = config.sync_id + 1;
     end = config;
     end.resync_owner = 0;
+    end.healing = 0;
 }
 
 inline rawstd::Task<void> force_heal_end(

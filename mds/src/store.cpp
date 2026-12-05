@@ -566,6 +566,9 @@ RawstorObjectMeta ObjectStore::sync_accept(
     const RawstdUUID& id, uint64_t offset, const RawstorObjectBallot& ballot,
     const RawstorObjectBallot& next, const RawstorObjectConfig& config, bool& ok
 ) {
+    if (config.healing > 1 || (config.healing && !config.resync_owner)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
     std::lock_guard<std::recursive_mutex> guard(_mutex);
     Transaction tx(*_db);
     RawstorObjectMeta meta = _load_witness(id, offset);
@@ -578,13 +581,23 @@ RawstorObjectMeta ObjectStore::sync_accept(
         !state.within_jump({next.counter, next.proposer})) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
-    ok = state.accept(
-        {ballot.counter, ballot.proposer}, config, {next.counter, next.proposer}
-    );
+    const uint8_t role =
+        meta.spec.width < config.nroles
+            ? config.roles[meta.spec.width]
+            : static_cast<uint8_t>(RAWSTOR_OBJECT_MEMBER_UNKNOWN);
+    ok = config.epoch >= meta.config.epoch &&
+         (role == meta.copy_role || config.epoch > meta.config.epoch) &&
+         state.accept(
+             {ballot.counter, ballot.proposer}, config,
+             {next.counter, next.proposer}
+         );
     if (ok) {
         meta.promised = {state.promised().counter, state.promised().proposer};
         meta.accepted = {state.accepted().counter, state.accepted().proposer};
         meta.config = state.value();
+        meta.copy_role = role;
+        meta.config.nroles = 0;
+        memset(meta.config.roles, 0, sizeof(meta.config.roles));
         _store_witness(id, offset, meta);
     }
     tx.commit();

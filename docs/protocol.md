@@ -370,35 +370,27 @@ client sends back the one the previous page returned and does not read it.
      +-------------------------------------------+
 ```
 
-### Config — 312 bytes
+### Config — 313 bytes
 
-The chunk's configuration (`RawstorObjectConfig`): its sync set, the
-writer running the resync of the syncing member and its run (`resync_owner`:
-the proposer in the high 48 bits, the number of the run in the low 16, 0 when
-none) and every member's role, `nroles` entries of `enum RawstorObjectMemberRole` (0
-unknown, 1 in-sync, 2 syncing, 3 excluded), the rest zero. Carried in
-SyncPropose and Meta; see [mirroring](mirroring.md#states-and-roles).
+The configuration carries the sync set and the current resync owner.
+After copying finishes, the first heal-finalization decision records
+`healing = 1` with a nonzero owner. The next decision releases the owner
+and changes the sync ID, clearing LOST on participating in-sync copies.
+Ordinary resync uses `healing = 0`; its completion clears LOST on the
+returning copy.
 
-```text
-     +0         +1         +2         +3         +4         +5         +6         +7
-     +---------------------------------------------------------------------------------------+
-  0  |                                    uint64_t epoch                                     |
-     |                                                                                       |
-     +---------------------------------------------------------------------------------------+
-  8  |                                   uint64_t sync_id                                    |
-     |                                                                                       |
-     +---------------------------------------------------------------------------------------+
- 16  |                            uint64_t sync_id_history[0..3]                             |
-     |                                      (32 bytes)                                       |
-     +---------------------------------------------------------------------------------------+
- 48  |                                 uint64_t resync_owner                                 |
-     |                                                                                       |
-     +----------+----------------------------------------------------------------------------+
- 56  |  nroles  |                              uint8_t roles[255]                            |
-     |          |                                    ...                                     |
-     +----------+----------------------------------------------------------------------------+
-312
-```
+SYNC_ACCEPT proposals contain `nroles` member roles. Metadata replies
+contain the receiving copy's role in `copy_role` and zero role entries.
+
+| Offset | Field | Bytes |
+|---|---|---|
+| 0 | epoch | 8 |
+| 8 | sync_id | 8 |
+| 16 | sync_id_history | 32 |
+| 48 | resync_owner | 8 |
+| 56 | healing | 1 |
+| 57 | nroles | 1 |
+| 58 | roles | 255 |
 
 ### Ballot — 16 bytes
 
@@ -447,15 +439,15 @@ allowing the final consistency state to reach storage.
  16  |                                 uint64_t chunk_offset                                 |
      |                                                                                       |
      +---------------------------------------------------------------------------------------+
- 24  Config (312 bytes)
+ 24  Config (313 bytes)
      +----------+----------+----------+
-336  |  flags   | member_  |  state   |
+337  |  flags   | member_  |  state   |
      |          |  index   |          |
      +----------+----------+----------+
-339
+340
 ```
 
-### SyncPropose — 369 bytes
+### SyncPropose — 370 bytes
 
 The two requests of a chunk's configuration register
 ([multi-attach](multiattach.md#the-register-caspaxos),
@@ -481,12 +473,12 @@ support). `member_index` is the copy's position among the chunk's members, which
      +---------------------------------------------------------------------------------------+
  24  Ballot ballot (16 bytes)
  40  Ballot next (16 bytes)
- 56  Config (312 bytes)
+ 56  Config (313 bytes)
      +----------+
-368  | member_  |
+369  | member_  |
      |  index   |
      +----------+
-369
+370
 ```
 
 ### Allocate — 60 bytes
@@ -602,62 +594,33 @@ null-terminated. An OST answers `-ENOSYS`.
      +---------------------+
 ```
 
-### Meta — 376 bytes
+### Meta — 378 bytes
 
-Everything about one stored copy: the account that owns its object
-(`account_id`), its size, its placement identity, its own
-state (`CLEAN`, `DIRTY`, `LOST`), how many sessions have it open for
-writing right now (`writers`), and the chunk's configuration as last set on
-it (a [Config](#config--312-bytes), at offset 32), and the copy's
-replica of the register's ballots: the highest it promised and the one
-its Config was accepted under. OST reports the record of its one backend Slot.
-`width` is the non-zero number of data members; witness members are excluded
-from this count. A zero width in received metadata is a protocol error.
-Member roles are `DATA = 1` and `WITNESS = 2` (metadata-only witnesses); zero
-is reserved for an unknown role in an unavailable member's local placeholder.
+The response describes one copy. `copy_role` is its own
+`RawstorObjectMemberRole` at `config.epoch`. The stored configuration has
+`nroles = 0` and zeroed `roles`. Clients reconstruct membership from the
+local roles reported by the members.
 
-```text
-     +0         +1         +2         +3         +4         +5         +6         +7
-     +---------------------------------------------------------------------------------------+
-  0  |                                                                                       |
-     |                                 uint8_t account_id[16]                                |
-     |                                                                                       |
-  8  |                                                                                       |
-     |                                                                                       |
-     +---------------------------------------------------------------------------------------+
- 16  |                                     uint64_t size                                     |
-     |                                                                                       |
-     +----------+----------+----------+----------+-------------------------------------------+
- 24  |  state   |  chunk_  |  width   | member_  |              uint32_t writers             |
-     |          |  shift   |          |   role   |                                           |
-     +----------+----------+----------+----------+-------------------------------------------+
- 32  Config (312 bytes)
-344  Ballot promised (16 bytes)
-360  Ballot accepted (16 bytes)
-376
-```
+| Offset | Field | Bytes |
+|---|---|---|
+| 0 | account_id | 16 |
+| 16 | size | 8 |
+| 24 | state | 1 |
+| 25 | chunk_shift | 1 |
+| 26 | width | 1 |
+| 27 | member_role | 1 |
+| 28 | copy_role | 1 |
+| 29 | writers | 4 |
+| 33 | Config | 313 |
+| 346 | promised ballot | 16 |
+| 362 | accepted ballot | 16 |
 
-### SyncReply — 377 bytes
+### SyncReply — 379 bytes
 
-The C API writes the member's record into `RawstorObjectMeta* meta` and
-reports acceptance through the callback's `ssize_t result`: 1 for acceptance,
-0 for refusal, or negative errno on failure. Metadata is available for both
-nonnegative results. Internally, register methods return `bool` and fill a
-`RawstorObjectMeta&` output argument.
-
-`SYNC_PREPARE`/`SYNC_ACCEPT`'s reply, sent whether the member promised or
-accepted (`ok` = 1) or refused (`ok` = 0): its whole record, a
-[Meta](#meta--376-bytes), follows at offset 1, so a refused proposer sees
-the actual value.
-
-```text
-     +0         +1         +2         +3         +4         +5         +6         +7
-     +----------+----------------------------------------------------------------------------+
-  0  |    ok    |                              Meta (376 bytes)                              |
-     |          |                                                                            |
-     +----------+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~+
-377
-```
+`SYNC_PREPARE` and `SYNC_ACCEPT` return an `ok` byte followed by
+[Meta](#meta--378-bytes) at offset 1. Both acceptance and refusal return the
+copy's actual record. The C callback returns 1 for acceptance, 0 for
+refusal, or negative errno for failure.
 
 ### RawstorLocationInfo — 16 bytes
 
@@ -984,13 +947,15 @@ Both OST and MDS accept `ALLOCATE` with `member_role = 2` to create a
 metadata-only member, `META` to read it and `RELEASE` to remove it.
 The register's `SYNC_PREPARE` and `SYNC_ACCEPT` requests record the
 configuration and the ballots atomically, serialized with member state
-transitions and persisted before the reply. `config.roles` records all
-members in the target's stable order; the witness entry is IN_SYNC while it
-takes part and EXCLUDED when the data quorum continues without it. A
+transitions and persisted before the reply. Proposals list all members in
+the target's stable order. Each receiver persists its own `copy_role` and
+returns zero role entries in Meta. The witness is in-sync while it takes
+part. A witness that misses a transition keeps its preceding epoch and
+requires reattachment when it returns. A
 witness holds no copy and no writer session: its `state` stays as created.
 MDS accepts these operations independently of its `OBJ_*` layout registry.
-`width` is data-copy redundancy; the configuration role array includes the
-witness. One witness per chunk is allowed only with an even data-member count.
+`width` is data-copy redundancy. The proposal and client-side role vectors
+include the witness. One witness per chunk is allowed only with an even data-member count.
 
 A manual branch resolution records EXCLUDED for every non-winner through
 `SYNC_ACCEPT` under a ballot above every one seen, regardless of its member

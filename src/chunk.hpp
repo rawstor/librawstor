@@ -120,7 +120,7 @@ private:
     rawstd::DetachedTask _resync_watch();
     rawstd::Task<void> _adopt();
     rawstd::Task<void> _decide(
-        const RawstorObjectConfig& value, const std::vector<bool>& accepting,
+        RawstorObjectConfig& value, const std::vector<bool>& accepting,
         std::vector<size_t>& failed
     );
 

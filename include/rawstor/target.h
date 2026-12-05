@@ -200,6 +200,8 @@ struct RawstorObjectConfig {
     uint64_t sync_id_history[RAWSTOR_OBJECT_SYNC_ID_HISTORY];
     /** Writer running the resync of the syncing member, 0 when none. */
     uint64_t resync_owner;
+    /** Nonzero while the owner heals copies that remain in-sync. */
+    uint8_t healing;
     /** Number of entries in `roles`; 0 when no roles are recorded. */
     uint8_t nroles;
     /** enum RawstorObjectMemberRole per member, in member order. */
@@ -214,8 +216,9 @@ struct RawstorObjectConfig {
  * ways), the copy's own member_role, its own `state` and the number of
  * sessions open for writing on it right now (`writers`), both kept by the
  * copy itself, and the chunk's configuration as last accepted by it
- * (`config`). `config`
- * with `promised`/`accepted` is the copy's replica of the chunk's
+ * (`config`). Only this copy's role is recorded in `copy_role`;
+ * `config.nroles` is zero and `config.roles` is empty in metadata replies.
+ * `config` with `promised`/`accepted` is the copy's replica of the chunk's
  * configuration register (docs/multiattach.md, "The register").
  * `spec.width` is that copy's own persisted width -- the width
  * rawstor_target_create() was given -- reported verbatim; unlike
@@ -238,6 +241,7 @@ struct RawstorObjectMeta {
     uint8_t account_id[16];
     struct RawstorObjectSpec spec;
     enum RawstorMemberRole member_role;
+    uint8_t copy_role; /**< This copy's mirror role at config.epoch. */
     enum RawstorObjectSyncStateValue state;
     /** Sessions open for writing on the copy right now. */
     uint32_t writers;

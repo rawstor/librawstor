@@ -312,10 +312,65 @@ TEST(
     EXPECT_EQ(meta.state, RAWSTOR_OBJECT_SYNC_STATE_DIRTY);
     EXPECT_EQ(meta.config.epoch, 4u);
     EXPECT_EQ(meta.config.sync_id, 0x44u);
-    ASSERT_EQ(meta.config.nroles, 1);
-    EXPECT_EQ(meta.config.roles[0], RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    ASSERT_EQ(meta.config.nroles, 0);
+    EXPECT_EQ(meta.copy_role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
 
     run(*queue, a->close());
+}
+
+TEST(MemberStateTest, another_copys_resync_does_not_clear_lost) {
+    auto queue = rawio::Queue::create(64);
+    MemberObject f;
+    f.create(*queue);
+    auto writer = run(*queue, f.target.open(*queue, 0));
+    write_one(*queue, *writer);
+    run(*queue, writer->close(false));
+    ASSERT_EQ(f.meta(*queue).state, RAWSTOR_OBJECT_SYNC_STATE_LOST);
+
+    auto config = f.meta(*queue).config;
+    config.nroles = 1;
+    config.roles[0] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+    ++config.epoch;
+    config.resync_owner = 7;
+    config.healing = 0;
+    run(*queue, rawstor::tests::force_config(*queue, f.target, 0, config));
+    ++config.epoch;
+    ++config.sync_id;
+    config.resync_owner = 0;
+    run(*queue, rawstor::tests::force_config(*queue, f.target, 0, config));
+    EXPECT_EQ(f.meta(*queue).state, RAWSTOR_OBJECT_SYNC_STATE_LOST);
+
+    run(*queue, rawstor::tests::force_heal_end(*queue, f.target, 0, config));
+    EXPECT_EQ(f.meta(*queue).state, RAWSTOR_OBJECT_SYNC_STATE_CLEAN);
+}
+
+TEST(MemberStateTest, role_change_requires_a_new_epoch) {
+    auto queue = rawio::Queue::create(64);
+    MemberObject f;
+    f.create(*queue);
+    auto meta = f.meta(*queue);
+    auto config = meta.config;
+    config.nroles = 1;
+    config.roles[0] = RAWSTOR_OBJECT_MEMBER_SYNCING;
+    EXPECT_FALSE(
+        run(*queue, f.target.sync_accept(
+                        *queue, 0, rawstor::tests::above(meta), {}, config, meta
+                    ))
+    );
+    EXPECT_EQ(meta.copy_role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    ++config.epoch;
+    EXPECT_TRUE(
+        run(*queue, f.target.sync_accept(
+                        *queue, 0, rawstor::tests::above(meta), {}, config, meta
+                    ))
+    );
+    auto persisted = f.meta(*queue);
+    EXPECT_EQ(persisted.config.epoch, config.epoch);
+    EXPECT_EQ(persisted.copy_role, RAWSTOR_OBJECT_MEMBER_SYNCING);
+    EXPECT_EQ(persisted.config.nroles, 0);
+    for (auto role : persisted.config.roles) {
+        EXPECT_EQ(role, RAWSTOR_OBJECT_MEMBER_UNKNOWN);
+    }
 }
 
 // An mds:// object passes its writer's departure on to the chunks it
@@ -712,7 +767,7 @@ TEST(
     auto slot = run(*queue, rawstor::Slot::create(*queue, location));
     run(*queue, slot->open({}, id, 0, 0, RawstdUUID{}));
     RawstorObjectConfig config{};
-    config.epoch = 1;
+    config.epoch = 2;
     config.nroles = 1;
     config.roles[0] = RAWSTOR_OBJECT_MEMBER_SYNCING;
     run(*queue, rawstor::tests::force_config(*slot, id, 0, 0, config));
@@ -721,7 +776,7 @@ TEST(
     bool limited = false;
     for (; count < 250000; ++count) {
         try {
-            run(*queue, slot->pwrite(&data, 1, 2 * count, false, 1));
+            run(*queue, slot->pwrite(&data, 1, 2 * count, false, 2));
         } catch (const std::system_error& e) {
             EXPECT_EQ(e.code().value(), ENOBUFS);
             limited = true;
@@ -732,13 +787,13 @@ TEST(
     EXPECT_GT(count, 1u);
     // Updating an existing range needs no extra capacity; bridging two
     // ranges frees capacity for a new, disjoint write.
-    EXPECT_EQ(run(*queue, slot->pwrite(&data, 1, 0, false, 1)), 1u);
-    EXPECT_EQ(run(*queue, slot->pwrite(&data, 1, 1, false, 1)), 1u);
-    EXPECT_EQ(run(*queue, slot->pwrite(&data, 1, 2 * count, false, 1)), 1u);
+    EXPECT_EQ(run(*queue, slot->pwrite(&data, 1, 0, false, 2)), 1u);
+    EXPECT_EQ(run(*queue, slot->pwrite(&data, 1, 1, false, 2)), 1u);
+    EXPECT_EQ(run(*queue, slot->pwrite(&data, 1, 2 * count, false, 2)), 1u);
     std::string repair(4, 'R');
     EXPECT_EQ(
         run(*queue,
-            slot->resync_pwrite(repair.data(), repair.size(), 0, false, 1)),
+            slot->resync_pwrite(repair.data(), repair.size(), 0, false, 2)),
         repair.size()
     );
     std::string actual(4, '\0');
@@ -767,6 +822,7 @@ TEST(ProtocolTest, metadata_round_trip_preserves_members_and_register) {
         input.config.sync_id = 42;
         input.config.sync_id_history[3] = 19;
         input.config.resync_owner = 11;
+        input.config.healing = 1;
         input.config.nroles = 255;
         input.config.roles[254] = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
         input.promised = {5, 7};
@@ -785,6 +841,7 @@ TEST(ProtocolTest, metadata_round_trip_preserves_members_and_register) {
         EXPECT_EQ(output.config.sync_id, input.config.sync_id);
         EXPECT_EQ(output.config.sync_id_history[3], 19u);
         EXPECT_EQ(output.config.resync_owner, 11u);
+        EXPECT_EQ(output.config.healing, 1);
         EXPECT_EQ(output.config.nroles, 255);
         EXPECT_EQ(output.config.roles[254], RAWSTOR_OBJECT_MEMBER_EXCLUDED);
         EXPECT_EQ(output.promised.counter, 5u);

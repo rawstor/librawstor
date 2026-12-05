@@ -86,13 +86,12 @@ bool member_has_config(
     return member.config.sync_id == config.sync_id &&
            member.config.epoch == config.epoch &&
            member.config.resync_owner == config.resync_owner &&
-           member.config.nroles == config.nroles &&
+           member.config.healing == config.healing &&
            (config.nroles == 0 || config.nroles == members) &&
            memcmp(
                member.config.sync_id_history, config.sync_id_history,
                sizeof(config.sync_id_history)
-           ) == 0 &&
-           memcmp(member.config.roles, config.roles, config.nroles) == 0;
+           ) == 0;
 }
 
 bool member_matches_config(
@@ -100,9 +99,13 @@ bool member_matches_config(
     size_t index, size_t members
 ) noexcept {
     return member_has_config(member, config, members) &&
+           (member.copy_role == RAWSTOR_OBJECT_MEMBER_IN_SYNC ||
+            (member.config.epoch == 0 &&
+             member.copy_role == RAWSTOR_OBJECT_MEMBER_UNKNOWN)) &&
            (config.nroles == 0 ||
             (index < members &&
-             config.roles[index] == RAWSTOR_OBJECT_MEMBER_IN_SYNC));
+             config.roles[index] == RAWSTOR_OBJECT_MEMBER_IN_SYNC &&
+             member.copy_role == RAWSTOR_OBJECT_MEMBER_IN_SYNC));
 }
 
 // Matching geometry alone does not authorize a record: when shapes conflict,
@@ -714,10 +717,12 @@ public:
         config.resync_owner = 0;
         if (!joining && (_resync || _healing)) {
             config.resync_owner = resync_owner_locked();
+            config.healing = _healing;
         } else if (!joining) {
             for (size_t i = 0; i < config.nroles; ++i) {
                 if (config.roles[i] == RAWSTOR_OBJECT_MEMBER_SYNCING) {
                     config.resync_owner = _config.resync_owner;
+                    config.healing = _config.healing;
                     break;
                 }
             }
@@ -1686,6 +1691,7 @@ struct Chunk::RegisterTransport {
     Chunk& chunk;
     std::vector<bool> accepting;
     std::vector<bool> failed;
+    uint64_t observed_epoch = 0;
 
     rawstd::Task<rawstd::caspaxos::Reply<RawstorObjectConfig>>
     prepare(size_t index, rawstd::caspaxos::Ballot ballot) {
@@ -1704,7 +1710,45 @@ struct Chunk::RegisterTransport {
             member.reachable = false;
             throw;
         }
+        member.meta = meta;
         co_return reply(ok, meta);
+    }
+
+    RawstorObjectConfig recover(
+        const RawstorObjectConfig& latest, rawstd::caspaxos::Ballot accepted
+    ) {
+        observed_epoch = latest.epoch;
+        RawstorObjectConfig result = latest;
+        result.nroles = static_cast<uint8_t>(chunk._members.size());
+        memset(result.roles, 0, sizeof(result.roles));
+        bool incomplete = false;
+        for (size_t i = 0; i < chunk._members.size(); ++i) {
+            const auto& member = chunk._members[i];
+            if (accepting[i] && member.reachable &&
+                member.meta.accepted.counter == accepted.counter &&
+                member.meta.accepted.proposer == accepted.proposer &&
+                member_has_config(member.meta, latest, chunk._members.size()) &&
+                member.meta.copy_role != RAWSTOR_OBJECT_MEMBER_UNKNOWN) {
+                result.roles[i] = member.meta.copy_role;
+            } else {
+                result.roles[i] = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
+                incomplete = true;
+            }
+        }
+        if (incomplete) {
+            result.resync_owner = 0;
+            result.healing = 0;
+            for (size_t i = 0; i < result.nroles; ++i) {
+                if (result.roles[i] == RAWSTOR_OBJECT_MEMBER_SYNCING) {
+                    result.roles[i] = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
+                }
+            }
+            if (result.epoch == UINT64_MAX) {
+                RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
+            }
+            ++result.epoch;
+        }
+        return result;
     }
 
     rawstd::Task<rawstd::caspaxos::Reply<RawstorObjectConfig>> accept(
@@ -1765,7 +1809,7 @@ private:
  * freezes like any other lost quorum.
  */
 rawstd::Task<void> Chunk::_decide(
-    const RawstorObjectConfig& value, const std::vector<bool>& accepting,
+    RawstorObjectConfig& value, const std::vector<bool>& accepting,
     std::vector<size_t>& failed
 ) {
     MirrorControl& c = *_control;
@@ -1776,17 +1820,30 @@ rawstd::Task<void> Chunk::_decide(
     // overwritten with this process' view of the chunk.
     std::optional<RawstorObjectConfig> foreign;
     try {
-        co_await c.proposer().change(
+        auto decided = co_await c.proposer().change(
             transport,
             [&](const RawstorObjectConfig& current)
                 -> std::optional<RawstorObjectConfig> {
-                if (current.epoch > c.epoch()) {
+                if (current.epoch > c.epoch() &&
+                    transport.observed_epoch > c.epoch()) {
                     foreign = current;
                     return std::nullopt;
                 }
-                return value;
+                auto proposed = value;
+                if (proposed.epoch <= current.epoch &&
+                    (proposed.nroles != current.nroles ||
+                     memcmp(proposed.roles, current.roles, current.nroles) !=
+                         0)) {
+                    if (current.epoch == UINT64_MAX) {
+                        RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
+                    }
+                    proposed.epoch = current.epoch + 1;
+                }
+                proposed.epoch = std::max(proposed.epoch, current.epoch);
+                return proposed;
             }
         );
+        value = decided;
     } catch (const std::system_error& e) {
         if (e.code().value() != EHOSTUNREACH) {
             throw;
@@ -1893,8 +1950,7 @@ void Chunk::_reconcile_sync_set() {
 
     for (size_t i = 0; i < _members.size(); ++i) {
         const Member& m = _members[i];
-        bool syncing = i < m.meta.config.nroles &&
-                       m.meta.config.roles[i] == RAWSTOR_OBJECT_MEMBER_SYNCING;
+        bool syncing = m.meta.copy_role == RAWSTOR_OBJECT_MEMBER_SYNCING;
         if (m.reachable && syncing) {
             rawstd_warning(
                 "Mirror member with interrupted resync is stale: %s\n",
@@ -1992,10 +2048,20 @@ void Chunk::_reconcile_sync_set() {
 
     // The same configuration and membership eligibility apply to all roles.
     const RawstorObjectConfig* current = nullptr;
+    const RawstorObjectBallot* current_ballot = nullptr;
     for (size_t i = 0; i < _members.size(); ++i) {
         if (state[i] == MemberState::IN_SYNC &&
-            (!current || _members[i].meta.config.epoch > current->epoch)) {
+            (!current || _members[i].meta.config.epoch > current->epoch ||
+             (_members[i].meta.config.epoch == current->epoch &&
+              std::pair(
+                  _members[i].meta.accepted.counter,
+                  _members[i].meta.accepted.proposer
+              ) >
+                  std::pair(
+                      current_ballot->counter, current_ballot->proposer
+                  )))) {
             current = &_members[i].meta.config;
+            current_ballot = &_members[i].meta.accepted;
         }
     }
     if (current) {
@@ -2051,8 +2117,7 @@ void Chunk::_reconcile_sync_set() {
         if (state[i] == MemberState::IN_SYNC) {
             continue;
         }
-        bool syncing = i < m.meta.config.nroles &&
-                       m.meta.config.roles[i] == RAWSTOR_OBJECT_MEMBER_SYNCING;
+        bool syncing = m.meta.copy_role == RAWSTOR_OBJECT_MEMBER_SYNCING;
         if (!m.reachable || (m.meta.config.sync_id == sync_id && !syncing)) {
             ++unrecorded_stale;
         }
@@ -2108,6 +2173,12 @@ void Chunk::_reconcile_sync_set() {
     memcpy(
         config.sync_id_history, sync_id_history, sizeof(config.sync_id_history)
     );
+    config.nroles = static_cast<uint8_t>(_members.size());
+    for (size_t i = 0; i < state.size(); ++i) {
+        config.roles[i] = state[i] == MemberState::IN_SYNC
+                              ? RAWSTOR_OBJECT_MEMBER_IN_SYNC
+                              : RAWSTOR_OBJECT_MEMBER_EXCLUDED;
+    }
     c.initialize_locked(
         state, std::move(records), size, config, unrecorded_stale
     );

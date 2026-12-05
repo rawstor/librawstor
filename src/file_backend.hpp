@@ -63,7 +63,8 @@ public:
         const RawstdUUID& id, uint64_t offset,
         RawstorObjectSyncStateValue state, const RawstorObjectConfig& config,
         const RawstorObjectBallot& promised,
-        const RawstorObjectBallot& accepted, const RawstdUUID* owner
+        const RawstorObjectBallot& accepted, uint8_t copy_role,
+        const RawstdUUID* owner
     ) override;
 
     // Fake snapshots: a plain copy of the live `data` and `meta` files into

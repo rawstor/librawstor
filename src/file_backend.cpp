@@ -619,6 +619,7 @@ rawstd::Task<std::vector<RawstorObjectMeta>> Backend::meta(
     ret.spec.width = identity.width;
     ret.spec.chunk_size = identity.chunk_size;
     ret.member_role = identity.member_role;
+    ret.copy_role = identity.copy_role;
     memcpy(ret.account_id, identity.account.bytes, sizeof(ret.account_id));
     ret.state = state;
     ret.config = config;
@@ -631,7 +632,8 @@ rawstd::Task<std::vector<RawstorObjectMeta>> Backend::meta(
 rawstd::Task<void> Backend::_write_meta(
     const RawstdUUID& id, uint64_t offset, RawstorObjectSyncStateValue state,
     const RawstorObjectConfig& config, const RawstorObjectBallot& promised,
-    const RawstorObjectBallot& accepted, const RawstdUUID* owner
+    const RawstorObjectBallot& accepted, uint8_t copy_role,
+    const RawstdUUID* owner
 ) {
     std::string location_path = get_location_path(location());
 
@@ -673,6 +675,7 @@ rawstd::Task<void> Backend::_write_meta(
         // META_MAX_SIZE bytes so this file's own byte length stays fixed
         // across every rewrite -- required here specifically, since this
         // is an in-place overwrite without O_TRUNC (see above).
+        identity.copy_role = copy_role;
         if (owner != nullptr) {
             identity.account = *owner;
         }

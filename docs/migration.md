@@ -68,7 +68,7 @@ What the present model fixes, and this design has to make changeable:
 
 | Fixed today | Where |
 |---|---|
-| The member list: positional, `nroles` must equal the member count | `src/chunk.cpp` (`_reconcile_sync_set()`, `_adopt_locked()`) |
+| The member list is positional; proposal and client-side `nroles` equal the member count, while metadata reports only `copy_role` | `src/chunk.cpp` (`_reconcile_sync_set()`, `_adopt_locked()`) |
 | `N`, the quorum denominator, is the member count, excluded and syncing members included | `Chunk::_below_write_quorum()` |
 | `width` is the copy's persisted spec, compared at open (F11), not part of the register | `RawstorObjectConfig`, `meta_encode()` |
 | The witness is the last location beyond `width` | `src/chunk.cpp` |
@@ -122,7 +122,8 @@ For an MDS-managed chunk the value records the following fields:
 | `prev_voters` | During a joint commit, a bitmask of the previous voters expressed **in the commit's layout**. Settle clears it. |
 | `plan_seq`, `plan_gen` | The last plan to change the members and the generation of its owner. See [Idempotency](#idempotency). |
 
-The register also carries `epoch`, `sync_id`, its history and `resync_owner`.
+The register also carries `epoch`, `sync_id`, its history, `resync_owner`
+and `healing`. Each member persists its own `copy_role`.
 Each member is identified by its slot target. The configuration uses dense
 indices within one layout revision. The ordered layout keeps data slots first and
 witness slots last, preserving the relative order of retained members within

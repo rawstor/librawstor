@@ -483,7 +483,8 @@ Witnesses use ordinary backend addresses. With `width + 1` locations and an
 even data width, the last location is a witness, whether reachable or not.
 Opening checks each available member's `META.member_role` against its expected
 position; it does not search for a witness by role. `width` counts only data copies;
-`config.nroles` counts all members. One witness is supported only with an
+`config.nroles` counts all members in proposals and reconstructed client
+configurations. Metadata replies report only `copy_role` and zero role entries. One witness is supported only with an
 even number of data members. It participates in synchronous membership
 barriers and quorum; data I/O and the data-copy phase of resync skip it. Keep the complete target
 and member order. See [Witness](mds.md#witness).

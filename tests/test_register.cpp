@@ -111,8 +111,8 @@ TEST(RegisterTest, file_member_promises_and_accepts) {
     EXPECT_EQ(meta.config.resync_owner, 1u);
     EXPECT_EQ(meta.accepted.counter, 4u);
     EXPECT_EQ(meta.promised.counter, 5u);
-    ASSERT_EQ(meta.config.nroles, 2);
-    EXPECT_EQ(meta.config.roles[1], RAWSTOR_OBJECT_MEMBER_SYNCING);
+    ASSERT_EQ(meta.config.nroles, 0);
+    EXPECT_EQ(meta.copy_role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     EXPECT_EQ(meta.state, RAWSTOR_OBJECT_SYNC_STATE_CLEAN);
 
     // A ballot below the promise is refused, and the member keeps what it
