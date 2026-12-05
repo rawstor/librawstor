@@ -137,7 +137,8 @@ class TestTarget(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             target = rawstor.Location(f"file://{temp_dir}").create(
                 size=65536, width=1)
-            config = rawstor.librawstor.ObjectConfig(epoch=1, sync_id=41)
+            config = rawstor.librawstor.ObjectConfig(
+                epoch=1, sync_id=41, copy_role=rawstor.OBJECT_MEMBER_IN_SYNC)
             self.assertTrue(target.sync_accept(config, 5, 1))
             self.assertEqual(target.meta()[0].sync_id, 41)
             # A copy keeps its own state when it accepts a configuration.

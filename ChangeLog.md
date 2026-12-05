@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Chunk members persist their own role. Clients reconstruct membership from local records and require a new epoch for role changes. The configuration distinguishes healing in-sync copies from resync of a returning copy.
+- Chunk members persist and exchange only their own role, with epoch-based membership recovery and explicit heal-completion state.
 
 ### Removed
 

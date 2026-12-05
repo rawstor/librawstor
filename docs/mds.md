@@ -44,7 +44,7 @@ numbers its stages separately.
 | Unified response frame `{res, len, hash}` | — | ❌ | — |
 | Witness: metadata-only members and quorum | 3 | ✅ | `src/chunk.cpp`, SQLite witness records |
 | Witness: durable states, voting rules, synchronous barriers, re-attach | 3 | ✅ | `src/chunk.cpp` |
-| Witness local-role records and shared healing state | 3 | ✅ | `ObjectStore::sync_accept()`, `RawstorObjectMeta.copy_role`, `RawstorObjectConfig.healing` |
+| Witness local-role records and shared healing state | 3 | ✅ | `ObjectStore::sync_accept()`, `RawstorObjectMeta.config.copy_role`, `RawstorObjectConfig.healing` |
 | MDS replication (primary + log) | v2+ | ❌ | — |
 | EC policy | v2+ | ❌ | — |
 | Stored checksums / scrub, version redundancy repair | v2+ | ❌ | — |
@@ -952,9 +952,8 @@ depend on the recorded configuration, and no extra position field is stored.
 One witness per chunk is supported, only alongside an even number of data
 members (2, 4, 6, ...). Odd data-member counts are rejected with `EINVAL`.
 The ordinary create path creates it with the other members; `width` counts
-only data copies. Proposals and client-side configurations include the
-witness in `config.nroles`. Metadata replies contain zero role entries and
-the receiver's own `copy_role`. MDS witness records are independent of the object layout:
+only data copies. The client's internal role vector includes the witness.
+Metadata and register requests carry the receiver's own `config.copy_role`. MDS witness records are independent of the object layout:
 a witness can serve an explicitly addressed chunk without an MDS object
 registration. New `mds://` chunks automatically receive one witness when
 `width` is even; `width` continues to count DATA copies only.
@@ -1027,7 +1026,8 @@ host for a data slot.
 
 The witness participates in the same synchronous configuration barriers as
 other members. Every member stores `epoch`, `sync_id`, history and the
-complete role array. IN_SYNC, SYNCING and EXCLUDED determine membership;
+local role and common configuration fields. The client reconstructs
+membership using IN_SYNC, SYNCING and EXCLUDED roles;
 CLEAN, DIRTY and LOST describe a copy's stored state, which the copy keeps
 itself from its writer sessions; a witness has no copy and no writer
 session, so its state stays as created. LOST remains sticky through
@@ -1227,7 +1227,7 @@ length), a `HANDSHAKE` with feature bits as the first request of every
 connection, and a `SET_OBJECT` binding with object/chunk/version and open
 flags. I/O offsets are local to the chunk bound by `SET_OBJECT`.
 
-Witness metadata uses the 378-byte Meta record. Each witness persists its
+Witness metadata uses the 122-byte Meta record. Each witness persists its
 own `copy_role`, the common configuration fields including `healing`, and
 the register ballots. Clients reconstruct membership from member records.
 `SYNC_PREPARE`/`SYNC_ACCEPT` atomically persist the ballots and the

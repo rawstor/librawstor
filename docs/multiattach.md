@@ -20,7 +20,7 @@ separately.
 | Copies keep their own `DIRTY` / `CLEAN`; `LOST`; `LEAVE`; `rawstor_object_abandon()` | 1 | ✅ | [Mirroring](mirroring.md#dirty-clean-and-lost) |
 | Live writer count in `META` | 1 | ✅ | `RawstorObjectMeta.writers` |
 | A `rawstor-ost` data session opens one copy through a Slot | 1 | ✅ | [Mirroring](mirroring.md#one-copy-per-server) |
-| Syncing is a role, not a `state`; a copy learns its own from its position in the request | 1 | ✅ | [Mirroring](mirroring.md#states-and-roles), `member_index` in `SYNC_ACCEPT` |
+| The request carries the receiver's own role | 1 | ✅ | [Mirroring](mirroring.md#states-and-roles), `config.copy_role` in `SYNC_ACCEPT` |
 | `epoch` on write frames, `-ESTALE` below the copy's epoch, drain on raise | 1 | ✅ | `src/slot.cpp` (`Admission`) |
 | `RESYNC` flag on writes; client-write record of a syncing copy | 1 | ✅ | `src/slot.cpp` (`Resync`) |
 | `Proposer<V>`: a change as a coroutine over a pluggable transport | 2 | ✅ | `librawstd/include/rawstd/caspaxos.hpp`, [CASPaxos](caspaxos.md#api) |
@@ -142,17 +142,11 @@ acceptor must not forget its promises, `sync_id` and its history are how
 a copy is told stale across restarts, and `DIRTY`/`LOST` exist to outlive
 a crash.
 
-A copy's role is the entry of `roles` at its position among the chunk's
-members ([Mirroring](mirroring.md#states-and-roles)). The record stores that
-role as `copy_role` and omits the position. Every request that records a configuration
-(`SYNC_ACCEPT`) carries it for its receiver, which takes its
-own role from it as it records the value. `Target` uses the same
-`member_index` to select the destination and the role. An OST receives that
-index but always addresses its sole local copy; it uses the received index
-only to select `config.roles[member_index]`. The position is the same for
-every writer -- the order of a plain target's URIs, of an `mds://`
-chunk's placement -- and a `rawstor-ost` passes its client's on to the
-copy beneath it, never its own location's index.
+The client keeps the complete role vector in its internal `ChunkConfig`.
+For each SYNC_ACCEPT, it sets `RawstorObjectConfig.copy_role` to the
+receiver's role. `Target` uses `member_index` only to select the destination.
+The wire request carries that copy's role and the common fields. An OST
+applies the request to its sole local copy.
 
 ## The register (CASPaxos)
 
@@ -174,9 +168,9 @@ Every copy's record keeps, next to its own `state`:
 | value: `healing` | Whether the owner is completing a heal of in-sync copies |
 | value: `resync_owner` | The resync's owner, 0 when none: the proposer running it (high 48 bits) and the number of the run (low 16 bits), which is new with every resync that starts |
 
-`RawstorObjectConfig` carries common fields and the full role vector in
-proposals and client state. Metadata replies report the common fields,
-`copy_role`, zero `config.nroles` and zeroed `config.roles`. The ballots are
+`RawstorObjectConfig` carries common fields and the receiver's role.
+The complete role vector is internal to the client. Metadata replies
+report the common fields and `config.copy_role`. The ballots are
 `RawstorObjectMeta.promised` and `accepted`.
 
 A **ballot** is `(counter, proposer)`, compared lexicographically, so two
@@ -524,7 +518,7 @@ record or frames, so both change in place. Details in
 
 - `include/rawstor/protocol.h`:
   - `SYNC_PREPARE` (`0x10`) and `SYNC_ACCEPT` (`0x11`):
-    `{object_id, chunk_offset, ballot, next, config, member_index}`; both
+    `{object_id, chunk_offset, ballot, next, config}`; both
     reply with the member's record
     (`RawstorFrameSyncReplyPayload`).
   - `META` reply carries the copy's ballots next to its configuration.

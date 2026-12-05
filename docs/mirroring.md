@@ -79,9 +79,8 @@ Each backend stores, next to the chunk's data, a metadata record (an extension o
 `STALE` is not stored — it is derived by comparing copies. The epoch,
 `sync_id`, its history, `resync_owner` and `healing` are the shared
 configuration fields recorded by the copy. `copy_role` is local to that
-copy. Metadata replies contain zero `config.nroles` and zeroed
-`config.roles`. Proposals and the client's reconstructed configuration
-contain the complete role vector.
+copy. Metadata and register requests contain `config.copy_role`.
+The complete role vector is stored in the client's internal `ChunkConfig`.
 
 A copy's `state`, kept by the copy itself (the diagram is the table of
 `sync_state_transitions` in `src/slot.cpp`):
@@ -148,10 +147,8 @@ never learn of. Any pairing occurs:
 | `DIRTY` | open, being written | resync with writes duplicated onto it | failed mid-write |
 | `LOST` | a writer vanished: copies may differ in its unacknowledged writes | resync onto a copy a writer left `LOST` | a writer vanished, then the copy was excluded |
 
-A proposal lists roles in the order of the chunk's members. `SYNC_ACCEPT`
-carries the receiver's position in that list. The receiver persists only
-`config.roles[member_index]` as `copy_role`, together with the common fields
-and ballots. A role change requires a higher epoch. An unreachable member
+The client keeps member order in its internal role vector. Each
+`SYNC_ACCEPT` carries `config.copy_role` with the common fields and ballots. A role change requires a higher epoch. An unreachable member
 keeps its previous record. A syncing copy is untrusted at open and needs
 resync (F8).
 
@@ -767,8 +764,8 @@ register ballots. A role change requires a higher epoch. After prepare,
 the client reconstructs the role vector from local records matching the
 selected accepted ballot and configuration. Missing or older records become excluded in a higher epoch. An incomplete
 configuration releases the resync owner and excludes syncing copies, so
-recovery starts a new resync. Full role vectors are client-side values and
-SYNC_ACCEPT proposals.
+recovery starts a new resync. Full role vectors are internal client-side values. Each SYNC_ACCEPT
+contains the receiving member's role.
 
 The shared `healing` state distinguishes a heal of in-sync copies from a
 normal resync. Finishing a normal resync preserves LOST on the other copies.

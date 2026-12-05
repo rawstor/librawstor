@@ -1,3 +1,4 @@
+#include "chunk_config.hpp"
 // mds::Backend::create_version()/remove() (docs/mds.md, "Versions
 // (stage 2)"), exercised against a real rawstor::mdsserver::Server +
 // rawstor::ostserver::Server pair (object_env.hpp) -- the actual wire
@@ -198,7 +199,7 @@ ssize_t target_meta(
 
 ssize_t target_set_member_sync_state(
     rawio::Queue& queue, const std::string& target, uint64_t offset,
-    size_t member_index, const RawstorObjectConfig& sync_state
+    size_t member_index, const rawstor::ChunkConfig& sync_state
 ) {
     std::string selected;
     int result = resolve_chunk_target(queue, target, offset, selected);
@@ -895,7 +896,7 @@ TEST(ObjectMetaTest, set_member_sync_state_updates_only_requested_chunk) {
     spec.size = 2 * spec.chunk_size;
     ASSERT_EQ(target_create(*queue, target, spec), 0);
 
-    RawstorObjectConfig sync_state{};
+    rawstor::ChunkConfig sync_state{};
     sync_state.epoch = 5;
     sync_state.sync_id = 0x1122334455667788ull;
     EXPECT_EQ(
@@ -1408,7 +1409,8 @@ TEST(ObjectIOTest, logical_object_writes_preserve_physical_chunk_epochs) {
     auto chunks = run(*queue, target.chunks(*queue));
     ASSERT_EQ(chunks.size(), 2u);
     for (size_t i = 0; i < chunks.size(); ++i) {
-        auto config = run(*queue, chunks[i].meta(*queue)).front().config;
+        rawstor::ChunkConfig config =
+            run(*queue, chunks[i].meta(*queue)).front().config;
         config.epoch = 5 + i;
         run(*queue, rawstor::tests::force_config(*queue, chunks[i], 0, config));
     }
@@ -1580,8 +1582,8 @@ TEST(AutomaticWitnessTest, mds_witness_is_created_grown_listed_and_deleted) {
     EXPECT_EQ(metadata[0].member_role, RAWSTOR_MEMBER_DATA);
     EXPECT_EQ(metadata[1].member_role, RAWSTOR_MEMBER_DATA);
     EXPECT_EQ(metadata[2].member_role, RAWSTOR_MEMBER_WITNESS);
-    EXPECT_EQ(metadata[2].config.nroles, 0u);
-    EXPECT_EQ(metadata[2].copy_role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+
+    EXPECT_EQ(metadata[2].config.copy_role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     rawstor::Location logical({rawstd::URI(env.location())});
     std::list<rawstor::Target> listed;
     RawstorPaginationToken token{};

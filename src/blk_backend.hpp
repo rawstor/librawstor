@@ -86,7 +86,6 @@ public:
     // why), already converted back to bytes before reaching this local record.
     struct ChunkIdentity {
         RawstorMemberRole member_role;
-        uint8_t copy_role = RAWSTOR_OBJECT_MEMBER_UNKNOWN;
         uint8_t width;
         uint64_t chunk_size;
         uint64_t size;
@@ -164,8 +163,7 @@ protected:
         const RawstdUUID& id, uint64_t offset,
         RawstorObjectSyncStateValue state, const RawstorObjectConfig& config,
         const RawstorObjectBallot& promised,
-        const RawstorObjectBallot& accepted, uint8_t copy_role,
-        const RawstdUUID* owner = nullptr
+        const RawstorObjectBallot& accepted, const RawstdUUID* owner = nullptr
     ) = 0;
 
     // Encodes/decodes the copy state and configuration plus a ChunkIdentity

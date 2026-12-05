@@ -247,12 +247,7 @@ static int resolve_chunk(
     new_config.epoch = max_epoch + 1;
     new_config.sync_id = random_sync_id();
     memcpy(new_config.sync_id_history, history, sizeof(history));
-    new_config.nroles = (uint8_t)result;
-    for (ssize_t i = 0; i < result; i++) {
-        new_config.roles[i] = is_winner(winners, num_winners, (size_t)i)
-                                  ? RAWSTOR_OBJECT_MEMBER_IN_SYNC
-                                  : RAWSTOR_OBJECT_MEMBER_EXCLUDED;
-    }
+    new_config.copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
 
     /* The operator is the register's only proposer for this one decision:
      * its ballot is above every one any mirror reported. Every reachable
@@ -297,7 +292,9 @@ static int resolve_chunk(
             metas[i].state == RAWSTOR_OBJECT_SYNC_STATE_UNREACHABLE) {
             continue;
         }
-        res = accept_config(target, (size_t)i, &ballot, &new_config);
+        struct RawstorObjectConfig excluded = new_config;
+        excluded.copy_role = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
+        res = accept_config(target, (size_t)i, &ballot, &excluded);
         if (res < 0) {
             fprintf(
                 stderr, "Cannot exclude member before resolve: %s\n",

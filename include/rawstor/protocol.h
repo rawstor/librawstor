@@ -484,8 +484,8 @@ struct RawstorFrameIO {
 
 /*
  * The chunk's configuration (struct RawstorObjectConfig, <rawstor/
- * target.h>): its sync set, the resync owner and every member's role,
- * `nroles` entries of enum RawstorObjectMemberRole, the rest zero.
+ * target.h>): its sync set, resync ownership, healing state and the
+ * receiving copy's own role.
  * sync_id_history length must match RAWSTOR_OBJECT_SYNC_ID_HISTORY.
  */
 struct RawstorFrameConfig {
@@ -494,8 +494,7 @@ struct RawstorFrameConfig {
     uint64_t sync_id_history[4];
     uint64_t resync_owner;
     uint8_t healing;
-    uint8_t nroles;
-    uint8_t roles[255];
+    uint8_t copy_role;
 } RAWSTOR_PACKED;
 
 /*
@@ -574,7 +573,6 @@ struct RawstorFrameMetaPayload {
     /* Rest of the placement identity (docs/mds.md, chunk_meta). */
     uint8_t width;       /* redundancy: copies per chunk */
     uint8_t member_role; /* enum RawstorMemberRole, <rawstor/target.h> */
-    uint8_t copy_role;   /* RawstorObjectMemberRole at config.epoch */
     /* Sessions open for writing on this copy right now. */
     uint32_t writers;
     struct RawstorFrameConfig config;
@@ -589,8 +587,8 @@ struct RawstorFrameMetaPayload {
  * the ballot to promise on success (`next`, zero for none), the register's
  * value (`config`). Acceptance is one vote; the caller obtains a majority
  * of register acceptors, including the witness for two data copies.
- * `member_index` is the copy's position among the chunk's members, which
- * `config.roles` is indexed by: the copy takes its own role from it.
+ * `config.copy_role` is the receiving member's own role. Member selection
+ * happens at the caller; the request addresses one copy.
  */
 struct RawstorFrameSyncProposePayload {
     uint8_t object_id[16];
@@ -598,7 +596,6 @@ struct RawstorFrameSyncProposePayload {
     struct RawstorObjectBallot ballot;
     struct RawstorObjectBallot next;
     struct RawstorFrameConfig config;
-    uint8_t member_index;
 } RAWSTOR_PACKED;
 
 /* SYNC_PREPARE / SYNC_ACCEPT request */
@@ -792,11 +789,6 @@ struct RawstorFrameObjVersionCommittedPayload {
 static inline int rawstor_frame_config_encode(
     struct RawstorFrameConfig* out, const struct RawstorObjectConfig* in
 ) {
-    for (size_t i = 0; i < in->nroles; ++i) {
-        if (in->roles[i] > RAWSTOR_OBJECT_MEMBER_EXCLUDED) {
-            return EINVAL;
-        }
-    }
     memset(out, 0, sizeof(*out));
     out->epoch = in->epoch;
     out->sync_id = in->sync_id;
@@ -808,8 +800,10 @@ static inline int rawstor_frame_config_encode(
     }
     out->resync_owner = in->resync_owner;
     out->healing = in->healing;
-    out->nroles = in->nroles;
-    memcpy(out->roles, in->roles, in->nroles);
+    if (in->copy_role > RAWSTOR_OBJECT_MEMBER_EXCLUDED) {
+        return EINVAL;
+    }
+    out->copy_role = in->copy_role;
     return 0;
 }
 
@@ -827,20 +821,17 @@ static inline int rawstor_frame_config_decode(
     }
     out->resync_owner = in->resync_owner;
     out->healing = in->healing;
-    out->nroles = in->nroles;
-    for (size_t i = 0; i < in->nroles; ++i) {
-        if (in->roles[i] > RAWSTOR_OBJECT_MEMBER_EXCLUDED) {
-            return EINVAL;
-        }
-        out->roles[i] = in->roles[i];
+    if (in->copy_role > RAWSTOR_OBJECT_MEMBER_EXCLUDED) {
+        return EINVAL;
     }
+    out->copy_role = in->copy_role;
     return 0;
 }
 
 static inline int rawstor_frame_meta_encode(
     struct RawstorFrameMetaPayload* out, const struct RawstorObjectMeta* in
 ) {
-    if (in->copy_role > RAWSTOR_OBJECT_MEMBER_EXCLUDED ||
+    if (in->config.copy_role > RAWSTOR_OBJECT_MEMBER_EXCLUDED ||
         (in->member_role != RAWSTOR_MEMBER_DATA &&
          in->member_role != RAWSTOR_MEMBER_WITNESS) ||
         in->spec.width == 0 || in->spec.width > UINT8_MAX ||
@@ -855,7 +846,6 @@ static inline int rawstor_frame_meta_encode(
     out->chunk_shift =
         in->spec.chunk_size == 0 ? 0 : __builtin_ctzll(in->spec.chunk_size);
     out->member_role = (uint8_t)in->member_role;
-    out->copy_role = in->copy_role;
     out->writers = in->writers;
     out->state = in->state;
     out->promised = in->promised;
@@ -866,7 +856,7 @@ static inline int rawstor_frame_meta_encode(
 static inline int rawstor_frame_meta_decode(
     const struct RawstorFrameMetaPayload* in, struct RawstorObjectMeta* out
 ) {
-    if (in->copy_role > RAWSTOR_OBJECT_MEMBER_EXCLUDED ||
+    if (in->config.copy_role > RAWSTOR_OBJECT_MEMBER_EXCLUDED ||
         in->state > RAWSTOR_OBJECT_SYNC_STATE_LOST) {
         return EPROTO;
     }
@@ -879,7 +869,6 @@ static inline int rawstor_frame_meta_decode(
         return EPROTO;
     }
     memcpy(out->account_id, in->account_id, sizeof(out->account_id));
-    out->copy_role = in->copy_role;
     out->writers = in->writers;
     out->spec.size = in->size;
     out->spec.width = in->width;
@@ -955,12 +944,12 @@ RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameOstRegisterPayload, 64);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameOstRegisteredPayload, 16);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameIOPayload, 29);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorObjectBallot, 16);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameConfig, 313);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameSyncProposePayload, 370);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameConfig, 58);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameSyncProposePayload, 114);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameAllocatePayload, 60);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameResponseBody, 12);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameMetaPayload, 378);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameSyncReplyPayload, 379);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameMetaPayload, 122);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameSyncReplyPayload, 123);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjPolicy, 19);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjCreatePayload, 76);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjOpPayload, 56);

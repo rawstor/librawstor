@@ -191,8 +191,7 @@ rawstd::Task<void> Backend::set_state(
     if (meta.state == expected) {
         meta.state = state;
         co_await _write_meta(
-            id, offset, meta.state, meta.config, meta.promised, meta.accepted,
-            meta.copy_role
+            id, offset, meta.state, meta.config, meta.promised, meta.accepted
         );
     }
 }
@@ -205,7 +204,7 @@ rawstd::Task<void> Backend::set_owner(
         (co_await this->meta(id, offset, RawstdUUID{})).front();
     co_await _write_meta(
         id, offset, meta.state, meta.config, meta.promised, meta.accepted,
-        meta.copy_role, &owner
+        &owner
     );
 }
 
@@ -215,8 +214,7 @@ rawstd::Task<bool> Backend::sync_prepare(
 ) {
     if (proposed) {
         co_await _write_meta(
-            id, offset, meta.state, meta.config, meta.promised, meta.accepted,
-            meta.copy_role
+            id, offset, meta.state, meta.config, meta.promised, meta.accepted
         );
     }
     co_return proposed;
@@ -229,8 +227,7 @@ rawstd::Task<bool> Backend::sync_accept(
 ) {
     if (proposed) {
         co_await _write_meta(
-            id, offset, meta.state, meta.config, meta.promised, meta.accepted,
-            meta.copy_role
+            id, offset, meta.state, meta.config, meta.promised, meta.accepted
         );
     }
     co_return proposed;
@@ -335,7 +332,7 @@ std::string Backend::meta_encode(
         c.sync_id_history[0], c.sync_id_history[1], c.sync_id_history[2],
         c.sync_id_history[3], c.resync_owner, (unsigned int)c.healing,
         promised.counter, promised.proposer, accepted.counter,
-        accepted.proposer, (unsigned int)identity.copy_role,
+        accepted.proposer, (unsigned int)c.copy_role,
         (unsigned int)identity.member_role, (unsigned int)identity.width,
         identity.chunk_size, identity.size, account_text
     );
@@ -393,7 +390,7 @@ void Backend::meta_decode(
     c.healing = static_cast<uint8_t>(healing);
     *state = static_cast<RawstorObjectSyncStateValue>(parsed_state);
     identity->member_role = static_cast<RawstorMemberRole>(member_role);
-    identity->copy_role = static_cast<uint8_t>(copy_role);
+    c.copy_role = static_cast<uint8_t>(copy_role);
     identity->width = static_cast<uint8_t>(width);
 }
 

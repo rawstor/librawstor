@@ -80,20 +80,18 @@ RawstorObjectBallot ballot_to(const rawstd::caspaxos::Ballot& b) noexcept {
 // (`resync_owner` leaves, the roles stay and the sync set moves on). Both
 // mean the copies are equal again.
 bool clears_lost(
-    const RawstorObjectMeta& previous, const RawstorObjectConfig& next,
-    uint8_t member_index
+    const RawstorObjectMeta& previous, const RawstorObjectConfig& next, uint8_t
 ) noexcept {
     const auto& prev = previous.config;
-    if (member_index >= next.nroles ||
-        next.roles[member_index] != RAWSTOR_OBJECT_MEMBER_IN_SYNC) {
+    if (next.copy_role != RAWSTOR_OBJECT_MEMBER_IN_SYNC) {
         return false;
     }
-    if (previous.copy_role == RAWSTOR_OBJECT_MEMBER_SYNCING) {
+    if (previous.config.copy_role == RAWSTOR_OBJECT_MEMBER_SYNCING) {
         return true;
     }
     return prev.healing && prev.resync_owner != 0 && next.resync_owner == 0 &&
            next.sync_id != prev.sync_id &&
-           previous.copy_role == RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+           previous.config.copy_role == RAWSTOR_OBJECT_MEMBER_IN_SYNC;
 }
 
 // Releases a member's record lock on every way out of a coroutine.
@@ -2010,14 +2008,10 @@ rawstd::Task<bool> Slot::_sync_accept(
     const RawstorObjectBallot& ballot, const RawstorObjectBallot& next,
     const RawstorObjectConfig& config, RawstorObjectMeta& meta
 ) {
-    if (member_index >= RAWSTOR_OBJECT_MAX_WIDTH || config.healing > 1 ||
-        (config.healing && !config.resync_owner)) {
+    if (member_index >= RAWSTOR_OBJECT_MAX_WIDTH ||
+        config.copy_role > RAWSTOR_OBJECT_MEMBER_EXCLUDED ||
+        config.healing > 1 || (config.healing && !config.resync_owner)) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
-    }
-    for (size_t i = 0; i < config.nroles; ++i) {
-        if (config.roles[i] > RAWSTOR_OBJECT_MEMBER_EXCLUDED) {
-            RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
-        }
     }
 
     std::shared_ptr<CopyState> member = _copy_state(id, offset);
@@ -2037,12 +2031,10 @@ rawstd::Task<bool> Slot::_sync_accept(
             !state.within_jump(ballot_from(next))) {
             RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
         }
-        const auto role =
-            member_index < config.nroles
-                ? config.roles[member_index]
-                : static_cast<uint8_t>(RAWSTOR_OBJECT_MEMBER_UNKNOWN);
+        const auto role = config.copy_role;
         ok = config.epoch >= meta.config.epoch &&
-             (role == meta.copy_role || config.epoch > meta.config.epoch) &&
+             (role == meta.config.copy_role ||
+              config.epoch > meta.config.epoch) &&
              state.accept(ballot_from(ballot), config, ballot_from(next));
         clear_lost = ok && meta.state == RAWSTOR_OBJECT_SYNC_STATE_LOST &&
                      meta.member_role == RAWSTOR_MEMBER_DATA &&
@@ -2057,12 +2049,6 @@ rawstd::Task<bool> Slot::_sync_accept(
         meta.promised = ballot_to(state.promised());
         meta.accepted = ballot_to(state.accepted());
         meta.config = state.value();
-        meta.copy_role =
-            member_index < config.nroles
-                ? config.roles[member_index]
-                : static_cast<uint8_t>(RAWSTOR_OBJECT_MEMBER_UNKNOWN);
-        meta.config.nroles = 0;
-        memset(meta.config.roles, 0, sizeof(meta.config.roles));
     }
     meta.writers = std::max(meta.writers, member->writers.load());
     MetaCache::Write write(_meta_cache.get(), id, offset);
@@ -2071,7 +2057,7 @@ rawstd::Task<bool> Slot::_sync_accept(
     );
     if (accepted) {
         member->follow_role(
-            static_cast<RawstorObjectMemberRole>(meta.copy_role),
+            static_cast<RawstorObjectMemberRole>(meta.config.copy_role),
             meta.config.resync_owner
         );
     }

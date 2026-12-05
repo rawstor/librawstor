@@ -295,10 +295,9 @@ public:
     // this once per member. Throws ENOENT if no chunk is addressed,
     // EINVAL if `member_index` names no real member of it (see
     // _member_location() in target.cpp for how an opaque, e.g. mds://,
-    // target's real member list is resolved). `member_index` also selects
-    // the receiver's role in `config.roles`; OST forwards it to its one
-    // local copy. The request is taken by value: it outlives the caller's
-    // arguments, across the connect.
+    // target's real member list is resolved). The caller sets the receiving
+    // member's role in `config.copy_role`. The request is taken by value: it
+    // outlives the caller's arguments, across the connect.
     rawstd::Task<bool> sync_prepare(
         rawio::Queue& queue, size_t member_index, RawstorObjectBallot ballot,
         RawstorObjectMeta& meta

@@ -1,4 +1,5 @@
 #include "chunk.hpp"
+#include "chunk_config.hpp"
 #include "object.hpp"
 #include "opts.h"
 #include "owner.hpp"
@@ -324,7 +325,7 @@ TEST(MultiChunkTest, meta_and_set_member_sync_state_at_nonzero_offset) {
     EXPECT_EQ(metas[0].spec.size, chunk_size);
     EXPECT_EQ(metas[0].spec.chunk_size, chunk_size);
 
-    RawstorObjectConfig config = metas[0].config;
+    rawstor::ChunkConfig config = metas[0].config;
     config.epoch += 1;
     config.sync_id = 0x1234;
     run(*queue, rawstor::tests::force_config(

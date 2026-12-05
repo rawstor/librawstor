@@ -1,3 +1,4 @@
+#include "chunk_config.hpp"
 #include "server.hpp"
 #include "session.hpp"
 #include "tmp_dir.hpp"
@@ -78,7 +79,7 @@ ssize_t target_meta(
 // offset 0, so its one member is index 0.
 ssize_t target_set_config(
     rawio::Queue& queue, const std::string& target,
-    const RawstorObjectConfig& sync_state
+    const rawstor::ChunkConfig& sync_state
 ) {
     static uint64_t counter = 1000;
     RawstorObjectBallot ballot{++counter, 7};
@@ -761,13 +762,13 @@ TEST(FileLifecycleTest, meta_accepted_config) {
     // A one-member target has a register like any other.
     EXPECT_EQ(meta.config.epoch, 1u);
     EXPECT_NE(meta.config.sync_id, 0u);
-    EXPECT_EQ(meta.config.nroles, 0u);
-    EXPECT_EQ(meta.copy_role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+
+    EXPECT_EQ(meta.config.copy_role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     for (size_t i = 0; i < RAWSTOR_OBJECT_SYNC_ID_HISTORY; ++i) {
         EXPECT_EQ(meta.config.sync_id_history[i], 0u);
     }
 
-    RawstorObjectConfig next{};
+    rawstor::ChunkConfig next{};
     next.epoch = 3;
     next.sync_id = 0x1122334455667788ull;
     next.sync_id_history[0] = 0xaabbccddeeff0011ull;
@@ -802,7 +803,7 @@ TEST(OstLifecycleTest, create_spec_remove) {
         .chunk_shift = 20,
         .width = 1,
         .member_role = RAWSTOR_MEMBER_DATA,
-        .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
+
         .writers = 0,
         .config =
             {
@@ -811,8 +812,7 @@ TEST(OstLifecycleTest, create_spec_remove) {
                 .sync_id_history = {0xaabbccddeeff0011ull, 0, 0, 0},
                 .resync_owner = 0,
                 .healing = 0,
-                .nroles = 0,
-                .roles = {},
+                .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
             },
         .promised = {},
         .accepted = {},
@@ -884,7 +884,7 @@ TEST(OstLifecycleTest, create_spec_remove) {
     }
 
     {
-        RawstorObjectConfig sync_state{};
+        rawstor::ChunkConfig sync_state{};
         sync_state.epoch = 8;
         sync_state.sync_id = 0x99ull;
         ssize_t res = target_set_config(*queue, target, sync_state);
@@ -915,7 +915,7 @@ TEST(OstLifecycleTest, meta_of_bound_version_carries_version_id) {
         .chunk_shift = 0,
         .width = 1,
         .member_role = RAWSTOR_MEMBER_DATA,
-        .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
+
         .writers = 0,
         .config =
             {
@@ -924,8 +924,7 @@ TEST(OstLifecycleTest, meta_of_bound_version_carries_version_id) {
                 .sync_id_history = {},
                 .resync_owner = 0,
                 .healing = 0,
-                .nroles = 0,
-                .roles = {},
+                .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
             },
         .promised = {},
         .accepted = {},
@@ -1059,7 +1058,7 @@ TEST(OstLifecycleTest, create_at_default_spec_remove) {
         .chunk_shift = 0,
         .width = 1,
         .member_role = RAWSTOR_MEMBER_DATA,
-        .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
+
         .writers = 0,
         .config =
             {
@@ -1068,8 +1067,7 @@ TEST(OstLifecycleTest, create_at_default_spec_remove) {
                 .sync_id_history = {},
                 .resync_owner = 0,
                 .healing = 0,
-                .nroles = 0,
-                .roles = {},
+                .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
             },
         .promised = {},
         .accepted = {},
@@ -1143,7 +1141,7 @@ TEST(OstLifecycleTest, create_at_spec_remove) {
         .chunk_shift = 0,
         .width = 1,
         .member_role = RAWSTOR_MEMBER_DATA,
-        .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
+
         .writers = 0,
         .config =
             {
@@ -1152,8 +1150,7 @@ TEST(OstLifecycleTest, create_at_spec_remove) {
                 .sync_id_history = {},
                 .resync_owner = 0,
                 .healing = 0,
-                .nroles = 0,
-                .roles = {},
+                .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
             },
         .promised = {},
         .accepted = {},

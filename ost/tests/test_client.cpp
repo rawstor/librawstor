@@ -1163,13 +1163,11 @@ TEST(OstClientTest, sync_register_promises_and_accepts) {
     accept.payload.next = {3, 7};
     accept.payload.config.epoch = 5;
     accept.payload.config.sync_id = 0xabc;
-    accept.payload.member_index = 1;
-    accept.payload.config.nroles = 2;
-    accept.payload.config.roles[0] = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
-    accept.payload.config.roles[1] = RAWSTOR_OBJECT_MEMBER_SYNCING;
-    // Invalid positions must not change the register or the copy's epoch.
+    accept.payload.config.copy_role = RAWSTOR_OBJECT_MEMBER_SYNCING;
+    // An invalid role must not change the register or the copy's epoch.
     RawstorFrameSyncPropose invalid_accept = accept;
-    invalid_accept.payload.member_index = RAWSTOR_OBJECT_MAX_WIDTH;
+    invalid_accept.payload.config.copy_role =
+        RAWSTOR_OBJECT_MEMBER_EXCLUDED + 1;
     invalid_accept.payload.config.epoch = 100;
     client.send_sync(invalid_accept);
     ASSERT_TRUE(pump_until(queue, [&] {
@@ -1182,8 +1180,8 @@ TEST(OstClientTest, sync_register_promises_and_accepts) {
     EXPECT_EQ(reply.meta.config.sync_id, 0xabcu);
     EXPECT_EQ(reply.meta.accepted.counter, 2u);
     EXPECT_EQ(reply.meta.promised.counter, 3u);
-    ASSERT_EQ(reply.meta.config.nroles, 0);
-    EXPECT_EQ(reply.meta.copy_role, RAWSTOR_OBJECT_MEMBER_SYNCING);
+
+    EXPECT_EQ(reply.meta.config.copy_role, RAWSTOR_OBJECT_MEMBER_SYNCING);
 
     // The same ballot again: already accepted under it, refused, and the
     // reply carries the value it holds.
@@ -1297,10 +1295,7 @@ TEST(OstClientTest, resync_write_preserves_exact_client_ranges) {
             previous_role = role;
         }
         frame.payload.config.epoch = epoch;
-        frame.payload.config.nroles = 2;
-        frame.payload.config.roles[0] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
-        frame.payload.config.roles[1] = role;
-        frame.payload.member_index = 1;
+        frame.payload.config.copy_role = role;
         EXPECT_EQ(sync_round_trip(client, queue, frame).ok, 1);
     };
     auto read_all = [&](size_t size) {

@@ -182,10 +182,9 @@ struct RawstorObjectBallot {
 /**
  * @brief The chunk's configuration, the value of its register.
  *
- * Its sync set (`epoch`, `sync_id` and its history) and every member's
- * role, in the order the chunk's members are listed (a plain target's
- * URIs, an mds:// chunk's placement). Decided through the register
- * (rawstor_target_sync_prepare(), rawstor_target_sync_accept()), read back
+ * The sync set (`epoch`, `sync_id` and its history), resync ownership,
+ * healing state and this copy's own role. Accepted through the register
+ * (rawstor_target_sync_prepare(), rawstor_target_sync_accept()) and returned
  * in RawstorObjectMeta. A
  * sync_id of 0 marks a legacy copy that has never been part of an
  * established sync set; such copies are treated as CLEAN and identical
@@ -202,10 +201,8 @@ struct RawstorObjectConfig {
     uint64_t resync_owner;
     /** Nonzero while the owner heals copies that remain in-sync. */
     uint8_t healing;
-    /** Number of entries in `roles`; 0 when no roles are recorded. */
-    uint8_t nroles;
-    /** enum RawstorObjectMemberRole per member, in member order. */
-    uint8_t roles[RAWSTOR_OBJECT_MAX_WIDTH];
+    /** This copy's proposed or recorded RawstorObjectMemberRole. */
+    uint8_t copy_role;
 };
 
 /**
@@ -216,8 +213,7 @@ struct RawstorObjectConfig {
  * ways), the copy's own member_role, its own `state` and the number of
  * sessions open for writing on it right now (`writers`), both kept by the
  * copy itself, and the chunk's configuration as last accepted by it
- * (`config`). Only this copy's role is recorded in `copy_role`;
- * `config.nroles` is zero and `config.roles` is empty in metadata replies.
+ * (`config`). This copy's role is `config.copy_role`.
  * `config` with `promised`/`accepted` is the copy's replica of the chunk's
  * configuration register (docs/multiattach.md, "The register").
  * `spec.width` is that copy's own persisted width -- the width
@@ -241,7 +237,6 @@ struct RawstorObjectMeta {
     uint8_t account_id[16];
     struct RawstorObjectSpec spec;
     enum RawstorMemberRole member_role;
-    uint8_t copy_role; /**< This copy's mirror role at config.epoch. */
     enum RawstorObjectSyncStateValue state;
     /** Sessions open for writing on the copy right now. */
     uint32_t writers;

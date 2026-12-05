@@ -1,3 +1,4 @@
+#include "chunk_config.hpp"
 #include "opts.h"
 #include "rawio_sync.hpp"
 #include "register.hpp"
@@ -123,7 +124,7 @@ target_meta(Queue& queue, const std::string& target, RawstorObjectMeta* meta) {
 // target naming exactly one mirror member -- so that member is always
 // index 0.
 ssize_t target_set_config(
-    Queue& queue, const std::string& target, RawstorObjectConfig sync_state,
+    Queue& queue, const std::string& target, rawstor::ChunkConfig sync_state,
     size_t role_index = 0
 ) {
     // A ballot above every one the member holds.
@@ -136,10 +137,11 @@ ssize_t target_set_config(
     }
     if (!sync_state.nroles) {
         sync_state.nroles = 1;
-        sync_state.roles[0] = meta.copy_role;
+        sync_state.roles[0] = meta.config.copy_role;
     } else {
         sync_state.roles[0] = sync_state.roles[role_index];
     }
+    sync_state.copy_role = sync_state.roles[0];
     RawstorObjectBallot ballot{
         std::max(meta.promised.counter, meta.accepted.counter) + 1, 7
     };
@@ -316,7 +318,7 @@ bool wait_member_config_synced(
         }
         // Config publication precedes clearing LOST. Wait for both
         // externally visible steps before treating the rejoin as complete.
-        if (b.copy_role == RAWSTOR_OBJECT_MEMBER_IN_SYNC &&
+        if (b.config.copy_role == RAWSTOR_OBJECT_MEMBER_IN_SYNC &&
             b.config.epoch == a.config.epoch &&
             b.state != RAWSTOR_OBJECT_SYNC_STATE_LOST &&
             a.config.sync_id != 0 && b.config.sync_id == a.config.sync_id) {
@@ -502,13 +504,13 @@ TEST(MirrorQuorumTest, stale_arm_resynced) {
     ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
 
     /* Member 0 is one sync set ahead of member 1. */
-    RawstorObjectConfig fresh{};
+    rawstor::ChunkConfig fresh{};
     fresh.epoch = 2;
     fresh.sync_id = 0x1111111111111111ull;
     fresh.sync_id_history[0] = 0x2222222222222222ull;
     ASSERT_EQ(target_set_config(queue, members.target(0), fresh), 0);
 
-    RawstorObjectConfig stale{};
+    rawstor::ChunkConfig stale{};
     stale.epoch = 1;
     stale.sync_id = 0x2222222222222222ull;
     ASSERT_EQ(target_set_config(queue, members.target(1), stale), 0);
@@ -561,14 +563,14 @@ TEST(MirrorResyncTest, close_during_resync) {
         };
         ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
 
-        RawstorObjectConfig fresh{};
+        rawstor::ChunkConfig fresh{};
         fresh.epoch = 2;
         fresh.sync_id = 0x1111111111111111ull;
         fresh.sync_id_history[0] = 0x2222222222222222ull;
         ASSERT_EQ(target_set_config(queue, members.target(0), fresh), 0);
         ASSERT_EQ(target_set_config(queue, members.target(2), fresh), 0);
 
-        RawstorObjectConfig stale{};
+        rawstor::ChunkConfig stale{};
         stale.epoch = 1;
         stale.sync_id = 0x2222222222222222ull;
         ASSERT_EQ(target_set_config(queue, members.target(1), stale), 0);
@@ -595,9 +597,8 @@ TEST(MirrorResyncTest, close_during_resync) {
         RawstorObjectMeta a{};
         ASSERT_EQ(target_meta(queue, members.target(0), &a), 0);
         EXPECT_EQ(a.config.resync_owner, 0u);
-        if (a.config.nroles == 3) {
-            EXPECT_NE(a.config.roles[1], RAWSTOR_OBJECT_MEMBER_SYNCING);
-        }
+        EXPECT_EQ(a.config.resync_owner, 0u);
+        EXPECT_EQ(a.config.copy_role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     }
 
     Queue queue(16);
@@ -638,13 +639,13 @@ TEST(MirrorQuorumTest, stale_arm_resynced_zero_blocks) {
     };
     ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
 
-    RawstorObjectConfig fresh{};
+    rawstor::ChunkConfig fresh{};
     fresh.epoch = 2;
     fresh.sync_id = 0x1111111111111111ull;
     fresh.sync_id_history[0] = 0x2222222222222222ull;
     ASSERT_EQ(target_set_config(queue, members.target(0), fresh), 0);
 
-    RawstorObjectConfig stale{};
+    rawstor::ChunkConfig stale{};
     stale.epoch = 1;
     stale.sync_id = 0x2222222222222222ull;
     ASSERT_EQ(target_set_config(queue, members.target(1), stale), 0);
@@ -693,13 +694,13 @@ TEST(MirrorResyncTest, resync_copies_no_faster_than_its_rate) {
     };
     ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
 
-    RawstorObjectConfig fresh{};
+    rawstor::ChunkConfig fresh{};
     fresh.epoch = 2;
     fresh.sync_id = 0x1111111111111111ull;
     fresh.sync_id_history[0] = 0x2222222222222222ull;
     ASSERT_EQ(target_set_config(queue, members.target(0), fresh), 0);
 
-    RawstorObjectConfig stale{};
+    rawstor::ChunkConfig stale{};
     stale.epoch = 1;
     stale.sync_id = 0x2222222222222222ull;
     ASSERT_EQ(target_set_config(queue, members.target(1), stale), 0);
@@ -750,13 +751,13 @@ TEST(MirrorResyncTest, close_during_a_paused_resync) {
     };
     ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
 
-    RawstorObjectConfig fresh{};
+    rawstor::ChunkConfig fresh{};
     fresh.epoch = 2;
     fresh.sync_id = 0x1111111111111111ull;
     fresh.sync_id_history[0] = 0x2222222222222222ull;
     ASSERT_EQ(target_set_config(queue, members.target(0), fresh), 0);
 
-    RawstorObjectConfig stale{};
+    rawstor::ChunkConfig stale{};
     stale.epoch = 1;
     stale.sync_id = 0x2222222222222222ull;
     ASSERT_EQ(target_set_config(queue, members.target(1), stale), 0);
@@ -792,13 +793,13 @@ TEST(MirrorQuorumTest, split_brain_refused) {
     ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
 
     /* Disjoint histories sharing only a common ancestor. */
-    RawstorObjectConfig a{};
+    rawstor::ChunkConfig a{};
     a.epoch = 2;
     a.sync_id = 0x1111111111111111ull;
     a.sync_id_history[0] = 0x3333333333333333ull;
     ASSERT_EQ(target_set_config(queue, members.target(0), a), 0);
 
-    RawstorObjectConfig b{};
+    rawstor::ChunkConfig b{};
     b.epoch = 2;
     b.sync_id = 0x2222222222222222ull;
     b.sync_id_history[0] = 0x3333333333333333ull;
@@ -824,7 +825,7 @@ TEST(MirrorQuorumTest, all_dirty_same_sync_id_opens) {
     ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
 
     /* Unclean shutdown: every copy DIRTY within the same sync set. */
-    RawstorObjectConfig dirty{};
+    rawstor::ChunkConfig dirty{};
     dirty.epoch = 1;
     dirty.sync_id = 0x4444444444444444ull;
     ASSERT_EQ(target_set_config(queue, members.target(0), dirty), 0);
@@ -861,7 +862,7 @@ TEST(MirrorQuorumTest, syncing_arm_resynced) {
     };
     ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
 
-    RawstorObjectConfig established{};
+    rawstor::ChunkConfig established{};
     established.epoch = 1;
     established.sync_id = 0x5555555555555555ull;
     ASSERT_EQ(target_set_config(queue, members.target(0), established), 0);
@@ -869,7 +870,7 @@ TEST(MirrorQuorumTest, syncing_arm_resynced) {
     ASSERT_EQ(target_set_config(queue, members.target(2), established), 0);
 
     /* An interrupted resync left the member's role syncing: untrusted. */
-    RawstorObjectConfig syncing = established;
+    rawstor::ChunkConfig syncing = established;
     syncing.nroles = 3;
     syncing.roles[0] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
     syncing.roles[1] = RAWSTOR_OBJECT_MEMBER_SYNCING;
@@ -987,7 +988,7 @@ TEST(MirrorResyncTest, write_failing_on_rejoining_member_degrades_it) {
         .failure_domain = 0,
     };
     ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
-    RawstorObjectConfig fresh{};
+    rawstor::ChunkConfig fresh{};
     fresh.epoch = 2;
     fresh.sync_id = 0x1111111111111111ull;
     fresh.sync_id_history[0] = 0x2222222222222222ull;
@@ -1003,7 +1004,7 @@ TEST(MirrorResyncTest, write_failing_on_rejoining_member_degrades_it) {
         .chunk_shift = 0,
         .width = 3,
         .member_role = RAWSTOR_MEMBER_DATA,
-        .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
+
         .writers = 0,
         .config =
             {
@@ -1012,8 +1013,7 @@ TEST(MirrorResyncTest, write_failing_on_rejoining_member_degrades_it) {
                 .sync_id_history = {},
                 .resync_owner = 0,
                 .healing = 0,
-                .nroles = 0,
-                .roles = {},
+                .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
             },
         .promised = {},
         .accepted = {},
@@ -1035,11 +1035,8 @@ TEST(MirrorResyncTest, write_failing_on_rejoining_member_degrades_it) {
     // The member answers with the record it holds: it names the member
     // syncing, so the copy that follows is a RESYNC write.
     RawstorFrameMetaPayload syncing = stale;
-    syncing.copy_role = RAWSTOR_OBJECT_MEMBER_SYNCING;
-    syncing.config.nroles = 3;
-    syncing.config.roles[0] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
-    syncing.config.roles[1] = RAWSTOR_OBJECT_MEMBER_SYNCING;
-    syncing.config.roles[2] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+    syncing.config.copy_role = RAWSTOR_OBJECT_MEMBER_SYNCING;
+
     s->cmd_sync_response(
         RAWSTOR_CMD_SYNC_ACCEPT, RAWSTOR_MAGIC, 6, 0, true, syncing
     );
@@ -1142,7 +1139,7 @@ TEST(MirrorResyncTest, member_refusing_its_rejoin_is_excluded_again) {
         .failure_domain = 0,
     };
     ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
-    RawstorObjectConfig fresh{};
+    rawstor::ChunkConfig fresh{};
     fresh.epoch = 2;
     fresh.sync_id = 0x1111111111111111ull;
     fresh.sync_id_history[0] = 0x2222222222222222ull;
@@ -1158,7 +1155,7 @@ TEST(MirrorResyncTest, member_refusing_its_rejoin_is_excluded_again) {
         .chunk_shift = 0,
         .width = 3,
         .member_role = RAWSTOR_MEMBER_DATA,
-        .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
+
         .writers = 0,
         .config =
             {
@@ -1167,8 +1164,7 @@ TEST(MirrorResyncTest, member_refusing_its_rejoin_is_excluded_again) {
                 .sync_id_history = {},
                 .resync_owner = 0,
                 .healing = 0,
-                .nroles = 0,
-                .roles = {},
+                .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
             },
         .promised = {},
         .accepted = {},
@@ -1184,11 +1180,8 @@ TEST(MirrorResyncTest, member_refusing_its_rejoin_is_excluded_again) {
         // The member answers with the record it holds, which names it
         // syncing: the copy that follows is a RESYNC write.
         RawstorFrameMetaPayload syncing = stale;
-        syncing.copy_role = RAWSTOR_OBJECT_MEMBER_SYNCING;
-        syncing.config.nroles = 3;
-        syncing.config.roles[0] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
-        syncing.config.roles[1] = RAWSTOR_OBJECT_MEMBER_SYNCING;
-        syncing.config.roles[2] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+        syncing.config.copy_role = RAWSTOR_OBJECT_MEMBER_SYNCING;
+
         s.cmd_meta(RAWSTOR_MAGIC, 5, 0, stale);
         s.cmd_sync_accept_request();
         s.cmd_sync_response(
@@ -1230,7 +1223,7 @@ TEST(MirrorResyncTest, member_refusing_its_rejoin_is_excluded_again) {
         }
         excluded = rejoin_epoch != 0 && meta.config.epoch > rejoin_epoch &&
                    meta.config.resync_owner == 0 &&
-                   meta.copy_role == RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+                   meta.config.copy_role == RAWSTOR_OBJECT_MEMBER_IN_SYNC;
     }
     EXPECT_TRUE(excluded);
 
@@ -1263,7 +1256,7 @@ TEST(MirrorQuorumTest, write_takes_over_another_writers_decision) {
     // The decision of the other writer, on a majority of the members.
     RawstorObjectMeta before{};
     ASSERT_EQ(target_meta(queue, members.target(0), &before), 0);
-    RawstorObjectConfig decided = before.config;
+    rawstor::ChunkConfig decided = before.config;
     decided.nroles = 3;
     std::fill_n(decided.roles, decided.nroles, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     ++decided.epoch;
@@ -1290,7 +1283,7 @@ TEST(MirrorQuorumTest, write_takes_over_another_writers_decision) {
         ASSERT_EQ(target_meta(queue, members.target(i), &meta), 0);
         EXPECT_GE(meta.config.epoch, decided.epoch) << i;
         EXPECT_EQ(meta.config.sync_id, decided.sync_id) << i;
-        EXPECT_EQ(meta.copy_role, RAWSTOR_OBJECT_MEMBER_IN_SYNC) << i;
+        EXPECT_EQ(meta.config.copy_role, RAWSTOR_OBJECT_MEMBER_IN_SYNC) << i;
         RawstorObjectMeta excluded{};
         ASSERT_EQ(target_meta(queue, members.target(2), &excluded), 0);
         EXPECT_LT(excluded.config.epoch, meta.config.epoch);
@@ -1336,7 +1329,7 @@ TEST(MirrorQuorumTest, pending_exclusion_survives_another_writers_decision) {
     const std::string first = "first";
     const std::string second = "second";
     std::atomic<bool> injected(false);
-    RawstorObjectConfig decided{};
+    rawstor::ChunkConfig decided{};
     rawstor::tests::Server server(8760, 256);
     {
         rawstor::tests::Session s(server);
@@ -1398,7 +1391,8 @@ TEST(MirrorQuorumTest, pending_exclusion_survives_another_writers_decision) {
     for (size_t i : {0, 1}) {
         RawstorObjectMeta recorded{};
         ASSERT_EQ(target_meta(queue, members.target(i), &recorded), 0);
-        EXPECT_EQ(recorded.copy_role, RAWSTOR_OBJECT_MEMBER_IN_SYNC) << i;
+        EXPECT_EQ(recorded.config.copy_role, RAWSTOR_OBJECT_MEMBER_IN_SYNC)
+            << i;
         EXPECT_GT(recorded.config.epoch, decided.epoch) << i;
     }
 }
@@ -1425,7 +1419,7 @@ TEST(MirrorQuorumTest, dirty_gate_builds_on_another_writers_decision) {
     // The other writer excludes the last member, deciding on a majority.
     RawstorObjectMeta before{};
     ASSERT_EQ(target_meta(queue, members.target(1), &before), 0);
-    RawstorObjectConfig decided = before.config;
+    rawstor::ChunkConfig decided = before.config;
     decided.nroles = 3;
     std::fill_n(decided.roles, decided.nroles, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     ++decided.epoch;
@@ -1447,7 +1441,7 @@ TEST(MirrorQuorumTest, dirty_gate_builds_on_another_writers_decision) {
         ASSERT_EQ(target_meta(queue, members.target(i), &meta), 0);
         EXPECT_GE(meta.config.epoch, decided.epoch) << i;
         EXPECT_EQ(meta.config.sync_id, decided.sync_id) << i;
-        EXPECT_EQ(meta.copy_role, RAWSTOR_OBJECT_MEMBER_IN_SYNC) << i;
+        EXPECT_EQ(meta.config.copy_role, RAWSTOR_OBJECT_MEMBER_IN_SYNC) << i;
         EXPECT_EQ(read_file(members.dat(i)).substr(0, first.size()), first);
         RawstorObjectMeta excluded{};
         ASSERT_EQ(target_meta(queue, members.target(4), &excluded), 0);
@@ -1484,7 +1478,7 @@ TEST(MirrorResyncTest, write_duplicates_onto_another_writers_syncing_member) {
 
     RawstorObjectMeta before{};
     ASSERT_EQ(target_meta(queue, members.target(0), &before), 0);
-    RawstorObjectConfig decided = before.config;
+    rawstor::ChunkConfig decided = before.config;
     decided.nroles = 3;
     std::fill_n(decided.roles, decided.nroles, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     ++decided.epoch;
@@ -1502,8 +1496,8 @@ TEST(MirrorResyncTest, write_duplicates_onto_another_writers_syncing_member) {
         ASSERT_EQ(target_meta(queue, members.target(i), &meta), 0);
         EXPECT_GE(meta.config.epoch, decided.epoch) << i;
         EXPECT_EQ(
-            meta.copy_role, i == 2 ? RAWSTOR_OBJECT_MEMBER_SYNCING
-                                   : RAWSTOR_OBJECT_MEMBER_IN_SYNC
+            meta.config.copy_role, i == 2 ? RAWSTOR_OBJECT_MEMBER_SYNCING
+                                          : RAWSTOR_OBJECT_MEMBER_IN_SYNC
         ) << i;
         EXPECT_EQ(read_file(members.dat(i)).substr(16, second.size()), second)
             << i;
@@ -1529,7 +1523,7 @@ struct ForeignResync {
     Queue queue;
     Members members;
     RawstorObject* object = nullptr;
-    RawstorObjectConfig decided{};
+    rawstor::ChunkConfig decided{};
 
     ForeignResync(const char* uuid) : queue(16), members(3, uuid) {}
 
@@ -1641,13 +1635,13 @@ TEST(MirrorResyncTest, closing_the_writer_releases_its_resync) {
         .failure_domain = 0,
     };
     ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
-    RawstorObjectConfig fresh{};
+    rawstor::ChunkConfig fresh{};
     fresh.epoch = 2;
     fresh.sync_id = 0x1111111111111111ull;
     fresh.sync_id_history[0] = 0x2222222222222222ull;
     ASSERT_EQ(target_set_config(queue, members.target(0), fresh), 0);
     ASSERT_EQ(target_set_config(queue, members.target(2), fresh), 0);
-    RawstorObjectConfig stale{};
+    rawstor::ChunkConfig stale{};
     stale.epoch = 1;
     stale.sync_id = 0x2222222222222222ull;
     ASSERT_EQ(target_set_config(queue, members.target(1), stale), 0);
@@ -1669,7 +1663,7 @@ TEST(MirrorResyncTest, closing_the_writer_releases_its_resync) {
     EXPECT_EQ(object_close(queue, object), 0);
 
     ASSERT_EQ(target_meta(queue, members.target(0), &meta), 0);
-    EXPECT_EQ(meta.copy_role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    EXPECT_EQ(meta.config.copy_role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     EXPECT_EQ(meta.config.resync_owner, 0u);
     EXPECT_GT(meta.config.epoch, epoch);
 }
@@ -1689,7 +1683,7 @@ TEST(MirrorResyncTest, resync_renews_the_register_while_a_write_is_pending) {
         .failure_domain = 0,
     };
     ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
-    RawstorObjectConfig fresh{};
+    rawstor::ChunkConfig fresh{};
     fresh.epoch = 2;
     fresh.sync_id = 0x1111111111111111ull;
     fresh.sync_id_history[0] = 0x2222222222222222ull;
@@ -1706,7 +1700,7 @@ TEST(MirrorResyncTest, resync_renews_the_register_while_a_write_is_pending) {
         .chunk_shift = 0,
         .width = 3,
         .member_role = RAWSTOR_MEMBER_DATA,
-        .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
+
         .writers = 0,
         .config =
             {
@@ -1715,8 +1709,7 @@ TEST(MirrorResyncTest, resync_renews_the_register_while_a_write_is_pending) {
                 .sync_id_history = {},
                 .resync_owner = 0,
                 .healing = 0,
-                .nroles = 0,
-                .roles = {},
+                .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
             },
         .promised = {},
         .accepted = {},
@@ -1729,11 +1722,8 @@ TEST(MirrorResyncTest, resync_renews_the_register_while_a_write_is_pending) {
         s.cmd_meta(RAWSTOR_MAGIC, 2, 0, stale);
         s.cmd_sync_prepare(RAWSTOR_MAGIC, 3, 0, stale);
         RawstorFrameMetaPayload syncing = stale;
-        syncing.copy_role = RAWSTOR_OBJECT_MEMBER_SYNCING;
-        syncing.config.nroles = 3;
-        syncing.config.roles[0] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
-        syncing.config.roles[1] = RAWSTOR_OBJECT_MEMBER_SYNCING;
-        syncing.config.roles[2] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+        syncing.config.copy_role = RAWSTOR_OBJECT_MEMBER_SYNCING;
+
         s.cmd_meta(RAWSTOR_MAGIC, 5, 0, stale);
         s.cmd_sync_accept_request();
         s.cmd_sync_response(
@@ -1802,7 +1792,7 @@ TEST(MirrorResyncTest, resync_ends_when_its_lease_cannot_be_renewed) {
         .failure_domain = 0,
     };
     ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
-    RawstorObjectConfig fresh{};
+    rawstor::ChunkConfig fresh{};
     fresh.epoch = 2;
     fresh.sync_id = 0x1111111111111111ull;
     fresh.sync_id_history[0] = 0x2222222222222222ull;
@@ -1842,11 +1832,8 @@ TEST(MirrorResyncTest, resync_ends_when_its_lease_cannot_be_renewed) {
     stale.config.epoch = 1;
     stale.config.sync_id = 0x2222222222222222ull;
     RawstorFrameMetaPayload syncing = stale;
-    syncing.copy_role = RAWSTOR_OBJECT_MEMBER_SYNCING;
-    syncing.config.nroles = 3;
-    syncing.config.roles[0] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
-    syncing.config.roles[1] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
-    syncing.config.roles[2] = RAWSTOR_OBJECT_MEMBER_SYNCING;
+    syncing.config.copy_role = RAWSTOR_OBJECT_MEMBER_SYNCING;
+
     {
         rawstor::tests::Session s(syncing_server);
         s.cmd_meta(RAWSTOR_MAGIC, 0, 0, stale);
@@ -1919,7 +1906,7 @@ bool healed(Queue& queue, Members& members, size_t n) {
         RawstorObjectMeta meta{};
         if (target_meta(queue, members.target(i), &meta) != 0 ||
             meta.state == RAWSTOR_OBJECT_SYNC_STATE_LOST ||
-            meta.copy_role != RAWSTOR_OBJECT_MEMBER_IN_SYNC) {
+            meta.config.copy_role != RAWSTOR_OBJECT_MEMBER_IN_SYNC) {
             return false;
         }
         if (i > 0 && read_file(members.dat(i)) != read_file(members.dat(0))) {
@@ -2031,7 +2018,7 @@ TEST(
     // that stay take it.
     RawstorObjectMeta before{};
     ASSERT_EQ(target_meta(queue, members.target(0), &before), 0);
-    RawstorObjectConfig decided = before.config;
+    rawstor::ChunkConfig decided = before.config;
     decided.nroles = 3;
     std::fill_n(decided.roles, decided.nroles, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     ++decided.epoch;
@@ -2084,7 +2071,7 @@ TEST(MirrorResyncTest, heal_waits_while_another_copy_is_out) {
     // The other writer's decision: the last copy is out.
     RawstorObjectMeta before{};
     ASSERT_EQ(target_meta(queue, members.target(0), &before), 0);
-    RawstorObjectConfig decided = before.config;
+    rawstor::ChunkConfig decided = before.config;
     decided.nroles = 3;
     std::fill_n(decided.roles, decided.nroles, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     ++decided.epoch;
@@ -2129,7 +2116,7 @@ TEST(MirrorResyncTest, dirty_gate_keeps_the_owner_of_another_writers_resync) {
 
     RawstorObjectMeta before{};
     ASSERT_EQ(target_meta(queue, members.target(0), &before), 0);
-    RawstorObjectConfig decided = before.config;
+    rawstor::ChunkConfig decided = before.config;
     decided.nroles = 3;
     std::fill_n(decided.roles, decided.nroles, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     ++decided.epoch;
@@ -2147,8 +2134,8 @@ TEST(MirrorResyncTest, dirty_gate_keeps_the_owner_of_another_writers_resync) {
         ASSERT_EQ(target_meta(queue, members.target(i), &meta), 0);
         EXPECT_GE(meta.config.epoch, decided.epoch) << i;
         EXPECT_EQ(
-            meta.copy_role, i == 2 ? RAWSTOR_OBJECT_MEMBER_SYNCING
-                                   : RAWSTOR_OBJECT_MEMBER_IN_SYNC
+            meta.config.copy_role, i == 2 ? RAWSTOR_OBJECT_MEMBER_SYNCING
+                                          : RAWSTOR_OBJECT_MEMBER_IN_SYNC
         ) << i;
         EXPECT_EQ(meta.config.resync_owner, 0x77u) << i;
     }
@@ -2182,7 +2169,7 @@ TEST(MirrorResyncTest, a_vanished_healer_is_replaced_by_a_writer_that_goes_on) {
     // is gone.
     RawstorObjectMeta before{};
     ASSERT_EQ(target_meta(queue, members.target(0), &before), 0);
-    RawstorObjectConfig decided = before.config;
+    rawstor::ChunkConfig decided = before.config;
     decided.nroles = 3;
     std::fill_n(decided.roles, decided.nroles, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     ++decided.epoch;
@@ -2222,7 +2209,7 @@ TEST(MirrorResyncTest, closing_during_the_rejoin_keeps_the_member) {
         .failure_domain = 0,
     };
     ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
-    RawstorObjectConfig fresh{};
+    rawstor::ChunkConfig fresh{};
     fresh.epoch = 2;
     fresh.sync_id = 0x1111111111111111ull;
     fresh.sync_id_history[0] = 0x2222222222222222ull;
@@ -2239,7 +2226,7 @@ TEST(MirrorResyncTest, closing_during_the_rejoin_keeps_the_member) {
         .chunk_shift = 0,
         .width = 3,
         .member_role = RAWSTOR_MEMBER_DATA,
-        .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
+
         .writers = 0,
         .config =
             {
@@ -2248,18 +2235,14 @@ TEST(MirrorResyncTest, closing_during_the_rejoin_keeps_the_member) {
                 .sync_id_history = {},
                 .resync_owner = 0,
                 .healing = 0,
-                .nroles = 0,
-                .roles = {},
+                .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
             },
         .promised = {},
         .accepted = {},
     };
     RawstorFrameMetaPayload syncing = stale;
-    syncing.copy_role = RAWSTOR_OBJECT_MEMBER_SYNCING;
-    syncing.config.nroles = 3;
-    syncing.config.roles[0] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
-    syncing.config.roles[1] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
-    syncing.config.roles[2] = RAWSTOR_OBJECT_MEMBER_SYNCING;
+    syncing.config.copy_role = RAWSTOR_OBJECT_MEMBER_SYNCING;
+
     std::atomic<bool> rejoining(false);
     {
         rawstor::tests::Session s(server);
@@ -2300,8 +2283,8 @@ TEST(MirrorResyncTest, closing_during_the_rejoin_keeps_the_member) {
 
     RawstorObjectMeta meta{};
     ASSERT_EQ(target_meta(queue, members.target(0), &meta), 0);
-    ASSERT_EQ(meta.config.nroles, 0);
-    EXPECT_EQ(meta.copy_role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+
+    EXPECT_EQ(meta.config.copy_role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     EXPECT_EQ(meta.config.resync_owner, 0u);
 }
 
@@ -2319,14 +2302,14 @@ TEST(MirrorResyncTest, resync_under_concurrent_writes) {
     };
     ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
 
-    RawstorObjectConfig fresh{};
+    rawstor::ChunkConfig fresh{};
     fresh.epoch = 2;
     fresh.sync_id = 0x1111111111111111ull;
     fresh.sync_id_history[0] = 0x2222222222222222ull;
     ASSERT_EQ(target_set_config(queue, members.target(0), fresh), 0);
     ASSERT_EQ(target_set_config(queue, members.target(2), fresh), 0);
 
-    RawstorObjectConfig stale{};
+    rawstor::ChunkConfig stale{};
     stale.epoch = 1;
     stale.sync_id = 0x2222222222222222ull;
     ASSERT_EQ(target_set_config(queue, members.target(1), stale), 0);
@@ -2556,7 +2539,7 @@ TEST(MirrorResyncTest, vanished_writer_heals_from_first_clean_copy) {
     /* The second copy is made consistent by hand, the first is not. */
     RawstorObjectMeta second{};
     ASSERT_EQ(target_meta(queue, members.target(1), &second), 0);
-    RawstorObjectConfig begin, end;
+    rawstor::ChunkConfig begin, end;
     rawstor::tests::heal_configs(second.config, 0, begin, end);
     ASSERT_EQ(target_set_config(queue, members.target(1), begin), 0);
     ASSERT_EQ(target_set_config(queue, members.target(1), end), 0);
@@ -2750,7 +2733,7 @@ TEST(MirrorQuorumTest, two_way_missing_copy_recreated_by_hand) {
     // both members before automatic recovery may use the new copy.
     RawstorObjectMeta survivor{};
     ASSERT_EQ(target_meta(queue, members.target(0), &survivor), 0);
-    auto resolved = survivor.config;
+    rawstor::ChunkConfig resolved = survivor.config;
     ++resolved.epoch;
     resolved.nroles = 2;
     resolved.roles[0] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
@@ -2883,14 +2866,14 @@ TEST(MirrorQuorumTest, stale_member_bumps_identity_on_rejoin_only) {
     };
     ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
 
-    RawstorObjectConfig fresh{};
+    rawstor::ChunkConfig fresh{};
     fresh.epoch = 2;
     fresh.sync_id = 0x1111111111111111ull;
     fresh.sync_id_history[0] = 0x2222222222222222ull;
     ASSERT_EQ(target_set_config(queue, members.target(0), fresh), 0);
     ASSERT_EQ(target_set_config(queue, members.target(2), fresh), 0);
 
-    RawstorObjectConfig stale{};
+    rawstor::ChunkConfig stale{};
     stale.epoch = 1;
     stale.sync_id = 0x2222222222222222ull;
     ASSERT_EQ(target_set_config(queue, members.target(1), stale), 0);
@@ -2979,7 +2962,7 @@ TEST(MirrorOstTest, read_failover_and_repair) {
         .chunk_shift = 0,
         .width = 1,
         .member_role = RAWSTOR_MEMBER_DATA,
-        .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
+
         .writers = 0,
         .config =
             {
@@ -2988,8 +2971,7 @@ TEST(MirrorOstTest, read_failover_and_repair) {
                 .sync_id_history = {},
                 .resync_owner = 0,
                 .healing = 0,
-                .nroles = 0,
-                .roles = {},
+                .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
             },
         .promised = {},
         .accepted = {},
@@ -3067,7 +3049,7 @@ TEST(MirrorOstTest, two_members_freeze_below_majority) {
         .chunk_shift = 0,
         .width = 1,
         .member_role = RAWSTOR_MEMBER_DATA,
-        .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
+
         .writers = 0,
         .config =
             {
@@ -3076,8 +3058,7 @@ TEST(MirrorOstTest, two_members_freeze_below_majority) {
                 .sync_id_history = {},
                 .resync_owner = 0,
                 .healing = 0,
-                .nroles = 0,
-                .roles = {},
+                .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
             },
         .promised = {},
         .accepted = {},
@@ -3158,7 +3139,7 @@ TEST(MirrorOstTest, all_mirrors_stale_write_reports_eio) {
         .chunk_shift = 0,
         .width = 1,
         .member_role = RAWSTOR_MEMBER_DATA,
-        .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
+
         .writers = 0,
         .config =
             {
@@ -3167,8 +3148,7 @@ TEST(MirrorOstTest, all_mirrors_stale_write_reports_eio) {
                 .sync_id_history = {},
                 .resync_owner = 0,
                 .healing = 0,
-                .nroles = 0,
-                .roles = {},
+                .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
             },
         .promised = {},
         .accepted = {},
@@ -3234,7 +3214,7 @@ TEST(MirrorOstTest, session_loss_while_dirty_excludes_member) {
         .chunk_shift = 0,
         .width = 1,
         .member_role = RAWSTOR_MEMBER_DATA,
-        .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
+
         .writers = 0,
         .config =
             {
@@ -3243,8 +3223,7 @@ TEST(MirrorOstTest, session_loss_while_dirty_excludes_member) {
                 .sync_id_history = {},
                 .resync_owner = 0,
                 .healing = 0,
-                .nroles = 0,
-                .roles = {},
+                .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
             },
         .promised = {},
         .accepted = {},
@@ -3373,7 +3352,7 @@ RawstorFrameMetaPayload clean_legacy_meta() {
         .chunk_shift = 0,
         .width = 1,
         .member_role = RAWSTOR_MEMBER_DATA,
-        .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
+
         .writers = 0,
         .config =
             {
@@ -3382,8 +3361,7 @@ RawstorFrameMetaPayload clean_legacy_meta() {
                 .sync_id_history = {},
                 .resync_owner = 0,
                 .healing = 0,
-                .nroles = 0,
-                .roles = {},
+                .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
             },
         .promised = {},
         .accepted = {},
