@@ -1,8 +1,10 @@
+#include "object_env.hpp"
 #include "opts.h"
 #include "rawio_sync.hpp"
 #include "register.hpp"
 #include "server.hpp"
 #include "session.hpp"
+#include <mds/placement.hpp>
 
 #include <rawstd/gpp.hpp>
 #include <rawstd/logging.h>
@@ -88,7 +90,11 @@ ssize_t target_create(
     Queue& queue, const std::string& target, const RawstorObjectSpec& spec
 ) {
     return rawstor::tests::sync_run(queue, [&](auto cb, void* data) {
-        return rawstor_target_create(queue, target.c_str(), &spec, cb, data);
+        auto shape = spec;
+        if (target.starts_with("mds://") && !shape.chunk_size) {
+            shape.chunk_size = shape.size;
+        }
+        return rawstor_target_create(queue, target.c_str(), &shape, cb, data);
     });
 }
 
@@ -160,19 +166,60 @@ class Members {
 private:
     std::vector<fs::path> _dirs;
     std::string _uuid;
+    std::unique_ptr<rawstor::tests::ObjectEnv> _env;
+    fs::path _witness;
 
 public:
     Members(size_t n, const std::string& uuid) : _uuid(uuid) {
-        for (size_t i = 0; i < n; ++i) {
-            std::ostringstream oss;
-            oss << "test_mirror_arm" << i;
-            fs::path dir = fs::temp_directory_path() / oss.str();
+        using namespace rawstor::mdsserver;
+        std::vector<TopologyOST> backends;
+        Topology topology;
+        const size_t total = n + (n % 2 == 0);
+        for (size_t i = 0; i < total; ++i) {
+            fs::path dir = fs::temp_directory_path() /
+                           ("test_mirror_arm" + std::to_string(i));
             fs::remove_all(dir);
-            _dirs.push_back(dir);
+            fs::create_directories(dir);
+            TopologyOST ost{};
+            ost.id.bytes[15] = static_cast<uint8_t>(i + 1);
+            ost.location = "file://" + dir.string();
+            ost.path[0] = "dc";
+            ost.path[1] = "row";
+            ost.path[2] = "rack";
+            ost.path[3] = "host" + std::to_string(i);
+            ost.weight = 100;
+            if (i == n) {
+                ost.roles = {Role::Witness};
+                _witness = dir;
+            }
+            topology.add(ost);
+            backends.push_back(ost);
         }
+        RawstdUUID id{};
+        if (rawstd_uuid_from_string(&id, uuid.c_str()) < 0) {
+            throw std::runtime_error("invalid UUID");
+        }
+        for (const auto& member : place_chunk(
+                 topology, id, 0,
+                 {static_cast<unsigned>(n), Level::Server, 0, 0}
+             )) {
+            auto index = member.ost_id.bytes[15] - 1;
+            if (_dirs.size() < n) {
+                _dirs.emplace_back(
+                    rawstd::URI(backends.at(index).location).path().str()
+                );
+            }
+        }
+        _env = std::make_unique<rawstor::tests::ObjectEnv>(
+            8868, 8869, backends, false
+        );
     }
 
     ~Members() {
+        _env.reset();
+        if (!_witness.empty()) {
+            fs::remove_all(_witness);
+        }
         for (const fs::path& dir : _dirs) {
             std::error_code ec;
             fs::remove_all(dir, ec);
@@ -185,16 +232,31 @@ public:
         return oss.str();
     }
 
-    std::string target_all() const {
-        std::ostringstream oss;
-        for (size_t i = 0; i < _dirs.size(); ++i) {
-            if (i != 0) {
-                oss << ",";
-            }
-            oss << target(i);
+    std::string target_all() const { return _env->location() + "/" + _uuid; }
+
+    ssize_t accept(
+        Queue& queue, size_t index, const RawstorObjectConfig& config
+    ) const {
+        RawstorObjectMeta meta{};
+        auto result = target_meta(queue, target(index), &meta);
+        if (result < 0) {
+            return result;
         }
-        return oss.str();
+        RawstorObjectBallot ballot{
+            std::max(meta.promised.counter, meta.accepted.counter) + 1, 7
+        };
+        RawstorObjectBallot next{};
+        auto logical = target_all();
+        result = rawstor::tests::sync_run(queue, [&](auto cb, void* data) {
+            return rawstor_target_sync_accept(
+                queue, logical.c_str(), index, &ballot, &next, &config, &meta,
+                cb, data
+            );
+        });
+        return result < 0 ? result : result == 1 ? 0 : -EAGAIN;
     }
+
+    void drop_witness() const { fs::remove_all(_witness); }
 
     // The whole location gone (e.g. an unmounted disk): the member is
     // unreachable.
@@ -217,17 +279,6 @@ std::string read_file(const fs::path& path) {
     std::ostringstream oss;
     oss << f.rdbuf();
     return oss.str();
-}
-
-// Whether a member's record names any member syncing: a resync recorded
-// there is still in progress.
-bool any_syncing(const RawstorObjectConfig& config) {
-    for (uint8_t i = 0; i < config.nroles; ++i) {
-        if (config.roles[i] == RAWSTOR_OBJECT_MEMBER_SYNCING) {
-            return true;
-        }
-    }
-    return false;
 }
 
 void object_write(
@@ -306,7 +357,7 @@ void object_write_single(
  */
 bool wait_member_config_synced(
     Queue& queue, const std::string& fresh, const std::string& behind,
-    size_t member_index = 1
+    size_t = 1
 ) {
     for (int i = 0; i < 3000; ++i) {
         rawio_wait_timeout(queue, 10);
@@ -321,10 +372,7 @@ bool wait_member_config_synced(
         }
         // Config publication precedes clearing LOST. Wait for both
         // externally visible steps before treating the rejoin as complete.
-        if (!any_syncing(b.config) &&
-            (b.config.nroles == 0 ||
-             (member_index < b.config.nroles &&
-              b.config.roles[member_index] == RAWSTOR_OBJECT_MEMBER_IN_SYNC)) &&
+        if (b.copy_role == RAWSTOR_OBJECT_MEMBER_IN_SYNC &&
             b.state != RAWSTOR_OBJECT_SYNC_STATE_LOST &&
             a.config.sync_id != 0 && b.config.sync_id == a.config.sync_id) {
             return true;
@@ -346,6 +394,7 @@ TEST(MirrorQuorumTest, open_refused_without_quorum_n2) {
     };
     ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
 
+    members.drop_witness();
     members.drop(1);
 
     RawstorObject* object = nullptr;
@@ -399,6 +448,7 @@ TEST(MirrorQuorumTest, readonly_or_force_alone_needs_quorum_n2) {
     spec.width = 2;
     ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
 
+    members.drop_witness();
     members.drop(1);
 
     for (int flags : {RAWSTOR_READONLY, RAWSTOR_FORCE}) {
@@ -427,6 +477,7 @@ TEST(MirrorQuorumTest, force_readonly_open_without_quorum_n2) {
     object_write(queue, writer, ping.data(), ping.size(), 0, 0);
     object_close_clean(queue, writer);
 
+    members.drop_witness();
     members.drop(1);
 
     RawstorObject* object = nullptr;
@@ -1007,6 +1058,7 @@ TEST(MirrorResyncTest, write_failing_on_rejoining_member_degrades_it) {
         .chunk_shift = 0,
         .width = 3,
         .member_role = RAWSTOR_MEMBER_DATA,
+        .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
         .writers = 0,
         .config =
             {
@@ -1159,6 +1211,7 @@ TEST(MirrorResyncTest, member_refusing_its_rejoin_is_excluded_again) {
         .chunk_shift = 0,
         .width = 3,
         .member_role = RAWSTOR_MEMBER_DATA,
+        .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
         .writers = 0,
         .config =
             {
@@ -1261,10 +1314,11 @@ TEST(MirrorQuorumTest, write_takes_over_another_writers_decision) {
     );
     decided.sync_id_history[0] = decided.sync_id;
     decided.sync_id = 0x5151515151515151ull;
-    ASSERT_EQ(decided.nroles, 3);
+    decided.nroles = 3;
+    std::fill_n(decided.roles, 3, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     decided.roles[2] = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
-    ASSERT_EQ(target_set_config(queue, members.target(0), decided), 0);
-    ASSERT_EQ(target_set_config(queue, members.target(1), decided), 0);
+    ASSERT_EQ(members.accept(queue, 0, decided), 0);
+    ASSERT_EQ(members.accept(queue, 1, decided), 0);
 
     testing::internal::CaptureStderr();
     std::string second = "second";
@@ -1279,7 +1333,7 @@ TEST(MirrorQuorumTest, write_takes_over_another_writers_decision) {
         ASSERT_EQ(target_meta(queue, members.target(i), &meta), 0);
         EXPECT_EQ(meta.config.epoch, decided.epoch) << i;
         EXPECT_EQ(meta.config.sync_id, decided.sync_id) << i;
-        EXPECT_EQ(meta.config.roles[2], RAWSTOR_OBJECT_MEMBER_EXCLUDED) << i;
+        EXPECT_EQ(meta.copy_role, RAWSTOR_OBJECT_MEMBER_IN_SYNC) << i;
         EXPECT_EQ(read_file(members.dat(i)).substr(16, second.size()), second)
             << i;
     }
@@ -1665,6 +1719,7 @@ TEST(MirrorResyncTest, resync_renews_the_register_while_a_write_is_pending) {
         .chunk_shift = 0,
         .width = 3,
         .member_role = RAWSTOR_MEMBER_DATA,
+        .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
         .writers = 0,
         .config =
             {
@@ -2195,6 +2250,7 @@ TEST(MirrorResyncTest, closing_during_the_rejoin_keeps_the_member) {
         .chunk_shift = 0,
         .width = 3,
         .member_role = RAWSTOR_MEMBER_DATA,
+        .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
         .writers = 0,
         .config =
             {
@@ -2930,6 +2986,7 @@ TEST(MirrorOstTest, read_failover_and_repair) {
         .chunk_shift = 0,
         .width = 1,
         .member_role = RAWSTOR_MEMBER_DATA,
+        .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
         .writers = 0,
         .config =
             {
@@ -3016,6 +3073,7 @@ TEST(MirrorOstTest, two_members_freeze_below_majority) {
         .chunk_shift = 0,
         .width = 1,
         .member_role = RAWSTOR_MEMBER_DATA,
+        .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
         .writers = 0,
         .config =
             {
@@ -3105,6 +3163,7 @@ TEST(MirrorOstTest, all_mirrors_stale_write_reports_eio) {
         .chunk_shift = 0,
         .width = 1,
         .member_role = RAWSTOR_MEMBER_DATA,
+        .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
         .writers = 0,
         .config =
             {
@@ -3179,6 +3238,7 @@ TEST(MirrorOstTest, session_loss_while_dirty_excludes_member) {
         .chunk_shift = 0,
         .width = 1,
         .member_role = RAWSTOR_MEMBER_DATA,
+        .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
         .writers = 0,
         .config =
             {
@@ -3316,6 +3376,7 @@ RawstorFrameMetaPayload clean_legacy_meta() {
         .chunk_shift = 0,
         .width = 1,
         .member_role = RAWSTOR_MEMBER_DATA,
+        .copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
         .writers = 0,
         .config =
             {

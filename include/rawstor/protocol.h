@@ -209,6 +209,8 @@ extern "C" {
  * -ENOSYS.
  */
 #define RAWSTOR_CMD_OST_REGISTER 0x4a
+#define RAWSTOR_CMD_GET_CHUNK_CONFIG 0x4b
+#define RAWSTOR_CMD_SET_CHUNK_CONFIG 0x4c
 
 typedef uint16_t RawstorCommandType;
 
@@ -497,6 +499,11 @@ struct RawstorFrameConfig {
     uint8_t roles[255];
 } RAWSTOR_PACKED;
 
+struct RawstorFrameSetChunkConfig {
+    struct RawstorFrameBasic basic;
+    struct RawstorFrameConfig config;
+} RAWSTOR_PACKED;
+
 /*
  * ALLOCATE's request: the object to create's size and width. Unlike
  * META's response (RawstorFrameMetaPayload below), this does need
@@ -573,6 +580,7 @@ struct RawstorFrameMetaPayload {
     /* Rest of the placement identity (docs/mds.md, chunk_meta). */
     uint8_t width;       /* redundancy: copies per chunk */
     uint8_t member_role; /* enum RawstorMemberRole, <rawstor/target.h> */
+    uint8_t copy_role;   /* RawstorObjectMemberRole at config.epoch */
     /* Sessions open for writing on this copy right now. */
     uint32_t writers;
     struct RawstorFrameConfig config;
@@ -844,6 +852,7 @@ static inline int rawstor_frame_meta_encode(
     out->chunk_shift =
         in->spec.chunk_size == 0 ? 0 : __builtin_ctzll(in->spec.chunk_size);
     out->member_role = (uint8_t)in->member_role;
+    out->copy_role = in->copy_role;
     out->writers = in->writers;
     out->state = in->state;
     out->promised = in->promised;
@@ -854,7 +863,8 @@ static inline int rawstor_frame_meta_encode(
 static inline int rawstor_frame_meta_decode(
     const struct RawstorFrameMetaPayload* in, struct RawstorObjectMeta* out
 ) {
-    if (in->state > RAWSTOR_OBJECT_SYNC_STATE_LOST) {
+    if (in->copy_role > RAWSTOR_OBJECT_MEMBER_EXCLUDED ||
+        in->state > RAWSTOR_OBJECT_SYNC_STATE_LOST) {
         return EPROTO;
     }
     memset(out, 0, sizeof(*out));
@@ -866,6 +876,7 @@ static inline int rawstor_frame_meta_decode(
         return EPROTO;
     }
     memcpy(out->account_id, in->account_id, sizeof(out->account_id));
+    out->copy_role = in->copy_role;
     out->writers = in->writers;
     out->spec.size = in->size;
     out->spec.width = in->width;
@@ -945,8 +956,8 @@ RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameConfig, 312);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameSyncProposePayload, 369);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameAllocatePayload, 60);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameResponseBody, 12);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameMetaPayload, 376);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameSyncReplyPayload, 377);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameMetaPayload, 377);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameSyncReplyPayload, 378);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjPolicy, 19);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjCreatePayload, 76);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjOpPayload, 56);

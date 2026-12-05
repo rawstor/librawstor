@@ -23,6 +23,9 @@
 
 namespace rawstor {
 
+namespace mds {
+class Backend;
+}
 class RatePacer;
 class Slot;
 
@@ -75,6 +78,7 @@ private:
     };
 
     rawio::Queue& _queue;
+    std::shared_ptr<mds::Backend> _mds;
     RawstdUUID _id;
     // The chunk offset this Chunk was open()ed at -- 0 for a plain,
     // non-volume object or a volume's own chunk 0 (docs/mds.md, "Chunk
@@ -106,6 +110,10 @@ private:
     bool _skip_quorum;
 
     struct RegisterTransport;
+    using ConfigChange = std::function<
+        std::optional<RawstorObjectConfig>(const RawstorObjectConfig&)>;
+    rawstd::Task<RawstorObjectConfig>
+    _change(RegisterTransport& transport, ConfigChange transform);
     void _adopt_locked(const RawstorObjectConfig& v);
     // With the transition lock held: records that the member this Chunk
     // brought back, if its resync ended without the rejoin, is excluded.
@@ -511,14 +519,16 @@ public:
     static rawstd::Task<std::unique_ptr<Chunk>> create(
         rawio::Queue& queue, const std::vector<rawstd::URI>& locations,
         const RawstdUUID& id, uint64_t offset, int flags,
-        const RawstdUUID& version_id
+        const RawstdUUID& version_id,
+        std::optional<rawstd::URI> mds_location = std::nullopt
     );
 
     Chunk(
         Private, rawio::Queue& queue, const RawstdUUID& id, uint64_t offset,
         bool readonly, bool force, RawstorObjectSpec spec,
         const RawstdUUID& owner, std::vector<Member> members,
-        std::shared_ptr<MirrorControl> control
+        std::shared_ptr<MirrorControl> control,
+        std::shared_ptr<mds::Backend> mds
     );
     Chunk(const Chunk&) = delete;
     Chunk(Chunk&&) = delete;

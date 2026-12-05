@@ -137,6 +137,7 @@ private:
     // (chunk_uris_by_offset()/chunk_uris_at_offset() in target.cpp derive
     // it on demand instead).
     std::vector<rawstd::URI> _uris;
+    std::optional<rawstd::URI> _mds_location;
     rawstd::Task<std::vector<uint64_t>> _offsets(rawio::Queue& queue) const;
     // Every chunk addressed by its members' own URIs: an mds:// chunk is
     // resolved through the placement layout to its backends' URIs.
@@ -173,7 +174,10 @@ private:
     _data_members(rawio::Queue& queue) const;
 
 public:
-    explicit Target(const std::vector<rawstd::URI>& uris);
+    explicit Target(
+        const std::vector<rawstd::URI>& uris,
+        std::optional<rawstd::URI> mds_location = std::nullopt
+    );
 
     // Every URI this target's own string names, in order.
     inline const std::vector<rawstd::URI>& uris() const noexcept {

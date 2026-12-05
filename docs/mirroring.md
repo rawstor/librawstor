@@ -41,7 +41,7 @@ numbers its stages separately.
 
 ## Overview
 
-A comma-separated target list (see [Concepts](concepts.md)) makes the client keep N identical copies of a chunk on different backends -- each copy is a **slot**, addressed by one URI in the list. A plain (non-`mds://`) target is the degenerate single-chunk case: the whole object it addresses **is** that one chunk, so everything below applies to it directly; an `mds://` object's own chunks (`docs/mds.md`) each get this same treatment independently, possibly with different widths. This document defines the failure model for N-way mirroring: what can fail, how the client reacts, and how byte-for-byte identity of the copies is restored afterwards. Erasure coding is out of scope.
+Mirroring requires an `mds://` target. MDS places each chunk on its members and stores its ordered roles by epoch. A physical target can address individual slots or distinct chunk offsets. This document defines the failure model for N-way mirroring: what can fail, how the client reacts, and how byte-for-byte identity of the copies is restored afterwards. Erasure coding is out of scope.
 
 Status: stages 1-3 are implemented (per-copy metadata, quorum open, degrade & continue, read failover/repair, clean close, online resync with automatic rejoin through a periodic reconnect probe) for all backends, including `lvm://`/`zfs://` (native ZFS user properties / LVM tags — see below). Not yet implemented: a persistent write-intent bitmap (a crashed resync restarts from scratch and an unclean shutdown costs a full heal), an OST start identity so the heal can tell an OST restart from a client crash (until then it may overwrite the one copy that kept acknowledged writes, see *Known limitation*), stored checksums/scrub. Witness members and their degraded-open voting rules are implemented; several writer processes coordinate through the configuration register ([Multi-attach](multiattach.md)).
 
@@ -127,7 +127,7 @@ A copy's record says two independent things about it:
 | About | The copy's own data, as its writers left it | The writer's decision about the copy |
 | Values | `CLEAN`, `DIRTY`, `LOST` | in-sync, syncing, excluded (unknown: none recorded) |
 | Written by | The copy itself, from the sessions it serves | The writer, through the register |
-| Where | This copy's record only | Every member's record: `roles`, one per member |
+| Where | This copy's record only | MDS keeps the role vector for each epoch. Each member records its own role when it accepts that epoch. |
 
 They cannot be one field because they are written by different parties at
 different places. A copy is excluded precisely when it cannot be reached,

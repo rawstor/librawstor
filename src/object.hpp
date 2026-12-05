@@ -224,6 +224,7 @@ private:
     // the base Object's own `_version_id`) -- the same ones Target::open()
     // opened the eagerly opened last chunk with.
     int _flags;
+    std::optional<rawstd::URI> _mds_location;
     std::vector<ChunkEntry> _chunks;
 
     // Object is only ever built by Target::open() (a friend), which has
@@ -241,7 +242,8 @@ private:
         rawio::Queue& queue, const RawstdUUID& id, const RawstdUUID& version_id,
         uint64_t size, uint64_t chunk_size, int flags,
         std::vector<std::vector<rawstd::URI>> chunk_locations,
-        std::unique_ptr<Chunk> last_chunk
+        std::unique_ptr<Chunk> last_chunk,
+        std::optional<rawstd::URI> mds_location
     );
 
     // Returns the chunk's already-open (or freshly opened) Chunk. A

@@ -8,6 +8,7 @@
 // (see object_env.hpp's own doc comment).
 #include "backend.hpp"
 #include "location.hpp"
+#include "mds_backend.hpp"
 #include "object.hpp"
 #include "object_env.hpp"
 #include "owner.hpp"
@@ -1580,7 +1581,10 @@ TEST(AutomaticWitnessTest, mds_witness_is_created_grown_listed_and_deleted) {
     EXPECT_EQ(metadata[0].member_role, RAWSTOR_MEMBER_DATA);
     EXPECT_EQ(metadata[1].member_role, RAWSTOR_MEMBER_DATA);
     EXPECT_EQ(metadata[2].member_role, RAWSTOR_MEMBER_WITNESS);
-    EXPECT_EQ(metadata[2].config.nroles, 3u);
+    for (const auto& copy : metadata) {
+        EXPECT_EQ(copy.config.nroles, 0u);
+        EXPECT_EQ(copy.copy_role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    }
     rawstor::Location logical({rawstd::URI(env.location())});
     std::list<rawstor::Target> listed;
     RawstorPaginationToken token{};
@@ -1651,6 +1655,39 @@ TEST(
     );
     EXPECT_EQ(read, value);
     run(*queue, object->close(true));
+}
+
+TEST(AutomaticWitnessTest, open_finishes_a_partially_installed_epoch) {
+    rawstor::tests::ObjectEnv other(8872, 8873);
+    rawstor::tests::ObjectEnv env(
+        8870, 8871, automatic_witness_backends(8870, 8873)
+    );
+    auto queue = rawio::Queue::create(64);
+    auto uri = object_target(env, "018f4e2a-3000-7000-8000-000000000094");
+    auto spec = one_chunk_spec();
+    spec.width = 2;
+    spec.failure_domain = RAWSTOR_OBJ_DOMAIN_SERVER;
+    ASSERT_EQ(target_create(*queue, uri, spec), 0);
+    rawstor::Target target(rawstd::URI::uriv(uri.c_str()));
+    auto mds = std::static_pointer_cast<rawstor::mds::Backend>(run(
+        *queue, rawstor::Backend::create(*queue, rawstd::URI(env.location()))
+    ));
+    auto config = run(*queue, mds->chunk_config(target.object_id(), 0, 0));
+    ++config.epoch;
+    run(*queue, mds->set_chunk_config(target.object_id(), 0, config));
+    RawstorObjectMeta meta{};
+    ASSERT_TRUE(
+        run(*queue, target.sync_accept(*queue, 0, {2, 1}, {}, config, meta))
+    );
+    run(*queue, mds->close());
+    auto before = run(*queue, target.meta(*queue));
+    ASSERT_EQ(before.at(1).config.epoch, config.epoch - 1);
+    auto object = run(*queue, target.open(*queue, 0));
+    for (const auto& member : run(*queue, target.meta(*queue))) {
+        EXPECT_EQ(member.config.epoch, config.epoch);
+        EXPECT_EQ(member.copy_role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    }
+    run(*queue, object->close());
 }
 
 TEST(AutomaticWitnessTest, ost_can_host_the_automatic_witness) {

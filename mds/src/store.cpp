@@ -79,6 +79,11 @@ constexpr const char* SCHEMA =
     "  ost_id BLOB NOT NULL,"
     "  PRIMARY KEY (object_id, offset, slot_index)"
     ") WITHOUT ROWID;"
+    "CREATE TABLE IF NOT EXISTS chunk_configs ("
+    " object_id BLOB NOT NULL REFERENCES objects(id) ON DELETE CASCADE,"
+    " offset INTEGER NOT NULL, epoch INTEGER NOT NULL, config BLOB NOT NULL,"
+    " PRIMARY KEY(object_id, offset, epoch)"
+    ") WITHOUT ROWID;"
     "CREATE INDEX IF NOT EXISTS objects_by_origin ON objects(origin_id, id);"
     "CREATE INDEX IF NOT EXISTS slots_by_ost ON slots(ost_id, object_id);"
     /* Applied mutations by idempotency_key, for replaying a retried request. */
@@ -136,6 +141,30 @@ void insert_chunks(
                 topology, descriptor.id, index, descriptor.policy
             );
         uint64_t offset = index * descriptor.chunk_size;
+        if (slots.size() > 1) {
+            RawstdUUID generation{};
+            if (rawstd_uuid7_init(&generation) != 0) {
+                RAWSTD_THROW_SYSTEM_ERROR(EIO);
+            }
+            RawstorFrameConfig initial{};
+            initial.epoch = 1;
+            memcpy(
+                &initial.sync_id, generation.bytes + 8, sizeof(initial.sync_id)
+            );
+            initial.nroles = static_cast<uint8_t>(slots.size());
+            std::fill_n(
+                initial.roles, initial.nroles, RAWSTOR_OBJECT_MEMBER_IN_SYNC
+            );
+            auto config = db.prepare(
+                "INSERT INTO chunk_configs(object_id,offset,epoch,config) "
+                "VALUES(?,?,1,?);"
+            );
+            config
+                ->bind_blob(1, descriptor.id.bytes, sizeof(descriptor.id.bytes))
+                .bind_int64(2, offset)
+                .bind_blob(3, &initial, sizeof(initial))
+                .step();
+        }
         for (const rawstor::mdsserver::PlacementSlot& slot : slots) {
             insert->reset();
             insert
@@ -564,7 +593,8 @@ RawstorObjectMeta ObjectStore::sync_prepare(
 
 RawstorObjectMeta ObjectStore::sync_accept(
     const RawstdUUID& id, uint64_t offset, const RawstorObjectBallot& ballot,
-    const RawstorObjectBallot& next, const RawstorObjectConfig& config, bool& ok
+    const RawstorObjectBallot& next, const RawstorObjectConfig& config,
+    bool& ok, uint8_t member_index
 ) {
     std::lock_guard<std::recursive_mutex> guard(_mutex);
     Transaction tx(*_db);
@@ -578,13 +608,21 @@ RawstorObjectMeta ObjectStore::sync_accept(
         !state.within_jump({next.counter, next.proposer})) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
-    ok = state.accept(
-        {ballot.counter, ballot.proposer}, config, {next.counter, next.proposer}
-    );
+    ok = config.epoch >= meta.config.epoch &&
+         state.accept(
+             {ballot.counter, ballot.proposer}, config,
+             {next.counter, next.proposer}
+         );
     if (ok) {
         meta.promised = {state.promised().counter, state.promised().proposer};
         meta.accepted = {state.accepted().counter, state.accepted().proposer};
         meta.config = state.value();
+        meta.copy_role =
+            member_index < config.nroles
+                ? config.roles[member_index]
+                : static_cast<uint8_t>(RAWSTOR_OBJECT_MEMBER_UNKNOWN);
+        meta.config.nroles = 0;
+        memset(meta.config.roles, 0, sizeof(meta.config.roles));
         _store_witness(id, offset, meta);
     }
     tx.commit();
@@ -634,6 +672,8 @@ ObjectStore::Access ObjectStore::authorize(
     if (peer->type() == rawtls::Type::admin) {
         switch (command) {
         case RAWSTOR_CMD_SET_OBJECT:
+        case RAWSTOR_CMD_GET_CHUNK_CONFIG:
+        case RAWSTOR_CMD_SET_CHUNK_CONFIG:
         case RAWSTOR_CMD_RESOLVE:
         case RAWSTOR_CMD_LIST:
         case RAWSTOR_CMD_LIST_VERSIONS:
@@ -681,6 +721,8 @@ ObjectStore::Access ObjectStore::authorize(
     }
     if (rawstd_uuid_is_nil(&object)) {
         switch (command) {
+        case RAWSTOR_CMD_GET_CHUNK_CONFIG:
+        case RAWSTOR_CMD_SET_CHUNK_CONFIG:
         case RAWSTOR_CMD_RESOLVE:
         case RAWSTOR_CMD_LIST_VERSIONS:
         case RAWSTOR_CMD_OBJ_RESIZE:
@@ -723,6 +765,10 @@ ObjectStore::Access ObjectStore::authorize(
     case RAWSTOR_CMD_LIST:
         required = RAWSTOR_PERM_READ;
         break;
+    case RAWSTOR_CMD_SET_CHUNK_CONFIG:
+        required = RAWSTOR_PERM_WRITE;
+        break;
+    case RAWSTOR_CMD_GET_CHUNK_CONFIG:
     case RAWSTOR_CMD_RESOLVE:
         break;
     case RAWSTOR_CMD_LIST_VERSIONS:
@@ -1429,6 +1475,86 @@ ObjectDescriptor ObjectStore::create(
     return ret;
 }
 
+RawstorObjectConfig ObjectStore::chunk_config(
+    const RawstdUUID& id, uint64_t offset, uint64_t epoch
+) {
+    std::lock_guard<std::recursive_mutex> lock(_mutex);
+    auto select = _db->prepare(
+        "SELECT config FROM chunk_configs WHERE object_id=? AND offset=?"
+        " AND (?=0 OR epoch=?) ORDER BY epoch DESC LIMIT 1;"
+    );
+    select->bind_blob(1, id.bytes, sizeof(id.bytes))
+        .bind_int64(2, offset)
+        .bind_int64(3, epoch)
+        .bind_int64(4, epoch);
+    if (!select->step()) {
+        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+    }
+    auto bytes = select->column_blob(0);
+    RawstorFrameConfig frame{};
+    RawstorObjectConfig config{};
+    if (bytes.size() != sizeof(frame)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
+    memcpy(&frame, bytes.data(), sizeof(frame));
+    if (rawstor_frame_config_decode(&frame, &config)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
+    return config;
+}
+
+void ObjectStore::set_chunk_config(
+    const RawstdUUID& id, uint64_t offset, const RawstorObjectConfig& config
+) {
+    RawstorFrameConfig frame{};
+    if (!config.nroles || !config.epoch || config.epoch > INT64_MAX ||
+        rawstor_frame_config_encode(&frame, &config)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    std::lock_guard<std::recursive_mutex> lock(_mutex);
+    Transaction tx(*_db);
+    auto members = _db->prepare(
+        "SELECT count(*) FROM slots WHERE object_id=? AND offset=?;"
+    );
+    members->bind_blob(1, id.bytes, sizeof(id.bytes)).bind_int64(2, offset);
+    members->step();
+    auto count = members->column_int64(0);
+    if (!count) {
+        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+    }
+    if (count != config.nroles) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    auto last = _db->prepare(
+        "SELECT epoch,config FROM chunk_configs WHERE object_id=? AND offset=?"
+        " ORDER BY epoch DESC LIMIT 1;"
+    );
+    last->bind_blob(1, id.bytes, sizeof(id.bytes)).bind_int64(2, offset);
+    uint64_t current = 0;
+    if (last->step()) {
+        current = last->column_int64(0);
+        auto bytes = last->column_blob(1);
+        if (current == config.epoch && bytes.size() == sizeof(frame) &&
+            memcmp(bytes.data(), &frame, sizeof(frame)) == 0) {
+            tx.commit();
+            return;
+        }
+    }
+    if (config.epoch != current + 1) {
+        RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+    }
+    auto insert = _db->prepare(
+        "INSERT INTO chunk_configs(object_id,offset,epoch,config) "
+        "VALUES(?,?,?,?);"
+    );
+    insert->bind_blob(1, id.bytes, sizeof(id.bytes))
+        .bind_int64(2, offset)
+        .bind_int64(3, config.epoch)
+        .bind_blob(4, &frame, sizeof(frame))
+        .step();
+    tx.commit();
+}
+
 ObjectLayout
 ObjectStore::open(const RawstdUUID& id, const RawstdUUID& version_id) {
     std::lock_guard<std::recursive_mutex> lock(_mutex);
@@ -1554,6 +1680,7 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
     struct Chunk {
         /* Scan order becomes the slot order. */
         std::vector<RawstdUUID> ost_ids;
+        std::vector<const RawstorObjectMeta*> copies;
     };
     struct Object {
         uint64_t chunk_size;
@@ -1630,6 +1757,7 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
         }
 
         c.ost_ids.push_back(r.ost_id);
+        c.copies.push_back(&r.meta);
     }
 
     Transaction tx(*_db);
@@ -1692,6 +1820,45 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
                 " VALUES (?, ?, ?, ?);"
             );
             for (const auto& [offset, chunk] : o.chunks) {
+                if (o.width > 1) {
+                    const auto& first = chunk.copies.front()->config;
+                    if (chunk.copies.size() != o.width || !first.epoch ||
+                        !first.sync_id || first.resync_owner) {
+                        RAWSTD_THROW_SYSTEM_ERROR(ENOTRECOVERABLE);
+                    }
+                    RawstorObjectConfig config = first;
+                    config.nroles = static_cast<uint8_t>(chunk.copies.size());
+                    for (size_t n = 0; n < chunk.copies.size(); ++n) {
+                        const auto& copy = *chunk.copies[n];
+                        if (copy.copy_role != RAWSTOR_OBJECT_MEMBER_IN_SYNC ||
+                            copy.state != RAWSTOR_OBJECT_SYNC_STATE_CLEAN ||
+                            copy.writers || copy.config.epoch != first.epoch ||
+                            copy.config.sync_id != first.sync_id ||
+                            copy.config.resync_owner ||
+                            memcmp(
+                                copy.config.sync_id_history,
+                                first.sync_id_history,
+                                sizeof(first.sync_id_history)
+                            )) {
+                            RAWSTD_THROW_SYSTEM_ERROR(ENOTRECOVERABLE);
+                        }
+                        config.roles[n] = copy.copy_role;
+                    }
+                    RawstorFrameConfig frame{};
+                    if (rawstor_frame_config_encode(&frame, &config)) {
+                        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+                    }
+                    auto save = _db->prepare(
+                        "INSERT INTO "
+                        "chunk_configs(object_id,offset,epoch,config) "
+                        "VALUES(?,?,?,?);"
+                    );
+                    save->bind_blob(1, id.bytes, sizeof(id.bytes))
+                        .bind_int64(2, offset)
+                        .bind_int64(3, config.epoch)
+                        .bind_blob(4, &frame, sizeof(frame))
+                        .step();
+                }
                 for (size_t slot = 0; slot < chunk.ost_ids.size(); ++slot) {
                     insert->reset();
                     insert->bind_blob(1, id.bytes, sizeof(id.bytes))

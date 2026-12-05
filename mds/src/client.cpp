@@ -487,7 +487,7 @@ rawstd::Task<void> Client::_dispatch(
                 }
                 meta = store.sync_accept(
                     id, payload.chunk_offset, payload.ballot, payload.next,
-                    config, ok
+                    config, ok, payload.member_index
                 );
             }
             out.ok = ok;
@@ -549,6 +549,42 @@ rawstd::Task<void> Client::_dispatch(
                 head.cmd, head.cid, sizeof(out), &out, sizeof(out)
             );
         }
+        break;
+    }
+    case RAWSTOR_CMD_GET_CHUNK_CONFIG:
+    case RAWSTOR_CMD_SET_CHUNK_CONFIG: {
+        RawstorFrameBasicPayload request{};
+        co_await recv_all(stream, &request, sizeof(request));
+        RawstorFrameConfig frame{};
+        bool write = head.cmd == RAWSTOR_CMD_SET_CHUNK_CONFIG;
+        if (write) {
+            co_await recv_all(stream, &frame, sizeof(frame));
+        }
+        int32_t result = 0;
+        try {
+            auto id = uuid_of(request.object_id);
+            auto access =
+                store.authorize(client->_transport->peer(), head.cmd, id, {});
+            RawstorObjectConfig config{};
+            if (write) {
+                if (int err = rawstor_frame_config_decode(&frame, &config)) {
+                    RAWSTD_THROW_SYSTEM_ERROR(err);
+                }
+                store.set_chunk_config(id, request.offset, config);
+            } else {
+                config = store.chunk_config(id, request.offset, request.val);
+                if (int err = rawstor_frame_config_encode(&frame, &config)) {
+                    RAWSTD_THROW_SYSTEM_ERROR(err);
+                }
+                result = sizeof(frame);
+            }
+        } catch (const std::system_error& e) {
+            result = -e.code().value();
+        }
+        co_await client->_send_response(
+            head.cmd, head.cid, result, result > 0 ? &frame : nullptr,
+            result > 0 ? sizeof(frame) : 0
+        );
         break;
     }
     case RAWSTOR_CMD_RESOLVE: {

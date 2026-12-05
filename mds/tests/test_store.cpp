@@ -195,6 +195,29 @@ TEST_F(ObjectStoreTest, create_populates_slots) {
     }
 }
 
+TEST_F(ObjectStoreTest, chunk_configuration_is_immutable_at_each_epoch) {
+    ObjectStore& store = make_store();
+    auto id = make_id();
+    store.create({}, {}, id, chunk_size, chunk_size, make_policy(3));
+    auto config = store.chunk_config(id, 0, 1);
+    ASSERT_EQ(config.nroles, 3u);
+    store.set_chunk_config(id, 0, config);
+    store.set_chunk_config(id, 0, config);
+    config.roles[1] = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
+    EXPECT_EQ(errno_of([&] { store.set_chunk_config(id, 0, config); }), ESTALE);
+    config.epoch = 3;
+    EXPECT_EQ(errno_of([&] { store.set_chunk_config(id, 0, config); }), ESTALE);
+    config.epoch = 2;
+    store.set_chunk_config(id, 0, config);
+    ObjectStore reopened(dir.db_uri());
+    EXPECT_EQ(
+        reopened.chunk_config(id, 0, 1).roles[1], RAWSTOR_OBJECT_MEMBER_IN_SYNC
+    );
+    EXPECT_EQ(
+        reopened.chunk_config(id, 0, 0).roles[1], RAWSTOR_OBJECT_MEMBER_EXCLUDED
+    );
+}
+
 TEST_F(ObjectStoreTest, create_rejects_duplicate_id) {
     ObjectStore& store = make_store();
     RawstdUUID id = make_id();
@@ -1269,6 +1292,29 @@ TEST_F(ObjectStoreTest, reconstruct_skips_witness_records) {
     EXPECT_THROW(store.open(id, RawstdUUID{}), std::system_error);
 }
 
+TEST_F(
+    ObjectStoreTest, reconstruct_checks_each_mirror_copy_before_publishing_roles
+) {
+    auto& store = make_store();
+    auto id = make_id();
+    auto meta = make_meta(chunk_size, 3);
+    meta.copy_role = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+    meta.state = RAWSTOR_OBJECT_SYNC_STATE_CLEAN;
+    meta.config.epoch = 7;
+    meta.config.sync_id = 42;
+    std::vector<ScanRecord> copies;
+    for (unsigned n = 0; n < 3; ++n) {
+        copies.push_back({make_id(), id, 0, meta});
+    }
+    store.reconstruct(copies);
+    auto config = store.chunk_config(id, 0, 0);
+    ASSERT_EQ(config.epoch, 7u);
+    EXPECT_EQ(config.nroles, 3u);
+    copies.back().meta.copy_role = RAWSTOR_OBJECT_MEMBER_SYNCING;
+    EXPECT_EQ(errno_of([&] { store.reconstruct(copies); }), ENOTRECOVERABLE);
+    EXPECT_EQ(store.chunk_config(id, 0, 0).epoch, 7u);
+}
+
 TEST_F(ObjectStoreTest, reconstruct_rejects_unaligned_chunk_offsets) {
     ObjectStore& store = make_store();
     RawstdUUID id = make_id();
@@ -1443,7 +1489,7 @@ TEST_F(
     EXPECT_EQ(meta.config.sync_id, config.sync_id);
     EXPECT_EQ(meta.config.resync_owner, config.resync_owner);
     EXPECT_EQ(meta.config.sync_id_history[0], 42u);
-    EXPECT_EQ(meta.config.roles[0], RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    EXPECT_EQ(meta.copy_role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     store.remove_witness(id, chunk_size);
     EXPECT_THROW(store.witness_meta(id, chunk_size), std::system_error);
 }
@@ -1577,7 +1623,7 @@ TEST_F(ObjectStoreTest, witness_votes_in_the_configuration_register) {
         EXPECT_EQ(meta.promised.counter, 4u);
         EXPECT_EQ(meta.config.epoch, 0u);
 
-        meta = store.sync_accept(id, 0, high, {5, 5}, config, ok);
+        meta = store.sync_accept(id, 0, high, {5, 5}, config, ok, 1);
         EXPECT_TRUE(ok);
         EXPECT_EQ(meta.accepted.counter, 4u);
         EXPECT_EQ(meta.promised.counter, 5u);
@@ -1593,7 +1639,7 @@ TEST_F(ObjectStoreTest, witness_votes_in_the_configuration_register) {
     EXPECT_EQ(meta.promised.counter, 5u);
     EXPECT_EQ(meta.accepted.counter, 4u);
     EXPECT_EQ(meta.config.epoch, 8u);
-    EXPECT_EQ(meta.config.roles[1], RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    EXPECT_EQ(meta.copy_role, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
 }
 
 // The witness the MDS hosts itself is a witness candidate, always available,

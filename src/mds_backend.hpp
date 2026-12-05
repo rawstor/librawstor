@@ -134,6 +134,12 @@ private:
     );
 
 public:
+    rawstd::Task<RawstorObjectConfig>
+    chunk_config(const RawstdUUID& id, uint64_t offset, uint64_t epoch);
+    rawstd::Task<void> set_chunk_config(
+        const RawstdUUID& id, uint64_t offset, const RawstorObjectConfig& config
+    );
+
     Backend(Private p, rawio::Queue& queue, const rawstd::URI& location);
 
     // Id-filtered form only (a nil `id` is ENOTSUP): that one object's

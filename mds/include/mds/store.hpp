@@ -237,7 +237,7 @@ public:
     RawstorObjectMeta sync_accept(
         const RawstdUUID& id, uint64_t offset,
         const RawstorObjectBallot& ballot, const RawstorObjectBallot& next,
-        const RawstorObjectConfig& config, bool& ok
+        const RawstorObjectConfig& config, bool& ok, uint8_t member_index = 0
     );
 
     /*
@@ -351,6 +351,12 @@ public:
      * A non-nil version_id opens the registered version view: the logical
      * size frozen at commit, chunks routed to the recorded members only.
      */
+    RawstorObjectConfig
+    chunk_config(const RawstdUUID& id, uint64_t offset, uint64_t epoch);
+    void set_chunk_config(
+        const RawstdUUID& id, uint64_t offset, const RawstorObjectConfig& config
+    );
+
     ObjectLayout open(const RawstdUUID& id, const RawstdUUID& version_id);
 
     /* Grow-only in v1. */

@@ -70,7 +70,8 @@ void enter_topology(
 
 ObjectEnv::ObjectEnv(
     unsigned int mds_port, unsigned int ost_port,
-    const std::vector<mdsserver::TopologyOST>& extra_backends
+    const std::vector<mdsserver::TopologyOST>& extra_backends,
+    bool register_default_ost
 ) :
     _ost_listen_fd(-1),
     _ost_wake_write_fd(-1),
@@ -97,7 +98,9 @@ ObjectEnv::ObjectEnv(
     ost.path[1] = "row1";
     ost.path[2] = "rack1";
     ost.path[3] = "host1";
-    topology.add(ost);
+    if (register_default_ost) {
+        topology.add(ost);
+    }
     for (const auto& backend : extra_backends) {
         topology.add(backend);
     }

@@ -289,6 +289,17 @@ static int resolve_chunk(
         }
     }
 
+    struct RawstorObjectConfig heal_config = new_config;
+    heal_config.sync_id = metas[winners[0]].config.sync_id;
+    if (heal_config.sync_id == new_config.sync_id) {
+        heal_config.sync_id = 0;
+    }
+    heal_config.resync_owner = ballot.proposer;
+    if (max_epoch >= UINT64_MAX - 1) {
+        return rawstd_exitcode_for_errno(EOVERFLOW);
+    }
+    ++new_config.epoch;
+
     /* Exclude non-winners before establishing the operator's new branch.
      * Failure aborts: an old vote must not endorse an excluded member
      * after the operator's chosen winner is lost. */
@@ -297,7 +308,7 @@ static int resolve_chunk(
             metas[i].state == RAWSTOR_OBJECT_SYNC_STATE_UNREACHABLE) {
             continue;
         }
-        res = accept_config(target, (size_t)i, &ballot, &new_config);
+        res = accept_config(target, (size_t)i, &ballot, &heal_config);
         if (res < 0) {
             fprintf(
                 stderr, "Cannot exclude member before resolve: %s\n",
@@ -317,19 +328,16 @@ static int resolve_chunk(
      * "Clearing LOST"), so the new identity comes in two decisions: the
      * same roles with this operator as the owner of a heal, then the new
      * sync set without one. */
-    struct RawstorObjectConfig heal_config = new_config;
-    heal_config.sync_id = metas[winners[0]].config.sync_id;
-    if (heal_config.sync_id == new_config.sync_id) {
-        heal_config.sync_id = 0;
-    }
-    heal_config.resync_owner = ballot.proposer;
     struct RawstorObjectBallot final_ballot = ballot;
     final_ballot.counter++;
     for (size_t i = 0; i < num_winners; i++) {
         res = accept_config(target, winners[i], &ballot, &heal_config);
-        if (res >= 0) {
-            res = accept_config(target, winners[i], &final_ballot, &new_config);
+        if (res < 0) {
+            return rawstd_exitcode_for_errno(-res);
         }
+    }
+    for (size_t i = 0; i < num_winners; i++) {
+        res = accept_config(target, winners[i], &final_ballot, &new_config);
         if (res < 0) {
             fprintf(
                 stderr,
