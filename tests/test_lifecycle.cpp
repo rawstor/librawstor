@@ -1,4 +1,3 @@
-#include "chunk_config.hpp"
 #include "server.hpp"
 #include "session.hpp"
 #include "tmp_dir.hpp"
@@ -79,7 +78,7 @@ ssize_t target_meta(
 // offset 0, so its one member is index 0.
 ssize_t target_set_config(
     rawio::Queue& queue, const std::string& target,
-    const rawstor::ChunkConfig& sync_state
+    const RawstorObjectConfig& sync_state
 ) {
     static uint64_t counter = 1000;
     RawstorObjectBallot ballot{++counter, 7};
@@ -768,7 +767,7 @@ TEST(FileLifecycleTest, meta_accepted_config) {
         EXPECT_EQ(meta.config.sync_id_history[i], 0u);
     }
 
-    rawstor::ChunkConfig next{};
+    RawstorObjectConfig next{};
     next.epoch = 3;
     next.sync_id = 0x1122334455667788ull;
     next.sync_id_history[0] = 0xaabbccddeeff0011ull;
@@ -884,7 +883,7 @@ TEST(OstLifecycleTest, create_spec_remove) {
     }
 
     {
-        rawstor::ChunkConfig sync_state{};
+        RawstorObjectConfig sync_state{};
         sync_state.epoch = 8;
         sync_state.sync_id = 0x99ull;
         ssize_t res = target_set_config(*queue, target, sync_state);

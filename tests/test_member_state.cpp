@@ -1,5 +1,4 @@
 #include "backend.hpp"
-#include "chunk_config.hpp"
 #include "object.hpp"
 #include "object_env.hpp"
 #include "opts.h"
@@ -269,8 +268,8 @@ TEST(MemberStateTest, abandoned_writer_loses_the_copy) {
     // A later clean departure does not hide it, and neither does a new
     // configuration.
     write_one(*queue, *b);
-    rawstor::ChunkConfig config = f.meta(*queue).config;
-    config.epoch += 1;
+    rawstor::tests::Configuration config = f.meta(*queue).config;
+    config.config.epoch += 1;
     run(*queue, rawstor::tests::force_config(*queue, f.target, 0, config));
     run(*queue, b->close());
     EXPECT_EQ(f.meta(*queue).state, RAWSTOR_OBJECT_SYNC_STATE_LOST);
@@ -302,10 +301,10 @@ TEST(
     std::unique_ptr<rawstor::Object> a = run(*queue, f.target.open(*queue, 0));
     write_one(*queue, *a);
 
-    rawstor::ChunkConfig config{};
-    config.epoch = 4;
-    config.sync_id = 0x44;
-    config.nroles = 1;
+    rawstor::tests::Configuration config{};
+    config.config.epoch = 4;
+    config.config.sync_id = 0x44;
+    config.roles.resize(1);
     config.roles[0] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
     run(*queue, rawstor::tests::force_config(*queue, f.target, 0, config));
 
@@ -328,15 +327,15 @@ TEST(MemberStateTest, another_copys_resync_does_not_clear_lost) {
     run(*queue, writer->close(false));
     ASSERT_EQ(f.meta(*queue).state, RAWSTOR_OBJECT_SYNC_STATE_LOST);
 
-    rawstor::ChunkConfig config = f.meta(*queue).config;
-    config.nroles = 1;
+    rawstor::tests::Configuration config = f.meta(*queue).config;
+    config.roles.resize(1);
     config.roles[0] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
-    ++config.epoch;
-    config.resync_owner = 7;
+    ++config.config.epoch;
+    config.config.resync_owner = 7;
     run(*queue, rawstor::tests::force_config(*queue, f.target, 0, config));
-    ++config.epoch;
-    ++config.sync_id;
-    config.resync_owner = 0;
+    ++config.config.epoch;
+    ++config.config.sync_id;
+    config.config.resync_owner = 0;
     run(*queue, rawstor::tests::force_config(*queue, f.target, 0, config));
     EXPECT_EQ(f.meta(*queue).state, RAWSTOR_OBJECT_SYNC_STATE_LOST);
 
@@ -349,24 +348,26 @@ TEST(MemberStateTest, role_change_requires_a_new_epoch) {
     MemberObject f;
     f.create(*queue);
     auto meta = f.meta(*queue);
-    rawstor::ChunkConfig config = meta.config;
-    config.nroles = 1;
+    rawstor::tests::Configuration config = meta.config;
+    config.roles.resize(1);
     config.roles[0] = RAWSTOR_OBJECT_MEMBER_SYNCING;
-    config.role = RAWSTOR_OBJECT_MEMBER_SYNCING;
+    config.config.role = RAWSTOR_OBJECT_MEMBER_SYNCING;
     EXPECT_FALSE(
-        run(*queue, f.target.sync_accept(
-                        *queue, 0, rawstor::tests::above(meta), {}, config, meta
-                    ))
+        run(*queue,
+            f.target.sync_accept(
+                *queue, 0, rawstor::tests::above(meta), {}, config.config, meta
+            ))
     );
     EXPECT_EQ(meta.config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
-    ++config.epoch;
+    ++config.config.epoch;
     EXPECT_TRUE(
-        run(*queue, f.target.sync_accept(
-                        *queue, 0, rawstor::tests::above(meta), {}, config, meta
-                    ))
+        run(*queue,
+            f.target.sync_accept(
+                *queue, 0, rawstor::tests::above(meta), {}, config.config, meta
+            ))
     );
     auto persisted = f.meta(*queue);
-    EXPECT_EQ(persisted.config.epoch, config.epoch);
+    EXPECT_EQ(persisted.config.epoch, config.config.epoch);
     EXPECT_EQ(persisted.config.role, RAWSTOR_OBJECT_MEMBER_SYNCING);
 }
 
@@ -375,24 +376,26 @@ TEST(MemberStateTest, healing_role_change_requires_a_new_epoch) {
     MemberObject f;
     f.create(*queue);
     auto meta = f.meta(*queue);
-    rawstor::ChunkConfig config = meta.config;
-    config.nroles = 1;
+    rawstor::tests::Configuration config = meta.config;
+    config.roles.resize(1);
     config.roles[0] = RAWSTOR_OBJECT_MEMBER_HEALING;
-    config.role = RAWSTOR_OBJECT_MEMBER_HEALING;
+    config.config.role = RAWSTOR_OBJECT_MEMBER_HEALING;
     EXPECT_FALSE(
-        run(*queue, f.target.sync_accept(
-                        *queue, 0, rawstor::tests::above(meta), {}, config, meta
-                    ))
+        run(*queue,
+            f.target.sync_accept(
+                *queue, 0, rawstor::tests::above(meta), {}, config.config, meta
+            ))
     );
     EXPECT_EQ(meta.config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
-    ++config.epoch;
+    ++config.config.epoch;
     EXPECT_TRUE(
-        run(*queue, f.target.sync_accept(
-                        *queue, 0, rawstor::tests::above(meta), {}, config, meta
-                    ))
+        run(*queue,
+            f.target.sync_accept(
+                *queue, 0, rawstor::tests::above(meta), {}, config.config, meta
+            ))
     );
     auto persisted = f.meta(*queue);
-    EXPECT_EQ(persisted.config.epoch, config.epoch);
+    EXPECT_EQ(persisted.config.epoch, config.config.epoch);
     EXPECT_EQ(persisted.config.role, RAWSTOR_OBJECT_MEMBER_HEALING);
 }
 
@@ -471,13 +474,13 @@ void expect_clear_lost_with_writer(MemberObject& f) {
     }
     ASSERT_EQ(meta.state, RAWSTOR_OBJECT_SYNC_STATE_LOST);
     ASSERT_EQ(meta.writers, 1u);
-    rawstor::ChunkConfig config = meta.config;
-    ++config.epoch;
+    rawstor::tests::Configuration config = meta.config;
+    ++config.config.epoch;
     run(*queue, rawstor::tests::force_heal_end(*queue, f.target, 0, config));
     meta = f.meta(*queue);
     EXPECT_EQ(meta.state, RAWSTOR_OBJECT_SYNC_STATE_DIRTY);
     EXPECT_EQ(meta.writers, 1u);
-    EXPECT_EQ(meta.config.epoch, config.epoch + 2);
+    EXPECT_EQ(meta.config.epoch, config.config.epoch + 2);
     write_one(*queue, *second);
     run(*queue, second->close());
 }
@@ -522,10 +525,10 @@ void expect_thread_shared_copy_state(MemberObject& f) {
         phase.arrive_and_wait();
         if (step == 1) {
             // Metadata-only access competes with both first DIRTY marks.
-            rawstor::ChunkConfig config{};
-            config.epoch = 4;
-            config.sync_id = 0x44;
-            config.nroles = 1;
+            rawstor::tests::Configuration config{};
+            config.config.epoch = 4;
+            config.config.sync_id = 0x44;
+            config.roles.resize(1);
             config.roles[0] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
             EXPECT_NO_THROW(
                 run(*queue,
@@ -621,9 +624,9 @@ void expect_copy_write_requests(
             EXPECT_EQ(e.code().value(), ESTALE);
         }
     };
-    rawstor::ChunkConfig config{};
-    config.epoch = 5;
-    config.nroles = 1;
+    rawstor::tests::Configuration config{};
+    config.config.epoch = 5;
+    config.roles.resize(1);
     config.roles[0] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
     run(*queue, rawstor::tests::force_config(*peer, id, 0, 0, config));
     std::string client_data(512, 'W');
@@ -647,7 +650,7 @@ void expect_copy_write_requests(
         client_data.data(), client_data.size(), 0, false, 5
     ));
 
-    config.epoch = 7;
+    config.config.epoch = 7;
     config.roles[0] = role;
     run(*queue, rawstor::tests::force_config(*peer, id, 0, 0, config));
     ASSERT_EQ(
@@ -709,7 +712,7 @@ void expect_copy_write_requests(
         // connection has delivered this write. Await its acknowledgement.
         EXPECT_EQ(run(*queue, std::move(written)), block.size());
     }
-    config.epoch = 9;
+    config.config.epoch = 9;
     config.roles[0] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
     run(*queue, rawstor::tests::force_config(*peer, id, 0, 0, config));
     std::string actual(block.size(), '\0');
@@ -806,9 +809,9 @@ TEST(
     run(*queue, target.create(*queue, spec));
     auto slot = run(*queue, rawstor::Slot::create(*queue, location));
     run(*queue, slot->open({}, id, 0, 0, RawstdUUID{}));
-    rawstor::ChunkConfig config{};
-    config.epoch = 2;
-    config.nroles = 1;
+    rawstor::tests::Configuration config{};
+    config.config.epoch = 2;
+    config.roles.resize(1);
     config.roles[0] = RAWSTOR_OBJECT_MEMBER_SYNCING;
     run(*queue, rawstor::tests::force_config(*slot, id, 0, 0, config));
     char data = 'B';

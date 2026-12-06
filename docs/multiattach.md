@@ -142,7 +142,9 @@ acceptor must not forget its promises, `sync_id` and its history are how
 a copy is told stale across restarts, and `DIRTY`/`LOST` exist to outlive
 a crash.
 
-The client keeps the complete role vector in its internal `ChunkConfig`.
+The client keeps a `RawstorObjectConfig` and a
+`std::vector<RawstorObjectMemberRole>` together in its internal
+`MirrorConfiguration`, defined in `src/chunk.cpp`.
 For each SYNC_ACCEPT, it sets `RawstorObjectConfig.role` to the
 receiver's role. `Target` uses `member_index` only to select the destination.
 The wire request carries that copy's role and the common fields. An OST

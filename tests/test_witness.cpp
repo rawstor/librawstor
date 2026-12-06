@@ -1,5 +1,4 @@
 #include "backend.hpp"
-#include "chunk_config.hpp"
 #include "location.hpp"
 #include "object.hpp"
 #include "object_env.hpp"
@@ -119,20 +118,20 @@ protected:
             *queue, run(*queue, target->chunks(*queue)).front().meta(*queue)
         );
     }
-    rawstor::ChunkConfig proposed_config() {
+    rawstor::tests::Configuration proposed_config() {
         const auto records = metas();
-        rawstor::ChunkConfig config = records.front().config;
-        ++config.epoch;
-        config.nroles = static_cast<uint8_t>(records.size());
+        rawstor::tests::Configuration config = records.front().config;
+        ++config.config.epoch;
+        config.roles.resize(records.size());
         for (size_t i = 0; i < records.size(); ++i) {
             config.roles[i] = records[i].config.role;
         }
         return config;
     }
-    void set_witness_config(rawstor::ChunkConfig config) {
+    void set_witness_config(rawstor::tests::Configuration config) {
         auto slot =
             run(*queue, rawstor::Slot::create(*queue, rawstd::URI(witness)));
-        if (config.epoch == 0) {
+        if (config.config.epoch == 0) {
             run(*queue, slot->remove(id, 0));
             run(*queue, slot->create(
                             id, 0, spec, RAWSTOR_MEMBER_WITNESS,
@@ -241,7 +240,7 @@ TEST_F(WitnessTest, dirty_witness_votes_for_matching_configuration) {
 TEST_F(WitnessTest, empty_witness_abstains_and_data_quorum_reattaches) {
     create();
     seed();
-    set_witness_config(rawstor::ChunkConfig{});
+    set_witness_config(rawstor::tests::Configuration{});
     {
         HiddenLocation offline(b);
         refused();
@@ -267,9 +266,9 @@ TEST_F(WitnessTest, witness_newer_generation_vetoes_ancestor) {
     create();
     seed();
     auto config = proposed_config();
-    config.sync_id_history[0] = config.sync_id;
-    config.sync_id ^= 0x12345678;
-    ++config.epoch;
+    config.config.sync_id_history[0] = config.config.sync_id;
+    config.config.sync_id ^= 0x12345678;
+    ++config.config.epoch;
     config.roles[1] = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
     run(*queue, rawstor::tests::force_config(*queue, *target, 0, config));
     set_witness_config(config);
@@ -432,11 +431,11 @@ TEST_F(WitnessTest, rejects_witness_with_odd_number_of_data_members) {
 TEST_F(WitnessTest, readonly_open_never_rewrites_witness) {
     create();
     seed();
-    rawstor::ChunkConfig config = metas()[0].config;
+    rawstor::tests::Configuration config = metas()[0].config;
     set_witness_config(config);
     auto object = run(*queue, target->open(*queue, RAWSTOR_READONLY));
     run(*queue, object->close(true));
-    EXPECT_EQ(metas()[2].config.sync_id, config.sync_id);
+    EXPECT_EQ(metas()[2].config.sync_id, config.config.sync_id);
 }
 
 TEST_F(WitnessTest, newly_created_object_can_open_degraded_before_first_write) {
@@ -632,7 +631,7 @@ TEST_F(WitnessTest, four_data_members_require_two_matching_data_votes) {
     create_four(c.uri(), d.uri());
     seed();
     auto config = proposed_config();
-    ++config.epoch;
+    ++config.config.epoch;
     run(*queue, rawstor::tests::force_config(*queue, *target, 1, config));
     HiddenLocation offline_c(c), offline_d(d);
     refused();
@@ -889,9 +888,9 @@ TEST_F(WitnessTest, native_witness_update_preserves_register_ballots) {
     RawstorObjectBallot ballot{1, 42}, next{2, 42};
     RawstorObjectMeta meta{};
     ASSERT_TRUE(run(*queue, slot->sync_prepare(id, 0, ballot, meta)));
-    ASSERT_TRUE(
-        run(*queue, slot->sync_accept(id, 0, 2, ballot, next, config, meta))
-    );
+    ASSERT_TRUE(run(
+        *queue, slot->sync_accept(id, 0, 2, ballot, next, config.config, meta)
+    ));
     run(*queue, slot->close());
     auto metadata = metas()[2];
     EXPECT_EQ(metadata.accepted.counter, ballot.counter);
@@ -936,7 +935,7 @@ TEST_F(WitnessTest, returning_witness_rejoins_without_data_io) {
 TEST_F(WitnessTest, witness_rejoin_without_client_write_closes_cleanly) {
     create();
     seed();
-    set_witness_config(rawstor::ChunkConfig{});
+    set_witness_config(rawstor::tests::Configuration{});
     auto object = run(*queue, target->open(*queue, 0));
     bool rejoined = false;
     for (unsigned i = 0; i < 2000; ++i) {
@@ -1410,7 +1409,7 @@ TEST_F(WitnessTest, data_only_mirror_uses_the_matching_quorum) {
     }
     auto record = run(*queue, divergent->meta(id, 0)).front();
     EXPECT_EQ(record.spec.size, wrong.size);
-    EXPECT_EQ(record.config.sync_id, config.sync_id);
+    EXPECT_EQ(record.config.sync_id, config.config.sync_id);
     EXPECT_NE(metas()[0].config.sync_id, metas()[1].config.sync_id);
     run(*queue, divergent->close());
 }
@@ -1452,7 +1451,7 @@ TEST_F(WitnessTest, divergent_spec_fields_do_not_override_the_quorum) {
         EXPECT_NE(metas()[0].config.sync_id, metas()[1].config.sync_id);
         EXPECT_EQ(
             run(*queue, slot->meta(id, 0)).front().config.sync_id,
-            config.sync_id
+            config.config.sync_id
         );
         run(*queue, slot->close());
     }
@@ -1491,7 +1490,7 @@ TEST_F(WitnessTest, replacements_use_the_quorum_spec_with_a_divergent_member) {
         run(*queue, object->close(true));
         auto records = metas();
         EXPECT_EQ(records[index].spec.size, wrong.size);
-        EXPECT_EQ(records[index].config.sync_id, config.sync_id);
+        EXPECT_EQ(records[index].config.sync_id, config.config.sync_id);
         EXPECT_EQ(records[1].spec.size, spec.size);
         EXPECT_LT(
             records[index].config.epoch,
@@ -1507,7 +1506,7 @@ TEST_F(WitnessTest, spec_and_configuration_must_have_the_same_quorum) {
     create_four(c.uri(), d.uri());
     auto config = proposed_config();
     auto other = config;
-    ++other.epoch;
+    ++other.config.epoch;
     const std::vector<std::string> locations{
         a.uri(), b.uri(), c.uri(), d.uri(), w.uri()
     };
@@ -1593,7 +1592,7 @@ TEST_F(WitnessTest, repaired_spec_rejoins_through_the_probe) {
     auto records = metas();
     EXPECT_NE(records[2].config.sync_id, records[0].config.sync_id);
     EXPECT_EQ(records[2].spec.size, wrong.size);
-    EXPECT_EQ(records[2].config.sync_id, config.sync_id);
+    EXPECT_EQ(records[2].config.sync_id, config.config.sync_id);
     // The probe owns recreation while this mirror is open. Removing the
     // divergent copy lets it allocate the canonical shape without racing
     // a second creator in this test.

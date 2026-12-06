@@ -1,8 +1,6 @@
 #ifndef RAWSTOR_CHUNK_HPP
 #define RAWSTOR_CHUNK_HPP
 
-#include "chunk_config.hpp"
-
 #include <rawstor/object.h>
 #include <rawstor/target.h>
 
@@ -27,6 +25,7 @@ namespace rawstor {
 
 class RatePacer;
 class Slot;
+class MirrorConfiguration;
 
 // IN_SYNC - the member carries every acknowledged write; serves I/O.
 // LEAVING - the member is being excluded, but its exclusion is not
@@ -108,7 +107,7 @@ private:
     bool _skip_quorum;
 
     struct RegisterTransport;
-    void _adopt_locked(const ChunkConfig& v);
+    void _adopt_locked(const MirrorConfiguration& v);
     // With the transition lock held: records that the member this Chunk
     // brought back, if its resync ended without the rejoin, is excluded.
     rawstd::Task<void> _resync_release();
@@ -122,7 +121,7 @@ private:
     rawstd::DetachedTask _resync_watch();
     rawstd::Task<void> _adopt();
     rawstd::Task<void> _decide(
-        ChunkConfig& value, const std::vector<bool>& accepting,
+        MirrorConfiguration& value, const std::vector<bool>& accepting,
         std::vector<size_t>& failed
     );
 

@@ -1,7 +1,6 @@
 #ifndef RAWSTOR_TESTS_REGISTER_HPP
 #define RAWSTOR_TESTS_REGISTER_HPP
 
-#include "chunk_config.hpp"
 #include "slot.hpp"
 #include "target.hpp"
 
@@ -15,6 +14,7 @@
 #include <algorithm>
 #include <limits>
 #include <system_error>
+#include <vector>
 
 #include <cerrno>
 
@@ -27,6 +27,15 @@
 namespace rawstor {
 namespace tests {
 
+// Test input for projecting a configuration onto individual member records.
+struct Configuration {
+    RawstorObjectConfig config{};
+    std::vector<RawstorObjectMemberRole> roles;
+
+    Configuration() = default;
+    Configuration(const RawstorObjectConfig& value) : config(value) {}
+};
+
 inline RawstorObjectBallot above(const RawstorObjectMeta& meta) {
     uint64_t counter = std::max(meta.promised.counter, meta.accepted.counter);
     if (counter == std::numeric_limits<uint64_t>::max()) {
@@ -37,16 +46,17 @@ inline RawstorObjectBallot above(const RawstorObjectMeta& meta) {
 
 inline rawstd::Task<void> force_config(
     Slot& slot, const RawstdUUID& id, uint64_t offset, uint8_t member,
-    rawstor::ChunkConfig config
+    rawstor::tests::Configuration config
 ) {
     RawstorObjectMeta meta = (co_await slot.meta(id, offset)).front();
-    if (!config.nroles) {
-        config.nroles = member + 1;
+    if (config.roles.empty()) {
+        config.roles.resize(member + 1);
         config.roles[member] = meta.config.role;
     }
-    config.role = static_cast<RawstorObjectMemberRole>(config.roles[member]);
+    config.config.role = config.roles[member];
     if (!co_await slot.sync_accept(
-            id, offset, member, above(meta), RawstorObjectBallot{}, config, meta
+            id, offset, member, above(meta), RawstorObjectBallot{},
+            config.config, meta
         )) {
         RAWSTD_THROW_SYSTEM_ERROR(EAGAIN);
     }
@@ -55,16 +65,17 @@ inline rawstd::Task<void> force_config(
 // `target` addresses one chunk; `member` is a position in its meta().
 inline rawstd::Task<void> force_config(
     rawio::Queue& queue, const Target& target, size_t member,
-    rawstor::ChunkConfig config
+    rawstor::tests::Configuration config
 ) {
     RawstorObjectMeta meta = (co_await target.meta(queue)).at(member);
-    if (!config.nroles) {
-        config.nroles = static_cast<uint8_t>(member + 1);
+    if (config.roles.empty()) {
+        config.roles.resize(member + 1);
         config.roles[member] = meta.config.role;
     }
-    config.role = static_cast<RawstorObjectMemberRole>(config.roles[member]);
+    config.config.role = config.roles[member];
     if (!co_await target.sync_accept(
-            queue, member, above(meta), RawstorObjectBallot{}, config, meta
+            queue, member, above(meta), RawstorObjectBallot{}, config.config,
+            meta
         )) {
         RAWSTD_THROW_SYSTEM_ERROR(EAGAIN);
     }
@@ -77,27 +88,27 @@ inline rawstd::Task<void> force_config(
  * higher epoch without an owner.
  */
 inline void heal_configs(
-    rawstor::ChunkConfig config, size_t member, rawstor::ChunkConfig& begin,
-    rawstor::ChunkConfig& end
+    rawstor::tests::Configuration config, size_t member,
+    rawstor::tests::Configuration& begin, rawstor::tests::Configuration& end
 ) {
-    if (config.nroles <= member) {
-        config.nroles = static_cast<uint8_t>(member + 1);
+    if (config.roles.size() <= member) {
+        config.roles.resize(member + 1);
     }
     config.roles[member] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
     begin = config;
-    begin.resync_owner = 7;
+    begin.config.resync_owner = 7;
     begin.roles[member] = RAWSTOR_OBJECT_MEMBER_HEALING;
-    begin.epoch = config.epoch + 1;
+    begin.config.epoch = config.config.epoch + 1;
     end = config;
-    end.resync_owner = 0;
-    end.epoch = begin.epoch + 1;
+    end.config.resync_owner = 0;
+    end.config.epoch = begin.config.epoch + 1;
 }
 
 inline rawstd::Task<void> force_heal_end(
     rawio::Queue& queue, const Target& target, size_t member,
-    const rawstor::ChunkConfig& config
+    const rawstor::tests::Configuration& config
 ) {
-    rawstor::ChunkConfig begin, end;
+    rawstor::tests::Configuration begin, end;
     heal_configs(config, member, begin, end);
     co_await force_config(queue, target, member, begin);
     co_await force_config(queue, target, member, end);

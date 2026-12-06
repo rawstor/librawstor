@@ -1,4 +1,3 @@
-#include "chunk_config.hpp"
 #include "opts.h"
 #include "server.hpp"
 #include "session.hpp"
@@ -91,14 +90,11 @@ TEST(RegisterTest, file_member_promises_and_accepts) {
     EXPECT_EQ(reply.promised.counter, 4u);
     EXPECT_EQ(reply.promised.proposer, 1u);
 
-    rawstor::ChunkConfig config{};
+    RawstorObjectConfig config{};
     config.epoch = 9;
     config.sync_id = 0x99;
     config.resync_owner = 1;
-    config.nroles = 2;
-    config.roles[0] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
     config.role = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
-    config.roles[1] = RAWSTOR_OBJECT_MEMBER_SYNCING;
     accepted =
         run(*queue,
             target.sync_accept(*queue, 0, {4, 1}, {5, 1}, config, reply));
@@ -161,7 +157,7 @@ TEST(RegisterTest, file_member_refuses_a_ballot_beyond_its_reach) {
         return 0;
     };
     RawstorObjectMeta reply{};
-    rawstor::ChunkConfig config{};
+    RawstorObjectConfig config{};
 
     // Just beyond the reach of a member holding the decision that created it,
     // under ballot 1.
@@ -231,7 +227,7 @@ TEST(RegisterTest, ost_member_request_and_reply) {
         }
     );
 
-    rawstor::ChunkConfig config{};
+    RawstorObjectConfig config{};
     config.epoch = 3;
     config.sync_id = 0x33;
     config.sync_id_history[0] = 0x22;
@@ -337,7 +333,7 @@ TEST(RegisterTest, c_api_reports_acceptance_refusal_and_errors_in_result) {
 
     ballot = {4, 1};
     RawstorObjectBallot next{5, 1};
-    rawstor::ChunkConfig config{};
+    RawstorObjectConfig config{};
     config.epoch = 9;
     config.sync_id = 42;
     ASSERT_EQ(

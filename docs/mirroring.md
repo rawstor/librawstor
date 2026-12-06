@@ -78,7 +78,9 @@ Each backend stores, next to the chunk's data, a metadata record (an extension o
 `sync_id`, its history and `resync_owner` are the shared
 configuration fields recorded by the copy. `role` is local to that
 copy. Metadata and register requests contain `config.role`.
-The complete role vector is stored in the client's internal `ChunkConfig`.
+The client's internal `MirrorConfiguration`, defined in `src/chunk.cpp`,
+contains a `RawstorObjectConfig` and a
+`std::vector<RawstorObjectMemberRole>` for roles.
 
 A copy's `state`, kept by the copy itself (the diagram is the table of
 `sync_state_transitions` in `src/slot.cpp`):

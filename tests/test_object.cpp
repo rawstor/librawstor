@@ -1,4 +1,3 @@
-#include "chunk_config.hpp"
 // mds::Backend::create_version()/remove() (docs/mds.md, "Versions
 // (stage 2)"), exercised against a real rawstor::mdsserver::Server +
 // rawstor::ostserver::Server pair (object_env.hpp) -- the actual wire
@@ -199,7 +198,7 @@ ssize_t target_meta(
 
 ssize_t target_set_member_sync_state(
     rawio::Queue& queue, const std::string& target, uint64_t offset,
-    size_t member_index, const rawstor::ChunkConfig& sync_state
+    size_t member_index, const RawstorObjectConfig& sync_state
 ) {
     std::string selected;
     int result = resolve_chunk_target(queue, target, offset, selected);
@@ -896,7 +895,7 @@ TEST(ObjectMetaTest, set_member_sync_state_updates_only_requested_chunk) {
     spec.size = 2 * spec.chunk_size;
     ASSERT_EQ(target_create(*queue, target, spec), 0);
 
-    rawstor::ChunkConfig sync_state{};
+    RawstorObjectConfig sync_state{};
     sync_state.epoch = 5;
     sync_state.sync_id = 0x1122334455667788ull;
     EXPECT_EQ(
@@ -1409,7 +1408,7 @@ TEST(ObjectIOTest, logical_object_writes_preserve_physical_chunk_epochs) {
     auto chunks = run(*queue, target.chunks(*queue));
     ASSERT_EQ(chunks.size(), 2u);
     for (size_t i = 0; i < chunks.size(); ++i) {
-        rawstor::ChunkConfig config =
+        RawstorObjectConfig config =
             run(*queue, chunks[i].meta(*queue)).front().config;
         config.epoch = 5 + i;
         run(*queue, rawstor::tests::force_config(*queue, chunks[i], 0, config));

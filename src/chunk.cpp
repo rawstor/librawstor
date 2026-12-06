@@ -150,9 +150,8 @@ void validate_different_uris(const std::vector<rawstd::URI>& uris) {
     }
 }
 
-// A chunk's members each have a role in its configuration, one byte per
-// member (ChunkConfig::roles) and a one-byte position: at most
-// RAWSTOR_OBJECT_MAX_WIDTH of them.
+// Member positions on the wire use one byte, limiting the chunk to
+// RAWSTOR_OBJECT_MAX_WIDTH members.
 void validate_width(const std::vector<rawstd::URI>& uris) {
     if (uris.size() <= RAWSTOR_OBJECT_MAX_WIDTH) {
         return;
@@ -224,6 +223,13 @@ T run(rawio::Queue& q, rawstd::Task<T> t) {
 } // namespace
 
 namespace rawstor {
+
+// A client's complete membership plan. Each member receives its own role.
+class MirrorConfiguration final {
+public:
+    RawstorObjectConfig config{};
+    std::vector<RawstorObjectMemberRole> roles;
+};
 
 // Shared resync bookkeeping. MirrorControl's mutex guards every operation.
 class MirrorResync final {
@@ -425,9 +431,8 @@ private:
     std::atomic<bool> _dirty{false};
     std::atomic<bool> _frozen{false};
     std::vector<std::unique_ptr<rawstd::Fsm<MemberState>>> _states;
-    std::vector<ChunkConfig> _records;
     uint64_t _size = 0;
-    ChunkConfig _config{};
+    MirrorConfiguration _configuration{};
     size_t _unrecorded_stale = 0;
     // Members whose copy a vanished writer may have left different from
     // the reference copy: healed from it, in the set all along. Reads are
@@ -444,23 +449,23 @@ private:
     // this process is a change through it, one at a time under the
     // transition lock.
     const uint64_t _proposer_id;
-    rawstd::caspaxos::Proposer<ChunkConfig> _proposer;
-    void _fill_roles(ChunkConfig& config) const noexcept {
-        config.nroles = static_cast<uint8_t>(_states.size());
+    rawstd::caspaxos::Proposer<MirrorConfiguration> _proposer;
+    void _fill_roles(MirrorConfiguration& configuration) const {
+        configuration.roles.resize(_states.size());
         for (size_t i = 0; i < _states.size(); ++i) {
             switch (state(i)) {
             case MemberState::IN_SYNC:
-                config.roles[i] =
-                    _config.roles[i] == RAWSTOR_OBJECT_MEMBER_HEALING
+                configuration.roles[i] =
+                    _configuration.roles[i] == RAWSTOR_OBJECT_MEMBER_HEALING
                         ? RAWSTOR_OBJECT_MEMBER_HEALING
                         : RAWSTOR_OBJECT_MEMBER_IN_SYNC;
                 break;
             case MemberState::SYNCING:
-                config.roles[i] = RAWSTOR_OBJECT_MEMBER_SYNCING;
+                configuration.roles[i] = RAWSTOR_OBJECT_MEMBER_SYNCING;
                 break;
             case MemberState::LEAVING:
             case MemberState::STALE:
-                config.roles[i] = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
+                configuration.roles[i] = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
                 break;
             }
         }
@@ -481,7 +486,6 @@ private:
 public:
     explicit MirrorControl(const std::vector<rawstd::URI>& locations) :
         _locations(locations),
-        _records(locations.size()),
         _unhealed(locations.size(), false),
         _proposer_id(random_sync_id()),
         _proposer(_proposer_id, locations.size()) {
@@ -495,11 +499,11 @@ public:
     }
 
     std::mutex& mutex() noexcept { return _mutex; }
-    rawstd::caspaxos::Proposer<ChunkConfig>& proposer() noexcept {
+    rawstd::caspaxos::Proposer<MirrorConfiguration>& proposer() noexcept {
         return _proposer;
     }
     bool healing_locked(size_t member) const noexcept {
-        return _config.roles[member] == RAWSTOR_OBJECT_MEMBER_HEALING;
+        return _configuration.roles[member] == RAWSTOR_OBJECT_MEMBER_HEALING;
     }
     bool healing(size_t member) {
         std::lock_guard<std::mutex> guard(_mutex);
@@ -574,26 +578,24 @@ public:
     void initialize_single(const RawstorObjectMeta& meta) {
         std::lock_guard<std::mutex> lock(_mutex);
         _states[0]->reset(MemberState::IN_SYNC);
-        _records[0] = meta.config;
         _size = meta.spec.size;
-        _config = meta.config;
+        _configuration.config = meta.config;
+        _configuration.roles = {RAWSTOR_OBJECT_MEMBER_IN_SYNC};
         _valid = true;
         _proposer.observe({meta.promised.counter, meta.promised.proposer});
         _proposer.observe({meta.accepted.counter, meta.accepted.proposer});
     }
     void initialize_locked(
-        const std::vector<MemberState>& states,
-        std::vector<ChunkConfig> records, uint64_t size,
-        const ChunkConfig& config, size_t unrecorded_stale
+        const std::vector<MemberState>& states, uint64_t size,
+        const MirrorConfiguration& configuration, size_t unrecorded_stale
     ) {
         _dirty.store(false);
         _frozen.store(false);
         for (size_t i = 0; i < states.size(); ++i) {
             _states[i]->reset(states[i]);
         }
-        _records = std::move(records);
         _size = size;
-        _config = config;
+        _configuration = configuration;
         _unrecorded_stale = unrecorded_stale;
         _valid = true;
     }
@@ -647,7 +649,7 @@ public:
         }
     }
     bool needs_new_identity_locked() const noexcept {
-        if (_config.sync_id == 0 || _unrecorded_stale > 0) {
+        if (_configuration.config.sync_id == 0 || _unrecorded_stale > 0) {
             return true;
         }
         for (size_t i = 0; i < _states.size(); ++i) {
@@ -667,58 +669,68 @@ public:
     uint64_t size_locked() const noexcept { return _size; }
     uint64_t epoch() {
         std::lock_guard<std::mutex> lock(_mutex);
-        return _config.epoch;
+        return _configuration.config.epoch;
     }
-    uint64_t epoch_locked() const noexcept { return _config.epoch; }
-    ChunkConfig
+    uint64_t epoch_locked() const noexcept {
+        return _configuration.config.epoch;
+    }
+    MirrorConfiguration
     configuration_locked(bool bump = false, bool joining = false) const {
-        ChunkConfig config{};
-        _fill_roles(config);
-        config.epoch = _config.epoch;
-        config.sync_id = _config.sync_id;
+        MirrorConfiguration configuration{};
+        _fill_roles(configuration);
+        configuration.config.epoch = _configuration.config.epoch;
+        configuration.config.sync_id = _configuration.config.sync_id;
         memcpy(
-            config.sync_id_history, _config.sync_id_history,
-            sizeof(config.sync_id_history)
+            configuration.config.sync_id_history,
+            _configuration.config.sync_id_history,
+            sizeof(configuration.config.sync_id_history)
         );
         if (bump) {
-            ++config.epoch;
-            config.sync_id = random_sync_id();
-            if (_config.sync_id != 0) {
-                config.sync_id_history[0] = _config.sync_id;
+            ++configuration.config.epoch;
+            configuration.config.sync_id = random_sync_id();
+            if (_configuration.config.sync_id != 0) {
+                configuration.config.sync_id_history[0] =
+                    _configuration.config.sync_id;
                 memcpy(
-                    &config.sync_id_history[1], _config.sync_id_history,
+                    &configuration.config.sync_id_history[1],
+                    _configuration.config.sync_id_history,
                     (RAWSTOR_OBJECT_SYNC_ID_HISTORY - 1) * sizeof(uint64_t)
                 );
             }
         }
-        if (joining && _resync && _resync->member() < config.nroles) {
-            config.roles[_resync->member()] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+        if (joining && _resync &&
+            _resync->member() < configuration.roles.size()) {
+            configuration.roles[_resync->member()] =
+                RAWSTOR_OBJECT_MEMBER_IN_SYNC;
         }
         // The owner is named while a resync or a heal runs, and only then.
         // A writer that runs neither keeps the one the register names for
         // as long as a member is syncing: it must not take another writer's
         // resync for its own, nor for nobody's.
-        config.resync_owner = 0;
+        configuration.config.resync_owner = 0;
         if (!joining && _resync) {
-            config.resync_owner = resync_owner_locked();
+            configuration.config.resync_owner = resync_owner_locked();
         } else if (!joining) {
-            for (size_t i = 0; i < config.nroles; ++i) {
-                if (config.roles[i] == RAWSTOR_OBJECT_MEMBER_SYNCING ||
-                    config.roles[i] == RAWSTOR_OBJECT_MEMBER_HEALING) {
-                    config.resync_owner = _config.resync_owner;
+            for (size_t i = 0; i < configuration.roles.size(); ++i) {
+                if (configuration.roles[i] == RAWSTOR_OBJECT_MEMBER_SYNCING ||
+                    configuration.roles[i] == RAWSTOR_OBJECT_MEMBER_HEALING) {
+                    configuration.config.resync_owner =
+                        _configuration.config.resync_owner;
                     break;
                 }
             }
         }
-        return config;
+        return configuration;
     }
-    // Whether the roles in `config` are the ones the register last decided.
-    bool decided_roles_locked(const ChunkConfig& config) const noexcept {
-        return config.nroles == _config.nroles &&
-               memcmp(config.roles, _config.roles, config.nroles) == 0;
+    // Whether the roles in `configuration` are the ones the register last
+    // decided.
+    bool decided_roles_locked(
+        const MirrorConfiguration& configuration
+    ) const noexcept {
+        return configuration.roles == _configuration.roles;
     }
     void record_transition_locked(
-        const ChunkConfig& config, const std::vector<size_t>& targets,
+        const MirrorConfiguration& configuration,
         const std::vector<size_t>& leaving, bool bump
     ) {
         for (size_t member : leaving) {
@@ -727,12 +739,7 @@ public:
         if (bump) {
             _unrecorded_stale = 0;
         }
-        _config = config;
-        for (size_t member : targets) {
-            if (state(member) == MemberState::IN_SYNC) {
-                _records[member] = config;
-            }
-        }
+        _configuration = configuration;
     }
     void register_chunk_locked(const Chunk* chunk) { _chunks.insert(chunk); }
     void unregister_chunk_locked(const Chunk* chunk) noexcept {
@@ -753,7 +760,7 @@ public:
     bool can_start_resync_locked() const noexcept {
         return !_resync && _size != 0;
     }
-    ChunkConfig
+    MirrorConfiguration
     start_resync_locked(const Chunk* owner, size_t member, uint64_t copy_size) {
         assert(
             can_start_resync_locked() && state(member) == MemberState::STALE
@@ -764,24 +771,24 @@ public:
         // A change of roles moves the epoch: every writer learns of the
         // resync at its next write and duplicates its writes onto the
         // member. The sync set stays the one the in-sync members hold.
-        ChunkConfig config = configuration_locked();
-        ++config.epoch;
-        if (member < config.nroles) {
-            config.roles[member] = RAWSTOR_OBJECT_MEMBER_SYNCING;
+        MirrorConfiguration configuration = configuration_locked();
+        ++configuration.config.epoch;
+        if (member < configuration.roles.size()) {
+            configuration.roles[member] = RAWSTOR_OBJECT_MEMBER_SYNCING;
         }
-        return config;
+        return configuration;
     }
-    ChunkConfig start_heal_locked(const Chunk* owner, size_t member) {
+    MirrorConfiguration start_heal_locked(const Chunk* owner, size_t member) {
         assert(
             can_start_resync_locked() && state(member) == MemberState::IN_SYNC
         );
         _resync = std::make_unique<MirrorResync>(
             ++_resync_generation, owner, member, _size, RESYNC_CHUNK, true
         );
-        ChunkConfig config = configuration_locked();
-        ++config.epoch;
-        config.roles[member] = RAWSTOR_OBJECT_MEMBER_HEALING;
-        return config;
+        MirrorConfiguration configuration = configuration_locked();
+        ++configuration.config.epoch;
+        configuration.roles[member] = RAWSTOR_OBJECT_MEMBER_HEALING;
+        return configuration;
     }
     void finish_heal_locked() noexcept {
         assert(_resync && _resync->heal());
@@ -801,15 +808,15 @@ public:
     // use (`usable` false) is not taken for in-sync; the next transition
     // excludes it. Returns the members it turned STALE.
     std::vector<size_t> adopt_decided_locked(
-        const ChunkConfig& v, const std::vector<bool>& usable
+        const MirrorConfiguration& v, const std::vector<bool>& usable
     ) {
         std::vector<size_t> excluded;
-        if (v.nroles != _states.size()) {
-            if (v.nroles != 0) {
+        if (v.roles.size() != _states.size()) {
+            if (!v.roles.empty()) {
                 rawstd_warning(
-                    "Mirror register names %u members, this chunk has %zu: "
+                    "Mirror register names %zu members, this chunk has %zu: "
                     "its configuration is not taken over\n",
-                    static_cast<unsigned>(v.nroles), _states.size()
+                    v.roles.size(), _states.size()
                 );
             }
             return excluded;
@@ -858,7 +865,7 @@ public:
             }
         }
         adopt_locked(v);
-        if (v.resync_owner != 0 && !owns(v.resync_owner)) {
+        if (v.config.resync_owner != 0 && !owns(v.config.resync_owner)) {
             _unhealed.assign(_states.size(), false);
             _reference.store(
                 static_cast<size_t>(-1), std::memory_order_release
@@ -869,19 +876,13 @@ public:
         }
         return excluded;
     }
-    void adopt_locked(const ChunkConfig& config) {
-        _config = config;
-        for (size_t i = 0; i < _states.size(); ++i) {
-            if (state(i) == MemberState::IN_SYNC) {
-                _records[i] = config;
-            }
-        }
+    void adopt_locked(const MirrorConfiguration& configuration) {
+        _configuration = configuration;
     }
-    void announce_resync_locked(const ChunkConfig& config) {
+    void announce_resync_locked(const MirrorConfiguration& configuration) {
         size_t member = _resync->member();
         _resync->announce();
-        adopt_locked(config);
-        _records[member] = config;
+        adopt_locked(configuration);
         // Already SYNCING when a decision naming it so was taken over
         // meanwhile.
         if (!_resync->heal() && state(member) != MemberState::SYNCING) {
@@ -894,18 +895,14 @@ public:
         _resync_changed();
     }
     bool begin_sweep_locked() { return _resync->begin_sweep(_chunks); }
-    ChunkConfig begin_resync_commit_locked() {
-        _resync->begin_commit();
-        return configuration_locked(false, true);
-    }
-    void finish_resync_locked(const ChunkConfig& config, bool failed) {
+    void begin_resync_commit_locked() { _resync->begin_commit(); }
+    void finish_resync_locked(bool failed) {
         assert(_resync && _resync->committing());
         size_t member = _resync->member();
         if (failed) {
             begin_exclusion_locked(member);
         } else {
             _states[member]->set(MemberState::IN_SYNC);
-            _records[member] = config;
             if (frozen() && !_below_quorum()) {
                 rawstd_info(
                     "Mirror write quorum restored: unfreezing writes\n"
@@ -1677,7 +1674,7 @@ struct Chunk::RegisterTransport {
     std::vector<bool> failed;
     uint64_t observed_epoch = 0;
 
-    rawstd::Task<rawstd::caspaxos::Reply<ChunkConfig>>
+    rawstd::Task<rawstd::caspaxos::Reply<MirrorConfiguration>>
     prepare(size_t index, rawstd::caspaxos::Ballot ballot) {
         Member& member = chunk._members[index];
         if (!accepting[index] || !member.slot || !member.reachable) {
@@ -1698,19 +1695,21 @@ struct Chunk::RegisterTransport {
         co_return reply(ok, meta);
     }
 
-    ChunkConfig
-    recover(const ChunkConfig& latest, rawstd::caspaxos::Ballot accepted) {
-        observed_epoch = latest.epoch;
-        ChunkConfig result = latest;
-        result.nroles = static_cast<uint8_t>(chunk._members.size());
-        memset(result.roles, 0, sizeof(result.roles));
+    MirrorConfiguration recover(
+        const MirrorConfiguration& latest, rawstd::caspaxos::Ballot accepted
+    ) {
+        observed_epoch = latest.config.epoch;
+        MirrorConfiguration result = latest;
+        result.roles.assign(
+            chunk._members.size(), RAWSTOR_OBJECT_MEMBER_UNKNOWN
+        );
         bool incomplete = false;
         for (size_t i = 0; i < chunk._members.size(); ++i) {
             const auto& member = chunk._members[i];
             if (accepting[i] && member.reachable &&
                 member.meta.accepted.counter == accepted.counter &&
                 member.meta.accepted.proposer == accepted.proposer &&
-                member_has_config(member.meta, latest) &&
+                member_has_config(member.meta, latest.config) &&
                 member.meta.config.role != RAWSTOR_OBJECT_MEMBER_UNKNOWN) {
                 result.roles[i] = member.meta.config.role;
             } else {
@@ -1719,30 +1718,30 @@ struct Chunk::RegisterTransport {
             }
         }
         if (incomplete) {
-            result.resync_owner = 0;
-            for (size_t i = 0; i < result.nroles; ++i) {
+            result.config.resync_owner = 0;
+            for (size_t i = 0; i < result.roles.size(); ++i) {
                 if (result.roles[i] == RAWSTOR_OBJECT_MEMBER_SYNCING ||
                     result.roles[i] == RAWSTOR_OBJECT_MEMBER_HEALING) {
                     result.roles[i] = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
                 }
             }
-            if (result.epoch == UINT64_MAX) {
+            if (result.config.epoch == UINT64_MAX) {
                 RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
             }
-            ++result.epoch;
+            ++result.config.epoch;
         }
         return result;
     }
 
-    rawstd::Task<rawstd::caspaxos::Reply<ChunkConfig>> accept(
-        size_t index, rawstd::caspaxos::Ballot ballot, const ChunkConfig& value,
-        rawstd::caspaxos::Ballot next
+    rawstd::Task<rawstd::caspaxos::Reply<MirrorConfiguration>> accept(
+        size_t index, rawstd::caspaxos::Ballot ballot,
+        const MirrorConfiguration& value, rawstd::caspaxos::Ballot next
     ) {
         Member& member = chunk._members[index];
         // A member the value excludes keeps its record, whoever else takes
         // part.
         if (!accepting[index] ||
-            (index < value.nroles &&
+            (index < value.roles.size() &&
              value.roles[index] == RAWSTOR_OBJECT_MEMBER_EXCLUDED)) {
             RAWSTD_THROW_SYSTEM_ERROR(ENOTCONN);
         }
@@ -1753,9 +1752,8 @@ struct Chunk::RegisterTransport {
         RawstorObjectMeta meta{};
         bool ok = false;
         try {
-            auto request = static_cast<const RawstorObjectConfig&>(value);
-            request.role =
-                static_cast<RawstorObjectMemberRole>(value.roles[index]);
+            auto request = value.config;
+            request.role = value.roles[index];
             ok = co_await member.slot->sync_accept(
                 chunk._id, chunk._offset, static_cast<uint8_t>(index),
                 RawstorObjectBallot{ballot.counter, ballot.proposer},
@@ -1775,13 +1773,13 @@ struct Chunk::RegisterTransport {
     }
 
 private:
-    static rawstd::caspaxos::Reply<ChunkConfig>
+    static rawstd::caspaxos::Reply<MirrorConfiguration>
     reply(bool ok, const RawstorObjectMeta& meta) {
         return {
-            ok, rawstd::caspaxos::Acceptor<ChunkConfig>{
+            ok, rawstd::caspaxos::Acceptor<MirrorConfiguration>{
                     {meta.promised.counter, meta.promised.proposer},
                     {meta.accepted.counter, meta.accepted.proposer},
-                    meta.config
+                    MirrorConfiguration{meta.config, {}}
                 }
         };
     }
@@ -1795,7 +1793,7 @@ private:
  * freezes like any other lost quorum.
  */
 rawstd::Task<void> Chunk::_decide(
-    ChunkConfig& value, const std::vector<bool>& accepting,
+    MirrorConfiguration& value, const std::vector<bool>& accepting,
     std::vector<size_t>& failed
 ) {
     MirrorControl& c = *_control;
@@ -1804,27 +1802,27 @@ rawstd::Task<void> Chunk::_decide(
     };
     // A configuration decided by another writer is taken over, not
     // overwritten with this process' view of the chunk.
-    std::optional<ChunkConfig> foreign;
+    std::optional<MirrorConfiguration> foreign;
     try {
         auto decided = co_await c.proposer().change(
             transport,
-            [&](const ChunkConfig& current) -> std::optional<ChunkConfig> {
-                if (current.epoch > c.epoch() &&
+            [&](const MirrorConfiguration& current)
+                -> std::optional<MirrorConfiguration> {
+                if (current.config.epoch > c.epoch() &&
                     transport.observed_epoch > c.epoch()) {
                     foreign = current;
                     return std::nullopt;
                 }
                 auto proposed = value;
-                if (proposed.epoch <= current.epoch &&
-                    (proposed.nroles != current.nroles ||
-                     memcmp(proposed.roles, current.roles, current.nroles) !=
-                         0)) {
-                    if (current.epoch == UINT64_MAX) {
+                if (proposed.config.epoch <= current.config.epoch &&
+                    proposed.roles != current.roles) {
+                    if (current.config.epoch == UINT64_MAX) {
                         RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
                     }
-                    proposed.epoch = current.epoch + 1;
+                    proposed.config.epoch = current.config.epoch + 1;
                 }
-                proposed.epoch = std::max(proposed.epoch, current.epoch);
+                proposed.config.epoch =
+                    std::max(proposed.config.epoch, current.config.epoch);
                 return proposed;
             }
         );
@@ -1858,7 +1856,7 @@ rawstd::Task<void> Chunk::_decide(
  * duplicated onto, and a resync this process runs for a member the decision
  * does not name syncing ends.
  */
-void Chunk::_adopt_locked(const ChunkConfig& v) {
+void Chunk::_adopt_locked(const MirrorConfiguration& v) {
     MirrorControl& c = *_control;
     std::vector<bool> usable(_members.size());
     for (size_t i = 0; i < _members.size(); ++i) {
@@ -1869,7 +1867,7 @@ void Chunk::_adopt_locked(const ChunkConfig& v) {
     }
     MirrorResync* r = c.resync_locked();
     if (r != nullptr && r->announced() && !r->committing() &&
-        (v.resync_owner != c.resync_owner_locked() ||
+        (v.config.resync_owner != c.resync_owner_locked() ||
          (r->heal() ? !c.healing_locked(r->member())
                     : _state(r->member()) != MemberState::SYNCING))) {
         _resync_abort_locked(
@@ -1888,12 +1886,12 @@ rawstd::Task<void> Chunk::_adopt() {
         *this, std::vector<bool>(_members.size(), true),
         std::vector<bool>(_members.size(), false)
     };
-    ChunkConfig decided;
+    MirrorConfiguration decided;
     try {
         decided = co_await c.proposer().change(
-            transport, [](const ChunkConfig&) -> std::optional<ChunkConfig> {
-                return std::nullopt;
-            }
+            transport,
+            [](const MirrorConfiguration&)
+                -> std::optional<MirrorConfiguration> { return std::nullopt; }
         );
     } catch (const std::system_error& e) {
         if (e.code().value() != EHOSTUNREACH) {
@@ -1904,7 +1902,7 @@ rawstd::Task<void> Chunk::_adopt() {
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
     std::lock_guard<std::mutex> guard(c.mutex());
-    if (decided.epoch > c.epoch_locked()) {
+    if (decided.config.epoch > c.epoch_locked()) {
         _adopt_locked(decided);
     }
 }
@@ -2156,30 +2154,24 @@ void Chunk::_reconcile_sync_set() {
 
     MirrorControl& c = *_control;
     std::lock_guard<std::mutex> guard(c.mutex());
-    std::vector<ChunkConfig> records;
-    records.reserve(_members.size());
-    for (const Member& member : _members) {
-        records.push_back(member.meta.config);
-    }
-    ChunkConfig config{};
-    config.epoch = epoch;
-    config.sync_id = sync_id;
+    MirrorConfiguration configuration{};
+    configuration.config.epoch = epoch;
+    configuration.config.sync_id = sync_id;
     memcpy(
-        config.sync_id_history, sync_id_history, sizeof(config.sync_id_history)
+        configuration.config.sync_id_history, sync_id_history,
+        sizeof(configuration.config.sync_id_history)
     );
-    config.resync_owner = current ? current->resync_owner : 0;
-    config.nroles = static_cast<uint8_t>(_members.size());
+    configuration.config.resync_owner = current ? current->resync_owner : 0;
+    configuration.roles.resize(_members.size());
     for (size_t i = 0; i < state.size(); ++i) {
-        config.roles[i] =
+        configuration.roles[i] =
             state[i] == MemberState::IN_SYNC
                 ? (_members[i].meta.config.role == RAWSTOR_OBJECT_MEMBER_HEALING
                        ? RAWSTOR_OBJECT_MEMBER_HEALING
                        : RAWSTOR_OBJECT_MEMBER_IN_SYNC)
                 : RAWSTOR_OBJECT_MEMBER_EXCLUDED;
     }
-    c.initialize_locked(
-        state, std::move(records), size, config, unrecorded_stale
-    );
+    c.initialize_locked(state, size, configuration, unrecorded_stale);
     for (const Member& member : _members) {
         c.proposer().observe(
             {member.meta.promised.counter, member.meta.promised.proposer}
@@ -2345,10 +2337,10 @@ rawstd::Task<void> Chunk::_degrade(std::vector<size_t> idxs) {
  */
 rawstd::Task<void> Chunk::_record(bool bump, size_t joining, bool* joined) {
     MirrorControl& c = *_control;
-    ChunkConfig config;
+    MirrorConfiguration configuration;
     {
         std::lock_guard<std::mutex> guard(c.mutex());
-        config = c.configuration_locked(bump, joining > 0);
+        configuration = c.configuration_locked(bump, joining > 0);
     }
     if (joined != nullptr) {
         *joined = joining > 0;
@@ -2366,9 +2358,9 @@ rawstd::Task<void> Chunk::_record(bool bump, size_t joining, bool* joined) {
                     accepting[i] = true;
                 } else if (_state(i) == MemberState::LEAVING) {
                     leaving.push_back(i);
-                    config.roles[i] = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
+                    configuration.roles[i] = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
                 } else if (_state(i) == MemberState::STALE) {
-                    config.roles[i] = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
+                    configuration.roles[i] = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
                 }
             }
             if (joining &&
@@ -2395,7 +2387,7 @@ rawstd::Task<void> Chunk::_record(bool bump, size_t joining, bool* joined) {
         std::vector<size_t> failed;
         bool already = false;
         try {
-            co_await _decide(config, accepting, failed);
+            co_await _decide(configuration, accepting, failed);
         } catch (const std::system_error& e) {
             if (e.code().value() != ESTALE) {
                 throw;
@@ -2404,8 +2396,8 @@ rawstd::Task<void> Chunk::_record(bool bump, size_t joining, bool* joined) {
             // taken over: the change is made on top of it, unless it is
             // there already.
             std::lock_guard<std::mutex> guard(c.mutex());
-            config = c.configuration_locked(bump, joining > 0);
-            if (bump && joining == 0 && c.decided_roles_locked(config)) {
+            configuration = c.configuration_locked(bump, joining > 0);
+            if (bump && joining == 0 && c.decided_roles_locked(configuration)) {
                 already = true;
             } else {
                 continue;
@@ -2435,7 +2427,7 @@ rawstd::Task<void> Chunk::_record(bool bump, size_t joining, bool* joined) {
                     // flight. Record its exclusion before acknowledging.
                     joining = 0;
                 } else {
-                    c.record_transition_locked(config, targets, leaving, bump);
+                    c.record_transition_locked(configuration, leaving, bump);
                     c.complete_dirty_barrier_locked();
                     if (!joining || joiner_votes) {
                         co_return;
@@ -2448,13 +2440,14 @@ rawstd::Task<void> Chunk::_record(bool bump, size_t joining, bool* joined) {
                 _members[i].reachable = false;
             }
         }
-        ++config.epoch;
+        ++configuration.config.epoch;
         memmove(
-            &config.sync_id_history[1], config.sync_id_history,
+            &configuration.config.sync_id_history[1],
+            configuration.config.sync_id_history,
             (RAWSTOR_OBJECT_SYNC_ID_HISTORY - 1) * sizeof(uint64_t)
         );
-        config.sync_id_history[0] = config.sync_id;
-        config.sync_id = random_sync_id();
+        configuration.config.sync_id_history[0] = configuration.config.sync_id;
+        configuration.config.sync_id = random_sync_id();
         bump = true;
     }
 
@@ -2468,7 +2461,8 @@ rawstd::Task<void> Chunk::_record(bool bump, size_t joining, bool* joined) {
     };
     bool taken = false;
     try {
-        taken = (co_await transport.accept(joiner, *decided, config, {})).ok;
+        taken =
+            (co_await transport.accept(joiner, *decided, configuration, {})).ok;
     } catch (const std::system_error&) {
     }
     if (!taken && joined != nullptr) {
@@ -2886,9 +2880,10 @@ rawstd::DetachedTask Chunk::_resync_maybe_start(bool heal) {
                 }
                 return _members.size();
             }
-            const auto config = c.configuration_locked();
+            const auto configuration = c.configuration_locked();
             if (_in_sync_count() == 0 ||
-                (config.resync_owner != 0 && !c.owns(config.resync_owner))) {
+                (configuration.config.resync_owner != 0 &&
+                 !c.owns(configuration.config.resync_owner))) {
                 return _members.size();
             }
             for (size_t i = 0; i < _members.size(); ++i) {
@@ -2908,7 +2903,7 @@ rawstd::DetachedTask Chunk::_resync_maybe_start(bool heal) {
         // barrier, typically).
         size_t idx = _members.size();
         uint64_t generation = 0;
-        ChunkConfig m{};
+        MirrorConfiguration m{};
         {
             std::lock_guard<std::mutex> lock(c.mutex());
             if (!c.can_start_resync_locked()) {
@@ -3459,13 +3454,12 @@ rawstd::Task<void> Chunk::_resync_finish(uint64_t generation) {
     // duplicate fails waits for the commit below, then degrades the member.
     // The decision brought the member back in the same step; its LOST mark
     // went with it.
-    ChunkConfig m{};
     {
         std::lock_guard<std::mutex> lock(c.mutex());
         gone = gone_locked();
         if (!gone) {
             if (ok) {
-                m = c.begin_resync_commit_locked();
+                c.begin_resync_commit_locked();
             } else {
                 _resync_abort_locked(generation, "sync set update failed");
             }
@@ -3494,7 +3488,7 @@ rawstd::Task<void> Chunk::_resync_finish(uint64_t generation) {
             );
             _members[idx].reachable = false;
         }
-        c.finish_resync_locked(m, error != 0);
+        c.finish_resync_locked(error != 0);
         _resync_attached = 0;
         if (!error) {
             _owned_syncing = static_cast<size_t>(-1);
@@ -3658,23 +3652,24 @@ rawstd::Task<void> Chunk::_exclude_syncing(size_t idx, bool own) {
         *this, accepting, std::vector<bool>(_members.size(), false)
     };
     const size_t n = _members.size();
-    ChunkConfig decided = co_await c.proposer().change(
+    MirrorConfiguration decided = co_await c.proposer().change(
         transport,
-        [&](const ChunkConfig& current) -> std::optional<ChunkConfig> {
-            if (current.nroles != n ||
+        [&](const MirrorConfiguration& current)
+            -> std::optional<MirrorConfiguration> {
+            if (current.roles.size() != n ||
                 current.roles[idx] != RAWSTOR_OBJECT_MEMBER_SYNCING ||
-                (own && !c.owns(current.resync_owner))) {
+                (own && !c.owns(current.config.resync_owner))) {
                 return std::nullopt;
             }
-            ChunkConfig next = current;
-            ++next.epoch;
+            MirrorConfiguration next = current;
+            ++next.config.epoch;
             next.roles[idx] = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
-            next.resync_owner = 0;
+            next.config.resync_owner = 0;
             return next;
         }
     );
     std::lock_guard<std::mutex> guard(c.mutex());
-    if (decided.epoch > c.epoch_locked()) {
+    if (decided.config.epoch > c.epoch_locked()) {
         _adopt_locked(decided);
     }
 }

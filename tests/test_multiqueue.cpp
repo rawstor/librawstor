@@ -1,4 +1,3 @@
-#include "chunk_config.hpp"
 #include "opts.h"
 #include "rawio_sync.hpp"
 
@@ -94,7 +93,7 @@ target_meta(Queue& queue, const std::string& target, RawstorObjectMeta* meta) {
 
 // `target` names exactly one member, so that member is index 0.
 ssize_t target_set_config(
-    Queue& queue, const std::string& target, rawstor::ChunkConfig config
+    Queue& queue, const std::string& target, RawstorObjectConfig config
 ) {
     static uint64_t counter = 1000;
     RawstorObjectBallot ballot{++counter, 7};
@@ -104,11 +103,7 @@ ssize_t target_set_config(
     if (result < 0) {
         return result;
     }
-    if (!config.nroles) {
-        config.nroles = 1;
-        config.roles[0] = meta.config.role;
-    }
-    config.role = static_cast<RawstorObjectMemberRole>(config.roles[0]);
+    config.role = meta.config.role;
     ssize_t res = rawstor::tests::sync_run(queue, [&](auto cb, void* data) {
         return rawstor_target_sync_accept(
             queue, target.c_str(), 0, &ballot, &next, &config, &meta, cb, data
@@ -490,13 +485,13 @@ void resync_while_queues_write(const char* object_id) {
         ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
 
         // Member 1 is one sync set behind member 0, holding other data.
-        rawstor::ChunkConfig fresh{};
+        RawstorObjectConfig fresh{};
         fresh.epoch = 2;
         fresh.sync_id = 0x1111111111111111ull;
         fresh.sync_id_history[0] = 0x2222222222222222ull;
         ASSERT_EQ(target_set_config(queue, members.target(0), fresh), 0);
         ASSERT_EQ(target_set_config(queue, members.target(2), fresh), 0);
-        rawstor::ChunkConfig stale{};
+        RawstorObjectConfig stale{};
         stale.epoch = 1;
         stale.sync_id = 0x2222222222222222ull;
         ASSERT_EQ(target_set_config(queue, members.target(1), stale), 0);
