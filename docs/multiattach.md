@@ -144,7 +144,7 @@ a crash.
 
 The client keeps a `RawstorObjectConfig` and a
 `std::vector<RawstorObjectMemberRole>` together in its internal
-`MirrorConfiguration`, defined in `src/chunk.cpp`.
+`MirrorConfig`, defined in `src/chunk.cpp`.
 For each SYNC_ACCEPT, it sets `RawstorObjectConfig.role` to the
 receiver's role. `Target` uses `member_index` only to select the destination.
 The wire request carries that copy's role and the common fields. An OST
