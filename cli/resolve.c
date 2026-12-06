@@ -244,15 +244,13 @@ static int resolve_chunk(
     /* The winners in-sync, every other mirror excluded until its resync. */
     struct RawstorObjectConfig new_config;
     memset(&new_config, 0, sizeof(new_config));
+    if (max_epoch >= UINT64_MAX - 1) {
+        return rawstd_exitcode_for_errno(EOVERFLOW);
+    }
     new_config.epoch = max_epoch + 1;
     new_config.sync_id = random_sync_id();
     memcpy(new_config.sync_id_history, history, sizeof(history));
-    new_config.nroles = (uint8_t)result;
-    for (ssize_t i = 0; i < result; i++) {
-        new_config.roles[i] = is_winner(winners, num_winners, (size_t)i)
-                                  ? RAWSTOR_OBJECT_MEMBER_IN_SYNC
-                                  : RAWSTOR_OBJECT_MEMBER_EXCLUDED;
-    }
+    new_config.role = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
 
     /* The operator is the register's only proposer for this one decision:
      * its ballot is above every one any mirror reported. Every reachable
@@ -297,7 +295,9 @@ static int resolve_chunk(
             metas[i].state == RAWSTOR_OBJECT_SYNC_STATE_UNREACHABLE) {
             continue;
         }
-        res = accept_config(target, (size_t)i, &ballot, &new_config);
+        struct RawstorObjectConfig excluded = new_config;
+        excluded.role = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
+        res = accept_config(target, (size_t)i, &ballot, &excluded);
         if (res < 0) {
             fprintf(
                 stderr, "Cannot exclude member before resolve: %s\n",
@@ -307,22 +307,16 @@ static int resolve_chunk(
         }
     }
 
-    /* Every winner gets the exact same new identity, written one at a
-     * time (a request only ever points at a single member) -- as many as
-     * already succeeded stay written even if a later one fails, the same
-     * "partial failure leaves as many copies updated as possible" spirit
-     * as the rest of this codebase's own fan-outs. The winners are
-     * declared consistent by hand: a LOST one is cleared. A copy leaves
-     * LOST when a heal of the in-sync copies ends (docs/multiattach.md,
-     * "Clearing LOST"), so the new identity comes in two decisions: the
-     * same roles with this operator as the owner of a heal, then the new
-     * sync set without one. */
+    /* The operator declares the winners consistent. Each accepts HEALING
+     * first, then IN_SYNC at a higher epoch, clearing its own LOST mark. */
     struct RawstorObjectConfig heal_config = new_config;
     heal_config.sync_id = metas[winners[0]].config.sync_id;
     if (heal_config.sync_id == new_config.sync_id) {
         heal_config.sync_id = 0;
     }
     heal_config.resync_owner = ballot.proposer;
+    heal_config.role = RAWSTOR_OBJECT_MEMBER_HEALING;
+    new_config.epoch++;
     struct RawstorObjectBallot final_ballot = ballot;
     final_ballot.counter++;
     for (size_t i = 0; i < num_winners; i++) {

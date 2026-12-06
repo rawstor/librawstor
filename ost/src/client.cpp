@@ -1520,8 +1520,7 @@ rawstd::DetachedTask Client::_sync(
     const RawstorObjectBallot next = payload.next;
     RawstorObjectConfig config{};
 
-    // The server's one copy is addressed locally at index 0; the request's
-    // member_index selects its role in the client's configuration.
+    // The request addresses the server's one local copy and carries its role.
     int result = 0;
     RawstorObjectMeta meta{};
     bool accepted = false;
@@ -1546,8 +1545,8 @@ rawstd::DetachedTask Client::_sync(
                     );
                 } else {
                     accepted = co_await slot->sync_accept(
-                        uuid, payload.chunk_offset, payload.member_index,
-                        ballot, next, config, meta
+                        uuid, payload.chunk_offset, 0, ballot, next, config,
+                        meta
                     );
                 }
             } catch (...) {

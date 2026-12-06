@@ -41,6 +41,7 @@ const RawstorFrameMetaPayload clean_meta_1mb = {
     .chunk_shift = 0,
     .width = 1,
     .member_role = RAWSTOR_MEMBER_DATA,
+
     .writers = 0,
     .config =
         {
@@ -48,8 +49,8 @@ const RawstorFrameMetaPayload clean_meta_1mb = {
             .sync_id = 0,
             .sync_id_history = {},
             .resync_owner = 0,
-            .nroles = 0,
-            .roles = {},
+            .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
+            .reserved = {},
         },
     .promised = {},
     .accepted = {},

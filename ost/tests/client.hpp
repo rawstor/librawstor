@@ -80,7 +80,8 @@ public:
     uint16_t send_read(uint64_t offset, uint32_t size);
     uint16_t send_discard(uint64_t offset, uint32_t size);
     uint16_t send_write_zeroes(
-        uint64_t offset, uint32_t size, bool unmap, bool sync, uint8_t flags = 0
+        uint64_t offset, uint32_t size, bool unmap, bool sync,
+        uint8_t flags = 0, uint64_t epoch = 0
     );
     uint16_t send_list(
         const RawstdUUID& token, uint32_t limit, const std::string& held_by = {}

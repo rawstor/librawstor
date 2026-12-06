@@ -310,8 +310,7 @@ typedef struct {
     PyObject_HEAD unsigned long long epoch;
     unsigned long long sync_id;
     unsigned long long sync_id_history[RAWSTOR_OBJECT_SYNC_ID_HISTORY];
-    unsigned char nroles;
-    unsigned char roles[RAWSTOR_OBJECT_MAX_WIDTH];
+    unsigned char role;
 } PyObjectConfig;
 
 static void PyObjectConfig_dealloc(PyObjectConfig* self) {
@@ -332,7 +331,7 @@ static PyObject* PyObjectConfig_new(
         for (int i = 0; i < RAWSTOR_OBJECT_SYNC_ID_HISTORY; i++) {
             self->sync_id_history[i] = 0;
         }
-        self->nroles = 0;
+        self->role = RAWSTOR_OBJECT_MEMBER_UNKNOWN;
     }
     return (PyObject*)self;
 }
@@ -369,34 +368,17 @@ static int parse_sync_id_history(PyObject* value, unsigned long long* out) {
     return 0;
 }
 
-// Shared by _init and the roles setter: `value` must be a sequence of at
-// most RAWSTOR_OBJECT_MAX_WIDTH RAWSTOR_OBJECT_MEMBER_* integers.
-static int
-parse_roles(PyObject* value, unsigned char* out, unsigned char* nroles) {
-    Py_ssize_t n = PySequence_Size(value);
-    if (n < 0) {
+static int parse_role(PyObject* value, unsigned char* out) {
+    long role = PyLong_AsLong(value);
+    if (PyErr_Occurred()) {
         return -1;
     }
-    if (n > RAWSTOR_OBJECT_MAX_WIDTH) {
-        PyErr_Format(
-            PyExc_ValueError, "roles must have at most %d elements",
-            RAWSTOR_OBJECT_MAX_WIDTH
-        );
+    if (role < RAWSTOR_OBJECT_MEMBER_UNKNOWN ||
+        role > RAWSTOR_OBJECT_MEMBER_HEALING) {
+        PyErr_SetString(PyExc_ValueError, "Invalid role");
         return -1;
     }
-    for (Py_ssize_t i = 0; i < n; i++) {
-        PyObject* item = PySequence_GetItem(value, i);
-        if (item == NULL) {
-            return -1;
-        }
-        long v = PyLong_AsLong(item);
-        Py_DECREF(item);
-        if (PyErr_Occurred()) {
-            return -1;
-        }
-        out[i] = (unsigned char)v;
-    }
-    *nroles = (unsigned char)n;
+    *out = (unsigned char)role;
     return 0;
 }
 
@@ -405,23 +387,20 @@ PyObjectConfig_init(PyObjectConfig* self, PyObject* args, PyObject* kwargs) {
     unsigned long long epoch = 0;
     unsigned long long sync_id = 0;
     PyObject* sync_id_history_obj = NULL;
-    PyObject* roles_obj = NULL;
+    PyObject* role_obj = NULL;
     static char* kwlist[] = {
-        "epoch", "sync_id", "sync_id_history", "roles", NULL
+        "epoch", "sync_id", "sync_id_history", "role", NULL
     };
     if (!PyArg_ParseTupleAndKeywords(
             args, kwargs, "|KKOO", kwlist, &epoch, &sync_id,
-            &sync_id_history_obj, &roles_obj
+            &sync_id_history_obj, &role_obj
         )) {
         return -1;
     }
 
-    unsigned char roles[RAWSTOR_OBJECT_MAX_WIDTH] = {0};
-    unsigned char nroles = 0;
-    if (roles_obj != NULL) {
-        if (parse_roles(roles_obj, roles, &nroles) < 0) {
-            return -1;
-        }
+    unsigned char role = RAWSTOR_OBJECT_MEMBER_UNKNOWN;
+    if (role_obj != NULL && parse_role(role_obj, &role) < 0) {
+        return -1;
     }
 
     unsigned long long history[RAWSTOR_OBJECT_SYNC_ID_HISTORY] = {0};
@@ -436,15 +415,14 @@ PyObjectConfig_init(PyObjectConfig* self, PyObject* args, PyObject* kwargs) {
     for (int i = 0; i < RAWSTOR_OBJECT_SYNC_ID_HISTORY; i++) {
         self->sync_id_history[i] = history[i];
     }
-    memcpy(self->roles, roles, sizeof(self->roles));
-    self->nroles = nroles;
+    self->role = role;
     return 0;
 }
 
 static PyObject* PyObjectConfig_repr(PyObjectConfig* self) {
     return PyUnicode_FromFormat(
-        "ObjectConfig(epoch=%llu, sync_id=%llu, nroles=%d)", self->epoch,
-        self->sync_id, (int)self->nroles
+        "ObjectConfig(epoch=%llu, sync_id=%llu, role=%d)", self->epoch,
+        self->sync_id, (int)self->role
     );
 }
 
@@ -525,42 +503,19 @@ static int PyObjectConfig_set_sync_id_history(
     return 0;
 }
 
-static PyObject* roles_tuple(const unsigned char* roles, unsigned char nroles) {
-    PyObject* tuple = PyTuple_New(nroles);
-    if (tuple == NULL) {
-        return NULL;
-    }
-    for (int i = 0; i < nroles; i++) {
-        PyObject* v = PyLong_FromLong(roles[i]);
-        if (v == NULL) {
-            Py_DECREF(tuple);
-            return NULL;
-        }
-        PyTuple_SetItem(tuple, i, v); /* steals ref */
-    }
-    return tuple;
-}
-
 static PyObject*
-PyObjectConfig_get_roles(PyObjectConfig* self, void* Py_UNUSED(closure)) {
-    return roles_tuple(self->roles, self->nroles);
+PyObjectConfig_get_role(PyObjectConfig* self, void* Py_UNUSED(closure)) {
+    return PyLong_FromLong(self->role);
 }
 
-static int PyObjectConfig_set_roles(
+static int PyObjectConfig_set_role(
     PyObjectConfig* self, PyObject* value, void* Py_UNUSED(closure)
 ) {
     if (value == NULL) {
-        PyErr_SetString(PyExc_TypeError, "Cannot delete roles attribute");
+        PyErr_SetString(PyExc_TypeError, "Cannot delete role attribute");
         return -1;
     }
-    unsigned char roles[RAWSTOR_OBJECT_MAX_WIDTH] = {0};
-    unsigned char nroles = 0;
-    if (parse_roles(value, roles, &nroles) < 0) {
-        return -1;
-    }
-    memcpy(self->roles, roles, sizeof(self->roles));
-    self->nroles = nroles;
-    return 0;
+    return parse_role(value, &self->role);
 }
 
 static PyGetSetDef PyObjectConfig_getset[] = {
@@ -570,8 +525,8 @@ static PyGetSetDef PyObjectConfig_getset[] = {
      (setter)PyObjectConfig_set_sync_id, NULL, NULL},
     {"sync_id_history", (getter)PyObjectConfig_get_sync_id_history,
      (setter)PyObjectConfig_set_sync_id_history, NULL, NULL},
-    {"roles", (getter)PyObjectConfig_get_roles,
-     (setter)PyObjectConfig_set_roles, NULL, NULL},
+    {"role", (getter)PyObjectConfig_get_role, (setter)PyObjectConfig_set_role,
+     NULL, NULL},
     {NULL, NULL, NULL, NULL, NULL}
 };
 
@@ -1153,8 +1108,7 @@ PyObject* py_rawstor_object_spec(PyObject* Py_UNUSED(self), PyObject* args) {
 // caller has to handle None from a list somewhere anyway.
 // `index`: the mirror's position among the chunk's members, which is its
 // position in the configuration's roles.
-static PyObject*
-build_mirror_meta(const struct RawstorObjectMeta* meta, ssize_t index) {
+static PyObject* build_mirror_meta(const struct RawstorObjectMeta* meta) {
     if (meta->state == RAWSTOR_OBJECT_SYNC_STATE_UNREACHABLE) {
         Py_RETURN_NONE;
     }
@@ -1171,9 +1125,7 @@ build_mirror_meta(const struct RawstorObjectMeta* meta, ssize_t index) {
     py_meta->failure_domain = meta->spec.failure_domain;
     py_meta->member_role = (int)meta->member_role;
     py_meta->state = (int)meta->state;
-    py_meta->role = index < (ssize_t)meta->config.nroles
-                        ? meta->config.roles[index]
-                        : RAWSTOR_OBJECT_MEMBER_UNKNOWN;
+    py_meta->role = meta->config.role;
     py_meta->writers = meta->writers;
     py_meta->epoch = meta->config.epoch;
     py_meta->sync_id = meta->config.sync_id;
@@ -1241,7 +1193,7 @@ PyObject* py_rawstor_object_meta(PyObject* Py_UNUSED(self), PyObject* args) {
         return NULL;
     }
     for (size_t i = 0; i < count; i++) {
-        PyObject* item = build_mirror_meta(&metas[i], (ssize_t)i);
+        PyObject* item = build_mirror_meta(&metas[i]);
         if (item == NULL) {
             Py_DECREF(list);
             PyMem_Free(metas);
@@ -1284,8 +1236,7 @@ py_rawstor_object_sync_accept(PyObject* Py_UNUSED(self), PyObject* args) {
     for (int i = 0; i < RAWSTOR_OBJECT_SYNC_ID_HISTORY; i++) {
         config.sync_id_history[i] = py_config->sync_id_history[i];
     }
-    config.nroles = py_config->nroles;
-    memcpy(config.roles, py_config->roles, py_config->nroles);
+    config.role = (enum RawstorObjectMemberRole)py_config->role;
 
     struct RawstorObjectBallot ballot = {counter, proposer};
     struct RawstorObjectBallot next = {next_counter, next_proposer};

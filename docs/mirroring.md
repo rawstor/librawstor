@@ -18,7 +18,7 @@ numbers its stages separately.
 | Degrade & continue (F1), write freeze below quorum | 2 | ✅ | `src/chunk.cpp` |
 | Read failover and read-repair (F2) | 2 | ✅ | `src/chunk.cpp` |
 | Copies keep their own `DIRTY`/`CLEAN`/`LOST`; clean close with `LEAVE`; `rawstor_object_abandon()` | 2 | ✅ | `src/slot.cpp`, `src/blk_backend.cpp`, `src/chunk.cpp` |
-| Every member's role in each record; syncing is a role, not a state | 2 | ✅ | `src/chunk.cpp` |
+| Each copy persists its own `role`; clients reconstruct membership from local records | 2 | ✅ | `src/slot.cpp`, `src/blk_backend.cpp`, `Chunk::RegisterTransport::recover()` |
 | A `rawstor-ost` data session opens one copy through a Slot | 2 | ✅ | `ost/src/client.cpp` |
 | Online resync with in-memory bitmap, region locks, zero-region `write_zeroes` | 3 | ✅ | `src/chunk.cpp` (`RESYNC_CHUNK`) |
 | Reconnect probe and automatic rejoin of STALE mirrors | 3 | ✅ | `src/chunk.cpp` (`_probe_watch()`) |
@@ -29,13 +29,13 @@ numbers its stages separately.
 | Force-open below quorum, read-only (`RAWSTOR_FORCE \| RAWSTOR_READONLY`; `--force` in `rawstor object export` and `rawstor version export`, `--force` with `--readonly` in the vhost and vduse backends) | 2 | ✅ | `src/chunk.cpp` |
 | Force-open below quorum for writing (CLI / opts) | — | ❌ | — |
 | Heal of copies a vanished writer may have left different (F5) | 3 | ✅ | `src/chunk.cpp` (`_heal_maybe_start()`) |
-| Heal of a copy a vanished writer left `LOST` while other writers go on: exclusion and resync, one copy at a time | 3 | ✅ | `src/chunk.cpp` (`_lost_watch()`) |
+| Heal of a copy a vanished writer left `LOST` while other writers go on: `HEALING` and protected copy, one copy at a time | 3 | ✅ | `src/chunk.cpp` (`_lost_watch()`) |
 | Persistent write-intent bitmap (resumable resync, cheaper heal) | 4 | ❌ | — |
 | OST start identity in `META`: the heal never takes an OST-restarted copy as its reference ([known limitation](#known-limitation-the-degrade-barrier-window)) | 4 | ❌ | — |
 | Metadata-only witness on MDS, OST or local backend | 4 | ✅ | [Witness](mds.md#witness), `src/chunk.cpp` |
 | Stored checksums / scrub | 4 | ❌ | — |
 | Fastest-mirror read selection | 4 | ❌ | — |
-| Member role `HEALING`: a copy that stays in the set while it is healed | 5 | ❌ | [Planned](#planned-the-healing-role) |
+| Member role `HEALING`: a copy that stays in the set while it is healed | 5 | ✅ | [HEALING role](#the-healing-role) |
 | Resync and heal pacing: a byte rate for the copy, one limiter for the process | 6 | ✅ | `src/rate_pacer.hpp`, `src/chunk.cpp` (`_resync_run()`), [Resync rate](#resync-rate) |
 | Adaptive pacing: the rate follows the foreground I/O between a floor and a ceiling | 7 | ❌ | [Planned](#planned-a-resync-rate-that-follows-the-foreground-io) |
 
@@ -43,7 +43,7 @@ numbers its stages separately.
 
 A comma-separated target list (see [Concepts](concepts.md)) makes the client keep N identical copies of a chunk on different backends -- each copy is a **slot**, addressed by one URI in the list. A plain (non-`mds://`) target is the degenerate single-chunk case: the whole object it addresses **is** that one chunk, so everything below applies to it directly; an `mds://` object's own chunks (`docs/mds.md`) each get this same treatment independently, possibly with different widths. This document defines the failure model for N-way mirroring: what can fail, how the client reacts, and how byte-for-byte identity of the copies is restored afterwards. Erasure coding is out of scope.
 
-Status: stages 1-3 are implemented (per-copy metadata, quorum open, degrade & continue, read failover/repair, clean close, online resync with automatic rejoin through a periodic reconnect probe) for all backends, including `lvm://`/`zfs://` (native ZFS user properties / LVM tags — see below). Not yet implemented: a persistent write-intent bitmap (a crashed resync restarts from scratch and an unclean shutdown costs a full heal), an OST start identity so the heal can tell an OST restart from a client crash (until then it may overwrite the one copy that kept acknowledged writes, see *Known limitation*), stored checksums/scrub. Witness members and their degraded-open voting rules are implemented; several writer processes coordinate through the configuration register ([Multi-attach](multiattach.md)).
+Status: stages 1-3, 5 and 6 are implemented (per-copy metadata, quorum open, degrade & continue, read failover/repair, clean close, online resync with automatic rejoin through a periodic reconnect probe) for all backends, including `lvm://`/`zfs://` (native ZFS user properties / LVM tags — see below). Not yet implemented: a persistent write-intent bitmap (a crashed resync restarts from scratch and an unclean shutdown costs a full heal), an OST start identity so the heal can tell an OST restart from a client crash (until then it may overwrite the one copy that kept acknowledged writes, see *Known limitation*), stored checksums/scrub. Witness members and their degraded-open voting rules are implemented; several writer processes coordinate through the configuration register ([Multi-attach](multiattach.md)).
 
 Error codes: open without quorum (including the case where every mirror is unreachable, F3) fails with `-ENOTCONN`; split brain (or no trusted member) fails with `-ENOTRECOVERABLE`; a write that loses its write quorum, or every member, on an already-open chunk fails with `-EIO`.
 
@@ -70,12 +70,17 @@ Each backend stores, next to the chunk's data, a metadata record (an extension o
 | `epoch` | uint64 | Monotonic counter; bumped on every change of mirror-set health/membership |
 | `sync_id` | uint64 | Random id of the current sync set; regenerated only when the set's membership changes (see *When `sync_id` changes*) |
 | `sync_id_history[4]` | uint64[] | Previous `sync_id`s (ancestry), DRBD-generation-UUID style |
-| `roles` | uint8[] | Every member's role in the chunk's configuration, in member order: in-sync \| syncing \| excluded (*States and roles*) |
+| `role` | RawstorObjectMemberRole | This copy's role at its recorded epoch, in-sync \| syncing \| healing \| excluded \| unknown |
+| `resync_owner` | uint64 | Writer and run owning the resync or heal, zero when idle |
+| `promised`, `accepted` | ballot | Durable promises and accepted configuration ballot |
 
 `STALE` is not stored — it is derived by comparing copies. The epoch,
-`sync_id` and its history and the roles are the chunk's configuration as
-a writer last set it on the copy (`RawstorObjectConfig`); `state` is the
-copy's own.
+`sync_id`, its history and `resync_owner` are the shared
+configuration fields recorded by the copy. `role` is local to that
+copy. Metadata and register requests contain `config.role`.
+The client's internal `MirrorConfig`, defined in `src/chunk.cpp`,
+contains a `RawstorObjectConfig` and a
+`std::vector<RawstorObjectMemberRole>` for roles.
 
 A copy's `state`, kept by the copy itself (the diagram is the table of
 `sync_state_transitions` in `src/slot.cpp`):
@@ -91,16 +96,16 @@ stateDiagram-v2
     LOST --> DIRTY : cleared while a session is open for writing
 ```
 
-Its place in the sync set, as the writer sees it (the writer's in-memory
-member state, `rawstd::Fsm<MemberState>` in `src/chunk.cpp`, whose
-table is exactly the transitions below; `STALE` and `LEAVING` are never
-stored, the stored role of both is excluded):
+The writer keeps per-member state in `rawstd::Fsm<MemberState>` in
+`src/chunk.cpp`, using the transitions below. Proposals represent `STALE`
+and `LEAVING` members as excluded. An unreachable member retains its
+preceding record until it returns.
 
 ```mermaid
 stateDiagram-v2
     direction TB
-    [*] --> IN_SYNC : open: reachable, on the set's sync_id
-    [*] --> STALE : open: unreachable or on an ancestor sync_id
+    [*] --> IN_SYNC : open: reachable, matching configuration and in-sync role
+    [*] --> STALE : open: unreachable, older epoch or ancestor sync_id
     IN_SYNC --> LEAVING : write/session failure (F1, F6): serves no I/O, exclusion not yet recorded
     LEAVING --> LEAVING : another failure while the exclusion is being recorded
     LEAVING --> STALE : exclusion recorded on the survivors
@@ -125,30 +130,30 @@ A copy's record says two independent things about it:
 | | `state` | role |
 |---|---|---|
 | About | The copy's own data, as its writers left it | The writer's decision about the copy |
-| Values | `CLEAN`, `DIRTY`, `LOST` | in-sync, syncing, excluded (unknown: none recorded) |
+| Values | `CLEAN`, `DIRTY`, `LOST` | in-sync, syncing, healing, excluded (unknown: none recorded) |
 | Written by | The copy itself, from the sessions it serves | The writer, through the register |
-| Where | This copy's record only | Every member's record: `roles`, one per member |
+| Where | This copy's record only | This copy's `role`; full vector in client proposals |
 
 They cannot be one field because they are written by different parties at
 different places. A copy is excluded precisely when it cannot be reached,
-so its exclusion is recorded on the others and its own `state` stays as it
-was. `LOST` is set by the copy when a session drops, which the writer may
+so the reachable members advance to an epoch that excludes it. Its
+record keeps the preceding epoch and role until it can be reached again.
+`LOST` is set by the copy when a session drops, which the writer may
 never learn of. Any pairing occurs:
 
-| | in-sync | syncing | excluded |
-|---|---|---|---|
-| `CLEAN` | closed cleanly | resync onto an idle copy | went offline while idle |
-| `DIRTY` | open, being written | resync with writes duplicated onto it | failed mid-write |
-| `LOST` | a writer vanished: copies may differ in its unacknowledged writes | resync onto a copy a writer left `LOST` | a writer vanished, then the copy was excluded |
+| | in-sync | syncing | healing | excluded |
+|---|---|---|---|---|
+| `CLEAN` | closed cleanly | resync onto an idle copy | repair of an idle copy | went offline while idle |
+| `DIRTY` | open, being written | resync with writes duplicated onto it | repair while receiving every client write | failed mid-write |
+| `LOST` | a writer vanished: copies may differ in its unacknowledged writes | resync onto a copy a writer left `LOST` | repair has not completed yet | a writer vanished, then the copy was excluded |
 
-The roles are in the order the writer lists the chunk's members (a plain
-target's URIs, an `mds://` chunk's placement), so a copy's own role is the
-entry at its own position in that order; `SYNC_ACCEPT` carries that
-position for its receiver. The writer fills `roles` from its
-members' states in every configuration it sets. An unreachable copy's
-record keeps whatever it last held, which is why only a copy's own role is
-read from its record, never another member's: a copy whose own role is
-syncing is mid-resync, and an open treats it as stale (F8).
+The client keeps member order in its internal role vector. Each
+`SYNC_ACCEPT` carries `config.role` with the common fields and ballots. A role change requires a higher epoch. An unreachable member
+keeps its previous record. A syncing copy is untrusted at open and needs
+resync (F8). A healing copy retains its vote but cannot serve reads or
+source a copy until its repair completes. Internally it uses the IN_SYNC
+member state for write fan-out and quorum, with the HEALING role retained
+in the configuration.
 
 ### DIRTY, CLEAN and LOST
 
@@ -243,7 +248,7 @@ Creating a mirrored chunk records the same initial configuration on every
 member: epoch 1, a new sync ID, all roles IN_SYNC, and state CLEAN. Members
 are recorded in location order, so an optional last witness becomes a voter
 only after all data copies have that configuration. Creation rolls back on
-failure. A single-member target keeps its backend's initial CLEAN state.
+failure. A single-member target records epoch 1, its own IN_SYNC role and CLEAN state.
 
 ### One copy per server
 
@@ -272,7 +277,8 @@ operator recovery tool and can desynchronize copies if used incorrectly.
 
 | Observation | Verdict |
 |-------------|---------|
-| Same `sync_id`, all `CLEAN` | Copies are identical |
+| Matching epoch, sync ID, history and owner; own roles in-sync; all `CLEAN` | Eligible copies are identical |
+| Older epoch or mismatching common configuration fields | Copy is stale and requires resync |
 | `sync_id` of copy A appears in history of copy B | A is an ancestor → A is stale, resync A ← B |
 | Different `sync_id`s, neither is an ancestor of the other | **Split brain** — automatic resync forbidden. Unreachable through automatic paths thanks to quorum rules (below); kept as defense in depth |
 | Own role syncing | Copy is untrusted (interrupted resync) — always stale |
@@ -480,8 +486,8 @@ naming other locations while the chunk is open fails with `-EINVAL`.
 | F2 | Read failure / transport hash mismatch on a mirror | error / EPROTO in the read path | Retry the read from another IN-SYNC mirror, return the data. **Read-repair**: rewrite the region on the failing mirror; if the repair write fails → degrade as in F1 | Pointwise via read-repair; on degradation — F7 |
 | F3 | All mirrors failed | all connections dead | At open: refused with `ENOTCONN` (degenerate case of F4's below-quorum refusal). On an already-open chunk: `EIO` to the caller on the next write, chunk unavailable. Periodic reconnect attempts | — (no copy available) |
 | F4 | OST unreachable at open | connect failure | Reachable > N/2 → degraded open on the majority (it is guaranteed to contain the newest `sync_id`); on survivors `epoch`+1 / new `sync_id` **before the first write ack**. Reachable ≤ N/2 (N=2 with one down falls here) → **auto-start refused**, manual force-open only (not yet implemented) | F7 when it returns |
-| F5 | Client crash with writes in flight | at next open: all copies `DIRTY` or `LOST` with the same `sync_id` (`LOST` when the client reached them through `rawstor-ost`, which saw its sessions drop without `LEAVE`) | All copies are "valid" (they diverge only in unacknowledged regions) and stay in the set, voting and taking every write: writes go on at once. Reference: the first `CLEAN` copy, else the first copy in the target list (it may be the copy that lost acknowledged writes in the degrade-barrier window, see *Known limitation*); reads are served from it until the heal is done | Heal: a background sweep overwrites every other not-`CLEAN` data copy with the reference's content, one copy at a time, region by region, mutually exclusive with client writes (a full copy -- the main argument for a persistent bitmap in v2). The `LOST` marks are cleared once every copy is equal; an interrupted heal (close, crash) leaves them, and the next open starts it again. Not run while another session is open for writing on any copy |
-| F6 | OST crash/restart → acknowledged writes lost from page cache (data is not fsynced) | **not detectable from metadata** (the copy looks up to date) | **A failure of a mirror while the chunk is open `DIRTY` is retried like any other: the session is replaced and the request repeated, for the whole retry budget (`io_attempts`, with backoff); only when that is exhausted is the mirror STALE (run the F1 procedure).** A write waits for every in-sync mirror, so a dead one holds writes up for that long (about 38 s by default) before it leaves the set; a live one that merely dropped a connection (a short send, a reset) stays. A copy a restarted OST left `DIRTY` is marked `LOST` by the first writer to open it afterwards, which the replacement session does, and the writers' [heal of a `LOST` copy](#runtime-heal-of-a-lost-copy) excludes it and resyncs it; until then reads avoid it unless it is all there is: a member whose session was replaced while the chunk is `DIRTY` has its copy's state read again before it is read from, and is not read while another member can be | Full resync (F7) overwrites whatever was lost |
+| F5 | Client crash with writes in flight | at next open: all copies `DIRTY` or `LOST` with the same `sync_id` (`LOST` when the client reached them through `rawstor-ost`, which saw its sessions drop without `LEAVE`) | All copies are "valid" (they diverge only in unacknowledged regions) and stay in the set, voting and taking every write: writes go on at once. Reference: the first `CLEAN` copy, else the first copy in the target list (it may be the copy that lost acknowledged writes in the degrade-barrier window, see *Known limitation*); reads are served from it until the heal is done | Heal: a background sweep overwrites every other not-`CLEAN` data copy with the reference's content, one copy at a time, region by region, mutually exclusive with client writes (a full copy -- the main argument for a persistent bitmap in v2). Each repaired copy clears its own `LOST` after flush and a `HEALING` → `IN_SYNC` decision at a higher epoch; the reference is repaired last if it remains `LOST`. An interrupted heal retains its role until recovery restarts it. Not run while another session is open for writing on any copy |
+| F6 | OST crash/restart → acknowledged writes lost from page cache (data is not fsynced) | **not detectable from metadata** (the copy looks up to date) | **A failure of a mirror while the chunk is open `DIRTY` is retried like any other: the session is replaced and the request repeated, for the whole retry budget (`io_attempts`, with backoff); only when that is exhausted is the mirror STALE (run the F1 procedure).** A write waits for every in-sync mirror, so a dead one holds writes up for that long (about 38 s by default) before it leaves the set; a live one that merely dropped a connection (a short send, a reset) stays. A copy a restarted OST left `DIRTY` is marked `LOST` by the first writer to open it afterwards, which the replacement session does, and the writers' [heal of a `LOST` copy](#runtime-heal-of-a-lost-copy) repairs it under `HEALING` while retaining its vote; until then reads avoid it unless it is all there is: a member whose session was replaced while the chunk is `DIRTY` has its copy's state read again before it is read from, and is not read while another member can be | Full resync (F7) overwrites whatever was lost |
 | F7 | A stale mirror returns (rejoin) | reconnect probe + `sync_id`/`epoch` comparison: ancestor → stale | Record the copy's role as syncing (fsync), start an **online resync** (algorithm below) without stopping client I/O | On completion: the IN-SYNC copies move to a new `sync_id`/`epoch` (fsync), then the copy adopts it, state `DIRTY` if the chunk is (fsync) → mirror is IN-SYNC, reads allowed |
 | F8 | Client/OST crash during resync | the copy is left with role syncing / an old `sync_id` | Copy is untrusted | Resync from scratch (v1; resumable with the persistent bitmap in v2) |
 | F9 | Split brain (disjoint write histories) | different `sync_id`s, neither in the other's history | **Excluded in automatic paths by the quorum rules.** Can only arise from a wrong manual force-open, an OST restored from backup, or a bug → then: open refused with a clear error, no automatic winner | Operator: `rawstor object resolve TARGET --winner=N` (`rawstor object slots`' own `slot` index) → winner gets a new `sync_id`, the loser gets a full resync |
@@ -662,63 +668,39 @@ a vote and another copy of the contents.
 
 ## Runtime heal of a LOST copy
 
-A writer that vanished while others go on leaves the copies it wrote `LOST`;
-they may differ in its unacknowledged writes, which cannot be told from the
-other writers' acknowledged ones. A writer finds such a copy while it goes
-on (the reconnect probe reads the copies' `state` every
-`mirror_probe_interval`) and makes it equal to a copy that is not `LOST`:
-the copy is excluded like a failed one, and the resync that brings a stale
-copy back copies the rest onto it. The other writers duplicate their writes
-onto it meanwhile, as for any resync, and the member keeps the record of
-those that reached it, so a copy of a region never overwrites a newer write
-of any writer. The rejoin ends the copy's `LOST` ([Clearing
-`LOST`](multiattach.md#clearing-lost)).
+A vanished writer leaves the copies it wrote `LOST`. Their unacknowledged
+writes may differ. The reconnect probe checks the copies every
+`mirror_probe_interval` and repairs them one at a time. The reference is
+the first copy that is not `LOST`; when all are, the first is used and is
+healed last from a repaired copy.
 
-- **One copy at a time**, and only while the copies that stay in the set are
-  still a write quorum. The writers go on with two copies of three while it
-  runs, and another failure in that time freezes writes.
-- **Several writers find the same copy.** The exclusion is a change of the
-  configuration the register has decided, not of the writer's own view: it is
-  not made when the copy is out already, or when another copy was taken out
-  meanwhile and one more would leave fewer than a write quorum. The writer
-  takes the decision over and tries again at the next probe. A change that a
-  decision of another writer already contains is not made a second time in
-  any transition. A writer that runs no resync keeps the owner the register
-  names while a member is syncing, so that its transition does not look like
-  the end of a heal ([Clearing `LOST`](multiattach.md#clearing-lost)).
-- **The reference** is the first copy that is not `LOST`. When all are, the
-  first one is the reference and is healed last, from the others once they
-  are equal to it.
-- **The source of a resync** is a copy that is not `LOST`, if there is one.
-- The heal of the copies in the set (F5) is still what an open does when no
-  other writer is there; this one is what a writer does while it goes on,
-  and what an open leaves to it when other writers are.
+### The `HEALING` role
 
-### Planned: the `HEALING` role
+Both the heal at open (F5) and the runtime heal use `HEALING`. Before the
+sweep, a register decision changes the selected copy's own role from
+`IN_SYNC` to `HEALING`, raises the epoch and names the owner and run in
+`resync_owner`. Membership and `sync_id` stay unchanged.
 
-The runtime heal takes a copy out of the set while it is healed. That costs
-a vote for as long as the copy runs: with three copies the writers go on with
-two, and a copy that a vanished writer wrote on every member is healed in turn
-for as long as it takes to copy each of them. The F5 heal at open does not
-pay it, because it keeps the copies in the set; but it can do that only
-because no other writer is there, since a plain copy of a region is not safe
-against a writer in another process (the member keeps the record of client
-writes only while its role is syncing).
+A `HEALING` copy stays in the write quorum. Every writer sends its ordinary
+writes to it and waits for them before acknowledging. Reads and resync
+source selection avoid it. The member records client-written ranges,
+including writes from other processes, exactly as for `SYNCING`. The sweep
+uses `RESYNC` writes that leave those ranges untouched.
 
-The role `HEALING` would let one mechanism serve both. A `HEALING` member
-stays in the set and votes, as in F5; reads avoid it; and the member keeps the
-record of client writes as it does while syncing, so the owner of the heal
-copies onto it with `RESYNC` writes, whichever writers go on. The
-rejoin is `HEALING` → in-sync, which ends `LOST` like the end of a resync. The
-other writers need nothing more than they have for a member that is
-excluded or syncing: they take the decision over at their next `-ESTALE`,
-and their ordinary writes onto the member are what it records.
+After the sweep the owner flushes the data and decides `HEALING` →
+`IN_SYNC` at a higher epoch, releasing ownership. Only that copy clears
+`LOST`; another copy's recovery never clears its mark. Healing does not
+cost a vote, so two data copies can heal while writes continue.
 
-The price is a new value of the public `enum RawstorObjectMemberRole` and
-of the role byte in the record and on the wire, which servers refuse today
-(`-EINVAL`), so servers are upgraded first. It is not done because two
-copies without a witness are not planned: with three copies or more the loss
-of a vote during a heal is accepted for now.
+Writers adopt the role and owner at their next `-ESTALE`. The owner renews
+the register during the copy. If its ballot stops moving for a whole
+`mirror_resync_lease`, another writer restarts the heal with a new owner
+and epoch. The new run resets the target's record of client writes and
+copies from the beginning. An interrupted `HEALING` copy remains in the
+quorum but cannot serve reads or act as a source. If prepare cannot
+reconstruct a complete configuration from matching local records, recovery
+excludes both `SYNCING` and `HEALING` copies at a higher epoch and starts a
+fresh resync.
 
 ## Protocol and code changes
 
@@ -731,7 +713,7 @@ of a vote during a heal is accepted for now.
 - **`src/file_backend.cpp`** — versioned `.spec` format; fsync of metadata.
 - **`src/lvm_backend.cpp`/`src/zfs_backend.cpp`** — a raw block device has no `.spec` file and a reserved header/footer region is incompatible with objects already created (data occupies the device from byte 0). Logical size and copy metadata use each backend's own native, transactional storage: a ZFS user property (`rawstor:meta`, set/read via `zfs set`/`zfs get`) or an LVM tag (`rawstor.meta=...`, via `lvchange --addtag`/`--deltag` and `lvs -o lv_tags`), encoded as a compact colon-separated hex string (`meta_encode()`/`meta_decode()` in `src/blk_backend.{hpp,cpp}`). The logical size is persisted at creation and is independent of physical allocation; witnesses retain it too. Both mechanisms share the device/dataset's own failure domain and are set in the same command as creation, so there is never a window where the volume exists without one. A volume with no recorded value (created before this existed, or by something else) is **not** trusted as legacy-CLEAN the way an old `.spec` record is — it fails `meta()`, which the caller already treats as case F10 (untrusted member, needs a resync).
 - **`ost/session.cpp`** — handlers for the new opcodes.
-- **`src/chunk.cpp`** — per-mirror state machine (IN-SYNC/LEAVING/STALE/SYNCING per member, recorded as every member's role, in the chunk's `MirrorControl` shared by the opens of one process, *Writers*), quorum checks at open, degraded open, the degradation procedure (F1: suspend acks → bump survivors' metadata → resume), read failover + read-repair, the resync engine (bitmap + sweeper + per-chunk locks), reconnect probes for STALE mirrors. Cross-mirror logic lives in `Chunk`; `Slot` keeps only per-location retry/reopen.
+- **`src/chunk.cpp`** — per-mirror state machine (IN-SYNC/LEAVING/STALE/SYNCING per member, represented by a client-side role vector, in the chunk's `MirrorControl` shared by the opens of one process, *Writers*), quorum checks at open, degraded open, the degradation procedure (F1: suspend acks → bump survivors' metadata → resume), read failover + read-repair, the resync engine (bitmap + sweeper + per-chunk locks), reconnect probes for STALE mirrors. Cross-mirror coordination lives in `Chunk`. `Slot` serializes each copy's register and state transitions, fences writes by epoch, tracks resync writes, and handles retry/reopen.
 - **`cli/`** — `rawstor object chunks` prints one row per chunk and `rawstor object slots` one row per chunk member (`offset`, `slot`).
   `rawstor object resolve TARGET --winner=N[,N...]` declares the selected members
   authoritative: a whole-object target resolves every chunk; a physical chunk
@@ -747,6 +729,19 @@ of a vote during a heal is accepted for now.
 2. Quorum rules at open + degrade & continue / write freeze + read failover and read-repair.
 3. Online resync.
 4. Witness members are implemented; v2+ work includes persistent write-intent bitmap, OST start identity, stored checksums / scrub, fastest-mirror read selection.
-5. The member role `HEALING` ([Planned](#planned-the-healing-role)).
+5. The member role `HEALING` ([Implemented](#the-healing-role)).
 6. A byte rate for the copy of resync and heal ([Resync rate](#resync-rate)).
 7. A copy rate that follows the foreground I/O, between a floor and the rate of stage 6 ([Planned](#planned-a-resync-rate-that-follows-the-foreground-io)).
+
+### Local membership records
+
+Each member persists its own `role` with the configuration epoch and
+register ballots. A role change requires a higher epoch. After prepare,
+the client reconstructs the role vector from local records matching the
+selected accepted ballot and configuration. Missing or older records become excluded in a higher epoch. An incomplete
+configuration releases the resync owner and excludes syncing and healing copies, so
+recovery starts a new resync. Full role vectors are internal client-side values. Each SYNC_ACCEPT
+contains the receiving member's role.
+
+The local `HEALING` role distinguishes a repair within the set from a
+`SYNCING` copy rejoining it. Either completion clears LOST only on the repaired copy.
