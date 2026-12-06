@@ -1408,7 +1408,8 @@ TEST(ObjectIOTest, logical_object_writes_preserve_physical_chunk_epochs) {
     auto chunks = run(*queue, target.chunks(*queue));
     ASSERT_EQ(chunks.size(), 2u);
     for (size_t i = 0; i < chunks.size(); ++i) {
-        auto config = run(*queue, chunks[i].meta(*queue)).front().config;
+        RawstorObjectConfig config =
+            run(*queue, chunks[i].meta(*queue)).front().config;
         config.epoch = 5 + i;
         run(*queue, rawstor::tests::force_config(*queue, chunks[i], 0, config));
     }
@@ -1580,7 +1581,8 @@ TEST(AutomaticWitnessTest, mds_witness_is_created_grown_listed_and_deleted) {
     EXPECT_EQ(metadata[0].member_role, RAWSTOR_MEMBER_DATA);
     EXPECT_EQ(metadata[1].member_role, RAWSTOR_MEMBER_DATA);
     EXPECT_EQ(metadata[2].member_role, RAWSTOR_MEMBER_WITNESS);
-    EXPECT_EQ(metadata[2].config.nroles, 3u);
+
+    EXPECT_EQ(metadata[2].config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     rawstor::Location logical({rawstd::URI(env.location())});
     std::list<rawstor::Target> listed;
     RawstorPaginationToken token{};

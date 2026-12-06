@@ -1417,10 +1417,7 @@ TEST_F(
     config.sync_id = 123;
     config.resync_owner = 456;
     config.sync_id_history[0] = 42;
-    config.nroles = 3;
-    config.roles[0] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
-    config.roles[1] = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
-    config.roles[2] = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
+    config.role = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
     {
         ObjectStore& store = make_store();
         store.create_witness(RawstdUUID{}, id, chunk_size, spec);
@@ -1443,7 +1440,8 @@ TEST_F(
     EXPECT_EQ(meta.config.sync_id, config.sync_id);
     EXPECT_EQ(meta.config.resync_owner, config.resync_owner);
     EXPECT_EQ(meta.config.sync_id_history[0], 42u);
-    EXPECT_EQ(meta.config.roles[0], RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+
+    EXPECT_EQ(meta.config.role, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
     store.remove_witness(id, chunk_size);
     EXPECT_THROW(store.witness_meta(id, chunk_size), std::system_error);
 }
@@ -1555,10 +1553,7 @@ TEST_F(ObjectStoreTest, witness_votes_in_the_configuration_register) {
     RawstorObjectConfig config{};
     config.epoch = 8;
     config.sync_id = 9;
-    config.nroles = 3;
-    config.roles[0] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
-    config.roles[1] = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
-    config.roles[2] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+    config.role = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
     RawstorObjectBallot low{1, 5};
     RawstorObjectBallot high{4, 5};
     bool ok = false;
@@ -1593,7 +1588,8 @@ TEST_F(ObjectStoreTest, witness_votes_in_the_configuration_register) {
     EXPECT_EQ(meta.promised.counter, 5u);
     EXPECT_EQ(meta.accepted.counter, 4u);
     EXPECT_EQ(meta.config.epoch, 8u);
-    EXPECT_EQ(meta.config.roles[1], RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+
+    EXPECT_EQ(meta.config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
 }
 
 // The witness the MDS hosts itself is a witness candidate, always available,

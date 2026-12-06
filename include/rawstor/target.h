@@ -12,6 +12,7 @@
 #include <rawstor/rawio.h>
 #include <rawstor/rawstor.h>
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -159,6 +160,8 @@ enum RawstorObjectSyncStateValue {
  * SYNCING   - an online resync onto the member was started and has not
  *             completed: its content must not be trusted.
  * EXCLUDED  - the member is out of the set.
+ * HEALING   - the member stays in the write quorum and receives client writes
+ *             while its content is repaired; it cannot serve reads.
  *
  * A role is the writer's decision about a member; a copy's own state
  * (RawstorObjectSyncStateValue) is what the copy knows of its writers.
@@ -168,6 +171,7 @@ enum RawstorObjectMemberRole {
     RAWSTOR_OBJECT_MEMBER_IN_SYNC = 1,
     RAWSTOR_OBJECT_MEMBER_SYNCING = 2,
     RAWSTOR_OBJECT_MEMBER_EXCLUDED = 3,
+    RAWSTOR_OBJECT_MEMBER_HEALING = 4,
 };
 
 /**
@@ -182,10 +186,9 @@ struct RawstorObjectBallot {
 /**
  * @brief The chunk's configuration, the value of its register.
  *
- * Its sync set (`epoch`, `sync_id` and its history) and every member's
- * role, in the order the chunk's members are listed (a plain target's
- * URIs, an mds:// chunk's placement). Decided through the register
- * (rawstor_target_sync_prepare(), rawstor_target_sync_accept()), read back
+ * The sync set (`epoch`, `sync_id` and its history), recovery ownership
+ * and this copy's own role. Accepted through the register
+ * (rawstor_target_sync_prepare(), rawstor_target_sync_accept()) and returned
  * in RawstorObjectMeta. A
  * sync_id of 0 marks a legacy copy that has never been part of an
  * established sync set; such copies are treated as CLEAN and identical
@@ -198,12 +201,10 @@ struct RawstorObjectConfig {
     uint64_t sync_id; /**< Id of the sync set this copy belongs to. */
     /** Ancestor sync ids, newest first; 0 marks unused entries. */
     uint64_t sync_id_history[RAWSTOR_OBJECT_SYNC_ID_HISTORY];
-    /** Writer running the resync of the syncing member, 0 when none. */
+    /** Writer and run owning the resync or heal, 0 when none. */
     uint64_t resync_owner;
-    /** Number of entries in `roles`; 0 when no roles are recorded. */
-    uint8_t nroles;
-    /** enum RawstorObjectMemberRole per member, in member order. */
-    uint8_t roles[RAWSTOR_OBJECT_MAX_WIDTH];
+    /** This copy's proposed or recorded RawstorObjectMemberRole. */
+    enum RawstorObjectMemberRole role;
 };
 
 /**
@@ -214,8 +215,8 @@ struct RawstorObjectConfig {
  * ways), the copy's own member_role, its own `state` and the number of
  * sessions open for writing on it right now (`writers`), both kept by the
  * copy itself, and the chunk's configuration as last accepted by it
- * (`config`). `config`
- * with `promised`/`accepted` is the copy's replica of the chunk's
+ * (`config`). This copy's role is `config.role`.
+ * `config` with `promised`/`accepted` is the copy's replica of the chunk's
  * configuration register (docs/multiattach.md, "The register").
  * `spec.width` is that copy's own persisted width -- the width
  * rawstor_target_create() was given -- reported verbatim; unlike
