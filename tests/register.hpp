@@ -1,7 +1,7 @@
-#include "chunk_config.hpp"
 #ifndef RAWSTOR_TESTS_REGISTER_HPP
 #define RAWSTOR_TESTS_REGISTER_HPP
 
+#include "chunk_config.hpp"
 #include "slot.hpp"
 #include "target.hpp"
 
