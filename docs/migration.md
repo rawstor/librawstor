@@ -14,11 +14,11 @@ document's own numbering (see [Implementation stages](#implementation-stages));
 | List the objects with a slot or a version member on one location | 0 | ✅ | `LIST` of an MDS limited by a location URI: `mds/src/store.cpp`, `rawstor object list --held-by`, `rawstor_location_list_held()`, pyrawstor `Location.objects(ost_id=)`; [MDS side](#mds-side) |
 | `plan_seq`/`plan_gen` in the value; `RELEASE` bounded by `plan_seq`; a leftover never adopted | 1 | ❌ | [Idempotency](#idempotency) |
 | A one-member chunk keeps a register; epoch 0 refused once recorded | 1 | ✅ | [One copy](#a-one-copy-chunk); `src/target.cpp` (`initialize_members()`), `src/slot.cpp` (`Admission::admit()`) |
-| Positional membership in the register: `revision`, `member_role`, voter | 1 | ❌ | [Members in the value](#members-in-the-register-value) |
+| MDS-owned immutable membership records; opaque `membership_id` and local roles on slots | 1 | ❌ | [Membership and local slot records](#membership-and-local-slot-records) |
 | Quorum over voters; joint decision for a change of voters | 1 | ❌ | [The change](#the-change-as-register-decisions) |
 | A running writer follows a member change (`-ESTALE`, refresh `RESOLVE`) | 1 | ❌ | [Following a change](#how-a-writer-follows-a-change) |
 | Placement of added slots next to kept ones | 2 | ❌ | [MDS side](#mds-side) |
-| MDS operation and plan records, ownership leases, `OBJ_OPERATION_*`, `OBJ_RECONFIGURE_*`, extended `RESOLVE` | 2 | ❌ | [MDS side](#mds-side) |
+| MDS operation and plan records, ownership leases, `OBJ_OPERATION_*`, `OBJ_RECONFIGURE_*` | 2 | ❌ | [MDS side](#mds-side) |
 | Executor and CLI: `rawstor object migrate`, `rawstor object mirrors` | 3 | ❌ | [Executor](#executor) |
 | `rawstor location drain`, drain status in `rawstor location info`; replacing a dead location's slots | 4 | ❌ | [Draining a location](#draining-a-location) |
 | Versions copied to a new member | 5 | ❌ | [Versions](#versions) |
@@ -61,8 +61,15 @@ See also: [MDS design](mds.md), [Mirroring](mirroring.md),
 - **Resync moves the data.** A *syncing* member receives an online full copy
   from an in-sync member together with the duplicated writes of every writer
   ([Resync across processes](multiattach.md#resync-across-processes)).
-- **Member records are the durable ground truth, the MDS is an index**
-  ([MDS principles](mds.md#principles)) and stays off the I/O path.
+- **Slots own local durability; MDS owns membership.** An OST is a backend
+  storing slots. A slot persists its own role, fencing epoch and register
+  ballots; it has no roster of other OSTs. MDS durably stores ordered targets,
+  voter sets and reconfiguration phases. Clients combine these two kinds of
+  evidence. MDS stays off ordinary cached I/O, but its membership records are
+  required control-plane state, not a disposable index. This revises the
+  planned migration and reconstruction contract in [MDS design](mds.md), whose
+  broader “OST-side ground truth” principle still applies to local data and
+  slot lifecycle, not to recovering a changed membership without MDS records.
 
 What the present model fixes, and this design has to make changeable:
 
@@ -103,61 +110,107 @@ migration sequence with a `fence` watermark and a *decommissioned* mark is not
 used: a member change is fenced by the register epoch of the chunk, and
 `revision` is not a fence ([MDS design](mds.md#revision)).
 
-## Members in the register value
+## Membership and local slot records
 
-Each slot's `META` contains its account, spec, local `member_role` and state,
-writer count, and its replica of the chunk register: the last accepted
-`RawstorObjectConfig` and the `promised` and `accepted` ballots. The local
-role tells the client what was allocated at that target. The register value
-describes the entire chunk, including members that are unreachable.
+### Ownership and the reference stored on a slot
 
-For an MDS-managed chunk the value records the following fields:
+The OST stores slots and answers requests about the addressed slot. It does
+not resolve membership, choose a quorum, contact another OST, or store another
+OST's identity. This applies equally to file, LVM, ZFS and SQLite witness
+backends. A topology `ost_id`, peer address, slot index, layout revision,
+member vector, voter bitmask and `prev_voters` belong to MDS and clients.
+An OST's own registration identity is separate from slot metadata.
+
+Each slot's `META` contains its account, spec, local allocation kind
+(`member_role`: DATA or WITNESS), state, writer count, and register record:
+`promised`, `accepted`, `epoch`, `sync_id`, its history, `resync_owner`, and
+its own synchronization `role`. Reconfiguration adds only fixed-size local
+fields: an opaque `membership_id` and the `plan_seq`/`plan_gen` guards
+([Idempotency](#idempotency)). These guards contain no topology information.
+
+**A layout `revision` is not needed on an OST.** It orders MDS layout and
+object changes; it neither fences writes nor identifies which local role a
+slot accepted. The epoch fences writes. However, an epoch alone cannot select
+membership in MDS: writers also advance it for health changes without asking
+MDS. A fresh client must distinguish two different membership decisions even
+when their local health histories are unknown. Therefore each accepted
+configuration carries a fixed-size opaque `membership_id` (128 bits, zero
+for a plain or legacy target). MDS assigns it once, never reuses it, and
+persists its immutable binding before any client can propose it. The OST
+stores and returns those bytes without interpreting them. This is a reference
+to control-plane state, not a layout revision or knowledge of another OST.
+
+Removing even this reference would require another protocol, for example MDS
+serializing and durably mapping every register decision, including health-only
+changes. That would move MDS onto the existing failure/recovery decision path.
+This design retains the distributed register and its opaque reference instead.
+
+### Immutable membership records in MDS
+
+For each object and chunk, MDS retains the following immutable record under
+`membership_id`:
 
 | Field | Meaning |
 |---|---|
-| `revision` | Revision of this chunk's ordered slot layout, drawn from the existing per-object MDS counter. The pair (revision, index) selects a target within this chunk. |
-| `members[i].member_role` | `DATA` or `WITNESS` for the target at index `i` in that revision. |
-| `members[i].voter` | Whether the member counts in the quorum denominator. |
-| `members[i].role` | Its synchronization state: in-sync, syncing or excluded. |
-| `prev_voters` | During a joint commit, a bitmask of the previous voters expressed **in the commit's layout**. Settle clears it. |
-| `plan_seq`, `plan_gen` | The last plan to change the members and the generation of its owner. See [Idempotency](#idempotency). |
+| `revision` | Revision of the ordered slot layout, allocated from the object's existing counter. Several membership records may use the same layout. |
+| `members[i].target` | The slot target at index `i`; topology identities and peer verification information are resolved by MDS for the client. |
+| `members[i].member_role` | DATA or WITNESS, including unreachable members. |
+| `members[i].voter` | Whether the member belongs to the current voter set. |
+| `prev_voters` | The previous voter set during a joint commit, expressed in this record's layout. Empty after settle. |
+| `phase`, `plan_seq` | Stable, add, joint commit, settle or abort, and the plan that introduced the record. |
 
-The register also carries `epoch`, `sync_id`, its history, `resync_owner`. Each member persists its own `role`.
-Each member is identified by its slot target. The configuration uses dense
-indices within one layout revision. The ordered layout keeps data slots first and
-witness slots last, preserving the relative order of retained members within
-each group. Replacing a witness can temporarily put two witnesses at the end.
-The client reads their explicit roles and voter bits. The MDS topology and
-TLS peer verification still use `ost_id`. Membership uses the target at
-each index. Existing snapshot registration separately uses topology IDs.
+Source, add, joint, settled and aborted memberships have distinct IDs. In
+particular, add and joint may share one transition layout while having
+different voters. A plan claim changes ownership generation, not an existing
+record's meaning. MDS must never mutate a record to make an already accepted
+ID mean something else. Publishing a layout or updating a plan's progress is
+not evidence that the corresponding register decision was accepted.
 
-- **`N` is the number of voters.** Every majority of [Mirroring](mirroring.md#quorum-excluding-split-brain-by-construction)
-  and of the register is a majority of voters. A non-voter receives writes and
-  takes part in resync according to its role, and is never counted.
-- **`voter` is changed by `reconfigure` only.** Degrade, exclusion, the lease
-  of a silent resync owner, the reconnect probe and the rejoin change `role` and
-  never `voter`: an added member excluded on a failure stays a non-voter, and an
-  ordinary rejoin makes it an in-sync non-voter, a full copy with no vote. This
-  is why voting is a field and not a role value: no existing transition can
-  promote or demote a voter by accident.
-- **`width` is derived**: the number of `DATA` voters of the value. A chunk
-  with a versioned slot layout takes its width from the value an open
-  selects, never from comparing the copies' persisted spec: a member that
-  missed a commit keeps the old width in its record, and a spec comparison
-  (F11) would hold it stale with no way back. The member rewrites its
-  persisted width whenever it accepts a value, a rejoin included, so `META`
-  reports the width of the value it holds. Size and chunk size are compared
-  as before. The witness rule ("the last location beyond `width`") applies to
-  plain targets and legacy positional records.
-- **Plain targets** keep the user-supplied URI order. Their optional trailing
-  witness follows the existing width rule. Online reconfiguration requires an
-  MDS-managed chunk with a versioned layout.
+The full client configuration combines this membership record with the common
+register fields and a vector of local synchronization roles. Only that vector
+lives in `MirrorConfig`; each slot receives its own `role`. An unavailable
+slot's allocation kind and voting eligibility come from MDS, not from guessing
+its role from another slot's `META`.
 
-**Size.** The proposed 16-bit `prev_voters` mask covers up to 16 slots during
-a change, including leaving members. The planned at-rest limit of 15 leaves
-room for a replacement. Split larger changes into steps that fit the mask.
-Plain targets keep their existing width limit of 255. Validate the final
-encoding against `META_MAX_SIZE` (1024 bytes) on file, LVM and ZFS backends.
+The ordered layout keeps data slots first and witnesses last, preserving the
+relative order of retained members within each group. Replacing a witness can
+put two witnesses at the end temporarily. Indices are client/MDS addressing
+conventions; backend acceptance does not depend on a global member index.
+Existing wire index fields must not become persistent membership on the OST.
+
+A managed create installs a nonzero source membership ID through the register
+before allowing writes. Existing managed slots with ID zero require an
+explicit bootstrap decision under their current fixed quorum, using the
+published MDS layout, before any reconfiguration. A slot refuses an ID change
+without a strictly higher epoch, just as it refuses a local role change at
+the same epoch. The common-field match used to reconstruct local roles
+includes `membership_id` and plan guards; equal ballots or epochs cannot
+merge evidence from different memberships.
+
+- **`N` is the number of voters in the referenced MDS record.** A non-voter
+  receives writes and resync according to its local synchronization role but
+  never counts in a quorum. Excluding a voter affects availability, not `N`.
+- **Only reconfiguration changes `membership_id` and voting eligibility.**
+  Degrade, reconnect, rejoin and recovery-owner changes preserve them. An
+  added member excluded and rejoined remains a non-voter.
+- **Roles are IN_SYNC, SYNCING, EXCLUDED and HEALING.** HEALING receives client
+  writes and a protected RESYNC sweep but serves no reads. It retains voting
+  eligibility from MDS; healing a non-voter cannot grant it a vote. Every local
+  role change and every membership-ID change requires a higher epoch.
+- **`width` is derived by the client** from DATA voters in the membership
+  record. MDS-managed opens do not compare persisted copy widths (F11), and
+  OSTs do not derive or rewrite width from a member list. Size and chunk size
+  are compared as before. The persisted width remains allocation metadata,
+  not authority for current redundancy.
+- **Plain targets** retain URI order and the optional trailing witness rule.
+  They use zero `membership_id` and the existing local-role protocol. Online
+  reconfiguration requires MDS-managed membership.
+
+**Size.** Local records stay fixed-size with respect to the number of members;
+`META_MAX_SIZE` (1024 bytes) must cover the added opaque ID and plan guards on
+all backends. There is no 16-slot persistent bitmask and no resulting 15-member
+at-rest limit. MDS/client encodings must respect the protocol's existing index
+and width limits; validate transition size before starting a plan.
 
 ### A one-copy chunk
 
@@ -186,6 +239,12 @@ this concerns test stands only.
 
 ## The change as register decisions
 
+Below, “members”, “voters” and `prev_voters` refer to the immutable MDS record
+selected by the accepted `membership_id`, not arrays sent to OSTs. A register
+decision changes that ID and each addressed slot's local fields. Clients
+compute quorums and orchestrate requests; the backend only accepts and fences
+its local record.
+
 `reconfigure(chunk, S')`, with `S` the current voters and `S'` the wanted ones:
 
 | Operation | `S` → `S'` |
@@ -203,7 +262,7 @@ sequenceDiagram
     participant M as rawstor-mds
     participant S as chunk voters
     participant L as added members
-    X->>M: OBJ_RECONFIGURE_BEGIN: persist transition and final layouts
+    X->>M: OBJ_RECONFIGURE_BEGIN: persist layouts and immutable memberships
     X->>L: ALLOCATE (blank)
     opt the chunk has versions
         X->>L: copy versions, oldest first, each snapshotted
@@ -215,26 +274,28 @@ sequenceDiagram
     X->>S: accept same commit on S, require majorities of S and S'
     Note over S: members of S \ S' that accept it are fenced
     X->>M: OBJ_RECONFIGURE_FINALIZE: layout = S', leaving members out of version records
-    X->>S: decide on S': prev_voters = none, members = S'   [majority of S']
+    X->>S: decide settled membership on S'   [majority of S']
     X->>M: record settle, retire this chunk's old and transition layouts
     X->>S: RELEASE the members that left
 ```
 
 1. **Begin.** The MDS places the added slots and persists the plan with both
-   new layouts before replying. Ordinary opens still get the published
+   new layouts and all membership records needed by add, joint commit, settle
+   and abort before replying. Ordinary opens still get the published
    layout (see [Resolving slots](#resolving-slots-during-a-change)).
 2. **Allocate** blank copies on the added locations (a witness is a minimum-size
    volume, as today), each record naming the plan's `plan_seq`; a copy left
    there by another plan is released first ([Idempotency](#idempotency)).
    Versions, if any, are copied now, before the copy takes live writes
    ([Versions](#versions)).
-3. **Add.** A decision of the voters `S` adds the new members to the value as
-   non-voters in role syncing, with the executor as `resync_owner`. Nothing
-   about the quorum changes: `N` is still `|S|`.
+3. **Add.** A decision of the voters `S` selects the add membership ID. The
+   MDS record includes the new non-voters; their local role is syncing, with
+   the executor as `resync_owner`. The quorum is unchanged: `N` is `|S|`.
 4. **Fill.** The existing resync copies the data, the writers duplicate their
    writes; a witness has nothing to copy.
-5. **Commit.** One decision sets `voter` to `S'`, records `prev_voters = S`,
-   leaves the members of `S \ S'` in the list as non-voters in role excluded,
+5. **Commit.** One decision selects the joint membership ID, whose MDS record
+   sets `voter` to `S'` and `prev_voters = S`, retaining the leaving members
+   as non-voters. The decision gives those slots local role EXCLUDED,
    raises the epoch and moves the `sync_id` on. It is decided only once accepted
    by **a majority of `S` and a majority of `S'`**, and it is sent to every member
    of `S ∪ S'`, the leaving ones included. A leaving member that accepts it
@@ -249,9 +310,9 @@ sequenceDiagram
 6. **Finalize.** In one MDS transaction the chunk's layout becomes `S'` and the
    leaving members are removed from the records of the chunk's versions (which
    by then name the added members instead, [Versions](#versions)).
-7. **Settle.** A decision of `S'` alone clears `prev_voters` and drops the
-   leaving members from the list. Once the executor reports that decision,
-   the MDS records settle and retires the chunk's old and transition layouts in
+7. **Settle.** A decision of `S'` alone selects the settled membership ID,
+   whose record has no `prev_voters` or leaving members. Once the executor
+   reports that decision, the MDS records settle and retires the chunk's old and transition layouts in
    one transaction. If the executor dies before reporting settle, its
    successor can read the settled value and repeat the report. The plan keeps
    the information needed to release the leaving volumes.
@@ -262,7 +323,8 @@ The published layout switches once, at finalize. Until then it lists `S`, afterw
 `S'`; since the commit was accepted by majorities of both, an open that reads
 the members the layout lists reaches a member holding the newest value either way.
 `RESOLVE` returns [one list of slot addresses](#resolving-slots-during-a-change)
-for the requested revision, including the transition layout when needed.
+for the requested membership ID, including its voter sets and transition
+layout when needed.
 
 ### Why the joint commit is safe
 
@@ -306,6 +368,23 @@ both**, until the settle clears it. So whoever finds such a value:
 3. accepts it again under its own ballot on a majority of both sets, and only
    then uses it (and may settle it, if the MDS layout already lists `S'`).
 
+**Local-role recovery must preserve membership.** The current
+`RegisterTransport::recover()` reconstructs matching local roles and excludes
+unconfirmed members at a higher epoch. Stage 1 must resolve the selected ID
+before applying that rule. A missing local role cannot remove a voter from
+MDS membership, clear `prev_voters`, substitute an older ID, or turn a joint
+commit into an ordinary decision. Missing or older local records make roles
+unconfirmed; they do not prove that the referenced membership was decided.
+Every proposal carrying a joint ID still needs both quorums. Recovery may
+restart an incomplete sweep under the same membership; a non-voter remains
+a non-voter.
+
+The current transport skips `EXCLUDED` members. Migration must explicitly
+send the commit to leaving slots even though their proposed local role is
+EXCLUDED, and allow their register replies to count in the old quorum.
+Ordinary data I/O remains disabled there. This is a required stage-1 change,
+not behavior supplied by the existing local-role implementation.
+
 **The order of the commit's accepts.** The executor sends the commit to the
 added members (`S' \ S`) first, and to the members of `S` only once every added
 member has accepted it; if one of them does not, it stops and sends nothing
@@ -343,21 +422,26 @@ stage 1 lands.
 ### How a writer follows a change
 
 An attached writer such as `rawstor-vhost` keeps the MDS target and caches
-the ordered targets by chunk and layout revision. On `-ESTALE` it reads the
-register. If only the epoch changed (for example, an OST was excluded), it
-applies the roles by index to its cached layout. On a layout revision cache miss
-it requests that chunk and revision through `RESOLVE`. It can reuse sessions
-by target, including when a target moved to a different index. It opens new
-slots, starts duplicating writes to syncing data members, and closes sessions
-for departed targets as directed by the adopted value.
+immutable membership records by object, chunk and `membership_id`. On
+`-ESTALE` it reads the register. A health-only epoch change preserves the ID,
+so the writer can reconstruct local roles against its cached targets without
+MDS. A new ID requires `RESOLVE` for that exact membership, even if the slot
+addresses or layout revision have not changed. The reply supplies the ordered
+targets, allocation kinds, current and previous voters and phase. Client
+sessions can be reused by target across index changes.
 
-A fresh open gets the published layout, reads `META` there and follows the
-register protocol. It resolves any other layout referenced by a value it
-needs to interpret. A partially accepted joint commit follows the
-[completion rules](#completing-a-commit) before it can serve writes. If the
-requested layout has retired, the client resolves the published layout and
-rereads the register. A writer pauses acknowledgements while it needs an
-unavailable layout. Ordinary I/O proceeds from a matching cached layout.
+A fresh open gets the published membership for bootstrap and reads `META`
+there. Before using a different ID observed in a reply, it resolves that ID
+and follows the register protocol for its voter sets. A partially accepted
+joint commit follows the [completion rules](#completing-a-commit) before it
+can serve writes. New syncing members receive duplicated writes; departed
+sessions close as directed by the adopted membership.
+
+A writer pauses acknowledgements when an observed membership ID is unknown
+and MDS cannot resolve it. It must not infer the new layout from local roles,
+`sync_id`, epoch or a plan's reported phase. On a retired ID it bootstraps from
+the published membership and rereads the register. Ordinary I/O proceeds from
+a matching cached membership without contacting MDS.
 
 ### Failure cases
 
@@ -366,7 +450,7 @@ unavailable layout. Ordinary I/O proceeds from a matching cached layout.
 | Executor dies before the commit | Its resync lease runs out; another writer excludes the added members, which stay non-voters. Its plan lease runs out; the same command resumes the plan (the resync starts over, F8) or `--abort` drops it ([Stuck and repeated runs](#stuck-and-repeated-runs)) |
 | Executor dies while sending the commit | Only added members hold it: void, `S` goes on. A member of `S` holds it: every added member does too, and the next reader that meets it completes it ([Completing a commit](#completing-a-commit)) |
 | Executor dies after the commit, before finalize or settle | The register has `S'`; writers already run on it. Resuming finds the commit in the value, finalizes and settles |
-| MDS unreachable | Begin and finalize wait. Writers are affected only if they need to refresh `RESOLVE` for an address |
+| MDS unreachable | Begin and finalize wait. Writers are affected only if they need to resolve an unknown membership ID |
 | An added member fails while filling | Excluded like any member, still a non-voter: `S` keeps serving. The resync restarts when it returns, or the plan is aborted |
 | A member of `S` fails | Ordinary decisions of `S`. The commit needs a majority of `S` without it; with `S = {A}`, losing `A` loses the data, a change or not |
 | The resync source fails | The owner aborts; another in-sync member is the source, or the plan waits |
@@ -494,7 +578,9 @@ for later; it is the one place where a backend-specific mover pays off.
 
 ## MDS side
 
-Stage 2 adds to the MDS database and protocol:
+Stage 1 supplies durable membership storage, lookup and a minimal creation
+path for testing register transitions with fixed targets. Stage 2 integrates
+these primitives into the following operation protocol and production plans:
 
 - an `operations` table, at most one row per object: the operation id
   (client-generated), what it asks for (`migrate --from L [--to D]`,
@@ -520,8 +606,11 @@ Stage 2 adds to the MDS database and protocol:
   ([Idempotent mutations](mds.md#idempotent-mutations)). A chunk plan in flight
   refuses a resize, a version and a removal of its object with `-EBUSY`, so
   these never meet a half-changed chunk on the MDS side;
-- retained ordered slot layouts keyed by object, chunk and revision, and the
-  versioned `RESOLVE` request described below;
+- immutable membership records keyed by object, chunk and `membership_id`,
+  referencing retained ordered layouts by revision. Begin persists source,
+  add, joint, settled and abort bindings before any corresponding register
+  accept. These records and the membership-aware `RESOLVE` are stage-1
+  prerequisites; stage 2 adds production placement and operation ownership;
 - a placement function for added slots next to `place_chunk()` in
   `mds/src/placement.cpp`: the same hierarchical HRW, with the kept members'
   domains excluded, keyed per object for K < all;
@@ -534,64 +623,72 @@ Stage 2 adds to the MDS database and protocol:
 
 ### Resolving slots during a change
 
-Ordinary `RESOLVE` returns the published layout for bootstrap, with each chunk's
-layout revision. A request specifying the object, chunk and `revision`
-returns exactly one ordered list of slots for that revision. Both forms use
-the existing slot addresses and TLS peer information. The MDS allocates
-distinct revisions for the transition and final layouts from the object's
-existing counter in the begin transaction, before either can appear in
-`META`. Retries reuse those revisions. Other chunks and later object changes
-can advance the counter while this chunk still refers to an earlier revision.
+Ordinary `RESOLVE` returns the published membership ID and its immutable
+record for bootstrap. A qualified request supplies object, chunk and
+`membership_id`; it returns exactly that membership's ordered targets,
+allocation kinds, current and previous voters, phase and layout revision,
+with the existing TLS peer information. Layout revisions remain MDS/client
+cache keys; they never appear in slot records or OST register payloads.
 
-For example, the operator runs `rawstor object mirrors TARGET 3` while the VM
-continues using the same `mds://` target through `rawstor-vhost`. For one
-chunk the layouts might be 40 = `[A, B, W]`, 41 = `[A, B, C, W]`, and
-42 = `[A, B, C]`. These numbers identify layouts. The register epoch advances
-independently.
+For example, 2 → 3 mirrors may use layouts 40 = `[A, B, W]`,
+41 = `[A, B, C, W]`, 42 = `[A, B, C]`. The IDs below are opaque values,
+written as names only to make the example readable:
 
-| After | Ordinary open | Layout in the decided register value | Current voters |
-|---|---|---|---|
-| Begin and allocation | 40 | 40 | A, B, W |
-| Add and fill | 40 | 41 | A, B, W. C receives the copy and concurrent writes as a syncing non-voter. |
-| Commit | 40 | 41 | A, B, C. The previous voters occupy indices 0, 1, 3 in layout 41. |
-| Finalize | 42 | 41 | A, B, C. Layout 41 still reaches W for a joint decision. |
-| Settle | 42 | 42 | A, B, C |
+| After | Ordinary open | ID accepted on slots | Layout resolved for that ID | Current / previous voters |
+|---|---|---|---|---|
+| Begin and allocation | source | source | 40 | A, B, W / none |
+| Add and fill | source | add | 41 | A, B, W / none; C is a syncing non-voter |
+| Commit | source | joint | 41 | A, B, C / A, B, W |
+| Finalize | settled | joint | 41 | A, B, C / A, B, W |
+| Settle | settled | settled | 42 | A, B, C / none |
 
-Slot 2 in layout 40 reaches W, while slot 2 in layout 41 reaches C. The
-revision in the accepted value determines which address to use. The register
-decides quorum and I/O eligibility. No per-slot plan flag is needed.
+Finalize publishes the settled membership for bootstrap; clients must still
+read the register and complete any joint value they encounter. Publication
+alone never permits skipping a register round. Add and joint share layout
+41 but have different IDs: caching addresses is insufficient to identify
+which quorums a register decision needs. Epoch advances independently of both.
 
-After the MDS records the decided settle, only layout 42 is needed for this
-chunk. A recorded abort keeps the source layout and retires the unused plan
-layouts. Retiring a layout makes qualified requests for it return `-ESTALE`.
-Cleanup is scoped to the chunk. The plan retains the targets needed for
-idempotent release. Snapshot resolves use the snapshot's recorded slots.
+Settle reporting and abort reporting update plan progress atomically with
+retirement of unneeded memberships/layouts. An abort publishes a distinct
+stable membership ID over the source layout; it does not reuse an old ID.
+Qualified requests for retired IDs answer `-ESTALE` and clients bootstrap
+from the published membership. Keep durable tombstones or equivalent
+non-reuse evidence; unknown IDs after database loss must not be treated as
+safely retired. Cleanup is per chunk; the plan retains release targets and
+snapshot resolves keep their own recorded slots.
 
 ### Reconstructing after loss of the MDS database
 
-A surviving database lets another executor resume the operation.
-After database loss, [`--reconstruct`](mds.md#reconstruct--dr) may discard the
-operator's request, ownership leases and work queue. Chunks can recover at
-different widths. The scan is read-only. Recovery establishes each chunk's
-configuration from durable records and the register protocol:
+The MDS membership journal is durable control-plane state. Backups or a
+replicated journal must preserve immutable bindings, published memberships,
+plan/revision high-water marks and retirement evidence. These records must
+be durable before their IDs are proposed on slots. MDS availability and
+backup requirements therefore change for reconfigurable objects.
 
-- **Before commit:** keep the original voters. If the add was recorded,
-  abort through the old quorum, fencing the abandoned plan before releasing
-  the new copy. Recovery can abandon the fill.
-- **Decided commit:** preserve the new voters and finish only the layout and
-  register bookkeeping required to use them. A guest write may already have
-  been acknowledged by A and C while B was down.
-- **Partially accepted commit:** retain the targets for both quorums and use
-  [Completing a commit](#completing-a-commit). A single high accepted ballot
-  does not establish a decision. A writer may finish recovery on first open.
+With those bindings restored, a slot scan can recover local state, and the
+register protocol determines which proposed membership can be used:
 
-The scan needs durable evidence binding slot indices to targets in every
-layout required for recovery, including witness slots. A revision number
-alone cannot reconstruct that order. If a target is missing, its position
-must survive in the recovered layout. If ordering or a required quorum cannot
-be established, keep the chunk unavailable and preserve candidate copies.
-The on-member encoding for recovering these bindings after complete loss
-of the MDS database is a prerequisite for implementing this recovery path.
+- **Before commit:** retain the source voters. Abort an abandoned add through
+  that quorum before releasing any added copies.
+- **Decided commit:** retain the new voters and finish publication and settle.
+- **Partially accepted commit:** use both recorded voter sets and the
+  [completion rules](#completing-a-commit). A high accepted ballot or a plan
+  phase alone does not establish a decision.
+
+**A scan of OST slots alone cannot reconstruct changed membership.** Local
+roles, opaque IDs and plan guards cannot reveal a missing member, its address,
+ordering or a joint quorum. After complete loss of the bindings, preserve
+candidate slots and keep affected chunks unavailable pending metadata restore
+or explicit administrative recovery. Do not select surviving slots as a new
+voter set or silently fall back to an older membership. A slot with an unknown
+ID must not be adopted as a plain target with implicit voters.
+
+This deliberately changes the future migration reconstruction promise in
+[the MDS design](mds.md#reconstruct--dr). It does not remove existing scan
+reconstruction for objects created under the current fixed-membership model.
+A self-contained membership backup on every OST would restore the old
+promise only by violating the chosen ownership boundary; it is not part of
+this design.
 
 ## Executor
 
@@ -649,7 +746,8 @@ reconfiguration decision names both and is a function of the value it finds:
 | `plan_seq > q` | refused: a later plan has changed the members; this one is over |
 
 Recovery must restore high-water marks for plan sequences and layout revisions
-so a delayed executor or cached layout cannot alias a newer allocation.
+and immutable membership-ID bindings so a delayed executor or cached layout
+cannot alias a newer allocation. Membership IDs are never reassigned.
 
 | Step | Lost reply, same call | Repeated by a later run or an old owner |
 |---|---|---|
@@ -742,25 +840,28 @@ know what they break, and test stands know what to rebuild.
 
 | Area | Change | Who breaks | How it is handled |
 |---|---|---|---|
-| Wire: `RawstorFrameConfig` | Carries the layout revision, indexed member roles and voter bits, previous voters and plan stamps. Update the sizes of the containing `META` and `SYNC_*` payloads with the encoding | Every `META`, `SYNC_PREPARE` and `SYNC_ACCEPT` between an old and a new side, plain targets included | A `HANDSHAKE` capability bit (`RAWSTOR_FEATURES_SUPPORTED` is 0 today). A new server requires it and refuses a client without it; no dual layout is kept |
-| Wire: `ALLOCATE` | Carries `plan_seq` (`RawstorFrameAllocatePayload`, 60 bytes now) | Old clients creating copies on new servers | The same bit |
-| Wire: `RELEASE` | `val` is a `plan_seq` bound, 0 meaning none | Nothing: every caller sends 0 today | — |
-| Wire: epoch 0 | Refused by a member with a recorded epoch | A writer that does not stamp its epoch: an old client | `reconfigure` refuses chunks without a register |
-| Wire: `RESOLVE` | A qualified request returns the ordered slots for one live chunk at its recorded layout revision | Clients and MDS using different reply layouts | The same capability bit; the wire layout lands in stage 1, and stage 2 serves retained revisions |
-| Wire: new opcodes | `OBJ_OPERATION_*`, `OBJ_RECONFIGURE_*` | Nothing: an old server answers `-ENOSYS` | — |
-| Record on the members | New fields (`revision`, members, `prev_voters`, `plan_seq`, `plan_gen`), `META_FORMAT_VERSION` 1 → 2, in the `file://` meta file, the LVM tag and the ZFS property alike | An old binary reading a version-2 record refuses it (`meta_decode()` requires the whole record to parse): no downgrade once a chunk is written by stage-1 code | The new code reads version 1 as a legacy positional record and writes version 2 at the first decision |
-| Record size | At most 16 members for a chunk with a versioned slot layout (`META_MAX_SIZE` is 1024), at most 15 at rest with the witness | `mds://` objects wider than 15 (odd) or 14 (even, plus the witness); plain targets keep up to 255 | `mirrors` and create refuse a wider `mds://` width with `-EINVAL`; a larger change is made in steps |
-| MDS database | New tables and the per-chunk `plan_seq` counter require a new schema version | MDS checks `user_version` at startup | See the [current database schema](mds-database.md) for the version accepted today |
-| C API and ABI (`<rawstor/target.h>`) | `struct RawstorObjectConfig` gains the layout revision, indexed members, `prev_voters`, `plan_seq`, `plan_gen`, and `RAWSTOR_OBJECT_MAX_MEMBERS`; it is embedded in `RawstorObjectMeta` and passed to `rawstor_target_sync_prepare()` / `_accept()` | Every program built against `librawstor`, and `pyrawstor` (`object_bindings.c` mirrors the config) | A soname bump of `librawstor`; `pyrawstor` updated in the same stage |
-| API semantics: member order | For a versioned chunk, `rawstor_target_meta()` order and `member_index` use the layout referenced by its register value. Each witness has `member_role = WITNESS` | Callers of the register API by index; `rawstor object resolve --winner=N`; `rawstor object slots` | The CLI is updated in stage 1; the C API documents the order |
-| API semantics: `width` | Taken from the value for a chunk with a versioned slot layout, no longer compared across the copies' spec at open (F11) | Nothing visible: an agreed chunk reports the same width | — |
-| API semantics: `-EBUSY` | Resize, version and removal of an object refused while one of its chunk plans is in flight | Scripts and scheduled snapshots that do not retry | Documented; the CLI retries for a bounded time |
-| Contract: the MDS after open | A writer keeps the MDS location and refreshes `RESOLVE` when the register references an uncached layout revision | Deployments that treat the MDS as needed only at open | Writes pause if the writer needs that refresh and the MDS is unreachable ([How a writer follows](#how-a-writer-follows-a-change)) |
-| Documentation | `mds.md` describes `revision` as the version of an object's layout, not as a fence | — | — |
+| Wire: `RawstorFrameConfig` | Adds opaque `membership_id` and plan guards; keeps one local synchronization role. No layout revision, roster or voter masks | Old and new clients/servers, plain targets included | Stage-1 `HANDSHAKE` capability; update `META` and `SYNC_*` sizes together |
+| Wire: `ALLOCATE` | Carries `plan_seq` for the local allocation | Old clients creating copies on new servers | The same capability |
+| Wire: `RELEASE` | `val` is a `plan_seq` bound, 0 meaning none | Existing callers send 0 | Existing behavior for unbounded removal |
+| Wire: epoch 0 | Already refused by a member with a recorded epoch | Clients omitting epoch | Reconfiguration refuses slots without a register |
+| Wire: `RESOLVE` | Published membership bootstrap and exact lookup by object, chunk and opaque membership ID; returns targets, voter sets and phase | Clients/MDS using different reply layouts | Land with durable membership records in stage 1 |
+| Wire: new opcodes | `OBJ_OPERATION_*`, `OBJ_RECONFIGURE_*` | Old servers answer `-ENOSYS` | Stage 2 orchestration |
+| Record on members | Fixed-size `membership_id`, `plan_seq`, `plan_gen`; retain local `role`, allocation kind, common register fields and ballots | Old binaries cannot parse new records | Choose the next metadata format version at implementation time; upgrade servers before clients |
+| Record size | Independent of member count; validate `META_MAX_SIZE` on every backend | No new 16-slot mask or 15-member at-rest limit | Check transition sizes against client/MDS protocol limits |
+| MDS database | Immutable membership bindings, retained layouts, publication and retirement state in stage 1; ownership and operation tables in stage 2 | Requires a new schema version | Backup/restore must preserve membership bindings; OST-only reconstruction is insufficient |
+| C API and ABI (`<rawstor/target.h>`) | Local config gains opaque ID and plan guards, not an indexed membership vector; MDS APIs expose immutable membership records | Consumers and Python bindings need corresponding updates | ABI/soname handling and bindings updated with the final encoding |
+| API semantics: member order | Indices belong to the resolved MDS record or a plain target's URI list; slots persist no global index | Register API and CLI consumers using indices | CLI assembles configuration from local records and MDS membership; backend acceptance is local |
+| API semantics: `width` | Current redundancy comes from MDS membership; copy metadata width is not compared for managed opens | Callers treating local width as current redundancy | Document distinction; size and chunk size remain validated |
+| API semantics: `-EBUSY` | Resize, version and removal refused while a chunk plan is in flight | Scripts and scheduled snapshots | Document retry behavior |
+| Contract: MDS after open | Resolve an unknown membership ID before using it, including a voter-only change with unchanged addresses | Deployments assuming MDS is needed only at open | Pause acknowledgements until resolved; cached membership supports ordinary I/O |
+| Documentation | MDS owns membership durability; `revision` remains an MDS/client layout version; slot epoch is the fence | Future migration/reconstruct claims in `mds.md` | Align companion documents when implementing stage 1 |
 
-The register wire, record and ABI changes land in stage 1, together, behind one
-capability bit and one format version: a stand is upgraded servers first, then
-every client, and is not downgraded afterwards.
+Stage 1 delivers the slot reference, durable MDS bindings, resolution protocol
+and client quorum changes together. Servers are upgraded before clients;
+capability negotiation prevents mixed wire interpretations. No deployed
+compatibility layer is required, but the implementation must explicitly
+choose how old local records are initialized or refused. Do not infer a
+membership from a copy's persisted width.
 
 ## Permissions and capacity
 
@@ -788,15 +889,24 @@ Each stage is tested at the layer it adds, through existing interfaces:
   rejoined stays a non-voter; executor killed at every step; a commit sent to
   the added members only (void) and to a minority of `S` (carried or
   superseded); an abort that meets the commit completes it; a writer and a
-  proposer that missed the commit; the ASAN stress shape used for resync;
+  proposer that missed the commit; the ASAN stress shape used for resync.
+  Verify local records contain no peer identities, layout revision, global
+  indices or voter vectors. Health changes preserve membership ID and work
+  with cached membership while MDS is unavailable; unknown IDs pause I/O.
+  A voter-only change with unchanged layout still resolves a different ID.
+  Incomplete local-role recovery cannot drop joint quorums, promote a
+  non-voter or bypass fencing on a leaving EXCLUDED slot. Test HEALING for
+  voters and non-voters, epoch bumps on role/ID changes, and restore with
+  missing membership bindings (unavailable, copies preserved);
 - stage 2: placement of added slots never reuses a kept domain and keeps K=1 on
   one location; plan rows, idempotent replay, one operation per object and one
   owner per plan, a claim after the lease and `-ESTALE` for the old owner,
   `-EBUSY` for resize and versions. Open between begin and add, and between
-  finalize and settle. Resolve an older revision after another chunk advances
-  the counter. Repeat settle reporting after a crash and verify `-ESTALE` for
-  retired revisions. Exercise reconstruct before, during and after commit,
-  including unavailable targets and chunks recovered at different widths;
+  finalize and settle. Resolve a membership referencing an older layout
+  revision after another chunk advances the object counter. Repeat settle reporting after a crash and verify `-ESTALE` for
+  retired memberships. Exercise recovery before, during and after commit
+  with restored MDS bindings, including unavailable targets and chunks at
+  different widths. Losing bindings must not manufacture a new quorum;
 - stage 3 also: every step repeated after a lost reply and by a second run; a
   decision of an old owner and of a finished plan refused by the register; a
   release from an old plan of a member placed there again by a newer one
@@ -813,18 +923,21 @@ Each stage is tested at the layer it adds, through existing interfaces:
 
 0. **Preparation.** Test and document `weight 0`; the MDS query of slots and
    version members by location.
-1. **Membership in the register.** Start with a fixed MDS layout: encode the
-   layout revision, explicit role and voter of each slot. Verify that a degraded
-   open knows the role of an unreachable witness and that a health-only epoch
-   change reuses the cached layout. Then implement voter-based quorums, joint
-   commit, `prev_voters`, plan stamps, bounded release and partial-commit
-   recovery. Use a test resolver for versioned layouts to exercise running
-   writers across an index change. Upgrade the servers before the clients
+1. **MDS membership and local slot references.** First implement immutable
+   MDS membership records, durable before proposal, and `RESOLVE` by opaque
+   ID. Add only `membership_id` and plan guards to local slot records; no
+   layout revision, roster, peer identity or voter vector on OSTs. Update
+   client `MirrorConfig` and cached membership, width validation, voter-based
+   and joint quorums, local-role recovery, fencing of leaving slots and
+   bounded release. Test a running writer through membership and index
+   changes using actual durable MDS bindings, including same-layout voter
+   changes. Specify backup/restore and refusal on missing bindings here,
+   before migration is enabled. Upgrade servers before clients
    ([Breaking changes](#breaking-changes)).
-2. **MDS plans.** Implement ownership leases, generations, placement,
-   `OBJ_OPERATION_*` and `OBJ_RECONFIGURE_*`, and serve the published and
-   retained layouts through `RESOLVE`. Include settle and abort cleanup,
-   `-EBUSY` rules and the [reconstruction contract](#reconstructing-after-loss-of-the-mds-database).
+2. **MDS plans.** Add ownership leases, generations, placement,
+   `OBJ_OPERATION_*` and `OBJ_RECONFIGURE_*` around the stage-1 membership
+   store and register protocol. Include atomic publication, settle/abort
+   retirement, `-EBUSY` rules and recovery with restored bindings.
 3. **Executor and CLI.** `rawstor object migrate`, `rawstor object mirrors`,
    join and resume, `--abort`, `--attempts`, per-chunk progress.
 4. **Drain.** `rawstor location drain` (with `--dead`) and its status in
@@ -837,9 +950,10 @@ Stage 1 is the substance; the rest is policy, bookkeeping and tools.
 
 ## Open questions
 
-- **Recovery evidence.** Specify the durable representation of versioned
-  slot-to-target bindings for a lost MDS database, including a missing slot
-  and a partial joint commit ([Reconstruct](#reconstructing-after-loss-of-the-mds-database)).
+- **MDS membership backup.** Choose backup or journal replication and the
+  operator restore procedure, including witnesses, retirement evidence and
+  partial joint commits. OST-only recovery of changed membership is not
+  promised ([Reconstruct](#reconstructing-after-loss-of-the-mds-database)).
 - **Many chunks, one plan.** A plan per chunk is simple and resumable; an object
   of thousands of chunks may want a coalesced record.
 - **Coarser resync record** for a fill paced to a low rate (see *Executor*).
