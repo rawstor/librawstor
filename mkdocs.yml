@@ -51,6 +51,7 @@ nav:
       - Migration: migration.md
       - RawLogStore: rawlogstore.md
       - Security: security.md
+      - RDMA: rdma.md
       - Multi-attach: multiattach.md
       - CASPaxos: caspaxos.md
   - Development:
