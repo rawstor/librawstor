@@ -53,8 +53,6 @@
 
 #include <unordered_map>
 
-using rawstor::ChunkConfig;
-
 namespace {
 
 // An optional witness occupies the last location beyond the data width.
