@@ -74,24 +74,14 @@ RawstorObjectBallot ballot_to(const rawstd::caspaxos::Ballot& b) noexcept {
     return RawstorObjectBallot{b.counter, b.proposer};
 }
 
-// Whether accepting `next` over `prev` ends the copy's LOST state
-// (docs/multiattach.md, "Clearing LOST"): its resync completed (its role
-// turns from SYNCING to in-sync), or a heal of the in-sync copies ended
-// (`resync_owner` leaves, the roles stay and the sync set moves on). Both
-// mean the copies are equal again.
+// A completed copy clears only its own LOST mark. Both transitions change
+// the epoch, so a delayed decision cannot complete a different recovery.
 bool clears_lost(
     const RawstorObjectMeta& previous, const RawstorObjectConfig& next, uint8_t
 ) noexcept {
-    const auto& prev = previous.config;
-    if (next.role != RAWSTOR_OBJECT_MEMBER_IN_SYNC) {
-        return false;
-    }
-    if (previous.config.role == RAWSTOR_OBJECT_MEMBER_SYNCING) {
-        return true;
-    }
-    return prev.healing && prev.resync_owner != 0 && next.resync_owner == 0 &&
-           next.sync_id != prev.sync_id &&
-           previous.config.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+    return next.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC &&
+           (previous.config.role == RAWSTOR_OBJECT_MEMBER_SYNCING ||
+            previous.config.role == RAWSTOR_OBJECT_MEMBER_HEALING);
 }
 
 // Releases a member's record lock on every way out of a coroutine.
@@ -410,7 +400,8 @@ void Slot::CopyState::follow_role(
     RawstorObjectMemberRole role, uint64_t owner
 ) noexcept {
     std::lock_guard<std::mutex> guard(_resync_mu);
-    if (role == RAWSTOR_OBJECT_MEMBER_SYNCING) {
+    if (role == RAWSTOR_OBJECT_MEMBER_SYNCING ||
+        role == RAWSTOR_OBJECT_MEMBER_HEALING) {
         if (!_syncing.load() || owner != _owner) {
             _written.clear();
             _syncing.store(true);
@@ -2009,8 +2000,7 @@ rawstd::Task<bool> Slot::_sync_accept(
     const RawstorObjectConfig& config, RawstorObjectMeta& meta
 ) {
     if (member_index >= RAWSTOR_OBJECT_MAX_WIDTH ||
-        config.role > RAWSTOR_OBJECT_MEMBER_EXCLUDED ||
-        (config.healing && !config.resync_owner)) {
+        (unsigned int)config.role > RAWSTOR_OBJECT_MEMBER_HEALING) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
 

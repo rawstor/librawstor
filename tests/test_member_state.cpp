@@ -333,7 +333,6 @@ TEST(MemberStateTest, another_copys_resync_does_not_clear_lost) {
     config.roles[0] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
     ++config.epoch;
     config.resync_owner = 7;
-    config.healing = 0;
     run(*queue, rawstor::tests::force_config(*queue, f.target, 0, config));
     ++config.epoch;
     ++config.sync_id;
@@ -369,6 +368,32 @@ TEST(MemberStateTest, role_change_requires_a_new_epoch) {
     auto persisted = f.meta(*queue);
     EXPECT_EQ(persisted.config.epoch, config.epoch);
     EXPECT_EQ(persisted.config.role, RAWSTOR_OBJECT_MEMBER_SYNCING);
+}
+
+TEST(MemberStateTest, healing_role_change_requires_a_new_epoch) {
+    auto queue = rawio::Queue::create(64);
+    MemberObject f;
+    f.create(*queue);
+    auto meta = f.meta(*queue);
+    rawstor::ChunkConfig config = meta.config;
+    config.nroles = 1;
+    config.roles[0] = RAWSTOR_OBJECT_MEMBER_HEALING;
+    config.role = RAWSTOR_OBJECT_MEMBER_HEALING;
+    EXPECT_FALSE(
+        run(*queue, f.target.sync_accept(
+                        *queue, 0, rawstor::tests::above(meta), {}, config, meta
+                    ))
+    );
+    EXPECT_EQ(meta.config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    ++config.epoch;
+    EXPECT_TRUE(
+        run(*queue, f.target.sync_accept(
+                        *queue, 0, rawstor::tests::above(meta), {}, config, meta
+                    ))
+    );
+    auto persisted = f.meta(*queue);
+    EXPECT_EQ(persisted.config.epoch, config.epoch);
+    EXPECT_EQ(persisted.config.role, RAWSTOR_OBJECT_MEMBER_HEALING);
 }
 
 // An mds:// object passes its writer's departure on to the chunks it
@@ -452,7 +477,7 @@ void expect_clear_lost_with_writer(MemberObject& f) {
     meta = f.meta(*queue);
     EXPECT_EQ(meta.state, RAWSTOR_OBJECT_SYNC_STATE_DIRTY);
     EXPECT_EQ(meta.writers, 1u);
-    EXPECT_EQ(meta.config.epoch, config.epoch);
+    EXPECT_EQ(meta.config.epoch, config.epoch + 2);
     write_one(*queue, *second);
     run(*queue, second->close());
 }
@@ -565,7 +590,10 @@ TEST(MemberStateTest, ost_threads_share_copy_state_and_metadata_transitions) {
 
 namespace {
 
-void expect_copy_write_requests(const rawstd::URI& location) {
+void expect_copy_write_requests(
+    const rawstd::URI& location,
+    RawstorObjectMemberRole role = RAWSTOR_OBJECT_MEMBER_SYNCING
+) {
     auto queue = rawio::Queue::create(16);
     RawstdUUID id;
     ASSERT_EQ(rawstd_uuid7_init(&id), 0);
@@ -620,7 +648,7 @@ void expect_copy_write_requests(const rawstd::URI& location) {
     ));
 
     config.epoch = 7;
-    config.roles[0] = RAWSTOR_OBJECT_MEMBER_SYNCING;
+    config.roles[0] = role;
     run(*queue, rawstor::tests::force_config(*peer, id, 0, 0, config));
     ASSERT_EQ(
         run(*queue, writer->pwrite(
@@ -734,6 +762,20 @@ TEST(MemberStateTest, ost_forwards_copy_write_requests_to_slot) {
     expect_copy_write_requests(rawstd::URI("ost://127.0.0.1:8797"));
 }
 
+TEST(MemberStateTest, healing_preserves_concurrent_client_writes) {
+    rawstor::tests::TmpDir dir;
+    expect_copy_write_requests(
+        rawstd::URI(dir.uri()), RAWSTOR_OBJECT_MEMBER_HEALING
+    );
+}
+
+TEST(MemberStateTest, ost_healing_preserves_concurrent_client_writes) {
+    rawstor::tests::ObjectEnv env(8796, 8797);
+    expect_copy_write_requests(
+        rawstd::URI("ost://127.0.0.1:8797"), RAWSTOR_OBJECT_MEMBER_HEALING
+    );
+}
+
 TEST(MemberStateTest, clear_lost_keeps_an_open_writer_dirty) {
     MemberObject f;
     expect_clear_lost_with_writer(f);
@@ -820,8 +862,7 @@ TEST(ProtocolTest, metadata_round_trip_preserves_members_and_register) {
         input.config.sync_id = 42;
         input.config.sync_id_history[3] = 19;
         input.config.resync_owner = 11;
-        input.config.healing = 1;
-        input.config.role = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
+        input.config.role = RAWSTOR_OBJECT_MEMBER_HEALING;
         input.promised = {5, 7};
         input.accepted = {3, 9};
         RawstorFrameMetaPayload wire{};
@@ -838,8 +879,7 @@ TEST(ProtocolTest, metadata_round_trip_preserves_members_and_register) {
         EXPECT_EQ(output.config.sync_id, input.config.sync_id);
         EXPECT_EQ(output.config.sync_id_history[3], 19u);
         EXPECT_EQ(output.config.resync_owner, 11u);
-        EXPECT_EQ(output.config.healing, 1);
-        EXPECT_EQ(output.config.role, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+        EXPECT_EQ(output.config.role, RAWSTOR_OBJECT_MEMBER_HEALING);
         EXPECT_EQ(output.promised.counter, 5u);
         EXPECT_EQ(output.promised.proposer, 7u);
         EXPECT_EQ(output.accepted.counter, 3u);
@@ -858,18 +898,14 @@ TEST(ProtocolTest, conversion_rejects_unrepresentable_metadata) {
     EXPECT_EQ(rawstor_frame_meta_encode(&wire, &meta), EINVAL);
     meta.spec.chunk_size = 4096;
     ASSERT_EQ(rawstor_frame_meta_encode(&wire, &meta), 0);
-    wire.config.healing = 2;
-    EXPECT_EQ(rawstor_frame_meta_decode(&wire, &meta), EINVAL);
-    wire.config.healing = 0;
     wire.chunk_shift = 64;
     EXPECT_EQ(rawstor_frame_meta_decode(&wire, &meta), EPROTO);
     wire.chunk_shift = 12;
     wire.member_role = 0;
     EXPECT_EQ(rawstor_frame_meta_decode(&wire, &meta), EPROTO);
     wire.member_role = RAWSTOR_MEMBER_DATA;
-    wire.config.role = static_cast<RawstorObjectMemberRole>(
-        RAWSTOR_OBJECT_MEMBER_EXCLUDED + 1
-    );
+    wire.config.role =
+        static_cast<RawstorObjectMemberRole>(RAWSTOR_OBJECT_MEMBER_HEALING + 1);
     EXPECT_EQ(rawstor_frame_meta_decode(&wire, &meta), EPROTO);
 }
 
@@ -881,10 +917,9 @@ TEST(ProtocolTest, config_encoding_preserves_the_local_role) {
     ASSERT_EQ(rawstor_frame_config_encode(&wire, &config), 0);
     EXPECT_EQ(wire.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     EXPECT_EQ(wire.epoch, 0u);
-    EXPECT_EQ(sizeof(wire), 58u);
-    config.role = static_cast<RawstorObjectMemberRole>(
-        RAWSTOR_OBJECT_MEMBER_EXCLUDED + 1
-    );
+    EXPECT_EQ(sizeof(wire), 57u);
+    config.role =
+        static_cast<RawstorObjectMemberRole>(RAWSTOR_OBJECT_MEMBER_HEALING + 1);
     EXPECT_EQ(rawstor_frame_config_encode(&wire, &config), EINVAL);
 }
 

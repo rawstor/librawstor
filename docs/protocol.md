@@ -286,10 +286,10 @@ covers the data that follows a `WRITE` (same hash as a response's), 0
 otherwise. `flags`:
 `RAWSTOR_FLAG_SYNC` (durable before the response; `WRITE`, `WRITE_ZEROES`),
 `RAWSTOR_FLAG_UNMAP` (may deallocate; `WRITE_ZEROES`),
-`RAWSTOR_FLAG_RESYNC` (a resync's copy onto a `SYNCING` member: written
-only where no client write reached since the member became `SYNCING`,
+`RAWSTOR_FLAG_RESYNC` (a resync's copy onto a `SYNCING` or `HEALING` member: written
+only where no client write reached since the member entered that role,
 answered with the whole length; `WRITE`, `WRITE_ZEROES`). A copy that
-keeps no record of client writes -- not `SYNCING`, or `SYNCING` since
+keeps no record of client writes -- neither `SYNCING` nor `HEALING`, or tracking since
 before the server started -- refuses it with `-ESTALE`
 ([multi-attach](multiattach.md#resync-across-processes)).
 
@@ -370,14 +370,15 @@ client sends back the one the previous page returned and does not read it.
      +-------------------------------------------+
 ```
 
-### Config — 58 bytes
+### Config — 57 bytes
 
-The configuration carries the sync set and the current resync owner.
-After copying finishes, the first heal-finalization decision records
-`healing = 1` with a nonzero owner. The next decision releases the owner
-and changes the sync ID, clearing LOST on participating in-sync copies.
-Ordinary resync uses `healing = 0`; its completion clears LOST on the
-returning copy.
+The configuration carries the sync set, the current recovery owner and
+this copy's role: `UNKNOWN = 0`, `IN_SYNC = 1`, `SYNCING = 2`,
+`EXCLUDED = 3`, `HEALING = 4`. A heal decides `HEALING` before copying,
+then `IN_SYNC` after flush at a higher epoch. The copy keeps its quorum
+vote while healing. Both `SYNCING` and `HEALING` record client-written
+ranges for protected `RESYNC` writes. Their transition to `IN_SYNC`
+clears only that copy's LOST state.
 
 SYNC_ACCEPT proposes one member's `role`. The complete role vector
 is internal client state. META returns the same per-copy configuration.
@@ -388,8 +389,7 @@ is internal client state. META returns the same per-copy configuration.
 | 8 | sync_id | 8 |
 | 16 | sync_id_history | 32 |
 | 48 | resync_owner | 8 |
-| 56 | healing | 1 |
-| 57 | role | 1 |
+| 56 | role | 1 |
 
 ### Ballot — 16 bytes
 
@@ -426,27 +426,7 @@ OST shutdown stops socket reception, including incomplete requests, then
 drains admitted requests and slot departures before destroying the I/O queue,
 allowing the final consistency state to reach storage.
 
-```text
-     +0         +1         +2         +3         +4         +5         +6         +7
-     +---------------------------------------------------------------------------------------+
-  0  |                                                                                       |
-     |                                 uint8_t object_id[16]                                 |
-     |                                                                                       |
-  8  |                                                                                       |
-     |                                                                                       |
-     +---------------------------------------------------------------------------------------+
- 16  |                                 uint64_t chunk_offset                                 |
-     |                                                                                       |
-     +---------------------------------------------------------------------------------------+
- 24  Config (58 bytes)
-     +----------+----------+----------+
-337  |  flags   | member_  |  state   |
-     |          |  index   |          |
-     +----------+----------+----------+
-340
-```
-
-### SyncPropose — 114 bytes
+### SyncPropose — 113 bytes
 
 SYNC_PREPARE uses the object ID, chunk offset and ballot. SYNC_ACCEPT also
 sends `next` and the receiving member's configuration. The role is carried
@@ -458,7 +438,7 @@ in `config.role`.
 | 16 | chunk_offset | 8 |
 | 24 | ballot | 16 |
 | 40 | next | 16 |
-| 56 | Config | 58 |
+| 56 | Config | 57 |
 
 ### Allocate — 60 bytes
 
@@ -573,7 +553,7 @@ null-terminated. An OST answers `-ENOSYS`.
      +---------------------+
 ```
 
-### Meta — 122 bytes
+### Meta — 121 bytes
 
 The response describes one copy. `config.role` is its own
 `RawstorObjectMemberRole` at `config.epoch`. Clients reconstruct membership from the
@@ -588,14 +568,14 @@ local roles reported by the members.
 | 26 | width | 1 |
 | 27 | member_role | 1 |
 | 28 | writers | 4 |
-| 32 | Config | 58 |
-| 90 | promised ballot | 16 |
-| 106 | accepted ballot | 16 |
+| 32 | Config | 57 |
+| 89 | promised ballot | 16 |
+| 105 | accepted ballot | 16 |
 
-### SyncReply — 123 bytes
+### SyncReply — 122 bytes
 
 `SYNC_PREPARE` and `SYNC_ACCEPT` return an `ok` byte followed by
-[Meta](#meta--122-bytes) at offset 1. Both acceptance and refusal return the
+[Meta](#meta--121-bytes) at offset 1. Both acceptance and refusal return the
 copy's actual record. The C callback returns 1 for acceptance, 0 for
 refusal, or negative errno for failure.
 

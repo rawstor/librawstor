@@ -75,7 +75,6 @@ bool member_has_config(
     return member.config.sync_id == config.sync_id &&
            member.config.epoch == config.epoch &&
            member.config.resync_owner == config.resync_owner &&
-           member.config.healing == config.healing &&
            memcmp(
                member.config.sync_id_history, config.sync_id_history,
                sizeof(config.sync_id_history)
@@ -87,6 +86,7 @@ bool member_matches_config(
 ) noexcept {
     return member_has_config(member, config) &&
            (member.config.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC ||
+            member.config.role == RAWSTOR_OBJECT_MEMBER_HEALING ||
             (member.config.epoch == 0 &&
              member.config.role == RAWSTOR_OBJECT_MEMBER_UNKNOWN));
 }
@@ -447,16 +447,15 @@ private:
     // transition lock.
     const uint64_t _proposer_id;
     rawstd::caspaxos::Proposer<ChunkConfig> _proposer;
-    // The in-sync copies are being healed from the reference (F5): the
-    // register names this process the owner meanwhile.
-    bool _healing = false;
-
     void _fill_roles(ChunkConfig& config) const noexcept {
         config.nroles = static_cast<uint8_t>(_states.size());
         for (size_t i = 0; i < _states.size(); ++i) {
             switch (state(i)) {
             case MemberState::IN_SYNC:
-                config.roles[i] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+                config.roles[i] =
+                    _config.roles[i] == RAWSTOR_OBJECT_MEMBER_HEALING
+                        ? RAWSTOR_OBJECT_MEMBER_HEALING
+                        : RAWSTOR_OBJECT_MEMBER_IN_SYNC;
                 break;
             case MemberState::SYNCING:
                 config.roles[i] = RAWSTOR_OBJECT_MEMBER_SYNCING;
@@ -501,7 +500,13 @@ public:
     rawstd::caspaxos::Proposer<ChunkConfig>& proposer() noexcept {
         return _proposer;
     }
-    void set_healing_locked(bool healing) noexcept { _healing = healing; }
+    bool healing_locked(size_t member) const noexcept {
+        return _config.roles[member] == RAWSTOR_OBJECT_MEMBER_HEALING;
+    }
+    bool healing(size_t member) {
+        std::lock_guard<std::mutex> guard(_mutex);
+        return healing_locked(member);
+    }
     uint64_t proposer_id() const noexcept { return _proposer_id; }
     // What `resync_owner` names while a resync or a heal runs: this writer
     // (the high 48 bits) and the run (the low 16, the number of the resync
@@ -696,14 +701,13 @@ public:
         // as long as a member is syncing: it must not take another writer's
         // resync for its own, nor for nobody's.
         config.resync_owner = 0;
-        if (!joining && (_resync || _healing)) {
+        if (!joining && _resync) {
             config.resync_owner = resync_owner_locked();
-            config.healing = _healing;
         } else if (!joining) {
             for (size_t i = 0; i < config.nroles; ++i) {
-                if (config.roles[i] == RAWSTOR_OBJECT_MEMBER_SYNCING) {
+                if (config.roles[i] == RAWSTOR_OBJECT_MEMBER_SYNCING ||
+                    config.roles[i] == RAWSTOR_OBJECT_MEMBER_HEALING) {
                     config.resync_owner = _config.resync_owner;
-                    config.healing = _config.healing;
                     break;
                 }
             }
@@ -769,17 +773,17 @@ public:
         }
         return config;
     }
-    void start_heal_locked(const Chunk* owner, size_t member) {
+    ChunkConfig start_heal_locked(const Chunk* owner, size_t member) {
         assert(
             can_start_resync_locked() && state(member) == MemberState::IN_SYNC
         );
         _resync = std::make_unique<MirrorResync>(
             ++_resync_generation, owner, member, _size, RESYNC_CHUNK, true
         );
-    }
-    void announce_heal_locked() {
-        _resync->announce();
-        _resync_changed();
+        ChunkConfig config = configuration_locked();
+        ++config.epoch;
+        config.roles[member] = RAWSTOR_OBJECT_MEMBER_HEALING;
+        return config;
     }
     void finish_heal_locked() noexcept {
         assert(_resync && _resync->heal());
@@ -828,6 +832,7 @@ public:
                 }
                 to(MemberState::SYNCING);
                 break;
+            case RAWSTOR_OBJECT_MEMBER_HEALING:
             case RAWSTOR_OBJECT_MEMBER_IN_SYNC:
                 // A member this process is excluding stays so, whatever the
                 // decision says: its writes failed here, none may be
@@ -855,6 +860,12 @@ public:
             }
         }
         adopt_locked(v);
+        if (v.resync_owner != 0 && !owns(v.resync_owner)) {
+            _unhealed.assign(_states.size(), false);
+            _reference.store(
+                static_cast<size_t>(-1), std::memory_order_release
+            );
+        }
         if (!needs_new_identity_locked()) {
             complete_dirty_barrier_locked();
         }
@@ -875,7 +886,7 @@ public:
         _records[member] = config;
         // Already SYNCING when a decision naming it so was taken over
         // meanwhile.
-        if (state(member) != MemberState::SYNCING) {
+        if (!_resync->heal() && state(member) != MemberState::SYNCING) {
             _states[member]->set(MemberState::SYNCING);
         }
         // The decision recorded the set the way the dirty barrier would.
@@ -1711,9 +1722,9 @@ struct Chunk::RegisterTransport {
         }
         if (incomplete) {
             result.resync_owner = 0;
-            result.healing = 0;
             for (size_t i = 0; i < result.nroles; ++i) {
-                if (result.roles[i] == RAWSTOR_OBJECT_MEMBER_SYNCING) {
+                if (result.roles[i] == RAWSTOR_OBJECT_MEMBER_SYNCING ||
+                    result.roles[i] == RAWSTOR_OBJECT_MEMBER_HEALING) {
                     result.roles[i] = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
                 }
             }
@@ -1859,8 +1870,10 @@ void Chunk::_adopt_locked(const ChunkConfig& v) {
         _members[i].reachable = false;
     }
     MirrorResync* r = c.resync_locked();
-    if (r != nullptr && r->announced() && !r->heal() &&
-        _state(r->member()) != MemberState::SYNCING && !r->committing()) {
+    if (r != nullptr && r->announced() && !r->committing() &&
+        (v.resync_owner != c.resync_owner_locked() ||
+         (r->heal() ? !c.healing_locked(r->member())
+                    : _state(r->member()) != MemberState::SYNCING))) {
         _resync_abort_locked(
             r->generation(), "another writer decided the configuration"
         );
@@ -2052,7 +2065,9 @@ void Chunk::_reconcile_sync_set() {
         if (!current || !member_matches_config(_members[i].meta, *current)) {
             state[i] = MemberState::STALE;
         } else {
-            data_sources += !_members[i].witness;
+            data_sources +=
+                !_members[i].witness &&
+                _members[i].meta.config.role != RAWSTOR_OBJECT_MEMBER_HEALING;
         }
     }
     size_t reachable = 0;
@@ -2113,7 +2128,9 @@ void Chunk::_reconcile_sync_set() {
             other_writers |= m.reachable && m.meta.writers > 1;
         }
         auto data = [&](size_t i) {
-            return state[i] == MemberState::IN_SYNC && !_members[i].witness;
+            return state[i] == MemberState::IN_SYNC && !_members[i].witness &&
+                   _members[i].meta.config.role !=
+                       RAWSTOR_OBJECT_MEMBER_HEALING;
         };
         for (size_t i = 0; !other_writers && i < _members.size(); ++i) {
             if (data(i) &&
@@ -2124,8 +2141,14 @@ void Chunk::_reconcile_sync_set() {
                 reference = i;
             }
         }
+        bool foreign_heal = false;
+        for (const Member& m : _members) {
+            foreign_heal |= m.meta.config.role == RAWSTOR_OBJECT_MEMBER_HEALING;
+        }
         for (size_t i = 0;
-             reference != static_cast<size_t>(-1) && i < _members.size(); ++i) {
+             !foreign_heal && reference != static_cast<size_t>(-1) &&
+             i < _members.size();
+             ++i) {
             if (data(i) && i != reference &&
                 _members[i].meta.state != RAWSTOR_OBJECT_SYNC_STATE_CLEAN) {
                 unhealed.push_back(i);
@@ -2146,11 +2169,15 @@ void Chunk::_reconcile_sync_set() {
     memcpy(
         config.sync_id_history, sync_id_history, sizeof(config.sync_id_history)
     );
+    config.resync_owner = current ? current->resync_owner : 0;
     config.nroles = static_cast<uint8_t>(_members.size());
     for (size_t i = 0; i < state.size(); ++i) {
-        config.roles[i] = state[i] == MemberState::IN_SYNC
-                              ? RAWSTOR_OBJECT_MEMBER_IN_SYNC
-                              : RAWSTOR_OBJECT_MEMBER_EXCLUDED;
+        config.roles[i] =
+            state[i] == MemberState::IN_SYNC
+                ? (_members[i].meta.config.role == RAWSTOR_OBJECT_MEMBER_HEALING
+                       ? RAWSTOR_OBJECT_MEMBER_HEALING
+                       : RAWSTOR_OBJECT_MEMBER_IN_SYNC)
+                : RAWSTOR_OBJECT_MEMBER_EXCLUDED;
     }
     c.initialize_locked(
         state, std::move(records), size, config, unrecorded_stale
@@ -2348,7 +2375,8 @@ rawstd::Task<void> Chunk::_record(bool bump, size_t joining, bool* joined) {
             }
             if (joining &&
                 (!c.resync_locked() ||
-                 _state(c.resync_locked()->member()) != MemberState::SYNCING)) {
+                 (_state(c.resync_locked()->member()) != MemberState::SYNCING &&
+                  !c.resync_locked()->heal()))) {
                 joining = 0;
             }
             if (joining) {
@@ -2356,7 +2384,8 @@ rawstd::Task<void> Chunk::_record(bool bump, size_t joining, bool* joined) {
                 // Without a majority among the members already in the set
                 // the joiner takes part in the decision itself. No write
                 // goes on then, for a write quorum is lacking.
-                joiner_votes = targets.size() * 2 <= _members.size();
+                joiner_votes = c.resync_locked()->heal() ||
+                               targets.size() * 2 <= _members.size();
                 accepting[joiner] = joiner_votes;
             }
             if (targets.empty() ||
@@ -2401,8 +2430,9 @@ rawstd::Task<void> Chunk::_record(bool bump, size_t joining, bool* joined) {
             }
             if (failed.empty()) {
                 if (joining && (!c.resync_locked() ||
-                                _state(c.resync_locked()->member()) !=
-                                    MemberState::SYNCING)) {
+                                (_state(c.resync_locked()->member()) !=
+                                     MemberState::SYNCING &&
+                                 !c.resync_locked()->heal()))) {
                     // The rejoin was aborted while these records were in
                     // flight. Record its exclusion before acknowledging.
                     joining = 0;
@@ -2828,11 +2858,10 @@ bool Chunk::_resync_leave(
     return degrade;
 }
 
-// Picks the first STALE, reachable member (no resync already running) and
-// starts bringing it back into the set, with this Chunk as the resync's
-// owner. A no-op for a single-target object, with no such member, or with
-// an empty object.
-rawstd::DetachedTask Chunk::_resync_maybe_start() {
+// Starts copying a reachable STALE member back into the set, or healing
+// the next member that needs repair. This Chunk owns the copy. A no-op for a
+// single-target object, with no such member, or with an empty object.
+rawstd::DetachedTask Chunk::_resync_maybe_start(bool heal) {
     // Unlike the rest of this function's own co_awaits (narrowly caught
     // below, by design -- a transient wire error there just means "try
     // again next tick/probe"), an allocation failure has nothing narrower
@@ -2848,8 +2877,20 @@ rawstd::DetachedTask Chunk::_resync_maybe_start() {
             co_return;
         }
 
-        auto candidate = [this]() {
-            if (_in_sync_count() == 0) {
+        auto candidate = [this, &c, heal]() {
+            if (heal) {
+                size_t idx = c.next_unhealed_locked(_members.size());
+                size_t ref = c.reference();
+                if (idx < _members.size() && ref < _members.size() &&
+                    _members[idx].slot && _members[idx].reachable &&
+                    _members[ref].slot && _members[ref].reachable) {
+                    return idx;
+                }
+                return _members.size();
+            }
+            const auto config = c.configuration_locked();
+            if (_in_sync_count() == 0 ||
+                (config.resync_owner != 0 && !c.owns(config.resync_owner))) {
                 return _members.size();
             }
             for (size_t i = 0; i < _members.size(); ++i) {
@@ -2879,14 +2920,15 @@ rawstd::DetachedTask Chunk::_resync_maybe_start() {
             if (idx == _members.size()) {
                 co_return;
             }
-            m = c.start_resync_locked(
-                this, idx, _members[idx].witness ? 0 : _spec.size
-            );
+            m = heal ? c.start_heal_locked(this, idx)
+                     : c.start_resync_locked(
+                           this, idx, _members[idx].witness ? 0 : _spec.size
+                       );
             generation = c.resync_locked()->generation();
         }
 
         rawstd_info(
-            "Mirror resync: bringing a stale member back: %s\n",
+            "Mirror %s: copying onto member: %s\n", heal ? "heal" : "resync",
             _member_str(_members[idx]).c_str()
         );
 
@@ -2962,7 +3004,9 @@ rawstd::DetachedTask Chunk::_resync_maybe_start() {
                             "Mirror resync: SYNCING mark failed: %s\n",
                             strerror(error)
                         );
-                        _members[idx].reachable = false;
+                        if (error != ESTALE) {
+                            _members[idx].reachable = false;
+                        }
                     }
                 } else {
                     // Attach before notifying watchers, preserving the start
@@ -3229,7 +3273,9 @@ rawstd::DetachedTask Chunk::_resync_run(uint64_t generation) {
             auto source_ok = [&](size_t i) {
                 return !(heal && i == idx) && !_members[i].witness &&
                        _state(i) == MemberState::IN_SYNC && _members[i].slot &&
-                       _members[i].reachable;
+                       _members[i].reachable &&
+                       _members[i].meta.config.role !=
+                           RAWSTOR_OBJECT_MEMBER_HEALING;
             };
             size_t src = _members.size();
             if (heal) {
@@ -3297,10 +3343,8 @@ rawstd::DetachedTask Chunk::_resync_run(uint64_t generation) {
             const char* data = buf.data();
             bool zero = data[0] == 0 && memcmp(data, data + 1, len - 1) == 0;
 
-            // The copy of a resync is a RESYNC write: the member applies it
-            // to the bytes no client write reached since it became SYNCING,
-            // whichever writer sent them. A heal is written plainly: its
-            // member is in the set and takes every write as usual.
+            // RESYNC writes preserve every client-written range recorded
+            // by the target since it entered SYNCING or HEALING.
             size_t wresult = 0;
             int werror = 0;
             for (int attempt = 0; attempt < 3; ++attempt) {
@@ -3308,19 +3352,13 @@ rawstd::DetachedTask Chunk::_resync_run(uint64_t generation) {
                 try {
                     Slot& target = *_members[idx].slot;
                     if (zero) {
-                        wresult = heal ? co_await target.write_zeroes(
-                                             len, off, true, false, _epoch()
-                                         )
-                                       : co_await target.resync_write_zeroes(
-                                             len, off, true, false, _epoch()
-                                         );
+                        wresult = co_await target.resync_write_zeroes(
+                            len, off, true, false, _epoch()
+                        );
                     } else {
-                        wresult = heal ? co_await target.pwrite(
-                                             data, len, off, false, _epoch()
-                                         )
-                                       : co_await target.resync_pwrite(
-                                             data, len, off, false, _epoch()
-                                         );
+                        wresult = co_await target.resync_pwrite(
+                            data, len, off, false, _epoch()
+                        );
                     }
                 } catch (const std::system_error& e) {
                     werror = e.code().value();
@@ -3488,108 +3526,51 @@ rawstd::Task<void> Chunk::_resync_finish(uint64_t generation) {
     _heal_maybe_start();
 }
 
-/*
- * Starts healing the first member a vanished writer may have left different
- * from the reference copy (case F5), with this Chunk as the owner. The member
- * is in the set all along: it votes, takes every write, and the sweep only
- * overwrites regions with the reference's content. Its LOST mark stays
- * until all of them are healed.
- */
+// A heal uses the same durable start and protected sweep as a resync,
+// while keeping the member in the write quorum.
 void Chunk::_heal_maybe_start() {
-    if (_closing || _readonly || _members.size() == 1) {
-        return;
+    if (!_readonly && !_closing) {
+        _resync_maybe_start(true);
     }
-    MirrorControl& c = *_control;
-    uint64_t generation = 0;
-    {
-        std::lock_guard<std::mutex> lock(c.mutex());
-        if (!c.can_start_resync_locked()) {
-            return;
-        }
-        size_t idx = c.next_unhealed_locked(_members.size());
-        if (idx == _members.size()) {
-            return;
-        }
-        size_t ref = c.reference();
-        if (!_members[idx].slot || !_members[idx].reachable ||
-            ref >= _members.size() || !_members[ref].slot ||
-            !_members[ref].reachable) {
-            return;
-        }
-        c.start_heal_locked(this, idx);
-        generation = c.resync_locked()->generation();
-        rawstd_info(
-            "Mirror heal: copying %s onto: %s\n",
-            _member_str(_members[ref]).c_str(),
-            _member_str(_members[idx]).c_str()
-        );
-        _resync_attach_locked(generation);
-        c.announce_heal_locked();
-    }
-    _resync_run(generation);
 }
 
-/*
- * Every region of a member is copied. Once all members are healed, the LOST
- * marks are cleared: the copies are equal again. Without a write yet the
- * copies are then CLEAN; the first write marks them DIRTY as usual.
- */
+// Flush before deciding HEALING -> IN_SYNC. Only this member clears LOST.
 rawstd::Task<void> Chunk::_heal_finish(uint64_t generation) {
     MirrorControl& c = *_control;
-
     co_await _lock();
-
-    bool gone = false;
-    bool all_healed = false;
-    {
-        std::lock_guard<std::mutex> lock(c.mutex());
-        MirrorResync* r = c.resync_locked();
-        gone = r == nullptr || r->generation() != generation;
-        if (!gone) {
-            c.finish_heal_locked();
-            _resync_attached = 0;
-            all_healed =
-                c.next_unhealed_locked(_members.size()) == _members.size();
-        }
-    }
-    if (gone) {
-        _unlock();
-        co_return;
-    }
-
-    // The heal ends in two decisions: the first names this process the
-    // owner of a heal, the second takes the ownership away with a new sync
-    // set while the roles stay. The copies hold the same data now, and
-    // taking part in that second decision ends their LOST state.
-    bool lost = false;
-    for (size_t i = 0; all_healed && i < _members.size(); ++i) {
-        lost |= _state(i) == MemberState::IN_SYNC && !_members[i].witness &&
-                _members[i].meta.state == RAWSTOR_OBJECT_SYNC_STATE_LOST;
-    }
-    if (lost) {
-        try {
-            {
-                std::lock_guard<std::mutex> lock(c.mutex());
-                c.set_healing_locked(true);
+    try {
+        size_t idx;
+        {
+            std::lock_guard<std::mutex> lock(c.mutex());
+            MirrorResync* r = c.resync_locked();
+            if (!r || r->generation() != generation) {
+                _unlock();
+                co_return;
             }
-            co_await _record(false, 0);
-            {
-                std::lock_guard<std::mutex> lock(c.mutex());
-                c.set_healing_locked(false);
-            }
-            co_await _record(true, 0);
-        } catch (const std::system_error& e) {
-            rawstd_error(
-                "Mirror heal: state update failed: %s\n",
-                strerror(e.code().value())
-            );
+            idx = r->member();
         }
-        std::lock_guard<std::mutex> lock(c.mutex());
-        c.set_healing_locked(false);
+        co_await _members[idx].slot->flush(_epoch());
+        bool joined = false;
+        co_await _record(false, 1, &joined);
+        {
+            std::lock_guard<std::mutex> lock(c.mutex());
+            MirrorResync* r = c.resync_locked();
+            if (r && r->generation() == generation) {
+                if (!joined || c.healing_locked(idx)) {
+                    _resync_abort_locked(generation, "heal completion failed");
+                } else {
+                    c.finish_heal_locked();
+                    _resync_attached = 0;
+                    _owned_syncing = static_cast<size_t>(-1);
+                    _members[idx].read_trusted = true;
+                }
+            }
+        }
+    } catch (const std::exception& e) {
+        _resync_abort(generation, "heal completion failed");
+        rawstd_error("Mirror heal: %s\n", e.what());
     }
-
     _unlock();
-
     _heal_maybe_start();
 }
 
@@ -3643,6 +3624,8 @@ rawstd::Task<void> Chunk::_resync_release() {
         co_return;
     }
     size_t idx = std::exchange(_owned_syncing, static_cast<size_t>(-1));
+    // An interrupted heal retains its quorum vote. Its next owner restarts
+    // the protected sweep after the lease instead of excluding a healthy copy.
     if (_state(idx) == MemberState::IN_SYNC) {
         co_return;
     }
@@ -3806,13 +3789,15 @@ rawstd::DetachedTask Chunk::_resync_lease(uint64_t generation) {
  */
 rawstd::DetachedTask Chunk::_lease_watch() {
     BackgroundGuard guard(*this);
+    MirrorControl& c = *_control;
     if (_closing || _lease_pending || _resync_attached != 0) {
         co_return;
     }
     size_t idx = _members.size();
     size_t source = _members.size();
     for (size_t i = 0; i < _members.size(); ++i) {
-        if (idx == _members.size() && _state(i) == MemberState::SYNCING) {
+        if (idx == _members.size() &&
+            (_state(i) == MemberState::SYNCING || c.healing(i))) {
             idx = i;
         }
         if (source == _members.size() && _state(i) == MemberState::IN_SYNC &&
@@ -3847,11 +3832,29 @@ rawstd::DetachedTask Chunk::_lease_watch() {
             co_return;
         }
         rawstd_warning(
-            "Mirror resync: the writer running it is silent, excluding the "
-            "member: %s\n",
+            "Mirror recovery: the writer running it is silent: %s\n",
             _member_str(_members[idx]).c_str()
         );
         _lease_member = static_cast<size_t>(-1);
+        if (c.healing(idx)) {
+            size_t reference = _members.size();
+            for (size_t i = 0; i < _members.size(); ++i) {
+                if (i != idx && _state(i) == MemberState::IN_SYNC &&
+                    !c.healing(i) && !_members[i].witness && _members[i].slot &&
+                    _members[i].reachable) {
+                    reference = i;
+                    break;
+                }
+            }
+            if (reference < _members.size()) {
+                {
+                    std::lock_guard<std::mutex> guard(c.mutex());
+                    c.set_unhealed_locked({idx}, reference);
+                }
+                _heal_maybe_start();
+            }
+            co_return;
+        }
         co_await _lock();
         try {
             if (_state(idx) == MemberState::SYNCING && _resync_attached == 0) {
@@ -3871,82 +3874,14 @@ rawstd::DetachedTask Chunk::_lease_watch() {
 }
 
 /*
- * Excludes the copy `idx` from the set because it is to be healed, not
- * because it failed: the change is a function of the configuration the
- * register has decided, so that a writer that found the same copy first, or
- * took another one out meanwhile, is not repeated or added to. It is not made
- * when it would leave fewer than a write quorum in the set, and then the
- * writers go on, none the worse. Takes the decision over whatever it was.
- * Returns whether the copy is excluded.
- */
-rawstd::Task<bool> Chunk::_exclude_for_heal(size_t idx) {
-    MirrorControl& c = *_control;
-    co_await _lock();
-    bool excluded = false;
-    try {
-        std::vector<bool> accepting(_members.size(), false);
-        {
-            std::lock_guard<std::mutex> guard(c.mutex());
-            for (size_t i = 0; i < _members.size(); ++i) {
-                accepting[i] = _state(i) == MemberState::IN_SYNC;
-            }
-        }
-        RegisterTransport transport{
-            *this, accepting, std::vector<bool>(_members.size(), false)
-        };
-        const size_t n = _members.size();
-        ChunkConfig decided = co_await c.proposer().change(
-            transport,
-            [&](const ChunkConfig& current) -> std::optional<ChunkConfig> {
-                if (current.nroles != n ||
-                    current.roles[idx] != RAWSTOR_OBJECT_MEMBER_IN_SYNC) {
-                    return std::nullopt;
-                }
-                size_t votes = 0;
-                for (size_t i = 0; i < n; ++i) {
-                    votes += current.roles[i] == RAWSTOR_OBJECT_MEMBER_IN_SYNC;
-                }
-                if (_below_write_quorum(votes - 1)) {
-                    return std::nullopt;
-                }
-                ChunkConfig next = current;
-                ++next.epoch;
-                memmove(
-                    &next.sync_id_history[1], next.sync_id_history,
-                    (RAWSTOR_OBJECT_SYNC_ID_HISTORY - 1) * sizeof(uint64_t)
-                );
-                next.sync_id_history[0] = current.sync_id;
-                next.sync_id = random_sync_id();
-                next.roles[idx] = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
-                return next;
-            }
-        );
-        std::lock_guard<std::mutex> guard(c.mutex());
-        if (decided.epoch > c.epoch_locked()) {
-            _adopt_locked(decided);
-        }
-        excluded = _state(idx) != MemberState::IN_SYNC;
-    } catch (const std::system_error& e) {
-        rawstd_warning(
-            "Mirror heal: excluding a LOST copy failed: %s\n",
-            strerror(e.code().value())
-        );
-    }
-    _unlock();
-    co_return excluded;
-}
-
-/*
  * A writer that vanished while others go on leaves the copies it wrote LOST;
  * the copies may differ in its unacknowledged writes. Those writes cannot be
- * told apart from the others', so a LOST copy is made equal to a copy that is
- * not: it is excluded like a failed one and resynced, which the other writers
- * duplicate their writes into and the member keeps the record of. The
- * resync clears LOST.
+ * told apart from the others', so a LOST copy is made equal to a reference
+ * under the HEALING role. It retains its vote and receives every write;
+ * protected RESYNC writes preserve concurrent client writes.
  *
- * Only one copy at a time, and only while the rest of the set stays a write
- * quorum. The reference is the first copy that is not LOST; when all are, the
- * first one, and it is healed last, from the others.
+ * Only one copy at a time. The reference is the first copy that is not LOST;
+ * when all are, the first one, and it is healed last, from the others.
  */
 rawstd::DetachedTask Chunk::_lost_watch() {
     BackgroundGuard guard(*this);
@@ -3972,6 +3907,9 @@ rawstd::DetachedTask Chunk::_lost_watch() {
     }
     std::vector<size_t> data;
     for (size_t i = 0; i < _members.size(); ++i) {
+        if (c.healing(i)) {
+            co_return;
+        }
         if (_state(i) == MemberState::IN_SYNC && !_members[i].witness &&
             _members[i].slot && _members[i].reachable) {
             data.push_back(i);
@@ -4017,8 +3955,7 @@ rawstd::DetachedTask Chunk::_lost_watch() {
                 break;
             }
         }
-        if (healee == data.size() ||
-            _below_write_quorum(_in_sync_count() - 1)) {
+        if (healee == data.size()) {
             co_return;
         }
         rawstd_info(
@@ -4026,7 +3963,13 @@ rawstd::DetachedTask Chunk::_lost_watch() {
             "it: %s\n",
             _member_str(_members[data[healee]]).c_str()
         );
-        co_await _exclude_for_heal(data[healee]);
+        {
+            std::lock_guard<std::mutex> guard(c.mutex());
+            if (c.can_start_resync_locked()) {
+                c.set_unhealed_locked({data[healee]}, data[reference]);
+            }
+        }
+        _heal_maybe_start();
     } catch (const std::system_error& e) {
         rawstd_warning(
             "Mirror heal: looking for LOST copies failed: %s\n",
@@ -4253,7 +4196,7 @@ rawstd::Task<size_t> Chunk::_read(
     order.reserve(_members.size());
     for (size_t i = 0; i < _members.size(); ++i) {
         if (!_members[i].witness && _state(i) == MemberState::IN_SYNC &&
-            _members[i].slot) {
+            _members[i].slot && !_control->healing(i)) {
             order.push_back(i);
         }
     }

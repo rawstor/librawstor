@@ -160,6 +160,8 @@ enum RawstorObjectSyncStateValue {
  * SYNCING   - an online resync onto the member was started and has not
  *             completed: its content must not be trusted.
  * EXCLUDED  - the member is out of the set.
+ * HEALING   - the member stays in the write quorum and receives client writes
+ *             while its content is repaired; it cannot serve reads.
  *
  * A role is the writer's decision about a member; a copy's own state
  * (RawstorObjectSyncStateValue) is what the copy knows of its writers.
@@ -169,6 +171,7 @@ enum RawstorObjectMemberRole {
     RAWSTOR_OBJECT_MEMBER_IN_SYNC = 1,
     RAWSTOR_OBJECT_MEMBER_SYNCING = 2,
     RAWSTOR_OBJECT_MEMBER_EXCLUDED = 3,
+    RAWSTOR_OBJECT_MEMBER_HEALING = 4,
 };
 
 /**
@@ -183,8 +186,8 @@ struct RawstorObjectBallot {
 /**
  * @brief The chunk's configuration, the value of its register.
  *
- * The sync set (`epoch`, `sync_id` and its history), resync ownership,
- * healing state and this copy's own role. Accepted through the register
+ * The sync set (`epoch`, `sync_id` and its history), recovery ownership
+ * and this copy's own role. Accepted through the register
  * (rawstor_target_sync_prepare(), rawstor_target_sync_accept()) and returned
  * in RawstorObjectMeta. A
  * sync_id of 0 marks a legacy copy that has never been part of an
@@ -198,10 +201,8 @@ struct RawstorObjectConfig {
     uint64_t sync_id; /**< Id of the sync set this copy belongs to. */
     /** Ancestor sync ids, newest first; 0 marks unused entries. */
     uint64_t sync_id_history[RAWSTOR_OBJECT_SYNC_ID_HISTORY];
-    /** Writer running the resync of the syncing member, 0 when none. */
+    /** Writer and run owning the resync or heal, 0 when none. */
     uint64_t resync_owner;
-    /** Nonzero while the owner heals copies that remain in-sync. */
-    bool healing;
     /** This copy's proposed or recorded RawstorObjectMemberRole. */
     enum RawstorObjectMemberRole role;
 };

@@ -122,8 +122,7 @@ For an MDS-managed chunk the value records the following fields:
 | `prev_voters` | During a joint commit, a bitmask of the previous voters expressed **in the commit's layout**. Settle clears it. |
 | `plan_seq`, `plan_gen` | The last plan to change the members and the generation of its owner. See [Idempotency](#idempotency). |
 
-The register also carries `epoch`, `sync_id`, its history, `resync_owner`
-and `healing`. Each member persists its own `role`.
+The register also carries `epoch`, `sync_id`, its history, `resync_owner`. Each member persists its own `role`.
 Each member is identified by its slot target. The configuration uses dense
 indices within one layout revision. The ordered layout keeps data slots first and
 witness slots last, preserving the relative order of retained members within

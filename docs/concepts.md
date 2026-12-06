@@ -300,7 +300,10 @@ target, the whole object; for an `mds://` object, one fixed-size slice of
 it (docs/mds.md: with 1 GiB chunks, a 1 TiB object has ≤ 1024 chunks). A
 Chunk owns the mirror-consistency protocol (member roles, sync_id
 and epoch, degrade/resync — docs/mirroring.md) across its own one or
-more Slots. Its URI form is exactly a plain target's own: one URI per
+more Slots. A copy under repair has the `HEALING` role: it keeps its vote
+and receives every client write, while reads use an `IN_SYNC` copy. After
+flush, `HEALING` → `IN_SYNC` at a higher epoch clears only its own `LOST`.
+Its URI form is exactly a plain target's own: one URI per
 mirror, comma-separated, all sharing the same UUID —
 `ost://h1:p1/<uuid>,ost://h2:p2/<uuid>`. A single-chunk Object's one
 Chunk *is* the target string that opened it; a multi-chunk `mds://`

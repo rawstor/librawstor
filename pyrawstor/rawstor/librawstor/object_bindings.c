@@ -374,7 +374,7 @@ static int parse_role(PyObject* value, unsigned char* out) {
         return -1;
     }
     if (role < RAWSTOR_OBJECT_MEMBER_UNKNOWN ||
-        role > RAWSTOR_OBJECT_MEMBER_EXCLUDED) {
+        role > RAWSTOR_OBJECT_MEMBER_HEALING) {
         PyErr_SetString(PyExc_ValueError, "Invalid role");
         return -1;
     }

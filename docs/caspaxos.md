@@ -299,4 +299,4 @@ See [Multi-attach](multiattach.md#the-register-caspaxos).
 
 | Register | Acceptors | Proposers | Value | Document |
 |---|---|---|---|---|
-| A mirrored chunk's configuration | The chunk's members (its record, next to the data) | Every writer process of the chunk | `epoch`, `sync_id` and its history, reconstructed member roles, resync owner, healing state | Multi-attach design |
+| A mirrored chunk's configuration | The chunk's members (its record, next to the data) | Every writer process of the chunk | `epoch`, `sync_id` and its history, reconstructed member roles, resync owner | Multi-attach design |

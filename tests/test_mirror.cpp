@@ -1012,7 +1012,6 @@ TEST(MirrorResyncTest, write_failing_on_rejoining_member_degrades_it) {
                 .sync_id = 0x2222222222222222ull,
                 .sync_id_history = {},
                 .resync_owner = 0,
-                .healing = 0,
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
             },
         .promised = {},
@@ -1163,7 +1162,6 @@ TEST(MirrorResyncTest, member_refusing_its_rejoin_is_excluded_again) {
                 .sync_id = 0x2222222222222222ull,
                 .sync_id_history = {},
                 .resync_owner = 0,
-                .healing = 0,
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
             },
         .promised = {},
@@ -1707,7 +1705,6 @@ TEST(MirrorResyncTest, resync_renews_the_register_while_a_write_is_pending) {
                 .sync_id = 0x2222222222222222ull,
                 .sync_id_history = {},
                 .resync_owner = 0,
-                .healing = 0,
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
             },
         .promised = {},
@@ -1918,8 +1915,8 @@ bool healed(Queue& queue, Members& members, size_t n) {
 } // namespace
 
 // A writer vanished while this one goes on, and left a copy LOST with a write
-// no other copy has. The copy is made equal to a copy that is not: excluded
-// and resynced while the writer goes on, which clears LOST.
+// no other copy has. It is repaired under HEALING while the writer goes on,
+// retaining its vote until completion clears its own LOST.
 TEST(MirrorResyncTest, writer_goes_on_while_a_vanished_writers_copy_is_healed) {
     ScopedLease lease(50, 30000);
     Queue queue(16);
@@ -1948,6 +1945,127 @@ TEST(MirrorResyncTest, writer_goes_on_while_a_vanished_writers_copy_is_healed) {
         rawio_wait_timeout(queue, 10);
     }
     EXPECT_TRUE(healed(queue, members, 3));
+
+    std::string second = "second";
+    object_write(queue, object, second.data(), second.size(), 16, 0);
+    object_close_clean(queue, object);
+}
+
+TEST(MirrorResyncTest, healing_copy_cannot_serve_reads_after_reopen) {
+    Queue queue(16);
+    Members members(2, "00000000-0000-7000-8000-0000000000eb");
+    RawstorObjectSpec spec{};
+    spec.size = 1ull << 20;
+    spec.width = 2;
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+    RawstorObject* writer = nullptr;
+    ASSERT_EQ(target_open(queue, members.target_all(), &writer), 0);
+    const std::string expected = "trusted";
+    object_write(queue, writer, expected.data(), expected.size(), 0, 0);
+    object_close_clean(queue, writer);
+    object_write_single(queue, members.target(0), "damaged", 7, 0);
+    RawstorObjectMeta meta{};
+    ASSERT_EQ(target_meta(queue, members.target(1), &meta), 0);
+    rawstor::ChunkConfig config = meta.config;
+    ++config.epoch;
+    config.nroles = 2;
+    config.roles[0] = RAWSTOR_OBJECT_MEMBER_HEALING;
+    config.roles[1] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+    config.resync_owner = 0x77;
+    for (size_t member : {0, 1}) {
+        ASSERT_EQ(
+            target_set_config(queue, members.target(member), config, member), 0
+        );
+    }
+    RawstorObject* reader = nullptr;
+    ASSERT_EQ(
+        target_open(queue, members.target_all(), &reader, RAWSTOR_READONLY), 0
+    );
+    std::string data(expected.size(), '\0');
+    object_read(queue, reader, data.data(), data.size(), 0);
+    EXPECT_EQ(data, expected);
+    object_close_clean(queue, reader);
+}
+
+TEST(MirrorResyncTest, closing_a_healer_preserves_the_two_member_quorum) {
+    ScopedLease restore(50, 300);
+    RawstorOpts opts{};
+    opts.mirror_probe_interval = 50;
+    opts.mirror_resync_lease = 300;
+    opts.mirror_resync_rate = 1024;
+    ASSERT_EQ(rawstor_opts_initialize(&opts), 0);
+    Queue queue(16);
+    Members members(2, "00000000-0000-7000-8000-0000000000ec");
+    RawstorObjectSpec spec{};
+    spec.size = 6ull << 20;
+    spec.width = 2;
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+    RawstorObject* writer = nullptr;
+    ASSERT_EQ(target_open(queue, members.target_all(), &writer), 0);
+    const std::string expected = "acknowledged";
+    object_write(queue, writer, expected.data(), expected.size(), 0, 0);
+    vanished_writer(queue, members, 1, 4096, "unacknowledged");
+    RawstorObjectMeta meta{};
+    const auto until =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    do {
+        rawio_wait_timeout(queue, 10);
+        ASSERT_EQ(target_meta(queue, members.target(1), &meta), 0);
+    } while (meta.config.role != RAWSTOR_OBJECT_MEMBER_HEALING &&
+             std::chrono::steady_clock::now() < until);
+    ASSERT_EQ(meta.config.role, RAWSTOR_OBJECT_MEMBER_HEALING);
+    object_close_clean(queue, writer);
+    ASSERT_EQ(target_meta(queue, members.target(1), &meta), 0);
+    EXPECT_EQ(meta.config.role, RAWSTOR_OBJECT_MEMBER_HEALING);
+    opts.mirror_resync_rate = 0;
+    ASSERT_EQ(rawstor_opts_initialize(&opts), 0);
+    ASSERT_EQ(target_open(queue, members.target_all(), &writer), 0);
+    object_write(queue, writer, expected.data(), expected.size(), 16, 0);
+    const auto recovered =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!healed(queue, members, 2) &&
+           std::chrono::steady_clock::now() < recovered) {
+        rawio_wait_timeout(queue, 10);
+    }
+    EXPECT_TRUE(healed(queue, members, 2));
+    object_close_clean(queue, writer);
+}
+
+TEST(MirrorResyncTest, healing_preserves_the_two_member_write_quorum) {
+    ScopedLease lease(50, 30000);
+    Queue queue(16);
+    Members members(2, "00000000-0000-7000-8000-0000000000ea");
+    RawstorObjectSpec spec{
+        .size = 1ull << 20,
+        .width = 2,
+        .chunk_size = 0,
+        .stripe_width = 0,
+        .failure_domain = 0,
+    };
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+
+    RawstorObject* object = nullptr;
+    ASSERT_EQ(target_open(queue, members.target_all(), &object), 0);
+    std::string first = "first";
+    object_write(queue, object, first.data(), first.size(), 0, 0);
+
+    RawstorObjectMeta before{};
+    ASSERT_EQ(target_meta(queue, members.target(0), &before), 0);
+    vanished_writer(queue, members, 1, 4096, "unacknowledged");
+    ASSERT_NE(read_file(members.dat(1)), read_file(members.dat(0)));
+
+    const auto until =
+        std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (!healed(queue, members, 2) &&
+           std::chrono::steady_clock::now() < until) {
+        object_write(queue, object, first.data(), first.size(), 16, 0);
+        rawio_wait_timeout(queue, 10);
+    }
+    EXPECT_TRUE(healed(queue, members, 2));
+    RawstorObjectMeta after{};
+    ASSERT_EQ(target_meta(queue, members.target(1), &after), 0);
+    EXPECT_EQ(after.config.sync_id, before.config.sync_id);
+    EXPECT_GE(after.config.epoch, before.config.epoch + 2);
 
     std::string second = "second";
     object_write(queue, object, second.data(), second.size(), 16, 0);
@@ -2143,7 +2261,7 @@ TEST(MirrorResyncTest, dirty_gate_keeps_the_owner_of_another_writers_resync) {
 
 // The writer that heals a LOST copy vanishes in the middle: the copy is
 // syncing under its name and nobody sweeps. Another writer that goes on
-// excludes the copy once the lease is over, and heals it itself.
+// restarts the heal once the lease is over, keeping the copy in the quorum.
 TEST(MirrorResyncTest, a_vanished_healer_is_replaced_by_a_writer_that_goes_on) {
     ScopedLease lease(50, 300);
     Queue queue(16);
@@ -2172,7 +2290,7 @@ TEST(MirrorResyncTest, a_vanished_healer_is_replaced_by_a_writer_that_goes_on) {
     decided.nroles = 3;
     std::fill_n(decided.roles, decided.nroles, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     ++decided.epoch;
-    decided.roles[1] = RAWSTOR_OBJECT_MEMBER_SYNCING;
+    decided.roles[1] = RAWSTOR_OBJECT_MEMBER_HEALING;
     decided.resync_owner = 0x77;
     for (size_t i : {0, 1, 2}) {
         ASSERT_EQ(target_set_config(queue, members.target(i), decided, i), 0);
@@ -2233,7 +2351,6 @@ TEST(MirrorResyncTest, closing_during_the_rejoin_keeps_the_member) {
                 .sync_id = 0x2222222222222222ull,
                 .sync_id_history = {},
                 .resync_owner = 0,
-                .healing = 0,
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
             },
         .promised = {},
@@ -2542,6 +2659,8 @@ TEST(MirrorResyncTest, vanished_writer_heals_from_first_clean_copy) {
     rawstor::tests::heal_configs(second.config, 0, begin, end);
     ASSERT_EQ(target_set_config(queue, members.target(1), begin), 0);
     ASSERT_EQ(target_set_config(queue, members.target(1), end), 0);
+    // Record the shared epoch on the first copy without clearing its LOST.
+    ASSERT_EQ(target_set_config(queue, members.target(0), end), 0);
     const std::string unacked = "unacked";
     object_write_single(
         queue, members.target(0), unacked.data(), unacked.size(), 8192
@@ -2969,7 +3088,6 @@ TEST(MirrorOstTest, read_failover_and_repair) {
                 .sync_id = 0,
                 .sync_id_history = {},
                 .resync_owner = 0,
-                .healing = 0,
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
             },
         .promised = {},
@@ -3056,7 +3174,6 @@ TEST(MirrorOstTest, two_members_freeze_below_majority) {
                 .sync_id = 0,
                 .sync_id_history = {},
                 .resync_owner = 0,
-                .healing = 0,
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
             },
         .promised = {},
@@ -3146,7 +3263,6 @@ TEST(MirrorOstTest, all_mirrors_stale_write_reports_eio) {
                 .sync_id = 0,
                 .sync_id_history = {},
                 .resync_owner = 0,
-                .healing = 0,
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
             },
         .promised = {},
@@ -3221,7 +3337,6 @@ TEST(MirrorOstTest, session_loss_while_dirty_excludes_member) {
                 .sync_id = 0,
                 .sync_id_history = {},
                 .resync_owner = 0,
-                .healing = 0,
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
             },
         .promised = {},
@@ -3359,7 +3474,6 @@ RawstorFrameMetaPayload clean_legacy_meta() {
                 .sync_id = 0,
                 .sync_id_history = {},
                 .resync_owner = 0,
-                .healing = 0,
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
             },
         .promised = {},

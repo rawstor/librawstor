@@ -15,19 +15,19 @@ separately.
 | `SYNC_PREPARE` / `SYNC_ACCEPT` on every member, reply carries the actual record | 1 | ✅ | `src/slot.cpp`, `ost/src/client.cpp` (`_sync`), `rawstor_target_sync_prepare()` / `_accept()` |
 | Each member persists only its own role; prepare reconstructs the role vector | 2 | ✅ | `role`, `Chunk::RegisterTransport::recover()` |
 | Role changes require a higher epoch | 2 | ✅ | `Slot::_sync_accept()`, `ObjectStore::sync_accept()`, `Chunk::_decide()` |
-| Shared `healing` state distinguishes heal completion for clearing `LOST` | 2 | ✅ | `RawstorObjectConfig.healing`, `src/slot.cpp` (`clears_lost()`) |
+| Local `HEALING` role preserves the quorum during repair and clears only its own `LOST` on completion | 2 | ✅ | `RawstorObjectConfig.role`, `src/slot.cpp` (`clears_lost()`) |
 | One record lock and one writer count per copy in a process (`Slot::CopyState`) | 1 | ✅ | `src/slot.cpp` |
 | Copies keep their own `DIRTY` / `CLEAN`; `LOST`; `LEAVE`; `rawstor_object_abandon()` | 1 | ✅ | [Mirroring](mirroring.md#dirty-clean-and-lost) |
 | Live writer count in `META` | 1 | ✅ | `RawstorObjectMeta.writers` |
 | A `rawstor-ost` data session opens one copy through a Slot | 1 | ✅ | [Mirroring](mirroring.md#one-copy-per-server) |
 | The request carries the receiver's own role | 1 | ✅ | [Mirroring](mirroring.md#states-and-roles), `config.role` in `SYNC_ACCEPT` |
 | `epoch` on write frames, `-ESTALE` below the copy's epoch, drain on raise | 1 | ✅ | `src/slot.cpp` (`Admission`) |
-| `RESYNC` flag on writes; client-write record of a syncing copy | 1 | ✅ | `src/slot.cpp` (`Resync`) |
+| `RESYNC` flag on writes; client-write record of a syncing or healing copy | 1 | ✅ | `src/slot.cpp` (`Resync`) |
 | `Proposer<V>`: a change as a coroutine over a pluggable transport | 2 | ✅ | `librawstd/include/rawstd/caspaxos.hpp`, [CASPaxos](caspaxos.md#api) |
 | Every transition of the client through the register: dirty gate, exclusion, resync start and rejoin, end of a heal | 2 | ✅ | `src/chunk.cpp` (`Chunk::_decide()`, `_record()`) |
 | The client stamps writes with its chunk configuration epoch | 1 | ✅ | ordinary Chunk operations supply the current epoch |
 | Adoption of the register value on `-ESTALE` from another writer process | 2 | ✅ | `src/chunk.cpp` (`Chunk::_adopt()`, `_adopt_locked()`, `_fan_out_write()`) |
-| `LOST` at open and at runtime: resync of the losers | 2 | ✅ | at open, without other writers, the open heals the copies in the set and then clears `LOST` ([Mirroring](mirroring.md), F5); while writers go on, a writer that finds a copy `LOST` excludes it and resyncs it, one copy at a time (`src/chunk.cpp`, `_lost_watch()`) |
+| `LOST` at open and at runtime: repair within the set | 2 | ✅ | `HEALING` retains the vote and receives every write; protected copy and completion clear only the repaired copy's `LOST` (`src/chunk.cpp`, `_lost_watch()`, `_heal_finish()`) |
 | Resync across processes (`resync_owner`, sweep with `RESYNC`, lease of a silent owner) | 2 | ✅ | `src/chunk.cpp` (`_resync_run()`, `_resync_renew()`, `_lease_watch()`, `_resync_release()`) |
 | `LOST` cleared by a rule on the accepted value | 2 | ✅ | [Clearing `LOST`](#clearing-lost), `src/slot.cpp` (`clears_lost()`) |
 | `SET_CONFIG` and `rawstor_target_set_member_config()` removed; `rawstor object resolve` decides through the register | 2 | ✅ | `cli/resolve.c` |
@@ -133,7 +133,7 @@ memory:
 | record lock | Serializes every change of the record (`SYNC_PREPARE`, `SYNC_ACCEPT`, the copy's own `DIRTY`/`CLEAN`/`LOST`): read, decide, write back with fsync as one step |
 | `writers` | Sessions open for writing on the copy right now; reported in `META` |
 | `epoch`, admitted writes | Fencing, *Epoch on writes* |
-| written sectors | While the copy's role is syncing, *Resync across processes* |
+| written ranges | While the copy's role is syncing or healing, *Resync across processes* |
 
 All of it is lost with the process. That is deliberate: what a crashed
 `rawstor-ost` leaves behind is the record alone, and the record is enough
@@ -165,8 +165,7 @@ Every copy's record keeps, next to its own `state`:
 | value: `epoch` | Configuration epoch; a role change requires a higher epoch |
 | value: `sync_id`, `sync_id_history[4]` | Sync-set identity and lineage; membership changes advance both the sync ID and epoch |
 | `role` | This member's role at its recorded epoch, persisted independently of other members' roles |
-| value: `healing` | Whether the owner is completing a heal of in-sync copies |
-| value: `resync_owner` | The resync's owner, 0 when none: the proposer running it (high 48 bits) and the number of the run (low 16 bits), which is new with every resync that starts |
+| value: `resync_owner` | The resync or heal owner, 0 when none: the proposer running it (high 48 bits) and the number of the run (low 16 bits), which is new with every recovery run |
 
 `RawstorObjectConfig` carries common fields and the receiver's role.
 The complete role vector is internal to the client. Metadata replies
@@ -202,7 +201,7 @@ succeeded or not. A writer changing the configuration:
 2. Selects the common fields with the highest `accepted` ballot and
    reconstructs roles from matching local records. A missing or older
    accepted record becomes excluded. An incomplete reconstruction advances
-   the epoch, releases the resync owner and excludes syncing copies, so
+   the epoch, releases the recovery owner and excludes syncing and healing copies, so
    their resync restarts. The writer applies its change to this configuration. The change
    is a function of that value: "exclude member 2", "member 1 → syncing,
    owner w". **If the actual value already has the change -- another
@@ -269,12 +268,10 @@ A copy goes `LOST` when a session that wrote it vanished
 ([Mirroring](mirroring.md#dirty-clean-and-lost)). Accepting a value ends
 that state, after the copy is made durable, when the copies are equal again:
 
-- its own role turns from syncing to in-sync: the resync finished;
-- the previous configuration has `healing = 1` and a resync owner, the
-  next configuration releases that owner and changes `sync_id`, and this
-  copy remains in-sync. The writer publishes the heal marker before the
-  final decision. Completing an ordinary resync preserves LOST on the
-  other in-sync copies.
+- its own role turns from `SYNCING` to `IN_SYNC`: a resync finished;
+- its own role turns from `HEALING` to `IN_SYNC`: a repair within the set
+  finished. The role was recorded before copying began, and completion
+  raises the epoch. Other members keep their own LOST marks.
 
 The copy is then `CLEAN` when no session writes it and `DIRTY` otherwise.
 Nothing else clears it: a value that changes only the set, an exclusion
@@ -358,19 +355,26 @@ For two data copies, see below.
 
 ## Resync across processes
 
+The same protected sweep and owner lease apply to a [HEALING
+copy](mirroring.md#the-healing-role). It stays in the write quorum and
+receives ordinary writes, while reads avoid it. A vanished heal owner is
+replaced by a new heal at a higher epoch without excluding the copy.
+
+
 - **Start** is a transition "member m → syncing, `resync_owner` = w". It
   moves the epoch, so every writer learns of it through `-ESTALE` at its
   next write and duplicates its writes onto m from then on.
 - **The sweep** copies regions from an in-sync source with writes flagged
   **`RESYNC`**. From the moment m records a configuration naming it
-  syncing, its `Slot::CopyState` records the exact byte ranges client
+  syncing or healing, its `Slot::CopyState` records the exact byte ranges client
   writes covered, and a `RESYNC` write is applied only to the gaps
   between them; a client write overlapping a `RESYNC` write in
   flight waits for it. The sweep therefore never overwrites a fresher
   client write of any writer, with no lock between writers (A4). A
   `RESYNC` write still answers with its full length. A configuration that
-  keeps m syncing under the same `resync_owner` keeps the record; any
-  other role, or another owner, drops it. The owner differs with every run,
+  keeps m syncing or healing under the same `resync_owner` keeps the record;
+  leaving both recovery roles, or another owner, drops it. The owner differs
+  with every run,
   so a resync that starts after one that was aborted, or whose writer is
   gone, begins from an empty record: the writes since then missed m, and
   ranges the earlier run recorded must be copied like any other.
@@ -393,7 +397,7 @@ For two data copies, see below.
   not undone.
 
 The record of client writes lives in memory only. A copy that keeps none
--- not syncing, or syncing since before its `rawstor-ost` started --
+-- neither syncing nor healing, or tracking since before its `rawstor-ost` started --
 refuses a `RESYNC` write with `-ESTALE`: it cannot tell which bytes a
 client wrote, and copying over all of them could overwrite one. The owner
 takes over what the register holds, in case another writer decided, and
@@ -404,10 +408,10 @@ refuses `RESYNC` with `-EOPNOTSUPP`.
 
 Partial-sector writes are preserved byte for byte; the sweep restores the
 remaining bytes of the sector. Overlapping and adjacent written ranges
-are merged. A copy tracks at most 65,536 disjoint ranges while syncing;
+are merged. A copy tracks at most 65,536 disjoint ranges while syncing or healing;
 a write requiring another range is rejected with `-ENOBUFS` before any
 of its data is written. Updating or merging existing ranges remains
-possible. Leaving the syncing role releases the range record.
+possible. Leaving both recovery roles releases the range record.
 
 ```mermaid
 sequenceDiagram
@@ -471,7 +475,7 @@ refer to [Mirroring](mirroring.md#failure-cases).
 | Scenario | What the members see | Stage 1 | Stage 2 |
 |---|---|---|---|
 | The only writer crashes (VM, `rawstor-vhost` killed) | Through `rawstor-ost`: its sessions drop without `LEAVE`, every copy it wrote goes `LOST`. Direct local open: nobody marks, the copies stay `DIRTY` until the next open for writing marks them `LOST` | ✅ Next open: same `sync_id`, not `CLEAN` → F5, served from the first in-sync member | Same, and `LOST` makes the losers' resync mandatory |
-| One of several writers crashes | Its sessions drop: the copies it wrote go `LOST`, `writers` drops; the other writers' writes go on | — (one writer) | The copies may differ only in its unacknowledged regions; the next writer to see `LOST` (any `META`, transition or reply) resyncs the losers from the first in-sync member while writes continue. The chunk is never marked `CLEAN` over it |
+| One of several writers crashes | Its sessions drop: the copies it wrote go `LOST`, `writers` drops; the other writers' writes go on | — (one writer) | The copies may differ only in its unacknowledged regions; the next writer to see `LOST` (any `META`, transition or reply) resyncs the losers from the selected reference under `HEALING` while writes continue. The chunk is never marked `CLEAN` over it |
 | A writer closes cleanly while others go on | `LEAVE` on each session, `writers` drops, the copy stays `DIRTY` | ✅ (member side, tested with several sessions) | The last `LEAVE` marks it `CLEAN` |
 | A writer hangs (alive, not writing, sessions open) | Nothing: its sessions count | — | Does not prevent a quorum-backed transition; stale writes are fenced by epoch |
 | A writer's close fails to flush, a write failed outright, or an exclusion is unrecorded | The chunk closes without `LEAVE`: the copies it wrote go `LOST` | ✅ | Same |
@@ -526,7 +530,7 @@ record or frames, so both change in place. Details in
     `-ESTALE` from a copy past it; flag `RESYNC` on
     `WRITE`/`WRITE_ZEROES`.
 - `include/rawstor/target.h`: `RawstorObjectConfig` carries
-  `resync_owner` and `healing`. `RawstorObjectMeta` carries `role`
+  `resync_owner` and the local `role`. `RawstorObjectMeta` carries the configuration
   and the ballots (`RawstorObjectBallot`).
   `rawstor_target_sync_prepare()` and `rawstor_target_sync_accept()` apply
   the requests to one member of a target, with `member_index` as its
@@ -534,7 +538,7 @@ record or frames, so both change in place. Details in
 - The epoch and the `RESYNC` flag need no C API: `rawstor-ost` checks them
   in the server's `Slot`.
 - `src/blk_backend.cpp`: the record's encoding carries the ballots and
-  `resync_owner`, `healing` and `role` as colon-separated fields,
+  `resync_owner` and `role` as colon-separated fields,
   valid in an LVM tag and a ZFS
   property. `META_MAX_SIZE` is 1024: a width-255 record with every field
   at its largest fits (`tests/test_blk_backend.cpp`), well within a ZFS
@@ -563,6 +567,5 @@ record or frames, so both change in place. Details in
    `-ESTALE`, in a write and in a transition; resync across processes (the
    sweep as `RESYNC` writes, a lease for the owner); the resync of a `LOST`
    copy while the writers go on, one copy at a time ([Runtime heal of a LOST
-   copy](mirroring.md#runtime-heal-of-a-lost-copy)). The role `HEALING` that
-   would keep a healed copy in the set is
-   [planned](mirroring.md#planned-the-healing-role).
+   copy](mirroring.md#runtime-heal-of-a-lost-copy)). The [HEALING role](mirroring.md#the-healing-role)
+   keeps the repaired copy in the write quorum throughout the copy.

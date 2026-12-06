@@ -73,8 +73,8 @@ inline rawstd::Task<void> force_config(
 /*
  * What ends a copy's LOST state besides its own resync: the end of a heal
  * (docs/multiattach.md, "Clearing LOST"). `config` names the member in-sync;
- * the copy first accepts it with a heal owner and another sync set, then
- * `config` without an owner.
+ * the copy first accepts HEALING with a heal owner, then IN_SYNC at a
+ * higher epoch without an owner.
  */
 inline void heal_configs(
     rawstor::ChunkConfig config, size_t member, rawstor::ChunkConfig& begin,
@@ -86,11 +86,11 @@ inline void heal_configs(
     config.roles[member] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
     begin = config;
     begin.resync_owner = 7;
-    begin.healing = 1;
-    begin.sync_id = config.sync_id + 1;
+    begin.roles[member] = RAWSTOR_OBJECT_MEMBER_HEALING;
+    begin.epoch = config.epoch + 1;
     end = config;
     end.resync_owner = 0;
-    end.healing = 0;
+    end.epoch = begin.epoch + 1;
 }
 
 inline rawstd::Task<void> force_heal_end(

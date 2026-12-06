@@ -31,6 +31,8 @@ static const char* role_to_string(const struct RawstorObjectConfig* config) {
     switch (config->role) {
     case RAWSTOR_OBJECT_MEMBER_IN_SYNC:
         return "IN_SYNC";
+    case RAWSTOR_OBJECT_MEMBER_HEALING:
+        return "HEALING";
     case RAWSTOR_OBJECT_MEMBER_SYNCING:
         return "SYNCING";
     case RAWSTOR_OBJECT_MEMBER_EXCLUDED:

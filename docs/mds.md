@@ -44,7 +44,7 @@ numbers its stages separately.
 | Unified response frame `{res, len, hash}` | — | ❌ | — |
 | Witness: metadata-only members and quorum | 3 | ✅ | `src/chunk.cpp`, SQLite witness records |
 | Witness: durable states, voting rules, synchronous barriers, re-attach | 3 | ✅ | `src/chunk.cpp` |
-| Witness local-role records and shared healing state | 3 | ✅ | `ObjectStore::sync_accept()`, `RawstorObjectMeta.config.role`, `RawstorObjectConfig.healing` |
+| Witness local-role records and per-copy recovery roles | 3 | ✅ | `ObjectStore::sync_accept()`, `RawstorObjectMeta.config.role` |
 | MDS replication (primary + log) | v2+ | ❌ | — |
 | EC policy | v2+ | ❌ | — |
 | Stored checksums / scrub, version redundancy repair | v2+ | ❌ | — |
@@ -274,7 +274,7 @@ chunk_meta {
   created_at, project_id
   // per-slot consistency (exists today, per mirroring.md)
   size, state, epoch, sync_id, sync_id_history[4], role,
-  resync_owner, healing, promised, accepted
+  resync_owner, promised, accepted
   data_checksum            // per-slot, v3+ (scrub); reserved
   versions[]               // version list present on this slot; reserved for stage 2
 }
@@ -321,7 +321,7 @@ witness[id, chunk_offset] = {
   state,                                 // CLEAN | DIRTY | LOST
   sync_id, sync_id_history[4], epoch,
   role,                             // this witness's role at its epoch
-  resync_owner, healing, promised, accepted
+  resync_owner, promised, accepted
 }
 ```
 
@@ -1027,7 +1027,7 @@ host for a data slot.
 The witness participates in the same synchronous configuration barriers as
 other members. Every member stores `epoch`, `sync_id`, history and the
 local role and common configuration fields. The client reconstructs
-membership using IN_SYNC, SYNCING and EXCLUDED roles;
+membership using IN_SYNC, SYNCING, HEALING and EXCLUDED roles;
 CLEAN, DIRTY and LOST describe a copy's stored state, which the copy keeps
 itself from its writer sessions; a witness has no copy and no writer
 session, so its state stays as created. LOST remains sticky through
@@ -1228,7 +1228,7 @@ connection, and a `SET_OBJECT` binding with object/chunk/version and open
 flags. I/O offsets are local to the chunk bound by `SET_OBJECT`.
 
 Witness metadata uses the 122-byte Meta record. Each witness persists its
-own `role`, the common configuration fields including `healing`, and
+own `role`, the common configuration fields, and
 the register ballots. Clients reconstruct membership from member records.
 `SYNC_PREPARE`/`SYNC_ACCEPT` atomically persist the ballots and the
 configuration using the SyncPropose request layout. Ordinary `LIST`

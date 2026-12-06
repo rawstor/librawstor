@@ -150,6 +150,10 @@ class TestTarget(unittest.TestCase):
             self.assertEqual(target.meta()[0].sync_id, 41)
             self.assertTrue(target.sync_accept(config, 6, 1))
             self.assertEqual(target.meta()[0].sync_id, 42)
+            config.epoch = 2
+            config.role = rawstor.OBJECT_MEMBER_HEALING
+            self.assertTrue(target.sync_accept(config, 7, 1))
+            self.assertEqual(target.meta()[0].role, rawstor.OBJECT_MEMBER_HEALING)
             target.remove()
 
     def test_chunks(self):

@@ -1166,7 +1166,7 @@ TEST(OstClientTest, sync_register_promises_and_accepts) {
     accept.payload.config.role = RAWSTOR_OBJECT_MEMBER_SYNCING;
     // An invalid role must not change the register or the copy's epoch.
     RawstorFrameSyncPropose invalid_accept = accept;
-    invalid_accept.payload.config.role = RAWSTOR_OBJECT_MEMBER_EXCLUDED + 1;
+    invalid_accept.payload.config.role = RAWSTOR_OBJECT_MEMBER_HEALING + 1;
     invalid_accept.payload.config.epoch = 100;
     client.send_sync(invalid_accept);
     ASSERT_TRUE(pump_until(queue, [&] {

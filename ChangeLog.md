@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Chunk members persist and exchange only their own role, with epoch-based membership recovery and explicit heal-completion state.
+- Chunk members persist and exchange only their own role, with epoch-based membership recovery and a HEALING role that preserves the write quorum during repair.
 
 ### Removed
 

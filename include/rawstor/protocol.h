@@ -484,7 +484,7 @@ struct RawstorFrameIO {
 
 /*
  * The chunk's configuration (struct RawstorObjectConfig, <rawstor/
- * target.h>): its sync set, resync ownership, healing state and the
+ * target.h>): its sync set, resync ownership and the
  * receiving copy's own role.
  * sync_id_history length must match RAWSTOR_OBJECT_SYNC_ID_HISTORY.
  */
@@ -493,7 +493,6 @@ struct RawstorFrameConfig {
     uint64_t sync_id;
     uint64_t sync_id_history[4];
     uint64_t resync_owner;
-    uint8_t healing;
     uint8_t role;
 } RAWSTOR_PACKED;
 
@@ -784,7 +783,6 @@ struct RawstorFrameObjVersionCommittedPayload {
 /* Conversions copy between wire records and native structures. Fallible
  * conversions return zero on success or a positive errno value; the output
  * is unspecified on failure. They validate representation, not transitions.
- * Configuration encoders zero unused roles.
  */
 static inline int rawstor_frame_config_encode(
     struct RawstorFrameConfig* out, const struct RawstorObjectConfig* in
@@ -795,12 +793,8 @@ static inline int rawstor_frame_config_encode(
     memcpy(
         out->sync_id_history, in->sync_id_history, sizeof(out->sync_id_history)
     );
-    if (in->healing && !in->resync_owner) {
-        return EINVAL;
-    }
     out->resync_owner = in->resync_owner;
-    out->healing = in->healing ? 1 : 0;
-    if ((unsigned int)in->role > RAWSTOR_OBJECT_MEMBER_EXCLUDED) {
+    if ((unsigned int)in->role > RAWSTOR_OBJECT_MEMBER_HEALING) {
         return EINVAL;
     }
     out->role = (uint8_t)in->role;
@@ -816,12 +810,8 @@ static inline int rawstor_frame_config_decode(
     memcpy(
         out->sync_id_history, in->sync_id_history, sizeof(out->sync_id_history)
     );
-    if (in->healing > 1 || (in->healing && !in->resync_owner)) {
-        return EINVAL;
-    }
     out->resync_owner = in->resync_owner;
-    out->healing = in->healing != 0;
-    if ((unsigned int)in->role > RAWSTOR_OBJECT_MEMBER_EXCLUDED) {
+    if ((unsigned int)in->role > RAWSTOR_OBJECT_MEMBER_HEALING) {
         return EINVAL;
     }
     out->role = (enum RawstorObjectMemberRole)in->role;
@@ -831,7 +821,7 @@ static inline int rawstor_frame_config_decode(
 static inline int rawstor_frame_meta_encode(
     struct RawstorFrameMetaPayload* out, const struct RawstorObjectMeta* in
 ) {
-    if (in->config.role > RAWSTOR_OBJECT_MEMBER_EXCLUDED ||
+    if (in->config.role > RAWSTOR_OBJECT_MEMBER_HEALING ||
         (in->member_role != RAWSTOR_MEMBER_DATA &&
          in->member_role != RAWSTOR_MEMBER_WITNESS) ||
         in->spec.width == 0 || in->spec.width > UINT8_MAX ||
@@ -856,7 +846,7 @@ static inline int rawstor_frame_meta_encode(
 static inline int rawstor_frame_meta_decode(
     const struct RawstorFrameMetaPayload* in, struct RawstorObjectMeta* out
 ) {
-    if (in->config.role > RAWSTOR_OBJECT_MEMBER_EXCLUDED ||
+    if (in->config.role > RAWSTOR_OBJECT_MEMBER_HEALING ||
         in->state > RAWSTOR_OBJECT_SYNC_STATE_LOST) {
         return EPROTO;
     }
@@ -944,12 +934,12 @@ RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameOstRegisterPayload, 64);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameOstRegisteredPayload, 16);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameIOPayload, 29);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorObjectBallot, 16);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameConfig, 58);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameSyncProposePayload, 114);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameConfig, 57);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameSyncProposePayload, 113);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameAllocatePayload, 60);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameResponseBody, 12);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameMetaPayload, 122);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameSyncReplyPayload, 123);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameMetaPayload, 121);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameSyncReplyPayload, 122);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjPolicy, 19);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjCreatePayload, 76);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjOpPayload, 56);

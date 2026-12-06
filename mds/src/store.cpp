@@ -566,8 +566,7 @@ RawstorObjectMeta ObjectStore::sync_accept(
     const RawstdUUID& id, uint64_t offset, const RawstorObjectBallot& ballot,
     const RawstorObjectBallot& next, const RawstorObjectConfig& config, bool& ok
 ) {
-    if (config.role > RAWSTOR_OBJECT_MEMBER_EXCLUDED ||
-        (config.healing && !config.resync_owner)) {
+    if ((unsigned int)config.role > RAWSTOR_OBJECT_MEMBER_HEALING) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
     std::lock_guard<std::recursive_mutex> guard(_mutex);

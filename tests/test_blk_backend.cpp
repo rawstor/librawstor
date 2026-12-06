@@ -434,7 +434,6 @@ TEST(BlkBackendTest, meta_encode_decode_round_trip) {
     c.sync_id_history[2] = 2;
     c.sync_id_history[3] = 3;
     c.resync_owner = 0x77;
-    c.healing = 1;
 
     promised = {0x12, 0x34};
     accepted = {0x56, 0x78};
@@ -467,7 +466,6 @@ TEST(BlkBackendTest, meta_encode_decode_round_trip) {
         EXPECT_EQ(d.sync_id_history[i], c.sync_id_history[i]);
     }
     EXPECT_EQ(d.resync_owner, 0x77u);
-    EXPECT_EQ(d.healing, 1);
     EXPECT_EQ(decoded_promised.counter, 0x12u);
     EXPECT_EQ(decoded_promised.proposer, 0x34u);
     EXPECT_EQ(decoded_accepted.counter, 0x56u);
@@ -489,7 +487,7 @@ TEST(BlkBackendTest, meta_encode_fits_the_widest_record) {
     RawstorObjectBallot accepted{};
     state = RAWSTOR_OBJECT_SYNC_STATE_LOST;
     RawstorObjectConfig& c = config;
-    c.role = RAWSTOR_OBJECT_MEMBER_SYNCING;
+    c.role = RAWSTOR_OBJECT_MEMBER_HEALING;
     c.epoch = ~0ull;
     c.sync_id = ~0ull;
     for (uint64_t& h : c.sync_id_history) {
@@ -516,7 +514,7 @@ TEST(BlkBackendTest, meta_encode_fits_the_widest_record) {
         &decoded_accepted, &decoded_identity
     );
 
-    EXPECT_EQ(decoded_config.role, RAWSTOR_OBJECT_MEMBER_SYNCING);
+    EXPECT_EQ(decoded_config.role, RAWSTOR_OBJECT_MEMBER_HEALING);
 }
 
 TEST(BlkBackendTest, meta_decode_rejects_empty_string) {
