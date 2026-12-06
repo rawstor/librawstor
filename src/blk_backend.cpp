@@ -387,7 +387,7 @@ void Backend::meta_decode(
         RAWSTD_THROW_SYSTEM_ERROR(EILSEQ);
     }
 
-    c.healing = static_cast<uint8_t>(healing);
+    c.healing = healing != 0;
     *state = static_cast<RawstorObjectSyncStateValue>(parsed_state);
     identity->member_role = static_cast<RawstorMemberRole>(member_role);
     c.role = static_cast<RawstorObjectMemberRole>(role);

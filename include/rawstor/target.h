@@ -12,6 +12,7 @@
 #include <rawstor/rawio.h>
 #include <rawstor/rawstor.h>
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -200,7 +201,7 @@ struct RawstorObjectConfig {
     /** Writer running the resync of the syncing member, 0 when none. */
     uint64_t resync_owner;
     /** Nonzero while the owner heals copies that remain in-sync. */
-    uint8_t healing;
+    bool healing;
     /** This copy's proposed or recorded RawstorObjectMemberRole. */
     enum RawstorObjectMemberRole role;
 };

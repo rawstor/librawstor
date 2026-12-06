@@ -795,11 +795,11 @@ static inline int rawstor_frame_config_encode(
     memcpy(
         out->sync_id_history, in->sync_id_history, sizeof(out->sync_id_history)
     );
-    if (in->healing > 1 || (in->healing && !in->resync_owner)) {
+    if (in->healing && !in->resync_owner) {
         return EINVAL;
     }
     out->resync_owner = in->resync_owner;
-    out->healing = in->healing;
+    out->healing = in->healing ? 1 : 0;
     if ((unsigned int)in->role > RAWSTOR_OBJECT_MEMBER_EXCLUDED) {
         return EINVAL;
     }
@@ -820,7 +820,7 @@ static inline int rawstor_frame_config_decode(
         return EINVAL;
     }
     out->resync_owner = in->resync_owner;
-    out->healing = in->healing;
+    out->healing = in->healing != 0;
     if ((unsigned int)in->role > RAWSTOR_OBJECT_MEMBER_EXCLUDED) {
         return EINVAL;
     }

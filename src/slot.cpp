@@ -2009,7 +2009,7 @@ rawstd::Task<bool> Slot::_sync_accept(
     const RawstorObjectConfig& config, RawstorObjectMeta& meta
 ) {
     if (member_index >= RAWSTOR_OBJECT_MAX_WIDTH ||
-        config.role > RAWSTOR_OBJECT_MEMBER_EXCLUDED || config.healing > 1 ||
+        config.role > RAWSTOR_OBJECT_MEMBER_EXCLUDED ||
         (config.healing && !config.resync_owner)) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }

@@ -73,7 +73,7 @@ Each backend stores, next to the chunk's data, a metadata record (an extension o
 | `sync_id_history[4]` | uint64[] | Previous `sync_id`s (ancestry), DRBD-generation-UUID style |
 | `role` | RawstorObjectMemberRole | This copy's role at its recorded epoch, in-sync \| syncing \| excluded \| unknown |
 | `resync_owner` | uint64 | Writer and run owning the resync or heal, zero when idle |
-| `healing` | uint8 | Whether the owner is completing a heal of in-sync copies |
+| `healing` | bool | Whether the owner is completing a heal of in-sync copies |
 | `promised`, `accepted` | ballot | Durable promises and accepted configuration ballot |
 
 `STALE` is not stored — it is derived by comparing copies. The epoch,

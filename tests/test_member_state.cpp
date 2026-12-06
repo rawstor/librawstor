@@ -858,6 +858,9 @@ TEST(ProtocolTest, conversion_rejects_unrepresentable_metadata) {
     EXPECT_EQ(rawstor_frame_meta_encode(&wire, &meta), EINVAL);
     meta.spec.chunk_size = 4096;
     ASSERT_EQ(rawstor_frame_meta_encode(&wire, &meta), 0);
+    wire.config.healing = 2;
+    EXPECT_EQ(rawstor_frame_meta_decode(&wire, &meta), EINVAL);
+    wire.config.healing = 0;
     wire.chunk_shift = 64;
     EXPECT_EQ(rawstor_frame_meta_decode(&wire, &meta), EPROTO);
     wire.chunk_shift = 12;
