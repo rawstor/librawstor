@@ -93,12 +93,17 @@ target_meta(Queue& queue, const std::string& target, RawstorObjectMeta* meta) {
 
 // `target` names exactly one member, so that member is index 0.
 ssize_t target_set_config(
-    Queue& queue, const std::string& target, const RawstorObjectConfig& config
+    Queue& queue, const std::string& target, RawstorObjectConfig config
 ) {
     static uint64_t counter = 1000;
     RawstorObjectBallot ballot{++counter, 7};
     RawstorObjectBallot next{0, 0};
     RawstorObjectMeta meta{};
+    auto result = target_meta(queue, target, &meta);
+    if (result < 0) {
+        return result;
+    }
+    config.role = meta.config.role;
     ssize_t res = rawstor::tests::sync_run(queue, [&](auto cb, void* data) {
         return rawstor_target_sync_accept(
             queue, target.c_str(), 0, &ballot, &next, &config, &meta, cb, data
@@ -545,8 +550,8 @@ void resync_while_queues_write(const char* object_id) {
                     RawstorObjectMeta b{};
                     if (target_meta(queue, members.target(0), &a) == 0 &&
                         target_meta(queue, members.target(1), &b) == 0 &&
-                        (b.config.nroles <= 1 ||
-                         b.config.roles[1] != RAWSTOR_OBJECT_MEMBER_SYNCING) &&
+                        b.config.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC &&
+                        b.config.epoch == a.config.epoch &&
                         b.config.sync_id == a.config.sync_id) {
                         synced = true;
                     }

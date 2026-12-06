@@ -1163,13 +1163,10 @@ TEST(OstClientTest, sync_register_promises_and_accepts) {
     accept.payload.next = {3, 7};
     accept.payload.config.epoch = 5;
     accept.payload.config.sync_id = 0xabc;
-    accept.payload.member_index = 1;
-    accept.payload.config.nroles = 2;
-    accept.payload.config.roles[0] = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
-    accept.payload.config.roles[1] = RAWSTOR_OBJECT_MEMBER_SYNCING;
-    // Invalid positions must not change the register or the copy's epoch.
+    accept.payload.config.role = RAWSTOR_OBJECT_MEMBER_SYNCING;
+    // An invalid role must not change the register or the copy's epoch.
     RawstorFrameSyncPropose invalid_accept = accept;
-    invalid_accept.payload.member_index = RAWSTOR_OBJECT_MAX_WIDTH;
+    invalid_accept.payload.config.role = RAWSTOR_OBJECT_MEMBER_HEALING + 1;
     invalid_accept.payload.config.epoch = 100;
     client.send_sync(invalid_accept);
     ASSERT_TRUE(pump_until(queue, [&] {
@@ -1182,9 +1179,8 @@ TEST(OstClientTest, sync_register_promises_and_accepts) {
     EXPECT_EQ(reply.meta.config.sync_id, 0xabcu);
     EXPECT_EQ(reply.meta.accepted.counter, 2u);
     EXPECT_EQ(reply.meta.promised.counter, 3u);
-    ASSERT_EQ(reply.meta.config.nroles, 2);
-    EXPECT_EQ(reply.meta.config.roles[0], RAWSTOR_OBJECT_MEMBER_EXCLUDED);
-    EXPECT_EQ(reply.meta.config.roles[1], RAWSTOR_OBJECT_MEMBER_SYNCING);
+
+    EXPECT_EQ(reply.meta.config.role, RAWSTOR_OBJECT_MEMBER_SYNCING);
 
     // The same ballot again: already accepted under it, refused, and the
     // reply carries the value it holds.
@@ -1288,13 +1284,17 @@ TEST(OstClientTest, resync_write_preserves_exact_client_ranges) {
     };
     // This copy is member 1 of 2; member 0 is the source of the resync.
     uint64_t counter = 0;
+    uint64_t epoch = 0;
+    auto previous_role = RAWSTOR_OBJECT_MEMBER_UNKNOWN;
     auto set_role = [&](RawstorObjectMemberRole role) {
         RawstorFrameSyncPropose frame =
             sync_frame(RAWSTOR_CMD_SYNC_ACCEPT, id, ++counter, 9);
-        frame.payload.config.nroles = 2;
-        frame.payload.config.roles[0] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
-        frame.payload.config.roles[1] = role;
-        frame.payload.member_index = 1;
+        if (role != previous_role) {
+            ++epoch;
+            previous_role = role;
+        }
+        frame.payload.config.epoch = epoch;
+        frame.payload.config.role = role;
         EXPECT_EQ(sync_round_trip(client, queue, frame).ok, 1);
     };
     auto read_all = [&](size_t size) {
@@ -1316,7 +1316,7 @@ TEST(OstClientTest, resync_write_preserves_exact_client_ranges) {
     // Not SYNCING yet: nothing to tell a RESYNC write what to skip.
     std::string copy(2048, 'R');
     client.send_write_at_epoch(
-        0, copy.data(), copy.size(), 0, RAWSTOR_FLAG_RESYNC
+        0, copy.data(), copy.size(), epoch, RAWSTOR_FLAG_RESYNC
     );
     expect_response(RAWSTOR_CMD_WRITE, -ESTALE);
 
@@ -1324,17 +1324,17 @@ TEST(OstClientTest, resync_write_preserves_exact_client_ranges) {
 
     // Sector 1 whole, sector 2 in part.
     std::string whole(512, 'A');
-    client.send_write_at_epoch(512, whole.data(), whole.size(), 0);
+    client.send_write_at_epoch(512, whole.data(), whole.size(), epoch);
     expect_response(RAWSTOR_CMD_WRITE, 512);
     std::string part(2, 'B');
-    client.send_write_at_epoch(1024, part.data(), part.size(), 0);
+    client.send_write_at_epoch(1024, part.data(), part.size(), epoch);
     expect_response(RAWSTOR_CMD_WRITE, 2);
 
     // Still SYNCING: the record of what clients wrote stays.
     set_role(RAWSTOR_OBJECT_MEMBER_SYNCING);
 
     client.send_write_at_epoch(
-        0, copy.data(), copy.size(), 0, RAWSTOR_FLAG_RESYNC
+        0, copy.data(), copy.size(), epoch, RAWSTOR_FLAG_RESYNC
     );
     expect_response(RAWSTOR_CMD_WRITE, 2048);
 
@@ -1343,17 +1343,17 @@ TEST(OstClientTest, resync_write_preserves_exact_client_ranges) {
     EXPECT_EQ(read_all(2048), expected);
 
     // Zeroing during restoration protects the same client-written sectors.
-    client.send_write_zeroes(0, 2048, false, true, RAWSTOR_FLAG_RESYNC);
+    client.send_write_zeroes(0, 2048, false, true, RAWSTOR_FLAG_RESYNC, epoch);
     expect_response(RAWSTOR_CMD_WRITE_ZEROES, 2048);
     expected = std::string(512, '\0') + whole + part + std::string(1022, '\0');
     EXPECT_EQ(read_all(2048), expected);
 
     set_role(RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     client.send_write_at_epoch(
-        0, copy.data(), copy.size(), 0, RAWSTOR_FLAG_RESYNC
+        0, copy.data(), copy.size(), epoch, RAWSTOR_FLAG_RESYNC
     );
     expect_response(RAWSTOR_CMD_WRITE, -ESTALE);
-    client.send_write_zeroes(0, 2048, false, false, RAWSTOR_FLAG_RESYNC);
+    client.send_write_zeroes(0, 2048, false, false, RAWSTOR_FLAG_RESYNC, epoch);
     expect_response(RAWSTOR_CMD_WRITE_ZEROES, -ESTALE);
     EXPECT_EQ(read_all(2048), expected);
 }

@@ -868,6 +868,7 @@ rawstd::Task<std::vector<RawstorObjectMeta>> Backend::meta(
     ret.spec.width = identity.width;
     ret.spec.chunk_size = identity.chunk_size;
     ret.member_role = identity.member_role;
+
     memcpy(ret.account_id, identity.account.bytes, sizeof(ret.account_id));
     ret.state = state;
     ret.config = config;

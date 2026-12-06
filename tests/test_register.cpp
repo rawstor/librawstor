@@ -94,9 +94,7 @@ TEST(RegisterTest, file_member_promises_and_accepts) {
     config.epoch = 9;
     config.sync_id = 0x99;
     config.resync_owner = 1;
-    config.nroles = 2;
-    config.roles[0] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
-    config.roles[1] = RAWSTOR_OBJECT_MEMBER_SYNCING;
+    config.role = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
     accepted =
         run(*queue,
             target.sync_accept(*queue, 0, {4, 1}, {5, 1}, config, reply));
@@ -111,8 +109,8 @@ TEST(RegisterTest, file_member_promises_and_accepts) {
     EXPECT_EQ(meta.config.resync_owner, 1u);
     EXPECT_EQ(meta.accepted.counter, 4u);
     EXPECT_EQ(meta.promised.counter, 5u);
-    ASSERT_EQ(meta.config.nroles, 2);
-    EXPECT_EQ(meta.config.roles[1], RAWSTOR_OBJECT_MEMBER_SYNCING);
+
+    EXPECT_EQ(meta.config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     EXPECT_EQ(meta.state, RAWSTOR_OBJECT_SYNC_STATE_CLEAN);
 
     // A ballot below the promise is refused, and the member keeps what it
@@ -234,8 +232,7 @@ TEST(RegisterTest, ost_member_request_and_reply) {
     config.sync_id = 0x33;
     config.sync_id_history[0] = 0x22;
     config.resync_owner = 0x77;
-    config.nroles = 3;
-    config.roles[2] = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
+    config.role = RAWSTOR_OBJECT_MEMBER_SYNCING;
     RawstorObjectMeta reply{};
     rawstd::Task<bool> task =
         target.sync_accept(*queue, 1, {5, 0x77}, {6, 0x77}, config, reply);
@@ -254,9 +251,7 @@ TEST(RegisterTest, ost_member_request_and_reply) {
     EXPECT_EQ(seen.payload.config.epoch, 3u);
     EXPECT_EQ(seen.payload.config.sync_id_history[0], 0x22u);
     EXPECT_EQ(seen.payload.config.resync_owner, 0x77u);
-    EXPECT_EQ(seen.payload.member_index, 1);
-    ASSERT_EQ(seen.payload.config.nroles, 3);
-    EXPECT_EQ(seen.payload.config.roles[2], RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    EXPECT_EQ(seen.payload.config.role, RAWSTOR_OBJECT_MEMBER_SYNCING);
 
     struct {
         RawstorFrameResponse response;
@@ -274,8 +269,7 @@ TEST(RegisterTest, ost_member_request_and_reply) {
     out.reply.meta.width = 3;
     out.reply.meta.writers = 4;
     out.reply.meta.config.epoch = 8;
-    out.reply.meta.config.nroles = 3;
-    out.reply.meta.config.roles[0] = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
+    out.reply.meta.config.role = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
     out.reply.meta.promised = {9, 0x11};
     out.reply.meta.accepted = {8, 0x11};
     server.write("SYNC_ACCEPT >>>", &out, sizeof(out));
@@ -286,8 +280,7 @@ TEST(RegisterTest, ost_member_request_and_reply) {
     EXPECT_EQ(reply.writers, 4u);
     EXPECT_EQ(reply.promised.counter, 9u);
     EXPECT_EQ(reply.accepted.proposer, 0x11u);
-    ASSERT_EQ(reply.config.nroles, 3);
-    EXPECT_EQ(reply.config.roles[0], RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    EXPECT_EQ(reply.config.role, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
 }
 
 TEST(RegisterTest, c_api_reports_acceptance_refusal_and_errors_in_result) {

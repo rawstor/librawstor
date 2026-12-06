@@ -25,6 +25,7 @@ namespace rawstor {
 
 class RatePacer;
 class Slot;
+class MirrorConfig;
 
 // IN_SYNC - the member carries every acknowledged write; serves I/O.
 // LEAVING - the member is being excluded, but its exclusion is not
@@ -106,7 +107,7 @@ private:
     bool _skip_quorum;
 
     struct RegisterTransport;
-    void _adopt_locked(const RawstorObjectConfig& v);
+    void _adopt_locked(const MirrorConfig& v);
     // With the transition lock held: records that the member this Chunk
     // brought back, if its resync ended without the rejoin, is excluded.
     rawstd::Task<void> _resync_release();
@@ -120,7 +121,7 @@ private:
     rawstd::DetachedTask _resync_watch();
     rawstd::Task<void> _adopt();
     rawstd::Task<void> _decide(
-        const RawstorObjectConfig& value, const std::vector<bool>& accepting,
+        MirrorConfig& value, const std::vector<bool>& accepting,
         std::vector<size_t>& failed
     );
 
@@ -398,7 +399,7 @@ private:
     // Starts a resync of the first STALE, reachable member, owned by this
     // Chunk, unless one is running already; a no-op otherwise (single
     // target, no such member, empty object).
-    rawstd::DetachedTask _resync_maybe_start();
+    rawstd::DetachedTask _resync_maybe_start(bool heal = false);
     // Attaches this Chunk to the running resync `generation`: the first
     // with the MirrorControl mutex held and a session to the member already
     // there, the second connecting to it first.
@@ -410,7 +411,6 @@ private:
     // Finds a copy another writer's vanishing left LOST while this one goes
     // on, and has it resynced like a failed one, one at a time.
     rawstd::DetachedTask _lost_watch();
-    rawstd::Task<bool> _exclude_for_heal(size_t idx);
     // The owner: waits for every writer to attach, sweeps, then finishes
     // (_resync_finish(): the rejoin barrier, the member's record, and the
     // commit that lets it serve reads).

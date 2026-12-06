@@ -434,15 +434,13 @@ TEST(BlkBackendTest, meta_encode_decode_round_trip) {
     c.sync_id_history[2] = 2;
     c.sync_id_history[3] = 3;
     c.resync_owner = 0x77;
-    c.nroles = 3;
-    c.roles[0] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
-    c.roles[1] = RAWSTOR_OBJECT_MEMBER_SYNCING;
-    c.roles[2] = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
+
     promised = {0x12, 0x34};
     accepted = {0x56, 0x78};
 
     rawstor::blk::Backend::ChunkIdentity identity{};
     identity.member_role = RAWSTOR_MEMBER_WITNESS;
+    c.role = RAWSTOR_OBJECT_MEMBER_SYNCING;
     identity.width = 3;
     identity.chunk_size = 0x1000;
     identity.size = 0x123456789abcdef0ull;
@@ -472,10 +470,8 @@ TEST(BlkBackendTest, meta_encode_decode_round_trip) {
     EXPECT_EQ(decoded_promised.proposer, 0x34u);
     EXPECT_EQ(decoded_accepted.counter, 0x56u);
     EXPECT_EQ(decoded_accepted.proposer, 0x78u);
-    ASSERT_EQ(d.nroles, 3);
-    EXPECT_EQ(d.roles[0], RAWSTOR_OBJECT_MEMBER_IN_SYNC);
-    EXPECT_EQ(d.roles[1], RAWSTOR_OBJECT_MEMBER_SYNCING);
-    EXPECT_EQ(d.roles[2], RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+
+    EXPECT_EQ(decoded_config.role, config.role);
     EXPECT_EQ(decoded_identity.member_role, identity.member_role);
     EXPECT_EQ(decoded_identity.width, identity.width);
     EXPECT_EQ(decoded_identity.chunk_size, identity.chunk_size);
@@ -491,6 +487,7 @@ TEST(BlkBackendTest, meta_encode_fits_the_widest_record) {
     RawstorObjectBallot accepted{};
     state = RAWSTOR_OBJECT_SYNC_STATE_LOST;
     RawstorObjectConfig& c = config;
+    c.role = RAWSTOR_OBJECT_MEMBER_HEALING;
     c.epoch = ~0ull;
     c.sync_id = ~0ull;
     for (uint64_t& h : c.sync_id_history) {
@@ -499,10 +496,7 @@ TEST(BlkBackendTest, meta_encode_fits_the_widest_record) {
     c.resync_owner = ~0ull;
     promised = {~0ull, ~0ull};
     accepted = {~0ull, ~0ull};
-    c.nroles = RAWSTOR_OBJECT_MAX_WIDTH;
-    for (uint8_t& r : c.roles) {
-        r = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
-    }
+
     rawstor::blk::Backend::ChunkIdentity identity{
         RAWSTOR_MEMBER_WITNESS, 255, ~0ull, ~0ull, {}
     };
@@ -519,7 +513,8 @@ TEST(BlkBackendTest, meta_encode_fits_the_widest_record) {
         encoded, &decoded_state, &decoded_config, &decoded_promised,
         &decoded_accepted, &decoded_identity
     );
-    EXPECT_EQ(decoded_config.nroles, RAWSTOR_OBJECT_MAX_WIDTH);
+
+    EXPECT_EQ(decoded_config.role, RAWSTOR_OBJECT_MEMBER_HEALING);
 }
 
 TEST(BlkBackendTest, meta_decode_rejects_empty_string) {

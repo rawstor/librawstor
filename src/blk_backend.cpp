@@ -317,14 +317,6 @@ std::string Backend::meta_encode(
     const ChunkIdentity& identity
 ) {
     const RawstorObjectConfig& c = config;
-    std::string roles;
-    if (c.nroles == 0) {
-        roles = "-";
-    }
-    for (uint8_t i = 0; i < c.nroles; ++i) {
-        roles += static_cast<char>('0' + (c.roles[i] & 0x7));
-    }
-
     RawstdUUIDString account_text;
     rawstd_uuid_to_string(&identity.account, &account_text);
 
@@ -334,14 +326,15 @@ std::string Backend::meta_encode(
         "version=%u:state=%u:epoch=%" PRIx64 ":sync_id=%" PRIx64 ":h0=%" PRIx64
         ":h1=%" PRIx64 ":h2=%" PRIx64 ":h3=%" PRIx64 ":resync_owner=%" PRIx64
         ":promised=%" PRIx64 ".%" PRIx64 ":accepted=%" PRIx64 ".%" PRIx64
-        ":roles=%s:member_role=%u:width=%u:chunk_size=%" PRIx64 ":size=%" PRIx64
+        ":role=%u:member_role=%u:width=%u:chunk_size=%" PRIx64 ":size=%" PRIx64
         ":account=%s",
         META_FORMAT_VERSION, (unsigned int)state, c.epoch, c.sync_id,
         c.sync_id_history[0], c.sync_id_history[1], c.sync_id_history[2],
         c.sync_id_history[3], c.resync_owner, promised.counter,
-        promised.proposer, accepted.counter, accepted.proposer, roles.c_str(),
-        (unsigned int)identity.member_role, (unsigned int)identity.width,
-        identity.chunk_size, identity.size, account_text
+        promised.proposer, accepted.counter, accepted.proposer,
+        (unsigned int)c.role, (unsigned int)identity.member_role,
+        (unsigned int)identity.width, identity.chunk_size, identity.size,
+        account_text
     );
     if (n < 0 || static_cast<size_t>(n) >= sizeof(buf)) {
         RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
@@ -363,8 +356,8 @@ void Backend::meta_decode(
     unsigned int version = 0;
     unsigned int parsed_state = 0;
     unsigned int member_role = 0;
+    unsigned int role = 0;
     unsigned int width = 0;
-    char roles[RAWSTOR_OBJECT_MAX_WIDTH + 2] = {};
     char account_text[sizeof(RawstdUUIDString)] = {};
     int consumed = 0;
 
@@ -374,15 +367,15 @@ void Backend::meta_decode(
         "version=%u:state=%u:epoch=%" SCNx64 ":sync_id=%" SCNx64 ":h0=%" SCNx64
         ":h1=%" SCNx64 ":h2=%" SCNx64 ":h3=%" SCNx64 ":resync_owner=%" SCNx64
         ":promised=%" SCNx64 ".%" SCNx64 ":accepted=%" SCNx64 ".%" SCNx64
-        ":roles=%256[0-9-]:member_role=%u:width=%u:chunk_size=%" SCNx64
-        ":size=%" SCNx64 ":account=%36[0-9a-fA-F-]%n",
+        ":role=%u:member_role=%u:width=%u:chunk_size=%" SCNx64 ":size=%" SCNx64
+        ":account=%36[0-9a-fA-F-]%n",
         &version, &parsed_state, &c.epoch, &c.sync_id, &c.sync_id_history[0],
         &c.sync_id_history[1], &c.sync_id_history[2], &c.sync_id_history[3],
         &c.resync_owner, &(*promised).counter, &(*promised).proposer,
-        &(*accepted).counter, &(*accepted).proposer, roles, &member_role,
+        &(*accepted).counter, &(*accepted).proposer, &role, &member_role,
         &width, &identity->chunk_size, &identity->size, account_text, &consumed
     );
-    if (n != 19 ||
+    if (n != 19 || role > RAWSTOR_OBJECT_MEMBER_HEALING ||
         rawstd_uuid_from_string(&identity->account, account_text) < 0 ||
         static_cast<size_t>(consumed) != v.size() ||
         version != META_FORMAT_VERSION ||
@@ -393,22 +386,9 @@ void Backend::meta_decode(
         RAWSTD_THROW_SYSTEM_ERROR(EILSEQ);
     }
 
-    size_t nroles = 0;
-    if (strcmp(roles, "-") != 0) {
-        nroles = strlen(roles);
-        if (nroles > RAWSTOR_OBJECT_MAX_WIDTH) {
-            RAWSTD_THROW_SYSTEM_ERROR(EILSEQ);
-        }
-        for (size_t i = 0; i < nroles; ++i) {
-            if (roles[i] < '0' || roles[i] > '9') {
-                RAWSTD_THROW_SYSTEM_ERROR(EILSEQ);
-            }
-            c.roles[i] = static_cast<uint8_t>(roles[i] - '0');
-        }
-    }
-    c.nroles = static_cast<uint8_t>(nroles);
     *state = static_cast<RawstorObjectSyncStateValue>(parsed_state);
     identity->member_role = static_cast<RawstorMemberRole>(member_role);
+    c.role = static_cast<RawstorObjectMemberRole>(role);
     identity->width = static_cast<uint8_t>(width);
 }
 

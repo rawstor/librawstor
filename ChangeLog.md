@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Clients and servers support IPv6 for OST and MDS connections, using bracketed IPv6 addresses in locations and `--bind`.
 
+### Changed
+
+- Chunk members persist and exchange only their own role, with epoch-based membership recovery and a HEALING role that preserves the write quorum during repair.
+
 ### Removed
 
 - PKI handles account provisioning, replacing the MDS account registry and its CLI, C and Python APIs.

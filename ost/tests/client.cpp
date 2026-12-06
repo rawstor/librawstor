@@ -267,7 +267,8 @@ uint16_t Client::send_discard(uint64_t offset, uint32_t size) {
 }
 
 uint16_t Client::send_write_zeroes(
-    uint64_t offset, uint32_t size, bool unmap, bool sync, uint8_t flags
+    uint64_t offset, uint32_t size, bool unmap, bool sync, uint8_t flags,
+    uint64_t epoch
 ) {
     uint16_t cid = _next_cid++;
     flags |= static_cast<uint8_t>(
@@ -283,7 +284,7 @@ uint16_t Client::send_write_zeroes(
         .payload = {
             .offset = offset,
             .hash = 0,
-            .epoch = 0,
+            .epoch = epoch,
             .len = size,
             .flags = flags,
         },

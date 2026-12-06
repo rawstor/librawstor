@@ -27,14 +27,12 @@ sync_state_to_string(enum RawstorObjectSyncStateValue state) {
 }
 
 /* The member's own role in the configuration its record holds. */
-static const char*
-role_to_string(const struct RawstorObjectConfig* config, ssize_t index) {
-    if (index >= (ssize_t)config->nroles) {
-        return "UNKNOWN";
-    }
-    switch (config->roles[index]) {
+static const char* role_to_string(const struct RawstorObjectConfig* config) {
+    switch (config->role) {
     case RAWSTOR_OBJECT_MEMBER_IN_SYNC:
         return "IN_SYNC";
+    case RAWSTOR_OBJECT_MEMBER_HEALING:
+        return "HEALING";
     case RAWSTOR_OBJECT_MEMBER_SYNCING:
         return "SYNCING";
     case RAWSTOR_OBJECT_MEMBER_EXCLUDED:
@@ -193,8 +191,7 @@ slots_chunk(RawstorCliOp* op, const char* target, RawstorCliTable* table) {
             cells[6] = rawstor_cli_cell_size(meta->spec.size);
             cells[7] =
                 rawstor_cli_cell_string(sync_state_to_string(meta->state));
-            cells[8] =
-                rawstor_cli_cell_string(role_to_string(&meta->config, i));
+            cells[8] = rawstor_cli_cell_string(role_to_string(&meta->config));
             cells[9] = rawstor_cli_cell_number(writers_buf, meta->writers);
             cells[10] = rawstor_cli_cell_number(epoch_buf, meta->config.epoch);
             cells[11] = rawstor_cli_cell_string(sync_buf);
