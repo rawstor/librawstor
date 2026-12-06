@@ -218,6 +218,7 @@ void expect_flush_write_order(bool later_first) {
         .chunk_shift = 0,
         .width = 1,
         .member_role = RAWSTOR_MEMBER_DATA,
+
         .writers = 0,
         .config =
             {
@@ -225,8 +226,8 @@ void expect_flush_write_order(bool later_first) {
                 .sync_id = 0,
                 .sync_id_history = {},
                 .resync_owner = 0,
-                .nroles = 0,
-                .roles = {},
+                .healing = 0,
+                .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
             },
         .promised = {},
         .accepted = {},
@@ -397,6 +398,7 @@ TEST(ChunkTest, flush_flushes_the_write_it_waited_for) {
         .chunk_shift = 0,
         .width = 1,
         .member_role = RAWSTOR_MEMBER_DATA,
+
         .writers = 0,
         .config =
             {
@@ -404,8 +406,8 @@ TEST(ChunkTest, flush_flushes_the_write_it_waited_for) {
                 .sync_id = 0,
                 .sync_id_history = {},
                 .resync_owner = 0,
-                .nroles = 0,
-                .roles = {},
+                .healing = 0,
+                .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
             },
         .promised = {},
         .accepted = {},

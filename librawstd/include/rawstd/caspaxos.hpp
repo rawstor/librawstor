@@ -248,6 +248,15 @@ public:
                     RAWSTD_THROW_SYSTEM_ERROR(EHOSTUNREACH);
                 }
                 current = prepared.latest->value();
+                if constexpr (requires {
+                                  transport.recover(
+                                      *current, prepared.latest->accepted()
+                                  );
+                              }) {
+                    current = transport.recover(
+                        *current, prepared.latest->accepted()
+                    );
+                }
             }
             std::optional<V> changed = transform(*current);
             V value = changed ? std::move(*changed) : std::move(*current);

@@ -13,11 +13,14 @@ separately.
 | Acceptor rules (`rawstd::caspaxos::Acceptor<V>::prepare()` / `accept()`) | 1 | ✅ | `librawstd/include/rawstd/caspaxos.hpp`, [CASPaxos](caspaxos.md) |
 | A copy's record carries the register: `promised`, `accepted`, and `resync_owner` in the configuration | 1 | ✅ | `src/blk_backend.cpp` (`meta_encode()`) |
 | `SYNC_PREPARE` / `SYNC_ACCEPT` on every member, reply carries the actual record | 1 | ✅ | `src/slot.cpp`, `ost/src/client.cpp` (`_sync`), `rawstor_target_sync_prepare()` / `_accept()` |
+| Each member persists only its own role; prepare reconstructs the role vector | 2 | ✅ | `role`, `Chunk::RegisterTransport::recover()` |
+| Role changes require a higher epoch | 2 | ✅ | `Slot::_sync_accept()`, `ObjectStore::sync_accept()`, `Chunk::_decide()` |
+| Shared `healing` state distinguishes heal completion for clearing `LOST` | 2 | ✅ | `RawstorObjectConfig.healing`, `src/slot.cpp` (`clears_lost()`) |
 | One record lock and one writer count per copy in a process (`Slot::CopyState`) | 1 | ✅ | `src/slot.cpp` |
 | Copies keep their own `DIRTY` / `CLEAN`; `LOST`; `LEAVE`; `rawstor_object_abandon()` | 1 | ✅ | [Mirroring](mirroring.md#dirty-clean-and-lost) |
 | Live writer count in `META` | 1 | ✅ | `RawstorObjectMeta.writers` |
 | A `rawstor-ost` data session opens one copy through a Slot | 1 | ✅ | [Mirroring](mirroring.md#one-copy-per-server) |
-| Syncing is a role, not a `state`; a copy learns its own from its position in the request | 1 | ✅ | [Mirroring](mirroring.md#states-and-roles), `member_index` in `SYNC_ACCEPT` |
+| The request carries the receiver's own role | 1 | ✅ | [Mirroring](mirroring.md#states-and-roles), `config.role` in `SYNC_ACCEPT` |
 | `epoch` on write frames, `-ESTALE` below the copy's epoch, drain on raise | 1 | ✅ | `src/slot.cpp` (`Admission`) |
 | `RESYNC` flag on writes; client-write record of a syncing copy | 1 | ✅ | `src/slot.cpp` (`Resync`) |
 | `Proposer<V>`: a change as a coroutine over a pluggable transport | 2 | ✅ | `librawstd/include/rawstd/caspaxos.hpp`, [CASPaxos](caspaxos.md#api) |
@@ -139,17 +142,11 @@ acceptor must not forget its promises, `sync_id` and its history are how
 a copy is told stale across restarts, and `DIRTY`/`LOST` exist to outlive
 a crash.
 
-A copy's role is the entry of `roles` at its position among the chunk's
-members ([Mirroring](mirroring.md#states-and-roles)). The record does not
-store that position: every request that records a configuration
-(`SYNC_ACCEPT`) carries it for its receiver, which takes its
-own role from it as it records the value. `Target` uses the same
-`member_index` to select the destination and the role. An OST receives that
-index but always addresses its sole local copy; it uses the received index
-only to select `config.roles[member_index]`. The position is the same for
-every writer -- the order of a plain target's URIs, of an `mds://`
-chunk's placement -- and a `rawstor-ost` passes its client's on to the
-copy beneath it, never its own location's index.
+The client keeps the complete role vector in its internal `ChunkConfig`.
+For each SYNC_ACCEPT, it sets `RawstorObjectConfig.role` to the
+receiver's role. `Target` uses `member_index` only to select the destination.
+The wire request carries that copy's role and the common fields. An OST
+applies the request to its sole local copy.
 
 ## The register (CASPaxos)
 
@@ -165,13 +162,16 @@ Every copy's record keeps, next to its own `state`:
 |---|---|
 | `promised` | Highest ballot this member promised |
 | `accepted` | Ballot under which the value below was accepted |
-| value: `epoch` | Configuration version; changes with every transition |
-| value: `sync_id`, `sync_id_history[4]` | The sync set, as in [Mirroring](mirroring.md#per-copy-metadata); changes together with `epoch` |
-| value: `roles` | One per member of the chunk, in member order: in-sync, syncing, excluded (`RawstorObjectMemberRole`) |
+| value: `epoch` | Configuration epoch; a role change requires a higher epoch |
+| value: `sync_id`, `sync_id_history[4]` | Sync-set identity and lineage; membership changes advance both the sync ID and epoch |
+| `role` | This member's role at its recorded epoch, persisted independently of other members' roles |
+| value: `healing` | Whether the owner is completing a heal of in-sync copies |
 | value: `resync_owner` | The resync's owner, 0 when none: the proposer running it (high 48 bits) and the number of the run (low 16 bits), which is new with every resync that starts |
 
-The value is `RawstorObjectConfig`; the ballots are `RawstorObjectMeta`'s
-`promised` and `accepted`.
+`RawstorObjectConfig` carries common fields and the receiver's role.
+The complete role vector is internal to the client. Metadata replies
+report the common fields and `config.role`. The ballots are
+`RawstorObjectMeta.promised` and `accepted`.
 
 A **ballot** is `(counter, proposer)`, compared lexicographically, so two
 attempts never share one. The proposer is a random nonzero 64-bit value a
@@ -189,7 +189,9 @@ Two requests, each persisted with fsync before the reply:
   `promised` and `accepted`.
 - **`SYNC_ACCEPT(ballot, value, next)`**: the member accepts if `ballot` is
   not below `promised` and above `accepted`, setting
-  `promised = max(ballot, next)`, `accepted = ballot`.
+  `promised = max(ballot, next)`, `accepted = ballot`. The proposed epoch
+  must be at least the recorded epoch, and a change of the receiver's role
+  requires a strictly higher epoch.
 
 **Every reply carries the member's actual record** -- `promised`,
 `accepted`, the value, the live writer count -- whether the request
@@ -197,8 +199,11 @@ succeeded or not. A writer changing the configuration:
 
 1. Sends `SYNC_PREPARE` with a ballot above any it has seen, to every
    reachable member, and waits for promises from a majority.
-2. Takes the value with the highest `accepted` among the replies -- the
-   actual current configuration -- and applies its change to it. The change
+2. Selects the common fields with the highest `accepted` ballot and
+   reconstructs roles from matching local records. A missing or older
+   accepted record becomes excluded. An incomplete reconstruction advances
+   the epoch, releases the resync owner and excludes syncing copies, so
+   their resync restarts. The writer applies its change to this configuration. The change
    is a function of that value: "exclude member 2", "member 1 → syncing,
    owner w". **If the actual value already has the change -- another
    writer made it -- there is nothing to do**, and the writer adopts that
@@ -231,12 +236,11 @@ sequenceDiagram
     Note over X: decided: B excluded, acks resume
 ```
 
-Every member that takes part in a decision stores the whole value -- that
-is what replicating the register means, and it is cheap on disk: `roles`
-takes one digit per member. A writer needs it once per chunk, though: it
-keeps the decided value in the chunk's shared state (`MirrorControl`)
-together with its `Proposer`, and, per member, only what is that member's
-own -- `state`, `epoch`, `sync_id` and its history.
+Every member that takes part persists the common configuration fields,
+its ballots and its own `role`. The client keeps the reconstructed
+role vector in `MirrorControl` and the proposer's cached value. The generic
+proposer invokes `RegisterTransport::recover()` after prepare. A one-round
+change uses the full value already cached by that proposer.
 
 A decision needs a majority of all the members, but only the members that
 take part in the new configuration are asked: the in-sync members, and a
@@ -266,10 +270,11 @@ A copy goes `LOST` when a session that wrote it vanished
 that state, after the copy is made durable, when the copies are equal again:
 
 - its own role turns from syncing to in-sync: the resync finished;
-- `resync_owner` leaves, the roles stay and the `sync_id` moves on, with the
-  copy in-sync: the heal of the in-sync copies after a vanished writer
-  finished. The healing writer names itself the owner first and ends the
-  heal with the second decision.
+- the previous configuration has `healing = 1` and a resync owner, the
+  next configuration releases that owner and changes `sync_id`, and this
+  copy remains in-sync. The writer publishes the heal marker before the
+  final decision. Completing an ordinary resync preserves LOST on the
+  other in-sync copies.
 
 The copy is then `CLEAN` when no session writes it and `DIRTY` otherwise.
 Nothing else clears it: a value that changes only the set, an exclusion
@@ -513,7 +518,7 @@ record or frames, so both change in place. Details in
 
 - `include/rawstor/protocol.h`:
   - `SYNC_PREPARE` (`0x10`) and `SYNC_ACCEPT` (`0x11`):
-    `{object_id, chunk_offset, ballot, next, config, member_index}`; both
+    `{object_id, chunk_offset, ballot, next, config}`; both
     reply with the member's record
     (`RawstorFrameSyncReplyPayload`).
   - `META` reply carries the copy's ballots next to its configuration.
@@ -521,14 +526,16 @@ record or frames, so both change in place. Details in
     `-ESTALE` from a copy past it; flag `RESYNC` on
     `WRITE`/`WRITE_ZEROES`.
 - `include/rawstor/target.h`: `RawstorObjectConfig` carries
-  `resync_owner`, `RawstorObjectMeta` the ballots (`RawstorObjectBallot`).
+  `resync_owner` and `healing`. `RawstorObjectMeta` carries `role`
+  and the ballots (`RawstorObjectBallot`).
   `rawstor_target_sync_prepare()` and `rawstor_target_sync_accept()` apply
   the requests to one member of a target, with `member_index` as its
   position.
 - The epoch and the `RESYNC` flag need no C API: `rawstor-ost` checks them
   in the server's `Slot`.
 - `src/blk_backend.cpp`: the record's encoding carries the ballots and
-  `resync_owner` -- colon-separated fields, valid in an LVM tag and a ZFS
+  `resync_owner`, `healing` and `role` as colon-separated fields,
+  valid in an LVM tag and a ZFS
   property. `META_MAX_SIZE` is 1024: a width-255 record with every field
   at its largest fits (`tests/test_blk_backend.cpp`), well within a ZFS
   user property's 8192 bytes.
@@ -538,7 +545,7 @@ record or frames, so both change in place. Details in
 1. **One process, and the protocol.** ✅ The threads of a process share the
    chunk's state ([Mirroring](mirroring.md#writers)); every protocol, record
    and ABI change above, with the member-side behavior: acceptor rules,
-   copies' own `DIRTY`/`CLEAN`/`LOST`, roles in every record, `LEAVE`, the
+   copies' own `DIRTY`/`CLEAN`/`LOST`, each copy's local role, `LEAVE`, the
    writer count, `-ESTALE`, and the record of client writes for `RESYNC`.
    The client keeps working as one writer process:
    the current chunk epoch on its writes.

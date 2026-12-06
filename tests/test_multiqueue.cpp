@@ -1,3 +1,4 @@
+#include "chunk_config.hpp"
 #include "opts.h"
 #include "rawio_sync.hpp"
 
@@ -93,12 +94,21 @@ target_meta(Queue& queue, const std::string& target, RawstorObjectMeta* meta) {
 
 // `target` names exactly one member, so that member is index 0.
 ssize_t target_set_config(
-    Queue& queue, const std::string& target, const RawstorObjectConfig& config
+    Queue& queue, const std::string& target, rawstor::ChunkConfig config
 ) {
     static uint64_t counter = 1000;
     RawstorObjectBallot ballot{++counter, 7};
     RawstorObjectBallot next{0, 0};
     RawstorObjectMeta meta{};
+    auto result = target_meta(queue, target, &meta);
+    if (result < 0) {
+        return result;
+    }
+    if (!config.nroles) {
+        config.nroles = 1;
+        config.roles[0] = meta.config.role;
+    }
+    config.role = static_cast<RawstorObjectMemberRole>(config.roles[0]);
     ssize_t res = rawstor::tests::sync_run(queue, [&](auto cb, void* data) {
         return rawstor_target_sync_accept(
             queue, target.c_str(), 0, &ballot, &next, &config, &meta, cb, data
@@ -480,13 +490,13 @@ void resync_while_queues_write(const char* object_id) {
         ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
 
         // Member 1 is one sync set behind member 0, holding other data.
-        RawstorObjectConfig fresh{};
+        rawstor::ChunkConfig fresh{};
         fresh.epoch = 2;
         fresh.sync_id = 0x1111111111111111ull;
         fresh.sync_id_history[0] = 0x2222222222222222ull;
         ASSERT_EQ(target_set_config(queue, members.target(0), fresh), 0);
         ASSERT_EQ(target_set_config(queue, members.target(2), fresh), 0);
-        RawstorObjectConfig stale{};
+        rawstor::ChunkConfig stale{};
         stale.epoch = 1;
         stale.sync_id = 0x2222222222222222ull;
         ASSERT_EQ(target_set_config(queue, members.target(1), stale), 0);
@@ -545,8 +555,8 @@ void resync_while_queues_write(const char* object_id) {
                     RawstorObjectMeta b{};
                     if (target_meta(queue, members.target(0), &a) == 0 &&
                         target_meta(queue, members.target(1), &b) == 0 &&
-                        (b.config.nroles <= 1 ||
-                         b.config.roles[1] != RAWSTOR_OBJECT_MEMBER_SYNCING) &&
+                        b.config.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC &&
+                        b.config.epoch == a.config.epoch &&
                         b.config.sync_id == a.config.sync_id) {
                         synced = true;
                     }

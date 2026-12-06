@@ -1,3 +1,4 @@
+#include "chunk_config.hpp"
 #ifndef RAWSTOR_TESTS_REGISTER_HPP
 #define RAWSTOR_TESTS_REGISTER_HPP
 
@@ -36,9 +37,14 @@ inline RawstorObjectBallot above(const RawstorObjectMeta& meta) {
 
 inline rawstd::Task<void> force_config(
     Slot& slot, const RawstdUUID& id, uint64_t offset, uint8_t member,
-    const RawstorObjectConfig& config
+    rawstor::ChunkConfig config
 ) {
     RawstorObjectMeta meta = (co_await slot.meta(id, offset)).front();
+    if (!config.nroles) {
+        config.nroles = member + 1;
+        config.roles[member] = meta.config.role;
+    }
+    config.role = static_cast<RawstorObjectMemberRole>(config.roles[member]);
     if (!co_await slot.sync_accept(
             id, offset, member, above(meta), RawstorObjectBallot{}, config, meta
         )) {
@@ -49,9 +55,14 @@ inline rawstd::Task<void> force_config(
 // `target` addresses one chunk; `member` is a position in its meta().
 inline rawstd::Task<void> force_config(
     rawio::Queue& queue, const Target& target, size_t member,
-    const RawstorObjectConfig& config
+    rawstor::ChunkConfig config
 ) {
     RawstorObjectMeta meta = (co_await target.meta(queue)).at(member);
+    if (!config.nroles) {
+        config.nroles = static_cast<uint8_t>(member + 1);
+        config.roles[member] = meta.config.role;
+    }
+    config.role = static_cast<RawstorObjectMemberRole>(config.roles[member]);
     if (!co_await target.sync_accept(
             queue, member, above(meta), RawstorObjectBallot{}, config, meta
         )) {
@@ -66,8 +77,8 @@ inline rawstd::Task<void> force_config(
  * `config` without an owner.
  */
 inline void heal_configs(
-    RawstorObjectConfig config, size_t member, RawstorObjectConfig& begin,
-    RawstorObjectConfig& end
+    rawstor::ChunkConfig config, size_t member, rawstor::ChunkConfig& begin,
+    rawstor::ChunkConfig& end
 ) {
     if (config.nroles <= member) {
         config.nroles = static_cast<uint8_t>(member + 1);
@@ -75,16 +86,18 @@ inline void heal_configs(
     config.roles[member] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
     begin = config;
     begin.resync_owner = 7;
+    begin.healing = 1;
     begin.sync_id = config.sync_id + 1;
     end = config;
     end.resync_owner = 0;
+    end.healing = 0;
 }
 
 inline rawstd::Task<void> force_heal_end(
     rawio::Queue& queue, const Target& target, size_t member,
-    const RawstorObjectConfig& config
+    const rawstor::ChunkConfig& config
 ) {
-    RawstorObjectConfig begin, end;
+    rawstor::ChunkConfig begin, end;
     heal_configs(config, member, begin, end);
     co_await force_config(queue, target, member, begin);
     co_await force_config(queue, target, member, end);

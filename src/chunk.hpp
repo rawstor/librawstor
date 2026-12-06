@@ -1,6 +1,8 @@
 #ifndef RAWSTOR_CHUNK_HPP
 #define RAWSTOR_CHUNK_HPP
 
+#include "chunk_config.hpp"
+
 #include <rawstor/object.h>
 #include <rawstor/target.h>
 
@@ -106,7 +108,7 @@ private:
     bool _skip_quorum;
 
     struct RegisterTransport;
-    void _adopt_locked(const RawstorObjectConfig& v);
+    void _adopt_locked(const ChunkConfig& v);
     // With the transition lock held: records that the member this Chunk
     // brought back, if its resync ended without the rejoin, is excluded.
     rawstd::Task<void> _resync_release();
@@ -120,7 +122,7 @@ private:
     rawstd::DetachedTask _resync_watch();
     rawstd::Task<void> _adopt();
     rawstd::Task<void> _decide(
-        const RawstorObjectConfig& value, const std::vector<bool>& accepting,
+        ChunkConfig& value, const std::vector<bool>& accepting,
         std::vector<size_t>& failed
     );
 

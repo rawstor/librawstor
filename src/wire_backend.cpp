@@ -1283,7 +1283,7 @@ rawstd::Task<bool> Backend::_wire_sync_prepare(
 }
 
 rawstd::Task<bool> Backend::_wire_sync_accept(
-    const RawstdUUID& id, uint64_t offset, uint8_t member_index,
+    const RawstdUUID& id, uint64_t offset, uint8_t,
     const RawstorObjectBallot& ballot, const RawstorObjectBallot& next,
     const RawstorObjectConfig& config, bool, RawstorObjectMeta& meta
 ) {
@@ -1298,7 +1298,6 @@ rawstd::Task<bool> Backend::_wire_sync_accept(
             rawstor_frame_config_encode(&request.payload.config, &config)) {
         RAWSTD_THROW_SYSTEM_ERROR(error);
     }
-    request.payload.member_index = member_index;
     co_return co_await _sync_request(request, "sync_accept", meta);
 }
 

@@ -12,6 +12,8 @@ the acceptor; stage 2 adds the generic proposer.
 | `Proposer<V>`: the two phases as a coroutine over a pluggable transport | 2 | ✅ | `librawstd/include/rawstd/caspaxos.hpp`, `librawstd/tests/test_caspaxos.cpp` |
 | Proposer skipping phase 1 after its own decision | 2 | ✅ | `rawstd::caspaxos::Proposer<V>::change()` |
 | Proposer raising its counter above states it read outside a round | 2 | ✅ | `rawstd::caspaxos::Proposer<V>::observe()` |
+| Application-specific recovery after prepare | 2 | ✅ | Optional `Transport::recover()`, `CasPaxosProposerTest.recovers_the_latest_accepted_value_before_a_change` |
+| RawStor local-role recovery and configuration transitions | 2 | ✅ | `src/chunk.cpp`, `Chunk::RegisterTransport` |
 
 ## Overview
 
@@ -249,6 +251,13 @@ rawstd::Task<Reply<V>> accept(size_t index, Ballot ballot, const V& value,
                             Ballot next);
 ```
 
+The transport can also supply `V recover(const V& latest, Ballot accepted)`.
+After a successful prepare, the proposer passes the value and ballot of the
+latest accepted reply to that hook before calling `transform`. The transport
+can reconstruct application state from the replies it collected. One-round
+changes use the cached value and skip this hook. The transport owns the
+application's recovery rules and validation.
+
 - One proposer instance addresses one fixed register: the same acceptors,
   in the same order, across calls. Its nonzero id must be unique among
   live proposers. Calls on an instance must be serialized on the caller's
@@ -281,11 +290,13 @@ rawstd::Task<Reply<V>> accept(size_t index, Ballot ballot, const V& value,
   competing proposers, conflicts between phases, and out-of-order
   coroutine completions.
 
-This generic proposer is implemented independently of the RawStor writer.
-RawStor integration is developed separately in `add/multiqueue-mirroring`.
+RawStor uses this proposer through `Chunk::RegisterTransport`. Its member
+records contain common configuration fields and each member's local role.
+The transport reconstructs the client-side role vector after prepare.
+See [Multi-attach](multiattach.md#the-register-caspaxos).
 
 ## Use in rawstor
 
 | Register | Acceptors | Proposers | Value | Document |
 |---|---|---|---|---|
-| A mirrored chunk's configuration | The chunk's members (its record, next to the data) | Every writer process of the chunk | `epoch`, `sync_id` and its history, member roles, resync owner | Multi-attach design |
+| A mirrored chunk's configuration | The chunk's members (its record, next to the data) | Every writer process of the chunk | `epoch`, `sync_id` and its history, reconstructed member roles, resync owner, healing state | Multi-attach design |

@@ -566,6 +566,10 @@ RawstorObjectMeta ObjectStore::sync_accept(
     const RawstdUUID& id, uint64_t offset, const RawstorObjectBallot& ballot,
     const RawstorObjectBallot& next, const RawstorObjectConfig& config, bool& ok
 ) {
+    if (config.role > RAWSTOR_OBJECT_MEMBER_EXCLUDED ||
+        (config.healing && !config.resync_owner)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
     std::lock_guard<std::recursive_mutex> guard(_mutex);
     Transaction tx(*_db);
     RawstorObjectMeta meta = _load_witness(id, offset);
@@ -578,13 +582,18 @@ RawstorObjectMeta ObjectStore::sync_accept(
         !state.within_jump({next.counter, next.proposer})) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
-    ok = state.accept(
-        {ballot.counter, ballot.proposer}, config, {next.counter, next.proposer}
-    );
+    const auto role = config.role;
+    ok = config.epoch >= meta.config.epoch &&
+         (role == meta.config.role || config.epoch > meta.config.epoch) &&
+         state.accept(
+             {ballot.counter, ballot.proposer}, config,
+             {next.counter, next.proposer}
+         );
     if (ok) {
         meta.promised = {state.promised().counter, state.promised().proposer};
         meta.accepted = {state.accepted().counter, state.accepted().proposer};
         meta.config = state.value();
+        meta.config.role = role;
         _store_witness(id, offset, meta);
     }
     tx.commit();

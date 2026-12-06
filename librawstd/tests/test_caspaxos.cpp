@@ -208,6 +208,25 @@ TEST(CasPaxosProposerTest, decides_and_then_skips_prepare) {
     }
 }
 
+TEST(CasPaxosProposerTest, recovers_the_latest_accepted_value_before_a_change) {
+    struct Transport : MemoryTransport {
+        Ballot recovered{};
+        int recover(int value, Ballot accepted) {
+            recovered = accepted;
+            return value + 10;
+        }
+    } transport;
+    transport.states[0] = {{3, 7}, {3, 7}, 5};
+    transport.states[1] = {{2, 8}, {2, 8}, 2};
+    IntProposer proposer(1, 3);
+    proposer.observe({3, 7});
+    EXPECT_EQ(proposer.change(transport, increment).get(), 16);
+    EXPECT_EQ(transport.recovered, (Ballot{3, 7}));
+    for (const auto& state : transport.states) {
+        EXPECT_EQ(state.value(), 16);
+    }
+}
+
 TEST(CasPaxosProposerTest, observed_counter_saves_a_refused_prepare) {
     MemoryTransport transport;
     transport.states[0] = {{7, 9}, {}, 0};
