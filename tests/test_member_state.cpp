@@ -917,7 +917,10 @@ TEST(ProtocolTest, config_encoding_preserves_the_local_role) {
     ASSERT_EQ(rawstor_frame_config_encode(&wire, &config), 0);
     EXPECT_EQ(wire.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     EXPECT_EQ(wire.epoch, 0u);
-    EXPECT_EQ(sizeof(wire), 57u);
+    EXPECT_EQ(sizeof(wire), 64u);
+    for (uint8_t byte : wire.reserved) {
+        EXPECT_EQ(byte, 0u);
+    }
     config.role =
         static_cast<RawstorObjectMemberRole>(RAWSTOR_OBJECT_MEMBER_HEALING + 1);
     EXPECT_EQ(rawstor_frame_config_encode(&wire, &config), EINVAL);

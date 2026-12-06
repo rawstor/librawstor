@@ -46,7 +46,7 @@ this page describes the same layouts for a reader.
 
 - **Transport:** a stateful TCP connection.
 - **Byte order:** host order, i.e. little-endian on every supported platform.
-- **Structs:** packed (no padding, no reserved fields), with every multi-byte
+- **Structs:** packed (no implicit padding; reserved fields are explicit), with every multi-byte
   field on its natural alignment inside the struct. Every struct's size is
   checked at compile time.
 - **Magic:** `0x72737472` (`"rstr"` in ASCII) opens every frame, as a sanity
@@ -370,7 +370,7 @@ client sends back the one the previous page returned and does not read it.
      +-------------------------------------------+
 ```
 
-### Config — 57 bytes
+### Config — 64 bytes
 
 The configuration carries the sync set, the current recovery owner and
 this copy's role: `UNKNOWN = 0`, `IN_SYNC = 1`, `SYNCING = 2`,
@@ -379,6 +379,8 @@ then `IN_SYNC` after flush at a higher epoch. The copy keeps its quorum
 vote while healing. Both `SYNCING` and `HEALING` record client-written
 ranges for protected `RESYNC` writes. Their transition to `IN_SYNC`
 clears only that copy's LOST state.
+
+`reserved[7]` is zero on send and ignored on receive.
 
 SYNC_ACCEPT proposes one member's `role`. The complete role vector
 is internal client state. META returns the same per-copy configuration.
@@ -404,10 +406,10 @@ is internal client state. META returns the same per-copy configuration.
  48  |                                 uint64_t resync_owner                                 |
      |                                                                                       |
      +----------+----------------------------------------------------------------------------+
- 56  |   role   |
-     |          |
-     +----------+
-57
+ 56  |   role   |                            uint8_t reserved[7]                             |
+     |          |                                                                            |
+     +---------------------------------------------------------------------------------------+
+64
 ```
 
 ### Ballot — 16 bytes
@@ -445,7 +447,7 @@ OST shutdown stops socket reception, including incomplete requests, then
 drains admitted requests and slot departures before destroying the I/O queue,
 allowing the final consistency state to reach storage.
 
-### SyncPropose — 113 bytes
+### SyncPropose — 120 bytes
 
 SYNC_PREPARE uses the object ID, chunk offset and ballot. SYNC_ACCEPT also
 sends `next` and the receiving member's configuration. The role is carried
@@ -472,7 +474,7 @@ in `config.role`.
  48  |                                                                                       |
      |                                                                                       |
      +---------------------------------------------------------------------------------------+
- 56  |                                Config config (57 bytes)                               |
+ 56  |                                Config config (64 bytes)                               |
      |                                                                                       |
  64  |                                                                                       |
      |                                                                                       |
@@ -486,11 +488,10 @@ in `config.role`.
      |                                                                                       |
 104  |                                                                                       |
      |                                                                                       |
-     |          +----------------------------------------------------------------------------+
-112  |          |
-     |          |
-     +----------+
-113
+112  |                                                                                       |
+     |                                                                                       |
+     +---------------------------------------------------------------------------------------+
+120
 ```
 
 ### Allocate — 60 bytes
@@ -606,7 +607,7 @@ null-terminated. An OST answers `-ENOSYS`.
      +---------------------+
 ```
 
-### Meta — 121 bytes
+### Meta — 128 bytes
 
 The response describes one copy. `config.role` is its own
 `RawstorObjectMemberRole` at `config.epoch`. Clients reconstruct membership from the
@@ -626,7 +627,7 @@ local roles reported by the members.
  24  |  state   |  chunk_  |  width   | member_  |              uint32_t writers             |
      |          |  shift   |          |   role   |                                           |
      +----------+----------+----------+----------+-------------------------------------------+
- 32  |                                Config config (57 bytes)                               |
+ 32  |                                Config config (64 bytes)                               |
      |                                                                                       |
  40  |                                                                                       |
      |                                                                                       |
@@ -640,29 +641,26 @@ local roles reported by the members.
      |                                                                                       |
  80  |                                                                                       |
      |                                                                                       |
-     |          +----------------------------------------------------------------------------+
- 88  |          |                         Ballot promised (16 bytes)                         |
-     |          |                                                                            |
-     +----------+                                                                            |
- 96  |                                                                                       |
+ 88  |                                                                                       |
      |                                                                                       |
-     |          +----------------------------------------------------------------------------+
-104  |          |                         Ballot accepted (16 bytes)                         |
-     |          |                                                                            |
-     +----------+                                                                            |
-112  |                                                                                       |
+     +---------------------------------------------------------------------------------------+
+ 96  |                               Ballot promised (16 bytes)                              |
      |                                                                                       |
-     |          +----------------------------------------------------------------------------+
-120  |          |
-     |          |
-     +----------+
-121
+104  |                                                                                       |
+     |                                                                                       |
+     +---------------------------------------------------------------------------------------+
+112  |                               Ballot accepted (16 bytes)                              |
+     |                                                                                       |
+120  |                                                                                       |
+     |                                                                                       |
+     +---------------------------------------------------------------------------------------+
+128
 ```
 
-### SyncReply — 122 bytes
+### SyncReply — 129 bytes
 
 `SYNC_PREPARE` and `SYNC_ACCEPT` return an `ok` byte followed by
-[Meta](#meta--121-bytes) at offset 1. Both acceptance and refusal return the
+[Meta](#meta--128-bytes) at offset 1. Both acceptance and refusal return the
 copy's actual record. The C callback returns 1 for acceptance, 0 for
 refusal, or negative errno for failure.
 

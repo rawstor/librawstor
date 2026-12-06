@@ -50,6 +50,7 @@ const RawstorFrameMetaPayload clean_meta_1mb = {
             .sync_id_history = {},
             .resync_owner = 0,
             .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
+            .reserved = {},
         },
     .promised = {},
     .accepted = {},
