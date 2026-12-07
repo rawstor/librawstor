@@ -126,7 +126,7 @@ WITNESS), state, writer count and register record: `promised`, `accepted`,
 
 | Field | Meaning |
 |---|---|
-| `incarnation` | The MDS database that wrote the value; qualifies `revision`, the set names and the plan ([Idempotency](#idempotency)) |
+| `incarnation` | The MDS database that wrote the value; qualifies `revision` and the plan ([Idempotency](#idempotency)) |
 | `revision` | The immutable MDS membership record this value refers to |
 | `phase` | `settled`, `add` or `joint`: how the record's voter sets count |
 | `plan_seq`, `plan_gen` | The plan that last changed the members and its owner's generation ([Idempotency](#idempotency)) |
@@ -134,15 +134,19 @@ WITNESS), state, writer count and register record: `promised`, `accepted`,
 
 The `incarnation` is a random 64-bit id the MDS draws when its database is
 created and again by every [reconstruct](#reconstructing-after-loss-of-the-mds-database),
-and keeps in the database. Revisions, set names and plan sequences are
-counters of one incarnation: two values compare them only when their
-incarnations are equal.
+and keeps in the database. Revisions and plan sequences are counters of one
+incarnation: two values compare them only when their incarnations are equal. The MDS also returns it in its reply to
+[`OST_REGISTER`](mds.md#ost-registration), so every OST knows the incarnation
+of the MDS it registered with ([Idempotency](#idempotency)).
 
 Each of `source` and `target` is `{set, data, witnesses, member}`:
 
-- `set` names the voter set: the revision that first made it count. The
-  record a managed chunk is created with names its own revision; a target
-  set is named by the joint revision the MDS allocates for it at begin.
+- `set` names the voter set: the incarnation and revision that first made
+  it count. The record a managed chunk is created with names its own
+  revision; a target set is named by the joint revision the MDS allocates
+  for it at begin. A set keeps its name in every later value that carries
+  it, reconstruct's included, so slots that last accepted values of
+  different incarnations still count towards one set.
 - `data`, `witnesses` are the set's size by allocation kind: the quorum
   denominator, unreachable members included.
 - `member` says whether this slot belongs to the set.
@@ -214,7 +218,7 @@ to the resolved client layout; no global member index is required on a slot.
   Online reconfiguration requires MDS-managed membership.
 
 Local record size is independent of member count: the summary holds two set
-names, four sizes and two bits. Validate the new fields against
+names, each an incarnation and a revision, four sizes and two bits. Validate the new fields against
 `META_MAX_SIZE` on every backend. There is no persistent 16-slot voter mask and
 no resulting 15-member at-rest limit; transition sizes must respect client/MDS
 protocol limits.
@@ -689,32 +693,37 @@ revision, gets `-ESTALE` there too and bootstraps from the published record.
 **Per chunk.** The scan finds the chunk's slots on the registered OSTs, data
 and witness alike (a witness kept in the lost MDS database is gone and
 abstains). Every reply carries its phase and summary, so a slot counts towards a voter
-set when its own `source` or `target` names that set, in the same
-incarnation, with `member` set, and the set's size comes from any record
-naming it. The sizes include members
+set when its own `source` or `target` names that set with `member` set,
+whatever incarnation wrote the slot's value, and the set's size comes from
+any record naming it. The sizes include members
 the scan did not find, so a quorum is never counted among the responders
 alone.
 
 1. **Prepare** every slot found with a ballot above any reported. Take the
    highest accepted value among the replies, as CASPaxos does.
-2. **Decide** by that value's phase. Each decision is a fresh settled value
-   of the new incarnation, accepted by the quorums it lists and sent to every
-   slot found:
+2. **Decide** by that value's phase. Every value reconstruct writes is of the
+   new incarnation, raises the epoch and is sent to every slot found:
 
    | Phase of the highest value | Decision | Quorums for prepare and accept |
    |---|---|---|
-   | `settled` | keep its voters | a majority of `source` |
-   | `add` | **abort**: keep `source`, drop the added members | a majority of `source` |
-   | `joint` | **complete**: settle on `target` | a majority of `source` and a majority of `target` |
+   | `settled` | keep its voters: a settled value with the same `source` | a majority of `source` |
+   | `add` | **abort**: a settled value with `source`, without the added members | a majority of `source` |
+   | `joint` | **complete**: first a joint value with the same sets, then a settled value with `target` as its `source` | the joint value: a majority of `source` and a majority of `target`; the settled one: a majority of `target` |
 
-   A joint value is completed directly into a settled one: a decision accepted
-   by both majorities is what [completing a commit](#completing-a-commit)
-   followed by a settle achieves, in one step. If the target majority cannot
-   be prepared and no member of `source` in the prepare majority holds the
-   joint value, the commit was never decided and the change is aborted
-   instead, as the [order of the accepts](#completing-a-commit) allows. If
-   neither quorum can be reached, the chunk is left unavailable, its copies
-   untouched, until more OSTs register.
+   A joint value is completed in two decisions, as
+   [completing a commit](#completing-a-commit) and a settle are online. The
+   settled value is proposed only once the joint one is accepted by both
+   majorities: written on a part of the slots, a settled value asks a restart
+   for its own `source` alone, so it must not appear before the old voters are
+   fenced. A restart that meets the joint value, of either incarnation, again
+   needs both majorities; one that meets the settled value finds the old
+   voters already fenced by the joint value's epoch.
+
+   If the target majority cannot be prepared and no member of `source` in the
+   prepare majority holds the joint value, the commit was never decided and the
+   change is aborted instead, as the [order of the accepts](#completing-a-commit)
+   allows. If neither quorum can be reached, the chunk is left unavailable, its
+   copies untouched, until more OSTs register.
 3. **Publish.** The MDS records the decided membership: data first, witnesses
    last, in the order of the slots' indices. A voter the scan did not find is
    kept as a placeholder with no address. It counts in the denominator and is
@@ -739,15 +748,17 @@ afresh. No number of the old database needs to be known: a plan begun there
 that never reached a slot leaves nothing to scan, and its `plan_seq` may be
 reused. An old executor of such a plan is still refused, by the incarnation
 ([Idempotency](#idempotency)): its decisions meet values of the new
-incarnation, its `ALLOCATE` and bounded `RELEASE` meet records of it, and its
-MDS requests name a plan the new MDS does not have. A writer caches records
+incarnation, its `ALLOCATE` and bounded `RELEASE` are refused by OSTs that
+registered with the new MDS, and its MDS requests name a plan the new MDS does
+not have. A writer caches records
 by incarnation and revision, so an old revision number reused by the new MDS
 is a cache miss, never a wrong layout.
 
 **Restart.** Reconstruct writes nothing the next run depends on besides
-register values. A crash between a decision and its publication leaves a
-value whose revision the new MDS never recorded; the next run treats it like
-any other value it finds and decides again.
+register values. A crash between a decision and its publication, or between
+the joint and settled decisions, leaves a value whose revision the new MDS
+never recorded; the next run treats it like any other value it finds and
+decides by its phase again. Each run draws its own incarnation.
 
 **From a backup.** A database restored from a backup can be older than the
 slots. Its membership and witness records are discarded and the layout is
@@ -821,7 +832,7 @@ incarnation ([Reconstructing](#reconstructing-after-loss-of-the-mds-database)).
 | `OBJ_RECONFIGURE_BEGIN` | replay; the reply carries the plan, its placement, `plan_seq` and generation, which the caller needs to go on | The chunk has a plan: the caller gets it to claim, never a second placement |
 | `OBJ_RECONFIGURE_CLAIM` | replay | The current owner claiming again gets its own generation back; another owner while the lease holds gets `-EBUSY` |
 | `OBJ_RECONFIGURE_RENEW` | sets the lease again | `-ESTALE` for an older generation |
-| `ALLOCATE` of an added member | `EEXIST`, and the new record names this plan: done (as for *resize*) | `EEXIST` with a record of **another incarnation**: the caller stops without touching the copy; a copy the scan missed is reported by the [member digest](mds.md#space-and-the-member-digest) and released by the MDS. `EEXIST` with a record of an **older** plan (`plan_seq` below this one): a leftover of an aborted or finished plan on the same location (the physical name `<id>/<offset>` is the same). It is released with the bound `plan_seq − 1` (below) and allocated again; a leftover is never adopted as a blank copy. `EEXIST` with a record of a **newer** plan: this plan is over (a later one exists only once this one is aborted or done), and the caller stops without touching the copy |
+| `ALLOCATE` of an added member | `EEXIST`, and the new record names this plan: done (as for *resize*) | Of an incarnation other than the OST's registered one: `-ESTALE`, nothing is created, so an old executor cannot leave a copy on an empty location either. `EEXIST` with a record of **another incarnation**: a copy the scan missed; the caller stops without touching it, and the MDS releases it once the [member digest](mds.md#space-and-the-member-digest) reports it. `EEXIST` with a record of an **older** plan (`plan_seq` below this one): a leftover of an aborted or finished plan on the same location (the physical name `<id>/<offset>` is the same). It is released with the bound `plan_seq − 1` (below) and allocated again; a leftover is never adopted as a blank copy. `EEXIST` with a record of a **newer** plan: this plan is over (a later one exists only once this one is aborted or done), and the caller stops without touching the copy |
 | Version copy | a version whose snapshot `s<version_id>` exists is done; the content written before it is redone | same; versions are immutable, so a snapshot of a version id has its content whoever took it |
 | Add, commit, settle, abort decisions | the register request is idempotent | the table above |
 | Fill | restarts from scratch (F8) | same, under the new resync owner |
@@ -843,7 +854,17 @@ So `RELEASE` carries a bound: an incarnation and a `plan_seq` in `val`, 0
 meaning no bound (as every `RELEASE` outside a reconfiguration sends: object
 removal, version removal). The location removes the copy only if its record
 names the same incarnation and a `plan_seq` not above the bound, under the
-record lock, and answers `-ESTALE` otherwise. A copy of another incarnation is
+record lock, and answers `-ESTALE` otherwise.
+
+**An OST fences plan requests by its registration.** The MDS returns its
+incarnation in the reply to `OST_REGISTER`, and the OST keeps the latest one
+in memory. An `ALLOCATE` or a bounded `RELEASE` of another incarnation is
+refused with `-ESTALE` before any record is looked at, and one that arrives
+before the OST has registered since it started is refused the same way.
+Reconstruct scans only after the OSTs have registered with the new MDS, and no
+new plan begins before it ends, so a request of the old database's plans
+cannot reach an OST that serves the new one. A location that is not an OST
+(`file://`) has no registration and keeps only the record checks. A copy of another incarnation is
 never removed by a bounded release: reconstruct sends its decisions to every
 slot it finds, so a copy it found names the new incarnation, and one it missed
 is released only after the MDS has seen it.
@@ -911,13 +932,14 @@ know what they break, and test stands know what to rebuild.
 | Area | Change | Who breaks | How it is handled |
 |---|---|---|---|
 | Wire: `RawstorFrameConfig` | Adds `incarnation`, `revision`, `phase`, `plan_seq`, `plan_gen` and the `source`/`target` summary; keeps one local synchronization role. No roster or voter masks | Old and new clients/servers, plain targets included | Stage-1 `HANDSHAKE` capability; update `META` and `SYNC_*` sizes together |
-| Wire: `ALLOCATE` | Carries the incarnation and `plan_seq` for the local allocation | Old clients creating copies on new servers | The same capability |
+| Wire: `ALLOCATE` | Carries the incarnation and `plan_seq` for the local allocation; refused for an incarnation other than the OST's registered one | Old clients creating copies on new servers | The same capability |
 | Wire: `RELEASE` | Carries an incarnation and a `plan_seq` bound, 0 meaning none | Existing callers send 0 | Existing behavior for unbounded removal |
 | Wire: epoch 0 | Already refused by a member with a recorded epoch | Clients omitting epoch | Reconfiguration refuses slots without a register |
 | Wire: `RESOLVE` | Published membership bootstrap and exact lookup by object, chunk, incarnation and revision; returns targets, voter sets and phase | Clients/MDS using different reply layouts | Land with durable membership records in stage 1 |
+| Wire: `OST_REGISTER` | The reply carries the MDS incarnation | Old OSTs and MDS using different reply layouts | The same capability |
 | Wire: new opcodes | `OBJ_OPERATION_*`, `OBJ_RECONFIGURE_*` | Old servers answer `-ENOSYS` | Stage 2 orchestration |
 | Record on members | Revision reference, plan guards and the summary; retain local role, allocation kind, common register fields and ballots. `META_FORMAT_VERSION` 1 → 2 in the `file://` meta file, the LVM tag and the ZFS property alike | An old binary refuses a version-2 record | Upgrade servers before clients; no downgrade once a chunk is written by stage-1 code |
-| Record size | Fixed: an incarnation, a revision, a phase, two plan guards, two set names, four sizes and two bits; validate `META_MAX_SIZE` on every backend | No 16-slot mask or 15-member at-rest limit | Check transition sizes against client/MDS protocol limits |
+| Record size | Fixed: an incarnation, a revision, a phase, two plan guards, two set names of an incarnation and a revision each, four sizes and two bits; validate `META_MAX_SIZE` on every backend | No 16-slot mask or 15-member at-rest limit | Check transition sizes against client/MDS protocol limits |
 | MDS database | Immutable membership bindings, retained layouts, publication and retirement state in stage 1; ownership and operation tables in stage 2 | Requires a new schema version | Reconstruct rebuilds the published membership from the slots |
 | C API and ABI (`<rawstor/target.h>`) | Local config gains revision and plan guards, not a peer vector; MDS APIs expose membership records | Consumers and Python bindings need corresponding updates | ABI/soname handling and bindings updated with the final encoding |
 | API semantics: member order | Indices address the resolved MDS layout or plain URI list; no extra persistent membership positions | Register API and CLI consumers using indices | CLI assembles configuration from local records and MDS membership; backend acceptance is local |
@@ -973,8 +995,11 @@ Each stage is tested at the layer it adds, through existing interfaces:
   reconstruct get `-ESTALE`. Lose the database during fill: reconstruct
   aborts, by the `add` phase. Lose it after begin, before any slot names the
   plan: the old executor's decisions, `ALLOCATE` and `RELEASE` are refused by
-  the incarnation even when the new MDS reuses its `plan_seq`. Kill
-  reconstruct between decision and publication and run it again;
+  the incarnation even when the new MDS reuses its `plan_seq`, and its
+  `ALLOCATE` on an empty location creates nothing. Kill reconstruct after
+  every accept of its joint and settled decisions, and between decision and
+  publication, and run it again: a restart that meets the joint value needs
+  both majorities, and a writer of the old voters is refused by the epoch;
 - stage 2: added-slot placement respects kept failure domains and K=1 locality;
   plan rows, ownership generations, idempotency, one operation per object,
   `-EBUSY` rules, publication and settle/abort retirement. Test online open

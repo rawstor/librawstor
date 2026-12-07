@@ -1210,7 +1210,8 @@ sets of its membership record and their sizes, unreachable members included,
 and says whether the slot belongs to each. After the scan, reconstruct
 prepares every slot of a chunk with a higher ballot, counts quorums from the
 summaries and decides by the value's phase: a settled or half-added chunk
-keeps its source voters, a joint commit is settled on its target, and a commit
+keeps its source voters, a joint commit is accepted again by both majorities
+and only then settled on its target, and a commit
 that cannot reach its target quorum is aborted if it was never decided. The
 decision fences writers that kept running on a cached revision. A voter the
 scan did not find stays in the published membership as a placeholder, so the
@@ -1321,7 +1322,9 @@ itself there: `rawstor-ost --mds mds://host:port` sends `OST_REGISTER`
 with its id, the location the clients reach its store at (`--advertise`), its
 failure domain (`--domain-path`, `[[[dc/]row/]rack/]server`) and its share of new
 chunks (`--weight`, 100 by default), and sends it again every heartbeat
-interval the MDS answers with. The MDS keeps no list of its own: any OST that
+interval the MDS answers with. For [planned reconfiguration](migration.md#idempotency)
+the reply also carries the MDS database's incarnation, and the OST refuses
+plan-bound `ALLOCATE` and `RELEASE` of any other. The MDS keeps no list of its own: any OST that
 registers is in the topology, and every OST is a DATA and witness candidate.
 With TLS the id is that of the OST's certificate (`spiffe://<trust
 domain>/ost/<id>`): the MDS refuses any other id from it (`-EPERM`), and an OST
