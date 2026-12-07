@@ -700,13 +700,20 @@ copies from the beginning. An interrupted `HEALING` copy remains in the
 quorum but cannot serve reads or act as a source. If prepare cannot
 reconstruct a complete configuration from matching local records, recovery
 excludes both `SYNCING` and `HEALING` copies at a higher epoch and starts a
-fresh resync. A writable open that observes different configurations within
-one sync ID first recovers the register, before requiring a matching
-configuration quorum. Reachable excluded members persist and vote for that
+fresh resync. A writable open first selects the unique sync history that
+contains every other observed nonzero sync ID in its history. Disjoint
+histories are rejected before recovery. Within the selected history,
+different configurations trigger register recovery before the matching
+configuration quorum is checked. Reachable ancestors and legacy copies do
+not suppress that recovery, and cannot become trusted data sources.
+Reachable excluded members persist and vote for that
 recovery decision, but cannot serve data until they complete resync. The
 retained trusted data sources must accept first; if any fails or refuses, the other
 members do not receive that accept. This prevents newer records on excluded copies
-from superseding the last trusted source on the next open.
+from superseding the last trusted source on the next open. While resync
+restores the data quorum, reachable excluded members with matching records
+may also vote for its start and rejoin decisions. They remain outside data
+I/O until their own resync completes; ordinary writes require a data quorum.
 Recovery requires a trusted data source; with a witness, at least half the
 data members must retain matching eligible records. Read-only opens do not
 change the register and still require a matching configuration quorum unless

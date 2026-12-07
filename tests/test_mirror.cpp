@@ -392,6 +392,123 @@ TEST(MirrorQuorumTest, reopen_recovers_a_partially_accepted_epoch) {
     }
 }
 
+TEST(MirrorQuorumTest, partial_epoch_recovery_obeys_sync_histories) {
+    enum History { ANCESTOR, LEGACY, SPLIT, HIGHER_BALLOT };
+    for (size_t ancestor : {size_t(0), size_t(3)}) {
+        SCOPED_TRACE(ancestor);
+        for (History history : {ANCESTOR, LEGACY, SPLIT, HIGHER_BALLOT}) {
+            SCOPED_TRACE(history);
+            Queue queue(32);
+            Members members(4, "00000000-0000-7000-8000-0000000000f4");
+            RawstorObjectSpec spec{
+                .size = 4096,
+                .width = 4,
+                .chunk_size = 0,
+                .stripe_width = 0,
+                .failure_domain = 0,
+            };
+            ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+            RawstorObject* object = nullptr;
+            ASSERT_EQ(target_open(queue, members.target_all(), &object), 0);
+            const std::string expected = "trusted";
+            object_write(queue, object, expected.data(), expected.size(), 0, 0);
+            object_close_clean(queue, object);
+            object = nullptr;
+
+            RawstorObjectMeta old{};
+            ASSERT_EQ(target_meta(queue, members.target(ancestor), &old), 0);
+            rawstor::tests::Configuration current = old.config;
+            ++current.config.epoch;
+            current.config.sync_id = 0xababababababababull;
+            current.config.sync_id_history[0] =
+                history == SPLIT ? 0 : old.config.sync_id;
+            for (size_t i = 0; i < 4; ++i) {
+                if (i != ancestor) {
+                    ASSERT_EQ(
+                        target_set_config(queue, members.target(i), current), 0
+                    );
+                }
+            }
+            // Three members share the current history, but only one has
+            // accepted its higher epoch. The fourth remains on the old history.
+            const size_t fresh = ancestor == 0 ? 3 : 0;
+            ++current.config.epoch;
+            ASSERT_EQ(
+                target_set_config(queue, members.target(fresh), current), 0
+            );
+            if (history == LEGACY) {
+                rawstor::tests::Configuration legacy = old.config;
+                legacy.config.sync_id = 0;
+                ASSERT_EQ(
+                    target_set_config(queue, members.target(ancestor), legacy),
+                    0
+                );
+            } else if (history == HIGHER_BALLOT) {
+                // A higher ballot cannot authorize reading an ancestor's data.
+                for (int attempt = 0; attempt < 3; ++attempt) {
+                    ASSERT_EQ(
+                        target_set_config(
+                            queue, members.target(ancestor), old.config
+                        ),
+                        0
+                    );
+                }
+            }
+            std::vector<RawstorObjectMeta> before(4);
+            for (size_t i = 0; i < 4; ++i) {
+                ASSERT_EQ(target_meta(queue, members.target(i), &before[i]), 0);
+                if (i != fresh) {
+                    std::fstream data(
+                        members.dat(i), std::ios::in | std::ios::out
+                    );
+                    data.write("damaged", expected.size());
+                    ASSERT_TRUE(data.good());
+                }
+            }
+
+            const auto opened =
+                target_open(queue, members.target_all(), &object);
+            if (history == SPLIT || history == HIGHER_BALLOT) {
+                EXPECT_EQ(opened, -ENOTRECOVERABLE);
+                EXPECT_EQ(object, nullptr);
+                for (size_t i = 0; i < 4; ++i) {
+                    RawstorObjectMeta after{};
+                    ASSERT_EQ(target_meta(queue, members.target(i), &after), 0);
+                    EXPECT_EQ(after.config.sync_id, before[i].config.sync_id);
+                    EXPECT_EQ(after.config.epoch, before[i].config.epoch);
+                    EXPECT_EQ(after.config.role, before[i].config.role);
+                    EXPECT_EQ(
+                        after.accepted.counter, before[i].accepted.counter
+                    );
+                    EXPECT_EQ(
+                        after.accepted.proposer, before[i].accepted.proposer
+                    );
+                }
+                continue;
+            }
+            ASSERT_EQ(opened, 0);
+            std::string actual(expected.size(), '\0');
+            object_read(queue, object, actual.data(), actual.size(), 0);
+            EXPECT_EQ(actual, expected);
+            for (size_t i = 0; i < 4; ++i) {
+                ASSERT_TRUE(wait_member_config_synced(
+                    queue, members.target(fresh), members.target(i)
+                ));
+            }
+            object_write(
+                queue, object, expected.data(), expected.size(), 16, 0
+            );
+            object_close_clean(queue, object);
+            for (size_t i = 0; i < 4; ++i) {
+                EXPECT_EQ(
+                    read_file(members.dat(i)).substr(0, expected.size()),
+                    expected
+                );
+            }
+        }
+    }
+}
+
 TEST(MirrorQuorumTest, failed_recovery_accept_preserves_the_returning_source) {
     for (size_t fresh : {size_t(0), size_t(2)}) {
         SCOPED_TRACE(fresh);

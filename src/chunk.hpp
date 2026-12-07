@@ -107,6 +107,7 @@ private:
     bool _skip_quorum;
 
     struct RegisterTransport;
+    uint64_t _newest_sync_id() const;
     bool _incomplete_open() const;
     rawstd::Task<void> _recover_open();
     rawstd::Task<void> _initialize();

@@ -1823,20 +1823,74 @@ private:
     }
 };
 
+uint64_t Chunk::_newest_sync_id() const {
+    std::vector<uint64_t> ids;
+    for (size_t i = 0; i < _members.size(); ++i) {
+        const Member& member = _members[i];
+        uint64_t sync_id = member.meta.config.sync_id;
+        if (!member.reachable || member.recreated ||
+            member.meta.config.role == RAWSTOR_OBJECT_MEMBER_SYNCING ||
+            sync_id == 0) {
+            continue;
+        }
+        if (std::find(ids.begin(), ids.end(), sync_id) == ids.end()) {
+            ids.push_back(sync_id);
+        }
+    }
+
+    uint64_t newest = 0;
+
+    if (!ids.empty()) {
+        size_t dominators = 0;
+        for (uint64_t x : ids) {
+            bool dominates = true;
+            for (uint64_t y : ids) {
+                if (y == x) {
+                    continue;
+                }
+                bool found = false;
+                for (const Member& m : _members) {
+                    if (m.meta.config.sync_id == x &&
+                        in_history(m.meta.config, y)) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    dominates = false;
+                    break;
+                }
+            }
+            if (dominates) {
+                newest = x;
+                ++dominators;
+            }
+        }
+
+        if (dominators != 1) {
+            rawstd_error(
+                "Mirror members carry disjoint write histories (split brain); "
+                "refusing to open\n"
+            );
+            RAWSTD_THROW_SYSTEM_ERROR(ENOTRECOVERABLE);
+        }
+    }
+    return newest;
+}
+
 // Different epochs within one sync set can be an interrupted accept, rather
 // than a loss of data quorum. Settle the register before interpreting roles.
 bool Chunk::_incomplete_open() const {
+    const uint64_t newest = _newest_sync_id();
     const RawstorObjectMeta* first = nullptr;
     bool incomplete = false;
     for (const Member& member : _members) {
-        if (!member.reachable || member.recreated) {
+        if (!member.reachable || member.recreated ||
+            member.meta.config.sync_id != newest) {
             continue;
         }
         if (!first) {
             first = &member.meta;
-        }
-        if (member.meta.config.sync_id != first->config.sync_id) {
-            return false;
         }
         incomplete |= !member_has_config(member.meta, first->config);
     }
@@ -1864,6 +1918,11 @@ rawstd::Task<void> Chunk::_recover_open() {
         co_await _control->proposer().change(
             transport,
             [this](const MirrorConfig& value) -> std::optional<MirrorConfig> {
+                // Prepare may refresh records that changed since inspection.
+                // Its highest ballot must still belong to the newest history.
+                if (value.config.sync_id != _newest_sync_id()) {
+                    RAWSTD_THROW_SYSTEM_ERROR(ENOTRECOVERABLE);
+                }
                 size_t sources = 0;
                 size_t data_votes = 0;
                 for (size_t i = 0; i < _members.size(); ++i) {
@@ -1940,6 +1999,43 @@ rawstd::Task<void> Chunk::_decide(
     RegisterTransport transport{
         *this, accepting, std::vector<bool>(_members.size(), false)
     };
+    bool resync = false;
+    for (size_t i = 0; i < _members.size(); ++i) {
+        resync |=
+            accepting[i] &&
+            (value.roles[i] == RAWSTOR_OBJECT_MEMBER_SYNCING ||
+             (_members[i].meta.config.role == RAWSTOR_OBJECT_MEMBER_SYNCING &&
+              value.roles[i] == RAWSTOR_OBJECT_MEMBER_IN_SYNC));
+    }
+    if (resync && _below_write_quorum(
+                      std::count(accepting.begin(), accepting.end(), true)
+                  )) {
+        const RawstorObjectConfig* current = nullptr;
+        const uint64_t epoch = c.epoch();
+        for (size_t i = 0; i < _members.size(); ++i) {
+            const Member& member = _members[i];
+            if (accepting[i] && member.reachable && !member.witness &&
+                member.meta.config.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC &&
+                member.meta.config.epoch == epoch) {
+                current = &member.meta.config;
+                break;
+            }
+        }
+        // Recovery can leave fewer trusted data copies than a write quorum.
+        // Matching excluded records can vote for resync without serving data;
+        // the retained sources must persist the decision before those votes.
+        for (size_t i = 0; i < _members.size(); ++i) {
+            const Member& member = _members[i];
+            if (current && !accepting[i] && member.reachable &&
+                !member.recreated &&
+                value.roles[i] == RAWSTOR_OBJECT_MEMBER_EXCLUDED &&
+                member.meta.config.role == RAWSTOR_OBJECT_MEMBER_EXCLUDED &&
+                member_has_config(member.meta, *current)) {
+                transport.accepting[i] = true;
+                transport.record_excluded = true;
+            }
+        }
+    }
     // A configuration decided by another writer is taken over, not
     // overwritten with this process' view of the chunk.
     std::optional<MirrorConfig> foreign;
@@ -2084,54 +2180,8 @@ void Chunk::_reconcile_sync_set() {
         }
     }
 
-    std::vector<uint64_t> ids;
-    for (size_t i = 0; i < _members.size(); ++i) {
-        uint64_t sync_id = _members[i].meta.config.sync_id;
-        if (state[i] != MemberState::IN_SYNC || sync_id == 0) {
-            continue;
-        }
-        if (std::find(ids.begin(), ids.end(), sync_id) == ids.end()) {
-            ids.push_back(sync_id);
-        }
-    }
-
-    uint64_t newest = 0;
-
-    if (!ids.empty()) {
-        size_t dominators = 0;
-        for (uint64_t x : ids) {
-            bool dominates = true;
-            for (uint64_t y : ids) {
-                if (y == x) {
-                    continue;
-                }
-                bool found = false;
-                for (const Member& m : _members) {
-                    if (m.meta.config.sync_id == x &&
-                        in_history(m.meta.config, y)) {
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found) {
-                    dominates = false;
-                    break;
-                }
-            }
-            if (dominates) {
-                newest = x;
-                ++dominators;
-            }
-        }
-
-        if (dominators != 1) {
-            rawstd_error(
-                "Mirror members carry disjoint write histories (split brain); "
-                "refusing to open\n"
-            );
-            RAWSTD_THROW_SYSTEM_ERROR(ENOTRECOVERABLE);
-        }
-
+    const uint64_t newest = _newest_sync_id();
+    if (newest != 0) {
         for (size_t i = 0; i < _members.size(); ++i) {
             if (state[i] == MemberState::IN_SYNC &&
                 _members[i].meta.config.sync_id != newest) {
@@ -2517,8 +2567,10 @@ rawstd::Task<void> Chunk::_record(bool bump, size_t joining, bool* joined) {
                                targets.size() * 2 <= _members.size();
                 accepting[joiner] = joiner_votes;
             }
+            // A rejoin may use matching excluded register voters while it
+            // restores the data quorum. Ordinary writes still require it.
             if (targets.empty() ||
-                _below_write_quorum(targets.size() + (joining ? 1 : 0))) {
+                (!joining && _below_write_quorum(targets.size()))) {
                 c.freeze_locked();
                 RAWSTD_THROW_SYSTEM_ERROR(EIO);
             }

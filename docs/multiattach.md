@@ -211,8 +211,13 @@ succeeded or not. A writer changing the configuration:
    value instead.
 3. Sends `SYNC_ACCEPT` with the new value; decided once a majority accepted.
 
-A writable open with conflicting configurations within one sync ID performs
-this recovery before checking the configuration quorum. During that recovery,
+A writable open selects the dominant sync history and checks for conflicting
+configurations within it, ignoring reachable ancestors and legacy copies for
+that comparison. Disjoint histories are rejected. An incomplete configuration
+triggers this recovery before the configuration quorum is checked. After
+prepare refreshes the records, the highest accepted ballot must still belong
+to the dominant history; an ancestor's higher ballot cannot make it a trusted
+source. During that recovery,
 reachable excluded members also persist their own excluded role and vote for
 the register decision. This does not make their data eligible: they must
 complete resync before returning to the data set. The retained trusted data
@@ -220,7 +225,10 @@ sources must accept first; if any fails or refuses, the other
 members do not receive that accept. This prevents newer records on excluded copies
 from superseding the last trusted source on the next open. Recovery
 still requires a trusted data source and, with a witness, matching eligible records on at
-least half the data members. Read-only opens leave the register untouched.
+least half the data members. Matching excluded records may continue voting
+for resync start and rejoin decisions until the data quorum is restored,
+without admitting those copies to data I/O. Read-only opens leave the register
+untouched.
 
 A rejection carries the higher `promised` it saw: the writer retries from
 step 1 with a higher counter. The writer that decided a chunk's last
