@@ -108,6 +108,9 @@ Server::Server(
 Server::~Server() {
     _stop = true;
     for (const auto& [fd, client] : _clients) {
+#ifdef RAWSTOR_WITH_RDMA
+        client->_release_rdma();
+#endif
         // End network waits while admitted storage operations drain.
         if (::shutdown(fd, SHUT_RDWR) == -1 && errno != ENOTCONN) {
             rawstd_warning("Failed to shut down client: %s\n", strerror(errno));
@@ -214,6 +217,10 @@ rawstd::Task<void> Server::del_client(int fd) {
     rawstd_info("Client disconnected: fd=%d\n", fd);
     std::shared_ptr<Client> client = std::move(it->second);
     _clients.erase(it);
+#ifdef RAWSTOR_WITH_RDMA
+    // Close the QP even if a dispatched I/O still holds the Client.
+    client->_release_rdma();
+#endif
 
     // This Server's own reference (just moved out and dropped from
     // _clients) and this coroutine's local `client` are the only two

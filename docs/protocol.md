@@ -127,6 +127,7 @@ role), `0x01..0x1f` data (OST), `0x20..0x3f` metadata shared by OST and MDS,
 | `0x12` | `FREEZE` | OST | Basic (`offset` = chunk offset, `version_id` = the holder's token, `val` = lease in ms) | — |
 | `0x13` | `THAW` | OST | Basic (`offset` = chunk offset, `version_id` = the holder's token) | — |
 | `0x14` | `SET_OWNER` | OST / MDS (witness only) | Basic (`offset` = chunk offset, `version_id` = the new owner) | — |
+| `0x15` | `RDMA_CONNECT` | OST with RDMA negotiated | RDMA connection parameters (40 bytes) | Same layout |
 | `0x20` | Reserved | — | — | — |
 | `0x21` | `LIST_LOCATIONS` | MDS | ListLocations | Location rows |
 | `0x40` | `OBJ_CREATE` | MDS | ObjCreate | ObjCreated |
@@ -228,11 +229,13 @@ none any more -- the lease ran out and the barrier lifted itself.
 
 ### Handshake — 8 bytes
 
-`HANDSHAKE`'s request and response payload. `features` is the set of optional
-protocol features, a bit mask. No feature bits are currently defined. The client offers what it
+`HANDSHAKE`'s request and response payload. `features` is the bit mask of
+optional protocol features. Bit 0 (`RAWSTOR_FEATURE_RDMA`) permits
+`RDMA_CONNECT` after binding an object on an authenticated OST connection.
+See [RDMA](rdma.md) for the setup and data frames. The client offers what it
 has and the server answers with the subset it accepts, which the connection
-then uses; each side ignores the bits it does not know. There is no protocol
-version: features are the only negotiation.
+then uses. Each side ignores the bits it does not know. Feature bits are the
+protocol negotiation mechanism.
 
 ```text
      +0         +1         +2         +3         +4         +5         +6         +7

@@ -99,6 +99,9 @@ public:
     // The identity of the peer, null on a plain connection.
     virtual const SpiffeId* peer() const noexcept = 0;
 
+    // An expired local credential requires a fresh authenticated connection.
+    virtual void check_credentials() const {}
+
     virtual uint64_t peer_expiry() const noexcept = 0;
 };
 

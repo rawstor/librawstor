@@ -4,6 +4,7 @@
 
 #include <ost/server.hpp>
 
+#include "opts.h"
 #include "slot.hpp"
 
 #include <rawio/awaitable.hpp>
@@ -28,6 +29,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <ctime>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -210,6 +212,7 @@ rawstd::Task<int> Client::_authorize(
     if (bound && _owner_generation == generation) {
         co_return 0;
     }
+    auto bound_slot = _slot;
     RawstdUUID id{};
     memcpy(id.bytes, object, sizeof(id.bytes));
     try {
@@ -241,7 +244,7 @@ rawstd::Task<int> Client::_authorize(
                 }
             }
         );
-        if (bound) {
+        if (bound && _slot == bound_slot) {
             _owner_generation = generation;
         }
     } catch (const std::system_error& e) {
@@ -266,7 +269,50 @@ Client::GateRef Client::_gate_ref() const {
     return GateRef{_member, static_cast<rawio::Queue*>(_queue)};
 }
 
+Client::IoTarget Client::_io_target() const {
+    return {_slot, _size, _gate_ref()};
+}
+
+rawstd::Task<size_t> Client::_execute_io(
+    const IoTarget& target, RawstorCommandType cmd, RawstorFrameIOPayload io,
+    void* data, std::function<bool()> cancelled
+) {
+    if (!target.slot) {
+        RAWSTD_THROW_SYSTEM_ERROR(EBADF);
+    }
+    check_copy_range(io.offset, io.len, target.size);
+    if (cmd == RAWSTOR_CMD_READ) {
+        co_return co_await target.slot->pread(data, io.len, io.offset);
+    }
+
+    FreezeAdmission admission;
+    if (!admission.try_enter(*target.gate.member)) {
+        co_await admission.wait(
+            *target.gate.member, *target.gate.queue, std::move(cancelled)
+        );
+    }
+    bool sync = (io.flags & RAWSTOR_FLAG_SYNC) != 0;
+    if (io.flags & RAWSTOR_FLAG_RESYNC) {
+        co_return co_await target.slot->resync_pwrite(
+            data, io.len, io.offset, sync, io.epoch
+        );
+    }
+    co_return co_await target.slot->pwrite(
+        data, io.len, io.offset, sync, io.epoch
+    );
+}
+
+rawstd::Task<int>
+Client::_authorize_io(RawstorCommandType command, uint8_t flags) {
+    return _authorize(
+        command, _bound_object.bytes, _bound_offset, _bound_version.bytes, flags
+    );
+}
+
 Client::~Client() noexcept {
+#ifdef RAWSTOR_WITH_RDMA
+    _release_rdma();
+#endif
     // Fallback cleanup for whichever of _slot/_fd close() (see there)
     // didn't already get to -- each is cleared as it's closed, by either
     // one, so the two never redo each other's work; a caller that awaited
@@ -284,6 +330,9 @@ Client::~Client() noexcept {
 }
 
 rawstd::Task<void> Client::close() {
+#ifdef RAWSTOR_WITH_RDMA
+    _release_rdma();
+#endif
     _transport->cancel_recv_multishot();
 
     // Tell the peer first: closing the slot persists the member's last state
@@ -407,6 +456,21 @@ rawstd::DetachedTask Client::_recv_pump(std::weak_ptr<Client> weak, int fd) {
                 rawstd::DetachedTask::rethrow_if_pending();
                 break;
             }
+#ifdef RAWSTOR_WITH_RDMA
+            case RAWSTOR_CMD_RDMA_CONNECT: {
+                RawstorFrameRdmaConnectPayload rdma_req;
+                co_await recv_frame(
+                    stream, &rdma_req, sizeof(rdma_req), fd, "request payload"
+                );
+                client = weak.lock();
+                if (client == nullptr) {
+                    co_return;
+                }
+                _rdma_connect(weak, head, rdma_req);
+                rawstd::DetachedTask::rethrow_if_pending();
+                break;
+            }
+#endif
             case RAWSTOR_CMD_SET_OBJECT: {
                 RawstorFrameSetObjectPayload set_object;
                 co_await recv_frame(
@@ -752,11 +816,8 @@ rawstd::DetachedTask Client::_recv_pump(std::weak_ptr<Client> weak, int fd) {
                 if (client == nullptr) {
                     co_return;
                 }
-                if (int error = co_await client->_authorize(
-                        head.cmd, client->_bound_object.bytes,
-                        client->_bound_offset, client->_bound_version.bytes,
-                        io.flags
-                    )) {
+                if (int error =
+                        co_await client->_authorize_io(head.cmd, io.flags)) {
                     co_await client->_send_response(
                         head.cmd, head.cid, -error, 0
                     );
@@ -775,11 +836,8 @@ rawstd::DetachedTask Client::_recv_pump(std::weak_ptr<Client> weak, int fd) {
                 if (client == nullptr) {
                     co_return;
                 }
-                if (int error = co_await client->_authorize(
-                        head.cmd, client->_bound_object.bytes,
-                        client->_bound_offset, client->_bound_version.bytes,
-                        io.flags
-                    )) {
+                if (int error =
+                        co_await client->_authorize_io(head.cmd, io.flags)) {
                     co_await client->_send_response(
                         head.cmd, head.cid, -error, 0
                     );
@@ -798,11 +856,8 @@ rawstd::DetachedTask Client::_recv_pump(std::weak_ptr<Client> weak, int fd) {
                 if (client == nullptr) {
                     co_return;
                 }
-                if (int error = co_await client->_authorize(
-                        head.cmd, client->_bound_object.bytes,
-                        client->_bound_offset, client->_bound_version.bytes,
-                        io.flags
-                    )) {
+                if (int error =
+                        co_await client->_authorize_io(head.cmd, io.flags)) {
                     co_await client->_send_response(
                         head.cmd, head.cid, -error, 0
                     );
@@ -822,11 +877,8 @@ rawstd::DetachedTask Client::_recv_pump(std::weak_ptr<Client> weak, int fd) {
                     co_return;
                 }
 
-                if (int error = co_await client->_authorize(
-                        head.cmd, client->_bound_object.bytes,
-                        client->_bound_offset, client->_bound_version.bytes,
-                        io.flags
-                    )) {
+                if (int error =
+                        co_await client->_authorize_io(head.cmd, io.flags)) {
                     co_await client->_send_response(
                         head.cmd, head.cid, -error, 0
                     );
@@ -864,11 +916,8 @@ rawstd::DetachedTask Client::_recv_pump(std::weak_ptr<Client> weak, int fd) {
                     }
                 }
 
-                if (int error = co_await client->_authorize(
-                        head.cmd, client->_bound_object.bytes,
-                        client->_bound_offset, client->_bound_version.bytes,
-                        io.flags
-                    )) {
+                if (int error =
+                        co_await client->_authorize_io(head.cmd, io.flags)) {
                     co_await client->_send_response(
                         head.cmd, head.cid, -error, 0
                     );
@@ -927,6 +976,9 @@ Client::_close_current_slot(std::weak_ptr<Client> weak) {
         if (client == nullptr) {
             co_return nullptr;
         }
+#ifdef RAWSTOR_WITH_RDMA
+        client->_release_rdma();
+#endif
         slot = std::move(client->_slot);
     }
 
@@ -965,8 +1017,16 @@ rawstd::DetachedTask Client::_handshake(
     }
 
     // The capabilities both sides know.
+    uint64_t supported = RAWSTOR_FEATURES_SUPPORTED;
+#ifdef RAWSTOR_WITH_RDMA
+    if ((payload.features & RAWSTOR_FEATURE_RDMA) != 0 && rawstor_opts_rdma() &&
+        client->_transport->peer()) {
+        supported |= RAWSTOR_FEATURE_RDMA;
+        client->_rdma_negotiated = true;
+    }
+#endif
     RawstorFrameHandshakePayload reply{
-        .features = payload.features & RAWSTOR_FEATURES_SUPPORTED,
+        .features = payload.features & supported,
     };
     std::vector<unsigned char> data(sizeof(reply));
     memcpy(data.data(), &reply, sizeof(reply));
@@ -984,6 +1044,113 @@ rawstd::DetachedTask Client::_handshake(
         co_await client->_server.del_client(client->_fd);
     }
 }
+
+#ifdef RAWSTOR_WITH_RDMA
+void Client::_release_rdma() noexcept {
+    if (_rdma != nullptr) {
+        auto session = std::move(_rdma);
+        session->close(ECANCELED);
+    }
+}
+
+rawstd::DetachedTask Client::_rdma_connect(
+    std::weak_ptr<Client> weak, RawstorFrameHead head,
+    RawstorFrameRdmaConnectPayload payload
+) {
+    std::shared_ptr<Client> client = weak.lock();
+    if (client == nullptr) {
+        co_return;
+    }
+
+    int result = 0;
+    std::vector<unsigned char> reply_bytes;
+    if (!client->_rdma_negotiated || !client->_slot) {
+        result = -EPROTO;
+    } else if (client->_transport->peer_expiry() <=
+               static_cast<uint64_t>(time(nullptr))) {
+        result = -EACCES;
+    } else if (payload.credits == 0) {
+        client->_release_rdma();
+    } else if (client->_rdma) {
+        result = -EALREADY;
+    } else {
+        try {
+            auto& sessions = client->_server._rdma_sessions;
+            std::erase_if(sessions, [](const auto& s) { return s.expired(); });
+            if (sessions.size() >= Server::max_rdma_sessions) {
+                RAWSTD_THROW_SYSTEM_ERROR(ENOSPC);
+            }
+            const char* name = rawstor_opts_rdma_device();
+            auto device = rawrdma::Device::open(name ? name : "");
+            if (!device) {
+                RAWSTD_THROW_SYSTEM_ERROR(ENODEV);
+            }
+            auto session = std::make_shared<rawrdma::ServerSession>(
+                *static_cast<rawio::Queue*>(client->_queue), std::move(device),
+                [weak](const RawstorFrameIO& req, void* data) {
+                    return _rdma_io(weak, req, data);
+                },
+                [weak](int error) {
+                    if (error != ECANCELED) {
+                        if (auto c = weak.lock()) {
+                            ::shutdown(c->_fd, SHUT_RDWR);
+                        }
+                    }
+                },
+                std::min<uint16_t>(payload.credits, rawrdma::Qp::max_credits)
+            );
+            auto reply = session->accept(payload);
+            sessions.push_back(session);
+            reply_bytes.resize(sizeof(reply));
+            std::memcpy(reply_bytes.data(), &reply, sizeof(reply));
+            result = sizeof(reply);
+            client->_rdma = std::move(session);
+        } catch (const std::system_error& error) {
+            result = -error.code().value();
+        } catch (const std::exception&) {
+            result = -EIO;
+        }
+    }
+
+    bool send_failed = false;
+    try {
+        co_await client->_send_response(
+            RAWSTOR_CMD_RDMA_CONNECT, head.cid, result, 0, reply_bytes
+        );
+    } catch (const std::exception& error) {
+        rawstd_error("%s\n", error.what());
+        send_failed = true;
+    }
+    if (send_failed) {
+        co_await client->_server.del_client(client->_fd);
+    }
+}
+
+rawstd::Task<size_t> Client::_rdma_io(
+    std::weak_ptr<Client> weak, const RawstorFrameIO& req, void* data
+) {
+    auto client = weak.lock();
+    if (!client || !client->_rdma) {
+        RAWSTD_THROW_SYSTEM_ERROR(ECONNRESET);
+    }
+    auto session = client->_rdma;
+    auto target = client->_io_target();
+    if (int error =
+            co_await client->_authorize_io(req.head.cmd, req.payload.flags)) {
+        RAWSTD_THROW_SYSTEM_ERROR(error);
+    }
+    if (client->_rdma != session || client->_slot != target.slot) {
+        RAWSTD_THROW_SYSTEM_ERROR(EBADF);
+    }
+    if (session->error()) {
+        RAWSTD_THROW_SYSTEM_ERROR(session->error());
+    }
+    co_return co_await _execute_io(
+        target, req.head.cmd, req.payload, data,
+        [session = session.get()] { return session->error() != 0; }
+    );
+}
+#endif
 
 rawstd::DetachedTask Client::_list(
     std::weak_ptr<Client> weak, RawstorFrameHead head,
@@ -1595,6 +1762,9 @@ Client::_leave(std::weak_ptr<Client> weak, RawstorFrameHead head) {
         if (client == nullptr) {
             co_return;
         }
+#ifdef RAWSTOR_WITH_RDMA
+        client->_release_rdma();
+#endif
         slot = std::move(client->_slot);
     }
 
@@ -1756,56 +1926,25 @@ rawstd::DetachedTask Client::_read(
     std::weak_ptr<Client> weak, RawstorFrameHead head,
     RawstorFrameIOPayload payload
 ) {
-    std::shared_ptr<rawstor::Slot> slot;
-    uint64_t capacity = 0;
-    {
-        std::shared_ptr<Client> client = weak.lock();
-        if (client == nullptr) {
-            co_return;
-        }
-        if (client->_slot == nullptr) {
-            bool send_failed = false;
-            try {
-                co_await client->_send_response(
-                    RAWSTOR_CMD_READ, head.cid, -EBADF, 0
-                );
-            } catch (const std::exception& e) {
-                rawstd_error("%s\n", e.what());
-                send_failed = true;
-            }
-            if (send_failed) {
-                co_await client->_server.del_client(client->_fd);
-            }
-            co_return;
-        }
-        // 64MB limit
-        if (payload.len > (1ULL << 26)) {
-            bool send_failed = false;
-            try {
-                co_await client->_send_response(
-                    RAWSTOR_CMD_READ, head.cid, -EINVAL, 0
-                );
-            } catch (const std::exception& e) {
-                rawstd_error("%s\n", e.what());
-                send_failed = true;
-            }
-            if (send_failed) {
-                co_await client->_server.del_client(client->_fd);
-            }
-            co_return;
-        }
-        slot = client->_slot;
-        capacity = client->_size;
+    auto client = weak.lock();
+    if (!client) {
+        co_return;
     }
+    auto target = client->_io_target();
+    client.reset();
 
-    size_t len = payload.len;
-    std::vector<unsigned char> data(len);
-
+    std::vector<unsigned char> data;
     size_t result = 0;
     int error = 0;
     try {
-        check_copy_range(payload.offset, payload.len, capacity);
-        result = co_await slot->pread(data.data(), data.size(), payload.offset);
+        if (!target.slot) {
+            RAWSTD_THROW_SYSTEM_ERROR(EBADF);
+        }
+        if (payload.len > (1ULL << 26)) {
+            RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+        }
+        data.resize(payload.len);
+        result = co_await _execute_io(target, head.cmd, payload, data.data());
     } catch (const std::system_error& e) {
         error = e.code().value();
     }
@@ -1814,7 +1953,7 @@ rawstd::DetachedTask Client::_read(
     }
     data.resize(error ? 0 : result);
 
-    std::shared_ptr<Client> client = weak.lock();
+    client = weak.lock();
     if (client == nullptr) {
         co_return;
     }
@@ -1844,116 +1983,33 @@ rawstd::DetachedTask Client::_write(
         co_return;
     }
 
-    if (client->_slot == nullptr) {
-        bool send_failed = false;
-        try {
-            co_await client->_send_response(
-                RAWSTOR_CMD_WRITE, head.cid, -EBADF, 0
-            );
-        } catch (const std::exception& e) {
-            rawstd_error("%s\n", e.what());
-            send_failed = true;
-        }
-        if (send_failed) {
-            co_await client->_server.del_client(client->_fd);
-        }
-        co_return;
-    }
-
-    // `data` is already _recv_pump()'s own owned copy of the payload
-    // (recv_frame() copies out of the ring buffer), so this hashes it
-    // directly instead of copying it out again first.
-    uint64_t hash = rawstd_hash_scalar(data->data(), data->size());
-    if (hash != payload.hash) {
-        rawstd_error(
-            "Hash mismatch: %llx != %llx\n",
-            static_cast<unsigned long long>(hash),
-            static_cast<unsigned long long>(payload.hash)
-        );
-        // EBADMSG rather than the generic EIO used below for genuine
-        // backend write failures: a hash mismatch means the payload this
-        // client just sent doesn't match what it declared, which the
-        // client-side reads as "the wire may be desynced" (see
-        // validate_response() in ost_backend.cpp) and reconnects on,
-        // instead of retrying the same, possibly-desynced session.
-        bool send_failed = false;
-        try {
-            co_await client->_send_response(
-                RAWSTOR_CMD_WRITE, head.cid, -EBADMSG, 0
-            );
-        } catch (const std::exception& e) {
-            rawstd_error("%s\n", e.what());
-            send_failed = true;
-        }
-        if (send_failed) {
-            co_await client->_server.del_client(client->_fd);
-        }
-        co_return;
-    }
-
-    _dispatch_write(
-        weak, head, payload.offset, payload.flags, payload.epoch, data
-    );
-    rawstd::DetachedTask::rethrow_if_pending();
-}
-
-rawstd::DetachedTask Client::_dispatch_write(
-    std::weak_ptr<Client> weak, RawstorFrameHead head, uint64_t offset,
-    uint8_t flags, uint64_t epoch,
-    std::shared_ptr<std::vector<unsigned char>> data
-) {
-    std::shared_ptr<rawstor::Slot> slot;
-    uint64_t capacity = 0;
-    GateRef gate_ref;
-    {
-        std::shared_ptr<Client> client = weak.lock();
-        if (client == nullptr) {
-            co_return;
-        }
-        slot = client->_slot;
-        capacity = client->_size;
-        gate_ref = client->_gate_ref();
-    }
-
-    bool sync = (flags & RAWSTOR_FLAG_SYNC) != 0;
-
+    auto target = client->_io_target();
+    client.reset();
     size_t result = 0;
     int error = 0;
+    uint64_t hash = 0;
     try {
-        if (slot == nullptr) {
+        if (!target.slot) {
             RAWSTD_THROW_SYSTEM_ERROR(EBADF);
         }
-        check_copy_range(offset, data->size(), capacity);
-        FreezeAdmission admission;
-        if (!admission.try_enter(*gate_ref.member)) {
-            co_await admission.wait(*gate_ref.member, *gate_ref.queue);
+        hash = rawstd_hash_scalar(data->data(), data->size());
+        if (hash != payload.hash) {
+            RAWSTD_THROW_SYSTEM_ERROR(EBADMSG);
         }
-        if ((flags & RAWSTOR_FLAG_RESYNC) != 0) {
-            result = co_await slot->resync_pwrite(
-                data->data(), data->size(), offset, sync, epoch
-            );
-        } else {
-            result = co_await slot->pwrite(
-                data->data(), data->size(), offset, sync, epoch
-            );
-        }
+        result = co_await _execute_io(target, head.cmd, payload, data->data());
     } catch (const std::system_error& e) {
         error = e.code().value();
+        rawstd_warning("WRITE: %s\n", strerror(error));
     }
-    if (error) {
-        rawstd_warning("%s\n", strerror(error));
-    }
-
-    std::shared_ptr<Client> client = weak.lock();
-    if (client == nullptr) {
+    client = weak.lock();
+    if (!client) {
         co_return;
     }
     bool send_failed = false;
     try {
         co_await client->_send_response(
             RAWSTOR_CMD_WRITE, head.cid,
-            error ? -error : static_cast<int32_t>(result),
-            error ? 0 : rawstd_hash_scalar(data->data(), data->size())
+            error ? -error : static_cast<int32_t>(result), error ? 0 : hash
         );
     } catch (const std::exception& e) {
         rawstd_error("%s\n", e.what());

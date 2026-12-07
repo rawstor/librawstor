@@ -51,6 +51,8 @@ struct TlsOpts {
 };
 
 static struct TlsOpts _rawstor_tls = {};
+static unsigned int _rawstor_rdma = 0;
+static char* _rawstor_rdma_device = NULL;
 
 static void free_tls_opts(struct TlsOpts* tls) {
     free(tls->trust_domain);
@@ -261,11 +263,26 @@ int rawstor_opts_initialize(const struct RawstorOpts* opts) {
     free_tls_opts(&_rawstor_tls);
     _rawstor_tls = tls;
     _rawstor_opts = resolved;
+
+    _rawstor_rdma = 0;
+    const char* rdma_env = getenv("RAWSTOR_OPTS_RDMA");
+    if (rdma_env != NULL && strcmp(rdma_env, "1") == 0) {
+        _rawstor_rdma = 1;
+    }
+    free(_rawstor_rdma_device);
+    _rawstor_rdma_device = NULL;
+    const char* rdma_dev = getenv("RAWSTOR_OPTS_RDMA_DEVICE");
+    if (rdma_dev != NULL && rdma_dev[0] != '\0') {
+        _rawstor_rdma_device = strdup(rdma_dev);
+    }
     return 0;
 }
 
 void rawstor_opts_terminate(void) {
     free_tls_opts(&_rawstor_tls);
+    free(_rawstor_rdma_device);
+    _rawstor_rdma_device = NULL;
+    _rawstor_rdma = 0;
 }
 
 unsigned int rawstor_opts_io_attempts(void) {
@@ -354,4 +371,12 @@ const char* rawstor_opts_tls_crl(void) {
 
 const char* rawstor_opts_tls_mds_id(void) {
     return _rawstor_tls.mds_id;
+}
+
+unsigned int rawstor_opts_rdma(void) {
+    return _rawstor_rdma;
+}
+
+const char* rawstor_opts_rdma_device(void) {
+    return _rawstor_rdma_device;
 }

@@ -3,7 +3,13 @@
 
 #include <optional>
 
+#include "config.h"
+
 #include "backend.hpp"
+
+#ifdef RAWSTOR_WITH_RDMA
+#include <rawrdma/client_session.hpp>
+#endif
 
 #include <rawtls/transport.hpp>
 
@@ -44,6 +50,11 @@ private:
     // The connection's bytes, plain or through TLS; set by _wire_connect() and
     // gone after _wire_close().
     std::unique_ptr<rawtls::Transport> _transport;
+
+#ifdef RAWSTOR_WITH_RDMA
+    bool _try_rdma;
+    std::shared_ptr<rawrdma::ClientSession> _rdma;
+#endif
 
     // True while the receive pump is reading the connection.
     bool _receiving;
@@ -128,6 +139,16 @@ protected:
     rawstd::Task<void> _wire_connect();
 
     rawstd::Task<void> _wire_handshake();
+
+#ifdef RAWSTOR_WITH_RDMA
+    rawstd::Task<void> _wire_rdma_connect();
+    std::shared_ptr<rawrdma::ClientSession>
+    _rdma_session(size_t size) const noexcept {
+        return _rdma && size && size <= _rdma->payload_limit() ? _rdma
+                                                               : nullptr;
+    }
+    bool retry_rdma() const noexcept override;
+#endif
 
     rawstd::Task<void> _wire_close();
 
@@ -221,7 +242,10 @@ public:
         size_t max_size
     );
 
-    Backend(Private p, rawio::Queue& queue, const rawstd::URI& location);
+    Backend(
+        Private p, rawio::Queue& queue, const rawstd::URI& location,
+        bool try_rdma = true
+    );
     ~Backend();
 
     // The destination's Slot owns the copy state.

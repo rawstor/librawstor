@@ -32,8 +32,12 @@ void FreezeGate::Member::_expire_locked(Clock::time_point now) {
     }
 }
 
-rawstd::Task<void> FreezeGate::Member::wait(rawio::Queue& queue) {
+rawstd::Task<void>
+FreezeGate::Member::wait(rawio::Queue& queue, std::function<bool()> cancelled) {
     for (;;) {
+        if (cancelled && cancelled()) {
+            RAWSTD_THROW_SYSTEM_ERROR(ECANCELED);
+        }
         {
             std::lock_guard<std::mutex> guard(_mu);
             _expire_locked(Clock::now());

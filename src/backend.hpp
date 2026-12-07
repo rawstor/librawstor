@@ -58,8 +58,10 @@ protected:
 public:
     // Constructs the right backend for `location`'s scheme and
     // _connect()s it -- the returned Backend is immediately usable.
-    static rawstd::Task<std::shared_ptr<Backend>>
-    create(rawio::Queue& queue, const rawstd::URI& location);
+    static rawstd::Task<std::shared_ptr<Backend>> create(
+        rawio::Queue& queue, const rawstd::URI& location, bool try_rdma = true
+    );
+    virtual bool retry_rdma() const noexcept { return true; }
 
     Backend(Private, rawio::Queue& queue, const rawstd::URI& location);
     Backend(const Backend&) = delete;
