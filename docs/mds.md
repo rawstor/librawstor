@@ -1215,7 +1215,9 @@ and only then settled on its target, and a commit
 that cannot reach its target quorum is aborted if it was never decided. The
 decision fences writers that kept running on a cached revision. A voter the
 scan did not find stays in the published membership as a placeholder, so the
-denominator does not shrink. The reconstructed database draws a new
+denominator does not shrink. When its OST registers again and the member
+digest reports the slot, the MDS reads its summary and binds it back to the
+placeholder; it releases only a copy whose summary proves it is not a voter. The reconstructed database draws a new
 incarnation, so its counters restart without aliasing the old ones, and an
 old executor's plan is refused even if it never reached a slot. The operation
 and its plans are lost; running the command
@@ -1384,6 +1386,12 @@ the listing and after it. Nothing is changed: the layout stays as it is, and so
 does the OST. The OST is listed again only once the two digests have changed,
 and `OST ... agrees with the layout again` is logged once they agree. All the
 members of an OST registered with an MDS are taken to be of its cluster.
+
+Planned for reconfiguration: a reported member of another incarnation is read
+and either bound back to a placeholder voter, released when its summary proves
+it is not a voter, or kept and reported, as
+[Migration](migration.md#idempotency) describes. Only that case changes the
+layout; every other disagreement is still only logged.
 
 An OST samples its store when it starts, every `RAWSTOR_MDS_OPTS_INFO_INTERVAL`,
 and `RAWSTOR_MDS_OPTS_INFO_REFRESH_DELAY` after it created or removed a member

@@ -728,8 +728,9 @@ alone.
    last, in the order of the slots' indices. A voter the scan did not find is
    kept as a placeholder with no address. It counts in the denominator and is
    never reachable, the same as a degraded chunk in the
-   [shipped scan](mds.md#reconstruct--dr). Members that left and added
-   members of an aborted change are recorded for release.
+   [shipped scan](mds.md#reconstruct--dr), until its slot comes back and is
+   [bound back](#idempotency) to it. Members that left and added members of
+   an aborted change are recorded for release.
 
 The membership of a joint value does not depend on the records the scan
 misses. Every added member and every member that stays held the add value
@@ -877,14 +878,28 @@ names the new incarnation. One it missed is either a slot of an OST that was
 away or, on a `file://` location, a copy an old executor allocated after
 reconstruct: a location that is not an OST has no registration and keeps only
 the record checks. Neither is released by a plan, which cannot tell a missed
-member from a leftover:
+member from a leftover. A missed slot may be the only copy of the data behind
+a placeholder, so being placed by no layout is never a reason to release it.
 
-- on an OST, the [member digest](mds.md#space-and-the-member-digest) of its
-  next registration reports the copy, and the MDS releases it once it has
-  checked that no layout places it there;
-- on a `file://` location there is no registration and no digest. A plan that
-  meets the copy stops ([When a run gets stuck](#when-a-run-gets-stuck)), and
-  the operator removes it with an unbounded `RELEASE` after checking it.
+On an OST, the [member digest](mds.md#space-and-the-member-digest) of its next
+registration reports the copy, and the MDS reads its `META`. The copy's
+summary decides:
+
+| The copy's record | The MDS |
+|---|---|
+| Names the published voter set, by its set name in `source` or `target`, with `member` set, and the published record has a free placeholder of the copy's allocation kind | **Binds it back**: records the copy's address in that placeholder. Placeholders of one kind are interchangeable. The next open treats the copy like any returning member: `sync_id` ancestry, then resync if it is behind |
+| Names the published voter set with `member` clear | Releases it: it is not a voter of that set |
+| Belongs only to the `source` of a change whose `target` is the published set | Releases it: it was leaving, since every member that stays held the add value before the commit ([Commit](#the-change-as-register-decisions)) |
+| Anything else: no summary, a set the published record does not carry, no free placeholder | Keeps it and reports it; the operator decides |
+
+On a `file://` location there is no registration and no digest. A plan that
+meets the copy stops ([When a run gets stuck](#when-a-run-gets-stuck)), and
+the operator checks the copy and removes it with an unbounded `RELEASE`, or
+binds it back the same way. This is a known limitation, not a hazard: the copy
+costs a stopped plan and an operator's action, never data. `file://` in an MDS
+topology is a single-host configuration, and an old executor that outlives a
+reconstruct there is the operator's own process on that host; fencing it like
+an OST would need a registration that `file://` does not have.
 
 ## Stuck and repeated runs
 
@@ -932,7 +947,7 @@ intact, an unattended plan stays pending until an executor resumes or aborts it.
 | `S'` loses its majority after the commit | The chunk is not writable, as after any lost majority; the plan stays committed and cannot be aborted | Bring the members back; the run resumes and finalizes |
 | The MDS is unreachable | Begin, claim, renewal and finalize wait with backoff. A lease is counted by the MDS and survives its restart, so an executor that could not renew during an outage may find its plans claimed when the MDS is back | Nothing; the run goes on, or another one has taken over |
 | A leaving location cannot be released (dead, unreachable) | The plan stays in `releasing` and is retried by later runs; the layout and the version records no longer name it, so drain status is 0 and the entry can leave the topology | Nothing, or remove the entry: its volume is garbage on a location that is gone |
-| An `ALLOCATE` meets a copy of another incarnation | The executor stops on that chunk without touching the copy and records the error in the operation. On an OST the MDS releases the copy after its member digest reports it, and a later run goes on | On a `file://` location: check the copy, remove it with an unbounded `RELEASE`, run again |
+| An `ALLOCATE` meets a copy of another incarnation | The executor stops on that chunk without touching the copy and records the error in the operation. On an OST the MDS binds the copy back or releases it after its member digest reports it ([A copy of another incarnation](#idempotency)), and a later run goes on | On a `file://` location, or a copy the MDS keeps and reports: check the copy, bind it back or remove it with an unbounded `RELEASE`, run again |
 | Settle fails (`S'` briefly short of a majority) | Retried. Until it succeeds every decision needs both majorities ([Completing a commit](#completing-a-commit)) | Nothing |
 
 ## Breaking changes
@@ -1011,7 +1026,11 @@ Each stage is tested at the layer it adds, through existing interfaces:
   `ALLOCATE` on an empty location creates nothing. Kill reconstruct after
   every accept of its joint and settled decisions, and between decision and
   publication, and run it again: a restart that meets the joint value needs
-  both majorities, and a writer of the old voters is refused by the epoch;
+  both majorities, and a writer of the old voters is refused by the epoch.
+  Reconstruct with A and a witness while data voter B is away, then lose A:
+  when B's OST registers, B is bound back to its placeholder, never released.
+  A returning leaving member is released, a returning copy with no summary
+  is kept and reported;
 - stage 2: added-slot placement respects kept failure domains and K=1 locality;
   plan rows, ownership generations, idempotency, one operation per object,
   `-EBUSY` rules, publication and settle/abort retirement. Test online open
@@ -1059,10 +1078,6 @@ Stage 1 is the substance; the rest is policy, bookkeeping and tools.
 
 ## Open questions
 
-- **A returning OST after reconstruct.** Its slot of a placeholder voter can be
-  bound back to the placeholder when the OST registers and reports it, or the
-  placeholder is replaced by a migration. Binding back needs the member digest
-  to tell the slot's summary matches the published set.
 - **Many chunks, one plan.** A plan per chunk is simple and resumable; an object
   of thousands of chunks may want a coalesced record.
 - **Coarser resync record** for a fill paced to a low rate (see *Executor*).
