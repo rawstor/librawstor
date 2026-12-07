@@ -887,10 +887,24 @@ summary decides:
 
 | The copy's record | The MDS |
 |---|---|
-| Names the published voter set, by its set name in `source` or `target`, with `member` set, and the published record has a free placeholder of the copy's allocation kind | **Binds it back**: records the copy's address in that placeholder. Placeholders of one kind are interchangeable. The next open treats the copy like any returning member: `sync_id` ancestry, then resync if it is behind |
+| Names the published voter set, by its set name in `source` or `target`, with `member` set, and the published record has a free placeholder of the copy's allocation kind | **Binds it back** under a new revision, below |
 | Names the published voter set with `member` clear | Releases it: it is not a voter of that set |
 | Belongs only to the `source` of a change whose `target` is the published set | Releases it: it was leaving, since every member that stays held the add value before the commit ([Commit](#the-change-as-register-decisions)) |
 | Anything else: no summary, a set the published record does not carry, no free placeholder | Keeps it and reports it; the operator decides |
+
+**Binding back is a new revision.** A published record is immutable like any
+other, and clients cache it by incarnation and revision, so the address is
+never written into it. The MDS records a new revision with the same voter
+sets, keeping their names and sizes, in which the copy's address fills one
+placeholder; placeholders of one kind are interchangeable. A register decision
+of that set's majority then installs it, as a health change does: it raises
+the epoch, and the returning copy enters the value as a voter in role
+EXCLUDED. A client holding the placeholder's record meets the new revision on
+its next `-ESTALE`, resolves it and reaches the copy. The copy then rejoins
+like any returning member: `sync_id` ancestry, then resync. The MDS proposes
+the decision, as reconstruct does, and publishes the revision once it is
+decided; a decision that fails leaves the placeholder in place and is
+retried.
 
 On a `file://` location there is no registration and no digest. A plan that
 meets the copy stops ([When a run gets stuck](#when-a-run-gets-stuck)), and
@@ -1028,7 +1042,9 @@ Each stage is tested at the layer it adds, through existing interfaces:
   publication, and run it again: a restart that meets the joint value needs
   both majorities, and a writer of the old voters is refused by the epoch.
   Reconstruct with A and a witness while data voter B is away, then lose A:
-  when B's OST registers, B is bound back to its placeholder, never released.
+  when B's OST registers, B is bound back to its placeholder under a new
+  revision, never released, and a client holding the placeholder's record
+  gets `-ESTALE`, resolves the new revision and resyncs B.
   A returning leaving member is released, a returning copy with no summary
   is kept and reported;
 - stage 2: added-slot placement respects kept failure domains and K=1 locality;

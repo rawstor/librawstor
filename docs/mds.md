@@ -1217,7 +1217,8 @@ decision fences writers that kept running on a cached revision. A voter the
 scan did not find stays in the published membership as a placeholder, so the
 denominator does not shrink. When its OST registers again and the member
 digest reports the slot, the MDS reads its summary and binds it back to the
-placeholder; it releases only a copy whose summary proves it is not a voter. The reconstructed database draws a new
+placeholder by a register decision of a new revision, never by changing the
+published one; it releases only a copy whose summary proves it is not a voter. The reconstructed database draws a new
 incarnation, so its counters restart without aliasing the old ones, and an
 old executor's plan is refused even if it never reached a slot. The operation
 and its plans are lost; running the command
