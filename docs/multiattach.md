@@ -215,8 +215,11 @@ A writable open with conflicting configurations within one sync ID performs
 this recovery before checking the configuration quorum. During that recovery,
 reachable excluded members also persist their own excluded role and vote for
 the register decision. This does not make their data eligible: they must
-complete resync before returning to the data set. Recovery still requires a
-trusted data source and, with a witness, matching eligible records on at
+complete resync before returning to the data set. The retained trusted data
+sources must accept first; if any fails or refuses, the other
+members do not receive that accept. This prevents newer records on excluded copies
+from superseding the last trusted source on the next open. Recovery
+still requires a trusted data source and, with a witness, matching eligible records on at
 least half the data members. Read-only opens leave the register untouched.
 
 A rejection carries the higher `promised` it saw: the writer retries from

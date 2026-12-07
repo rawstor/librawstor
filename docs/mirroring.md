@@ -703,10 +703,14 @@ excludes both `SYNCING` and `HEALING` copies at a higher epoch and starts a
 fresh resync. A writable open that observes different configurations within
 one sync ID first recovers the register, before requiring a matching
 configuration quorum. Reachable excluded members persist and vote for that
-recovery decision, but cannot serve data until they complete resync.
+recovery decision, but cannot serve data until they complete resync. The
+retained trusted data sources must accept first; if any fails or refuses, the other
+members do not receive that accept. This prevents newer records on excluded copies
+from superseding the last trusted source on the next open.
 Recovery requires a trusted data source; with a witness, at least half the
-data members must retain matching eligible records. Read-only opens do not change the register and still require a matching
-configuration quorum unless forced.
+data members must retain matching eligible records. Read-only opens do not
+change the register and still require a matching configuration quorum unless
+forced.
 
 ## Protocol and code changes
 

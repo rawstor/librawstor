@@ -1660,6 +1660,25 @@ struct Chunk::RegisterTransport {
     std::vector<bool> failed;
     uint64_t observed_epoch = 0;
     bool record_excluded = false;
+    std::optional<rawstd::caspaxos::Ballot> recovery_ballot{};
+    std::optional<rawstd::Gate> recovery_sources{};
+    size_t recovery_pending = 0;
+    bool recovery_failed = false;
+
+    struct RecoverySource {
+        RegisterTransport& transport;
+        bool pending;
+        bool accepted = false;
+
+        ~RecoverySource() {
+            if (pending) {
+                transport.recovery_failed |= !accepted;
+                if (--transport.recovery_pending == 0) {
+                    transport.recovery_sources->end();
+                }
+            }
+        }
+    };
 
     rawstd::Task<rawstd::caspaxos::Reply<MirrorConfig>>
     prepare(size_t index, rawstd::caspaxos::Ballot ballot) {
@@ -1724,6 +1743,38 @@ struct Chunk::RegisterTransport {
         const MirrorConfig& value, rawstd::caspaxos::Ballot next
     ) {
         Member& member = chunk._members[index];
+        const bool source = record_excluded && accepting[index] &&
+                            !member.witness &&
+                            value.roles[index] == RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+        if (record_excluded) {
+            if (!recovery_ballot || *recovery_ballot != ballot) {
+                recovery_ballot = ballot;
+                recovery_pending = 0;
+                recovery_failed = false;
+                for (size_t i = 0; i < chunk._members.size(); ++i) {
+                    recovery_pending +=
+                        accepting[i] && !chunk._members[i].witness &&
+                        value.roles[i] == RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+                }
+                if (!recovery_sources) {
+                    recovery_sources.emplace();
+                }
+                recovery_sources->begin();
+                if (recovery_pending == 0) {
+                    recovery_failed = true;
+                    recovery_sources->end();
+                }
+            }
+            if (!source) {
+                // Every retained data source must persist this ballot before
+                // other members may publish records that would supersede it.
+                co_await recovery_sources->settle();
+                if (recovery_failed) {
+                    RAWSTD_THROW_SYSTEM_ERROR(ENOTCONN);
+                }
+            }
+        }
+        RecoverySource recovery{*this, source};
         // Ordinary transitions leave excluded records untouched. Open recovery
         // can persist an excluded role to establish a register quorum.
         if (!accepting[index] ||
@@ -1755,6 +1806,7 @@ struct Chunk::RegisterTransport {
         }
         failed[index] = false;
         member.meta = meta;
+        recovery.accepted = ok;
         co_return reply(ok, meta);
     }
 

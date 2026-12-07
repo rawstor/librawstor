@@ -392,6 +392,107 @@ TEST(MirrorQuorumTest, reopen_recovers_a_partially_accepted_epoch) {
     }
 }
 
+TEST(MirrorQuorumTest, failed_recovery_accept_preserves_the_returning_source) {
+    for (size_t fresh : {size_t(0), size_t(2)}) {
+        SCOPED_TRACE(fresh);
+        for (bool refuse : {false, true}) {
+            SCOPED_TRACE(refuse);
+            Queue queue(32);
+            Members members(3, "00000000-0000-7000-8000-0000000000f3");
+            RawstorObjectSpec spec{
+                .size = 4096,
+                .width = 3,
+                .chunk_size = 0,
+                .stripe_width = 0,
+                .failure_domain = 0,
+            };
+            ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+            RawstorObject* object = nullptr;
+            ASSERT_EQ(target_open(queue, members.target_all(), &object), 0);
+            const std::string expected = "trusted";
+            object_write(queue, object, expected.data(), expected.size(), 0, 0);
+            object_close_clean(queue, object);
+            object = nullptr;
+
+            RawstorObjectMeta source{};
+            ASSERT_EQ(target_meta(queue, members.target(fresh), &source), 0);
+            rawstor::tests::Configuration partial = source.config;
+            ++partial.config.epoch;
+            ASSERT_EQ(
+                target_set_config(queue, members.target(fresh), partial), 0
+            );
+            ASSERT_EQ(target_meta(queue, members.target(fresh), &source), 0);
+            std::vector<RawstorObjectMeta> before(3);
+            for (size_t i = 0; i < 3; ++i) {
+                ASSERT_EQ(target_meta(queue, members.target(i), &before[i]), 0);
+            }
+
+            // The source answers prepare, then fails accept without persisting
+            // it. Both other copies remain reachable and could form a majority
+            // alone.
+            RawstorFrameMetaPayload wire{};
+            ASSERT_EQ(rawstor_frame_meta_encode(&wire, &source), 0);
+            rawstor::tests::Server server(8870, 256);
+            {
+                rawstor::tests::Session session(server);
+                session.cmd_meta(RAWSTOR_MAGIC, 0, 0, wire);
+                session.cmd_set_object(RAWSTOR_MAGIC, 1, 0);
+                session.cmd_meta(RAWSTOR_MAGIC, 2, 0, wire);
+                session.cmd_sync_prepare(RAWSTOR_MAGIC, 3, 0, wire);
+                if (refuse) {
+                    // A higher promise forces a new prepare/accept round.
+                    session.cmd_meta(RAWSTOR_MAGIC, 5, 0, wire);
+                    session.cmd_sync_accept_request();
+                    wire.promised.counter += 2;
+                    session.cmd_sync_response(
+                        RAWSTOR_CMD_SYNC_ACCEPT, RAWSTOR_MAGIC, 6, 0, false,
+                        wire
+                    );
+                    session.cmd_sync_prepare(RAWSTOR_MAGIC, 7, 0, wire);
+                    session.cmd_sync_accept(RAWSTOR_MAGIC, 9, -EINVAL, wire);
+                } else {
+                    session.cmd_sync_accept(RAWSTOR_MAGIC, 5, -EINVAL, wire);
+                }
+            }
+            std::string target;
+            for (size_t i = 0; i < 3; ++i) {
+                if (i != 0) {
+                    target += ",";
+                }
+                target += i == fresh ? "ost://127.0.0.1:8870/"
+                                       "00000000-0000-7000-8000-0000000000f3"
+                                     : members.target(i);
+            }
+            EXPECT_EQ(target_open(queue, target, &object), -ENOTCONN);
+            EXPECT_EQ(object, nullptr);
+            for (size_t i = 0; i < 3; ++i) {
+                RawstorObjectMeta after{};
+                ASSERT_EQ(target_meta(queue, members.target(i), &after), 0);
+                EXPECT_EQ(after.config.epoch, before[i].config.epoch);
+                EXPECT_EQ(after.config.role, before[i].config.role);
+                EXPECT_EQ(after.accepted.counter, before[i].accepted.counter);
+                EXPECT_EQ(after.accepted.proposer, before[i].accepted.proposer);
+            }
+
+            // Reconnect the original source with its persisted record and
+            // bytes.
+            ASSERT_EQ(target_open(queue, members.target_all(), &object), 0);
+            std::string actual(expected.size(), '\0');
+            object_read(queue, object, actual.data(), actual.size(), 0);
+            EXPECT_EQ(actual, expected);
+            for (size_t i = 0; i < 3; ++i) {
+                ASSERT_TRUE(wait_member_config_synced(
+                    queue, members.target(fresh), members.target(i)
+                ));
+            }
+            object_write(
+                queue, object, expected.data(), expected.size(), 16, 0
+            );
+            object_close_clean(queue, object);
+        }
+    }
+}
+
 TEST(MirrorQuorumTest, partial_epoch_without_a_trusted_source_is_refused) {
     for (auto role :
          {RAWSTOR_OBJECT_MEMBER_SYNCING, RAWSTOR_OBJECT_MEMBER_HEALING}) {
