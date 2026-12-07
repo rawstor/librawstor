@@ -279,6 +279,8 @@ chunk_meta {
   resync_owner, promised, accepted
   // planned migration: local reference, guards and quorum summary, no peers
   revision                 // references immutable MDS membership; not a write fence
+  incarnation              // MDS database that wrote the value; qualifies the counters
+  phase                    // settled | add | joint
   plan_seq, plan_gen
   source, target           // {set, data, witnesses, member} of the record's voter sets
   data_checksum            // per-slot, v3+ (scrub); reserved
@@ -690,9 +692,11 @@ joint, settled and aborted memberships use distinct revisions, even if they
 share slot addresses. Health-only changes preserve revision and advance epoch
 as needed. Changing local role or revision requires a higher epoch.
 `plan_seq` and `plan_gen` are local allocation/ownership guards; they do not
-encode the member list. A summary of the record's source and target voter
-sets (their names, sizes and whether the slot belongs to them) is accepted
-with the revision.
+encode the member list. The record's phase (settled, add or joint) and a
+summary of its source and target voter sets (their names, sizes and whether
+the slot belongs to them) are accepted with the revision. Revisions and plan
+sequences are counters of one MDS `incarnation`, a random id drawn when the
+database is created and by every reconstruct and stored with the value.
 
 MDS records contain ordered targets, allocation kinds, current voters and,
 during joint commit, previous voters. Clients resolve peers and compute
@@ -702,7 +706,8 @@ IDs identify the endpoints in a reconstruct scan. Revision is neither a quorum
 certificate nor a substitute for epoch fencing.
 
 Ordinary `RESOLVE` returns the published membership for bootstrap; exact
-lookup uses object, chunk and revision. A client seeing an uncached revision
+lookup uses object, chunk, incarnation and revision; another incarnation
+returns `-ESTALE`. A client seeing an uncached revision
 obtains its record before using it. Cached membership supports I/O without
 MDS. Begin durably prepares records before register accepts; finalize publishes
 the settled record, and settle/abort retires unused records. A retired revision
@@ -1204,13 +1209,15 @@ still obey old/new quorum rules; lost ballots are never fabricated.
 sets of its membership record and their sizes, unreachable members included,
 and says whether the slot belongs to each. After the scan, reconstruct
 prepares every slot of a chunk with a higher ballot, counts quorums from the
-summaries and decides through the register: a settled or half-added chunk
+summaries and decides by the value's phase: a settled or half-added chunk
 keeps its source voters, a joint commit is settled on its target, and a commit
 that cannot reach its target quorum is aborted if it was never decided. The
 decision fences writers that kept running on a cached revision. A voter the
 scan did not find stays in the published membership as a placeholder, so the
-denominator does not shrink. Revision and `plan_seq` counters restart above
-every value found. The operation and its plans are lost; running the command
+denominator does not shrink. The reconstructed database draws a new
+incarnation, so its counters restart without aliasing the old ones, and an
+old executor's plan is refused even if it never reached a slot. The operation
+and its plans are lost; running the command
 again starts a new plan. See [Reconstructing after loss of the MDS
 database](migration.md#reconstructing-after-loss-of-the-mds-database).
 
