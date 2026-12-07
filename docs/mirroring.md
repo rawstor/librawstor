@@ -738,7 +738,14 @@ fresh resync.
 Each member persists its own `role` with the configuration epoch and
 register ballots. A role change requires a higher epoch. After prepare,
 the client reconstructs the role vector from local records matching the
-selected accepted ballot and configuration. Missing or older records become excluded in a higher epoch. An incomplete
+selected accepted ballot and configuration. Missing or older records become excluded in a higher epoch,
+except one case: when every member answered and only a minority recorded the
+selected configuration, it was never decided (a writer died after its first
+accept). A member in-sync under an earlier configuration of the same sync set
+then keeps its role: exclusion moves the set to a new `sync_id` before a write
+is acknowledged without the member, so it holds every acknowledged write. The
+open applies the same rule. With a member out of reach the configuration may
+have been decided with it, and the open waits for that member. An incomplete
 configuration releases the resync owner and excludes syncing and healing copies, so
 recovery starts a new resync. Full role vectors are internal client-side values. Each SYNC_ACCEPT
 contains the receiving member's role.
