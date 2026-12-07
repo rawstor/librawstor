@@ -700,7 +700,13 @@ copies from the beginning. An interrupted `HEALING` copy remains in the
 quorum but cannot serve reads or act as a source. If prepare cannot
 reconstruct a complete configuration from matching local records, recovery
 excludes both `SYNCING` and `HEALING` copies at a higher epoch and starts a
-fresh resync.
+fresh resync. A writable open that observes different configurations within
+one sync ID first recovers the register, before requiring a matching
+configuration quorum. Reachable excluded members persist and vote for that
+recovery decision, but cannot serve data until they complete resync.
+Recovery requires a trusted data source; with a witness, at least half the
+data members must retain matching eligible records. Read-only opens do not change the register and still require a matching
+configuration quorum unless forced.
 
 ## Protocol and code changes
 

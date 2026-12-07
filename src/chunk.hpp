@@ -107,6 +107,9 @@ private:
     bool _skip_quorum;
 
     struct RegisterTransport;
+    bool _incomplete_open() const;
+    rawstd::Task<void> _recover_open();
+    rawstd::Task<void> _initialize();
     void _adopt_locked(const MirrorConfig& v);
     // With the transition lock held: records that the member this Chunk
     // brought back, if its resync ended without the rejoin, is excluded.

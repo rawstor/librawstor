@@ -984,15 +984,8 @@ void Chunk::_unlock() noexcept {
     _control->unlock_transition();
 }
 
-// The heavy async work -- standing up a Slot per URI, meta()-ing each --
-// still lives in create() below, the one place that actually constructs
-// a Chunk (by analogy with Slot(Private, queue)): a constructor can't
-// co_await, so none of that can live here. Deciding whether the result
-// is trustworthy enough to open from (_reconcile_sync_set(), or the
-// mirrors == 1 shortcut) CAN safely live here instead, now that
-// `spec`/`members` already reflect a completed connect+open round --
-// same as _reconcile_sync_set()'s own doc comment on why a refusal here
-// is safe to let unwind through a throwing constructor.
+// create() gathers the members and initializes their configuration
+// asynchronously.
 Chunk::Chunk(
     Private, rawio::Queue& queue, const RawstdUUID& id, uint64_t offset,
     bool readonly, bool force, RawstorObjectSpec spec, const RawstdUUID& owner,
@@ -1027,30 +1020,6 @@ Chunk::Chunk(
     _writes_issued(0),
     _unflushed(false),
     _write_failed(false) {
-    // Once another Chunk of this process has read the sync set, the
-    // members' own records may be mid-transition: it is not read again.
-    // create() holds the transition lock, so nothing changes it meanwhile.
-    if (!_control->initialized()) {
-        if (_members.size() == 1) {
-            _control->initialize_single(_members.front().meta);
-        } else {
-            _reconcile_sync_set();
-        }
-    }
-
-    // All are no-ops for a single-target object; a mirrored one follows
-    // the resyncs of the chunk, starts probing its unreachable members
-    // (docs/mirroring.md, mirror_probe_interval) and, if one is already
-    // reachable but STALE, starts resyncing it -- detached, driven by
-    // their own continuations from here on.
-    if (!_readonly) {
-        if (_members.size() > 1) {
-            _resync_watch();
-        }
-        _probe_setup();
-        _resync_maybe_start();
-        _heal_maybe_start();
-    }
 }
 
 // Counts one detached background coroutine in Chunk::_background for its
@@ -1532,13 +1501,11 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     }
 
     // reachable == 0 (not just below quorum) is the one precondition
-    // Chunk's own constructor can't check itself: a member with no
+    // reconciliation cannot satisfy: a member with no
     // Slot at all is meaningless to it even for the trivial single-
     // member case (there's nothing there to trust), unlike a real
-    // quorum shortfall, which _reconcile_sync_set() already checks on
-    // its own -- see it, and the constructor's own comment, for why a
-    // refusal there is safe to let unwind through it rather than
-    // checked redundantly here first.
+    // quorum shortfall, which _reconcile_sync_set() checks after register
+    // recovery.
     if (reachable == 0) {
         // Every member reachable but holding no copy at all is a missing
         // chunk, not an unreachable one -- e.g. rawstor-ost's own local
@@ -1554,16 +1521,36 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
         RAWSTD_THROW_SYSTEM_ERROR(all_missing ? ENOENT : ENOTCONN);
     }
 
-    // Everything Chunk needs to exist is gathered -- deciding whether
-    // it's actually trustworthy enough to open from (the single-member
-    // shortcut, or _reconcile_sync_set()'s own quorum/split-brain/no-
-    // trusted-member analysis) is the constructor's own job from here.
+    // Initialize only after construction so register recovery can suspend.
+    // No background work starts before reconciliation establishes trust.
     std::unique_ptr<Chunk> chunk = std::make_unique<Chunk>(
         Private(), queue, id, offset, (flags & RAWSTOR_READONLY) != 0,
         (flags & RAWSTOR_FORCE) != 0, std::move(spec), owner,
         std::move(members), control
     );
     open_guard.opened = true;
+    std::exception_ptr initialization_error;
+    try {
+        co_await chunk->_initialize();
+    } catch (...) {
+        initialization_error = std::current_exception();
+    }
+    if (initialization_error) {
+        // Close asynchronously: a destructor cannot drive this queue while
+        // create() itself is resuming inside its completion dispatch.
+        for (auto& member : chunk->_members) {
+            if (!member.slot) {
+                continue;
+            }
+            try {
+                co_await member.slot->close();
+            } catch (const std::exception& e) {
+                rawstd_warning("Chunk::create(): %s\n", e.what());
+            }
+        }
+        chunk->_members.clear();
+        std::rethrow_exception(initialization_error);
+    }
 
     // Members this open could not reach but another Chunk of the process
     // still counts in-sync: excluded before anything is written through
@@ -1672,6 +1659,7 @@ struct Chunk::RegisterTransport {
     std::vector<bool> accepting;
     std::vector<bool> failed;
     uint64_t observed_epoch = 0;
+    bool record_excluded = false;
 
     rawstd::Task<rawstd::caspaxos::Reply<MirrorConfig>>
     prepare(size_t index, rawstd::caspaxos::Ballot ballot) {
@@ -1736,10 +1724,10 @@ struct Chunk::RegisterTransport {
         const MirrorConfig& value, rawstd::caspaxos::Ballot next
     ) {
         Member& member = chunk._members[index];
-        // A member the value excludes keeps its record, whoever else takes
-        // part.
+        // Ordinary transitions leave excluded records untouched. Open recovery
+        // can persist an excluded role to establish a register quorum.
         if (!accepting[index] ||
-            (index < value.roles.size() &&
+            (!record_excluded && index < value.roles.size() &&
              value.roles[index] == RAWSTOR_OBJECT_MEMBER_EXCLUDED)) {
             RAWSTD_THROW_SYSTEM_ERROR(ENOTCONN);
         }
@@ -1782,6 +1770,108 @@ private:
         };
     }
 };
+
+// Different epochs within one sync set can be an interrupted accept, rather
+// than a loss of data quorum. Settle the register before interpreting roles.
+bool Chunk::_incomplete_open() const {
+    const RawstorObjectMeta* first = nullptr;
+    bool incomplete = false;
+    for (const Member& member : _members) {
+        if (!member.reachable || member.recreated) {
+            continue;
+        }
+        if (!first) {
+            first = &member.meta;
+        }
+        if (member.meta.config.sync_id != first->config.sync_id) {
+            return false;
+        }
+        incomplete |= !member_has_config(member.meta, first->config);
+    }
+    return incomplete;
+}
+
+rawstd::Task<void> Chunk::_recover_open() {
+    RegisterTransport transport{
+        *this, std::vector<bool>(_members.size(), true),
+        std::vector<bool>(_members.size(), false), 0, true
+    };
+    for (size_t i = 0; i < _members.size(); ++i) {
+        const Member& member = _members[i];
+        transport.accepting[i] = member.reachable && !member.recreated;
+        _control->proposer().observe(
+            {member.meta.promised.counter, member.meta.promised.proposer}
+        );
+        _control->proposer().observe(
+            {member.meta.accepted.counter, member.meta.accepted.proposer}
+        );
+    }
+    // Excluded members may persist and vote for this recovery decision.
+    // Their role still forbids data I/O until a fresh resync completes.
+    try {
+        co_await _control->proposer().change(
+            transport,
+            [this](const MirrorConfig& value) -> std::optional<MirrorConfig> {
+                size_t sources = 0;
+                size_t data_votes = 0;
+                for (size_t i = 0; i < _members.size(); ++i) {
+                    if (_members[i].witness) {
+                        continue;
+                    }
+                    sources += value.roles[i] == RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+                    data_votes +=
+                        value.roles[i] == RAWSTOR_OBJECT_MEMBER_IN_SYNC ||
+                        value.roles[i] == RAWSTOR_OBJECT_MEMBER_HEALING;
+                }
+                if (sources == 0) {
+                    RAWSTD_THROW_SYSTEM_ERROR(ENOTRECOVERABLE);
+                }
+                // A witness cannot substitute for the required half of the
+                // data members when recovery excludes incomplete records.
+                if (has_witness(_spec, _members.size()) &&
+                    data_votes < _spec.width / 2) {
+                    RAWSTD_THROW_SYSTEM_ERROR(ENOTCONN);
+                }
+                return std::nullopt;
+            }
+        );
+    } catch (const std::system_error& e) {
+        if (e.code().value() == EHOSTUNREACH) {
+            RAWSTD_THROW_SYSTEM_ERROR(ENOTCONN);
+        }
+        throw;
+    }
+}
+
+rawstd::Task<void> Chunk::_initialize() {
+    // Once another Chunk of this process has read the sync set, the
+    // members' own records may be mid-transition: it is not read again.
+    // create() holds the transition lock, so nothing changes it meanwhile.
+    if (!_control->initialized()) {
+        if (_members.size() == 1) {
+            _control->initialize_single(_members.front().meta);
+        } else {
+            if (!_readonly && _incomplete_open()) {
+                co_await _recover_open();
+            }
+            _reconcile_sync_set();
+        }
+    }
+
+    // All are no-ops for a single-target object; a mirrored one follows
+    // the resyncs of the chunk, starts probing its unreachable members
+    // (docs/mirroring.md, mirror_probe_interval) and, if one is already
+    // reachable but STALE, starts resyncing it -- detached, driven by
+    // their own continuations from here on.
+    if (!_readonly) {
+        if (_members.size() > 1) {
+            _resync_watch();
+        }
+        _probe_setup();
+        _resync_maybe_start();
+        _heal_maybe_start();
+    }
+}
 
 /*
  * Decides `value` as the chunk's configuration through the register, with
@@ -4086,7 +4176,7 @@ rawstd::DetachedTask Chunk::_probe_tick() {
             co_return;
         }
         // The probe only ever runs for a writable, live chunk (READONLY
-        // never starts it, the constructor's own check).
+        // never starts it, as checked by _initialize()).
         RawstorObjectMeta meta;
         bool missing = false;
         try {

@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A mirror can reopen after a configuration change was accepted by only a minority of its members.
 - CLI help and usage errors are reported before TLS initialization.
 
 ## [0.3.7] - 2026-11-27

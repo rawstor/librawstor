@@ -211,6 +211,14 @@ succeeded or not. A writer changing the configuration:
    value instead.
 3. Sends `SYNC_ACCEPT` with the new value; decided once a majority accepted.
 
+A writable open with conflicting configurations within one sync ID performs
+this recovery before checking the configuration quorum. During that recovery,
+reachable excluded members also persist their own excluded role and vote for
+the register decision. This does not make their data eligible: they must
+complete resync before returning to the data set. Recovery still requires a
+trusted data source and, with a witness, matching eligible records on at
+least half the data members. Read-only opens leave the register untouched.
+
 A rejection carries the higher `promised` it saw: the writer retries from
 step 1 with a higher counter. The writer that decided a chunk's last
 transition passes its next ballot as `next` and sends its next

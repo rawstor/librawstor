@@ -160,6 +160,35 @@ protected:
 };
 } // namespace
 
+TEST_F(WitnessTest, partial_epoch_recovers_with_an_ost_copy_and_mds_witness) {
+    rawstor::tests::ObjectEnv servers(29631, 29632);
+    create("ost" + servers.location().substr(3), "ost://127.0.0.1:29632");
+    seed();
+    auto partial = proposed_config();
+    run(*queue, rawstor::tests::force_config(*queue, *target, 0, partial));
+
+    auto object = run(*queue, target->open(*queue, 0));
+    std::string data(5, '\0');
+    EXPECT_EQ(
+        run(*queue, object->pread(data.data(), data.size(), 0)), data.size()
+    );
+    EXPECT_EQ(data, "hello");
+    bool restored = false;
+    for (size_t attempt = 0; attempt < 3000 && !restored; ++attempt) {
+        run(*queue, pause(*queue));
+        const auto records = metas();
+        restored = true;
+        for (const auto& record : records) {
+            restored &= record.config.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC &&
+                        record.config.epoch == records[0].config.epoch &&
+                        record.config.sync_id == records[0].config.sync_id;
+        }
+    }
+    EXPECT_TRUE(restored);
+    write(*object, "recovered");
+    run(*queue, object->close(true));
+}
+
 TEST_F(WitnessTest, metadata_only_creation_and_clean_close) {
     create();
     seed();

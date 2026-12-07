@@ -327,6 +327,110 @@ bool wait_member_config_synced(
     return false;
 }
 
+TEST(MirrorQuorumTest, reopen_recovers_a_partially_accepted_epoch) {
+    for (size_t fresh : {size_t(0), size_t(2)}) {
+        SCOPED_TRACE(fresh);
+        Queue queue(32);
+        Members members(3, "00000000-0000-7000-8000-0000000000f1");
+        RawstorObjectSpec spec{
+            .size = 4096,
+            .width = 3,
+            .chunk_size = 0,
+            .stripe_width = 0,
+            .failure_domain = 0,
+        };
+        ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+        RawstorObject* object = nullptr;
+        ASSERT_EQ(target_open(queue, members.target_all(), &object), 0);
+        std::string expected = "trusted";
+        object_write(queue, object, expected.data(), expected.size(), 0, 0);
+        object_close_clean(queue, object);
+
+        RawstorObjectMeta before{};
+        ASSERT_EQ(target_meta(queue, members.target(fresh), &before), 0);
+        rawstor::tests::Configuration partial = before.config;
+        ++partial.config.epoch;
+        ASSERT_EQ(target_set_config(queue, members.target(fresh), partial), 0);
+        for (size_t i = 0; i < 3; ++i) {
+            if (i != fresh) {
+                std::fstream data(members.dat(i), std::ios::in | std::ios::out);
+                data.write("damaged", expected.size());
+                ASSERT_TRUE(data.good());
+            }
+        }
+
+        // Read-only opens cannot settle an interrupted register decision.
+        object = nullptr;
+        EXPECT_EQ(
+            target_open(queue, members.target_all(), &object, RAWSTOR_READONLY),
+            -ENOTCONN
+        );
+        EXPECT_EQ(object, nullptr);
+        ASSERT_EQ(target_open(queue, members.target_all(), &object), 0);
+        std::string actual(expected.size(), '\0');
+        object_read(queue, object, actual.data(), actual.size(), 0);
+        EXPECT_EQ(actual, expected);
+        for (size_t i = 0; i < 3; ++i) {
+            ASSERT_TRUE(wait_member_config_synced(
+                queue, members.target(fresh), members.target(i)
+            ));
+        }
+        object_write(queue, object, expected.data(), expected.size(), 16, 0);
+        object_close_clean(queue, object);
+        for (size_t i = 0; i < 3; ++i) {
+            EXPECT_EQ(
+                read_file(members.dat(i)).substr(0, expected.size()), expected
+            );
+        }
+        ASSERT_EQ(
+            target_open(queue, members.target_all(), &object, RAWSTOR_READONLY),
+            0
+        );
+        object_read(queue, object, actual.data(), actual.size(), 16);
+        EXPECT_EQ(actual, expected);
+        object_close_clean(queue, object);
+    }
+}
+
+TEST(MirrorQuorumTest, partial_epoch_without_a_trusted_source_is_refused) {
+    for (auto role :
+         {RAWSTOR_OBJECT_MEMBER_SYNCING, RAWSTOR_OBJECT_MEMBER_HEALING}) {
+        SCOPED_TRACE(role);
+        Queue queue(32);
+        Members members(3, "00000000-0000-7000-8000-0000000000f2");
+        RawstorObjectSpec spec{
+            .size = 4096,
+            .width = 3,
+            .chunk_size = 0,
+            .stripe_width = 0,
+            .failure_domain = 0,
+        };
+        ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+        RawstorObjectMeta before{};
+        ASSERT_EQ(target_meta(queue, members.target(0), &before), 0);
+        rawstor::tests::Configuration partial = before.config;
+        ++partial.config.epoch;
+        partial.roles = {role};
+        ASSERT_EQ(target_set_config(queue, members.target(0), partial), 0);
+        RawstorObject* object = nullptr;
+        EXPECT_EQ(
+            target_open(queue, members.target_all(), &object), -ENOTRECOVERABLE
+        );
+        EXPECT_EQ(object, nullptr);
+        for (size_t i = 0; i < 3; ++i) {
+            RawstorObjectMeta meta{};
+            ASSERT_EQ(target_meta(queue, members.target(i), &meta), 0);
+            EXPECT_EQ(
+                meta.config.role, i == 0 ? role : RAWSTOR_OBJECT_MEMBER_IN_SYNC
+            );
+            EXPECT_EQ(
+                meta.config.epoch,
+                i == 0 ? partial.config.epoch : before.config.epoch
+            );
+        }
+    }
+}
+
 TEST(MirrorQuorumTest, open_refused_without_quorum_n2) {
     Queue queue(16);
     Members members(2, "00000000-0000-7000-8000-0000000000a0");
