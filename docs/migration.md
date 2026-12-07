@@ -832,7 +832,7 @@ incarnation ([Reconstructing](#reconstructing-after-loss-of-the-mds-database)).
 | `OBJ_RECONFIGURE_BEGIN` | replay; the reply carries the plan, its placement, `plan_seq` and generation, which the caller needs to go on | The chunk has a plan: the caller gets it to claim, never a second placement |
 | `OBJ_RECONFIGURE_CLAIM` | replay | The current owner claiming again gets its own generation back; another owner while the lease holds gets `-EBUSY` |
 | `OBJ_RECONFIGURE_RENEW` | sets the lease again | `-ESTALE` for an older generation |
-| `ALLOCATE` of an added member | `EEXIST`, and the new record names this plan: done (as for *resize*) | Of an incarnation other than the OST's registered one: `-ESTALE`, nothing is created, so an old executor cannot leave a copy on an empty location either. `EEXIST` with a record of **another incarnation**: a copy the scan missed; the caller stops without touching it, and the MDS releases it once the [member digest](mds.md#space-and-the-member-digest) reports it. `EEXIST` with a record of an **older** plan (`plan_seq` below this one): a leftover of an aborted or finished plan on the same location (the physical name `<id>/<offset>` is the same). It is released with the bound `plan_seq − 1` (below) and allocated again; a leftover is never adopted as a blank copy. `EEXIST` with a record of a **newer** plan: this plan is over (a later one exists only once this one is aborted or done), and the caller stops without touching the copy |
+| `ALLOCATE` of an added member | `EEXIST`, and the new record names this plan: done (as for *resize*) | Of an incarnation other than the OST's registered one: `-ESTALE`, nothing is created, so an old executor cannot leave a copy on an empty location either. `EEXIST` with a record of **another incarnation**: the caller stops without touching it, and the copy is released as described below under *A copy of another incarnation* (`file://`: by the operator). `EEXIST` with a record of an **older** plan (`plan_seq` below this one): a leftover of an aborted or finished plan on the same location (the physical name `<id>/<offset>` is the same). It is released with the bound `plan_seq − 1` (below) and allocated again; a leftover is never adopted as a blank copy. `EEXIST` with a record of a **newer** plan: this plan is over (a later one exists only once this one is aborted or done), and the caller stops without touching the copy |
 | Version copy | a version whose snapshot `s<version_id>` exists is done; the content written before it is redone | same; versions are immutable, so a snapshot of a version id has its content whoever took it |
 | Add, commit, settle, abort decisions | the register request is idempotent | the table above |
 | Fill | restarts from scratch (F8) | same, under the new resync owner |
@@ -855,6 +855,12 @@ meaning no bound (as every `RELEASE` outside a reconfiguration sends: object
 removal, version removal). The location removes the copy only if its record
 names the same incarnation and a `plan_seq` not above the bound, under the
 record lock, and answers `-ESTALE` otherwise.
+Every copy's record names a plan: the one that allocated it (`ALLOCATE` writes
+it), or a later one whose decision it accepted. A plan `P` releases its leaving
+members with the bound `P`, and a leftover it meets with the bound `P − 1`; a copy
+allocated or named by any later plan is above both. The MDS also does not place
+a chunk on a location where a release of it is pending, so these cases are
+rare, but the bound is what makes them safe.
 
 **An OST fences plan requests by its registration.** The MDS returns its
 incarnation in the reply to `OST_REGISTER`, and the OST keeps the latest one
@@ -863,17 +869,22 @@ refused with `-ESTALE` before any record is looked at, and one that arrives
 before the OST has registered since it started is refused the same way.
 Reconstruct scans only after the OSTs have registered with the new MDS, and no
 new plan begins before it ends, so a request of the old database's plans
-cannot reach an OST that serves the new one. A location that is not an OST
-(`file://`) has no registration and keeps only the record checks. A copy of another incarnation is
-never removed by a bounded release: reconstruct sends its decisions to every
-slot it finds, so a copy it found names the new incarnation, and one it missed
-is released only after the MDS has seen it.
-Every copy's record names a plan: the one that allocated it (`ALLOCATE` writes
-it), or a later one whose decision it accepted. A plan `P` releases its leaving
-members with the bound `P`, and a leftover it meets with the bound `P − 1`; a copy
-allocated or named by any later plan is above both. The MDS also does not place
-a chunk on a location where a release of it is pending, so these cases are
-rare, but the bound is what makes them safe.
+cannot reach an OST that serves the new one.
+
+**A copy of another incarnation** is never removed by a bounded release.
+Reconstruct sends its decisions to every slot it finds, so a copy it found
+names the new incarnation. One it missed is either a slot of an OST that was
+away or, on a `file://` location, a copy an old executor allocated after
+reconstruct: a location that is not an OST has no registration and keeps only
+the record checks. Neither is released by a plan, which cannot tell a missed
+member from a leftover:
+
+- on an OST, the [member digest](mds.md#space-and-the-member-digest) of its
+  next registration reports the copy, and the MDS releases it once it has
+  checked that no layout places it there;
+- on a `file://` location there is no registration and no digest. A plan that
+  meets the copy stops ([When a run gets stuck](#when-a-run-gets-stuck)), and
+  the operator removes it with an unbounded `RELEASE` after checking it.
 
 ## Stuck and repeated runs
 
@@ -921,6 +932,7 @@ intact, an unattended plan stays pending until an executor resumes or aborts it.
 | `S'` loses its majority after the commit | The chunk is not writable, as after any lost majority; the plan stays committed and cannot be aborted | Bring the members back; the run resumes and finalizes |
 | The MDS is unreachable | Begin, claim, renewal and finalize wait with backoff. A lease is counted by the MDS and survives its restart, so an executor that could not renew during an outage may find its plans claimed when the MDS is back | Nothing; the run goes on, or another one has taken over |
 | A leaving location cannot be released (dead, unreachable) | The plan stays in `releasing` and is retried by later runs; the layout and the version records no longer name it, so drain status is 0 and the entry can leave the topology | Nothing, or remove the entry: its volume is garbage on a location that is gone |
+| An `ALLOCATE` meets a copy of another incarnation | The executor stops on that chunk without touching the copy and records the error in the operation. On an OST the MDS releases the copy after its member digest reports it, and a later run goes on | On a `file://` location: check the copy, remove it with an unbounded `RELEASE`, run again |
 | Settle fails (`S'` briefly short of a majority) | Retried. Until it succeeds every decision needs both majorities ([Completing a commit](#completing-a-commit)) | Nothing |
 
 ## Breaking changes
