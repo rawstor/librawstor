@@ -1,0 +1,30 @@
+noinst_PROGRAMS = test_all
+
+
+AM_CXXFLAGS = $(GENERIC_CXXFLAGS) \
+              $(ASAN_CFLAGS) \
+              $(GTEST_CFLAGS) \
+              $(IBVERBS_CFLAGS) \
+              -I$(top_srcdir)/librawrdma/include \
+              -I$(top_srcdir)/librawio/include \
+              -I$(top_srcdir)/librawstd/include \
+              -I$(top_srcdir)/include
+
+AM_LDFLAGS = $(ASAN_LDFLAGS) \
+             $(GTEST_LIBS)
+
+
+test_all_SOURCES = main.cpp \
+                   test_rdma.cpp
+
+test_all_LDADD = $(top_builddir)/librawrdma/src/librawrdma.la \
+                 $(top_builddir)/librawio/src/librawio.la \
+                 $(top_builddir)/librawstd/src/librawstd.la \
+                 $(IBVERBS_LIBS)
+
+
+test: all
+	./test_all
+
+
+.PHONY: test

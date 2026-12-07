@@ -148,6 +148,26 @@ AC_ARG_ENABLE([vduse-backend], [AS_HELP_STRING([--disable-vduse-backend],
     [enable_vduse_backend=$vduse_backend_default])
 AM_CONDITIONAL([ENABLE_VDUSE_BACKEND], [test "x$enable_vduse_backend" = "xyes"])
 
+AC_ARG_WITH([rdma], [AS_HELP_STRING([--with-rdma],
+    [enable RDMA transport support via libibverbs (Linux-only, default: auto)])],
+    [with_rdma=$withval],
+    [with_rdma="auto"])
+AS_CASE([$host_os],
+    [linux*], [],
+    [with_rdma="no"]
+)
+AS_IF([test "x$with_rdma" = "xyes"], [
+    PKG_CHECK_MODULES([IBVERBS], [libibverbs])
+], [test "x$with_rdma" = "xauto"], [
+    PKG_CHECK_MODULES([IBVERBS], [libibverbs], [with_rdma="yes"], [with_rdma="no"])
+])
+AM_CONDITIONAL([WITH_RDMA], [test "x$with_rdma" = "xyes"])
+AC_SUBST([WITH_RDMA], [$with_rdma])
+AS_IF([test "x$with_rdma" = "xyes"], [
+    AC_DEFINE([RAWSTOR_WITH_RDMA], [1], [Enable RDMA transport support via libibverbs])
+])
+
+
 AC_ARG_WITH([python3], [AS_HELP_STRING([--without-python3],
     [disable support for python3 bindings])],
     [with_python3=$withval],
@@ -182,6 +202,9 @@ AC_CONFIG_FILES(
     [librawtls/Makefile]
     [librawtls/src/Makefile]
     [librawtls/tests/Makefile]
+    [librawrdma/Makefile]
+    [librawrdma/src/Makefile]
+    [librawrdma/tests/Makefile]
     [src/Makefile]
     [src/rawstor.pc]
     [cli/Makefile]

@@ -24,10 +24,10 @@ extern "C" {
 #define RAWSTOR_MAGIC 0x72737472 // "rstr" as ascii
 
 /*
- * Optional capabilities negotiated by HANDSHAKE. No bit is
- * defined yet: RAWSTOR_FEATURES_SUPPORTED is the union of the bits this
- * build knows, what a client offers and what a server accepts from an offer.
+ * Capabilities negotiated by HANDSHAKE. The default mask applies to all
+ * connections. An OST connection can additionally negotiate RDMA.
  */
+#define RAWSTOR_FEATURE_RDMA (UINT64_C(1) << 0)
 #define RAWSTOR_FEATURES_SUPPORTED UINT64_C(0)
 
 /*
@@ -154,6 +154,14 @@ extern "C" {
  * the owner a member already has changes nothing.
  */
 #define RAWSTOR_CMD_SET_OWNER 0x14
+
+/*
+ * RDMA_CONNECT: upgrades an authenticated OST connection's READ/WRITE data
+ * path to an RDMA RC QP (docs/rdma.md). Rides RawstorFrameRdmaConnect; the
+ * server replies with RawstorFrameRdmaConnectPayload holding its own QP
+ * parameters.
+ */
+#define RAWSTOR_CMD_RDMA_CONNECT 0x15
 
 /* 0x20 is reserved. */
 /*
@@ -480,6 +488,27 @@ struct RawstorFrameIOPayload {
 struct RawstorFrameIO {
     struct RawstorFrameHead head;
     struct RawstorFrameIOPayload payload;
+} RAWSTOR_PACKED;
+
+/*
+ * RDMA_CONNECT request/response payload (docs/rdma.md): RC QP parameters
+ * exchanged on the authenticated TCP+mTLS connection after SET_OBJECT.
+ * A request with zero credits releases the QP and gets an empty reply.
+ */
+struct RawstorFrameRdmaConnectPayload {
+    uint8_t gid[16];
+    uint32_t qpn;
+    uint32_t psn;
+    uint32_t max_payload;
+    uint16_t lid;
+    uint16_t mtu;
+    uint16_t credits;
+    uint8_t reserved[6];
+} RAWSTOR_PACKED;
+
+struct RawstorFrameRdmaConnect {
+    struct RawstorFrameHead head;
+    struct RawstorFrameRdmaConnectPayload payload;
 } RAWSTOR_PACKED;
 
 /*
@@ -940,6 +969,7 @@ RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameLocationEntry, 2);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameOstRegisterPayload, 64);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameOstRegisteredPayload, 16);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameIOPayload, 29);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameRdmaConnectPayload, 40);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorObjectBallot, 16);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameConfig, 312);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameSyncProposePayload, 369);
