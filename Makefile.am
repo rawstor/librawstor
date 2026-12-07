@@ -7,6 +7,10 @@ if WITH_LIBXXHASH
     SUBDIRS += librawlogstore
 endif
 
+if WITH_RDMA
+    SUBDIRS += librawrdma
+endif
+
 SUBDIRS += src \
            cli \
            vhost \
@@ -116,6 +120,9 @@ test: all
 	fi
 	make -C librawthread test
 	make -C librawtls test
+	@if [ "x$(WITH_RDMA)" = "xyes" ]; then \
+	  make -C librawrdma test; \
+	fi
 	make -C vhost test
 	@if [ "x$(ENABLE_VDUSE_BACKEND)" = "xyes" ]; then \
 	  make -C vduse test; \
