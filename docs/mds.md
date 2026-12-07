@@ -122,10 +122,11 @@ redesign.
   (`chunk_meta`). Losing the MDS layout is therefore **not** fatal — it can be
   rebuilt by scanning all OSTs.
 - **MDS assembles an index over that truth.** It is the normal source for
-  `openObject` and owns assembled membership records. Planned migration must
-  preserve reconstructibility: local slot recovery fragments supply the
-  evidence to rebuild membership after loss of the database, without storing
-  peer identities on OSTs. An old MDS backup is optional, not required.
+  `openObject` and owns complete membership records. Planned full-database
+  reconstruction is offline: fence old activity, select authoritative data
+  and establish new membership. It may discard migration history and old
+  voter sets; an old database backup is optional. This is not online recovery
+  of the previous register, and is not supplied by the shipped scan alone.
 - **MDS is off the hot path — including the moment of a disk failure.** The
   layout is read once at object open and cached; degrade decisions during I/O are
   made and recorded by the client on surviving members through synchronous
@@ -272,16 +273,14 @@ chunk_meta {
   version                  // version_id this slot belongs to; nil = live
   redundancy               // mirror{R} | ec{k,m} — how to decode
   slot_index
-  member_role              // DATA = 1 | WITNESS = 2 — witness records are metadata-only;
-                           // planned reconstruct includes their local evidence
+  member_role              // DATA = 1 | WITNESS = 2; witnesses hold metadata only
   created_at, project_id
   // per-slot consistency (exists today, per mirroring.md)
   size, state, epoch, sync_id, sync_id_history[4], role,
   resync_owner, promised, accepted
-  // planned migration: own-slot recovery evidence, no peer IDs/addresses
-  plan_seq, plan_gen, membership_phase
-  recovery_fragments[]     // bounded: stable + one unfinished transition;
-                           // own positions/eligibility and common quorum sizes
+  // planned migration: local reference and guards, no peer roster/history
+  revision                 // references immutable MDS membership; not a write fence
+  plan_seq, plan_gen
   data_checksum            // per-slot, v3+ (scrub); reserved
   versions[]               // version list present on this slot; reserved for stage 2
 }
@@ -674,7 +673,9 @@ sequenceDiagram
 
 The MDS advances `object.revision` when the object layout or descriptor
 changes, for example on resize, version commit, or a change of members.
-A chunk layout revision identifies the ordered slots of one chunk.
+For planned reconfiguration, a chunk membership revision identifies both its
+ordered slots and voting semantics; different phases may have equal addresses
+but distinct revisions.
 
 - It is the **compare-and-set token** of the MDS mutations.
 - It is the **validator of a client's cached layout**: a client that sees a higher
@@ -682,38 +683,42 @@ A chunk layout revision identifies the ordered slots of one chunk.
 - Writes carry the chunk's register epoch. A stale writer receives
   `-ESTALE` and reads the register to adopt the current configuration.
 
-**Planned reconfiguration.** Layout revisions remain in MDS and client
-caches; they are not stored on OST slots or used as write fences. An accepted
-slot record carries `plan_seq` and `membership_phase`, selecting an immutable
-MDS membership record for that object and chunk. Phases are INITIAL, ADD,
-JOINT, SETTLED and ABORTED; the initial pair is `(0, INITIAL)`. `plan_gen`
-fences ownership changes and is not part of this key. Health-only changes
-preserve the pair and advance the slot epoch as needed.
+**Planned reconfiguration.** An accepted slot record carries `revision`,
+a reference to an immutable MDS membership record for that object and chunk.
+MDS allocates it from the object's counter before proposal. Source, add,
+joint, settled and aborted memberships use distinct revisions, even if they
+share slot addresses. Health-only changes preserve revision and advance epoch
+as needed. Changing local role or revision requires a higher epoch.
+`plan_seq` and `plan_gen` are local allocation/ownership guards; they do not
+encode the member list. There is no separate membership identifier or local
+membership-phase/recovery-history record on OSTs.
 
-MDS membership records contain ordered targets, allocation kinds, current
-voters and, during joint commit, previous voters. OSTs persist their own
-roles and recovery fragments, not peer IDs, addresses, lists or voter masks.
-Clients resolve peers and compute quorums. Common quorum sizes and local
-positions/eligibility in recovery fragments let reconstruct rebuild these
-records even when a member is unavailable, without shrinking the denominator.
+MDS records contain ordered targets, allocation kinds, current voters and,
+during joint commit, previous voters. Clients resolve peers and compute
+quorums. OSTs store local consistency metadata and a revision reference, not
+peer IDs, addresses, lists or voter masks. Their own registration IDs identify
+the endpoints in a reconstruct scan. Revision is neither a quorum certificate
+nor a substitute for epoch fencing.
 
 Ordinary `RESOLVE` returns the published membership for bootstrap; exact
-lookup uses object, chunk and `(plan_seq, membership_phase)`, not revision.
-A client resolving a previously unseen pair obtains its layout and voter sets
-before using it. Cached membership supports I/O without MDS. Begin durably
-prepares MDS records and local recovery evidence before register accepts;
-finalize publishes the new layout, and settle/abort retires unused records
-while retaining enough local evidence for reconstruct. A retired pair returns
-`-ESTALE`; the client bootstraps from the published membership and rereads
-the register. Publication alone does not establish a register decision.
+lookup uses object, chunk and revision. A client seeing an uncached revision
+obtains its record before using it. Cached membership supports I/O without
+MDS. Begin durably prepares records before register accepts; finalize publishes
+the settled record, and settle/abort retires unused records. A retired revision
+returns `-ESTALE`; the client bootstraps from the published membership and
+rereads the register. Publication alone does not establish a decision.
 
 A live leaving slot must accept the joint commit for fencing when needed by
 the old quorum; it then refuses old-epoch I/O but continues serving register
 requests. If that location is unreachable, migration proceeds only with the
 required surviving quorums. A one-copy chunk cannot lose its sole data source.
-A returning slot is checked against recovered membership before rejoining.
-See [Migration](migration.md#membership-and-local-slot-records) for the local
-record, quorum, resolution and reconstruction contracts.
+A returning slot is checked before rejoining.
+
+After complete database loss these references need not be reconstructed.
+Offline reconstruct establishes new membership after a verified deployment-wide
+barrier and authoritative-data selection; it must not just count the newest
+records as a new quorum. See [Migration](migration.md#membership-and-local-slot-records)
+and the [offline recovery contract](#reconstruct--dr).
 
 ## Versions (stage 2)
 
@@ -1190,47 +1195,61 @@ round-trip savings badly enough to justify a second code path.
 
 This same scan doubles as a scrub / consistency check. The shipped fixed-layout
 scan does not reconstruct witness votes: a lost SQLite witness abstains until
-it is reattached through the register. The planned migration extension must
-scan DATA and surviving WITNESS recovery evidence; a witness whose vote record
-was lost must not be recreated with an invented promise or accepted ballot.
-It can be reattached only through a valid surviving quorum. Losing a required
-quorum leaves the chunk unavailable just as during normal operation.
+it is reattached through the register. With a surviving MDS, membership changes
+still obey old/new quorum rules; lost ballots are never fabricated.
 
-**Planned migration reconstruction restores all necessary metadata without
-the previous MDS database.** Group local recovery fragments by object, chunk,
-plan sequence and membership phase. The scan endpoint supplies each slot's
-location and the OST's own ID; fragments describe that slot's positions and
-voter eligibility plus common cardinalities, never another OST's identity.
-Rebuild membership bindings, source/transition/final layouts, owner identity,
-version membership and plan/allocation high-water marks. Keep unavailable
-positions and the recorded quorum denominators; do not make a smaller voter
-set from whichever slots answered. Version recovery remains planned stage 5;
-the shipped scan's version limitations below still apply until implemented.
+**Planned full-database reconstruction is offline reinitialization.** It
+restores metadata needed to safely use the objects but need not restore old
+membership bindings, voter sets, operation history or unfinished migrations.
+OSTs need no extra membership recovery records. A revision read from a slot
+is a reference into the lost database, not evidence that a joint decision
+completed. This mode is not the shipped scan and requires all of the following
+before it can be enabled:
 
-Prepared recovery evidence is not an accepted decision. Resolve register
-state before publishing:
+1. Stop old writers, migration/resync executors and the old MDS. Establish a
+   verified deployment-wide barrier against old data and metadata requests,
+   including established sessions and direct OST connections. MDS downtime,
+   lease expiry and higher epochs on scanned slots alone do not suffice.
+2. Stop or isolate unreachable servers and clients so no old quorum can
+   continue independently. Quarantine returning OSTs until explicitly admitted;
+   old credentials and delayed requests must not work in the new deployment.
+   If isolation cannot be guaranteed, do not publish recovered objects.
+3. Scan candidate slots with writes stopped. Use local roles, state, ballots,
+   epoch and sync-id ancestry as evidence for selecting authoritative data;
+   do not infer lost quorum membership from them. SYNCING/blank copies are
+   not authoritative, and HEALING needs a trustworthy source. A highest epoch
+   or accepted ballot alone cannot prove freshness or a completed commit.
+4. Verify the relevant slot inventory. A fenced but unavailable copy may hold
+   acknowledged data not present on responders. Missing or ambiguous evidence
+   must leave a chunk unavailable unless authoritative data can independently
+   be established; a timeout is not permission to discard it.
+5. Build fresh ordered layouts and stable registers from authoritative data.
+   Reconcile/resync retained copies before use, rebuild owner/object and
+   supported version records, initialize witness records under the barrier,
+   persist the result, and admit newly authorized clients. Do not roll back
+   acknowledged data to recover the old placement or mirror count.
 
-- Before commit, an unfinished migration may be aborted through the source
-  quorum, fencing the old executor before discarding added copies and resync
-  progress. The operator can start a new migration after reconstruct.
-- A partially accepted joint value must follow the old/new quorum completion
-  rules; a high ballot alone does not prove a decision or permit rollback.
-- A decided commit must preserve the new voters and finish publication and
-  settle. Acknowledged writes may already depend on those voters.
+A partial fill can be discarded and a migration command started anew. A
+partially accepted joint value is not completed through reconstructed old
+quorums in this mode: the old deployment is fenced and a new configuration
+is established. Data acknowledged after a real commit must still survive.
+If the old database remains available, use ordinary register recovery instead:
+abort before commit when permitted, complete partial joint values with both
+quorums, and preserve a decided new membership.
 
-Operations, desired destinations and leases may be discarded, but not accepted
-membership or the facts needed to interpret it. Recover different chunks
-independently, invalidate old layout caches and idempotent replies, fence old
-executors/control-plane requests, and allocate later plans above all recovered
-high-water marks. Do not serve affected chunks until register recovery and
-fencing complete. Missing data, required quorums or contradictory evidence
-remain explicit recovery failures; loss of the database alone must not be.
+The recovery barrier, automatic data-selection rule and crash-safe fresh-register
+initialization are stage-1 design and validation requirements. Current local
+fields have not been proved sufficient for every interrupted transition;
+unsupported cases must refuse publication, not choose a smaller voter set.
+Define verifiable operator shutdown/isolation or an equally strong automatic
+admission mechanism. A recovery crash keeps service fenced and must support
+restart without losing candidates or enabling stale sessions. Old cached
+revisions, counter values, idempotent replies and delayed RELEASE/resync calls
+must never authorize operations after recovery, even when old counters cannot
+be recovered. Version reconstruction remains planned migration stage 5;
+the shipped scan's version limitations below remain until implemented.
 
-The local fragment format, durable preparation before acceptance, stable
-retirement evidence and empty-database recovery are stage-1 prerequisites for
-migration. They must be implemented and tested before enabling reconfiguration;
-a backup may accelerate recovery but is not a substitute. See
-[Migration recovery](migration.md#reconstructing-after-loss-of-the-mds-database).
+See the detailed [Migration recovery contract](migration.md#reconstructing-after-loss-of-the-mds-database).
 
 **v1 notes (shipped as `rawstor-mds --reconstruct`, scan before serving):**
 
