@@ -105,6 +105,7 @@ constexpr int opt_mds = 1003;
 constexpr int opt_advertise = 1004;
 constexpr int opt_weight = 1005;
 constexpr int opt_domain_path = 1006;
+constexpr int opt_rdma = 1007;
 
 void usage() {
     std::cout << "Rawstor OST backend " << PACKAGE_VERSION << std::endl
@@ -130,6 +131,9 @@ void usage() {
               << DEFAULT_META_CACHE_TTL << ")" << std::endl
               << "  --insecure            "
                  "Run without TLS: plaintext, and no peer is authenticated"
+              << std::endl
+              << "  --rdma                "
+                 "Enable RDMA for mTLS data connections on a trusted fabric"
               << std::endl
               << "  -v, --version         Rawstor version" << std::endl
               << std::endl
@@ -377,6 +381,7 @@ int main(int argc, char** argv) {
         {"insecure", no_argument, nullptr, opt_insecure},
         {"meta-cache-ttl", required_argument, nullptr, opt_meta_cache_ttl},
         {"version", no_argument, nullptr, 'v'},
+        {"rdma", no_argument, nullptr, opt_rdma},
         {"weight", required_argument, nullptr, opt_weight},
         {"workers", required_argument, nullptr, 'w'},
         {},
@@ -449,6 +454,15 @@ int main(int argc, char** argv) {
         case opt_domain_path:
             domain_arg = optarg;
             break;
+
+        case opt_rdma:
+#ifdef RAWSTOR_WITH_RDMA
+            ::setenv("RAWSTOR_OPTS_RDMA", "1", 1);
+            break;
+#else
+            std::cerr << "This build lacks RDMA support" << std::endl;
+            return EX_UNAVAILABLE;
+#endif
 
         default:
             return EX_USAGE;

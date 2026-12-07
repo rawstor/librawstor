@@ -48,9 +48,12 @@ public:
     int error() const noexcept { return _qp->error(); }
     uint32_t payload_limit() const noexcept { return _qp->payload_limit(); }
 
-    rawstd::Task<size_t> pread(void* buf, size_t size, uint64_t offset);
     rawstd::Task<size_t>
-    preadv(iovec* iov, unsigned int niov, size_t size, uint64_t offset);
+    pread(void* buf, size_t size, uint64_t offset, uint64_t epoch);
+    rawstd::Task<size_t> preadv(
+        iovec* iov, unsigned int niov, size_t size, uint64_t offset,
+        uint64_t epoch
+    );
     rawstd::Task<size_t> pwrite(
         const void* buf, size_t size, uint64_t offset, bool sync,
         uint64_t epoch, bool resync

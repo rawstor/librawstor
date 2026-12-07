@@ -1162,8 +1162,9 @@ rawstd::Task<void> Slot::_reconnect(std::shared_ptr<Backend> be) {
     try {
         auto open_replacement =
             [&]() -> rawstd::Task<std::shared_ptr<Backend>> {
-            std::shared_ptr<Backend> backend =
-                co_await Backend::create(_queue, be->location());
+            std::shared_ptr<Backend> backend = co_await Backend::create(
+                _queue, be->location(), be->retry_rdma()
+            );
             connected = true;
             // _id is only set once open() has run (see its own doc
             // comment) -- a Slot used purely for metadata

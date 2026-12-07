@@ -1,10 +1,16 @@
 #ifndef RAWSTOR_OSTSERVER_CLIENT_HPP
 #define RAWSTOR_OSTSERVER_CLIENT_HPP
 
+#include "config.h"
+
 #include <rawstor/location.h>
 #include <rawstor/object.h>
 #include <rawstor/protocol.h>
 #include <rawstor/rawio.h>
+
+#ifdef RAWSTOR_WITH_RDMA
+#include <rawrdma/server_session.hpp>
+#endif
 
 #include <ost/freeze_gate.hpp>
 
@@ -30,6 +36,8 @@ namespace ostserver {
 class Server;
 
 class Client final : public std::enable_shared_from_this<Client> {
+    friend class Server;
+
 private:
     struct Private {
         explicit Private() = default;
@@ -42,6 +50,10 @@ private:
     std::unique_ptr<rawtls::Transport> _transport;
     // Set by HANDSHAKE, the first request: nothing is served before it.
     bool _handshaken = false;
+#ifdef RAWSTOR_WITH_RDMA
+    bool _rdma_negotiated = false;
+    std::shared_ptr<rawrdma::ServerSession> _rdma;
+#endif
     rawtls::Authorization _authorization;
     RawstdUUID _bound_object{};
     RawstdUUID _bound_version{};
@@ -60,10 +72,23 @@ private:
     };
     GateRef _gate_ref() const;
 
+    struct IoTarget {
+        std::shared_ptr<Slot> slot;
+        uint64_t size;
+        GateRef gate;
+    };
+    IoTarget _io_target() const;
+    static rawstd::Task<size_t> _execute_io(
+        const IoTarget& target, RawstorCommandType cmd,
+        RawstorFrameIOPayload io, void* data,
+        std::function<bool()> cancelled = {}
+    );
+
     rawstd::Task<int> _authorize(
         RawstorCommandType command, const uint8_t* object, uint64_t offset,
         const uint8_t* version, uint64_t flags = 0
     );
+    rawstd::Task<int> _authorize_io(RawstorCommandType command, uint8_t flags);
 
     // Drives this Client's whole request-dispatch lifetime: registers the
     // multishot recv, then loops co_awaiting one length-prefixed frame at
@@ -94,10 +119,7 @@ private:
     // Each returns rawstd::DetachedTask (a fire-and-forget launch, not
     // something a caller holds/awaits) -- every call site must call
     // rawstd::DetachedTask::rethrow_if_pending() immediately after, per its
-    // own doc comment (librawstd/include/rawstd/coro.hpp): _recv_pump()'s
-    // dispatch switch is the only caller for most of these, with _write()
-    // additionally launching _dispatch_write() itself once it validates the
-    // incoming WRITE's hash.
+    // documentation.
     //
     // Closes `client->_slot` (if any) before the rest of a `_*()` runs --
     // shared by _list()/_allocate()/_set_object(). Returns the still-live
@@ -115,6 +137,15 @@ private:
         std::weak_ptr<Client> weak, RawstorFrameHead head,
         RawstorFrameHandshakePayload payload
     );
+#ifdef RAWSTOR_WITH_RDMA
+    static rawstd::DetachedTask _rdma_connect(
+        std::weak_ptr<Client> weak, RawstorFrameHead head,
+        RawstorFrameRdmaConnectPayload payload
+    );
+    static rawstd::Task<size_t>
+    _rdma_io(std::weak_ptr<Client> weak, const RawstorFrameIO& req, void* data);
+    void _release_rdma() noexcept;
+#endif
     static rawstd::DetachedTask _list(
         std::weak_ptr<Client> weak, RawstorFrameHead head,
         RawstorFrameListPayload payload
@@ -163,14 +194,6 @@ private:
     static rawstd::DetachedTask _write(
         std::weak_ptr<Client> weak, RawstorFrameHead head,
         RawstorFrameIOPayload payload,
-        std::shared_ptr<std::vector<unsigned char>> data
-    );
-    // Issues a validated WRITE to storage -- Slot::pwrite()'s
-    // underlying blk::Backend applies write-throttling itself (see
-    // blk_backend.hpp's _throttle_acquire()), so this just dispatches.
-    static rawstd::DetachedTask _dispatch_write(
-        std::weak_ptr<Client> weak, RawstorFrameHead head, uint64_t offset,
-        uint8_t flags, uint64_t epoch,
         std::shared_ptr<std::vector<unsigned char>> data
     );
     static rawstd::DetachedTask _discard(

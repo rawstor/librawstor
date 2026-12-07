@@ -114,6 +114,7 @@ TEST_F(RdmaTest, ShortReadsErrorsAndCreditReuse) {
     connect(
         1, [&](const RawstorFrameIO& req, void* data) -> rawstd::Task<size_t> {
             EXPECT_EQ(req.head.cmd, RAWSTOR_CMD_READ);
+            EXPECT_EQ(req.payload.epoch, 23u);
             if (result < 0) {
                 RAWSTD_THROW_SYSTEM_ERROR(-result);
             }
@@ -125,7 +126,7 @@ TEST_F(RdmaTest, ShortReadsErrorsAndCreditReuse) {
     for (int count : {2, 0, -EIO, 4}) {
         result = count;
         std::array<char, 4> buf{};
-        auto read = client->pread(buf.data(), buf.size(), 0);
+        auto read = client->pread(buf.data(), buf.size(), 0, 23);
         wait([&] { return read.done(); });
         if (count < 0) {
             EXPECT_EQ(error_of(read), -count);

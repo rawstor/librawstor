@@ -22,6 +22,10 @@ AM_CXXFLAGS = $(GENERIC_CXXFLAGS) \
               -I$(top_srcdir)/include \
               -I$(top_srcdir)/src/3rdparty
 
+if WITH_RDMA
+AM_CXXFLAGS += $(IBVERBS_CFLAGS) -I$(top_srcdir)/librawrdma/include
+endif
+
 AM_LDFLAGS = $(ASAN_LDFLAGS) $(COVERAGE_LDFLAGS)
 
 
@@ -101,6 +105,10 @@ librawstor_la_LIBADD = $(top_builddir)/librawthread/src/librawthread.la \
                        $(LIBXXHASH_LIBS) \
                        $(OPENSSL_LIBS) \
                        -lstdc++
+
+if WITH_RDMA
+librawstor_la_LIBADD += $(top_builddir)/librawrdma/src/librawrdma.la $(IBVERBS_LIBS)
+endif
 
 
 pkgconfigdir = $(libdir)/pkgconfig

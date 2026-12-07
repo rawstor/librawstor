@@ -161,15 +161,15 @@ rawstd::Task<size_t> ClientSession::_io(
 }
 
 rawstd::Task<size_t>
-ClientSession::pread(void* buf, size_t size, uint64_t offset) {
+ClientSession::pread(void* buf, size_t size, uint64_t offset, uint64_t epoch) {
     iovec iov{buf, size};
-    co_return co_await preadv(&iov, 1, size, offset);
+    co_return co_await preadv(&iov, 1, size, offset, epoch);
 }
 
 rawstd::Task<size_t> ClientSession::preadv(
-    iovec* iov, unsigned int niov, size_t size, uint64_t offset
+    iovec* iov, unsigned int niov, size_t size, uint64_t offset, uint64_t epoch
 ) {
-    return _io(RAWSTOR_CMD_READ, iov, niov, size, offset, 0, 0);
+    return _io(RAWSTOR_CMD_READ, iov, niov, size, offset, 0, epoch);
 }
 
 rawstd::Task<size_t> ClientSession::pwrite(
