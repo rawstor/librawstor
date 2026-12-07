@@ -276,6 +276,60 @@ TEST_F(WitnessTest, witness_newer_generation_vetoes_ancestor) {
     refused();
 }
 
+// A configuration of the same sync set recorded on the witness alone was not
+// decided: the data members that missed it open the chunk and write.
+TEST_F(WitnessTest, partial_decision_on_witness_keeps_the_set) {
+    create();
+    seed();
+    set_witness_config(proposed_config());
+    auto object = run(*queue, target->open(*queue, 0));
+    write(*object, "newer");
+    run(*queue, object->close(true));
+    auto metadata = metas();
+    for (size_t i = 0; i < metadata.size(); ++i) {
+        EXPECT_EQ(metadata[i].config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC) << i;
+        EXPECT_EQ(metadata[i].config.epoch, metadata[2].config.epoch) << i;
+        EXPECT_EQ(metadata[i].config.sync_id, metadata[2].config.sync_id) << i;
+    }
+}
+
+// With a data member down the configuration may have been decided with it:
+// the open is refused until it is back.
+TEST_F(WitnessTest, partial_decision_on_witness_waits_for_all) {
+    create();
+    seed();
+    set_witness_config(proposed_config());
+    {
+        HiddenLocation offline(b);
+        refused();
+    }
+    auto object = run(*queue, target->open(*queue, 0));
+    write(*object, "newer");
+    run(*queue, object->close(true));
+    auto metadata = metas();
+    for (size_t i = 0; i < metadata.size(); ++i) {
+        EXPECT_EQ(metadata[i].config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC) << i;
+        EXPECT_EQ(metadata[i].config.sync_id, metadata[2].config.sync_id) << i;
+    }
+}
+
+// A configuration of the same sync set recorded on one data member alone.
+TEST_F(WitnessTest, partial_decision_on_a_data_member_keeps_the_set) {
+    create();
+    seed();
+    run(*queue,
+        rawstor::tests::force_config(*queue, *target, 0, proposed_config()));
+    auto object = run(*queue, target->open(*queue, 0));
+    write(*object, "newer");
+    run(*queue, object->close(true));
+    auto metadata = metas();
+    for (size_t i = 0; i < metadata.size(); ++i) {
+        EXPECT_EQ(metadata[i].config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC) << i;
+        EXPECT_EQ(metadata[i].config.epoch, metadata[0].config.epoch) << i;
+        EXPECT_EQ(metadata[i].config.sync_id, metadata[0].config.sync_id) << i;
+    }
+}
+
 TEST_F(WitnessTest, data_quorum_works_when_witness_is_down) {
     create();
     seed();

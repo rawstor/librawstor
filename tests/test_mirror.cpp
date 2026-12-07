@@ -1235,6 +1235,176 @@ TEST(MirrorResyncTest, member_refusing_its_rejoin_is_excluded_again) {
 // member) while this one has the object open. This writer's next write is
 // refused for its old epoch; it takes the decision over and writes to the
 // members the decision names, instead of excluding the members that refused.
+namespace {
+
+/*
+ * A three-member mirror with one acknowledged write, then a configuration
+ * one epoch newer recorded on the first member alone: a writer that died
+ * after its first accept. With `new_sync_id` the configuration starts a new
+ * sync set, otherwise it keeps the current one, as the start of a resync or
+ * a heal does.
+ */
+RawstorObjectMeta
+seed_partial_decision(Queue& queue, const Members& members, bool new_sync_id) {
+    RawstorObjectSpec spec{
+        .size = 1ull << 20,
+        .width = 3,
+        .chunk_size = 0,
+        .stripe_width = 0,
+        .failure_domain = 0,
+    };
+    EXPECT_EQ(target_create(queue, members.target_all(), spec), 0);
+    RawstorObject* object = nullptr;
+    EXPECT_EQ(target_open(queue, members.target_all(), &object), 0);
+    std::string first = "first";
+    object_write(queue, object, first.data(), first.size(), 0, 0);
+    object_close_clean(queue, object);
+
+    RawstorObjectMeta before{};
+    EXPECT_EQ(target_meta(queue, members.target(0), &before), 0);
+    rawstor::tests::Configuration partial = before.config;
+    ++partial.config.epoch;
+    if (new_sync_id) {
+        memmove(
+            &partial.config.sync_id_history[1], partial.config.sync_id_history,
+            (RAWSTOR_OBJECT_SYNC_ID_HISTORY - 1) * sizeof(uint64_t)
+        );
+        partial.config.sync_id_history[0] = partial.config.sync_id;
+        partial.config.sync_id = 0x5252525252525252ull;
+    }
+    partial.roles = {RAWSTOR_OBJECT_MEMBER_IN_SYNC};
+    EXPECT_EQ(target_set_config(queue, members.target(0), partial), 0);
+    return before;
+}
+
+} // namespace
+
+// The members that missed an undecided configuration of the same sync set
+// hold every acknowledged write: the set opens with all of them, and the
+// next decision records them in-sync without a resync.
+TEST(MirrorQuorumTest, partial_decision_of_the_same_sync_set_keeps_the_set) {
+    Queue queue(16);
+    Members members(3, "00000000-0000-7000-8000-0000000000f1");
+    RawstorObjectMeta before = seed_partial_decision(queue, members, false);
+
+    testing::internal::CaptureStderr();
+    RawstorObject* object = nullptr;
+    int res = target_open(queue, members.target_all(), &object);
+    std::string second = "second";
+    if (res == 0) {
+        object_write(queue, object, second.data(), second.size(), 16, 0);
+        object_close_clean(queue, object);
+    }
+    std::string log = testing::internal::GetCapturedStderr();
+    ASSERT_EQ(res, 0) << log;
+    EXPECT_EQ(log.find("Stale mirror member"), std::string::npos) << log;
+    EXPECT_EQ(log.find("Mirror member degraded"), std::string::npos) << log;
+    EXPECT_EQ(log.find("copying onto member"), std::string::npos) << log;
+
+    RawstorObjectMeta first{};
+    ASSERT_EQ(target_meta(queue, members.target(0), &first), 0);
+    EXPECT_GT(first.config.epoch, before.config.epoch + 1);
+    for (size_t i = 0; i < 3; ++i) {
+        RawstorObjectMeta meta{};
+        ASSERT_EQ(target_meta(queue, members.target(i), &meta), 0);
+        EXPECT_EQ(meta.state, RAWSTOR_OBJECT_SYNC_STATE_CLEAN) << i;
+        EXPECT_EQ(meta.config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC) << i;
+        EXPECT_EQ(meta.config.epoch, first.config.epoch) << i;
+        EXPECT_EQ(meta.config.sync_id, first.config.sync_id) << i;
+        EXPECT_EQ(read_file(members.dat(i)).substr(0, 5), "first") << i;
+        EXPECT_EQ(read_file(members.dat(i)).substr(16, second.size()), second)
+            << i;
+    }
+}
+
+// With a member out of reach the configuration may have been decided with
+// it: the open is refused until the member is back, then the set opens whole.
+TEST(MirrorQuorumTest, partial_decision_of_the_same_sync_set_waits_for_all) {
+    Queue queue(16);
+    Members members(3, "00000000-0000-7000-8000-0000000000f2");
+    seed_partial_decision(queue, members, false);
+    fs::path dir = members.dat(2).parent_path().parent_path().parent_path();
+    fs::path offline = dir.string() + "-offline";
+    fs::rename(dir, offline);
+
+    RawstorObject* object = nullptr;
+    EXPECT_EQ(target_open(queue, members.target_all(), &object), -ENOTCONN);
+
+    fs::rename(offline, dir);
+    ASSERT_EQ(target_open(queue, members.target_all(), &object), 0);
+    std::string second = "second";
+    object_write(queue, object, second.data(), second.size(), 16, 0);
+    object_close_clean(queue, object);
+
+    RawstorObjectMeta first{};
+    ASSERT_EQ(target_meta(queue, members.target(0), &first), 0);
+    for (size_t i = 0; i < 3; ++i) {
+        RawstorObjectMeta meta{};
+        ASSERT_EQ(target_meta(queue, members.target(i), &meta), 0);
+        EXPECT_EQ(meta.config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC) << i;
+        EXPECT_EQ(meta.config.epoch, first.config.epoch) << i;
+        EXPECT_EQ(meta.config.sync_id, first.config.sync_id) << i;
+        EXPECT_EQ(read_file(members.dat(i)).substr(16, second.size()), second)
+            << i;
+    }
+}
+
+// A configuration of the same sync set a majority recorded was decided and
+// may exclude the member that missed it: that one is resynced.
+TEST(
+    MirrorQuorumTest,
+    decided_configuration_of_the_same_sync_set_resyncs_the_rest
+) {
+    Queue queue(16);
+    Members members(3, "00000000-0000-7000-8000-0000000000f4");
+    seed_partial_decision(queue, members, false);
+    RawstorObjectMeta decided{};
+    ASSERT_EQ(target_meta(queue, members.target(0), &decided), 0);
+    rawstor::tests::Configuration majority = decided.config;
+    majority.roles = {RAWSTOR_OBJECT_MEMBER_IN_SYNC};
+    ASSERT_EQ(target_set_config(queue, members.target(1), majority), 0);
+
+    testing::internal::CaptureStderr();
+    RawstorObject* object = nullptr;
+    int res = target_open(queue, members.target_all(), &object);
+    bool synced =
+        res == 0 &&
+        wait_member_config_synced(queue, members.target(0), members.target(2));
+    if (res == 0) {
+        object_close_clean(queue, object);
+    }
+    std::string log = testing::internal::GetCapturedStderr();
+    ASSERT_EQ(res, 0) << log;
+    EXPECT_TRUE(synced) << log;
+    EXPECT_NE(
+        log.find("copying onto member: " + members.target(2)), std::string::npos
+    ) << log;
+}
+
+// A configuration of a new sync set may have been decided by members out of
+// reach, with writes the others missed: they are not trusted then.
+TEST(MirrorQuorumTest, partial_decision_of_a_new_sync_set_excludes_the_others) {
+    Queue queue(16);
+    Members members(3, "00000000-0000-7000-8000-0000000000f3");
+    seed_partial_decision(queue, members, true);
+
+    testing::internal::CaptureStderr();
+    RawstorObject* object = nullptr;
+    int res = target_open(queue, members.target_all(), &object);
+    std::string log = testing::internal::GetCapturedStderr();
+    ASSERT_EQ(res, 0) << log;
+    for (size_t i : {1, 2}) {
+        EXPECT_NE(
+            log.find(
+                "Stale mirror member excluded from the set: " +
+                members.target(i)
+            ),
+            std::string::npos
+        ) << log;
+    }
+    object_close_clean(queue, object);
+}
+
 TEST(MirrorQuorumTest, write_takes_over_another_writers_decision) {
     Queue queue(16);
     Members members(3, "00000000-0000-7000-8000-0000000000d1");
