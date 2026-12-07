@@ -89,6 +89,34 @@ bool member_matches_config(
              member.config.role == RAWSTOR_OBJECT_MEMBER_UNKNOWN));
 }
 
+// A member in-sync under an earlier configuration of the same sync set: it
+// missed the later one, which changed roles but not the set. A member is
+// excluded with a new sync_id before any write is acknowledged without it,
+// so this one holds every acknowledged write. It keeps its own role only
+// while the later configuration is known to be undecided (see
+// undecided_config()): a decided one may exclude it.
+bool member_behind_in_sync(
+    const RawstorObjectMeta& member, const RawstorObjectConfig& config
+) noexcept {
+    return config.sync_id != 0 && member.config.sync_id == config.sync_id &&
+           member.config.epoch < config.epoch &&
+           memcmp(
+               member.config.sync_id_history, config.sync_id_history,
+               sizeof(config.sync_id_history)
+           ) == 0 &&
+           member.config.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+}
+
+// Whether `holders` of `members` recording a configuration show it was never
+// decided: every member answered, and those that accepted it are no
+// majority. A writer can die after its first accept. With a member out of
+// reach the configuration may have been decided with it.
+bool undecided_config(
+    size_t holders, size_t members, bool all_answered
+) noexcept {
+    return all_answered && holders * 2 <= members;
+}
+
 // Matching geometry alone does not authorize a record: when shapes conflict,
 // the same majority must agree on configuration and membership eligibility.
 // Consistent shapes still use the ordinary generation reconciliation rules.
@@ -1701,15 +1729,31 @@ struct Chunk::RegisterTransport {
         result.roles.assign(
             chunk._members.size(), RAWSTOR_OBJECT_MEMBER_UNKNOWN
         );
+        auto holds = [&](size_t i) {
+            const auto& member = chunk._members[i];
+            return accepting[i] && member.reachable &&
+                   member.meta.accepted.counter == accepted.counter &&
+                   member.meta.accepted.proposer == accepted.proposer &&
+                   member_has_config(member.meta, latest.config);
+        };
+        size_t holders = 0;
+        bool all_answered = true;
+        for (size_t i = 0; i < chunk._members.size(); ++i) {
+            holders += holds(i);
+            all_answered &= accepting[i] && chunk._members[i].reachable;
+        }
+        const bool undecided =
+            undecided_config(holders, chunk._members.size(), all_answered);
         bool incomplete = false;
         for (size_t i = 0; i < chunk._members.size(); ++i) {
             const auto& member = chunk._members[i];
-            if (accepting[i] && member.reachable &&
-                member.meta.accepted.counter == accepted.counter &&
-                member.meta.accepted.proposer == accepted.proposer &&
-                member_has_config(member.meta, latest.config) &&
+            if (holds(i) &&
                 member.meta.config.role != RAWSTOR_OBJECT_MEMBER_UNKNOWN) {
                 result.roles[i] = member.meta.config.role;
+            } else if (undecided &&
+                       member_behind_in_sync(member.meta, latest.config)) {
+                result.roles[i] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+                incomplete = true;
             } else {
                 result.roles[i] = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
                 incomplete = true;
@@ -2050,12 +2094,28 @@ void Chunk::_reconcile_sync_set() {
         sync_id = current->sync_id;
         sync_id_history = current->sync_id_history;
     }
+    // A configuration only some members recorded, while every member is
+    // reachable, was never decided: the members behind it stay.
+    bool undecided = false;
+    if (current) {
+        size_t holders = 0;
+        bool all_answered = true;
+        for (const Member& m : _members) {
+            holders += m.reachable && member_has_config(m.meta, *current);
+            all_answered &= m.reachable && !m.recreated;
+        }
+        undecided = undecided_config(holders, _members.size(), all_answered);
+    }
+    auto behind_in_sync = [&](const RawstorObjectMeta& meta) {
+        return undecided && member_behind_in_sync(meta, *current);
+    };
     size_t data_sources = 0;
     for (size_t i = 0; i < _members.size(); ++i) {
         if (state[i] != MemberState::IN_SYNC) {
             continue;
         }
-        if (!current || !member_matches_config(_members[i].meta, *current)) {
+        if (!current || (!member_matches_config(_members[i].meta, *current) &&
+                         !behind_in_sync(_members[i].meta))) {
             state[i] = MemberState::STALE;
         } else {
             data_sources +=
@@ -2070,7 +2130,8 @@ void Chunk::_reconcile_sync_set() {
         if (!member.reachable || member.recreated ||
             (newest != 0 && own.sync_id == 0) ||
             (current && own.sync_id == current->sync_id &&
-             !member_has_config(member.meta, *current))) {
+             !member_has_config(member.meta, *current) &&
+             !behind_in_sync(member.meta))) {
             continue;
         }
         ++reachable;

@@ -1227,7 +1227,7 @@ length), a `HANDSHAKE` with feature bits as the first request of every
 connection, and a `SET_OBJECT` binding with object/chunk/version and open
 flags. I/O offsets are local to the chunk bound by `SET_OBJECT`.
 
-Witness metadata uses the 122-byte Meta record. Each witness persists its
+Witness metadata uses the 128-byte Meta record. Each witness persists its
 own `role`, the common configuration fields, and
 the register ballots. Clients reconstruct membership from member records.
 `SYNC_PREPARE`/`SYNC_ACCEPT` atomically persist the ballots and the
