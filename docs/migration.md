@@ -898,10 +898,12 @@ never written into it. The MDS records a new revision with the same voter
 sets, keeping their names and sizes, in which the copy's address fills one
 placeholder; placeholders of one kind are interchangeable. A register decision
 of that set's majority then installs it, as a health change does: it raises
-the epoch, and the returning copy enters the value as a voter in role
-EXCLUDED. A client holding the placeholder's record meets the new revision on
-its next `-ESTALE`, resolves it and reaches the copy. The copy then rejoins
-like any returning member: `sync_id` ancestry, then resync. The MDS proposes
+the epoch, and the returning copy enters the value as a voter with the role
+the [open's reconciliation](mirroring.md#local-membership-records) gives it:
+in-sync if its `sync_id` and history are current, so that a copy that is the
+only one left can serve, otherwise excluded until a resync from a current
+member. A client holding the placeholder's record meets the new revision on
+its next `-ESTALE`, resolves it and reaches the copy. The MDS proposes
 the decision, as reconstruct does, and publishes the revision once it is
 decided; a decision that fails leaves the placeholder in place and is
 retried.
@@ -1044,7 +1046,9 @@ Each stage is tested at the layer it adds, through existing interfaces:
   Reconstruct with A and a witness while data voter B is away, then lose A:
   when B's OST registers, B is bound back to its placeholder under a new
   revision, never released, and a client holding the placeholder's record
-  gets `-ESTALE`, resolves the new revision and resyncs B.
+  gets `-ESTALE` and resolves the new revision; B is in-sync if no write
+  reached A after reconstruct, otherwise excluded and the chunk waits for a
+  current data copy.
   A returning leaving member is released, a returning copy with no summary
   is kept and reported;
 - stage 2: added-slot placement respects kept failure domains and K=1 locality;
