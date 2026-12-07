@@ -38,10 +38,12 @@ public:
 
     // `mds_id`, if given, is the id of the one MDS this process accepts.
     explicit TlsProcess(
-        const std::string& uri, const std::string& mds_id = ""
+        const std::string& uri, const std::string& mds_id = "",
+        void (*extensions)(X509*) = nullptr
     ) {
         rawtls::testing::IssueOptions options;
         options.uris = {uri};
+        options.extensions = extensions;
         identity = pki.issue("process", options);
         setenv("RAWSTOR_TLS_TRUST_DOMAIN", trust_domain.c_str(), 1);
         setenv("RAWSTOR_TLS_CERT", identity.cert_file.c_str(), 1);
