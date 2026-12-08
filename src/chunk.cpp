@@ -1135,10 +1135,34 @@ void Chunk::_abort_background() noexcept {
 }
 
 rawstd::Task<void> Chunk::_stop_background() {
+    // A resync this Chunk is committing is waited for, retries included
+    // (_abort_background()). Any other background work is abandoned, so
+    // its operations are not retried either: on dead members each would
+    // otherwise hold close() for a whole retry budget (docs/mirroring.md,
+    // F3).
+    bool committing = false;
+    if (_control) {
+        std::lock_guard<std::mutex> lock(_control->mutex());
+        MirrorResync* r = _control->resync_locked();
+        committing = r != nullptr && r->owned_by(this) && r->committing();
+    }
     _abort_background();
 
+    if (!committing) {
+        for (Member& member : _members) {
+            if (member.slot) {
+                member.slot->abandon_retries(true);
+            }
+        }
+    }
     while (_background > 0) {
         co_await _background_barrier.at_least(_background_barrier.value() + 1);
+    }
+    // What close() still does on the members is retried as usual.
+    for (Member& member : _members) {
+        if (member.slot) {
+            member.slot->abandon_retries(false);
+        }
     }
 }
 
@@ -2765,6 +2789,19 @@ rawstd::Task<size_t> Chunk::_fan_out_write_once(
     }
 
     if (!st->any_success) {
+        // Every in-sync member failed it, each after its whole retry
+        // budget (docs/mirroring.md, F3). Nothing was acknowledged, and
+        // they leave the set like any failed member: below the write
+        // quorum the chunk freezes without contacting them again, so
+        // further writes and flushes, close()'s included, fail at once
+        // instead of spending another budget each. A single copy has no
+        // set to leave: its next write tries it again.
+        if (_members.size() > 1) {
+            try {
+                co_await _degrade(std::move(st->failed));
+            } catch (const std::system_error&) {
+            }
+        }
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
 

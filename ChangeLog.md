@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - CLI help and usage errors are reported before TLS initialization.
+- Closing a mirrored object whose members all died returns within one retry budget instead of minutes.
 
 ## [0.3.7] - 2026-11-27
 

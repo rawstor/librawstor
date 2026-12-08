@@ -3420,6 +3420,76 @@ TEST(MirrorOstTest, two_members_freeze_below_majority) {
 }
 
 /*
+ * F3 (docs/mirroring.md): every member fails a write for its whole retry
+ * budget after an earlier write left the object unflushed. The members
+ * leave the set and the chunk freezes without contacting them again, so
+ * close() reports the failed flush without spending another budget on
+ * each: nothing below is scripted after the failed write, and a flush
+ * reaching the wire would wait for a session no one accepts.
+ */
+TEST(MirrorOstTest, close_after_every_member_failed_does_not_retry_them) {
+    Queue queue(16);
+    rawstor::tests::Server server1(8759, 256);
+    rawstor::tests::Server server2(8760, 256);
+    std::string target =
+        "ost://127.0.0.1:8759/00000000-0000-7000-8000-0000000000b4,"
+        "ost://127.0.0.1:8760/00000000-0000-7000-8000-0000000000b4";
+
+    RawstorFrameMetaPayload legacy = {
+        .account_id = {},
+        .size = 1ull << 20,
+        .state = RAWSTOR_OBJECT_SYNC_STATE_CLEAN,
+        .chunk_shift = 0,
+        .width = 1,
+        .member_role = RAWSTOR_MEMBER_DATA,
+
+        .writers = 0,
+        .config =
+            {
+                .epoch = 0,
+                .sync_id = 0,
+                .sync_id_history = {},
+                .resync_owner = 0,
+                .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
+                .reserved = {},
+            },
+        .promised = {},
+        .accepted = {},
+    };
+
+    for (rawstor::tests::Server* server : {&server1, &server2}) {
+        {
+            rawstor::tests::Session s(*server);
+            s.cmd_set_object(RAWSTOR_MAGIC, 0, 0);
+            s.cmd_meta(RAWSTOR_MAGIC, 1, 0, legacy);
+            s.cmd_sync_prepare(RAWSTOR_MAGIC, 2, 0, legacy);
+            s.cmd_sync_accept(RAWSTOR_MAGIC, 4, 0, legacy);
+            s.cmd_write(RAWSTOR_MAGIC, 6, 4);
+            s.cmd_write_request(4);
+            s.cmd_write_response(RAWSTOR_MAGIC, 7, -EIO);
+        }
+        // The write is repeated on replacement sessions for the whole
+        // retry budget, and fails every time.
+        for (int attempt = 2; attempt <= 3; ++attempt) {
+            rawstor::tests::Session s(*server);
+            s.cmd_set_object(RAWSTOR_MAGIC, 0, 0);
+            s.cmd_meta(RAWSTOR_MAGIC, 1, 0, legacy);
+            s.cmd_write_request(4);
+            s.cmd_write_response(RAWSTOR_MAGIC, 2, -EIO);
+        }
+    }
+
+    RawstorObject* object = nullptr;
+    ASSERT_EQ(target_open(queue, target, &object), 0);
+
+    std::string ping = "ping";
+    object_write(queue, object, ping.data(), ping.size(), 0, 0);
+    object_write(queue, object, ping.data(), ping.size(), 8, EIO);
+
+    EXPECT_EQ(object_close(queue, object), -EIO);
+}
+
+/*
  * F3 (docs/mirroring.md): open() succeeds while every member is still
  * reachable, but the first write's dirty barrier fans SET_SYNC_STATE out
  * to an empty set once both have already gone stale -- see
