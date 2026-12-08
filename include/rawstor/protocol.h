@@ -209,6 +209,16 @@ extern "C" {
  * -ENOSYS.
  */
 #define RAWSTOR_CMD_OST_REGISTER 0x4a
+/*
+ * RESOLVE_MEMBERSHIP: one chunk's membership record by its exact revision
+ * (docs/migration.md, "Resolving slots during a change"): rides
+ * RawstorFrameResolveMembership, and its response payload is the chunk's
+ * RawstorFrameObjChunkEntry followed by its RawstorFrameObjChunkSlot records,
+ * as in RESOLVE. -ESTALE for an incarnation other than the MDS's or a
+ * revision it does not hold, -ENOENT for an unknown object or chunk. An OST
+ * answers -ENOSYS.
+ */
+#define RAWSTOR_CMD_RESOLVE_MEMBERSHIP 0x4b
 
 typedef uint16_t RawstorCommandType;
 
@@ -428,13 +438,15 @@ struct RawstorFrameOstRegister {
  * again (`heartbeat_interval`; an OST that has not registered for three of
  * them is unavailable), how long a sample is good for (`info_interval`), and
  * how long after a member was created or removed it takes the next one
- * (`info_refresh_delay`). `reserved` is 0.
+ * (`info_refresh_delay`). `reserved` is 0. `incarnation` is the MDS
+ * database's (docs/migration.md, "Membership and local slot records").
  */
 struct RawstorFrameOstRegisteredPayload {
     uint32_t heartbeat_interval;
     uint32_t info_interval;
     uint32_t info_refresh_delay;
     uint32_t reserved;
+    uint64_t incarnation;
 } RAWSTOR_PACKED;
 
 /* One LIST_VERSIONS response row. */
@@ -742,21 +754,34 @@ struct RawstorFrameObjTransferredPayload {
  * fan-out destroy of its chunks) response payload: the descriptor
  * followed by nchunks chunk entries, each entry followed by its width slots
  * (RawstorFrameObjChunkEntry, then that many RawstorFrameObjChunkSlot
- * records).
+ * records). `incarnation` is the MDS database's: the chunks' membership
+ * revisions are counters of it.
  */
 struct RawstorFrameObjDescriptorPayload {
     uint8_t id[16];
     uint64_t logical_size;
     uint64_t revision;
+    uint64_t incarnation;
     struct RawstorFrameObjPolicy policy;
     uint8_t chunk_shift; /* log2(chunk_size), see OBJ_CREATE's */
     uint32_t nchunks;
 } RAWSTOR_PACKED;
 
-/* The entry width counts all slots, unlike policy.width (DATA only).
+/*
+ * The entry width counts all slots, unlike policy.width (DATA only).
  * New even-width live chunks append a witness at slot_index == policy.width;
- * DATA indices precede it. Version layouts contain DATA members only. */
+ * DATA indices precede it. Version layouts contain DATA members only.
+ *
+ * A live chunk's entry is its published membership record
+ * (docs/migration.md, "Immutable membership records in MDS"): `revision`,
+ * the record's `phase` (enum RawstorObjectMembershipPhase) and the
+ * `plan_seq` of the plan that introduced it, 0 for none. A version's layout
+ * has no membership record: revision 0.
+ */
 struct RawstorFrameObjChunkEntry {
+    uint64_t revision;
+    uint64_t plan_seq;
+    uint8_t phase;
     uint8_t width; /* slots that follow */
 } RAWSTOR_PACKED;
 
@@ -772,6 +797,32 @@ struct RawstorFrameObjChunkSlot {
     uint8_t ost_id[16];
     uint16_t location_len;
     uint8_t slot_index;
+    uint8_t member_role; /* enum RawstorMemberRole */
+    uint8_t flags;       /* RAWSTOR_OBJ_SLOT_* */
+} RAWSTOR_PACKED;
+
+/*
+ * RawstorFrameObjChunkSlot flags: whether the member counts in the record's
+ * voter set (VOTER), and in the previous one during a joint change
+ * (PREV_VOTER). A version's members have neither.
+ */
+#define RAWSTOR_OBJ_SLOT_VOTER (1u << 0)
+#define RAWSTOR_OBJ_SLOT_PREV_VOTER (1u << 1)
+
+/*
+ * RESOLVE_MEMBERSHIP request: the chunk (`id` and the chunk's `offset`) and
+ * the membership record by its incarnation and revision.
+ */
+struct RawstorFrameResolveMembershipPayload {
+    uint8_t id[16];
+    uint64_t offset;
+    uint64_t incarnation;
+    uint64_t revision;
+} RAWSTOR_PACKED;
+
+struct RawstorFrameResolveMembership {
+    struct RawstorFrameHead head;
+    struct RawstorFrameResolveMembershipPayload payload;
 } RAWSTOR_PACKED;
 
 /*
@@ -996,7 +1047,7 @@ RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameListLocationsPayload, 20);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameLocationPage, 16);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameLocationEntry, 2);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameOstRegisterPayload, 64);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameOstRegisteredPayload, 16);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameOstRegisteredPayload, 24);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameIOPayload, 29);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorObjectBallot, 16);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameVoterSet, 24);
@@ -1011,8 +1062,10 @@ RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjCreatePayload, 76);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjOpPayload, 56);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjResizedPayload, 28);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjTransferredPayload, 16);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjDescriptorPayload, 56);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjChunkSlot, 19);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjDescriptorPayload, 64);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjChunkEntry, 18);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjChunkSlot, 21);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameResolveMembershipPayload, 40);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjCommitVersionPayload, 52);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjVersionMemberPayload, 24);
 

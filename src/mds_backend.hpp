@@ -26,6 +26,16 @@ struct WireSlot {
     uint8_t slot_index;
     RawstdUUID ost_id;
     std::string location; /* location URI; empty = unresolved */
+    RawstorMemberRole member_role = RAWSTOR_MEMBER_DATA;
+    bool voter = false;
+    bool prev_voter = false;
+};
+
+/* A chunk's membership record, as RESOLVE names it (revision 0: none). */
+struct WireMembership {
+    uint64_t revision = 0;
+    RawstorObjectMembershipPhase phase = RAWSTOR_OBJECT_PHASE_SETTLED;
+    uint64_t plan_seq = 0;
 };
 
 struct WireLayout {
@@ -34,7 +44,9 @@ struct WireLayout {
     uint64_t chunk_size;
     RawstorFrameObjPolicy policy;
     uint64_t revision;
+    uint64_t incarnation = 0;
     std::vector<std::vector<WireSlot>> chunks;
+    std::vector<WireMembership> memberships;
 };
 
 /*

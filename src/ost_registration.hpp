@@ -44,11 +44,15 @@ struct OstRegistration {
     bool leaving = false;
 };
 
-/* What the MDS asks of the OST in return, in milliseconds. */
+/*
+ * What the MDS asks of the OST in return, in milliseconds, and the
+ * incarnation of its database.
+ */
 struct OstRegistered {
     unsigned int heartbeat_interval = 0;
     unsigned int info_interval = 0;
     unsigned int info_refresh_delay = 0;
+    uint64_t incarnation = 0;
 };
 
 /*

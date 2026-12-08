@@ -39,6 +39,15 @@ constexpr uint64_t SCHEMA_VERSION = 1;
  * (docs/accounts.md); 16 zero bytes for none.
  */
 constexpr const char* SCHEMA =
+    /*
+     * The database's incarnation (docs/migration.md, "Membership and local
+     * slot records"): one row, drawn when the database is created and again
+     * by every reconstruct.
+     */
+    "CREATE TABLE IF NOT EXISTS mds ("
+    " id INTEGER PRIMARY KEY CHECK (id = 0),"
+    " incarnation INTEGER NOT NULL"
+    ");"
     "CREATE TABLE IF NOT EXISTS witnesses ("
     " object_id BLOB NOT NULL, chunk_offset INTEGER NOT NULL,"
     " record BLOB NOT NULL, account_id BLOB NOT NULL,"
@@ -69,15 +78,42 @@ constexpr const char* SCHEMA =
     "  failure_domain INTEGER NOT NULL,"
     "  stripe_width INTEGER NOT NULL,"
     "  placement_seed INTEGER NOT NULL,"
-    "  revision INTEGER NOT NULL"
+    "  revision INTEGER NOT NULL,"
+    "  membership_counter INTEGER NOT NULL DEFAULT 0"
     ");"
+    /*
+     * The immutable membership records of the live chunks (docs/migration.md,
+     * "Immutable membership records in MDS"): their revisions come from the
+     * object's membership_counter, and one per chunk is published. A
+     * record's slots are the rows of `slots` with its revision.
+     */
+    "CREATE TABLE IF NOT EXISTS memberships ("
+    "  object_id BLOB NOT NULL"
+    "    REFERENCES objects(id) ON DELETE CASCADE,"
+    "  offset INTEGER NOT NULL,"
+    "  revision INTEGER NOT NULL,"
+    "  phase INTEGER NOT NULL,"
+    "  plan_seq INTEGER NOT NULL,"
+    "  published INTEGER NOT NULL,"
+    "  PRIMARY KEY (object_id, offset, revision)"
+    ") WITHOUT ROWID;"
+    "CREATE UNIQUE INDEX IF NOT EXISTS memberships_published"
+    " ON memberships(object_id, offset) WHERE published;"
+    /*
+     * The slots of a chunk's membership records, and of a version's layout
+     * (revision 0, no votes). `member_role` is a RawstorMemberRole.
+     */
     "CREATE TABLE IF NOT EXISTS slots ("
     "  object_id BLOB NOT NULL"
     "    REFERENCES objects(id) ON DELETE CASCADE,"
     "  offset INTEGER NOT NULL,"
+    "  revision INTEGER NOT NULL DEFAULT 0,"
     "  slot_index INTEGER NOT NULL,"
     "  ost_id BLOB NOT NULL,"
-    "  PRIMARY KEY (object_id, offset, slot_index)"
+    "  member_role INTEGER NOT NULL DEFAULT 1,"
+    "  voter INTEGER NOT NULL DEFAULT 0,"
+    "  prev_voter INTEGER NOT NULL DEFAULT 0,"
+    "  PRIMARY KEY (object_id, offset, revision, slot_index)"
     ") WITHOUT ROWID;"
     "CREATE INDEX IF NOT EXISTS objects_by_origin ON objects(origin_id, id);"
     "CREATE INDEX IF NOT EXISTS slots_by_ost ON slots(ost_id, object_id);"
@@ -119,33 +155,102 @@ void validate_geometry(uint64_t logical_size, uint64_t chunk_size) {
     }
 }
 
+/*
+ * Records and publishes a settled membership record of the live chunk at
+ * `offset` of `id` whose voters are all of `slots`: the ones at
+ * `data_width` and beyond are witnesses. Its revision is the object's next.
+ */
+void publish_settled(
+    Database& db, const RawstdUUID& id, uint64_t offset,
+    const std::vector<rawstor::mdsserver::PlacementSlot>& slots,
+    unsigned int data_width
+) {
+    uint64_t revision = 0;
+    {
+        auto next = db.prepare(
+            "UPDATE objects SET membership_counter = membership_counter + 1"
+            " WHERE id = ?;"
+        );
+        next->bind_blob(1, id.bytes, sizeof(id.bytes)).step();
+        auto select =
+            db.prepare("SELECT membership_counter FROM objects WHERE id = ?;");
+        select->bind_blob(1, id.bytes, sizeof(id.bytes));
+        if (!select->step()) {
+            RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+        }
+        revision = select->column_int64(0);
+    }
+
+    auto record = db.prepare(
+        "INSERT INTO memberships"
+        " (object_id, offset, revision, phase, plan_seq, published)"
+        " VALUES (?, ?, ?, ?, 0, 1);"
+    );
+    record->bind_blob(1, id.bytes, sizeof(id.bytes))
+        .bind_int64(2, offset)
+        .bind_int64(3, revision)
+        .bind_int64(4, RAWSTOR_OBJECT_PHASE_SETTLED)
+        .step();
+
+    auto insert = db.prepare(
+        "INSERT INTO slots"
+        " (object_id, offset, revision, slot_index, ost_id, member_role,"
+        " voter, prev_voter)"
+        " VALUES (?, ?, ?, ?, ?, ?, 1, 0);"
+    );
+    for (const rawstor::mdsserver::PlacementSlot& slot : slots) {
+        insert->reset();
+        insert->bind_blob(1, id.bytes, sizeof(id.bytes))
+            .bind_int64(2, offset)
+            .bind_int64(3, revision)
+            .bind_int64(4, slot.slot_index)
+            .bind_blob(5, slot.ost_id.bytes, sizeof(slot.ost_id.bytes))
+            .bind_int64(
+                6, slot.slot_index < data_width ? RAWSTOR_MEMBER_DATA
+                                                : RAWSTOR_MEMBER_WITNESS
+            )
+            .step();
+    }
+}
+
 void insert_chunks(
     Database& db, const rawstor::mdsserver::Topology& topology,
     const rawstor::mdsserver::ObjectDescriptor& descriptor,
     uint64_t first_index, uint64_t end_index
 ) {
-    auto insert = db.prepare(
-        "INSERT INTO slots"
-        " (object_id, offset, slot_index, ost_id)"
-        " VALUES (?, ?, ?, ?);"
-    );
-
     for (uint64_t index = first_index; index < end_index; ++index) {
         std::vector<rawstor::mdsserver::PlacementSlot> slots =
             rawstor::mdsserver::place_chunk(
                 topology, descriptor.id, index, descriptor.policy
             );
-        uint64_t offset = index * descriptor.chunk_size;
-        for (const rawstor::mdsserver::PlacementSlot& slot : slots) {
-            insert->reset();
-            insert
-                ->bind_blob(1, descriptor.id.bytes, sizeof(descriptor.id.bytes))
-                .bind_int64(2, offset)
-                .bind_int64(3, slot.slot_index)
-                .bind_blob(4, slot.ost_id.bytes, sizeof(slot.ost_id.bytes))
-                .step();
+        publish_settled(
+            db, descriptor.id, index * descriptor.chunk_size, slots,
+            descriptor.policy.width
+        );
+    }
+}
+
+/* A random nonzero incarnation. */
+uint64_t draw_incarnation() {
+    for (;;) {
+        RawstdUUID random{};
+        if (rawstd_uuid7_init(&random) != 0) {
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        }
+        uint64_t incarnation = 0;
+        memcpy(&incarnation, random.bytes + 8, sizeof(incarnation));
+        if (incarnation != 0) {
+            return incarnation;
         }
     }
+}
+
+void store_incarnation(Database& db, uint64_t incarnation) {
+    auto store = db.prepare(
+        "INSERT INTO mds (id, incarnation) VALUES (0, ?)"
+        " ON CONFLICT(id) DO UPDATE SET incarnation = excluded.incarnation;"
+    );
+    store->bind_int64(1, incarnation).step();
 }
 
 /*
@@ -282,11 +387,25 @@ encode_layout(const rawstor::mdsserver::ObjectLayout& layout) {
         .put(d.policy.stripe_width)
         .put(d.policy.seed)
         .put(d.revision)
+        .put(layout.incarnation)
         .put(static_cast<uint64_t>(layout.chunks.size()));
-    for (const auto& slots : layout.chunks) {
-        w.put(static_cast<uint64_t>(slots.size()));
-        for (const rawstor::mdsserver::PlacementSlot& slot : slots) {
-            w.put(slot.slot_index).put(slot.ost_id);
+    for (size_t i = 0; i < layout.chunks.size(); ++i) {
+        const auto& slots = layout.chunks[i];
+        const rawstor::mdsserver::ChunkMembership& m = layout.memberships[i];
+        w.put(m.revision)
+            .put(static_cast<uint64_t>(m.phase))
+            .put(m.plan_seq)
+            .put(static_cast<uint64_t>(slots.size()));
+        for (size_t j = 0; j < slots.size(); ++j) {
+            w.put(slots[j].slot_index).put(slots[j].ost_id);
+            const rawstor::mdsserver::MembershipSlot s =
+                j < m.slots.size() ? m.slots[j]
+                                   : rawstor::mdsserver::MembershipSlot{
+                                         RAWSTOR_MEMBER_DATA, false, false
+                                     };
+            w.put(static_cast<uint64_t>(s.member_role))
+                .put(static_cast<uint64_t>(s.voter))
+                .put(static_cast<uint64_t>(s.prev_voter));
         }
     }
     return w.data();
@@ -306,12 +425,24 @@ decode_layout(const std::vector<unsigned char>& data) {
     d.policy.stripe_width = r.get<uint64_t>();
     d.policy.seed = r.get<uint64_t>();
     d.revision = r.get<uint64_t>();
+    layout.incarnation = r.get<uint64_t>();
     layout.chunks.resize(r.get<uint64_t>());
-    for (auto& slots : layout.chunks) {
+    layout.memberships.resize(layout.chunks.size());
+    for (size_t i = 0; i < layout.chunks.size(); ++i) {
+        auto& slots = layout.chunks[i];
+        rawstor::mdsserver::ChunkMembership& m = layout.memberships[i];
+        m.revision = r.get<uint64_t>();
+        m.phase = static_cast<RawstorObjectMembershipPhase>(r.get<uint64_t>());
+        m.plan_seq = r.get<uint64_t>();
         slots.resize(r.get<uint64_t>());
-        for (rawstor::mdsserver::PlacementSlot& slot : slots) {
-            slot.slot_index = r.get<uint8_t>();
-            slot.ost_id = r.get<RawstdUUID>();
+        m.slots.resize(slots.size());
+        for (size_t j = 0; j < slots.size(); ++j) {
+            slots[j].slot_index = r.get<uint8_t>();
+            slots[j].ost_id = r.get<RawstdUUID>();
+            m.slots[j].member_role =
+                static_cast<RawstorMemberRole>(r.get<uint64_t>());
+            m.slots[j].voter = r.get<uint64_t>() != 0;
+            m.slots[j].prev_voter = r.get<uint64_t>() != 0;
         }
     }
     return layout;
@@ -348,7 +479,7 @@ rawstor::mdsserver::TopologyOST read_ost(Statement& row) {
 std::unique_ptr<Statement>
 select_members_on(Database& db, const RawstdUUID& ost) {
     auto select = db.prepare(
-        "SELECT s.object_id, s.offset FROM slots s"
+        "SELECT DISTINCT s.object_id, s.offset FROM slots s"
         " JOIN objects o ON o.id = s.object_id"
         " WHERE s.ost_id = ? AND o.origin_id IS NULL;"
     );
@@ -422,11 +553,25 @@ ObjectStore::ObjectStore(const std::string& uri, const Opts& opts) :
     if (version == 0) {
         _db->exec(SCHEMA);
         _db->set_schema_version(SCHEMA_VERSION);
+        store_incarnation(*_db, draw_incarnation());
     } else if (version != SCHEMA_VERSION) {
         rawstd_error("MDS store has an unsupported layout\n");
         RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
     }
+    {
+        auto select = _db->prepare("SELECT incarnation FROM mds WHERE id = 0;");
+        if (!select->step()) {
+            rawstd_error("MDS store has no incarnation\n");
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        }
+        _incarnation = select->column_int64(0);
+    }
     tx.commit();
+}
+
+uint64_t ObjectStore::incarnation() {
+    std::lock_guard<std::recursive_mutex> lock(_mutex);
+    return _incarnation;
 }
 
 ObjectStore::~ObjectStore() = default;
@@ -646,6 +791,7 @@ ObjectStore::Access ObjectStore::authorize(
         switch (command) {
         case RAWSTOR_CMD_SET_OBJECT:
         case RAWSTOR_CMD_RESOLVE:
+        case RAWSTOR_CMD_RESOLVE_MEMBERSHIP:
         case RAWSTOR_CMD_LIST:
         case RAWSTOR_CMD_LIST_VERSIONS:
         case RAWSTOR_CMD_OBJ_CREATE:
@@ -693,6 +839,7 @@ ObjectStore::Access ObjectStore::authorize(
     if (rawstd_uuid_is_nil(&object)) {
         switch (command) {
         case RAWSTOR_CMD_RESOLVE:
+        case RAWSTOR_CMD_RESOLVE_MEMBERSHIP:
         case RAWSTOR_CMD_LIST_VERSIONS:
         case RAWSTOR_CMD_OBJ_RESIZE:
         case RAWSTOR_CMD_OBJ_REMOVE:
@@ -735,6 +882,7 @@ ObjectStore::Access ObjectStore::authorize(
         required = RAWSTOR_PERM_READ;
         break;
     case RAWSTOR_CMD_RESOLVE:
+    case RAWSTOR_CMD_RESOLVE_MEMBERSHIP:
         break;
     case RAWSTOR_CMD_LIST_VERSIONS:
         required = RAWSTOR_PERM_READ;
@@ -1458,12 +1606,24 @@ ObjectStore::_open_layout(const RawstdUUID& id, const RawstdUUID& version_id) {
 
     uint64_t chunk_size = ret.descriptor.chunk_size;
     uint64_t nchunks = nchunks_of(ret.descriptor.logical_size, chunk_size);
+    ret.incarnation = _incarnation;
     ret.chunks.resize(nchunks);
+    ret.memberships.resize(nchunks);
 
+    // A live chunk's slots are those of its published membership record; a
+    // version's layout has no record (revision 0).
     auto select = _db->prepare(
-        "SELECT offset, slot_index, ost_id FROM slots"
-        " WHERE object_id = ?"
-        " ORDER BY offset, slot_index;"
+        live ? "SELECT s.offset, s.slot_index, s.ost_id, s.member_role,"
+               " s.voter, s.prev_voter, m.revision, m.phase, m.plan_seq"
+               " FROM slots s JOIN memberships m"
+               " ON m.object_id = s.object_id AND m.offset = s.offset"
+               " AND m.revision = s.revision"
+               " WHERE s.object_id = ? AND m.published"
+               " ORDER BY s.offset, s.slot_index;"
+             : "SELECT offset, slot_index, ost_id, member_role, voter,"
+               " prev_voter, 0, 0, 0 FROM slots"
+               " WHERE object_id = ? AND revision = 0"
+               " ORDER BY offset, slot_index;"
     );
     select->bind_blob(1, row_id.bytes, sizeof(row_id.bytes));
 
@@ -1478,6 +1638,18 @@ ObjectStore::_open_layout(const RawstdUUID& id, const RawstdUUID& version_id) {
         slot.slot_index = static_cast<uint8_t>(select->column_int64(1));
         select->column_uuid(2, &slot.ost_id);
         ret.chunks[index].push_back(slot);
+        ChunkMembership& membership = ret.memberships[index];
+        membership.slots.push_back(
+            MembershipSlot{
+                static_cast<RawstorMemberRole>(select->column_int64(3)),
+                select->column_int64(4) != 0,
+                select->column_int64(5) != 0,
+            }
+        );
+        membership.revision = select->column_int64(6);
+        membership.phase =
+            static_cast<RawstorObjectMembershipPhase>(select->column_int64(7));
+        membership.plan_seq = select->column_int64(8);
     }
 
     /*
@@ -1501,6 +1673,64 @@ ObjectStore::_open_layout(const RawstdUUID& id, const RawstdUUID& version_id) {
         }
     }
 
+    return ret;
+}
+
+MembershipRecord ObjectStore::membership(
+    const RawstdUUID& id, uint64_t offset, uint64_t incarnation,
+    uint64_t revision
+) {
+    std::lock_guard<std::recursive_mutex> lock(_mutex);
+    Transaction tx(*_db, db::TransactionMode::read);
+    ObjectDescriptor descriptor = _descriptor(id);
+    if (offset % descriptor.chunk_size != 0 ||
+        offset >= descriptor.logical_size) {
+        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+    }
+    if (incarnation != _incarnation) {
+        RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+    }
+
+    MembershipRecord ret{};
+    {
+        auto record = _db->prepare(
+            "SELECT phase, plan_seq FROM memberships"
+            " WHERE object_id = ? AND offset = ? AND revision = ?;"
+        );
+        record->bind_blob(1, id.bytes, sizeof(id.bytes))
+            .bind_int64(2, offset)
+            .bind_int64(3, revision);
+        if (!record->step()) {
+            RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+        }
+        ret.membership.revision = revision;
+        ret.membership.phase =
+            static_cast<RawstorObjectMembershipPhase>(record->column_int64(0));
+        ret.membership.plan_seq = record->column_int64(1);
+    }
+
+    auto select = _db->prepare(
+        "SELECT slot_index, ost_id, member_role, voter, prev_voter FROM slots"
+        " WHERE object_id = ? AND offset = ? AND revision = ?"
+        " ORDER BY slot_index;"
+    );
+    select->bind_blob(1, id.bytes, sizeof(id.bytes))
+        .bind_int64(2, offset)
+        .bind_int64(3, revision);
+    while (select->step()) {
+        PlacementSlot slot{};
+        slot.slot_index = static_cast<uint8_t>(select->column_int64(0));
+        select->column_uuid(1, &slot.ost_id);
+        ret.slots.push_back(slot);
+        ret.membership.slots.push_back(
+            MembershipSlot{
+                static_cast<RawstorMemberRole>(select->column_int64(2)),
+                select->column_int64(3) != 0,
+                select->column_int64(4) != 0,
+            }
+        );
+    }
+    tx.commit();
     return ret;
 }
 
@@ -1649,6 +1879,10 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
         "DELETE FROM objects WHERE origin_id IS NOT NULL;"
         "DELETE FROM objects;"
     );
+    // The records of the database it replaces are gone: its membership
+    // revisions are not this one's.
+    uint64_t incarnation = draw_incarnation();
+    store_incarnation(*_db, incarnation);
 
     for (const auto& [key, o] : objects) {
         RawstdUUID id;
@@ -1696,29 +1930,21 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
                 .step();
         }
 
-        {
-            auto insert = _db->prepare(
-                "INSERT INTO slots"
-                " (object_id, offset, slot_index, ost_id)"
-                " VALUES (?, ?, ?, ?);"
-            );
-            for (const auto& [offset, chunk] : o.chunks) {
-                for (size_t slot = 0; slot < chunk.ost_ids.size(); ++slot) {
-                    insert->reset();
-                    insert->bind_blob(1, id.bytes, sizeof(id.bytes))
-                        .bind_int64(2, offset)
-                        .bind_int64(3, slot)
-                        .bind_blob(
-                            4, chunk.ost_ids[slot].bytes,
-                            sizeof(chunk.ost_ids[slot].bytes)
-                        )
-                        .step();
-                }
+        // Every data copy found votes in a settled record.
+        for (const auto& [offset, chunk] : o.chunks) {
+            std::vector<PlacementSlot> slots(chunk.ost_ids.size());
+            for (size_t slot = 0; slot < chunk.ost_ids.size(); ++slot) {
+                slots[slot].slot_index = static_cast<uint8_t>(slot);
+                slots[slot].ost_id = chunk.ost_ids[slot];
             }
+            publish_settled(
+                *_db, id, offset, slots, static_cast<unsigned int>(slots.size())
+            );
         }
     }
 
     tx.commit();
+    _incarnation = incarnation;
     _digests.clear();
 
     rawstd_info(

@@ -75,6 +75,52 @@ std::string ost_location(const Topology& topology, const RawstdUUID& ost_id) {
     return std::string(); // no longer in the topology -- unreachable
 }
 
+// Appends one chunk's RawstorFrameObjChunkEntry and its
+// RawstorFrameObjChunkSlot records, each followed by its location, to `data`.
+void encode_chunk(
+    const Topology& topology, const std::vector<PlacementSlot>& slots,
+    const rawstor::mdsserver::ChunkMembership& membership,
+    std::vector<unsigned char>& data
+) {
+    RawstorFrameObjChunkEntry entry{
+        .revision = membership.revision,
+        .plan_seq = membership.plan_seq,
+        .phase = static_cast<uint8_t>(membership.phase),
+        .width = static_cast<uint8_t>(slots.size()),
+    };
+    size_t off = data.size();
+    data.resize(off + sizeof(entry));
+    memcpy(data.data() + off, &entry, sizeof(entry));
+
+    for (size_t i = 0; i < slots.size(); ++i) {
+        const PlacementSlot& slot = slots[i];
+        std::string location = ost_location(topology, slot.ost_id);
+        if (location.size() > UINT16_MAX) {
+            RAWSTD_THROW_SYSTEM_ERROR(ENAMETOOLONG);
+        }
+
+        RawstorFrameObjChunkSlot wire_slot{};
+        wire_slot.slot_index = slot.slot_index;
+        memcpy(wire_slot.ost_id, slot.ost_id.bytes, sizeof(wire_slot.ost_id));
+        wire_slot.location_len = static_cast<uint16_t>(location.size());
+        wire_slot.member_role = RAWSTOR_MEMBER_DATA;
+        if (i < membership.slots.size()) {
+            const rawstor::mdsserver::MembershipSlot& m = membership.slots[i];
+            wire_slot.member_role = static_cast<uint8_t>(m.member_role);
+            wire_slot.flags = (m.voter ? RAWSTOR_OBJ_SLOT_VOTER : 0) |
+                              (m.prev_voter ? RAWSTOR_OBJ_SLOT_PREV_VOTER : 0);
+        }
+
+        off = data.size();
+        data.resize(off + sizeof(wire_slot) + location.size());
+        memcpy(data.data() + off, &wire_slot, sizeof(wire_slot));
+        memcpy(
+            data.data() + off + sizeof(wire_slot), location.data(),
+            location.size()
+        );
+    }
+}
+
 // Serializes an ObjectLayout into an RESOLVE response payload: descriptor,
 // then one RawstorFrameObjChunkEntry + its width RawstorFrameObjChunkSlot
 // records per chunk (docs/mds.md, "Wire protocol").
@@ -84,6 +130,7 @@ encode_object_layout(const Topology& topology, const ObjectLayout& layout) {
     memcpy(descriptor.id, layout.descriptor.id.bytes, sizeof(descriptor.id));
     descriptor.logical_size = layout.descriptor.logical_size;
     descriptor.revision = layout.descriptor.revision;
+    descriptor.incarnation = layout.incarnation;
     descriptor.policy = RawstorFrameObjPolicy{
         .stripe_width = layout.descriptor.policy.stripe_width,
         .placement_seed = layout.descriptor.policy.seed,
@@ -101,35 +148,14 @@ encode_object_layout(const Topology& topology, const ObjectLayout& layout) {
     std::vector<unsigned char> data(sizeof(descriptor));
     memcpy(data.data(), &descriptor, sizeof(descriptor));
 
-    for (const std::vector<PlacementSlot>& slots : layout.chunks) {
-        RawstorFrameObjChunkEntry entry{
-            .width = static_cast<uint8_t>(slots.size()),
-        };
-        size_t off = data.size();
-        data.resize(off + sizeof(entry));
-        memcpy(data.data() + off, &entry, sizeof(entry));
-
-        for (const PlacementSlot& slot : slots) {
-            std::string location = ost_location(topology, slot.ost_id);
-            if (location.size() > UINT16_MAX) {
-                RAWSTD_THROW_SYSTEM_ERROR(ENAMETOOLONG);
-            }
-
-            RawstorFrameObjChunkSlot wire_slot{};
-            wire_slot.slot_index = slot.slot_index;
-            memcpy(
-                wire_slot.ost_id, slot.ost_id.bytes, sizeof(wire_slot.ost_id)
-            );
-            wire_slot.location_len = static_cast<uint16_t>(location.size());
-
-            off = data.size();
-            data.resize(off + sizeof(wire_slot) + location.size());
-            memcpy(data.data() + off, &wire_slot, sizeof(wire_slot));
-            memcpy(
-                data.data() + off + sizeof(wire_slot), location.data(),
-                location.size()
-            );
-        }
+    for (size_t i = 0; i < layout.chunks.size(); ++i) {
+        encode_chunk(
+            topology, layout.chunks[i],
+            i < layout.memberships.size()
+                ? layout.memberships[i]
+                : rawstor::mdsserver::ChunkMembership{},
+            data
+        );
     }
 
     return data;
@@ -345,6 +371,7 @@ rawstd::Task<void> Client::_dispatch(
             out.heartbeat_interval = opts.heartbeat_interval;
             out.info_interval = opts.info_interval;
             out.info_refresh_delay = opts.info_refresh_delay;
+            out.incarnation = store.incarnation();
             res = sizeof(out);
         } catch (const std::system_error& e) {
             res = -e.code().value();
@@ -547,6 +574,34 @@ rawstd::Task<void> Client::_dispatch(
         } else {
             co_await client->_send_response(
                 head.cmd, head.cid, sizeof(out), &out, sizeof(out)
+            );
+        }
+        break;
+    }
+    case RAWSTOR_CMD_RESOLVE_MEMBERSHIP: {
+        RawstorFrameResolveMembershipPayload payload;
+        co_await recv_all(stream, &payload, sizeof(payload));
+        int32_t res = 0;
+        std::vector<unsigned char> data;
+        try {
+            RawstdUUID id = uuid_of(payload.id);
+            auto access =
+                store.authorize(client->_transport->peer(), head.cmd, id, {});
+            rawstor::mdsserver::MembershipRecord record = store.membership(
+                id, payload.offset, payload.incarnation, payload.revision
+            );
+            encode_chunk(
+                *store.topology(), record.slots, record.membership, data
+            );
+        } catch (const std::system_error& e) {
+            res = -e.code().value();
+        }
+        if (res < 0) {
+            co_await client->_send_response(head.cmd, head.cid, res);
+        } else {
+            co_await client->_send_response(
+                head.cmd, head.cid, static_cast<int32_t>(data.size()),
+                data.data(), data.size()
             );
         }
         break;

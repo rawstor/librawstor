@@ -32,6 +32,7 @@ std::chrono::milliseconds version_freeze_lease(size_t chunks) {
 }
 
 using rawstor::mds::WireLayout;
+using rawstor::mds::WireMembership;
 using rawstor::mds::WireSlot;
 namespace mds = rawstor::mds;
 
@@ -75,6 +76,7 @@ WireLayout decode_object_layout(const std::vector<unsigned char>& data) {
     layout.chunk_size = 1ull << descriptor.chunk_shift;
     layout.policy = descriptor.policy;
     layout.revision = descriptor.revision;
+    layout.incarnation = descriptor.incarnation;
     // Every chunk entry takes at least sizeof(RawstorFrameObjChunkEntry)
     // bytes, so a count the remaining payload can't hold is malformed --
     // rejected before it sizes an allocation.
@@ -83,12 +85,21 @@ WireLayout decode_object_layout(const std::vector<unsigned char>& data) {
         RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
     }
     layout.chunks.resize(descriptor.nchunks);
+    layout.memberships.resize(descriptor.nchunks);
 
     for (uint32_t i = 0; i < descriptor.nchunks; ++i) {
         RawstorFrameObjChunkEntry entry;
         take(&entry, sizeof(entry));
-        // entry.width is all an entry carries: a chunk is always opened at
-        // the object's own version, so there is no per-chunk version_id.
+        // A chunk is always opened at the object's own version, so there is
+        // no per-chunk version_id.
+        if (entry.phase > RAWSTOR_OBJECT_PHASE_JOINT) {
+            RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+        }
+        layout.memberships[i] = WireMembership{
+            .revision = entry.revision,
+            .phase = static_cast<RawstorObjectMembershipPhase>(entry.phase),
+            .plan_seq = entry.plan_seq,
+        };
 
         std::vector<WireSlot>& slots = layout.chunks[i];
         slots.resize(entry.width);
@@ -98,6 +109,14 @@ WireLayout decode_object_layout(const std::vector<unsigned char>& data) {
 
             slots[s].slot_index = wire_slot.slot_index;
             slots[s].ost_id = uuid_from_bytes(wire_slot.ost_id);
+            if (wire_slot.member_role != RAWSTOR_MEMBER_DATA &&
+                wire_slot.member_role != RAWSTOR_MEMBER_WITNESS) {
+                RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+            }
+            slots[s].member_role =
+                static_cast<RawstorMemberRole>(wire_slot.member_role);
+            slots[s].voter = wire_slot.flags & RAWSTOR_OBJ_SLOT_VOTER;
+            slots[s].prev_voter = wire_slot.flags & RAWSTOR_OBJ_SLOT_PREV_VOTER;
             slots[s].location.resize(wire_slot.location_len);
             take(slots[s].location.data(), wire_slot.location_len);
             // The MDS names the OST at this address: a TLS connection to it
@@ -256,6 +275,79 @@ RawstorObjectSpec object_spec(const WireLayout& layout) {
 // chunk groups itself, by each URI's own offset path segment, so nothing
 // here needs to mark where one chunk's own group ends and the next
 // begins.
+/*
+ * The membership the register of each chunk in [first, end) of `layout` is
+ * created with (docs/migration.md, "Membership and local slot records"): the
+ * reference to its published record and the summary of its voter set, which
+ * that record names by its own incarnation and revision, with each member's
+ * own bit. A new chunk's record is settled; any other is EPROTO.
+ */
+std::vector<std::vector<RawstorObjectConfig>>
+chunk_memberships(const WireLayout& layout, uint64_t first, uint64_t end) {
+    std::vector<std::vector<RawstorObjectConfig>> ret;
+    for (uint64_t i = first; i < end; ++i) {
+        const WireMembership& m = layout.memberships[i];
+        const std::vector<WireSlot>& slots = layout.chunks[i];
+        if (layout.incarnation == 0 || m.revision == 0 ||
+            m.phase != RAWSTOR_OBJECT_PHASE_SETTLED) {
+            RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+        }
+        RawstorObjectVoterSet voters{
+            .incarnation = layout.incarnation,
+            .revision = m.revision,
+            .data = 0,
+            .witnesses = 0,
+            .member = 0,
+        };
+        for (const WireSlot& slot : slots) {
+            if (!slot.voter) {
+                continue;
+            }
+            uint8_t& count = slot.member_role == RAWSTOR_MEMBER_WITNESS
+                                 ? voters.witnesses
+                                 : voters.data;
+            if (count == UINT8_MAX) {
+                RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+            }
+            ++count;
+        }
+        std::vector<RawstorObjectConfig> members(slots.size());
+        for (size_t j = 0; j < slots.size(); ++j) {
+            RawstorObjectConfig& c = members[j];
+            c.incarnation = layout.incarnation;
+            c.revision = m.revision;
+            c.phase = m.phase;
+            c.plan_seq = m.plan_seq;
+            c.source = voters;
+            c.source.member = slots[j].voter ? 1 : 0;
+            if (!rawstor_object_membership_valid(&c)) {
+                RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+            }
+        }
+        ret.push_back(std::move(members));
+    }
+    return ret;
+}
+
+/*
+ * The generation the registers of the chunks a resize adds start with: the
+ * same for every retry of that resize, so a repeated first value is the same
+ * value. A resize without an idempotency key is not retried; its generation
+ * is fresh.
+ */
+uint64_t resize_generation(const RawstdUUID& idempotency_key) {
+    RawstdUUID source = idempotency_key;
+    uint64_t generation = 0;
+    while (generation == 0) {
+        if (rawstd_uuid_is_nil(&source) && rawstd_uuid7_init(&source) != 0) {
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        }
+        memcpy(&generation, source.bytes + 8, sizeof(generation));
+        source = RawstdUUID{};
+    }
+    return generation;
+}
+
 std::vector<rawstd::URI>
 build_target_uris(const WireLayout& layout, const RawstdUUID& version_id) {
     std::vector<rawstd::URI> uris;
@@ -619,6 +711,7 @@ Backend::register_ost(const OstRegistration& registration) {
         .heartbeat_interval = registered.heartbeat_interval,
         .info_interval = registered.info_interval,
         .info_refresh_delay = registered.info_refresh_delay,
+        .incarnation = registered.incarnation,
     };
 }
 
@@ -659,7 +752,10 @@ rawstd::Task<void> Backend::create(
         // to create before a later one's own failure -- only the object
         // layout registration itself is left for this call to roll back.
         co_await Target(build_target_uris(layout, RawstdUUID{}))
-            .create(_queue, object_spec(layout), owner);
+            .create(
+                _queue, object_spec(layout), owner,
+                chunk_memberships(layout, 0, layout.chunks.size())
+            );
     } catch (...) {
         error = std::current_exception();
     }
@@ -807,6 +903,23 @@ rawstd::Task<void> Backend::resize(
                 std::rethrow_exception(error);
             }
         }
+    }
+
+    // The new chunks' registers start at their membership records. A retry
+    // of this resize writes the same first value (the generation comes from
+    // its idempotency key), and a register a writer has meanwhile started is
+    // left to it.
+    if (resized.old_nchunks < after.chunks.size()) {
+        std::vector<rawstd::URI> uris;
+        for (uint64_t i = resized.old_nchunks; i < after.chunks.size(); ++i) {
+            std::vector<rawstd::URI> chunk = chunk_targets(after, i);
+            uris.insert(uris.end(), chunk.begin(), chunk.end());
+        }
+        co_await Target(uris).initialize(
+            _queue,
+            chunk_memberships(after, resized.old_nchunks, after.chunks.size()),
+            resize_generation(idempotency_key)
+        );
     }
 
     // A transfer meanwhile writes the members of the chunks it finds in the

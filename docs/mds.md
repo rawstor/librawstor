@@ -11,6 +11,7 @@ numbers its stages separately.
 | `rawstor-mds` server, `-w/--workers` threads | 1 | ✅ | `mds/src/main.cpp`, `mds/src/server.cpp` |
 | SQLite store (WAL, `synchronous=FULL`) | 1 | ✅ | `mds/src/store.cpp`, `mds/src/sqlite_database.cpp` |
 | `OBJ_CREATE` / `RESOLVE` / `OBJ_RESIZE` / `OBJ_REMOVE` | 1 | ✅ | `mds/src/client.cpp`, `src/mds_backend.cpp` |
+| Immutable membership records per chunk, the database's `incarnation`, `RESOLVE_MEMBERSHIP` | 1 | ✅ | `mds/src/store.cpp`, `mds/src/client.cpp`; [Migration](migration.md#immutable-membership-records-in-mds) |
 | Explicit chunk layout, client-side routing by chunk | 1 | ✅ | `src/mds_backend.cpp`, `src/object.cpp` |
 | Weighted HRW placement, `failure_domain`, `stripe_width` | 1 | ✅ | `mds/src/placement.cpp` |
 | Unsatisfiable topology hard-fails | 1 | ✅ | `mds/src/placement.cpp` |
@@ -488,7 +489,8 @@ reserved ranges per role:
 0x00, 0x07  session:     SET_OBJECT, HANDSHAKE         // every role
 0x01..  data:            READ, WRITE, DISCARD, ALLOCATE, RELEASE, FLUSH
 0x40..  object (MDS):    OBJ_CREATE, RESOLVE, OBJ_RESIZE, OBJ_REMOVE,
-                         OBJ_COMMIT_VERSION, OBJ_REMOVE_VERSION
+                         OBJ_COMMIT_VERSION, OBJ_REMOVE_VERSION,
+                         OBJ_TRANSFER, OST_REGISTER, RESOLVE_MEMBERSHIP
 ```
 
 - `HANDSHAKE` is the mandatory first request on **every** connection: the
@@ -521,9 +523,10 @@ Example `CMD_RESOLVE`:
 ```
 req  body: { id[16], version_id[16] }                      // nil = live
 resp: { res, len, hash }; body:
-      { descriptor{...}, nchunks u32,
-        entry[nchunks] { width u8,
-                         (slot_index u8, ost_id[16], location_len u16,
+      { descriptor{..., incarnation u64, ...}, nchunks u32,
+        entry[nchunks] { revision u64, plan_seq u64, phase u8, width u8,
+                         (ost_id[16], location_len u16, slot_index u8,
+                          member_role u8, flags u8,
                           location[location_len]) * width } }
 ```
 

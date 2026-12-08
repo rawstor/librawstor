@@ -304,22 +304,47 @@ rawstd::Task<void> create_one(
     }
 }
 
+/*
+ * Records the first value of a chunk's register on its `members`: epoch 1,
+ * one generation `sync_id` (a fresh one if 0) and, from `membership` (one
+ * entry per member, when given), each member's membership reference and
+ * summary. With `taken_ok`, a member whose register another proposer has
+ * already started is left as it is; otherwise its refusal is EIO.
+ */
 rawstd::Task<void> initialize_members(
-    rawio::Queue& queue, const std::vector<rawstd::URI>& members
+    rawio::Queue& queue, const std::vector<rawstd::URI>& members,
+    const std::vector<RawstorObjectConfig>* membership = nullptr,
+    uint64_t sync_id = 0, bool taken_ok = false
 ) {
-    RawstdUUID generation{};
-    if (rawstd_uuid7_init(&generation) != 0) {
-        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    if (membership && membership->size() != members.size()) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
     const RawstorObjectBallot initial_ballot{1, 1};
     RawstorObjectConfig config{};
     config.epoch = 1;
-    memcpy(&config.sync_id, generation.bytes + 8, sizeof(config.sync_id));
+    config.sync_id = sync_id;
+    if (config.sync_id == 0) {
+        RawstdUUID generation{};
+        if (rawstd_uuid7_init(&generation) != 0) {
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        }
+        memcpy(&config.sync_id, generation.bytes + 8, sizeof(config.sync_id));
+    }
     config.role = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
     // Persist one CLEAN generation on all members. A witness is last in
     // the location list and becomes a voter only after the data members.
     // A failure is rolled back with the creation.
     for (size_t i = 0; i < members.size(); ++i) {
+        if (membership) {
+            const RawstorObjectConfig& m = (*membership)[i];
+            config.incarnation = m.incarnation;
+            config.revision = m.revision;
+            config.phase = m.phase;
+            config.plan_seq = m.plan_seq;
+            config.plan_gen = m.plan_gen;
+            config.source = m.source;
+            config.target = m.target;
+        }
         auto slot =
             co_await rawstor::Slot::create(queue, strip_path(members[i]));
         std::exception_ptr error;
@@ -331,7 +356,9 @@ rawstd::Task<void> initialize_members(
                     uuid_from_target(members[i]), extract_offset(members[i]),
                     static_cast<uint8_t>(i), initial_ballot,
                     RawstorObjectBallot{}, config, meta
-                )) {
+                ) &&
+                !(taken_ok &&
+                  (meta.config.epoch != 0 || meta.promised.counter != 0))) {
                 RAWSTD_THROW_SYSTEM_ERROR(EIO);
             }
         } catch (...) {
@@ -1381,6 +1408,13 @@ Target::create(rawio::Queue& queue, const RawstorObjectSpec& sp) const {
 rawstd::Task<void> Target::create(
     rawio::Queue& queue, const RawstorObjectSpec& sp, const RawstdUUID& owner
 ) const {
+    co_await create(queue, sp, owner, {});
+}
+
+rawstd::Task<void> Target::create(
+    rawio::Queue& queue, const RawstorObjectSpec& sp, const RawstdUUID& owner,
+    const std::vector<std::vector<RawstorObjectConfig>>& memberships
+) const {
     if (is_logical_chunk(_uris)) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
@@ -1393,6 +1427,9 @@ rawstd::Task<void> Target::create(
     }
 
     std::vector<std::vector<rawstd::URI>> chunks = chunk_uris_by_offset(_uris);
+    if (!memberships.empty() && memberships.size() != chunks.size()) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
 
     // No implicit width, ever: the caller must always state it, checked
     // before any I/O at all. It is the object's redundancy policy,
@@ -1467,7 +1504,8 @@ rawstd::Task<void> Target::create(
     std::vector<rawstd::URI> created;
     std::exception_ptr eptr;
 
-    for (const std::vector<rawstd::URI>& uris : chunks) {
+    for (size_t chunk = 0; chunk < chunks.size(); ++chunk) {
+        const std::vector<rawstd::URI>& uris = chunks[chunk];
         // A single chunk (the ordinary case, including a single mds://
         // URI -- sp.chunk_size there is just the volume's own future
         // chunking policy, not a statement that *this* call's own size
@@ -1542,7 +1580,10 @@ rawstd::Task<void> Target::create(
                 // An mds:// target names a logical object: the chunks the
                 // MDS creates on its locations record their own register.
                 if (!is_opaque(uris)) {
-                    co_await initialize_members(queue, uris);
+                    co_await initialize_members(
+                        queue, uris,
+                        memberships.empty() ? nullptr : &memberships[chunk]
+                    );
                 }
             } catch (...) {
                 eptr = std::current_exception();
@@ -1566,6 +1607,23 @@ rawstd::Task<void> Target::create(
             }
         }
         std::rethrow_exception(eptr);
+    }
+}
+
+rawstd::Task<void> Target::initialize(
+    rawio::Queue& queue,
+    const std::vector<std::vector<RawstorObjectConfig>>& memberships,
+    uint64_t generation
+) const {
+    std::vector<std::vector<rawstd::URI>> chunks = chunk_uris_by_offset(_uris);
+    if (memberships.size() != chunks.size() || generation == 0 ||
+        is_opaque(_uris)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    for (size_t chunk = 0; chunk < chunks.size(); ++chunk) {
+        co_await initialize_members(
+            queue, chunks[chunk], &memberships[chunk], generation, true
+        );
     }
 }
 

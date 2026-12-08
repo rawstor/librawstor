@@ -29,6 +29,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <list>
@@ -945,6 +946,57 @@ TEST(ObjectResizeTest, grows_and_creates_new_chunks) {
     RawstorObjectSpec read_spec{};
     ASSERT_EQ(target_spec(*queue, target, &read_spec), 0);
     EXPECT_EQ(read_spec.size, 2ull << 20);
+
+    EXPECT_EQ(target_remove(*queue, target), 0);
+}
+
+// Every chunk of an mds:// object starts its register at the chunk's
+// membership record in the MDS (docs/migration.md, "Membership and local
+// slot records"): a settled value naming the record's revision, whose
+// summary counts the chunk's single member as its voter -- the chunks a
+// grow adds as much as the ones create makes, each at its own revision.
+TEST(ObjectResizeTest, every_chunk_starts_at_its_membership_record) {
+    rawstor::tests::ObjectEnv env(8980, 8981);
+    std::string target =
+        object_target(env, "018f4e2a-3000-7000-8000-0000000000c1");
+
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(4);
+
+    RawstorObjectSpec spec{};
+    spec.size = 512ull << 10;
+    spec.width = 1;
+    spec.chunk_size = 512ull << 10;
+    ASSERT_EQ(target_create(*queue, target, spec), 0);
+    ASSERT_EQ(object_resize(*queue, target, 3 * spec.chunk_size), 0);
+
+    std::vector<uint64_t> revisions;
+    uint64_t incarnation = 0;
+    for (uint64_t i = 0; i < 3; ++i) {
+        SCOPED_TRACE(i);
+        RawstorObjectMeta meta{};
+        ASSERT_EQ(
+            target_meta(*queue, target, i * spec.chunk_size, &meta, 1), 1
+        );
+        const RawstorObjectConfig& c = meta.config;
+        EXPECT_EQ(c.epoch, 1u);
+        EXPECT_NE(c.incarnation, 0u);
+        EXPECT_NE(c.revision, 0u);
+        EXPECT_EQ(c.phase, RAWSTOR_OBJECT_PHASE_SETTLED);
+        EXPECT_EQ(c.plan_seq, 0u);
+        EXPECT_EQ(c.source.incarnation, c.incarnation);
+        EXPECT_EQ(c.source.revision, c.revision);
+        EXPECT_EQ(c.source.data, 1u);
+        EXPECT_EQ(c.source.witnesses, 0u);
+        EXPECT_EQ(c.source.member, 1u);
+        EXPECT_EQ(c.target.revision, 0u);
+        if (i != 0) {
+            EXPECT_EQ(c.incarnation, incarnation);
+        }
+        incarnation = c.incarnation;
+        revisions.push_back(c.revision);
+    }
+    std::sort(revisions.begin(), revisions.end());
+    EXPECT_EQ(std::unique(revisions.begin(), revisions.end()), revisions.end());
 
     EXPECT_EQ(target_remove(*queue, target), 0);
 }

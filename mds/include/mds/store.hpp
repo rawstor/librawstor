@@ -46,10 +46,41 @@ struct ObjectDescriptor {
     uint64_t revision;
 };
 
+/* One slot of a membership record, beside its PlacementSlot. */
+struct MembershipSlot {
+    RawstorMemberRole member_role;
+    bool voter;
+    bool prev_voter;
+};
+
+/*
+ * A chunk's immutable membership record (docs/migration.md, "Immutable
+ * membership records in MDS"): its revision, a counter of the database's
+ * incarnation, the phase and the plan that introduced it (0 for none), and
+ * the role and votes of every slot. A version's layout has none: revision 0
+ * and no slots here.
+ */
+struct ChunkMembership {
+    uint64_t revision = 0;
+    RawstorObjectMembershipPhase phase = RAWSTOR_OBJECT_PHASE_SETTLED;
+    uint64_t plan_seq = 0;
+    std::vector<MembershipSlot> slots;
+};
+
 struct ObjectLayout {
     ObjectDescriptor descriptor;
+    /* The database's incarnation, which the membership revisions count in. */
+    uint64_t incarnation = 0;
     /* DATA slots followed by one witness for newly placed even widths. */
     std::vector<std::vector<PlacementSlot>> chunks;
+    /* Each chunk's published membership record, in the order of `chunks`. */
+    std::vector<ChunkMembership> memberships;
+};
+
+/* One chunk's membership record with its slots, by exact revision. */
+struct MembershipRecord {
+    std::vector<PlacementSlot> slots;
+    ChunkMembership membership;
 };
 
 /*
@@ -142,6 +173,8 @@ private:
     std::unordered_map<std::string, Seen> _seen;
     // The witness this MDS hosts itself, nil for none: always available.
     RawstdUUID _local_witness{};
+    // The database's incarnation, as stored in it.
+    uint64_t _incarnation = 0;
     bool _reconstructing = false;
     std::unordered_map<std::string, Digests> _digests;
     std::function<void(const TopologyOST&)> _on_disagreement;
@@ -352,6 +385,24 @@ public:
      * size frozen at commit, chunks routed to the recorded members only.
      */
     ObjectLayout open(const RawstdUUID& id, const RawstdUUID& version_id);
+
+    /*
+     * The membership record of the live chunk at `offset` of `id` by its
+     * exact `revision` (docs/migration.md, "Resolving slots during a
+     * change"). ESTALE for an `incarnation` other than this database's or a
+     * revision it does not hold, ENOENT for an unknown object or chunk.
+     */
+    MembershipRecord membership(
+        const RawstdUUID& id, uint64_t offset, uint64_t incarnation,
+        uint64_t revision
+    );
+
+    /*
+     * The random nonzero id this database drew when it was created, and
+     * draws again by every reconstruct (docs/migration.md, "Membership and
+     * local slot records").
+     */
+    uint64_t incarnation();
 
     /* Grow-only in v1. */
     ResizeResult resize(
