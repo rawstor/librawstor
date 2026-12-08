@@ -1678,3 +1678,116 @@ TEST(AutomaticWitnessTest, ost_can_host_the_automatic_witness) {
     );
     EXPECT_EQ(target_remove(*queue, uri), 0);
 }
+
+namespace {
+// Three servers, each a DATA and witness candidate, placed by server: a
+// mirrored chunk takes two of them for its data copies and the third for its
+// witness. host1 is the environment's own OST; host2 has `host2_weight`.
+class ZeroWeightEnv {
+private:
+    std::string _host2;
+    rawstor::tests::ObjectEnv _host2_env;
+    rawstor::tests::ObjectEnv _host3_env;
+    rawstor::tests::ObjectEnv _env;
+
+public:
+    ZeroWeightEnv(unsigned int base, uint64_t host2_weight) :
+        _host2("ost://127.0.0.1:" + std::to_string(base + 3)),
+        _host2_env(base + 2, base + 3),
+        _host3_env(base + 4, base + 5),
+        _env(base, base + 1, backends(base, host2_weight)) {}
+
+    std::string target(const char* uuid) const {
+        return object_target(_env, uuid);
+    }
+
+    const std::string& host2() const { return _host2; }
+
+private:
+    static std::vector<rawstor::mdsserver::TopologyOST>
+    backends(unsigned int base, uint64_t host2_weight) {
+        auto host2 = automatic_witness_backend(
+            "018f4e2a-0000-7000-8000-000000000002",
+            "ost://127.0.0.1:" + std::to_string(base + 3), "host2"
+        );
+        host2.weight = host2_weight;
+        auto host3 = automatic_witness_backend(
+            "018f4e2a-0000-7000-8000-000000000003",
+            "ost://127.0.0.1:" + std::to_string(base + 5), "host3"
+        );
+        return {host2, host3};
+    }
+};
+
+// How many slots of all the chunks of `uri` live on `location`.
+size_t slots_on(
+    rawio::Queue& queue, const std::string& uri, const std::string& location
+) {
+    rawstor::Target target(rawstd::URI::uriv(uri.c_str()));
+    size_t count = 0;
+    for (const auto& slot : run(queue, target.slots(queue))) {
+        for (const auto& slot_uri : slot.uris()) {
+            if (slot_uri.str().starts_with(location + "/")) {
+                ++count;
+            }
+        }
+    }
+    return count;
+}
+
+// How many copies the store at `location` holds, whatever object they are of.
+size_t copies_on(rawio::Queue& queue, const std::string& location) {
+    rawstor::Location native({rawstd::URI(location)});
+    std::list<rawstor::Target> listed;
+    RawstorPaginationToken token{};
+    run(queue, native.list(queue, 0, listed, token));
+    return listed.size();
+}
+} // namespace
+
+// The same topology with host2 weighted: a mirrored chunk uses all three
+// servers, so what the zero-weight case below refuses is down to the weight.
+TEST(ZeroWeightTest, a_weighted_location_takes_new_slots) {
+    ZeroWeightEnv env(8960, 100);
+    const std::string uri = env.target("018f4e2a-3000-7000-8000-0000000000a0");
+    auto queue = rawio::Queue::create(64);
+    auto spec = one_chunk_spec();
+    spec.width = 2;
+    spec.failure_domain = RAWSTOR_OBJ_DOMAIN_SERVER;
+    ASSERT_EQ(target_create(*queue, uri, spec), 0);
+    EXPECT_EQ(slots_on(*queue, uri, env.host2()), 1u);
+    EXPECT_EQ(target_remove(*queue, uri), 0);
+}
+
+// docs/migration.md, "Weight 0 and draining": a location of weight 0 takes no
+// new slot, data or witness, at create or at resize; a create the weighted
+// locations cannot satisfy fails instead of falling back onto it.
+TEST(ZeroWeightTest, a_zero_weight_location_takes_no_new_slot) {
+    ZeroWeightEnv env(8970, 0);
+    auto queue = rawio::Queue::create(64);
+
+    auto mirrored = one_chunk_spec();
+    mirrored.width = 2;
+    mirrored.failure_domain = RAWSTOR_OBJ_DOMAIN_SERVER;
+    EXPECT_EQ(
+        target_create(
+            *queue, env.target("018f4e2a-3000-7000-8000-0000000000a1"), mirrored
+        ),
+        -EINVAL
+    );
+
+    const std::string uri = env.target("018f4e2a-3000-7000-8000-0000000000a2");
+    RawstorObjectSpec spread{};
+    spread.chunk_size = 1ull << 20;
+    spread.size = 8 * spread.chunk_size;
+    spread.width = 1;
+    ASSERT_EQ(target_create(*queue, uri, spread), 0);
+    EXPECT_EQ(slots_on(*queue, uri, env.host2()), 0u);
+    ASSERT_EQ(object_resize(*queue, uri, 2 * spread.size), 0);
+    rawstor::Target target(rawstd::URI::uriv(uri.c_str()));
+    EXPECT_EQ(run(*queue, target.chunks(*queue)).size(), 16u);
+    EXPECT_EQ(slots_on(*queue, uri, env.host2()), 0u);
+
+    EXPECT_EQ(copies_on(*queue, env.host2()), 0u);
+    EXPECT_EQ(target_remove(*queue, uri), 0);
+}
