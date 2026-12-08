@@ -228,19 +228,11 @@ none any more -- the lease ran out and the barrier lifted itself.
 
 ### Handshake — 8 bytes
 
-`HANDSHAKE`'s request and response payload. `features` is the set of
-protocol features, a bit mask. The client offers what it has and the server
-answers with the subset it accepts, which the connection then uses; each
-side ignores the bits it does not know. There is no protocol version:
-features are the only negotiation. Some features are required
-(`RAWSTOR_FEATURES_REQUIRED`): a server answers a client that does not
-offer them `-EPROTO` and closes the connection, and a client refuses a
-server that does not accept them, so that neither reads a frame laid out
-differently.
-
-| Bit | Name | Required | Meaning |
-|---|---|---|---|
-| 0 | `RAWSTOR_FEATURE_MEMBERSHIP` | yes | [Config](#config--144-bytes) carries the membership reference and summary |
+`HANDSHAKE`'s request and response payload. `features` is the set of optional
+protocol features, a bit mask. No feature bits are currently defined. The client offers what it
+has and the server answers with the subset it accepts, which the connection
+then uses; each side ignores the bits it does not know. There is no protocol
+version: features are the only negotiation.
 
 ```text
      +0         +1         +2         +3         +4         +5         +6         +7

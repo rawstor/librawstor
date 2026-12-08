@@ -24,20 +24,11 @@ extern "C" {
 #define RAWSTOR_MAGIC 0x72737472 // "rstr" as ascii
 
 /*
- * Capabilities negotiated by HANDSHAKE. RAWSTOR_FEATURES_SUPPORTED is the
- * union of the bits this build knows, what a client offers and what a server
- * accepts from an offer. RAWSTOR_FEATURES_REQUIRED are the ones a peer must
- * share: a server refuses a client that does not offer them and a client a
- * server that does not accept them, so that neither misreads a frame laid
- * out differently.
- *
- * RAWSTOR_FEATURE_MEMBERSHIP: RawstorFrameConfig carries the membership
- * reference and summary (docs/migration.md, "Membership and local slot
- * records").
+ * Optional capabilities negotiated by HANDSHAKE. No bit is
+ * defined yet: RAWSTOR_FEATURES_SUPPORTED is the union of the bits this
+ * build knows, what a client offers and what a server accepts from an offer.
  */
-#define RAWSTOR_FEATURE_MEMBERSHIP (UINT64_C(1) << 0)
-#define RAWSTOR_FEATURES_SUPPORTED RAWSTOR_FEATURE_MEMBERSHIP
-#define RAWSTOR_FEATURES_REQUIRED RAWSTOR_FEATURE_MEMBERSHIP
+#define RAWSTOR_FEATURES_SUPPORTED UINT64_C(0)
 
 /*
  * Accounts (docs/accounts.md). An object has one account, its owner, recorded

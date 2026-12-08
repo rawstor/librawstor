@@ -14,7 +14,7 @@ document's own numbering (see [Implementation stages](#implementation-stages));
 | List the objects with a slot or a version member on one location | 0 | ✅ | `LIST` of an MDS limited by a location URI: `mds/src/store.cpp`, `rawstor object list --held-by`, `rawstor_location_list_held()`, pyrawstor `Location.objects(ost_id=)`; [MDS side](#mds-side) |
 | `incarnation`/`plan_seq`/`plan_gen` in the value; `RELEASE` bounded by the plan; a leftover never adopted | 1 | 🟡 | in the value; the bounded `RELEASE` and the leftover rules are not: [Idempotency](#idempotency) |
 | A one-member chunk keeps a register; epoch 0 refused once recorded | 1 | ✅ | [One copy](#a-one-copy-chunk); `src/target.cpp` (`initialize_members()`), `src/slot.cpp` (`Admission::admit()`) |
-| On slots a revision reference, plan guards, a quorum summary and the local role; a new membership needs a higher epoch; `HANDSHAKE` capability | 1 | ✅ | `RawstorFrameConfig`, `meta_encode()`, `Slot::_sync_accept()`; [Membership and local slot records](#membership-and-local-slot-records) |
+| On slots a revision reference, plan guards, a quorum summary and the local role; a new membership needs a higher epoch | 1 | ✅ | `RawstorFrameConfig`, `meta_encode()`, `Slot::_sync_accept()`; [Membership and local slot records](#membership-and-local-slot-records) |
 | MDS-owned immutable membership records | 1 | ❌ | [Immutable membership records in MDS](#immutable-membership-records-in-mds) |
 | Reconstruct completes or aborts an interrupted change through the register | 1 | ❌ | [Recovery](#reconstructing-after-loss-of-the-mds-database) |
 | Quorum over voters; joint decision for a change of voters | 1 | ❌ | [The change](#the-change-as-register-decisions); until then a writer serves only a settled membership whose voters are its members (`membership_supported()`, `src/chunk.cpp`) |
@@ -567,9 +567,10 @@ conversion tool. It needs from elsewhere:
 
 - servers (`rawstor-ost`, `rawstor-mds`) upgraded before clients, and members
   at different format versions in one chunk while a change runs;
-- a capability bit of `HANDSHAKE` for each wire change, so that a server and a
-  client that do not share it refuse each other instead of misreading a frame
-  ([Breaking changes](#breaking-changes)).
+- after the first live installation, a capability bit of `HANDSHAKE` for each
+  wire change, so that a server and a client that do not share it refuse each
+  other instead of misreading a frame; until then a wire change is made in
+  place ([Breaking changes](#breaking-changes)).
 
 ## Versions
 
@@ -976,12 +977,12 @@ know what they break, and test stands know what to rebuild.
 
 | Area | Change | Who breaks | How it is handled |
 |---|---|---|---|
-| Wire: `RawstorFrameConfig` | Adds `incarnation`, `revision`, `phase`, `plan_seq`, `plan_gen` and the `source`/`target` summary; keeps one local synchronization role. No roster or voter masks | Old and new clients/servers, plain targets included | Stage-1 `HANDSHAKE` capability; update `META` and `SYNC_*` sizes together |
-| Wire: `ALLOCATE` | Carries the incarnation and `plan_seq` for the local allocation; refused for an incarnation other than the OST's registered one | Old clients creating copies on new servers | The same capability |
+| Wire: `RawstorFrameConfig` | Adds `incarnation`, `revision`, `phase`, `plan_seq`, `plan_gen` and the `source`/`target` summary; keeps one local synchronization role. No roster or voter masks | Old and new clients/servers, plain targets included | Changed in place, no capability bit; update `META` and `SYNC_*` sizes together |
+| Wire: `ALLOCATE` | Carries the incarnation and `plan_seq` for the local allocation; refused for an incarnation other than the OST's registered one | Old clients creating copies on new servers | Changed in place |
 | Wire: `RELEASE` | Carries an incarnation and a `plan_seq` bound, 0 meaning none | Existing callers send 0 | Existing behavior for unbounded removal |
 | Wire: epoch 0 | Already refused by a member with a recorded epoch | Clients omitting epoch | Reconfiguration refuses slots without a register |
 | Wire: `RESOLVE` | Published membership bootstrap and exact lookup by object, chunk, incarnation and revision; returns targets, voter sets and phase | Clients/MDS using different reply layouts | Land with durable membership records in stage 1 |
-| Wire: `OST_REGISTER` | The reply carries the MDS incarnation | Old OSTs and MDS using different reply layouts | The same capability |
+| Wire: `OST_REGISTER` | The reply carries the MDS incarnation | Old OSTs and MDS using different reply layouts | Changed in place |
 | Wire: new opcodes | `OBJ_OPERATION_*`, `OBJ_RECONFIGURE_*` | Old servers answer `-ENOSYS` | Stage 2 orchestration |
 | Record on members | Revision reference, plan guards and the summary; retain local role, allocation kind, common register fields and ballots. The same `META_FORMAT_VERSION` 1 in the `file://` meta file, the LVM tag and the ZFS property alike, with the fields added | A record written before the change is unreadable, and an old binary cannot read a new one | None: there are no live installations, and test stands recreate their objects |
 | Record size | Fixed: an incarnation, a revision, a phase, two plan guards, two set names of an incarnation and a revision each, four sizes and two bits; validate `META_MAX_SIZE` on every backend | No 16-slot mask or 15-member at-rest limit | Check transition sizes against client/MDS protocol limits |
@@ -995,9 +996,9 @@ know what they break, and test stands know what to rebuild.
 
 Stage 1 delivers the slot reference and summary, durable MDS bindings,
 resolution protocol and client quorum changes together. Servers are upgraded
-before clients; capability negotiation prevents mixed wire interpretations.
-A member record written before the change is not read: the objects of a
-test stand are created again.
+together with clients: the wire changes in place, without a capability bit,
+and a member record written before the change is not read, so the binaries
+and the objects of a test stand are replaced together.
 
 ## Permissions and capacity
 
