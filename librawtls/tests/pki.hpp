@@ -32,6 +32,7 @@ struct IssueOptions {
     bool client_auth = true;
     bool usage = true;
     bool ca = false;
+    void (*extensions)(X509*) = nullptr;
     // Offsets of the validity period from now, in seconds.
     long not_before = -3600;
     long not_after = 3600;
@@ -148,6 +149,9 @@ private:
                 san += (san.empty() ? "URI:" : ",URI:") + uri;
             }
             add_extension(cert, signer, NID_subject_alt_name, san);
+        }
+        if (options.extensions) {
+            options.extensions(cert);
         }
         check(
             X509_sign(

@@ -434,6 +434,11 @@ public:
 };
 
 void Backend::_fail_in_flight(int error) {
+#ifdef RAWSTOR_WITH_RDMA
+    if (auto session = _rdma) {
+        session->close(error);
+    }
+#endif
     if (_ops.empty()) {
         return;
     }
@@ -503,9 +508,15 @@ void Backend::_remove_op(uint16_t cid) {
     rawstor::telemetry::op_finished();
 }
 
-Backend::Backend(Private p, rawio::Queue& queue, const rawstd::URI& location) :
+Backend::Backend(
+    Private p, rawio::Queue& queue, const rawstd::URI& location,
+    [[maybe_unused]] bool try_rdma
+) :
     rawstor::Backend(p, queue, location),
     _cid_counter(0),
+#ifdef RAWSTOR_WITH_RDMA
+    _try_rdma(try_rdma),
+#endif
     _receiving(false),
     _ops(),
     _pump() {
@@ -681,6 +692,13 @@ rawstd::Task<void> Backend::_wire_connect() {
 
 // The first request of the connection: nothing else is served before it.
 rawstd::Task<void> Backend::_wire_handshake() {
+    uint64_t offered = RAWSTOR_FEATURES_SUPPORTED;
+#ifdef RAWSTOR_WITH_RDMA
+    if (location().scheme() == "ost" && _try_rdma && rawstor_opts_rdma() &&
+        _transport->peer()) {
+        offered |= RAWSTOR_FEATURE_RDMA;
+    }
+#endif
     RawstorFrameHandshake request{
         .head =
             {
@@ -688,7 +706,7 @@ rawstd::Task<void> Backend::_wire_handshake() {
                 .cmd = RAWSTOR_CMD_HANDSHAKE,
                 .cid = 0,
             },
-        .payload = {.features = RAWSTOR_FEATURES_SUPPORTED},
+        .payload = {.features = offered},
     };
     // The handshake is the connection's own: the requests after it are
     // numbered from where the connection started.
@@ -711,11 +729,63 @@ rawstd::Task<void> Backend::_wire_handshake() {
     RawstorFrameHandshakePayload reply;
     memcpy(&reply, response.data(), sizeof(reply));
     // The server accepts a subset of what was offered.
-    if (reply.features & ~RAWSTOR_FEATURES_SUPPORTED) {
+    if (reply.features & ~offered) {
         RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
     }
     _features = reply.features;
 }
+
+#ifdef RAWSTOR_WITH_RDMA
+rawstd::Task<void> Backend::_wire_rdma_connect() {
+    if (!_try_rdma || !(_features & RAWSTOR_FEATURE_RDMA)) {
+        co_return;
+    }
+
+    RawstorFrameRdmaConnect request{};
+    request.head = {RAWSTOR_MAGIC, RAWSTOR_CMD_RDMA_CONNECT, 0};
+    bool accepted = false;
+    try {
+        const char* name = rawstor_opts_rdma_device();
+        auto device = rawrdma::Device::open(name ? name : "");
+        if (!device) {
+            RAWSTD_THROW_SYSTEM_ERROR(ENODEV);
+        }
+        auto session = std::make_shared<rawrdma::ClientSession>(
+            _queue, std::move(device),
+            [this] { _transport->check_credentials(); }
+        );
+        request.payload = session->local_params();
+        auto reply = co_await exchange(
+            &request, sizeof(request), request.head.cmd, sizeof(request.payload)
+        );
+        accepted = true;
+        if (reply.size() != sizeof(request.payload) || !_receiving) {
+            RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+        }
+        RawstorFrameRdmaConnectPayload remote;
+        std::memcpy(&remote, reply.data(), sizeof(remote));
+        session->connect(remote);
+        _rdma = std::move(session);
+        rawstd_info("%s: RDMA data path active\n", str().c_str());
+        co_return;
+    } catch (const std::exception& error) {
+        _try_rdma = false;
+        rawstd_warning(
+            "%s: RDMA upgrade failed (%s), using TCP\n", str().c_str(),
+            error.what()
+        );
+    }
+
+    if (accepted && _receiving) {
+        request.payload = {};
+        co_await exchange(&request, sizeof(request), request.head.cmd, 0);
+    }
+}
+
+bool Backend::retry_rdma() const noexcept {
+    return _try_rdma && (!_rdma || !_rdma->error());
+}
+#endif
 
 void Backend::_start_receive_ring() {
     rawstd::TraceEvent trace_event =
@@ -793,6 +863,10 @@ rawstd::Task<void> Backend::_wire_close() {
     // coroutines suspended forever; a no-op if _ops is already empty
     // (the common case).
     _fail_in_flight(ECONNABORTED);
+
+#ifdef RAWSTOR_WITH_RDMA
+    _rdma.reset();
+#endif
 
     if (_receiving) {
         _transport->cancel_recv_multishot();
@@ -1304,6 +1378,11 @@ rawstd::Task<bool> Backend::_wire_sync_accept(
 rawstd::Task<void> Backend::_wire_leave() {
     RawstdUUID unused_id = {};
     co_await _basic_request(RAWSTOR_CMD_LEAVE, "leave", unused_id, 0);
+#ifdef RAWSTOR_WITH_RDMA
+    if (auto session = std::move(_rdma)) {
+        session->close(ECANCELED);
+    }
+#endif
 }
 
 rawstd::Task<void> Backend::set_state(
@@ -1406,6 +1485,16 @@ rawstd::Task<void> Backend::_send_set_object(
     } catch (...) {
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
+#ifdef RAWSTOR_WITH_RDMA
+    if (_rdma) {
+        _try_rdma = retry_rdma();
+        auto session = std::move(_rdma);
+        session->close(ECANCELED);
+    }
+    if (!rawstd_uuid_is_nil(&id)) {
+        co_await _wire_rdma_connect();
+    }
+#endif
 }
 
 // See wire_backend.hpp for the lifetime of `weak` versus a strong
@@ -1556,8 +1645,11 @@ void Backend::_recv_pump_failed(const std::weak_ptr<Backend>& weak, int error) {
     // cleared first: a failed op's caller may issue another one right away,
     // which _add_op() must then fail instead of registering it with a pump
     // that never answers.
+    bool expected_cancel = !backend->_receiving && error == ECANCELED;
     backend->_receiving = false;
-    backend->_fail_in_flight(error);
+    if (!expected_cancel) {
+        backend->_fail_in_flight(error);
+    }
 }
 
 } // namespace wire

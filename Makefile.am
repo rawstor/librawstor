@@ -1,12 +1,17 @@
 SUBDIRS = librawstd \
           librawio \
           librawthread \
-          librawtls \
-          src \
-          cli \
-          vhost \
-          vhost-qemu \
-          ost
+          librawtls
+
+if WITH_RDMA
+    SUBDIRS += librawrdma
+endif
+
+SUBDIRS += src \
+           cli \
+           vhost \
+           vhost-qemu \
+           ost
 
 if ENABLE_VDUSE_BACKEND
     SUBDIRS += vduse
@@ -106,6 +111,9 @@ test: all
 	make -C librawio test
 	make -C librawthread test
 	make -C librawtls test
+	@if [ "x$(WITH_RDMA)" = "xyes" ]; then \
+	  make -C librawrdma test; \
+	fi
 	make -C vhost test
 	@if [ "x$(ENABLE_VDUSE_BACKEND)" = "xyes" ]; then \
 	  make -C vduse test; \

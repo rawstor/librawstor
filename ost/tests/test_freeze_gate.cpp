@@ -137,6 +137,29 @@ TEST(FreezeGateTest, a_frozen_member_outlives_its_sessions) {
     member->leave();
 }
 
+TEST(FreezeGateTest, cancelled_admission_leaves_the_member_frozen) {
+    auto queue = rawio::Queue::create(8);
+    FreezeGate gate;
+    auto id = make_uuid();
+    auto token = make_uuid();
+    auto member = gate.member(id, 0);
+    auto freeze = member->freeze(*queue, token, milliseconds(10000));
+    ASSERT_TRUE(run_for(*queue, freeze, 1000));
+    freeze.get();
+
+    FreezeAdmission admission;
+    bool cancelled = false;
+    auto write = admission.wait(*member, *queue, [&] { return cancelled; });
+    EXPECT_FALSE(write.done());
+    cancelled = true;
+    bool stopped = run_for(*queue, write, 1000);
+    EXPECT_TRUE(gate.held_by(id, 0, token));
+    EXPECT_EQ(gate.thaw(id, 0, token), 0);
+    ASSERT_TRUE(run_for(*queue, write, 1000));
+    EXPECT_TRUE(stopped);
+    EXPECT_EQ(error_of(write), ECANCELED);
+}
+
 TEST(FreezeGateTest, other_members_are_not_held) {
     std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(8);
     FreezeGate gate;

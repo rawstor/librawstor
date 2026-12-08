@@ -102,6 +102,14 @@ const char* rawstor_opts_tls_crl(void);
 // The name of the MDS a client requires, the last segment of its SPIFFE ID.
 const char* rawstor_opts_tls_mds_id(void);
 
+// Whether RDMA data-path acceleration is enabled (opt-in via
+// RAWSTOR_OPTS_RDMA=1 or --rdma on rawstor-ost). Requires a trusted/isolated
+// RDMA storage fabric.
+unsigned int rawstor_opts_rdma(void);
+
+// Optional RDMA device name from RAWSTOR_OPTS_RDMA_DEVICE (NULL = auto-select).
+const char* rawstor_opts_rdma_device(void);
+
 #ifdef __cplusplus
 }
 #endif

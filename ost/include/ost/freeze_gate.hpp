@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -77,7 +78,8 @@ public:
         void leave() noexcept { _word.fetch_sub(1, std::memory_order_release); }
 
         // Admits one write, after any freeze of the member has lifted.
-        rawstd::Task<void> wait(rawio::Queue& queue);
+        rawstd::Task<void>
+        wait(rawio::Queue& queue, std::function<bool()> cancelled = {});
 
         // Takes the member for `token` and waits until no admitted write is
         // left. Throws ETIMEDOUT, with the member thawed, when `lease` is over
@@ -160,8 +162,11 @@ public:
         return false;
     }
 
-    rawstd::Task<void> wait(FreezeGate::Member& member, rawio::Queue& queue) {
-        co_await member.wait(queue);
+    rawstd::Task<void> wait(
+        FreezeGate::Member& member, rawio::Queue& queue,
+        std::function<bool()> cancelled = {}
+    ) {
+        co_await member.wait(queue, std::move(cancelled));
         _member = &member;
     }
 };

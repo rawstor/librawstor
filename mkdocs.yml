@@ -50,6 +50,7 @@ nav:
       - Mirroring: mirroring.md
       - Migration: migration.md
       - Security: security.md
+      - RDMA: rdma.md
       - Multi-attach: multiattach.md
       - CASPaxos: caspaxos.md
   - Development:

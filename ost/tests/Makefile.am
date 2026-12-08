@@ -12,6 +12,10 @@ AM_CXXFLAGS = $(GENERIC_CXXFLAGS) \
               -I$(top_srcdir)/ost/include \
               -I$(top_srcdir)/src
 
+if WITH_RDMA
+AM_CXXFLAGS += $(IBVERBS_CFLAGS) -I$(top_srcdir)/librawrdma/include
+endif
+
 AM_LDFLAGS = $(ASAN_LDFLAGS) \
              $(GTEST_LIBS)
 
@@ -28,6 +32,10 @@ test_all_SOURCES = client.cpp \
 test_all_LDADD = $(top_builddir)/ost/src/libost.la \
                  $(top_builddir)/src/librawstor.la \
                  $(top_builddir)/librawstd/src/librawstd.la
+
+if WITH_RDMA
+test_all_LDADD += $(top_builddir)/librawrdma/src/librawrdma.la $(IBVERBS_LIBS)
+endif
 
 
 test: all

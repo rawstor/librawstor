@@ -41,12 +41,14 @@ Backend::~Backend() {
     }
 }
 
-rawstd::Task<std::shared_ptr<Backend>>
-Backend::create(rawio::Queue& queue, const rawstd::URI& location) {
+rawstd::Task<std::shared_ptr<Backend>> Backend::create(
+    rawio::Queue& queue, const rawstd::URI& location, bool try_rdma
+) {
     std::shared_ptr<Backend> backend;
     if (location.scheme() == "ost") {
-        backend =
-            std::make_shared<rawstor::ost::Backend>(Private(), queue, location);
+        backend = std::make_shared<rawstor::ost::Backend>(
+            Private(), queue, location, try_rdma
+        );
     } else if (location.scheme() == "file") {
         backend = std::make_shared<rawstor::file::Backend>(
             Private(), queue, location

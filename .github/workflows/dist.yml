@@ -83,8 +83,11 @@ jobs:
         -
         - --without-liburing
         include:
-        - packages: liburing-dev
+        - packages: liburing-dev libibverbs-dev
           without-liburing:
+          rdma: --with-rdma
+        - without-liburing: --without-liburing
+          rdma: --without-rdma
 
     env:
       ASAN_OPTIONS: detect_odr_violation=0
@@ -107,7 +110,7 @@ jobs:
       run: |
         tar -xzf ${LIBRAWSTOR_TAR_GZ}
         cd ${LIBRAWSTOR}
-        ./configure --enable-asan ${{ matrix.without-liburing }}
+        ./configure --enable-asan ${{ matrix.without-liburing }} ${{ matrix.rdma }}
     - name: make
       run: |
         cd ${LIBRAWSTOR}
