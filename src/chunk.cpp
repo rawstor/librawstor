@@ -1,6 +1,5 @@
 #include "chunk.hpp"
 #include <rawstor/object.h>
-#include <rawstor/protocol.h>
 
 #include "config.h"
 #include "file_backend.hpp"

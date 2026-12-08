@@ -808,75 +808,6 @@ struct RawstorFrameObjVersionCommittedPayload {
  * conversions return zero on success or a positive errno value; the output
  * is unspecified on failure. They validate representation, not transitions.
  */
-static inline int
-rawstor_frame_voter_set_empty(const struct RawstorFrameVoterSet* set) {
-    return set->incarnation == 0 && set->revision == 0 && set->data == 0 &&
-           set->witnesses == 0 && set->member == 0;
-}
-
-/*
- * Whether the membership fields of `config` are well formed: a known phase,
- * `member` 0 or 1, a set either empty or named with a nonzero size, the
- * target empty exactly when settled, and revision 0 (a plain target) only
- * with no membership at all.
- */
-static inline int
-rawstor_frame_membership_valid(const struct RawstorFrameConfig* config) {
-    const struct RawstorFrameVoterSet* sets[2] = {
-        &config->source, &config->target
-    };
-    for (int i = 0; i < 2; ++i) {
-        const struct RawstorFrameVoterSet* set = sets[i];
-        if (set->member > 1) {
-            return 0;
-        }
-        if (!rawstor_frame_voter_set_empty(set) &&
-            (set->revision == 0 || set->data + set->witnesses == 0)) {
-            return 0;
-        }
-    }
-    if (config->phase > RAWSTOR_OBJECT_PHASE_JOINT) {
-        return 0;
-    }
-    if ((config->phase == RAWSTOR_OBJECT_PHASE_SETTLED) !=
-        rawstor_frame_voter_set_empty(&config->target)) {
-        return 0;
-    }
-    if (config->revision == 0) {
-        return config->incarnation == 0 && config->plan_seq == 0 &&
-               config->plan_gen == 0 &&
-               rawstor_frame_voter_set_empty(&config->source) &&
-               config->phase == RAWSTOR_OBJECT_PHASE_SETTLED;
-    }
-    return !rawstor_frame_voter_set_empty(&config->source);
-}
-
-/*
- * Whether two configurations refer to the same membership: incarnation,
- * revision, phase, plan guards and the voter sets' names and sizes. With
- * `own` nonzero the copy's own `member` bits are compared too: they differ
- * between the holders of one revision, and a copy changes its own only by a
- * decision with a higher epoch, as it changes its role.
- */
-static inline int rawstor_object_same_membership(
-    const struct RawstorObjectConfig* a, const struct RawstorObjectConfig* b,
-    int own
-) {
-    const struct RawstorObjectVoterSet* sa[2] = {&a->source, &a->target};
-    const struct RawstorObjectVoterSet* sb[2] = {&b->source, &b->target};
-    for (int i = 0; i < 2; ++i) {
-        if (sa[i]->incarnation != sb[i]->incarnation ||
-            sa[i]->revision != sb[i]->revision || sa[i]->data != sb[i]->data ||
-            sa[i]->witnesses != sb[i]->witnesses ||
-            (own && sa[i]->member != sb[i]->member)) {
-            return 0;
-        }
-    }
-    return a->incarnation == b->incarnation && a->revision == b->revision &&
-           a->phase == b->phase && a->plan_seq == b->plan_seq &&
-           a->plan_gen == b->plan_gen;
-}
-
 static inline void rawstor_frame_voter_set_encode(
     struct RawstorFrameVoterSet* out, const struct RawstorObjectVoterSet* in
 ) {
@@ -910,7 +841,7 @@ static inline int rawstor_frame_config_encode(
     );
     out->resync_owner = in->resync_owner;
     if ((unsigned int)in->role > RAWSTOR_OBJECT_MEMBER_HEALING ||
-        (unsigned int)in->phase > RAWSTOR_OBJECT_PHASE_JOINT) {
+        !rawstor_object_membership_valid(in)) {
         return EINVAL;
     }
     out->role = (uint8_t)in->role;
@@ -921,9 +852,6 @@ static inline int rawstor_frame_config_encode(
     out->plan_gen = in->plan_gen;
     rawstor_frame_voter_set_encode(&out->source, &in->source);
     rawstor_frame_voter_set_encode(&out->target, &in->target);
-    if (!rawstor_frame_membership_valid(out)) {
-        return EINVAL;
-    }
     return 0;
 }
 
@@ -938,7 +866,7 @@ static inline int rawstor_frame_config_decode(
     );
     out->resync_owner = in->resync_owner;
     if ((unsigned int)in->role > RAWSTOR_OBJECT_MEMBER_HEALING ||
-        !rawstor_frame_membership_valid(in)) {
+        in->phase > RAWSTOR_OBJECT_PHASE_JOINT) {
         return EINVAL;
     }
     out->role = (enum RawstorObjectMemberRole)in->role;
@@ -949,6 +877,9 @@ static inline int rawstor_frame_config_decode(
     out->plan_gen = in->plan_gen;
     rawstor_frame_voter_set_decode(&in->source, &out->source);
     rawstor_frame_voter_set_decode(&in->target, &out->target);
+    if (!rawstor_object_membership_valid(out)) {
+        return EINVAL;
+    }
     return 0;
 }
 

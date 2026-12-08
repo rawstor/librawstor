@@ -180,7 +180,7 @@ protected:
     // file (NUL-padded out to META_MAX_SIZE bytes -- see its own doc comment
     // for why). Only characters valid in all three are used (no comma, no
     // whitespace). meta_encode() throws EINVAL for a configuration whose
-    // membership is not well formed (rawstor_frame_membership_valid()).
+    // membership is not well formed (rawstor_object_membership_valid()).
     //
     // meta_decode() reverses meta_encode(), throwing EILSEQ if value is
     // not a well-formed encoding of the current META_FORMAT_VERSION

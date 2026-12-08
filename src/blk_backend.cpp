@@ -9,8 +9,6 @@
 #include <rawstd/logging.h>
 #include <rawstd/uuid.h>
 
-#include <rawstor/protocol.h>
-
 #include <unistd.h>
 
 #include <algorithm>
@@ -322,8 +320,7 @@ std::string Backend::meta_encode(
     RawstdUUIDString account_text;
     rawstd_uuid_to_string(&identity.account, &account_text);
 
-    RawstorFrameConfig wire;
-    if (rawstor_frame_config_encode(&wire, &c) != 0) {
+    if (!rawstor_object_membership_valid(&c)) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
 
@@ -436,8 +433,7 @@ void Backend::meta_decode(
     c.role = static_cast<RawstorObjectMemberRole>(role);
     identity->width = static_cast<uint8_t>(width);
 
-    RawstorFrameConfig wire;
-    if (rawstor_frame_config_encode(&wire, &c) != 0) {
+    if (!rawstor_object_membership_valid(&c)) {
         RAWSTD_THROW_SYSTEM_ERROR(EILSEQ);
     }
 }

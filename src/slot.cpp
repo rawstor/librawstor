@@ -6,7 +6,6 @@
 
 #include <rawstor/location.h>
 #include <rawstor/object.h>
-#include <rawstor/protocol.h>
 
 #include <rawio/awaitable.hpp>
 #include <rawio/queue.hpp>
@@ -2000,9 +1999,9 @@ rawstd::Task<bool> Slot::_sync_accept(
     const RawstorObjectBallot& ballot, const RawstorObjectBallot& next,
     const RawstorObjectConfig& config, RawstorObjectMeta& meta
 ) {
-    RawstorFrameConfig wire;
     if (member_index >= RAWSTOR_OBJECT_MAX_WIDTH ||
-        rawstor_frame_config_encode(&wire, &config) != 0) {
+        config.role > RAWSTOR_OBJECT_MEMBER_HEALING ||
+        !rawstor_object_membership_valid(&config)) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
 
