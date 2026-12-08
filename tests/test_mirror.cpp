@@ -627,6 +627,17 @@ TEST(MirrorQuorumTest, membership_this_writer_cannot_count_is_not_opened) {
     RawstorObject* object = nullptr;
     EXPECT_EQ(target_open(queue, members.target_all(), &object), -EOPNOTSUPP);
 
+    // A forced read-only open counts no quorum and still reads.
+    ASSERT_EQ(
+        target_open(
+            queue, members.target_all(), &object,
+            RAWSTOR_FORCE | RAWSTOR_READONLY
+        ),
+        0
+    );
+    EXPECT_EQ(object_close(queue, object), 0);
+    object = nullptr;
+
     // A change adding a third member.
     rawstor::tests::Configuration later{};
     for (size_t i = 0; i < 2; ++i) {
@@ -670,6 +681,18 @@ TEST(MirrorQuorumTest, single_copy_of_a_wider_membership_is_not_opened) {
 
     RawstorObject* object = nullptr;
     EXPECT_EQ(target_open(queue, members.target_all(), &object), -EOPNOTSUPP);
+
+    // A forced read-only open counts no quorum and still reads.
+    ASSERT_EQ(
+        target_open(
+            queue, members.target_all(), &object,
+            RAWSTOR_FORCE | RAWSTOR_READONLY
+        ),
+        0
+    );
+    std::string data(4, 'x');
+    object_read(queue, object, data.data(), data.size(), 0);
+    EXPECT_EQ(object_close(queue, object), 0);
 }
 
 // A writer that finds, on a refused write, a membership another writer

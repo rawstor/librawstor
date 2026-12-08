@@ -1095,8 +1095,10 @@ Chunk::Chunk(
     if (!_control->initialized()) {
         if (_members.size() == 1) {
             // A membership this writer cannot count quorums for is not
-            // served.
-            if (!membership_supported(_members.front().meta.config, 1)) {
+            // served, except to a forced read-only open, which needs no
+            // quorum.
+            if (!_skip_quorum &&
+                !membership_supported(_members.front().meta.config, 1)) {
                 rawstd_error("Unsupported chunk membership\n");
                 RAWSTD_THROW_SYSTEM_ERROR(EOPNOTSUPP);
             }
@@ -2146,9 +2148,10 @@ void Chunk::_reconcile_sync_set() {
         sync_id = current->sync_id;
         sync_id_history = current->sync_id_history;
     }
-    // A membership this writer cannot count quorums for is not served.
+    // A membership this writer cannot count quorums for is not served,
+    // except to a forced read-only open, which needs no quorum.
     for (const Member& m : _members) {
-        if (m.reachable &&
+        if (!_skip_quorum && m.reachable &&
             !membership_supported(m.meta.config, _members.size())) {
             rawstd_error("Unsupported chunk membership\n");
             RAWSTD_THROW_SYSTEM_ERROR(EOPNOTSUPP);
