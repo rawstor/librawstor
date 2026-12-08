@@ -17,6 +17,7 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <memory>
@@ -267,6 +268,7 @@ TEST(OstLocationInfoTest, cancel_all_stops_retries) {
         reply.response.head.cmd = RAWSTOR_CMD_HANDSHAKE;
         reply.response.head.cid = request.head.cid;
         reply.response.body.res = sizeof(reply.payload);
+        reply.payload.features = RAWSTOR_FEATURES_REQUIRED;
         ssize_t ignored = send(fd, &reply, sizeof(reply), MSG_NOSIGNAL);
         (void)ignored;
     };
@@ -335,6 +337,63 @@ TEST(OstLocationInfoTest, cancel_all_stops_retries) {
         ::close(second_fd);
     }
     ::close(listen_fd);
+}
+
+// A server that does not accept the required capabilities is refused: its
+// frames would be laid out differently. The request is never sent.
+TEST(OstLocationInfoTest, server_without_a_required_feature_is_refused) {
+    ScopedOpts opts(2);
+
+    int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(listen_fd, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t addr_len = sizeof(addr);
+    ASSERT_EQ(bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), addr_len), 0);
+    ASSERT_EQ(
+        getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &addr_len), 0
+    );
+    ASSERT_EQ(listen(listen_fd, 4), 0);
+    std::atomic<bool> requested{false};
+    std::thread peer([listen_fd, &requested]() {
+        // Every attempt connects again; each is answered without the
+        // required capabilities, and anything after the handshake noted.
+        for (int fd; (fd = accept(listen_fd, nullptr, nullptr)) >= 0;) {
+            RawstorFrameHandshake request;
+            if (recv(fd, &request, sizeof(request), MSG_WAITALL) ==
+                static_cast<ssize_t>(sizeof(request))) {
+                struct {
+                    RawstorFrameResponse response;
+                    RawstorFrameHandshakePayload payload;
+                } reply = {};
+                reply.response.head.magic = RAWSTOR_MAGIC;
+                reply.response.head.cmd = RAWSTOR_CMD_HANDSHAKE;
+                reply.response.head.cid = request.head.cid;
+                reply.response.body.res = sizeof(reply.payload);
+                reply.payload.features =
+                    RAWSTOR_FEATURES_SUPPORTED & ~RAWSTOR_FEATURES_REQUIRED;
+                ssize_t ignored = send(fd, &reply, sizeof(reply), MSG_NOSIGNAL);
+                (void)ignored;
+                RawstorFrameBasic next;
+                if (recv(fd, &next, sizeof(next), MSG_WAITALL) > 0) {
+                    requested = true;
+                }
+            }
+            ::close(fd);
+        }
+    });
+    std::string location =
+        "ost://127.0.0.1:" + std::to_string(ntohs(addr.sin_port));
+
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(8);
+    RawstorLocationInfo info{};
+    EXPECT_EQ(location_info(*queue, location, &info), -EPROTO);
+    EXPECT_FALSE(requested);
+
+    ::shutdown(listen_fd, SHUT_RDWR);
+    ::close(listen_fd);
+    peer.join();
 }
 
 TEST(MdsLocationInfoTest, location_info) {

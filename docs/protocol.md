@@ -228,11 +228,19 @@ none any more -- the lease ran out and the barrier lifted itself.
 
 ### Handshake — 8 bytes
 
-`HANDSHAKE`'s request and response payload. `features` is the set of optional
-protocol features, a bit mask. No feature bits are currently defined. The client offers what it
-has and the server answers with the subset it accepts, which the connection
-then uses; each side ignores the bits it does not know. There is no protocol
-version: features are the only negotiation.
+`HANDSHAKE`'s request and response payload. `features` is the set of
+protocol features, a bit mask. The client offers what it has and the server
+answers with the subset it accepts, which the connection then uses; each
+side ignores the bits it does not know. There is no protocol version:
+features are the only negotiation. Some features are required
+(`RAWSTOR_FEATURES_REQUIRED`): a server answers a client that does not
+offer them `-EPROTO` and closes the connection, and a client refuses a
+server that does not accept them, so that neither reads a frame laid out
+differently.
+
+| Bit | Name | Required | Meaning |
+|---|---|---|---|
+| 0 | `RAWSTOR_FEATURE_MEMBERSHIP` | yes | [Config](#config--144-bytes) carries the membership reference and summary |
 
 ```text
      +0         +1         +2         +3         +4         +5         +6         +7
@@ -370,17 +378,31 @@ client sends back the one the previous page returned and does not read it.
      +-------------------------------------------+
 ```
 
-### Config — 64 bytes
+### Config — 144 bytes
 
-The configuration carries the sync set, the current recovery owner and
-this copy's role: `UNKNOWN = 0`, `IN_SYNC = 1`, `SYNCING = 2`,
-`EXCLUDED = 3`, `HEALING = 4`. A heal decides `HEALING` before copying,
-then `IN_SYNC` after flush at a higher epoch. The copy keeps its quorum
-vote while healing. Both `SYNCING` and `HEALING` record client-written
-ranges for protected `RESYNC` writes. Their transition to `IN_SYNC`
-clears only that copy's LOST state.
+The configuration carries the sync set, the current recovery owner,
+this copy's role and the membership the value refers to. The role is
+`UNKNOWN = 0`, `IN_SYNC = 1`, `SYNCING = 2`, `EXCLUDED = 3`,
+`HEALING = 4`. A heal decides `HEALING` before copying, then `IN_SYNC`
+after flush at a higher epoch. The copy keeps its quorum vote while
+healing. Both `SYNCING` and `HEALING` record client-written ranges for
+protected `RESYNC` writes. Their transition to `IN_SYNC` clears only
+that copy's LOST state.
 
-`reserved[7]` is zero on send and ignored on receive.
+The membership ([Migration](migration.md#membership-and-local-slot-records))
+is a reference and a fixed-size summary, never the addresses of other
+copies: `incarnation` is the MDS database that wrote the value,
+`revision` its immutable membership record, `phase` how the voter sets
+count (`SETTLED = 0`, `ADD = 1`, `JOINT = 2`), `plan_seq` and `plan_gen`
+the plan that last changed the members and its owner's generation, and
+`source` and `target` the voter sets. A plain target has none: every
+membership field is zero. Otherwise `revision` and `source` are set, and
+`target` is set exactly when the phase is not `SETTLED`. A copy accepts a
+value that changes the membership, its own `member` bits included, or its
+role only with a strictly higher `epoch`. A malformed membership is
+refused with `-EINVAL`.
+
+`reserved` is zero on send and ignored on receive.
 
 SYNC_ACCEPT proposes one member's `role`. The complete role vector
 is internal client state. META returns the same per-copy configuration.
@@ -405,12 +427,62 @@ is internal client state. META returns the same per-copy configuration.
      +---------------------------------------------------------------------------------------+
  48  |                                 uint64_t resync_owner                                 |
      |                                                                                       |
-     +----------+----------------------------------------------------------------------------+
- 56  |   role   |                            uint8_t reserved[7]                             |
-     |          |                                                                            |
+     +----------+----------+-----------------------------------------------------------------+
+ 56  |   role   |  phase   |                       uint8_t reserved[6]                       |
+     |          |          |                                                                 |
+     +----------+----------+-----------------------------------------------------------------+
+ 64  |                                  uint64_t incarnation                                 |
+     |                                                                                       |
      +---------------------------------------------------------------------------------------+
-64
+ 72  |                                   uint64_t revision                                   |
+     |                                                                                       |
+     +---------------------------------------------------------------------------------------+
+ 80  |                                   uint64_t plan_seq                                   |
+     |                                                                                       |
+     +---------------------------------------------------------------------------------------+
+ 88  |                                   uint64_t plan_gen                                   |
+     |                                                                                       |
+     +---------------------------------------------------------------------------------------+
+ 96  |                               VoterSet source (24 bytes)                              |
+     |                                                                                       |
+104  |                                                                                       |
+     |                                                                                       |
+112  |                                                                                       |
+     |                                                                                       |
+     +---------------------------------------------------------------------------------------+
+120  |                               VoterSet target (24 bytes)                              |
+     |                                                                                       |
+128  |                                                                                       |
+     |                                                                                       |
+136  |                                                                                       |
+     |                                                                                       |
+     +---------------------------------------------------------------------------------------+
+144
 ```
+
+### VoterSet — 24 bytes
+
+One voter set of the membership summary. The set is named by the
+`incarnation` and `revision` that first made it count; `data` and
+`witnesses` are its size by allocation kind, unreachable members
+included; `member` is 1 if the receiving copy belongs to it. All zero:
+no set.
+
+```text
+     +0         +1         +2         +3         +4         +5         +6         +7
+     +---------------------------------------------------------------------------------------+
+  0  |                                  uint64_t incarnation                                 |
+     |                                                                                       |
+     +---------------------------------------------------------------------------------------+
+  8  |                                   uint64_t revision                                   |
+     |                                                                                       |
+     +----------+----------+----------+------------------------------------------------------+
+ 16  |   data   |witnesses |  member  |                 uint8_t reserved[5]                  |
+     |          |          |          |                                                      |
+     +----------+----------+----------+------------------------------------------------------+
+24
+```
+
 
 ### Ballot — 16 bytes
 
@@ -447,7 +519,7 @@ OST shutdown stops socket reception, including incomplete requests, then
 drains admitted requests and slot departures before destroying the I/O queue,
 allowing the final consistency state to reach storage.
 
-### SyncPropose — 120 bytes
+### SyncPropose — 200 bytes
 
 SYNC_PREPARE uses the object ID, chunk offset and ballot. SYNC_ACCEPT also
 sends `next` and the receiving member's configuration. The role is carried
@@ -474,7 +546,7 @@ in `config.role`.
  48  |                                                                                       |
      |                                                                                       |
      +---------------------------------------------------------------------------------------+
- 56  |                                Config config (64 bytes)                               |
+ 56  |                               Config config (144 bytes)                               |
      |                                                                                       |
  64  |                                                                                       |
      |                                                                                       |
@@ -490,9 +562,30 @@ in `config.role`.
      |                                                                                       |
 112  |                                                                                       |
      |                                                                                       |
+120  |                                                                                       |
+     |                                                                                       |
+128  |                                                                                       |
+     |                                                                                       |
+136  |                                                                                       |
+     |                                                                                       |
+144  |                                                                                       |
+     |                                                                                       |
+152  |                                                                                       |
+     |                                                                                       |
+160  |                                                                                       |
+     |                                                                                       |
+168  |                                                                                       |
+     |                                                                                       |
+176  |                                                                                       |
+     |                                                                                       |
+184  |                                                                                       |
+     |                                                                                       |
+192  |                                                                                       |
+     |                                                                                       |
      +---------------------------------------------------------------------------------------+
-120
+200
 ```
+
 
 ### Allocate — 60 bytes
 
@@ -607,7 +700,7 @@ null-terminated. An OST answers `-ENOSYS`.
      +---------------------+
 ```
 
-### Meta — 128 bytes
+### Meta — 208 bytes
 
 The response describes one copy. `config.role` is its own
 `RawstorObjectMemberRole` at `config.epoch`. Clients reconstruct membership from the
@@ -627,7 +720,7 @@ local roles reported by the members.
  24  |  state   |  chunk_  |  width   | member_  |              uint32_t writers             |
      |          |  shift   |          |   role   |                                           |
      +----------+----------+----------+----------+-------------------------------------------+
- 32  |                                Config config (64 bytes)                               |
+ 32  |                               Config config (144 bytes)                               |
      |                                                                                       |
  40  |                                                                                       |
      |                                                                                       |
@@ -643,24 +736,45 @@ local roles reported by the members.
      |                                                                                       |
  88  |                                                                                       |
      |                                                                                       |
-     +---------------------------------------------------------------------------------------+
- 96  |                               Ballot promised (16 bytes)                              |
+ 96  |                                                                                       |
      |                                                                                       |
 104  |                                                                                       |
      |                                                                                       |
-     +---------------------------------------------------------------------------------------+
-112  |                               Ballot accepted (16 bytes)                              |
+112  |                                                                                       |
      |                                                                                       |
 120  |                                                                                       |
      |                                                                                       |
+128  |                                                                                       |
+     |                                                                                       |
+136  |                                                                                       |
+     |                                                                                       |
+144  |                                                                                       |
+     |                                                                                       |
+152  |                                                                                       |
+     |                                                                                       |
+160  |                                                                                       |
+     |                                                                                       |
+168  |                                                                                       |
+     |                                                                                       |
      +---------------------------------------------------------------------------------------+
-128
+176  |                               Ballot promised (16 bytes)                              |
+     |                                                                                       |
+184  |                                                                                       |
+     |                                                                                       |
+     +---------------------------------------------------------------------------------------+
+192  |                               Ballot accepted (16 bytes)                              |
+     |                                                                                       |
+200  |                                                                                       |
+     |                                                                                       |
+     +---------------------------------------------------------------------------------------+
+208
 ```
 
-### SyncReply — 129 bytes
+
+### SyncReply — 209 bytes
 
 `SYNC_PREPARE` and `SYNC_ACCEPT` return an `ok` byte followed by
-[Meta](#meta--128-bytes) at offset 1. Both acceptance and refusal return the
+[Meta](#meta--208-bytes) at offset 1. Both acceptance and refusal return the
 copy's actual record. The C callback returns 1 for acceptance, 0 for
 refusal, or negative errno for failure.
 

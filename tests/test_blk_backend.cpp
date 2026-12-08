@@ -629,6 +629,130 @@ TEST(BlkBackendTest, meta_decode_rejects_wrong_version) {
     );
 }
 
+namespace {
+// A joint value of a change, every membership field at its widest.
+RawstorObjectConfig widest_membership() {
+    RawstorObjectConfig c{};
+    c.epoch = ~0ull;
+    c.role = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
+    c.incarnation = ~0ull;
+    c.revision = ~0ull;
+    c.phase = RAWSTOR_OBJECT_PHASE_JOINT;
+    c.plan_seq = ~0ull;
+    c.plan_gen = ~0ull;
+    c.source = {~0ull, ~0ull, 255, 255, 1};
+    c.target = {~0ull, ~0ull - 1, 255, 255, 0};
+    return c;
+}
+} // namespace
+
+// The membership a copy records comes back as it was written, and the widest
+// one still fits a file:// copy's fixed-size record (META_MAX_SIZE).
+TEST(BlkBackendTest, meta_encode_decode_round_trips_the_membership) {
+    const RawstorObjectConfig c = widest_membership();
+    RawstorObjectBallot ballot{~0ull, ~0ull};
+    rawstor::blk::Backend::ChunkIdentity identity{
+        RAWSTOR_MEMBER_WITNESS, 255, ~0ull, ~0ull, {}
+    };
+    std::string encoded = MetadataBackend::meta_encode(
+        RAWSTOR_OBJECT_SYNC_STATE_LOST, c, ballot, ballot, identity
+    );
+
+    RawstorObjectSyncStateValue state{};
+    RawstorObjectConfig d{};
+    RawstorObjectBallot promised{};
+    RawstorObjectBallot accepted{};
+    rawstor::blk::Backend::ChunkIdentity decoded_identity;
+    MetadataBackend::meta_decode(
+        encoded, &state, &d, &promised, &accepted, &decoded_identity
+    );
+    EXPECT_EQ(d.incarnation, c.incarnation);
+    EXPECT_EQ(d.revision, c.revision);
+    EXPECT_EQ(d.phase, c.phase);
+    EXPECT_EQ(d.plan_seq, c.plan_seq);
+    EXPECT_EQ(d.plan_gen, c.plan_gen);
+    EXPECT_TRUE(rawstor_object_same_membership(&d, &c, 1));
+    EXPECT_EQ(d.source.member, 1u);
+    EXPECT_EQ(d.target.member, 0u);
+    EXPECT_EQ(d.target.revision, ~0ull - 1);
+    EXPECT_EQ(d.role, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+}
+
+// A record written before the membership existed is a plain target's: a
+// settled value of revision 0 with an empty summary.
+TEST(BlkBackendTest, meta_decode_reads_a_version_1_record_as_plain) {
+    RawstorObjectSyncStateValue state{};
+    RawstorObjectConfig config{};
+    RawstorObjectBallot promised{};
+    RawstorObjectBallot accepted{};
+    rawstor::blk::Backend::ChunkIdentity identity;
+    MetadataBackend::meta_decode(
+        "version=1:state=1:epoch=5:sync_id=2a:h0=7:h1=0:h2=0:h3=0:"
+        "resync_owner=0:promised=3.4:accepted=3.4:role=1:member_role=1:"
+        "width=2:chunk_size=1000:size=4000:"
+        "account=018f4e2a-0000-7000-8000-000000000001",
+        &state, &config, &promised, &accepted, &identity
+    );
+    EXPECT_EQ(config.epoch, 5u);
+    EXPECT_EQ(config.sync_id, 0x2au);
+    EXPECT_EQ(config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    const RawstorObjectConfig plain{};
+    EXPECT_TRUE(rawstor_object_same_membership(&config, &plain, 1));
+    EXPECT_EQ(identity.width, 2u);
+}
+
+// Neither side stores a membership that is not well formed: a settled value
+// with a target, a joint value without one, or a revision with no voters.
+TEST(BlkBackendTest, meta_rejects_a_malformed_membership) {
+    rawstor::blk::Backend::ChunkIdentity identity{
+        RAWSTOR_MEMBER_DATA, 1, 0, 0x1000, {}
+    };
+    RawstorObjectBallot ballot{};
+    RawstorObjectConfig settled_with_target = widest_membership();
+    settled_with_target.phase = RAWSTOR_OBJECT_PHASE_SETTLED;
+    RawstorObjectConfig joint_without_target = widest_membership();
+    joint_without_target.target = {};
+    RawstorObjectConfig revision_without_voters{};
+    revision_without_voters.revision = 3;
+    RawstorObjectConfig unknown_phase = widest_membership();
+    unknown_phase.phase = static_cast<RawstorObjectMembershipPhase>(3);
+    for (const RawstorObjectConfig& config :
+         {settled_with_target, joint_without_target, revision_without_voters,
+          unknown_phase}) {
+        try {
+            MetadataBackend::meta_encode(
+                RAWSTOR_OBJECT_SYNC_STATE_CLEAN, config, ballot, ballot,
+                identity
+            );
+            ADD_FAILURE() << "encoded";
+        } catch (const std::system_error& e) {
+            EXPECT_EQ(e.code().value(), EINVAL);
+        }
+    }
+
+    // The same, read from a record: a settled value naming a target.
+    std::string encoded = MetadataBackend::meta_encode(
+        RAWSTOR_OBJECT_SYNC_STATE_CLEAN, widest_membership(), ballot, ballot,
+        identity
+    );
+    const std::string joint = ":phase=2:";
+    size_t at = encoded.find(joint);
+    ASSERT_NE(at, std::string::npos);
+    encoded.replace(at, joint.size(), ":phase=0:");
+    RawstorObjectSyncStateValue state{};
+    RawstorObjectConfig config{};
+    RawstorObjectBallot promised{};
+    RawstorObjectBallot accepted{};
+    try {
+        MetadataBackend::meta_decode(
+            encoded, &state, &config, &promised, &accepted, &identity
+        );
+        ADD_FAILURE() << "decoded";
+    } catch (const std::system_error& e) {
+        EXPECT_EQ(e.code().value(), EILSEQ);
+    }
+}
+
 // A witness (docs/mds.md, "Witness (stage 3)") isn't reachable through
 // any public API yet -- no placement code anywhere ever passes
 // RAWSTOR_MEMBER_WITNESS to Slot::create()/Backend::create() -- so this

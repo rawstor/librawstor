@@ -12,11 +12,12 @@ document's own numbering (see [Implementation stages](#implementation-stages));
 | Topology refuses to drop a location that still holds chunks or version members | — | ✅ | `mds/src/store.cpp` |
 | List the locations of an MDS topology | 0 | ✅ | `LIST_LOCATIONS`, `rawstor location list`, `rawstor_location_topology()`, pyrawstor `Location.locations()` |
 | List the objects with a slot or a version member on one location | 0 | ✅ | `LIST` of an MDS limited by a location URI: `mds/src/store.cpp`, `rawstor object list --held-by`, `rawstor_location_list_held()`, pyrawstor `Location.objects(ost_id=)`; [MDS side](#mds-side) |
-| `incarnation`/`plan_seq`/`plan_gen` in the value; `RELEASE` bounded by the plan; a leftover never adopted | 1 | ❌ | [Idempotency](#idempotency) |
+| `incarnation`/`plan_seq`/`plan_gen` in the value; `RELEASE` bounded by the plan; a leftover never adopted | 1 | 🟡 | in the value; the bounded `RELEASE` and the leftover rules are not: [Idempotency](#idempotency) |
 | A one-member chunk keeps a register; epoch 0 refused once recorded | 1 | ✅ | [One copy](#a-one-copy-chunk); `src/target.cpp` (`initialize_members()`), `src/slot.cpp` (`Admission::admit()`) |
-| MDS-owned immutable membership records; on slots a revision reference, a quorum summary and the local role | 1 | ❌ | [Membership and local slot records](#membership-and-local-slot-records) |
+| On slots a revision reference, plan guards, a quorum summary and the local role; a new membership needs a higher epoch; `HANDSHAKE` capability | 1 | ✅ | `RawstorFrameConfig`, `META_FORMAT_VERSION` 2, `Slot::_sync_accept()`; [Membership and local slot records](#membership-and-local-slot-records) |
+| MDS-owned immutable membership records | 1 | ❌ | [Immutable membership records in MDS](#immutable-membership-records-in-mds) |
 | Reconstruct completes or aborts an interrupted change through the register | 1 | ❌ | [Recovery](#reconstructing-after-loss-of-the-mds-database) |
-| Quorum over voters; joint decision for a change of voters | 1 | ❌ | [The change](#the-change-as-register-decisions) |
+| Quorum over voters; joint decision for a change of voters | 1 | ❌ | [The change](#the-change-as-register-decisions); until then a writer serves only a settled membership whose voters are its members (`membership_supported()`, `src/chunk.cpp`) |
 | A running writer follows a member change (`-ESTALE`, refresh `RESOLVE`) | 1 | ❌ | [Following a change](#how-a-writer-follows-a-change) |
 | Placement of added slots next to kept ones | 2 | ❌ | [MDS side](#mds-side) |
 | MDS operation and plan records, ownership leases, `OBJ_OPERATION_*`, `OBJ_RECONFIGURE_*` | 2 | ❌ | [MDS side](#mds-side) |

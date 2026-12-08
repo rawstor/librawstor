@@ -1817,8 +1817,29 @@ TEST(OstClientTest, an_ost_has_no_topology) {
     EXPECT_EQ(client.recv_response().body.res, -ENOSYS);
 }
 
+// A client that does not offer the required capabilities is refused: it would
+// lay out the frames that depend on them differently.
+TEST(OstClientTest, handshake_without_a_required_feature_is_refused) {
+    rawstor::ostserver::tests::TmpDir dir;
+    int listen_fd = rawstor::ostserver::Server::bind_listen("127.0.0.1", 0);
+    rawstor::ostserver::Server server(256, listen_fd, dir.uri().c_str());
+
+    rawstor::ostserver::tests::Queue queue;
+    auto [raw_client, client_fd] = connect_client(server, queue, false);
+    ClientCleanup server_client(std::move(raw_client), queue);
+    rawstor::ostserver::tests::Client client(client_fd);
+
+    client.send_handshake(
+        RAWSTOR_FEATURES_SUPPORTED & ~RAWSTOR_FEATURE_MEMBERSHIP
+    );
+    ASSERT_TRUE(pump_until(queue, [&] {
+        return client.bytes_available() >= sizeof(RawstorFrameResponse);
+    }));
+    EXPECT_EQ(client.recv_response().body.res, -EPROTO);
+}
+
 // HANDSHAKE answers with the subset of the offered features the server
-// knows; none is defined yet, so whatever is offered, none is accepted.
+// knows: whatever else is offered is not accepted.
 TEST(OstClientTest, handshake_accepts_no_unknown_feature) {
     rawstor::ostserver::tests::TmpDir dir;
     int listen_fd = rawstor::ostserver::Server::bind_listen("127.0.0.1", 0);

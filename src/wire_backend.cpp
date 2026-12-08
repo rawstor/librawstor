@@ -710,8 +710,11 @@ rawstd::Task<void> Backend::_wire_handshake() {
     }
     RawstorFrameHandshakePayload reply;
     memcpy(&reply, response.data(), sizeof(reply));
-    // The server accepts a subset of what was offered.
-    if (reply.features & ~RAWSTOR_FEATURES_SUPPORTED) {
+    // The server accepts a subset of what was offered, the required
+    // capabilities included.
+    if ((reply.features & ~RAWSTOR_FEATURES_SUPPORTED) ||
+        (reply.features & RAWSTOR_FEATURES_REQUIRED) !=
+            RAWSTOR_FEATURES_REQUIRED) {
         RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
     }
     _features = reply.features;

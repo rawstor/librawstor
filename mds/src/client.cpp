@@ -283,6 +283,12 @@ rawstd::Task<void> Client::_dispatch(
             rawstd_error("fd %d: A second handshake\n", fd);
             RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
         }
+        if ((payload.features & RAWSTOR_FEATURES_REQUIRED) !=
+            RAWSTOR_FEATURES_REQUIRED) {
+            co_await client->_send_response(head.cmd, head.cid, -EPROTO);
+            rawstd_error("fd %d: The client lacks a required capability\n", fd);
+            RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+        }
         client->_handshaken = true;
         // The capabilities both sides know.
         RawstorFrameHandshakePayload reply{

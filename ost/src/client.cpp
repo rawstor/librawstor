@@ -402,6 +402,16 @@ rawstd::DetachedTask Client::_recv_pump(std::weak_ptr<Client> weak, int fd) {
                     rawstd_error("fd %d: A second handshake\n", fd);
                     RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
                 }
+                if ((handshake.features & RAWSTOR_FEATURES_REQUIRED) !=
+                    RAWSTOR_FEATURES_REQUIRED) {
+                    co_await client->_send_response(
+                        head.cmd, head.cid, -EPROTO, 0
+                    );
+                    rawstd_error(
+                        "fd %d: The client lacks a required capability\n", fd
+                    );
+                    RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+                }
                 client->_handshaken = true;
                 _handshake(weak, head, handshake);
                 rawstd::DetachedTask::rethrow_if_pending();

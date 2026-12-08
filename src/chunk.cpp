@@ -1,5 +1,6 @@
 #include "chunk.hpp"
 #include <rawstor/object.h>
+#include <rawstor/protocol.h>
 
 #include "config.h"
 #include "file_backend.hpp"
@@ -76,7 +77,39 @@ bool member_has_config(
            memcmp(
                member.config.sync_id_history, config.sync_id_history,
                sizeof(config.sync_id_history)
-           ) == 0;
+           ) == 0 &&
+           rawstor_object_same_membership(&member.config, &config, 0);
+}
+
+// Carries the membership of `from` into `to`: a health change keeps the
+// revision, the phase, the plan guards and the summary it was decided under.
+void copy_membership(
+    RawstorObjectConfig& to, const RawstorObjectConfig& from
+) noexcept {
+    to.incarnation = from.incarnation;
+    to.revision = from.revision;
+    to.phase = from.phase;
+    to.plan_seq = from.plan_seq;
+    to.plan_gen = from.plan_gen;
+    to.source = from.source;
+    to.target = from.target;
+}
+
+// Whether this writer can count quorums for the membership `config` names:
+// none at all (a plain target), or a settled one whose voters are exactly
+// the `members` this writer has, the copy recording it among them. Voter
+// sets that differ from the members, and the add and joint phases of a
+// change, need the MDS membership record to be counted.
+bool membership_supported(
+    const RawstorObjectConfig& config, size_t members
+) noexcept {
+    if (config.revision == 0) {
+        return true;
+    }
+    return config.phase == RAWSTOR_OBJECT_PHASE_SETTLED &&
+           config.source.member == 1 &&
+           static_cast<size_t>(config.source.data) + config.source.witnesses ==
+               members;
 }
 
 bool member_matches_config(
@@ -713,6 +746,7 @@ public:
             _configuration.config.sync_id_history,
             sizeof(configuration.config.sync_id_history)
         );
+        copy_membership(configuration.config, _configuration.config);
         if (bump) {
             ++configuration.config.epoch;
             configuration.config.sync_id = random_sync_id();
@@ -1849,8 +1883,13 @@ rawstd::Task<void> Chunk::_decide(
         auto decided = co_await c.proposer().change(
             transport,
             [&](const MirrorConfig& current) -> std::optional<MirrorConfig> {
-                if (current.config.epoch > c.epoch() &&
-                    transport.observed_epoch > c.epoch()) {
+                // So is a membership this writer does not know: it changes
+                // only by a reconfiguration, never by a health decision.
+                if ((current.config.epoch > c.epoch() &&
+                     transport.observed_epoch > c.epoch()) ||
+                    !rawstor_object_same_membership(
+                        &current.config, &value.config, 0
+                    )) {
                     foreign = current;
                     return std::nullopt;
                 }
@@ -1879,6 +1918,13 @@ rawstd::Task<void> Chunk::_decide(
     if (foreign) {
         {
             std::lock_guard<std::mutex> guard(c.mutex());
+            // A membership whose quorums this writer cannot count pauses
+            // its acknowledgements, as a lost quorum does.
+            if (!membership_supported(foreign->config, _members.size())) {
+                rawstd_error("Unsupported chunk membership\n");
+                c.freeze_locked();
+                RAWSTD_THROW_SYSTEM_ERROR(EIO);
+            }
             _adopt_locked(*foreign);
         }
         RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
@@ -2094,6 +2140,14 @@ void Chunk::_reconcile_sync_set() {
         sync_id = current->sync_id;
         sync_id_history = current->sync_id_history;
     }
+    // A membership this writer cannot count quorums for is not served.
+    for (const Member& m : _members) {
+        if (m.reachable &&
+            !membership_supported(m.meta.config, _members.size())) {
+            rawstd_error("Unsupported chunk membership\n");
+            RAWSTD_THROW_SYSTEM_ERROR(EOPNOTSUPP);
+        }
+    }
     // A configuration only some members recorded, while every member is
     // reachable, was never decided: the members behind it stay.
     bool undecided = false;
@@ -2220,6 +2274,9 @@ void Chunk::_reconcile_sync_set() {
         sizeof(configuration.config.sync_id_history)
     );
     configuration.config.resync_owner = current ? current->resync_owner : 0;
+    if (current) {
+        copy_membership(configuration.config, *current);
+    }
     configuration.roles.resize(_members.size());
     for (size_t i = 0; i < state.size(); ++i) {
         configuration.roles[i] =

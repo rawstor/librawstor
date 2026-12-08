@@ -32,7 +32,9 @@ void serve_handshake(Server& server) {
         },
     };
     server.write("RAWSTOR_CMD_HANDSHAKE >>>", &response, sizeof(response));
-    RawstorFrameHandshakePayload reply = {.features = 0};
+    RawstorFrameHandshakePayload reply = {
+        .features = RAWSTOR_FEATURES_REQUIRED
+    };
     server.write("RAWSTOR_CMD_HANDSHAKE >>>", &reply, sizeof(reply));
 }
 

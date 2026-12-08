@@ -65,6 +65,47 @@ static void format_sync_ids(
     }
 }
 
+/* One voter set as "data+witnesses", followed by "*" when the copy belongs
+ * to it. */
+static size_t format_voter_set(
+    const struct RawstorObjectVoterSet* set, char* buf, size_t size
+) {
+    int n = snprintf(
+        buf, size, "%u+%u%s", (unsigned int)set->data,
+        (unsigned int)set->witnesses, set->member ? "*" : ""
+    );
+    return n < 0 ? 0 : (size_t)n;
+}
+
+/* The membership the copy's record refers to, as "incarnation/revision
+ * phase source[ -> target]" with the incarnation in hexadecimal, or nothing
+ * for a plain target's (revision 0). */
+static int format_membership(
+    const struct RawstorObjectConfig* config, char* buf, size_t size
+) {
+    static const char* const phases[] = {"settled", "add", "joint"};
+    if (config->revision == 0) {
+        return 0;
+    }
+    size_t len = (size_t)snprintf(
+        buf, size, "%llx/%llu %s ", (unsigned long long)config->incarnation,
+        (unsigned long long)config->revision,
+        (unsigned int)config->phase <= RAWSTOR_OBJECT_PHASE_JOINT
+            ? phases[config->phase]
+            : "?"
+    );
+    if (len < size) {
+        len += format_voter_set(&config->source, buf + len, size - len);
+    }
+    if (config->phase != RAWSTOR_OBJECT_PHASE_SETTLED && len < size) {
+        len += (size_t)snprintf(buf + len, size - len, " -> ");
+        if (len < size) {
+            format_voter_set(&config->target, buf + len, size - len);
+        }
+    }
+    return 1;
+}
+
 /* A ballot as "counter:proposer", the proposer in hexadecimal like a sync id.
  */
 static void format_ballot(
@@ -145,7 +186,7 @@ slots_chunk(RawstorCliOp* op, const char* target, RawstorCliTable* table) {
         rawstor_cli_target_location(
             *slot, slot_location, sizeof(slot_location)
         );
-        RawstorCliCell cells[15] = {
+        RawstorCliCell cells[16] = {
             rawstor_cli_cell_size(offset),
             rawstor_cli_cell_string(target),
             rawstor_cli_cell_number(slot_buf, (uint64_t)i),
@@ -158,6 +199,7 @@ slots_chunk(RawstorCliOp* op, const char* target, RawstorCliTable* table) {
         char owner_buf[32];
         char promised_buf[64];
         char accepted_buf[64];
+        char membership_buf[128];
         if (meta->state == RAWSTOR_OBJECT_SYNC_STATE_UNREACHABLE) {
             cells[5] = rawstor_cli_cell_string(NULL);
             cells[6] = rawstor_cli_cell_number(NULL, 0);
@@ -169,6 +211,7 @@ slots_chunk(RawstorCliOp* op, const char* target, RawstorCliTable* table) {
             cells[12] = rawstor_cli_cell_string(NULL);
             cells[13] = rawstor_cli_cell_string(NULL);
             cells[14] = rawstor_cli_cell_string(NULL);
+            cells[15] = rawstor_cli_cell_string(NULL);
         } else {
             snprintf(
                 writers_buf, sizeof(writers_buf), "%u",
@@ -200,6 +243,13 @@ slots_chunk(RawstorCliOp* op, const char* target, RawstorCliTable* table) {
             );
             cells[13] = rawstor_cli_cell_string(promised_buf);
             cells[14] = rawstor_cli_cell_string(accepted_buf);
+            cells[15] = rawstor_cli_cell_string(
+                format_membership(
+                    &meta->config, membership_buf, sizeof(membership_buf)
+                )
+                    ? membership_buf
+                    : NULL
+            );
         }
         if (rawstor_cli_table_add_row(table, cells) < 0) {
             fprintf(stderr, "Out of memory\n");
@@ -250,7 +300,7 @@ int rawstor_cli_slots(const char* target, const RawstorCliOutput* output) {
         "offset",        "chunk_target", "slot",     "slot_target",
         "slot_location", "member",       "size",     "state",
         "role",          "writers",      "epoch",    "sync_id",
-        "resync_owner",  "promised",     "accepted",
+        "resync_owner",  "promised",     "accepted", "membership",
     };
     static const enum RawstorCliColumnType types[] = {
         RAWSTOR_CLI_COLUMN_SIZE,   RAWSTOR_CLI_COLUMN_STRING,
@@ -260,10 +310,10 @@ int rawstor_cli_slots(const char* target, const RawstorCliOutput* output) {
         RAWSTOR_CLI_COLUMN_STRING, RAWSTOR_CLI_COLUMN_NUMBER,
         RAWSTOR_CLI_COLUMN_NUMBER, RAWSTOR_CLI_COLUMN_STRING,
         RAWSTOR_CLI_COLUMN_STRING, RAWSTOR_CLI_COLUMN_STRING,
-        RAWSTOR_CLI_COLUMN_STRING,
+        RAWSTOR_CLI_COLUMN_STRING, RAWSTOR_CLI_COLUMN_STRING,
     };
     RawstorCliTable* table =
-        rawstor_cli_table_create("slots", columns, types, 15);
+        rawstor_cli_table_create("slots", columns, types, 16);
     if (table == NULL) {
         fprintf(stderr, "Out of memory\n");
         return EXIT_FAILURE;
