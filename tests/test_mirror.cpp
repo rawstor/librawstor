@@ -644,6 +644,79 @@ TEST(MirrorQuorumTest, membership_this_writer_cannot_count_is_not_opened) {
     EXPECT_EQ(target_open(queue, members.target_all(), &object), -EOPNOTSUPP);
 }
 
+// A single copy recording voters it does not stand for alone is not opened
+// either: its writes would be acknowledged without their quorum.
+TEST(MirrorQuorumTest, single_copy_of_a_wider_membership_is_not_opened) {
+    Queue queue(16);
+    Members members(1, "00000000-0000-7000-8000-0000000000b5");
+    RawstorObjectSpec spec{
+        .size = 1ull << 20,
+        .width = 1,
+        .chunk_size = 0,
+        .stripe_width = 0,
+        .failure_domain = 0,
+    };
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+
+    RawstorObjectMeta meta{};
+    ASSERT_EQ(target_meta(queue, members.target(0), &meta), 0);
+    rawstor::tests::Configuration wider{};
+    wider.config = meta.config;
+    ++wider.config.epoch;
+    wider.config.incarnation = 0x77;
+    wider.config.revision = 7;
+    wider.config.source = {0x77, 7, 3, 0, 1};
+    ASSERT_EQ(target_set_config(queue, members.target(0), wider), 0);
+
+    RawstorObject* object = nullptr;
+    EXPECT_EQ(target_open(queue, members.target_all(), &object), -EOPNOTSUPP);
+}
+
+// A writer that finds, on a refused write, a membership another writer
+// decided and that it cannot count quorums for does not take it over: its
+// writes fail rather than be acknowledged by its own members alone.
+TEST(MirrorQuorumTest, write_does_not_take_over_a_membership_it_cannot_count) {
+    Queue queue(16);
+    Members members(2, "00000000-0000-7000-8000-0000000000b6");
+    RawstorObjectSpec spec{
+        .size = 1ull << 20,
+        .width = 2,
+        .chunk_size = 0,
+        .stripe_width = 0,
+        .failure_domain = 0,
+    };
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+
+    RawstorObject* object = nullptr;
+    ASSERT_EQ(target_open(queue, members.target_all(), &object), 0);
+    std::string first = "first";
+    object_write(queue, object, first.data(), first.size(), 0, 0);
+
+    // Three voters behind the two members, decided by the other writer.
+    RawstorObjectMeta before{};
+    ASSERT_EQ(target_meta(queue, members.target(0), &before), 0);
+    rawstor::tests::Configuration decided = before.config;
+    decided.roles.assign(2, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    ++decided.config.epoch;
+    decided.config.incarnation = 0x77;
+    decided.config.revision = 7;
+    decided.config.source = {0x77, 7, 3, 0, 1};
+    ASSERT_EQ(target_set_config(queue, members.target(0), decided), 0);
+    ASSERT_EQ(target_set_config(queue, members.target(1), decided), 0);
+
+    testing::internal::CaptureStderr();
+    std::string second = "second";
+    object_write(queue, object, second.data(), second.size(), 16, EIO);
+    std::string log = testing::internal::GetCapturedStderr();
+    EXPECT_NE(log.find("Unsupported chunk membership"), std::string::npos)
+        << log;
+    for (size_t i = 0; i < 2; ++i) {
+        EXPECT_NE(read_file(members.dat(i)).substr(16, second.size()), second)
+            << i;
+    }
+    object_close(queue, object);
+}
+
 // Closing the object while the online resync is still copying, then
 // destroying the queue: the sweeper's in-flight I/O must not outlive the
 // members' Slots it was issued on. The interrupted copy stays untrusted

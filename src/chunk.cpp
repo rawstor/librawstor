@@ -1094,6 +1094,12 @@ Chunk::Chunk(
     // create() holds the transition lock, so nothing changes it meanwhile.
     if (!_control->initialized()) {
         if (_members.size() == 1) {
+            // A membership this writer cannot count quorums for is not
+            // served.
+            if (!membership_supported(_members.front().meta.config, 1)) {
+                rawstd_error("Unsupported chunk membership\n");
+                RAWSTD_THROW_SYSTEM_ERROR(EOPNOTSUPP);
+            }
             _control->initialize_single(_members.front().meta);
         } else {
             _reconcile_sync_set();
@@ -1918,13 +1924,6 @@ rawstd::Task<void> Chunk::_decide(
     if (foreign) {
         {
             std::lock_guard<std::mutex> guard(c.mutex());
-            // A membership whose quorums this writer cannot count pauses
-            // its acknowledgements, as a lost quorum does.
-            if (!membership_supported(foreign->config, _members.size())) {
-                rawstd_error("Unsupported chunk membership\n");
-                c.freeze_locked();
-                RAWSTD_THROW_SYSTEM_ERROR(EIO);
-            }
             _adopt_locked(*foreign);
         }
         RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
@@ -1941,10 +1940,17 @@ rawstd::Task<void> Chunk::_decide(
  * held: the members it excludes turn STALE here too (this process' sessions
  * to them are dropped, as for any exclusion), the one it names syncing is
  * duplicated onto, and a resync this process runs for a member the decision
- * does not name syncing ends.
+ * does not name syncing ends. A membership whose quorums this writer cannot
+ * count is not taken over: it pauses the writer's acknowledgements, as a lost
+ * quorum does.
  */
 void Chunk::_adopt_locked(const MirrorConfig& v) {
     MirrorControl& c = *_control;
+    if (!membership_supported(v.config, _members.size())) {
+        rawstd_error("Unsupported chunk membership\n");
+        c.freeze_locked();
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
     std::vector<bool> usable(_members.size());
     for (size_t i = 0; i < _members.size(); ++i) {
         usable[i] = _members[i].slot && _members[i].reachable;
