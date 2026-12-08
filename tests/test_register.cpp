@@ -1,4 +1,5 @@
 #include "opts.h"
+#include "register.hpp"
 #include "server.hpp"
 #include "session.hpp"
 #include "target.hpp"
@@ -128,6 +129,80 @@ TEST(RegisterTest, file_member_promises_and_accepts) {
     EXPECT_FALSE(run(*queue, target.sync_prepare(*queue, 0, {4, 9}, reply)));
 }
 
+// A member takes a value that changes the membership its record refers to,
+// its own `member` bits included, only with a higher epoch, as it takes a new
+// role; a health change keeps the membership at a higher epoch.
+TEST(RegisterTest, file_member_takes_a_new_membership_with_a_higher_epoch) {
+    rawstor::tests::TmpDir dir;
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(64);
+    RawstdUUID id = new_id();
+    rawstor::Target target(
+        {rawstd::URI(rawstd::URI(dir.uri()), id_string(id))}
+    );
+    RawstorObjectSpec spec{
+        .size = 1u << 20,
+        .width = 1,
+        .chunk_size = 0,
+        .stripe_width = 0,
+        .failure_domain = 0,
+    };
+    run(*queue, target.create(*queue, spec));
+    auto record = [&] {
+        return run(*queue,
+                   run(*queue, target.chunks(*queue)).front().meta(*queue))
+            .front();
+    };
+    auto accept = [&](const RawstorObjectConfig& config) {
+        RawstorObjectMeta reply{};
+        return run(
+            *queue,
+            target.sync_accept(
+                *queue, 0, rawstor::tests::above(record()), {}, config, reply
+            )
+        );
+    };
+
+    const RawstorObjectConfig created = record().config;
+    ASSERT_GT(created.epoch, 0u);
+    EXPECT_EQ(created.revision, 0u);
+
+    RawstorObjectConfig managed = created;
+    managed.incarnation = 0x5;
+    managed.revision = 1;
+    managed.source = {0x5, 1, 1, 0, 1};
+    EXPECT_FALSE(accept(managed));
+    EXPECT_EQ(record().config.revision, 0u);
+
+    ++managed.epoch;
+    EXPECT_TRUE(accept(managed));
+    RawstorObjectConfig recorded = record().config;
+    EXPECT_TRUE(rawstor_object_same_membership(&recorded, &managed, 1));
+
+    RawstorObjectConfig not_a_member = managed;
+    not_a_member.source.member = 0;
+    EXPECT_FALSE(accept(not_a_member));
+    EXPECT_EQ(record().config.source.member, 1u);
+
+    RawstorObjectConfig health = managed;
+    ++health.epoch;
+    health.sync_id_history[0] = health.sync_id;
+    health.sync_id = 0x42;
+    EXPECT_TRUE(accept(health));
+    recorded = record().config;
+    EXPECT_EQ(recorded.sync_id, 0x42u);
+    EXPECT_TRUE(rawstor_object_same_membership(&recorded, &managed, 1));
+
+    RawstorObjectConfig malformed = health;
+    ++malformed.epoch;
+    malformed.phase = RAWSTOR_OBJECT_PHASE_JOINT;
+    try {
+        accept(malformed);
+        ADD_FAILURE() << "accepted";
+    } catch (const std::system_error& e) {
+        EXPECT_EQ(e.code().value(), EINVAL);
+    }
+}
+
 // A request may move a member's counters forward by a bounded amount: a
 // peer cannot exhaust the counter space, which no proposer could recover
 // from. The bound is counted from what the member holds.
@@ -233,6 +308,9 @@ TEST(RegisterTest, ost_member_request_and_reply) {
     config.sync_id_history[0] = 0x22;
     config.resync_owner = 0x77;
     config.role = RAWSTOR_OBJECT_MEMBER_SYNCING;
+    config.incarnation = 0xabc;
+    config.revision = 12;
+    config.source = {0xabc, 12, 2, 1, 1};
     RawstorObjectMeta reply{};
     rawstd::Task<bool> task =
         target.sync_accept(*queue, 1, {5, 0x77}, {6, 0x77}, config, reply);
@@ -252,6 +330,12 @@ TEST(RegisterTest, ost_member_request_and_reply) {
     EXPECT_EQ(seen.payload.config.sync_id_history[0], 0x22u);
     EXPECT_EQ(seen.payload.config.resync_owner, 0x77u);
     EXPECT_EQ(seen.payload.config.role, RAWSTOR_OBJECT_MEMBER_SYNCING);
+    EXPECT_EQ(seen.payload.config.incarnation, 0xabcu);
+    EXPECT_EQ(seen.payload.config.revision, 12u);
+    EXPECT_EQ(seen.payload.config.phase, RAWSTOR_OBJECT_PHASE_SETTLED);
+    EXPECT_EQ(seen.payload.config.source.data, 2u);
+    EXPECT_EQ(seen.payload.config.source.witnesses, 1u);
+    EXPECT_EQ(seen.payload.config.source.member, 1u);
 
     struct {
         RawstorFrameResponse response;
@@ -270,6 +354,9 @@ TEST(RegisterTest, ost_member_request_and_reply) {
     out.reply.meta.writers = 4;
     out.reply.meta.config.epoch = 8;
     out.reply.meta.config.role = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
+    out.reply.meta.config.incarnation = 0xabc;
+    out.reply.meta.config.revision = 13;
+    out.reply.meta.config.source = {0xabc, 12, 2, 1, 0, {}};
     out.reply.meta.promised = {9, 0x11};
     out.reply.meta.accepted = {8, 0x11};
     server.write("SYNC_ACCEPT >>>", &out, sizeof(out));
@@ -281,6 +368,9 @@ TEST(RegisterTest, ost_member_request_and_reply) {
     EXPECT_EQ(reply.promised.counter, 9u);
     EXPECT_EQ(reply.accepted.proposer, 0x11u);
     EXPECT_EQ(reply.config.role, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    EXPECT_EQ(reply.config.revision, 13u);
+    EXPECT_EQ(reply.config.source.revision, 12u);
+    EXPECT_EQ(reply.config.source.member, 0u);
 }
 
 TEST(RegisterTest, c_api_reports_acceptance_refusal_and_errors_in_result) {

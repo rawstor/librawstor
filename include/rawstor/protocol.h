@@ -483,9 +483,25 @@ struct RawstorFrameIO {
 } RAWSTOR_PACKED;
 
 /*
+ * One voter set of a membership summary (struct RawstorObjectVoterSet,
+ * <rawstor/target.h>): its name, its size by allocation kind and whether the
+ * receiving copy belongs to it.
+ */
+struct RawstorFrameVoterSet {
+    uint64_t incarnation;
+    uint64_t revision;
+    uint8_t data;
+    uint8_t witnesses;
+    uint8_t member;
+    uint8_t reserved[5];
+} RAWSTOR_PACKED;
+
+/*
  * The chunk's configuration (struct RawstorObjectConfig, <rawstor/
- * target.h>): its sync set, resync ownership and the
- * receiving copy's own role.
+ * target.h>): its sync set, resync ownership, the receiving copy's own role
+ * and the membership the value refers to (docs/migration.md, "Membership and
+ * local slot records"): a fixed-size reference and summary, never the
+ * addresses of other copies.
  * sync_id_history length must match RAWSTOR_OBJECT_SYNC_ID_HISTORY.
  */
 struct RawstorFrameConfig {
@@ -494,7 +510,14 @@ struct RawstorFrameConfig {
     uint64_t sync_id_history[4];
     uint64_t resync_owner;
     uint8_t role;
-    uint8_t reserved[7];
+    uint8_t phase; /* enum RawstorObjectMembershipPhase */
+    uint8_t reserved[6];
+    uint64_t incarnation;
+    uint64_t revision;
+    uint64_t plan_seq;
+    uint64_t plan_gen;
+    struct RawstorFrameVoterSet source;
+    struct RawstorFrameVoterSet target;
 } RAWSTOR_PACKED;
 
 /*
@@ -785,6 +808,28 @@ struct RawstorFrameObjVersionCommittedPayload {
  * conversions return zero on success or a positive errno value; the output
  * is unspecified on failure. They validate representation, not transitions.
  */
+static inline void rawstor_frame_voter_set_encode(
+    struct RawstorFrameVoterSet* out, const struct RawstorObjectVoterSet* in
+) {
+    memset(out, 0, sizeof(*out));
+    out->incarnation = in->incarnation;
+    out->revision = in->revision;
+    out->data = in->data;
+    out->witnesses = in->witnesses;
+    out->member = in->member;
+}
+
+static inline void rawstor_frame_voter_set_decode(
+    const struct RawstorFrameVoterSet* in, struct RawstorObjectVoterSet* out
+) {
+    memset(out, 0, sizeof(*out));
+    out->incarnation = in->incarnation;
+    out->revision = in->revision;
+    out->data = in->data;
+    out->witnesses = in->witnesses;
+    out->member = in->member;
+}
+
 static inline int rawstor_frame_config_encode(
     struct RawstorFrameConfig* out, const struct RawstorObjectConfig* in
 ) {
@@ -795,10 +840,18 @@ static inline int rawstor_frame_config_encode(
         out->sync_id_history, in->sync_id_history, sizeof(out->sync_id_history)
     );
     out->resync_owner = in->resync_owner;
-    if ((unsigned int)in->role > RAWSTOR_OBJECT_MEMBER_HEALING) {
+    if ((unsigned int)in->role > RAWSTOR_OBJECT_MEMBER_HEALING ||
+        !rawstor_object_membership_valid(in)) {
         return EINVAL;
     }
     out->role = (uint8_t)in->role;
+    out->phase = (uint8_t)in->phase;
+    out->incarnation = in->incarnation;
+    out->revision = in->revision;
+    out->plan_seq = in->plan_seq;
+    out->plan_gen = in->plan_gen;
+    rawstor_frame_voter_set_encode(&out->source, &in->source);
+    rawstor_frame_voter_set_encode(&out->target, &in->target);
     return 0;
 }
 
@@ -812,10 +865,21 @@ static inline int rawstor_frame_config_decode(
         out->sync_id_history, in->sync_id_history, sizeof(out->sync_id_history)
     );
     out->resync_owner = in->resync_owner;
-    if ((unsigned int)in->role > RAWSTOR_OBJECT_MEMBER_HEALING) {
+    if ((unsigned int)in->role > RAWSTOR_OBJECT_MEMBER_HEALING ||
+        in->phase > RAWSTOR_OBJECT_PHASE_JOINT) {
         return EINVAL;
     }
     out->role = (enum RawstorObjectMemberRole)in->role;
+    out->phase = (enum RawstorObjectMembershipPhase)in->phase;
+    out->incarnation = in->incarnation;
+    out->revision = in->revision;
+    out->plan_seq = in->plan_seq;
+    out->plan_gen = in->plan_gen;
+    rawstor_frame_voter_set_decode(&in->source, &out->source);
+    rawstor_frame_voter_set_decode(&in->target, &out->target);
+    if (!rawstor_object_membership_valid(out)) {
+        return EINVAL;
+    }
     return 0;
 }
 
@@ -935,12 +999,13 @@ RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameOstRegisterPayload, 64);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameOstRegisteredPayload, 16);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameIOPayload, 29);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorObjectBallot, 16);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameConfig, 64);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameSyncProposePayload, 120);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameVoterSet, 24);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameConfig, 144);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameSyncProposePayload, 200);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameAllocatePayload, 60);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameResponseBody, 12);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameMetaPayload, 128);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameSyncReplyPayload, 129);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameMetaPayload, 208);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameSyncReplyPayload, 209);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjPolicy, 19);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjCreatePayload, 76);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjOpPayload, 56);
