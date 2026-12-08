@@ -8,7 +8,7 @@ document's own numbering (see [Implementation stages](#implementation-stages));
 
 | Feature | Stage | Status | Where |
 |---|---|---|---|
-| Weight 0 keeps a location out of every new placement (data and witness) | 0 | ✅ | `mds/src/placement.cpp`; no end-to-end test, not documented for operators |
+| Weight 0 keeps a location out of every new placement (data and witness) | 0 | ✅ | `mds/src/placement.cpp`; `ZeroWeightTest`; [OST: weight 0](ost.md#weight-0-no-new-chunks) |
 | Topology refuses to drop a location that still holds chunks or version members | — | ✅ | `mds/src/store.cpp` |
 | List the locations of an MDS topology | 0 | ✅ | `LIST_LOCATIONS`, `rawstor location list`, `rawstor_location_topology()`, pyrawstor `Location.locations()` |
 | List the objects with a slot or a version member on one location | 0 | ✅ | `LIST` of an MDS limited by a location URI: `mds/src/store.cpp`, `rawstor object list --held-by`, `rawstor_location_list_held()`, pyrawstor `Location.objects(ost_id=)`; [MDS side](#mds-side) |
@@ -98,8 +98,9 @@ or version members.
   pinned pool now picks, so they may lose locality with the earlier chunks.
 - Weight 0 moves nothing: that is [Draining a location](#draining-a-location).
 
-Missing, and stage 0: a test of the whole path (create and resize against a
-topology with a zero-weight location) and the operator documentation of `0`.
+`ZeroWeightTest` (`tests/test_object.cpp`) covers the whole path, create and
+resize against a topology with a zero-weight location; the operator's side is
+[Weight 0](ost.md#weight-0-no-new-chunks).
 
 No separate *decommissioned* mark is needed. A location that is dead is drained
 like a live one, except that it is not asked and not released
