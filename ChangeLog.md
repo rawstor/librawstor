@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Chunk members persist and exchange only their own role, with epoch-based membership recovery and a HEALING role that preserves the write quorum during repair.
-- A chunk member's record carries a reference to its MDS membership and a summary of its voter sets (metadata format 2); clients and servers that do not share this refuse each other at the handshake, so servers are upgraded before clients.
+- A chunk member's record carries a reference to its MDS membership and a summary of its voter sets; member records written by earlier versions are not readable, and clients and servers that do not share the new record refuse each other at the handshake.
 
 ### Removed
 

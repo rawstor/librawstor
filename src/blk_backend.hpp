@@ -28,7 +28,7 @@ namespace blk {
 class Backend : public rawstor::Backend {
 private:
     // Versioned native metadata includes the logical member size.
-    static constexpr unsigned int META_FORMAT_VERSION = 2;
+    static constexpr unsigned int META_FORMAT_VERSION = 1;
 
     rawstd::Task<void> _bind_object(
         const RawstdUUID& id, uint64_t offset, int flags,
@@ -170,7 +170,7 @@ protected:
     // (the latter stamped at create, its owner changed only by set_owner()) as
     // a compact colon-separated string of hex fields, a ballot as
     // "counter.proposer" and a voter set of the membership summary as
-    // "incarnation.revision.data.witnesses.member", e.g. "version=2:state=1:
+    // "incarnation.revision.data.witnesses.member", e.g. "version=1:state=1:
     // epoch=1:sync_id=5:h0=0:h1=0:h2=0:h3=0:resync_owner=0:promised=0.0:
     // accepted=0.0:role=1:member_role=1:width=1:chunk_size=0:size=100000:
     // account=<uuid>:incarnation=0:revision=0:phase=0:plan_seq=0:plan_gen=0:
@@ -183,10 +183,9 @@ protected:
     // membership is not well formed (rawstor_frame_membership_valid()).
     //
     // meta_decode() reverses meta_encode(), throwing EILSEQ if value is
-    // not a well-formed encoding (including an empty string: the caller must
-    // not mistake "no value was ever recorded" for a valid record). A
-    // version-1 record, which ends at the account, is read as a settled value
-    // of revision 0 with an empty summary; any other version is refused.
+    // not a well-formed encoding of the current META_FORMAT_VERSION
+    // (including an empty string: the caller must not mistake "no value
+    // was ever recorded" for a valid record).
     static std::string meta_encode(
         RawstorObjectSyncStateValue state, const RawstorObjectConfig& config,
         const RawstorObjectBallot& promised,

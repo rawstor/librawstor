@@ -22,7 +22,6 @@
 #include <vector>
 
 #include <cerrno>
-#include <cstddef>
 #include <cstring>
 #include <ctime>
 
@@ -95,36 +94,6 @@ constexpr const char* SCHEMA =
     "applied_mutations(idempotency_key) ON DELETE CASCADE,"
     " id BLOB NOT NULL, account_id BLOB NOT NULL"
     ") WITHOUT ROWID;";
-
-/*
- * A witness record written before RawstorFrameConfig carried a membership:
- * the same fields up to the configuration, a configuration of
- * legacy_config_size bytes that the current one starts with, then the two
- * ballots. Its byte after the role, reserved then, reads as the settled
- * phase; the membership is empty, as a plain target's.
- */
-constexpr size_t legacy_config_size = 64;
-constexpr size_t legacy_witness_record_size =
-    offsetof(RawstorFrameMetaPayload, config) + legacy_config_size +
-    2 * sizeof(RawstorObjectBallot);
-
-void legacy_witness_record(
-    const unsigned char* bytes, RawstorFrameMetaPayload& record
-) {
-    const size_t head = offsetof(RawstorFrameMetaPayload, config);
-    record = RawstorFrameMetaPayload{};
-    memcpy(&record, bytes, head);
-    memcpy(&record.config, bytes + head, legacy_config_size);
-    memcpy(
-        &record.promised, bytes + head + legacy_config_size,
-        sizeof(record.promised)
-    );
-    memcpy(
-        &record.accepted,
-        bytes + head + legacy_config_size + sizeof(record.promised),
-        sizeof(record.accepted)
-    );
-}
 
 uint64_t nchunks_of(uint64_t logical_size, uint64_t chunk_size) {
     return (logical_size + chunk_size - 1) / chunk_size;
@@ -535,14 +504,11 @@ ObjectStore::_load_witness(const RawstdUUID& id, uint64_t offset) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
     }
     auto bytes = stmt->column_blob(0);
-    RawstorFrameMetaPayload record{};
-    if (bytes.size() == sizeof(RawstorFrameMetaPayload)) {
-        memcpy(&record, bytes.data(), sizeof(record));
-    } else if (bytes.size() == legacy_witness_record_size) {
-        legacy_witness_record(bytes.data(), record);
-    } else {
+    if (bytes.size() != sizeof(RawstorFrameMetaPayload)) {
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
+    RawstorFrameMetaPayload record{};
+    memcpy(&record, bytes.data(), sizeof(record));
     RawstorObjectMeta meta{};
     if (int error = rawstor_frame_meta_decode(&record, &meta)) {
         RAWSTD_THROW_SYSTEM_ERROR(error);

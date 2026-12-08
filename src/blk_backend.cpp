@@ -391,7 +391,7 @@ void Backend::meta_decode(
     );
     if (n != 19 || role > RAWSTOR_OBJECT_MEMBER_HEALING ||
         rawstd_uuid_from_string(&identity->account, account_text) < 0 ||
-        (version != META_FORMAT_VERSION && version != 1) ||
+        version != META_FORMAT_VERSION ||
         parsed_state > RAWSTOR_OBJECT_SYNC_STATE_LOST || width == 0 ||
         width > UINT8_MAX ||
         (member_role != RAWSTOR_MEMBER_DATA &&
@@ -399,46 +399,37 @@ void Backend::meta_decode(
         RAWSTD_THROW_SYSTEM_ERROR(EILSEQ);
     }
 
-    // A version-1 record ends at the account: a settled value of revision 0
-    // with an empty summary, which only a plain target has.
-    if (version == 1) {
-        if (static_cast<size_t>(consumed) != v.size()) {
-            RAWSTD_THROW_SYSTEM_ERROR(EILSEQ);
-        }
-    } else {
-        unsigned int phase = 0;
-        unsigned int source[3] = {};
-        unsigned int target[3] = {};
-        int rest = 0;
-        int m = sscanf(
-            v.c_str() + consumed,
-            ":incarnation=%" SCNx64 ":revision=%" SCNx64 ":phase=%u"
-            ":plan_seq=%" SCNx64 ":plan_gen=%" SCNx64 ":source=%" SCNx64
-            ".%" SCNx64 ".%x.%x.%x:target=%" SCNx64 ".%" SCNx64 ".%x.%x.%x%n",
-            &c.incarnation, &c.revision, &phase, &c.plan_seq, &c.plan_gen,
-            &c.source.incarnation, &c.source.revision, &source[0], &source[1],
-            &source[2], &c.target.incarnation, &c.target.revision, &target[0],
-            &target[1], &target[2], &rest
-        );
-        if (m != 15 || static_cast<size_t>(consumed + rest) != v.size() ||
-            phase > RAWSTOR_OBJECT_PHASE_JOINT) {
-            RAWSTD_THROW_SYSTEM_ERROR(EILSEQ);
-        }
-        for (unsigned int field :
-             {source[0], source[1], source[2], target[0], target[1],
-              target[2]}) {
-            if (field > UINT8_MAX) {
-                RAWSTD_THROW_SYSTEM_ERROR(EILSEQ);
-            }
-        }
-        c.phase = static_cast<RawstorObjectMembershipPhase>(phase);
-        c.source.data = static_cast<uint8_t>(source[0]);
-        c.source.witnesses = static_cast<uint8_t>(source[1]);
-        c.source.member = static_cast<uint8_t>(source[2]);
-        c.target.data = static_cast<uint8_t>(target[0]);
-        c.target.witnesses = static_cast<uint8_t>(target[1]);
-        c.target.member = static_cast<uint8_t>(target[2]);
+    unsigned int phase = 0;
+    unsigned int source[3] = {};
+    unsigned int target[3] = {};
+    int rest = 0;
+    int m = sscanf(
+        v.c_str() + consumed,
+        ":incarnation=%" SCNx64 ":revision=%" SCNx64 ":phase=%u"
+        ":plan_seq=%" SCNx64 ":plan_gen=%" SCNx64 ":source=%" SCNx64 ".%" SCNx64
+        ".%x.%x.%x:target=%" SCNx64 ".%" SCNx64 ".%x.%x.%x%n",
+        &c.incarnation, &c.revision, &phase, &c.plan_seq, &c.plan_gen,
+        &c.source.incarnation, &c.source.revision, &source[0], &source[1],
+        &source[2], &c.target.incarnation, &c.target.revision, &target[0],
+        &target[1], &target[2], &rest
+    );
+    if (m != 15 || static_cast<size_t>(consumed + rest) != v.size() ||
+        phase > RAWSTOR_OBJECT_PHASE_JOINT) {
+        RAWSTD_THROW_SYSTEM_ERROR(EILSEQ);
     }
+    for (unsigned int field :
+         {source[0], source[1], source[2], target[0], target[1], target[2]}) {
+        if (field > UINT8_MAX) {
+            RAWSTD_THROW_SYSTEM_ERROR(EILSEQ);
+        }
+    }
+    c.phase = static_cast<RawstorObjectMembershipPhase>(phase);
+    c.source.data = static_cast<uint8_t>(source[0]);
+    c.source.witnesses = static_cast<uint8_t>(source[1]);
+    c.source.member = static_cast<uint8_t>(source[2]);
+    c.target.data = static_cast<uint8_t>(target[0]);
+    c.target.witnesses = static_cast<uint8_t>(target[1]);
+    c.target.member = static_cast<uint8_t>(target[2]);
 
     *state = static_cast<RawstorObjectSyncStateValue>(parsed_state);
     identity->member_role = static_cast<RawstorMemberRole>(member_role);

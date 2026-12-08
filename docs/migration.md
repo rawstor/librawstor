@@ -14,7 +14,7 @@ document's own numbering (see [Implementation stages](#implementation-stages));
 | List the objects with a slot or a version member on one location | 0 | ✅ | `LIST` of an MDS limited by a location URI: `mds/src/store.cpp`, `rawstor object list --held-by`, `rawstor_location_list_held()`, pyrawstor `Location.objects(ost_id=)`; [MDS side](#mds-side) |
 | `incarnation`/`plan_seq`/`plan_gen` in the value; `RELEASE` bounded by the plan; a leftover never adopted | 1 | 🟡 | in the value; the bounded `RELEASE` and the leftover rules are not: [Idempotency](#idempotency) |
 | A one-member chunk keeps a register; epoch 0 refused once recorded | 1 | ✅ | [One copy](#a-one-copy-chunk); `src/target.cpp` (`initialize_members()`), `src/slot.cpp` (`Admission::admit()`) |
-| On slots a revision reference, plan guards, a quorum summary and the local role; a new membership needs a higher epoch; `HANDSHAKE` capability | 1 | ✅ | `RawstorFrameConfig`, `META_FORMAT_VERSION` 2, `Slot::_sync_accept()`; [Membership and local slot records](#membership-and-local-slot-records) |
+| On slots a revision reference, plan guards, a quorum summary and the local role; a new membership needs a higher epoch; `HANDSHAKE` capability | 1 | ✅ | `RawstorFrameConfig`, `meta_encode()`, `Slot::_sync_accept()`; [Membership and local slot records](#membership-and-local-slot-records) |
 | MDS-owned immutable membership records | 1 | ❌ | [Immutable membership records in MDS](#immutable-membership-records-in-mds) |
 | Reconstruct completes or aborts an interrupted change through the register | 1 | ❌ | [Recovery](#reconstructing-after-loss-of-the-mds-database) |
 | Quorum over voters; joint decision for a change of voters | 1 | ❌ | [The change](#the-change-as-register-decisions); until then a writer serves only a settled membership whose voters are its members (`membership_supported()`, `src/chunk.cpp`) |
@@ -983,7 +983,7 @@ know what they break, and test stands know what to rebuild.
 | Wire: `RESOLVE` | Published membership bootstrap and exact lookup by object, chunk, incarnation and revision; returns targets, voter sets and phase | Clients/MDS using different reply layouts | Land with durable membership records in stage 1 |
 | Wire: `OST_REGISTER` | The reply carries the MDS incarnation | Old OSTs and MDS using different reply layouts | The same capability |
 | Wire: new opcodes | `OBJ_OPERATION_*`, `OBJ_RECONFIGURE_*` | Old servers answer `-ENOSYS` | Stage 2 orchestration |
-| Record on members | Revision reference, plan guards and the summary; retain local role, allocation kind, common register fields and ballots. `META_FORMAT_VERSION` 1 → 2 in the `file://` meta file, the LVM tag and the ZFS property alike | An old binary refuses a version-2 record | Upgrade servers before clients; no downgrade once a chunk is written by stage-1 code |
+| Record on members | Revision reference, plan guards and the summary; retain local role, allocation kind, common register fields and ballots. The same `META_FORMAT_VERSION` 1 in the `file://` meta file, the LVM tag and the ZFS property alike, with the fields added | A record written before the change is unreadable, and an old binary cannot read a new one | None: there are no live installations, and test stands recreate their objects |
 | Record size | Fixed: an incarnation, a revision, a phase, two plan guards, two set names of an incarnation and a revision each, four sizes and two bits; validate `META_MAX_SIZE` on every backend | No 16-slot mask or 15-member at-rest limit | Check transition sizes against client/MDS protocol limits |
 | MDS database | Immutable membership bindings, retained layouts, publication and retirement state in stage 1; ownership and operation tables in stage 2 | Requires a new schema version | Reconstruct rebuilds the published membership from the slots |
 | C API and ABI (`<rawstor/target.h>`) | Local config gains revision and plan guards, not a peer vector; MDS APIs expose membership records | Consumers and Python bindings need corresponding updates | ABI/soname handling and bindings updated with the final encoding |
@@ -996,8 +996,8 @@ know what they break, and test stands know what to rebuild.
 Stage 1 delivers the slot reference and summary, durable MDS bindings,
 resolution protocol and client quorum changes together. Servers are upgraded
 before clients; capability negotiation prevents mixed wire interpretations.
-A version-1 record is read as a settled record with revision zero and an
-empty summary, which only a plain target has.
+A member record written before the change is not read: the objects of a
+test stand are created again.
 
 ## Permissions and capacity
 

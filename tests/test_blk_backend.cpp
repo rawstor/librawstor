@@ -678,29 +678,6 @@ TEST(BlkBackendTest, meta_encode_decode_round_trips_the_membership) {
     EXPECT_EQ(d.role, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
 }
 
-// A record written before the membership existed is a plain target's: a
-// settled value of revision 0 with an empty summary.
-TEST(BlkBackendTest, meta_decode_reads_a_version_1_record_as_plain) {
-    RawstorObjectSyncStateValue state{};
-    RawstorObjectConfig config{};
-    RawstorObjectBallot promised{};
-    RawstorObjectBallot accepted{};
-    rawstor::blk::Backend::ChunkIdentity identity;
-    MetadataBackend::meta_decode(
-        "version=1:state=1:epoch=5:sync_id=2a:h0=7:h1=0:h2=0:h3=0:"
-        "resync_owner=0:promised=3.4:accepted=3.4:role=1:member_role=1:"
-        "width=2:chunk_size=1000:size=4000:"
-        "account=018f4e2a-0000-7000-8000-000000000001",
-        &state, &config, &promised, &accepted, &identity
-    );
-    EXPECT_EQ(config.epoch, 5u);
-    EXPECT_EQ(config.sync_id, 0x2au);
-    EXPECT_EQ(config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
-    const RawstorObjectConfig plain{};
-    EXPECT_TRUE(rawstor_object_same_membership(&config, &plain, 1));
-    EXPECT_EQ(identity.width, 2u);
-}
-
 // Neither side stores a membership that is not well formed: a settled value
 // with a target, a joint value without one, or a revision with no voters.
 TEST(BlkBackendTest, meta_rejects_a_malformed_membership) {
