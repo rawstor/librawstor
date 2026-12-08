@@ -35,7 +35,7 @@ and schema version accepted at startup.
 | `-r, --reconstruct` | Rebuild the chunk layout from a LIST+META scan of the OSTs -- for recovering from a lost or corrupted database. The MDS waits a lease (three heartbeat intervals) for the OSTs to register and scans the ones that have, answering only registrations meanwhile; an OST of its topology that did not register is logged (see [Reconstruct / DR](mds.md#reconstruct--dr)). |
 | `--advertise LOCATION` | Host a witness: the location the clients reach it at, `ost://<this host>:<port>` (see [Automatic witness placement](mds.md#automatic-witness-placement)). Empty or absent: no witness. |
 | `--domain-path PATH` | The witness's failure domain, `[[[dc/]row/]rack/]server`; required with `--advertise`. |
-| `--weight N` | The witness's share of new witnesses (default: `100`). |
+| `--weight N` | The witness's share of new witnesses (default: `100`). `0` keeps it out of every new placement; the witnesses it already holds stay ([Weight 0](ost.md#weight-0-no-new-chunks)). |
 | `--id UUID` | The MDS's id, which its witness goes by: required with `--advertise` and `--insecure`; with TLS, that of its certificate, which `--id` must then match. |
 
 ## Examples

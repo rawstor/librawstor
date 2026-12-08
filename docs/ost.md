@@ -24,7 +24,7 @@
 | `--id UUID` | The OST's id; required with `--mds`. With TLS it must be the id of the OST's certificate, or the OST does not start. |
 | `--advertise LOCATION` | The location the clients reach the store at, normally `ost://<this host>:<port>`; required with `--mds`. |
 | `--domain-path PATH` | The OST's failure domain, `[[[dc/]row/]rack/]server`; required with `--mds`. |
-| `--weight N` | The OST's share of new chunks, e.g. its capacity in GiB (default: `100`). |
+| `--weight N` | The OST's share of new chunks, e.g. its capacity in GiB (default: `100`). `0` takes it out of every new placement ([Weight 0](#weight-0-no-new-chunks)). |
 
 ## Examples
 
@@ -106,6 +106,32 @@ the chunks already placed stay where they are. All the members of the store
 are taken to belong to the cluster of that MDS. The advertised location is any
 single location URI: one the clients reach directly, such as the `file://`
 store itself on a single host, works too.
+
+### Weight 0: no new chunks
+
+An OST registered with `--weight 0` (`WEIGHT=0` for a systemd instance) gets
+no new slot: neither a data copy nor a witness, at create or at resize. It
+is the first step of taking an OST out of service.
+
+- The chunks it already holds stay on it, and their reads and writes go on.
+  Weight 0 moves nothing: moving them off is a drain
+  ([Draining a location](migration.md#draining-a-location)), which is not
+  implemented yet.
+- A create or a resize the other OSTs cannot satisfy, with the object's width
+  and failure domain, fails; nothing falls back onto the OST of weight 0. With
+  three servers and one of them at weight 0, for example, a two-copy object
+  placed by server (two data copies and a witness) can no longer be created.
+- With `stripe_width` 1, the chunks a resize adds go wherever the object's
+  pinned pool now places them, possibly away from its earlier chunks.
+- The OST keeps its entry in the topology for as long as it holds a slot or a
+  version member. `rawstor object list --held-by` lists the objects that still
+  do.
+
+```bash
+# /etc/rawstor/ost/<uuid>.conf: WEIGHT=0, then
+systemctl restart rawstor-ost@<uuid>
+rawstor object list --held-by ost://host1:7777 mds://mds1:7776
+```
 
 ## systemd instances
 
