@@ -2000,7 +2000,8 @@ rawstd::Task<bool> Slot::_sync_accept(
     const RawstorObjectConfig& config, RawstorObjectMeta& meta
 ) {
     if (member_index >= RAWSTOR_OBJECT_MAX_WIDTH ||
-        (unsigned int)config.role > RAWSTOR_OBJECT_MEMBER_HEALING) {
+        config.role > RAWSTOR_OBJECT_MEMBER_HEALING ||
+        !rawstor_object_membership_valid(&config)) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
 
@@ -2021,9 +2022,12 @@ rawstd::Task<bool> Slot::_sync_accept(
             !state.within_jump(ballot_from(next))) {
             RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
         }
-        const auto role = config.role;
+        // A new role or membership takes a higher epoch.
+        const bool same =
+            config.role == meta.config.role &&
+            rawstor_object_same_membership(&config, &meta.config, 1);
         ok = config.epoch >= meta.config.epoch &&
-             (role == meta.config.role || config.epoch > meta.config.epoch) &&
+             (same || config.epoch > meta.config.epoch) &&
              state.accept(ballot_from(ballot), config, ballot_from(next));
         clear_lost = ok && meta.state == RAWSTOR_OBJECT_SYNC_STATE_LOST &&
                      meta.member_role == RAWSTOR_MEMBER_DATA &&

@@ -544,6 +544,202 @@ TEST(MirrorQuorumTest, stale_arm_resynced) {
     EXPECT_EQ(object_close(queue, member), 0);
 }
 
+namespace {
+// Both members of a two-way mirror under one settled membership whose voters
+// are the two of them; member 0 is one sync set ahead of member 1.
+void set_managed_members(
+    Queue& queue, const Members& members, const RawstorObjectVoterSet& source,
+    RawstorObjectMembershipPhase phase = RAWSTOR_OBJECT_PHASE_SETTLED,
+    const RawstorObjectVoterSet& target = {}
+) {
+    rawstor::tests::Configuration fresh{};
+    fresh.config.epoch = 3;
+    fresh.config.sync_id = 0x1111111111111111ull;
+    fresh.config.sync_id_history[0] = 0x2222222222222222ull;
+    fresh.config.incarnation = source.incarnation;
+    fresh.config.revision = source.revision;
+    fresh.config.phase = phase;
+    fresh.config.source = source;
+    fresh.config.target = target;
+    ASSERT_EQ(target_set_config(queue, members.target(0), fresh), 0);
+
+    rawstor::tests::Configuration stale = fresh;
+    stale.config.epoch = 2;
+    stale.config.sync_id = 0x2222222222222222ull;
+    stale.config.sync_id_history[0] = 0;
+    ASSERT_EQ(target_set_config(queue, members.target(1), stale), 0);
+}
+} // namespace
+
+// The decisions of a rejoin are health changes: they move the epoch and the
+// sync set, and keep the membership the members record.
+TEST(MirrorQuorumTest, rejoin_keeps_the_membership) {
+    Queue queue(16);
+    Members members(2, "00000000-0000-7000-8000-0000000000a6");
+    RawstorObjectSpec spec{
+        .size = 1ull << 20,
+        .width = 2,
+        .chunk_size = 0,
+        .stripe_width = 0,
+        .failure_domain = 0,
+    };
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+    const RawstorObjectVoterSet voters{0x77, 7, 2, 0, 1};
+    set_managed_members(queue, members, voters);
+
+    RawstorObject* object = nullptr;
+    ASSERT_EQ(target_open(queue, members.target_all(), &object), 0);
+    EXPECT_TRUE(
+        wait_member_config_synced(queue, members.target(0), members.target(1))
+    );
+    object_close_clean(queue, object);
+
+    RawstorObjectConfig expected{};
+    expected.incarnation = 0x77;
+    expected.revision = 7;
+    expected.source = voters;
+    for (size_t i = 0; i < 2; ++i) {
+        RawstorObjectMeta meta{};
+        ASSERT_EQ(target_meta(queue, members.target(i), &meta), 0);
+        EXPECT_GT(meta.config.epoch, 3u);
+        EXPECT_TRUE(rawstor_object_same_membership(&meta.config, &expected, 1))
+            << "member " << i << " revision " << meta.config.revision;
+    }
+}
+
+// A writer counts quorums over the members it has. A membership it cannot
+// count them for -- voters other than those members, or a change in
+// flight -- is not opened.
+TEST(MirrorQuorumTest, membership_this_writer_cannot_count_is_not_opened) {
+    Queue queue(16);
+    Members members(2, "00000000-0000-7000-8000-0000000000a7");
+    RawstorObjectSpec spec{
+        .size = 1ull << 20,
+        .width = 2,
+        .chunk_size = 0,
+        .stripe_width = 0,
+        .failure_domain = 0,
+    };
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+
+    // Three voters behind two members.
+    set_managed_members(queue, members, {0x77, 7, 3, 0, 1});
+    RawstorObject* object = nullptr;
+    EXPECT_EQ(target_open(queue, members.target_all(), &object), -EOPNOTSUPP);
+
+    // A forced read-only open counts no quorum and still reads.
+    ASSERT_EQ(
+        target_open(
+            queue, members.target_all(), &object,
+            RAWSTOR_FORCE | RAWSTOR_READONLY
+        ),
+        0
+    );
+    EXPECT_EQ(object_close(queue, object), 0);
+    object = nullptr;
+
+    // A change adding a third member.
+    rawstor::tests::Configuration later{};
+    for (size_t i = 0; i < 2; ++i) {
+        RawstorObjectMeta meta{};
+        ASSERT_EQ(target_meta(queue, members.target(i), &meta), 0);
+        later.config = meta.config;
+        ++later.config.epoch;
+        ++later.config.epoch;
+        later.config.revision = 8;
+        later.config.phase = RAWSTOR_OBJECT_PHASE_ADD;
+        later.config.source = {0x77, 7, 2, 0, 1};
+        later.config.target = {0x77, 8, 3, 0, 1};
+        ASSERT_EQ(target_set_config(queue, members.target(i), later), 0);
+    }
+    EXPECT_EQ(target_open(queue, members.target_all(), &object), -EOPNOTSUPP);
+}
+
+// A single copy recording voters it does not stand for alone is not opened
+// either: its writes would be acknowledged without their quorum.
+TEST(MirrorQuorumTest, single_copy_of_a_wider_membership_is_not_opened) {
+    Queue queue(16);
+    Members members(1, "00000000-0000-7000-8000-0000000000b5");
+    RawstorObjectSpec spec{
+        .size = 1ull << 20,
+        .width = 1,
+        .chunk_size = 0,
+        .stripe_width = 0,
+        .failure_domain = 0,
+    };
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+
+    RawstorObjectMeta meta{};
+    ASSERT_EQ(target_meta(queue, members.target(0), &meta), 0);
+    rawstor::tests::Configuration wider{};
+    wider.config = meta.config;
+    ++wider.config.epoch;
+    wider.config.incarnation = 0x77;
+    wider.config.revision = 7;
+    wider.config.source = {0x77, 7, 3, 0, 1};
+    ASSERT_EQ(target_set_config(queue, members.target(0), wider), 0);
+
+    RawstorObject* object = nullptr;
+    EXPECT_EQ(target_open(queue, members.target_all(), &object), -EOPNOTSUPP);
+
+    // A forced read-only open counts no quorum and still reads.
+    ASSERT_EQ(
+        target_open(
+            queue, members.target_all(), &object,
+            RAWSTOR_FORCE | RAWSTOR_READONLY
+        ),
+        0
+    );
+    std::string data(4, 'x');
+    object_read(queue, object, data.data(), data.size(), 0);
+    EXPECT_EQ(object_close(queue, object), 0);
+}
+
+// A writer that finds, on a refused write, a membership another writer
+// decided and that it cannot count quorums for does not take it over: its
+// writes fail rather than be acknowledged by its own members alone.
+TEST(MirrorQuorumTest, write_does_not_take_over_a_membership_it_cannot_count) {
+    Queue queue(16);
+    Members members(2, "00000000-0000-7000-8000-0000000000b6");
+    RawstorObjectSpec spec{
+        .size = 1ull << 20,
+        .width = 2,
+        .chunk_size = 0,
+        .stripe_width = 0,
+        .failure_domain = 0,
+    };
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+
+    RawstorObject* object = nullptr;
+    ASSERT_EQ(target_open(queue, members.target_all(), &object), 0);
+    std::string first = "first";
+    object_write(queue, object, first.data(), first.size(), 0, 0);
+
+    // Three voters behind the two members, decided by the other writer.
+    RawstorObjectMeta before{};
+    ASSERT_EQ(target_meta(queue, members.target(0), &before), 0);
+    rawstor::tests::Configuration decided = before.config;
+    decided.roles.assign(2, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    ++decided.config.epoch;
+    decided.config.incarnation = 0x77;
+    decided.config.revision = 7;
+    decided.config.source = {0x77, 7, 3, 0, 1};
+    ASSERT_EQ(target_set_config(queue, members.target(0), decided), 0);
+    ASSERT_EQ(target_set_config(queue, members.target(1), decided), 0);
+
+    testing::internal::CaptureStderr();
+    std::string second = "second";
+    object_write(queue, object, second.data(), second.size(), 16, EIO);
+    std::string log = testing::internal::GetCapturedStderr();
+    EXPECT_NE(log.find("Unsupported chunk membership"), std::string::npos)
+        << log;
+    for (size_t i = 0; i < 2; ++i) {
+        EXPECT_NE(read_file(members.dat(i)).substr(16, second.size()), second)
+            << i;
+    }
+    object_close(queue, object);
+}
+
 // Closing the object while the online resync is still copying, then
 // destroying the queue: the sweeper's in-flight I/O must not outlive the
 // members' Slots it was issued on. The interrupted copy stays untrusted
@@ -1012,7 +1208,14 @@ TEST(MirrorResyncTest, write_failing_on_rejoining_member_degrades_it) {
                 .sync_id_history = {},
                 .resync_owner = 0,
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
+                .phase = RAWSTOR_OBJECT_PHASE_SETTLED,
                 .reserved = {},
+                .incarnation = 0,
+                .revision = 0,
+                .plan_seq = 0,
+                .plan_gen = 0,
+                .source = {},
+                .target = {},
             },
         .promised = {},
         .accepted = {},
@@ -1163,7 +1366,14 @@ TEST(MirrorResyncTest, member_refusing_its_rejoin_is_excluded_again) {
                 .sync_id_history = {},
                 .resync_owner = 0,
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
+                .phase = RAWSTOR_OBJECT_PHASE_SETTLED,
                 .reserved = {},
+                .incarnation = 0,
+                .revision = 0,
+                .plan_seq = 0,
+                .plan_gen = 0,
+                .source = {},
+                .target = {},
             },
         .promised = {},
         .accepted = {},
@@ -1891,7 +2101,14 @@ TEST(MirrorResyncTest, resync_renews_the_register_while_a_write_is_pending) {
                 .sync_id_history = {},
                 .resync_owner = 0,
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
+                .phase = RAWSTOR_OBJECT_PHASE_SETTLED,
                 .reserved = {},
+                .incarnation = 0,
+                .revision = 0,
+                .plan_seq = 0,
+                .plan_gen = 0,
+                .source = {},
+                .target = {},
             },
         .promised = {},
         .accepted = {},
@@ -2550,7 +2767,14 @@ TEST(MirrorResyncTest, closing_during_the_rejoin_keeps_the_member) {
                 .sync_id_history = {},
                 .resync_owner = 0,
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
+                .phase = RAWSTOR_OBJECT_PHASE_SETTLED,
                 .reserved = {},
+                .incarnation = 0,
+                .revision = 0,
+                .plan_seq = 0,
+                .plan_gen = 0,
+                .source = {},
+                .target = {},
             },
         .promised = {},
         .accepted = {},
@@ -3288,7 +3512,14 @@ TEST(MirrorOstTest, read_failover_and_repair) {
                 .sync_id_history = {},
                 .resync_owner = 0,
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
+                .phase = RAWSTOR_OBJECT_PHASE_SETTLED,
                 .reserved = {},
+                .incarnation = 0,
+                .revision = 0,
+                .plan_seq = 0,
+                .plan_gen = 0,
+                .source = {},
+                .target = {},
             },
         .promised = {},
         .accepted = {},
@@ -3375,7 +3606,14 @@ TEST(MirrorOstTest, two_members_freeze_below_majority) {
                 .sync_id_history = {},
                 .resync_owner = 0,
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
+                .phase = RAWSTOR_OBJECT_PHASE_SETTLED,
                 .reserved = {},
+                .incarnation = 0,
+                .revision = 0,
+                .plan_seq = 0,
+                .plan_gen = 0,
+                .source = {},
+                .target = {},
             },
         .promised = {},
         .accepted = {},
@@ -3465,7 +3703,14 @@ TEST(MirrorOstTest, all_mirrors_stale_write_reports_eio) {
                 .sync_id_history = {},
                 .resync_owner = 0,
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
+                .phase = RAWSTOR_OBJECT_PHASE_SETTLED,
                 .reserved = {},
+                .incarnation = 0,
+                .revision = 0,
+                .plan_seq = 0,
+                .plan_gen = 0,
+                .source = {},
+                .target = {},
             },
         .promised = {},
         .accepted = {},
@@ -3540,7 +3785,14 @@ TEST(MirrorOstTest, session_loss_while_dirty_excludes_member) {
                 .sync_id_history = {},
                 .resync_owner = 0,
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
+                .phase = RAWSTOR_OBJECT_PHASE_SETTLED,
                 .reserved = {},
+                .incarnation = 0,
+                .revision = 0,
+                .plan_seq = 0,
+                .plan_gen = 0,
+                .source = {},
+                .target = {},
             },
         .promised = {},
         .accepted = {},
@@ -3678,7 +3930,14 @@ RawstorFrameMetaPayload clean_legacy_meta() {
                 .sync_id_history = {},
                 .resync_owner = 0,
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
+                .phase = RAWSTOR_OBJECT_PHASE_SETTLED,
                 .reserved = {},
+                .incarnation = 0,
+                .revision = 0,
+                .plan_seq = 0,
+                .plan_gen = 0,
+                .source = {},
+                .target = {},
             },
         .promised = {},
         .accepted = {},

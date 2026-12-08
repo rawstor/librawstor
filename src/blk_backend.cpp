@@ -320,6 +320,10 @@ std::string Backend::meta_encode(
     RawstdUUIDString account_text;
     rawstd_uuid_to_string(&identity.account, &account_text);
 
+    if (!rawstor_object_membership_valid(&c)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+
     char buf[META_MAX_SIZE];
     int n = snprintf(
         buf, sizeof(buf),
@@ -327,14 +331,21 @@ std::string Backend::meta_encode(
         ":h1=%" PRIx64 ":h2=%" PRIx64 ":h3=%" PRIx64 ":resync_owner=%" PRIx64
         ":promised=%" PRIx64 ".%" PRIx64 ":accepted=%" PRIx64 ".%" PRIx64
         ":role=%u:member_role=%u:width=%u:chunk_size=%" PRIx64 ":size=%" PRIx64
-        ":account=%s",
+        ":account=%s:incarnation=%" PRIx64 ":revision=%" PRIx64
+        ":phase=%u:plan_seq=%" PRIx64 ":plan_gen=%" PRIx64 ":source=%" PRIx64
+        ".%" PRIx64 ".%x.%x.%x:target=%" PRIx64 ".%" PRIx64 ".%x.%x.%x",
         META_FORMAT_VERSION, (unsigned int)state, c.epoch, c.sync_id,
         c.sync_id_history[0], c.sync_id_history[1], c.sync_id_history[2],
         c.sync_id_history[3], c.resync_owner, promised.counter,
         promised.proposer, accepted.counter, accepted.proposer,
         (unsigned int)c.role, (unsigned int)identity.member_role,
         (unsigned int)identity.width, identity.chunk_size, identity.size,
-        account_text
+        account_text, c.incarnation, c.revision, (unsigned int)c.phase,
+        c.plan_seq, c.plan_gen, c.source.incarnation, c.source.revision,
+        (unsigned int)c.source.data, (unsigned int)c.source.witnesses,
+        (unsigned int)c.source.member, c.target.incarnation, c.target.revision,
+        (unsigned int)c.target.data, (unsigned int)c.target.witnesses,
+        (unsigned int)c.target.member
     );
     if (n < 0 || static_cast<size_t>(n) >= sizeof(buf)) {
         RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
@@ -377,7 +388,6 @@ void Backend::meta_decode(
     );
     if (n != 19 || role > RAWSTOR_OBJECT_MEMBER_HEALING ||
         rawstd_uuid_from_string(&identity->account, account_text) < 0 ||
-        static_cast<size_t>(consumed) != v.size() ||
         version != META_FORMAT_VERSION ||
         parsed_state > RAWSTOR_OBJECT_SYNC_STATE_LOST || width == 0 ||
         width > UINT8_MAX ||
@@ -386,10 +396,46 @@ void Backend::meta_decode(
         RAWSTD_THROW_SYSTEM_ERROR(EILSEQ);
     }
 
+    unsigned int phase = 0;
+    unsigned int source[3] = {};
+    unsigned int target[3] = {};
+    int rest = 0;
+    int m = sscanf(
+        v.c_str() + consumed,
+        ":incarnation=%" SCNx64 ":revision=%" SCNx64 ":phase=%u"
+        ":plan_seq=%" SCNx64 ":plan_gen=%" SCNx64 ":source=%" SCNx64 ".%" SCNx64
+        ".%x.%x.%x:target=%" SCNx64 ".%" SCNx64 ".%x.%x.%x%n",
+        &c.incarnation, &c.revision, &phase, &c.plan_seq, &c.plan_gen,
+        &c.source.incarnation, &c.source.revision, &source[0], &source[1],
+        &source[2], &c.target.incarnation, &c.target.revision, &target[0],
+        &target[1], &target[2], &rest
+    );
+    if (m != 15 || static_cast<size_t>(consumed + rest) != v.size() ||
+        phase > RAWSTOR_OBJECT_PHASE_JOINT) {
+        RAWSTD_THROW_SYSTEM_ERROR(EILSEQ);
+    }
+    for (unsigned int field :
+         {source[0], source[1], source[2], target[0], target[1], target[2]}) {
+        if (field > UINT8_MAX) {
+            RAWSTD_THROW_SYSTEM_ERROR(EILSEQ);
+        }
+    }
+    c.phase = static_cast<RawstorObjectMembershipPhase>(phase);
+    c.source.data = static_cast<uint8_t>(source[0]);
+    c.source.witnesses = static_cast<uint8_t>(source[1]);
+    c.source.member = static_cast<uint8_t>(source[2]);
+    c.target.data = static_cast<uint8_t>(target[0]);
+    c.target.witnesses = static_cast<uint8_t>(target[1]);
+    c.target.member = static_cast<uint8_t>(target[2]);
+
     *state = static_cast<RawstorObjectSyncStateValue>(parsed_state);
     identity->member_role = static_cast<RawstorMemberRole>(member_role);
     c.role = static_cast<RawstorObjectMemberRole>(role);
     identity->width = static_cast<uint8_t>(width);
+
+    if (!rawstor_object_membership_valid(&c)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EILSEQ);
+    }
 }
 
 rawstd::Task<size_t> Backend::pread(void* buf, size_t size, uint64_t offset) {

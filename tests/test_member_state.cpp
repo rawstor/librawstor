@@ -920,13 +920,61 @@ TEST(ProtocolTest, config_encoding_preserves_the_local_role) {
     ASSERT_EQ(rawstor_frame_config_encode(&wire, &config), 0);
     EXPECT_EQ(wire.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     EXPECT_EQ(wire.epoch, 0u);
-    EXPECT_EQ(sizeof(wire), 64u);
+    EXPECT_EQ(sizeof(wire), 144u);
     for (uint8_t byte : wire.reserved) {
+        EXPECT_EQ(byte, 0u);
+    }
+    for (uint8_t byte : wire.source.reserved) {
         EXPECT_EQ(byte, 0u);
     }
     config.role =
         static_cast<RawstorObjectMemberRole>(RAWSTOR_OBJECT_MEMBER_HEALING + 1);
     EXPECT_EQ(rawstor_frame_config_encode(&wire, &config), EINVAL);
+}
+
+// The membership reference and summary travel with the value, and a
+// malformed one is refused on either side.
+TEST(ProtocolTest, config_encoding_carries_the_membership) {
+    RawstorObjectConfig config{};
+    config.epoch = 3;
+    config.incarnation = 0x1111;
+    config.revision = 41;
+    config.phase = RAWSTOR_OBJECT_PHASE_ADD;
+    config.plan_seq = 7;
+    config.plan_gen = 2;
+    config.source = {0x1111, 40, 2, 1, 1};
+    config.target = {0x1111, 42, 3, 0, 0};
+    RawstorFrameConfig wire;
+    ASSERT_EQ(rawstor_frame_config_encode(&wire, &config), 0);
+    RawstorObjectConfig decoded;
+    ASSERT_EQ(rawstor_frame_config_decode(&wire, &decoded), 0);
+    EXPECT_TRUE(rawstor_object_same_membership(&decoded, &config, 1));
+    EXPECT_EQ(decoded.plan_seq, 7u);
+    EXPECT_EQ(decoded.target.data, 3u);
+
+    // The holders of one revision differ only in their own bits.
+    RawstorObjectConfig other = config;
+    other.source.member = 0;
+    other.target.member = 1;
+    EXPECT_TRUE(rawstor_object_same_membership(&other, &config, 0));
+    EXPECT_FALSE(rawstor_object_same_membership(&other, &config, 1));
+    other.plan_gen = 3;
+    EXPECT_FALSE(rawstor_object_same_membership(&other, &config, 0));
+
+    // Settled with a target, a set without voters, a bit other than 0 or 1,
+    // and a revision 0 that names anything.
+    RawstorFrameConfig bad = wire;
+    bad.phase = RAWSTOR_OBJECT_PHASE_SETTLED;
+    EXPECT_EQ(rawstor_frame_config_decode(&bad, &decoded), EINVAL);
+    bad = wire;
+    bad.target.data = 0;
+    EXPECT_EQ(rawstor_frame_config_decode(&bad, &decoded), EINVAL);
+    bad = wire;
+    bad.source.member = 2;
+    EXPECT_EQ(rawstor_frame_config_decode(&bad, &decoded), EINVAL);
+    RawstorObjectConfig plain{};
+    plain.plan_seq = 1;
+    EXPECT_EQ(rawstor_frame_config_encode(&wire, &plain), EINVAL);
 }
 
 TEST(ProtocolTest, allocation_preserves_identity_and_placement) {

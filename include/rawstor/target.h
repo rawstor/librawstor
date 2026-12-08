@@ -184,15 +184,54 @@ struct RawstorObjectBallot {
 };
 
 /**
+ * @brief How the voter sets of a membership record count
+ *        (docs/migration.md, "Membership and local slot records").
+ *
+ * SETTLED - `source` holds the voters and `target` is empty.
+ * ADD     - `source` holds the voters, still the quorum; `target` the
+ *           planned voters, not counted yet.
+ * JOINT   - `source` holds the previous voters and `target` the new ones;
+ *           both are counted.
+ */
+enum RawstorObjectMembershipPhase {
+    RAWSTOR_OBJECT_PHASE_SETTLED = 0,
+    RAWSTOR_OBJECT_PHASE_ADD = 1,
+    RAWSTOR_OBJECT_PHASE_JOINT = 2,
+};
+
+/**
+ * @brief One voter set of a membership record, summarized for one copy.
+ *
+ * The set is named by the incarnation and revision that first made it
+ * count, and keeps that name in every later value that carries it. `data`
+ * and `witnesses` are its size by allocation kind, unreachable members
+ * included: the quorum denominator. `member` is 1 if the copy the summary
+ * is recorded on belongs to the set, 0 otherwise. All zero: no set.
+ */
+struct RawstorObjectVoterSet {
+    uint64_t incarnation;
+    uint64_t revision;
+    uint8_t data;
+    uint8_t witnesses;
+    uint8_t member;
+};
+
+/**
  * @brief The chunk's configuration, the value of its register.
  *
- * The sync set (`epoch`, `sync_id` and its history), recovery ownership
- * and this copy's own role. Accepted through the register
- * (rawstor_target_sync_prepare(), rawstor_target_sync_accept()) and returned
- * in RawstorObjectMeta. A
+ * The sync set (`epoch`, `sync_id` and its history), recovery ownership,
+ * this copy's own role and the membership the value refers to. Accepted
+ * through the register (rawstor_target_sync_prepare(),
+ * rawstor_target_sync_accept()) and returned in RawstorObjectMeta. A
  * sync_id of 0 marks a legacy copy that has never been part of an
  * established sync set; such copies are treated as CLEAN and identical
  * right after creation.
+ *
+ * The membership fields (`incarnation` through `target`) name the MDS
+ * membership record of the chunk and summarize its voter sets
+ * (docs/migration.md). A plain target has none: all zero, a settled value
+ * of revision 0. A copy accepts a value that changes them, or its own role,
+ * only with a strictly higher epoch.
  *
  * @see RawstorObjectMeta
  */
@@ -205,7 +244,95 @@ struct RawstorObjectConfig {
     uint64_t resync_owner;
     /** This copy's proposed or recorded RawstorObjectMemberRole. */
     enum RawstorObjectMemberRole role;
+    /** The MDS database that wrote the value; qualifies the numbers below. */
+    uint64_t incarnation;
+    /** The immutable MDS membership record the value refers to. */
+    uint64_t revision;
+    /** How `source` and `target` count. */
+    enum RawstorObjectMembershipPhase phase;
+    /** The plan that last changed the members, 0 for none. */
+    uint64_t plan_seq;
+    /** The generation of that plan's owner. */
+    uint64_t plan_gen;
+    struct RawstorObjectVoterSet source;
+    struct RawstorObjectVoterSet target;
 };
+
+/**
+ * @brief Whether a voter set is empty: no set named, no voters.
+ */
+static inline int
+rawstor_object_voter_set_empty(const struct RawstorObjectVoterSet* set) {
+    return set->incarnation == 0 && set->revision == 0 && set->data == 0 &&
+           set->witnesses == 0 && set->member == 0;
+}
+
+/**
+ * @brief Whether the membership fields of a configuration are well formed.
+ *
+ * A known phase, `member` 0 or 1, a set either empty or named with a
+ * nonzero size, the target empty exactly when settled, and revision 0 (a
+ * plain target) only with no membership at all. Validates representation,
+ * not transitions.
+ */
+static inline int
+rawstor_object_membership_valid(const struct RawstorObjectConfig* config) {
+    const struct RawstorObjectVoterSet* sets[2] = {
+        &config->source, &config->target
+    };
+    for (int i = 0; i < 2; ++i) {
+        const struct RawstorObjectVoterSet* set = sets[i];
+        if (set->member > 1) {
+            return 0;
+        }
+        if (!rawstor_object_voter_set_empty(set) &&
+            (set->revision == 0 || set->data + set->witnesses == 0)) {
+            return 0;
+        }
+    }
+    if ((unsigned int)config->phase > RAWSTOR_OBJECT_PHASE_JOINT) {
+        return 0;
+    }
+    if ((config->phase == RAWSTOR_OBJECT_PHASE_SETTLED) !=
+        rawstor_object_voter_set_empty(&config->target)) {
+        return 0;
+    }
+    if (config->revision == 0) {
+        return config->incarnation == 0 && config->plan_seq == 0 &&
+               config->plan_gen == 0 &&
+               rawstor_object_voter_set_empty(&config->source) &&
+               config->phase == RAWSTOR_OBJECT_PHASE_SETTLED;
+    }
+    return !rawstor_object_voter_set_empty(&config->source);
+}
+
+/**
+ * @brief Whether two configurations refer to the same membership.
+ *
+ * Compares the incarnation, revision, phase, plan guards and the voter
+ * sets' names and sizes. With `own` nonzero the copy's own `member` bits
+ * are compared too: they differ between the holders of one revision, and a
+ * copy changes its own only by a decision with a higher epoch, as it
+ * changes its role.
+ */
+static inline int rawstor_object_same_membership(
+    const struct RawstorObjectConfig* a, const struct RawstorObjectConfig* b,
+    int own
+) {
+    const struct RawstorObjectVoterSet* sa[2] = {&a->source, &a->target};
+    const struct RawstorObjectVoterSet* sb[2] = {&b->source, &b->target};
+    for (int i = 0; i < 2; ++i) {
+        if (sa[i]->incarnation != sb[i]->incarnation ||
+            sa[i]->revision != sb[i]->revision || sa[i]->data != sb[i]->data ||
+            sa[i]->witnesses != sb[i]->witnesses ||
+            (own && sa[i]->member != sb[i]->member)) {
+            return 0;
+        }
+    }
+    return a->incarnation == b->incarnation && a->revision == b->revision &&
+           a->phase == b->phase && a->plan_seq == b->plan_seq &&
+           a->plan_gen == b->plan_gen;
+}
 
 /**
  * @brief Object copy metadata.
