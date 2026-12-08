@@ -7,6 +7,7 @@
 
 #include "ost_registration.hpp"
 
+#include <rawstor/protocol.h>
 #include <rawstor/target.h>
 
 #include <rawtls/spiffe.hpp>
@@ -16,6 +17,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <thread>
@@ -1590,6 +1593,43 @@ TEST_F(ObjectStoreTest, witness_votes_in_the_configuration_register) {
     EXPECT_EQ(meta.config.epoch, 8u);
 
     EXPECT_EQ(meta.config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+}
+
+// The witness takes a new membership, its own bits included, only with a
+// higher epoch, as it takes a new role.
+TEST_F(ObjectStoreTest, witness_takes_a_new_membership_with_a_higher_epoch) {
+    RawstdUUID id = make_id();
+    RawstorObjectSpec spec{};
+    spec.size = chunk_size;
+    spec.width = 2;
+    spec.chunk_size = chunk_size;
+    ObjectStore& store = make_store();
+    store.create_witness(RawstdUUID{}, id, 0, spec);
+
+    RawstorObjectConfig config{};
+    config.epoch = 2;
+    bool ok = false;
+    store.sync_accept(id, 0, {1, 1}, {}, config, ok);
+    ASSERT_TRUE(ok);
+
+    config.incarnation = 9;
+    config.revision = 4;
+    config.source = {9, 4, 2, 1, 1};
+    store.sync_accept(id, 0, {2, 1}, {}, config, ok);
+    EXPECT_FALSE(ok);
+    EXPECT_EQ(store.witness_meta(id, 0).config.revision, 0u);
+
+    ++config.epoch;
+    store.sync_accept(id, 0, {3, 1}, {}, config, ok);
+    EXPECT_TRUE(ok);
+    RawstorObjectConfig recorded = store.witness_meta(id, 0).config;
+    EXPECT_TRUE(rawstor_object_same_membership(&recorded, &config, 1));
+
+    RawstorObjectConfig not_a_member = config;
+    not_a_member.source.member = 0;
+    store.sync_accept(id, 0, {4, 1}, {}, not_a_member, ok);
+    EXPECT_FALSE(ok);
+    EXPECT_EQ(store.witness_meta(id, 0).config.source.member, 1u);
 }
 
 // The witness the MDS hosts itself is a witness candidate, always available,

@@ -98,6 +98,21 @@ static int prepare_member(
  * one the member promised. A member that refuses has seen a higher ballot
  * meanwhile, and the resolve is to be repeated. Returns 0, or a negative
  * errno. */
+/* `config` with the membership `own` records: the resolve changes the sync
+ * set, never the membership, and every copy keeps its own `member` bits. */
+static struct RawstorObjectConfig with_own_membership(
+    struct RawstorObjectConfig config, const struct RawstorObjectConfig* own
+) {
+    config.incarnation = own->incarnation;
+    config.revision = own->revision;
+    config.phase = own->phase;
+    config.plan_seq = own->plan_seq;
+    config.plan_gen = own->plan_gen;
+    config.source = own->source;
+    config.target = own->target;
+    return config;
+}
+
 static int accept_config(
     const char* target, size_t member, const struct RawstorObjectBallot* ballot,
     const struct RawstorObjectConfig* config
@@ -187,6 +202,22 @@ static int resolve_chunk(
                 (unsigned long long)offset, winners[i]
             );
             return EXIT_FAILURE;
+        }
+    }
+
+    /* The mirrors must agree on the membership the resolve keeps. */
+    for (ssize_t i = 0; i < result; i++) {
+        if (metas[i].state != RAWSTOR_OBJECT_SYNC_STATE_UNREACHABLE &&
+            !rawstor_object_same_membership(
+                &metas[i].config, &metas[winners[0]].config, 0
+            )) {
+            fprintf(
+                stderr,
+                "chunk[%llx]: mirror[%zd] records another membership than "
+                "mirror[%zu]; resolve cannot choose between them\n",
+                (unsigned long long)offset, i, winners[0]
+            );
+            return rawstd_exitcode_for_errno(EOPNOTSUPP);
         }
     }
 
@@ -295,7 +326,8 @@ static int resolve_chunk(
             metas[i].state == RAWSTOR_OBJECT_SYNC_STATE_UNREACHABLE) {
             continue;
         }
-        struct RawstorObjectConfig excluded = new_config;
+        struct RawstorObjectConfig excluded =
+            with_own_membership(new_config, &metas[i].config);
         excluded.role = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
         res = accept_config(target, (size_t)i, &ballot, &excluded);
         if (res < 0) {
@@ -320,9 +352,14 @@ static int resolve_chunk(
     struct RawstorObjectBallot final_ballot = ballot;
     final_ballot.counter++;
     for (size_t i = 0; i < num_winners; i++) {
-        res = accept_config(target, winners[i], &ballot, &heal_config);
+        const struct RawstorObjectConfig* own = &metas[winners[i]].config;
+        struct RawstorObjectConfig heal = with_own_membership(heal_config, own);
+        struct RawstorObjectConfig final_config =
+            with_own_membership(new_config, own);
+        res = accept_config(target, winners[i], &ballot, &heal);
         if (res >= 0) {
-            res = accept_config(target, winners[i], &final_ballot, &new_config);
+            res =
+                accept_config(target, winners[i], &final_ballot, &final_config);
         }
         if (res < 0) {
             fprintf(
