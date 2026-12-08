@@ -14,16 +14,29 @@ descriptor at commit time. A transfer updates the owner of the live
 object and its versions together.
 
 MDS routes objects and versions using `slots`. Each row names a location
-in `osts` for one byte offset and slot index. Live objects record
-their placement slots. Versions record the DATA copies that hold the
-snapshot. The OST addresses a snapshot by the origin UUID, byte offset
-and version UUID.
+in `osts` for one byte offset, membership revision and slot index. Live
+objects record their placement slots. Versions record the DATA copies that
+hold the snapshot, at revision 0 with no votes. The OST addresses a snapshot
+by the origin UUID, byte offset and version UUID.
+
+Each chunk of a live object has immutable membership records in
+`memberships`, one per revision
+([Migration](migration.md#immutable-membership-records-in-mds)). A record
+holds its phase (`0` settled, `1` add, `2` joint) and the `plan_seq` of the
+plan that introduced it, 0 for none. Its slots are the `slots` rows of the
+same object, offset and revision: each with its `member_role` (`1` DATA,
+`2` WITNESS) and whether it counts in the record's voter set (`voter`) and,
+during a joint change, in the previous one (`prev_voter`). Revisions are drawn
+from the object's `membership_counter`. One record per chunk is `published`:
+the one `RESOLVE` returns.
 
 ```mermaid
 classDiagram
     direction LR
+    objects "1" *-- "*" memberships : object_id, cascade
     objects "1" *-- "*" slots : object_id, cascade
     objects "0..1" -- "*" objects : origin_id, restrict
+    memberships "1" ..> "*" slots : offset, revision
     slots "*" ..> "1" osts : ost_id
     class objects {
       id PK
@@ -36,12 +49,25 @@ classDiagram
       stripe_width
       placement_seed
       revision
+      membership_counter
+    }
+    class memberships {
+      object_id PK
+      offset PK
+      revision PK
+      phase
+      plan_seq
+      published
     }
     class slots {
       object_id PK
       offset PK
+      revision PK
       slot_index PK
       ost_id
+      member_role
+      voter
+      prev_voter
     }
     class osts {
       id PK
@@ -62,8 +88,26 @@ A version keeps the revision assigned when it was committed. The
 MDS reports `EBUSY` in that case.
 
 `objects_by_origin` indexes `(origin_id, id)` for listing versions.
+`memberships_published` is a unique partial index on `(object_id, offset)`
+over the published records: at most one per chunk.
 `slots_by_ost` indexes `(ost_id, object_id)` to find live and version slots
 held at a location.
+
+## Incarnation
+
+The single row of `mds` holds the database's `incarnation`: a random nonzero
+64-bit value drawn when the database is created and drawn again by
+reconstruct. Membership revisions are meaningful only within it; MDS returns
+it in `RESOLVE` and in the reply to an OST's registration.
+
+```mermaid
+classDiagram
+    direction LR
+    class mds {
+      id PK
+      incarnation
+    }
+```
 
 ## Local witness state
 
@@ -118,8 +162,8 @@ records older than 24 hours.
 MDS enables WAL, `synchronous=FULL` and foreign-key enforcement. UUIDs are
 16-byte `BLOB` values. The encoded witness and replay records are also
 `BLOB` values. `osts.location` and `osts.domain` are `TEXT`.
-The remaining columns are `INTEGER`. All tables except `objects` use
-`WITHOUT ROWID`.
+The remaining columns are `INTEGER`. All tables except `objects` and `mds`
+use `WITHOUT ROWID`; `mds.id` is always 0.
 
 MDS uses `PRAGMA user_version` to decide whether to initialize or open a
 database. Version 0 triggers initialization and version 1 identifies the
