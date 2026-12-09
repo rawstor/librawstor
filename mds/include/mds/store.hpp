@@ -46,10 +46,32 @@ struct ObjectDescriptor {
     uint64_t revision;
 };
 
+/* One slot of a membership record, beside its PlacementSlot. */
+struct MembershipSlot {
+    RawstorMemberRole member_role;
+    bool voter;
+    bool prev_voter;
+};
+
+/*
+ * A chunk's immutable membership record (docs/migration.md, "Immutable
+ * membership records in MDS"): its revision (a UUID), the phase and the
+ * plan that introduced it (nil for none), and the role and votes of every
+ * slot. A version's layout has none: a nil revision and no slots here.
+ */
+struct ChunkMembership {
+    RawstdUUID revision{};
+    RawstorObjectMembershipPhase phase = RAWSTOR_OBJECT_PHASE_SETTLED;
+    RawstdUUID plan_id{};
+    std::vector<MembershipSlot> slots;
+};
+
 struct ObjectLayout {
     ObjectDescriptor descriptor;
     /* DATA slots followed by one witness for newly placed even widths. */
     std::vector<std::vector<PlacementSlot>> chunks;
+    /* Each chunk's published membership record, in the order of `chunks`. */
+    std::vector<ChunkMembership> memberships;
 };
 
 /*

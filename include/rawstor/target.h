@@ -15,6 +15,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 /**
  * @file target.h
@@ -202,15 +203,14 @@ enum RawstorObjectMembershipPhase {
 /**
  * @brief One voter set of a membership record, summarized for one copy.
  *
- * The set is named by the incarnation and revision that first made it
- * count, and keeps that name in every later value that carries it. `data`
- * and `witnesses` are its size by allocation kind, unreachable members
+ * The set is named by the revision (a UUID) that first made it count, and
+ * keeps that name in every later value that carries it. `data` and
+ * `witnesses` are its size by allocation kind, unreachable members
  * included: the quorum denominator. `member` is 1 if the copy the summary
  * is recorded on belongs to the set, 0 otherwise. All zero: no set.
  */
 struct RawstorObjectVoterSet {
-    uint64_t incarnation;
-    uint64_t revision;
+    uint8_t revision[16];
     uint8_t data;
     uint8_t witnesses;
     uint8_t member;
@@ -227,11 +227,11 @@ struct RawstorObjectVoterSet {
  * established sync set; such copies are treated as CLEAN and identical
  * right after creation.
  *
- * The membership fields (`incarnation` through `target`) name the MDS
+ * The membership fields (`revision` through `target`) name the MDS
  * membership record of the chunk and summarize its voter sets
  * (docs/migration.md). A plain target has none: all zero, a settled value
- * of revision 0. A copy accepts a value that changes them, or its own role,
- * only with a strictly higher epoch.
+ * with a nil revision. A copy accepts a value that changes them, or its own
+ * role, only with a strictly higher epoch.
  *
  * @see RawstorObjectMeta
  */
@@ -244,14 +244,12 @@ struct RawstorObjectConfig {
     uint64_t resync_owner;
     /** This copy's proposed or recorded RawstorObjectMemberRole. */
     enum RawstorObjectMemberRole role;
-    /** The MDS database that wrote the value; qualifies the numbers below. */
-    uint64_t incarnation;
-    /** The immutable MDS membership record the value refers to. */
-    uint64_t revision;
+    /** The UUID of the immutable MDS membership record the value refers to. */
+    uint8_t revision[16];
     /** How `source` and `target` count. */
     enum RawstorObjectMembershipPhase phase;
-    /** The plan that last changed the members, 0 for none. */
-    uint64_t plan_seq;
+    /** The UUID of the plan that last changed the members, nil for none. */
+    uint8_t plan_id[16];
     /** The generation of that plan's owner. */
     uint64_t plan_gen;
     struct RawstorObjectVoterSet source;
@@ -259,11 +257,23 @@ struct RawstorObjectConfig {
 };
 
 /**
+ * @brief Whether a 16-byte UUID is nil.
+ */
+static inline int rawstor_object_uuid_nil(const uint8_t uuid[16]) {
+    for (int i = 0; i < 16; ++i) {
+        if (uuid[i] != 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/**
  * @brief Whether a voter set is empty: no set named, no voters.
  */
 static inline int
 rawstor_object_voter_set_empty(const struct RawstorObjectVoterSet* set) {
-    return set->incarnation == 0 && set->revision == 0 && set->data == 0 &&
+    return rawstor_object_uuid_nil(set->revision) && set->data == 0 &&
            set->witnesses == 0 && set->member == 0;
 }
 
@@ -271,8 +281,8 @@ rawstor_object_voter_set_empty(const struct RawstorObjectVoterSet* set) {
  * @brief Whether the membership fields of a configuration are well formed.
  *
  * A known phase, `member` 0 or 1, a set either empty or named with a
- * nonzero size, the target empty exactly when settled, and revision 0 (a
- * plain target) only with no membership at all. Validates representation,
+ * nonzero size, the target empty exactly when settled, and a nil revision
+ * (a plain target) only with no membership at all. Validates representation,
  * not transitions.
  */
 static inline int
@@ -286,7 +296,8 @@ rawstor_object_membership_valid(const struct RawstorObjectConfig* config) {
             return 0;
         }
         if (!rawstor_object_voter_set_empty(set) &&
-            (set->revision == 0 || set->data + set->witnesses == 0)) {
+            (rawstor_object_uuid_nil(set->revision) ||
+             set->data + set->witnesses == 0)) {
             return 0;
         }
     }
@@ -297,8 +308,8 @@ rawstor_object_membership_valid(const struct RawstorObjectConfig* config) {
         rawstor_object_voter_set_empty(&config->target)) {
         return 0;
     }
-    if (config->revision == 0) {
-        return config->incarnation == 0 && config->plan_seq == 0 &&
+    if (rawstor_object_uuid_nil(config->revision)) {
+        return rawstor_object_uuid_nil(config->plan_id) &&
                config->plan_gen == 0 &&
                rawstor_object_voter_set_empty(&config->source) &&
                config->phase == RAWSTOR_OBJECT_PHASE_SETTLED;
@@ -309,8 +320,8 @@ rawstor_object_membership_valid(const struct RawstorObjectConfig* config) {
 /**
  * @brief Whether two configurations refer to the same membership.
  *
- * Compares the incarnation, revision, phase, plan guards and the voter
- * sets' names and sizes. With `own` nonzero the copy's own `member` bits
+ * Compares the revision, phase, plan guards and the voter sets' names and
+ * sizes. With `own` nonzero the copy's own `member` bits
  * are compared too: they differ between the holders of one revision, and a
  * copy changes its own only by a decision with a higher epoch, as it
  * changes its role.
@@ -322,15 +333,15 @@ static inline int rawstor_object_same_membership(
     const struct RawstorObjectVoterSet* sa[2] = {&a->source, &a->target};
     const struct RawstorObjectVoterSet* sb[2] = {&b->source, &b->target};
     for (int i = 0; i < 2; ++i) {
-        if (sa[i]->incarnation != sb[i]->incarnation ||
-            sa[i]->revision != sb[i]->revision || sa[i]->data != sb[i]->data ||
+        if (memcmp(sa[i]->revision, sb[i]->revision, 16) != 0 ||
+            sa[i]->data != sb[i]->data ||
             sa[i]->witnesses != sb[i]->witnesses ||
             (own && sa[i]->member != sb[i]->member)) {
             return 0;
         }
     }
-    return a->incarnation == b->incarnation && a->revision == b->revision &&
-           a->phase == b->phase && a->plan_seq == b->plan_seq &&
+    return memcmp(a->revision, b->revision, 16) == 0 && a->phase == b->phase &&
+           memcmp(a->plan_id, b->plan_id, 16) == 0 &&
            a->plan_gen == b->plan_gen;
 }
 

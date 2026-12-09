@@ -14,16 +14,29 @@ descriptor at commit time. A transfer updates the owner of the live
 object and its versions together.
 
 MDS routes objects and versions using `slots`. Each row names a location
-in `osts` for one byte offset and slot index. Live objects record
-their placement slots. Versions record the DATA copies that hold the
-snapshot. The OST addresses a snapshot by the origin UUID, byte offset
-and version UUID.
+in `osts` for one byte offset, membership revision and slot index. Live
+objects record their placement slots. Versions record the DATA copies that
+hold the snapshot, under a nil revision with no votes. The OST addresses a snapshot
+by the origin UUID, byte offset and version UUID.
+
+Each chunk of a live object has a row in `chunks` for each of its immutable
+membership records, one per revision
+([Migration](migration.md#immutable-membership-records-in-mds)). A record
+holds its phase (`0` settled, `1` add, `2` joint) and the `plan_id` (a UUID)
+of the plan that introduced it, nil for none. Its slots are the `slots` rows of the
+same object, offset and revision: each with its `member_role` (`1` DATA,
+`2` WITNESS) and whether it counts in the record's voter set (`voter`) and,
+during a joint change, in the previous one (`prev_voter`). A revision is a
+UUID the MDS draws. One record per chunk is `published`:
+the one `RESOLVE` returns.
 
 ```mermaid
 classDiagram
     direction LR
+    objects "1" *-- "*" chunks : object_id, cascade
     objects "1" *-- "*" slots : object_id, cascade
     objects "0..1" -- "*" objects : origin_id, restrict
+    chunks "1" ..> "*" slots : offset, revision
     slots "*" ..> "1" osts : ost_id
     class objects {
       id PK
@@ -37,11 +50,23 @@ classDiagram
       placement_seed
       revision
     }
+    class chunks {
+      object_id PK
+      offset PK
+      revision PK
+      phase
+      plan_id
+      published
+    }
     class slots {
       object_id PK
       offset PK
+      revision PK
       slot_index PK
       ost_id
+      member_role
+      voter
+      prev_voter
     }
     class osts {
       id PK
@@ -62,6 +87,8 @@ A version keeps the revision assigned when it was committed. The
 MDS reports `EBUSY` in that case.
 
 `objects_by_origin` indexes `(origin_id, id)` for listing versions.
+`chunks_published` is a unique partial index on `(object_id, offset)`
+over the published records: at most one per chunk.
 `slots_by_ost` indexes `(ost_id, object_id)` to find live and version slots
 held at a location.
 

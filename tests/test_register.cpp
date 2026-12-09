@@ -1,5 +1,6 @@
 #include "opts.h"
 #include "register.hpp"
+#include "revision.hpp"
 #include "server.hpp"
 #include "session.hpp"
 #include "target.hpp"
@@ -164,14 +165,13 @@ TEST(RegisterTest, file_member_takes_a_new_membership_with_a_higher_epoch) {
 
     const RawstorObjectConfig created = record().config;
     ASSERT_GT(created.epoch, 0u);
-    EXPECT_EQ(created.revision, 0u);
+    EXPECT_TRUE(rawstor_object_uuid_nil(created.revision));
 
     RawstorObjectConfig managed = created;
-    managed.incarnation = 0x5;
-    managed.revision = 1;
-    managed.source = {0x5, 1, 1, 0, 1};
+    rawstor::tests::set_uuid(managed.revision, 1);
+    managed.source = rawstor::tests::voter_set(1, 1, 0, 1);
     EXPECT_FALSE(accept(managed));
-    EXPECT_EQ(record().config.revision, 0u);
+    EXPECT_TRUE(rawstor_object_uuid_nil(record().config.revision));
 
     ++managed.epoch;
     EXPECT_TRUE(accept(managed));
@@ -308,9 +308,8 @@ TEST(RegisterTest, ost_member_request_and_reply) {
     config.sync_id_history[0] = 0x22;
     config.resync_owner = 0x77;
     config.role = RAWSTOR_OBJECT_MEMBER_SYNCING;
-    config.incarnation = 0xabc;
-    config.revision = 12;
-    config.source = {0xabc, 12, 2, 1, 1};
+    rawstor::tests::set_uuid(config.revision, 12);
+    config.source = rawstor::tests::voter_set(12, 2, 1, 1);
     RawstorObjectMeta reply{};
     rawstd::Task<bool> task =
         target.sync_accept(*queue, 1, {5, 0x77}, {6, 0x77}, config, reply);
@@ -330,8 +329,11 @@ TEST(RegisterTest, ost_member_request_and_reply) {
     EXPECT_EQ(seen.payload.config.sync_id_history[0], 0x22u);
     EXPECT_EQ(seen.payload.config.resync_owner, 0x77u);
     EXPECT_EQ(seen.payload.config.role, RAWSTOR_OBJECT_MEMBER_SYNCING);
-    EXPECT_EQ(seen.payload.config.incarnation, 0xabcu);
-    EXPECT_EQ(seen.payload.config.revision, 12u);
+    uint8_t revision[16];
+    rawstor::tests::set_uuid(revision, 12);
+    EXPECT_EQ(
+        memcmp(seen.payload.config.revision, revision, sizeof(revision)), 0
+    );
     EXPECT_EQ(seen.payload.config.phase, RAWSTOR_OBJECT_PHASE_SETTLED);
     EXPECT_EQ(seen.payload.config.source.data, 2u);
     EXPECT_EQ(seen.payload.config.source.witnesses, 1u);
@@ -354,9 +356,10 @@ TEST(RegisterTest, ost_member_request_and_reply) {
     out.reply.meta.writers = 4;
     out.reply.meta.config.epoch = 8;
     out.reply.meta.config.role = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
-    out.reply.meta.config.incarnation = 0xabc;
-    out.reply.meta.config.revision = 13;
-    out.reply.meta.config.source = {0xabc, 12, 2, 1, 0, {}};
+    rawstor::tests::set_uuid(out.reply.meta.config.revision, 13);
+    rawstor::tests::set_uuid(out.reply.meta.config.source.revision, 12);
+    out.reply.meta.config.source.data = 2;
+    out.reply.meta.config.source.witnesses = 1;
     out.reply.meta.promised = {9, 0x11};
     out.reply.meta.accepted = {8, 0x11};
     server.write("SYNC_ACCEPT >>>", &out, sizeof(out));
@@ -368,8 +371,12 @@ TEST(RegisterTest, ost_member_request_and_reply) {
     EXPECT_EQ(reply.promised.counter, 9u);
     EXPECT_EQ(reply.accepted.proposer, 0x11u);
     EXPECT_EQ(reply.config.role, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
-    EXPECT_EQ(reply.config.revision, 13u);
-    EXPECT_EQ(reply.config.source.revision, 12u);
+    uint8_t thirteen[16];
+    uint8_t twelve[16];
+    rawstor::tests::set_uuid(thirteen, 13);
+    rawstor::tests::set_uuid(twelve, 12);
+    EXPECT_EQ(memcmp(reply.config.revision, thirteen, 16), 0);
+    EXPECT_EQ(memcmp(reply.config.source.revision, twelve, 16), 0);
     EXPECT_EQ(reply.config.source.member, 0u);
 }
 

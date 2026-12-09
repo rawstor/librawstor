@@ -4,6 +4,7 @@
 #include "object_env.hpp"
 #include "opts.h"
 #include "owner.hpp"
+#include "revision.hpp"
 #include "slot.hpp"
 #include "target.hpp"
 #include "tmp_dir.hpp"
@@ -635,13 +636,14 @@ RawstorObjectConfig widest_membership() {
     RawstorObjectConfig c{};
     c.epoch = ~0ull;
     c.role = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
-    c.incarnation = ~0ull;
-    c.revision = ~0ull;
+    memset(c.revision, 0xff, sizeof(c.revision));
     c.phase = RAWSTOR_OBJECT_PHASE_JOINT;
-    c.plan_seq = ~0ull;
+    memset(c.plan_id, 0xff, sizeof(c.plan_id));
     c.plan_gen = ~0ull;
-    c.source = {~0ull, ~0ull, 255, 255, 1};
-    c.target = {~0ull, ~0ull - 1, 255, 255, 0};
+    c.source = rawstor::tests::voter_set(0xff, 255, 255, 1);
+    memset(c.source.revision, 0xff, sizeof(c.source.revision));
+    c.target = rawstor::tests::voter_set(0xfe, 255, 255, 0);
+    memset(c.target.revision, 0xfe, sizeof(c.target.revision));
     return c;
 }
 } // namespace
@@ -666,15 +668,17 @@ TEST(BlkBackendTest, meta_encode_decode_round_trips_the_membership) {
     MetadataBackend::meta_decode(
         encoded, &state, &d, &promised, &accepted, &decoded_identity
     );
-    EXPECT_EQ(d.incarnation, c.incarnation);
-    EXPECT_EQ(d.revision, c.revision);
+    EXPECT_EQ(memcmp(d.revision, c.revision, sizeof(c.revision)), 0);
     EXPECT_EQ(d.phase, c.phase);
-    EXPECT_EQ(d.plan_seq, c.plan_seq);
+    EXPECT_EQ(memcmp(d.plan_id, c.plan_id, sizeof(c.plan_id)), 0);
     EXPECT_EQ(d.plan_gen, c.plan_gen);
     EXPECT_TRUE(rawstor_object_same_membership(&d, &c, 1));
     EXPECT_EQ(d.source.member, 1u);
     EXPECT_EQ(d.target.member, 0u);
-    EXPECT_EQ(d.target.revision, ~0ull - 1);
+    EXPECT_EQ(
+        memcmp(d.target.revision, c.target.revision, sizeof(c.target.revision)),
+        0
+    );
     EXPECT_EQ(d.role, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
 }
 
@@ -690,7 +694,7 @@ TEST(BlkBackendTest, meta_rejects_a_malformed_membership) {
     RawstorObjectConfig joint_without_target = widest_membership();
     joint_without_target.target = {};
     RawstorObjectConfig revision_without_voters{};
-    revision_without_voters.revision = 3;
+    rawstor::tests::set_uuid(revision_without_voters.revision, 3);
     RawstorObjectConfig unknown_phase = widest_membership();
     unknown_phase.phase = static_cast<RawstorObjectMembershipPhase>(3);
     for (const RawstorObjectConfig& config :
