@@ -2,6 +2,30 @@
 # the librawstor extension: module-level ints added from C grow its
 # never-freed module dict, which LeakSanitizer reports at exit.
 
+__all__ = [
+    "OBJ_DOMAIN_DEFAULT",
+    "OBJ_DOMAIN_OST",
+    "OBJ_DOMAIN_SERVER",
+    "OBJ_DOMAIN_RACK",
+    "OBJ_DOMAIN_ROW",
+    "OBJ_DOMAIN_DC",
+    "OBJECT_SYNC_STATE_UNREACHABLE",
+    "OBJECT_SYNC_STATE_CLEAN",
+    "OBJECT_SYNC_STATE_DIRTY",
+    "OBJECT_SYNC_STATE_LOST",
+    "OBJECT_MEMBER_UNKNOWN",
+    "OBJECT_MEMBER_IN_SYNC",
+    "OBJECT_MEMBER_SYNCING",
+    "OBJECT_MEMBER_EXCLUDED",
+    "OBJECT_MEMBER_HEALING",
+    "READONLY",
+    "FORCE",
+    "MEMBER_DATA",
+    "MEMBER_WITNESS",
+    "DEFAULT_ACCOUNT",
+    "FAILURE_DOMAINS",
+]
+
 # ObjectSpec.failure_domain: RAWSTOR_OBJ_DOMAIN_* (<rawstor/protocol.h>).
 OBJ_DOMAIN_DEFAULT = 0
 OBJ_DOMAIN_OST = 1

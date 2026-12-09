@@ -1,5 +1,3 @@
-from subprocess import check_output
-
 from setuptools import setup, Extension
 
 import os
@@ -48,8 +46,8 @@ if __name__ == "__main__":
                 library_dirs=[
                     "../src/.libs",
                 ],
-                extra_compile_args=os.getenv('CFLAGS', '').split(),
-                extra_link_args=os.getenv('LDFLAGS', '').split(),
+                extra_compile_args=cflags.split(),
+                extra_link_args=ldflags.split(),
                 py_limited_api=True,
                 define_macros=[("Py_LIMITED_API", PY_LIMITED_API)],
             ),
@@ -73,8 +71,8 @@ if __name__ == "__main__":
                 library_dirs=[
                     "../src/.libs",
                 ],
-                extra_compile_args=os.getenv('CFLAGS', '').split(),
-                extra_link_args=os.getenv('LDFLAGS', '').split(),
+                extra_compile_args=cflags.split(),
+                extra_link_args=ldflags.split(),
                 py_limited_api=True,
                 define_macros=[("Py_LIMITED_API", PY_LIMITED_API)],
             ),
