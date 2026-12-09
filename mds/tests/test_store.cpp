@@ -149,19 +149,35 @@ TEST_F(ObjectStoreTest, an_sqlite_connection_string_opens_the_file) {
     EXPECT_TRUE(std::filesystem::exists(path));
 }
 
-TEST_F(ObjectStoreTest, rejects_unsupported_schema_version) {
-    std::string path = (dir.path() / "mds.db").string();
+// Runs `sql` on the database file directly.
+void run_sql(const std::string& path, const char* sql) {
     sqlite3* db = nullptr;
     int rc = sqlite3_open(path.c_str(), &db);
     std::unique_ptr<sqlite3, decltype(&sqlite3_close)> connection(
         db, sqlite3_close
     );
     ASSERT_EQ(rc, SQLITE_OK);
-    ASSERT_EQ(
-        sqlite3_exec(db, "PRAGMA user_version=2;", nullptr, nullptr, nullptr),
-        SQLITE_OK
-    );
+    ASSERT_EQ(sqlite3_exec(db, sql, nullptr, nullptr, nullptr), SQLITE_OK);
+}
+
+TEST_F(ObjectStoreTest, rejects_unsupported_schema_version) {
+    std::string path = (dir.path() / "mds.db").string();
+    {
+        ObjectStore store(dir.db_uri());
+    }
+    run_sql(path, "UPDATE meta SET value = 2 WHERE key = 'schema_version';");
     EXPECT_EQ(errno_of([&] { ObjectStore store(dir.db_uri()); }), EPROTO);
+}
+
+// The incarnation is drawn when the database is created: a database that
+// lacks it is damaged, not new.
+TEST_F(ObjectStoreTest, a_database_without_an_incarnation_is_refused) {
+    std::string path = (dir.path() / "mds.db").string();
+    {
+        ObjectStore store(dir.db_uri());
+    }
+    run_sql(path, "DELETE FROM meta WHERE key = 'incarnation';");
+    EXPECT_EQ(errno_of([&] { ObjectStore store(dir.db_uri()); }), EIO);
 }
 
 TEST_F(ObjectStoreTest, a_connection_string_it_does_not_take_is_refused) {

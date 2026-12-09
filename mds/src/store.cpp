@@ -40,14 +40,14 @@ constexpr uint64_t SCHEMA_VERSION = 1;
  */
 constexpr const char* SCHEMA =
     /*
-     * The database's incarnation (docs/migration.md, "Membership and local
-     * slot records"): one row, drawn when the database is created and again
-     * by every reconstruct.
+     * The database's own parameters, `value` of whatever type a key takes:
+     * `schema_version`, and the `incarnation` (docs/migration.md,
+     * "Membership and local slot records") drawn when the database is
+     * created and again by every reconstruct.
      */
-    "CREATE TABLE IF NOT EXISTS mds ("
-    " id INTEGER PRIMARY KEY CHECK (id = 0),"
-    " incarnation INTEGER NOT NULL"
-    ");"
+    "CREATE TABLE IF NOT EXISTS meta ("
+    " key TEXT PRIMARY KEY, value"
+    ") WITHOUT ROWID;"
     "CREATE TABLE IF NOT EXISTS witnesses ("
     " object_id BLOB NOT NULL, chunk_offset INTEGER NOT NULL,"
     " record BLOB NOT NULL, account_id BLOB NOT NULL,"
@@ -245,12 +245,21 @@ uint64_t draw_incarnation() {
     }
 }
 
-void store_incarnation(Database& db, uint64_t incarnation) {
-    auto store = db.prepare(
-        "INSERT INTO mds (id, incarnation) VALUES (0, ?)"
-        " ON CONFLICT(id) DO UPDATE SET incarnation = excluded.incarnation;"
+void put_meta(Database& db, const char* key, uint64_t value) {
+    auto put = db.prepare(
+        "INSERT INTO meta (key, value) VALUES (?, ?)"
+        " ON CONFLICT(key) DO UPDATE SET value = excluded.value;"
     );
-    store->bind_int64(1, incarnation).step();
+    put->bind_text(1, key).bind_int64(2, value).step();
+}
+
+std::optional<uint64_t> get_meta(Database& db, const char* key) {
+    auto get = db.prepare("SELECT value FROM meta WHERE key = ?;");
+    get->bind_text(1, key);
+    if (!get->step()) {
+        return std::nullopt;
+    }
+    return get->column_int64(0);
 }
 
 /*
@@ -549,23 +558,22 @@ ObjectStore::ObjectStore(const std::string& uri, const Opts& opts) :
     }
     _db = Database::open(uri);
     Transaction tx(*_db);
-    uint64_t version = _db->schema_version();
-    if (version == 0) {
-        _db->exec(SCHEMA);
-        _db->set_schema_version(SCHEMA_VERSION);
-        store_incarnation(*_db, draw_incarnation());
-    } else if (version != SCHEMA_VERSION) {
+    _db->exec(SCHEMA);
+    std::optional<uint64_t> version = get_meta(*_db, "schema_version");
+    if (!version) {
+        // A new database.
+        put_meta(*_db, "schema_version", SCHEMA_VERSION);
+        put_meta(*_db, "incarnation", draw_incarnation());
+    } else if (*version != SCHEMA_VERSION) {
         rawstd_error("MDS store has an unsupported layout\n");
         RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
     }
-    {
-        auto select = _db->prepare("SELECT incarnation FROM mds WHERE id = 0;");
-        if (!select->step()) {
-            rawstd_error("MDS store has no incarnation\n");
-            RAWSTD_THROW_SYSTEM_ERROR(EIO);
-        }
-        _incarnation = select->column_int64(0);
+    std::optional<uint64_t> incarnation = get_meta(*_db, "incarnation");
+    if (!incarnation) {
+        rawstd_error("MDS store has no incarnation\n");
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
+    _incarnation = *incarnation;
     tx.commit();
 }
 
@@ -1882,7 +1890,7 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
     // The records of the database it replaces are gone: its membership
     // revisions are not this one's.
     uint64_t incarnation = draw_incarnation();
-    store_incarnation(*_db, incarnation);
+    put_meta(*_db, "incarnation", incarnation);
 
     for (const auto& [key, o] : objects) {
         RawstdUUID id;

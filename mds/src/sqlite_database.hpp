@@ -39,7 +39,6 @@ public:
 
 /*
  * An SQLite file: WAL journal, synchronous=FULL and foreign keys enforced.
- * The schema version is the file's user_version.
  */
 class SqliteDatabase final : public Database {
 private:
@@ -57,9 +56,6 @@ public:
     void rollback() noexcept override;
 
     uint64_t changes() override;
-
-    uint64_t schema_version() override;
-    void set_schema_version(uint64_t version) override;
 };
 
 } // namespace db
