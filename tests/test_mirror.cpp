@@ -3657,23 +3657,10 @@ TEST(MirrorOstTest, two_members_freeze_below_majority) {
     EXPECT_EQ(object_close(queue, object), 0);
 }
 
-/*
- * F3 (docs/mirroring.md): every member fails a write for its whole retry
- * budget after an earlier write left the object unflushed. The members
- * leave the set and the chunk freezes without contacting them again, so
- * close() reports the failed flush without spending another budget on
- * each: nothing below is scripted after the failed write, and a flush
- * reaching the wire would wait for a session no one accepts.
- */
-TEST(MirrorOstTest, close_after_every_member_failed_does_not_retry_them) {
-    Queue queue(16);
-    rawstor::tests::Server server1(8759, 256);
-    rawstor::tests::Server server2(8760, 256);
-    std::string target =
-        "ost://127.0.0.1:8759/00000000-0000-7000-8000-0000000000b4,"
-        "ost://127.0.0.1:8760/00000000-0000-7000-8000-0000000000b4";
+namespace {
 
-    RawstorFrameMetaPayload legacy = {
+RawstorFrameMetaPayload clean_legacy_meta() {
+    return RawstorFrameMetaPayload{
         .account_id = {},
         .size = 1ull << 20,
         .state = RAWSTOR_OBJECT_SYNC_STATE_CLEAN,
@@ -3701,6 +3688,27 @@ TEST(MirrorOstTest, close_after_every_member_failed_does_not_retry_them) {
         .promised = {},
         .accepted = {},
     };
+}
+
+} // namespace
+
+/*
+ * F3 (docs/mirroring.md): every member fails a write for its whole retry
+ * budget after an earlier write left the object unflushed. The members
+ * leave the set and the chunk freezes without contacting them again, so
+ * close() reports the failed flush without spending another budget on
+ * each: nothing below is scripted after the failed write, and a flush
+ * reaching the wire would wait for a session no one accepts.
+ */
+TEST(MirrorOstTest, close_after_every_member_failed_does_not_retry_them) {
+    Queue queue(16);
+    rawstor::tests::Server server1(8759, 256);
+    rawstor::tests::Server server2(8760, 256);
+    std::string target =
+        "ost://127.0.0.1:8759/00000000-0000-7000-8000-0000000000b4,"
+        "ost://127.0.0.1:8760/00000000-0000-7000-8000-0000000000b4";
+
+    const RawstorFrameMetaPayload legacy = clean_legacy_meta();
 
     for (rawstor::tests::Server* server : {&server1, &server2}) {
         {
@@ -3747,34 +3755,7 @@ TEST(MirrorOstTest, refusal_by_every_member_does_not_freeze_the_chunk) {
         "ost://127.0.0.1:8761/00000000-0000-7000-8000-0000000000b5,"
         "ost://127.0.0.1:8762/00000000-0000-7000-8000-0000000000b5";
 
-    RawstorFrameMetaPayload legacy = {
-        .account_id = {},
-        .size = 1ull << 20,
-        .state = RAWSTOR_OBJECT_SYNC_STATE_CLEAN,
-        .chunk_shift = 0,
-        .width = 1,
-        .member_role = RAWSTOR_MEMBER_DATA,
-
-        .writers = 0,
-        .config =
-            {
-                .epoch = 0,
-                .sync_id = 0,
-                .sync_id_history = {},
-                .resync_owner = 0,
-                .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
-                .phase = RAWSTOR_OBJECT_PHASE_SETTLED,
-                .reserved = {},
-                .incarnation = 0,
-                .revision = 0,
-                .plan_seq = 0,
-                .plan_gen = 0,
-                .source = {},
-                .target = {},
-            },
-        .promised = {},
-        .accepted = {},
-    };
+    const RawstorFrameMetaPayload legacy = clean_legacy_meta();
 
     for (rawstor::tests::Server* server : {&server1, &server2}) {
         rawstor::tests::Session s(*server);
@@ -4052,41 +4033,6 @@ TEST(MirrorOstTest, failed_leave_on_a_data_member_leaves_the_others_clean) {
         EXPECT_EQ(left.writers, 0u) << i;
     }
 }
-
-namespace {
-
-RawstorFrameMetaPayload clean_legacy_meta() {
-    return RawstorFrameMetaPayload{
-        .account_id = {},
-        .size = 1ull << 20,
-        .state = RAWSTOR_OBJECT_SYNC_STATE_CLEAN,
-        .chunk_shift = 0,
-        .width = 1,
-        .member_role = RAWSTOR_MEMBER_DATA,
-
-        .writers = 0,
-        .config =
-            {
-                .epoch = 0,
-                .sync_id = 0,
-                .sync_id_history = {},
-                .resync_owner = 0,
-                .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
-                .phase = RAWSTOR_OBJECT_PHASE_SETTLED,
-                .reserved = {},
-                .incarnation = 0,
-                .revision = 0,
-                .plan_seq = 0,
-                .plan_gen = 0,
-                .source = {},
-                .target = {},
-            },
-        .promised = {},
-        .accepted = {},
-    };
-}
-
-} // namespace
 
 /*
  * A DIRTY member that fails once is not given up: its session is replaced
