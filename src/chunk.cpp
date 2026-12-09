@@ -4402,16 +4402,49 @@ rawstd::Task<void> Chunk::_read_trusted(size_t idx, char& trusted, int& error) {
 }
 
 /*
+ * Checks, at once, which of `group` may serve reads: the members that can be
+ * trusted go to `good`, the ones that cannot (a restarted copy that lost
+ * writes) to `suspect`, and the ones whose session could not even answer
+ * the check to `unanswered`, with `error` the last of their errors.
+ */
+rawstd::Task<void> Chunk::_read_select(
+    const std::vector<size_t>& group, std::vector<size_t>& good,
+    std::vector<size_t>& suspect, std::vector<size_t>& unanswered, int& error
+) {
+    std::vector<char> trusted(group.size(), 1);
+    std::vector<int> errors(group.size(), 0);
+    co_await rawstd::gather(group.size(), [&](size_t i) {
+        return _read_trusted(group[i], trusted[i], errors[i]);
+    });
+    for (size_t i = 0; i < group.size(); ++i) {
+        size_t idx = group[i];
+        if (errors[i]) {
+            rawstd_warning(
+                "Mirror member read failed: %s: %s; trying next member\n",
+                _member_str(_members[idx]).c_str(), strerror(errors[i])
+            );
+            unanswered.push_back(idx);
+            error = errors[i];
+        } else {
+            (trusted[i] ? good : suspect).push_back(idx);
+        }
+    }
+}
+
+/*
  * Read failover state: in-sync members are tried in target-list order, the
- * ones whose session is retrying a failed operation last: they are most
+ * reference first. Members whose session is retrying a failed operation
+ * (other than the reference) are tried after the others: they are most
  * likely dead, and every read asking them would spend a retry budget on it
  * before reaching a live copy. The members' states are checked at once, not
  * one after another, so a read meeting several dead members waits for one
- * retry budget, not one for each. A failed member is handled once another
- * member served the data: a payload error (EPROTO) triggers a read-repair
- * of the region, a transport error marks the member stale (with a durable
- * degrade if the object is DIRTY, case F6). If every member fails, the
- * error is reported without touching the states.
+ * retry budget, not one for each. A member that cannot be trusted serves
+ * only when no trusted one exists at all. A failed member is handled once
+ * another member served the data: a payload error (EPROTO) triggers a
+ * read-repair of the region, a transport error, or a failed state check,
+ * marks the member stale (with a durable degrade if the object is DIRTY,
+ * case F6). If every member fails, the error is reported without touching
+ * the states.
  */
 rawstd::Task<size_t> Chunk::_read(
     uint64_t offset, std::function<rawstd::Task<size_t>(Slot&)> issue,
@@ -4426,56 +4459,48 @@ rawstd::Task<size_t> Chunk::_read(
         }
     }
     // Until the copies are made equal, the reference is the one to trust.
-    auto reference =
-        std::find(order.begin(), order.end(), _control->reference());
-    if (reference != order.end()) {
-        std::rotate(order.begin(), reference, reference + 1);
+    const size_t reference = _control->reference();
+    auto first = std::find(order.begin(), order.end(), reference);
+    if (first != order.end()) {
+        std::rotate(order.begin(), first, first + 1);
     }
+    std::vector<size_t> head;
     std::vector<size_t> tail;
-    {
-        std::vector<size_t> head;
-        for (size_t idx : order) {
-            (_members[idx].slot->retrying() ? tail : head).push_back(idx);
-        }
-        order = std::move(head);
+    for (size_t idx : order) {
+        bool dead = idx != reference && _members[idx].slot->retrying();
+        (dead ? tail : head).push_back(idx);
     }
 
     std::vector<std::pair<size_t, int>> failures;
     failures.reserve(_members.size());
+    // Members that could not answer the state check: lost, not corrupted.
+    std::vector<size_t> unanswered;
     int last_error = 0;
 
-    const std::vector<size_t>* groups[] = {&order, &tail};
-    for (const std::vector<size_t>* group : groups) {
-        if (group->empty()) {
-            continue;
-        }
+    std::vector<size_t> good;
+    std::vector<size_t> suspect;
+    bool any_trusted = false;
+
+    // 0: the trusted members of `head`; 1: those of `tail`, checked only
+    // now; 2: the members that cannot be trusted, when nothing else could.
+    for (int stage = 0; stage < 3; ++stage) {
         std::vector<size_t> candidates;
-        {
-            std::vector<char> trusted(group->size(), 1);
-            std::vector<int> errors(group->size(), 0);
-            co_await rawstd::gather(group->size(), [&](size_t i) {
-                return _read_trusted((*group)[i], trusted[i], errors[i]);
-            });
-            std::vector<size_t> good;
-            std::vector<size_t> suspect;
-            for (size_t i = 0; i < group->size(); ++i) {
-                size_t idx = (*group)[i];
-                if (errors[i]) {
-                    rawstd_warning(
-                        "Mirror member read failed: %s: %s; trying next "
-                        "member\n",
-                        _member_str(_members[idx]).c_str(), strerror(errors[i])
-                    );
-                    failures.push_back({idx, errors[i]});
-                    last_error = errors[i];
-                } else {
-                    (trusted[i] ? good : suspect).push_back(idx);
-                }
+        if (stage == 0) {
+            co_await _read_select(head, good, suspect, unanswered, last_error);
+            any_trusted = !good.empty();
+            candidates = std::move(good);
+        } else if (stage == 1) {
+            if (tail.empty()) {
+                continue;
             }
-            // A member that cannot be trusted serves only when no other
-            // does: were it a fallback for a trusted member that failed,
-            // stale data would be returned where an error is due.
-            candidates = good.empty() ? std::move(suspect) : std::move(good);
+            co_await _read_select(tail, good, suspect, unanswered, last_error);
+            any_trusted = any_trusted || !good.empty();
+            candidates = std::move(good);
+        } else {
+            if (any_trusted) {
+                continue;
+            }
+            candidates = std::move(suspect);
         }
 
         for (size_t idx : candidates) {
@@ -4506,6 +4531,14 @@ rawstd::Task<size_t> Chunk::_read(
                      * close flushes before marking CLEAN): the member stays
                      * in the set and the next operation will retry it.
                      */
+                }
+                // A member whose state is unknown is not repaired, whatever
+                // its error was: the rest of its copy may be stale too. The
+                // check is made only while DIRTY.
+                if (!_readonly) {
+                    lost.insert(
+                        lost.end(), unanswered.begin(), unanswered.end()
+                    );
                 }
                 // All at once: degraded one by one, the first would record
                 // its exclusion on the others that failed, and spend a

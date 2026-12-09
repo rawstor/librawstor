@@ -465,6 +465,11 @@ private:
     // read while another member can be, until the writers' heal excludes and
     // resyncs it.
     rawstd::Task<void> _read_trusted(size_t idx, char& trusted, int& error);
+    rawstd::Task<void> _read_select(
+        const std::vector<size_t>& group, std::vector<size_t>& good,
+        std::vector<size_t>& suspect, std::vector<size_t>& unanswered,
+        int& error
+    );
     rawstd::Task<size_t> _read(
         uint64_t offset, std::function<rawstd::Task<size_t>(Slot&)> issue,
         std::function<void(std::vector<char>&, size_t)> copy_to
