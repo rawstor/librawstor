@@ -84,6 +84,7 @@ public:
     // Object / chunk lifecycle & per-chunk metadata blob (stored atomically in meta-log)
     bool create_object(uint32_t obj_id, uint32_t size_aus);
     bool delete_object(uint32_t obj_id);
+    std::vector<uint32_t> list_objects() const;
     bool set_object_meta(uint32_t obj_id, const void* data, uint32_t len);
     bool get_object_meta(uint32_t obj_id, std::vector<uint8_t>& out) const;
 
@@ -128,6 +129,9 @@ public:
 
     // 1-barrier durability flush (submits data + meta batch in parallel, then 1 FSYNC)
     bool flush();
+
+    // Non-blocking async flush onto caller's AsyncIoQueue (with automatic group-commit piggybacking)
+    void flush_async(AsyncIoQueue* q, std::function<void(bool ok)> cb);
 
     // Explicit incremental meta-log compaction (also triggered automatically on flush)
     bool compact_meta_log();
@@ -574,6 +578,18 @@ private:
     // Deferred sub-AU write-back coalescing cache (for au_size > 4 KiB, e.g. 64 KiB HDD)
     mutable std::mutex                             sub_au_mu_;
     std::unordered_map<uint64_t, SubAuEntry>       sub_au_cache_; // key = (obj_id << 32) | lba_au
+
+    // Non-blocking async flush coordinator (zero lock held across async I/O callbacks)
+    struct AsyncFlushWaiter {
+        uint64_t                  want_seq = 0;
+        AsyncIoQueue*             q        = nullptr;
+        std::function<void(bool)> cb;
+    };
+    std::mutex                    async_flush_mu_;
+    bool                          async_flush_active_ = false;
+    std::vector<AsyncFlushWaiter> async_flush_waiters_;
+
+    void start_async_flush_wave(AsyncIoQueue* q, uint64_t want_seq, std::function<void(bool)> cb);
 
     // Reusable aligned buffer for meta batch writes (owned by flush_io_mu_)
     AlignedBuffer meta_io_buf_;

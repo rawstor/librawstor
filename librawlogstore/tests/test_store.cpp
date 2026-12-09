@@ -954,6 +954,21 @@ void test_rawio_queue_adapter_integration() {
         for (uint32_t i = 0; i < 32; ++i) {
             assert(std::memcmp(out_buf.bytes() + i * 4096, expected[i].data(), 4096) == 0);
         }
+
+        // Also verify non-blocking flush_async() with group-commit piggybacking on rawio::Queue!
+        auto b_new = make_pattern(4096, 1, 99999);
+        assert(store->write(1, 0, b_new.data(), 1));
+        int flushes_done = 0;
+        store->flush_async(&adapter, [&](bool ok) { assert(ok); flushes_done++; });
+        store->flush_async(&adapter, [&](bool ok) { assert(ok); flushes_done++; });
+        while (flushes_done < 2) {
+            rq->wait();
+        }
+        store.reset();
+        auto reopened = Store::open(&dev);
+        assert(reopened != nullptr);
+        std::vector<uint8_t> got(4096);
+        assert(reopened->read(1, 0, got.data(), 1) && got == b_new);
     }
     ::unlink(path.c_str());
     std::cout << "[PASS] test_rawio_queue_adapter_integration\n";
