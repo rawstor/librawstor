@@ -134,6 +134,10 @@ private:
     bool _abandon_retries = false;
     std::vector<rawio::Event*> _backoffs;
 
+    // How many operations are between a failed attempt and their final
+    // outcome (see retrying()).
+    unsigned int _retrying = 0;
+
     // Every data-path/metadata method's terminal path -- success or final
     // failure -- runs through here exactly once; records the cross-retry
     // call-to-completion latency. Per-attempt telemetry, including the
@@ -224,6 +228,11 @@ public:
     // that trusts the copy only as far as the session it read the copy's
     // state through checks that state again once this has changed.
     uint64_t reconnects() const noexcept { return _reconnects; }
+
+    // Whether an operation on this Slot is retrying a failed attempt right
+    // now: the session is most likely dead, and a new operation would only
+    // spend a retry budget of its own finding that out.
+    bool retrying() const noexcept { return _retrying > 0; }
 
     // While set, an operation that fails is not retried: it fails at once
     // with its own error, and one waiting out its backoff stops waiting.
