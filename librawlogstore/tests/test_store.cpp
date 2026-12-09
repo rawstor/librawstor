@@ -36,7 +36,6 @@ void test_basic_rw_and_adaptive_map() {
     cfg.au_size        = 4096;
     cfg.seg_aus        = 256; // 1 MiB segments
     cfg.total_bytes    = 32ULL << 20;
-    cfg.meta_log_bytes = 2ULL << 20;
 
     auto store = Store::format(&dev, cfg);
     assert(store != nullptr);
@@ -94,7 +93,6 @@ void test_snapshots_birth_death_and_delete() {
     cfg.au_size        = 4096;
     cfg.seg_aus        = 256;
     cfg.total_bytes    = 32ULL << 20;
-    cfg.meta_log_bytes = 2ULL << 20;
 
     auto store = Store::format(&dev, cfg);
     assert(store->create_object(1, 512));
@@ -172,7 +170,6 @@ void test_prepare_commit_abort_ec_semantics() {
     cfg.au_size        = 4096;
     cfg.seg_aus        = 256;
     cfg.total_bytes    = 32ULL << 20;
-    cfg.meta_log_bytes = 2ULL << 20;
 
     auto store = Store::format(&dev, cfg);
     assert(store->create_object(1, 256));
@@ -226,7 +223,6 @@ void test_threaded_logging_no_gc_endurance() {
     cfg.au_size        = 4096;
     cfg.seg_aus        = 128; // 512 KiB segments
     cfg.total_bytes    = 8ULL << 20;
-    cfg.meta_log_bytes = 1ULL << 20;
 
     auto store = Store::format(&dev, cfg);
     assert(store != nullptr);
@@ -285,7 +281,6 @@ void test_crash_reorder_torn_write_fuzzer() {
     cfg.au_size        = 4096;
     cfg.seg_aus        = 128;
     cfg.total_bytes    = 12ULL << 20;
-    cfg.meta_log_bytes = 2ULL << 20;
 
     auto dev   = std::make_unique<FaultInjectDevice>(cfg.total_bytes);
     auto store = Store::format(dev.get(), cfg);
@@ -430,7 +425,6 @@ void test_concurrent_readers_and_writers_iouring() {
         cfg.au_size        = 4096;
         cfg.seg_aus        = 128;
         cfg.total_bytes    = 16ULL << 20;
-        cfg.meta_log_bytes = 2ULL << 20;
 
         IoUringDevice dev(path, cfg.total_bytes, /*direct_io=*/true, 128);
         auto store = Store::format(&dev, cfg);

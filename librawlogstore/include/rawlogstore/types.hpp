@@ -13,13 +13,12 @@ static constexpr uint32_t kBlockAlign      = 4096;
 static constexpr uint32_t kInvalidPba      = 0xFFFFFFFFu;
 static constexpr uint64_t kGenInfinity     = 0xFFFFFFFFFFFFFFFFULL;
 static constexpr uint32_t kRegionAus       = 256; // 1 MiB at 4 KiB AU
-static constexpr uint32_t kDenseThreshold  = 32;
+static constexpr uint32_t kDenseThreshold  = 64;
 
 struct StoreFormatConfig {
     uint32_t au_size          = 4096;        // Allocation unit in bytes (power of 2, >= 4096)
     uint32_t seg_aus          = 1024;        // AUs per segment (default 4 MiB at 4 KiB AU)
     uint64_t total_bytes      = 64ULL << 20; // Total device size in bytes
-    uint32_t meta_log_bytes   = 0;           // Deprecated/ignored: meta-log grows dynamically from segment pool
 };
 
 // On-disk Superblock (fits in 4 KiB, ping-pong at offset 0 and 4096)

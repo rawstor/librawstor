@@ -463,7 +463,6 @@ private:
         std::vector<MetaRecord> meta;
         std::vector<PendingObjMeta> obj_metas;
         uint64_t              min_seq = 0;
-        uint64_t              max_seq = 0;
 
         bool is_empty() const {
             return meta.empty() && used == 0 && obj_metas.empty();
@@ -478,7 +477,6 @@ private:
             meta.reserve(slots);
             used = 0;
             min_seq = 0;
-            max_seq = 0;
             slot_cursor.store(0, std::memory_order_relaxed);
             writers_in_flight.store(0, std::memory_order_relaxed);
         }
@@ -488,7 +486,6 @@ private:
             }
             used = 0;
             min_seq = 0;
-            max_seq = 0;
             slot_cursor.store(0, std::memory_order_relaxed);
             for (uint16_t idx : dirty_hash_slots) {
                 hash_tab[idx].pba = kInvalidPba;
@@ -561,10 +558,11 @@ private:
         uint64_t seq = staged_seq_.load(std::memory_order_relaxed) + 1;
         staged_seq_.store(seq, std::memory_order_release);
         if (stg.min_seq == 0 || seq < stg.min_seq) stg.min_seq = seq;
-        if (seq > stg.max_seq) stg.max_seq = seq;
     }
     MetaLogCheckpoint save_meta_log_checkpoint() const;
     void rollback_meta_log_checkpoint(const MetaLogCheckpoint& cp);
+    void collect_staging_data_reqs(StagingBuffer& flushing, std::vector<IoRequest>& reqs) const;
+    Superblock make_superblock(const MetaSegEntry& tail);
     bool flush_sub_au_cache();
     bool submit_pending_io(bool do_fsync, uint64_t want_seq = 0);
     bool submit_pending_io_under_flush_lane(bool do_fsync, uint64_t& done_seq, bool allow_auto_compact);
@@ -667,9 +665,18 @@ private:
     alignas(64) std::mutex        quiesce_mu_;
     std::condition_variable       quiesce_cv_;
 
+    struct LaneReleaseGuard {
+        Store*    s;
+        bool&     ok_ref;
+        uint64_t& seq_ref;
+        ~LaneReleaseGuard() {
+            s->release_flush_lane(ok_ref, seq_ref);
+        }
+    };
+
     bool acquire_sync_flush_lane(bool piggyback, uint64_t want_seq);
     void release_flush_lane(bool last_ok, uint64_t done_seq, std::function<void(bool)> leader_cb = {});
-    void start_async_flush_wave(AsyncIoQueue* q, uint64_t want_seq, std::function<void(bool)> cb);
+    void start_async_flush_wave(AsyncIoQueue* q, std::function<void(bool)> cb);
 
     // Reusable aligned buffer for meta batch writes (owned by flush_io_mu_)
     AlignedBuffer meta_io_buf_;

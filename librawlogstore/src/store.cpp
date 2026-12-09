@@ -1441,6 +1441,9 @@ bool Store::delete_snapshot(uint32_t obj_id, uint64_t snap_gen) {
         }
         obj.deadlists.erase(dit);
     }
+    if (obj.alive_snaps.empty()) {
+        obj.live.collapse_birth_gen(obj.cur_gen);
+    }
 
     MetaRecord rec{};
     rec.op     = static_cast<uint8_t>(MetaOp::SNAP_DELETE);
@@ -1652,7 +1655,27 @@ void Store::release_flush_lane(bool last_ok, uint64_t done_seq, std::function<vo
         if (fn) fn(last_ok);
     }
     if (start_next) {
-        start_async_flush_wave(next_leader.q, next_leader.want_seq, std::move(next_leader.cb));
+        start_async_flush_wave(next_leader.q, std::move(next_leader.cb));
+    }
+}
+
+void Store::collect_staging_data_reqs(StagingBuffer& flushing, std::vector<IoRequest>& reqs) const {
+    uint32_t s = 0;
+    while (s < flushing.used) {
+        uint32_t pba = flushing.slot_to_pba[s];
+        if (pba == kInvalidPba) {
+            ++s;
+            continue;
+        }
+        uint32_t run = 1;
+        while (s + run < flushing.used && flushing.slot_to_pba[s + run] == pba + run) {
+            ++run;
+        }
+        reqs.push_back({IoRequest::Op::WRITE,
+                        pba_to_disk_offset(pba),
+                        run * cfg_.au_size,
+                        flushing.buf.bytes() + static_cast<size_t>(s) * cfg_.au_size});
+        s += run;
     }
 }
 
@@ -1667,14 +1690,7 @@ bool Store::submit_pending_io(bool do_fsync, uint64_t want_seq) {
 
     bool     ok       = false;
     uint64_t done_seq = flushed_seq_.load(std::memory_order_acquire);
-    struct LaneReleaseGuard {
-        Store*    s;
-        bool&     ok_ref;
-        uint64_t& seq_ref;
-        ~LaneReleaseGuard() {
-            s->release_flush_lane(ok_ref, seq_ref);
-        }
-    } lane_guard{this, ok, done_seq};
+    LaneReleaseGuard lane_guard{this, ok, done_seq};
 
     ok = submit_pending_io_under_flush_lane(do_fsync, done_seq, /*allow_auto_compact=*/true);
     return ok;
@@ -1739,23 +1755,7 @@ bool Store::submit_pending_io_under_flush_lane(bool do_fsync, uint64_t& done_seq
     }
 
     std::vector<IoRequest> reqs;
-    uint32_t s = 0;
-    while (s < flushing.used) {
-        uint32_t pba = flushing.slot_to_pba[s];
-        if (pba == kInvalidPba) {
-            ++s;
-            continue;
-        }
-        uint32_t run = 1;
-        while (s + run < flushing.used && flushing.slot_to_pba[s + run] == pba + run) {
-            ++run;
-        }
-        reqs.push_back({IoRequest::Op::WRITE,
-                        pba_to_disk_offset(pba),
-                        run * cfg_.au_size,
-                        flushing.buf.bytes() + static_cast<size_t>(s) * cfg_.au_size});
-        s += run;
-    }
+    collect_staging_data_reqs(flushing, reqs);
 
     MetaLogCheckpoint cp = save_meta_log_checkpoint();
     auto fail_and_rollback = [&]() -> bool {
@@ -1878,7 +1878,7 @@ void Store::flush_async(AsyncIoQueue* q, std::function<void(bool ok)> cb) {
         return;
     }
 
-    start_async_flush_wave(q, want_seq, std::move(cb));
+    start_async_flush_wave(q, std::move(cb));
 }
 
 bool Store::enqueue_meta_batch_async(uint32_t flags, const void* payload, uint32_t payload_bytes,
@@ -1959,7 +1959,7 @@ bool Store::enqueue_meta_batch_async(uint32_t flags, const void* payload, uint32
     return true;
 }
 
-void Store::start_async_flush_wave(AsyncIoQueue* q, uint64_t /*want_seq*/, std::function<void(bool)> cb) {
+void Store::start_async_flush_wave(AsyncIoQueue* q, std::function<void(bool)> cb) {
     uint8_t  flushing_idx      = 0;
     bool     nothing_to_write  = false;
     uint64_t prev_lsn_if_empty = 0;
@@ -2039,21 +2039,7 @@ void Store::start_async_flush_wave(AsyncIoQueue* q, uint64_t /*want_seq*/, std::
     ctx->leader_cb    = std::move(cb);
 
     std::vector<IoRequest> reqs;
-    uint32_t s = 0;
-    while (s < flushing.used) {
-        uint32_t pba = flushing.slot_to_pba[s];
-        if (pba == kInvalidPba) {
-            ++s;
-            continue;
-        }
-        uint32_t run = 1;
-        while (s + run < flushing.used && flushing.slot_to_pba[s + run] == pba + run) ++run;
-        reqs.push_back({IoRequest::Op::WRITE,
-                        pba_to_disk_offset(pba),
-                        run * cfg_.au_size,
-                        flushing.buf.bytes() + static_cast<size_t>(s) * cfg_.au_size});
-        s += run;
-    }
+    collect_staging_data_reqs(flushing, reqs);
 
     bool prep_ok = true;
     if (!flushing.meta.empty() || !reqs.empty()) {
@@ -2136,8 +2122,7 @@ void Store::start_async_flush_wave(AsyncIoQueue* q, uint64_t /*want_seq*/, std::
     }
 }
 
-bool Store::write_superblock(const MetaSegEntry* override_tail) {
-    const MetaSegEntry& tail = override_tail ? *override_tail : meta_chain_.front();
+Superblock Store::make_superblock(const MetaSegEntry& tail) {
     Superblock sb{};
     sb.magic          = kSuperblockMagic;
     sb.version        = kFormatVersion;
@@ -2150,6 +2135,12 @@ bool Store::write_superblock(const MetaSegEntry* override_tail) {
     sb.meta_tail_seg  = tail.seg_id;
     sb.meta_tail_lsn  = tail.first_lsn;
     sb.checksum       = compute_sb_checksum(sb);
+    return sb;
+}
+
+bool Store::write_superblock(const MetaSegEntry* override_tail) {
+    const MetaSegEntry& tail = override_tail ? *override_tail : meta_chain_.front();
+    Superblock sb = make_superblock(tail);
 
     AlignedBuffer blk(kBlockAlign, kBlockAlign);
     std::memcpy(blk.ptr, &sb, sizeof(sb));
@@ -2158,18 +2149,14 @@ bool Store::write_superblock(const MetaSegEntry* override_tail) {
 }
 
 bool Store::compact_meta_log() {
-    if (!submit_pending_io(/*do_fsync=*/true, staged_seq_.load(std::memory_order_acquire))) return false;
     (void)acquire_sync_flush_lane(/*piggyback=*/false, 0);
     bool     ok       = false;
     uint64_t done_seq = flushed_seq_.load(std::memory_order_acquire);
-    struct LaneReleaseGuard {
-        Store*    s;
-        bool&     ok_ref;
-        uint64_t& seq_ref;
-        ~LaneReleaseGuard() {
-            s->release_flush_lane(ok_ref, seq_ref);
-        }
-    } lane_guard{this, ok, done_seq};
+    LaneReleaseGuard lane_guard{this, ok, done_seq};
+
+    if (!submit_pending_io_under_flush_lane(/*do_fsync=*/true, done_seq, /*allow_auto_compact=*/false)) {
+        return false;
+    }
 
     // Compact all old closed META segments one by one (leaving the active head segment)
     size_t to_compact = (meta_chain_.size() > 1) ? (meta_chain_.size() - 1) : 0;
@@ -2626,19 +2613,7 @@ void Store::compact_oldest_meta_seg_async(AsyncIoQueue* q, std::function<void(bo
 
     auto write_sb_and_finish = [ctx]() {
         auto* s = ctx->store;
-
-        Superblock sb{};
-        sb.magic          = kSuperblockMagic;
-        sb.version        = kFormatVersion;
-        sb.au_size        = s->cfg_.au_size;
-        sb.seg_aus        = s->cfg_.seg_aus;
-        sb.total_segments = s->total_segments_;
-        sb.total_bytes    = s->cfg_.total_bytes;
-        sb.data_offset    = s->data_offset_;
-        sb.sb_seqno       = s->sb_seqno_++;
-        sb.meta_tail_seg  = ctx->next_entry.seg_id;
-        sb.meta_tail_lsn  = ctx->next_entry.first_lsn;
-        sb.checksum       = compute_sb_checksum(sb);
+        Superblock sb = s->make_superblock(ctx->next_entry);
 
         std::memcpy(ctx->sb_buf.ptr, &sb, sizeof(sb));
         uint64_t slot_off = (sb.sb_seqno & 1) ? kBlockAlign : 0;

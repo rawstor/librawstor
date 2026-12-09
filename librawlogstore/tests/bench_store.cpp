@@ -29,10 +29,9 @@ void run_suite(const std::string& label, BlockDevice* dev, uint64_t dev_bytes) {
     std::cout << "==================================================================\n";
 
     StoreFormatConfig cfg;
-    cfg.au_size        = 4096;
-    cfg.seg_aus        = 1024; // 4 MiB segments
-    cfg.total_bytes    = dev_bytes;
-    cfg.meta_log_bytes = 16ULL << 20; // 16 MiB meta-log ring
+    cfg.au_size     = 4096;
+    cfg.seg_aus     = 1024; // 4 MiB segments
+    cfg.total_bytes = dev_bytes;
 
     auto store = Store::format(dev, cfg);
     assert(store != nullptr);

@@ -54,6 +54,9 @@ public:
     bool export_dense_region(uint32_t obj_id, uint32_t reg_idx, CompactDenseRegion& out) const;
     void import_dense_region(const CompactDenseRegion& in);
 
+    // Releases per-AU birth_gen arrays across all dense leaves when no live snapshots remain.
+    void collapse_birth_gen(uint16_t uniform_gen);
+
     AdaptiveMapStats stats() const;
 
 private:
@@ -66,11 +69,15 @@ private:
     };
 
     struct DenseLeaf {
-        uint32_t pba[kRegionAus];
-        std::unique_ptr<uint16_t[]> birth_gen; // nullptr means all birth_gen == 0
+        uint32_t                    pba[kRegionAus];
+        uint16_t                    base_gen = 0;
+        std::unique_ptr<uint8_t[]>  delta_gen; // 256 B when all gens in [base_gen, base_gen + 255]
+        std::unique_ptr<uint16_t[]> wide_gen;  // 512 B fallback when gen spread > 255
 
         DenseLeaf();
-        void ensure_birth_gen();
+        uint16_t get_gen(uint16_t idx) const;
+        void set_gen(uint16_t idx, uint16_t gen);
+        void promote_to_wide();
     };
 
     struct Region {
