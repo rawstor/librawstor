@@ -1,18 +1,18 @@
-# RawLogStore v0 — Архитектура, On-Disk структуры, математика памяти и аудит проблем
+# RawLogStore v0 — Architecture, On-Disk Format, RAM Budget, and Design Notes
 
-Standalone C++20 прототип локального стора для `rawstor-ost` в парадигме **«вся горячая мета в ОЗУ + компактный журнал изменений + Threaded Logging без обязательного GC»**.
+Standalone C++20 local storage engine for `rawstor-ost` built around **in-RAM hot metadata + compact metadata change log + Threaded Logging without mandatory GC**.
 
-Исходный код прототипа:
-- Формат и типы: `include/types.hpp`
-- Блочный слой (`io_uring`, `MemBlockDevice`, `FaultInjectDevice`): `include/block_device.hpp`, `src/block_device.cpp`
-- Адаптивная RAM-мапа: `include/adaptive_map.hpp`, `src/adaptive_map.cpp`
-- Движок стора: `include/store.hpp`, `src/store.cpp`
+Source layout:
+- Format and types: `include/rawlogstore/types.hpp`
+- Block layer (`io_uring`, `MemBlockDevice`, `FaultInjectDevice`): `include/rawlogstore/block_device.hpp`, `src/block_device.cpp`
+- Adaptive RAM map: `include/rawlogstore/adaptive_map.hpp`, `src/adaptive_map.cpp`
+- Storage engine: `include/rawlogstore/store.hpp`, `src/store.cpp`
 
 ---
 
-## 1. On-Disk Layout (Unified Segment Pool — без фиксированного кольца мета-лога)
+## 1. On-Disk Layout (Unified Segment Pool — No Fixed Meta-Log Ring)
 
-Диск (raw block device или файл) состоит всего из **2 областей**: пара Superblock и единый пул фиксированных сегментов (`seg_aus × au_size`), из которого динамически выделяются как `DATA`-сегменты, так и `META`-сегменты!
+The underlying raw block device or regular file consists of **2 regions**: a ping-pong Superblock pair and a unified pool of fixed-size segments (`seg_aus * au_size`) from which both `DATA` and `META` segments are dynamically allocated.
 
 ```text
 Offset 0          4 KiB             8 KiB (data_offset)                                         total_bytes
@@ -20,155 +20,156 @@ Offset 0          4 KiB             8 KiB (data_offset)                         
 | Superblock #0   | Superblock #1   | Unified Segment Pool [0 .. N-1] (seg_aus * au_size each)  |
 | (4 KiB, even)   | (4 KiB, odd)    | [META] -> [DATA] -> [DATA] -> [META] -> [FREE] -> ...     |
 +-----------------+-----------------+-----------------------------------------------------------+
-  ping-pong по sb_seqno & 1           META-сегменты связаны цепочкой LINK_NEXT_SEG;
-  обновляется при сдвиге tail_seg     растут и сжимаются динамически из общего пула (резерв 2 FREE)
+  ping-pong via sb_seqno & 1          META segments are linked via LINK_NEXT_SEG;
+  updated when meta_tail_seg moves    grow/shrink dynamically from the shared pool (2 FREE reserved)
 ```
 
-### 1.1. Superblock (88 байт, выровнен до 4 KiB)
-Две копии по смещениям `0` и `4096` (ping-pong по `sb_seqno & 1`). На обычный `flush()` **не пишется** — обновляется только при форматировании и при сдвиге `meta_tail_seg` после инкрементальной компакции старейшего `META`-сегмента.
+### 1.1. Superblock (88 bytes, padded to 4 KiB)
+Two copies at offsets `0` and `4096` (ping-pong by `sb_seqno & 1`). Regular `flush()` calls do **not** write the superblock; it is updated only on `format()` and when advancing `meta_tail_seg` after incremental compaction of the oldest `META` segment.
 
 ```cpp
 struct alignas(8) Superblock {
     uint64_t magic;            // 0x5241574C4F475330 ("RAWLOGS0")
     uint32_t version;          // 1
-    uint32_t au_size;          // 4096 (NVMe) или 16384..65536 (cold HDD)
-    uint32_t seg_aus;          // AU в сегменте (напр. 1024 -> 4 MiB при 4K AU)
-    uint32_t total_segments;   // всего сегментов в едином пуле
+    uint32_t au_size;          // 4096 (NVMe) or 16384..65536+ (cold HDD)
+    uint32_t seg_aus;          // AUs per segment (e.g. 1024 -> 4 MiB at 4K AU)
+    uint32_t total_segments;   // total segments in the unified pool
     uint64_t total_bytes;
-    uint64_t data_offset;      // начало сегмента 0 (8192, выровнено по au_size)
-    uint64_t sb_seqno;         // монотонный номер (определяет свежую копию)
-    uint32_t meta_tail_seg;    // ID первого (старейшего) активного META-сегмента
+    uint64_t data_offset;      // start of segment 0 (8192, aligned to au_size)
+    uint64_t sb_seqno;         // monotonic sequence number (selects active copy)
+    uint32_t meta_tail_seg;    // ID of the oldest active META segment
     uint32_t reserved0;
-    uint64_t meta_tail_lsn;    // первый LSN по смещению 0 в meta_tail_seg
-    uint64_t checksum;         // XXH3_64bits по всей структуре (с checksum = 0)
+    uint64_t meta_tail_lsn;    // first LSN at offset 0 of meta_tail_seg
+    uint64_t checksum;         // XXH3_64bits over the struct (with checksum = 0)
 }; // 88 bytes (padded to 4096 bytes)
 ```
 
-### 1.2. Meta-Log Batch (48-байтный заголовок, батч кратен 4 KiB)
-Поток последовательных батчей внутри текущего `META`-сегмента. Последние 4 KiB каждого `META`-сегмента зарезервированы под `LINK_NEXT_SEG(next_meta_seg_id)` — когда место в сегменте заканчивается, из `bucket_head_[0]` за O(1) берётся любой `FREE`-сегмент, в хвост старого пишется `LINK_NEXT_SEG`, и запись продолжается с offset `0` нового сегмента в том же `io_uring` батче.
+### 1.2. Meta-Log Batch (48-byte header, batch aligned to 4 KiB)
+Sequential stream of batches inside the current `META` segment. The last 4 KiB of each `META` segment is reserved for `LINK_NEXT_SEG(next_meta_seg_id)` — when space runs out, an O(1) `FREE` segment is allocated from `bucket_head_[0]`, `LINK_NEXT_SEG` is written at the tail of the old segment, and writes continue at offset `0` of the new segment in the same `io_uring` batch.
 
 ```cpp
 struct alignas(8) MetaBatchHeader {
     uint64_t magic;                // 0x524C4D4241544348 ("RLMBATCH")
-    uint64_t lsn;                  // строго монотонный: 1, 2, 3, ...
-    uint64_t durable_lsn;          // max LSN, гарантированно прошедший FSYNC ранее
-    uint32_t record_count;         // число записей (MetaRecord или CompactDenseRegion)
-    uint32_t total_bytes;          // полный размер батча, кратен 4 KiB
-    uint32_t flags;                // 0 = Normal (MetaRecord), 1 = DenseRegion (CompactDenseRegion)
+    uint64_t lsn;                  // strictly monotonic: 1, 2, 3, ...
+    uint64_t durable_lsn;          // max LSN guaranteed to have passed FSYNC earlier
+    uint32_t record_count;         // number of records (MetaRecord or CompactDenseRegion)
+    uint32_t total_bytes;          // total batch size, multiple of 4 KiB
+    uint32_t flags;                // 0 = Normal, 1 = DenseRegion, 2 = ObjMeta
     uint32_t reserved;
     uint64_t header_and_body_hash; // XXH3_64bits(header[hash=0] + payload)
 }; // 48 bytes
 ```
 
-### 1.3. MetaRecord (40 байт) и CompactDenseRegion (2064 байта на 256 AU)
+### 1.3. MetaRecord (40 bytes) and CompactDenseRegion (1552 bytes per 256 AUs)
 
 ```cpp
 enum class MetaOp : uint8_t {
-    PUT           = 1, // Обычная запись (obj, lba, pba, len, aux0=birth_gen, data_hash)
-    PREPARE       = 2, // Staged-запись для EC (aux0=tx_id, obj, lba, pba, len, data_hash)
-    COMMIT        = 3, // Атомарный коммит транзакции (aux0=tx_id)
-    ABORT         = 4, // Откат транзакции (aux0=tx_id)
-    SNAP_CREATE   = 5, // O(1) создание RO-снапшота (obj, aux0=snap_gen)
-    SNAP_DELETE   = 6, // Удаление RO-снапшота (obj, aux0=snap_gen)
-    OBJ_CREATE    = 7, // Создание чанка (obj, aux0=cur_gen, aux1=size_aus)
-    OBJ_DELETE    = 8, // Удаление чанка (obj)
-    COMPACT_LIVE  = 9, // Живой экстент при инкрементальной компакции (aux0=birth_gen)
-    COMPACT_HIST  = 10,// Версия из истории снапшота (aux0=birth, aux1=death)
-    LINK_NEXT_SEG = 11,// Конец META-сегмента: aux0 = next_meta_seg_id
+    PUT           = 1,  // Standard write (obj, lba, pba, len, aux0=birth_gen, data_hash)
+    PREPARE       = 2,  // Staged write for EC (aux0=tx_id, obj, lba, pba, len, data_hash)
+    COMMIT        = 3,  // Atomic transaction commit (aux0=tx_id)
+    ABORT         = 4,  // Transaction rollback (aux0=tx_id)
+    SNAP_CREATE   = 5,  // O(1) RO snapshot creation (obj, aux0=snap_gen)
+    SNAP_DELETE   = 6,  // RO snapshot deletion (obj, aux0=snap_gen)
+    OBJ_CREATE    = 7,  // Chunk creation (obj, aux0=cur_gen, aux1=size_aus)
+    OBJ_DELETE    = 8,  // Chunk deletion (obj)
+    COMPACT_LIVE  = 9,  // Live extent emitted during incremental compaction (aux0=birth_gen)
+    COMPACT_HIST  = 10, // Snapshot history entry (aux0=birth, aux1=death)
+    LINK_NEXT_SEG = 11, // End of META segment: aux0 = next_meta_seg_id
+    DISCARD       = 12, // Logical range unmap / TRIM (obj, lba, len)
+    OBJ_META      = 13, // Per-chunk metadata blob
 };
 
 struct alignas(8) CompactDenseRegion {
     uint32_t obj_id;
     uint32_t reg_idx;               // lba_base = reg_idx * 256
-    uint32_t has_birth_gen;         // 0 = все birth_gen == 0; 1 = birth_gen[] актуален
+    uint32_t has_birth_gen;         // 0 = all birth_gen == 0; 1 = birth_gen[] valid
     uint32_t reserved;
-    uint32_t pba[256];              // 1024 B (вместо 256 * 40 B = 10 KiB!)
-    uint32_t birth_gen[256];        // 1024 B
-}; // 2064 bytes -> 10x компактнее поэкстентного дампа при 100% random 4K
+    uint32_t pba[256];              // 1024 B (vs 256 * 40 B = 10 KiB per-extent)
+    uint16_t birth_gen[256];        // 512 B
+}; // 1552 bytes -> ~6.5x more compact than per-extent dump on 100% random 4K
 ```
 
 ---
 
-## 2. Что, как и когда пишется на диск
+## 2. Write Path and Durability Model
 
 ```mermaid
 flowchart LR
-    W["write() / prepare()"] -->|XXH3 вне лока| S["active StagingBuffer (4 MiB)"]
-    S -->|если буфер полон| SUB0["submit_batch(data + MetaBatch)\nбез FSYNC"]
-    F["flush()"] -->|piggyback: flushed_seq >= want_seq?| RET["мгновенный return (0 I/O)"]
-    F -->|иначе swap staging_[0/1]| SUB1["1 io_uring submit:\ndata runs + 1 MetaBatch"]
+    W["write() / prepare()"] -->|lock-free XXH3| S["active StagingBuffer (4 MiB)"]
+    S -->|buffer full| SUB0["submit_batch(data + MetaBatch)\nno FSYNC"]
+    F["flush()"] -->|piggyback: flushed_seq >= want_seq?| RET["instant return (0 I/O)"]
+    F -->|else swap staging_[0/1]| SUB1["1 io_uring submit:\ndata runs + 1 MetaBatch"]
     SUB1 --> FSYNC["1x IORING_FSYNC_DATASYNC"]
-    FSYNC --> Q["drain quarantine_\n(сброс битов в used_bitmap_)"]
-    Q -->|ring > 60%| COMP["Meta-Log Compaction\n+ Superblock ping-pong"]
+    FSYNC --> Q["drain quarantine_\n(clear bits in used_bitmap_)"]
+    Q -->|meta_chain > target| COMP["Incremental Meta-Log Compaction\n+ Superblock ping-pong"]
 ```
 
-| Операция | Запись данных (Data Area) | Запись в Meta-Log | `FSYNC` барьеры | Примечание |
+| Operation | Data Area Writes | Meta-Log Writes | `FSYNC` Barriers | Notes |
 |---|---|---|---|---|
-| **`write()` (без flush)** | **0** (в RAM `staging_`, до 4 MiB) | **0** (в RAM `stg.meta`) | **0** | Повторная 4K-запись в тот же `lba` в том же поколении схлопывается **in-place в RAM** (0 аллокаций, 0 записи на диск). При переполнении 4 MiB буфера — сброс data+meta без `FSYNC`. |
-| **`flush()`** | Все грязные слоты из `flushing` (склеенные смежные runs) | 1 `MetaBatch` (~40 B на запись, параллельно с данными в **том же** `io_uring_submit`) | **1** (или **0** при group-commit piggybacking) | После `FSYNC` обновляется `durable_lsn` и освобождаются карантинные блоки. |
-| **`prepare(tx_id)`** | В новый RoW `pba` (через `staging_`) | 1 `PREPARE` (40 B) | **0** (до `flush`) | Старый `lba` **не затирается** и остаётся видимым на чтение до `commit`. |
-| **`commit(tx_id)` / `abort(tx_id)`** | **0** | 1 `COMMIT` / `ABORT` (40 B) | **0** (до `flush`) | При `abort` staged `pba` уходят в карантин. |
-| **`create_snapshot()`** | **0** | 1 `SNAP_CREATE` (40 B) | **0** (до `flush`) | O(1), инкремент `obj.cur_gen`. |
-| **`delete_snapshot()`** | **0** | 1 `SNAP_DELETE` (40 B) | **0** (до `flush`) | Проход только по `deadlists[snap_gen]`: блоки с `birth > g_prev` идут в карантин, остальные перекидываются в `deadlists[g_prev]`. |
-| **Meta-Log Compaction** | **0** (данные не двигаются!) | Компактный дамп живой меты + `FSYNC`, затем ping-pong `Superblock` + `FSYNC` | **2** (редко, при >60% кольца) | Запускается автоматически внутри `flush()`. |
+| **`write()` (no flush)** | **0** (buffered in RAM `staging_`, up to 4 MiB) | **0** (in RAM `stg.meta`) | **0** | Repeated 4K writes to the same `lba` in the same generation coalesce **in-place in RAM** (0 allocs, 0 disk writes). Overflowing the 4 MiB staging buffer submits data+meta without `FSYNC`. |
+| **`flush()`** | All dirty slots from `flushing` (coalesced contiguous runs) | 1 `MetaBatch` (~40 B/record, submitted in parallel with data in the **same** `io_uring_submit`) | **1** (or **0** with group-commit piggybacking) | After `FSYNC`, `durable_lsn` advances and quarantined blocks are freed. |
+| **`prepare(tx_id)`** | Written to new RoW `pba` (via `staging_`) | 1 `PREPARE` (40 B) | **0** (until `flush`) | Old `lba` is **not overwritten** and stays readable until `commit`. |
+| **`commit(tx_id)` / `abort(tx_id)`** | **0** | 1 `COMMIT` / `ABORT` (40 B) | **0** (until `flush`) | On `abort`, staged `pba` extents are quarantined. |
+| **`create_snapshot()`** | **0** | 1 `SNAP_CREATE` (40 B) | **0** (until `flush`) | O(1), increments `obj.cur_gen`. |
+| **`delete_snapshot()`** | **0** | 1 `SNAP_DELETE` (40 B) | **0** (until `flush`) | Walks only `deadlists[snap_gen]`: blocks with `birth > g_prev` are quarantined; others move to `deadlists[g_prev]`. |
+| **Meta-Log Compaction** | **0** (data blocks never move) | Compact dump of surviving metadata from oldest segment + `FSYNC`, then ping-pong `Superblock` + `FSYNC` | **2** (infrequent, incremental 1 seg at a time) | Triggered automatically inside `flush()` / `flush_async()`. |
 
 ### Write Amplification (WA)
-- **Data WA = 1.00×** (нет двойной записи данных в журнал, нет GC-копирования).
-- **Meta WA:** на random 4K `40 B / 4096 B ≈ 1.0%` (+ ~1–2% амортизированно от компакции мета-лога). На 64K — `< 0.1%`.
-- **Итоговый WA ≈ 1.02–1.03×** (против 2–4× у классического LFS с GC и 2× у WAL-сторов с data journaling).
+- **Data WA = 1.00x** (no double data write to WAL, no GC data copying).
+- **Meta WA:** on random 4K, `40 B / 4096 B ≈ 1.0%` (+ ~1-2% amortized from meta-log compaction). On 64K, `< 0.1%`.
+- **Total WA ≈ 1.02-1.03x** (compared to 2-4x for classic LFS with GC and 2x for WAL stores with data journaling).
 
-### Как работает 1-barrier Crash Recovery (`Store::open`)
-1. Читаем `Superblock #0` и `#1`, берём валидный с максимальным `sb_seqno`.
-2. Последовательно читаем активную часть Meta-Log Ring от `meta_tail_offset` с `expected_lsn = meta_tail_lsn`, проверяя `magic`, `lsn` и `header_and_body_hash`.
-3. Находим `proven_durable = max(batch.durable_lsn)` среди всех валидных батчей.
-4. Для всех батчей с `lsn <= proven_durable` данные гарантированно пережили прошлый `FSYNC` — применяем их без чтения данных с диска.
-5. Для хвоста (`lsn > proven_durable`, обычно 0–2 последних батча) читаем физические блоки из Data Area и сверяем `XXH3_64bits(data) == rec.data_hash`. Если любой блок в батче не доехал до диска (power loss / reorder / torn write) — **весь этот батч и всё после него чисто отбрасывается**. Старые данные при этом 100% целы благодаря RoW + карантину до `durable_lsn`.
-6. По восстановленной RAM-мете за один проход перестраиваем `used_bitmap_` и O(1) бакеты `segments_`.
+### 1-Barrier Crash Recovery (`Store::open`)
+1. Read `Superblock #0` and `#1`; select the valid copy with the highest `sb_seqno` (returning `OpenStatus::Unformatted` only when all 8 KiB are zero, and `OpenStatus::Corrupt` / `IoError` / `UnsupportedVersion` on errors so existing stores are never wiped).
+2. Stream the active `META` segment chain starting from `meta_tail_seg` with `expected_lsn = meta_tail_lsn`, verifying `magic`, `lsn`, and `header_and_body_hash` (and detecting mid-log header/payload corruption).
+3. Compute `proven_durable = max(batch.durable_lsn)` across all valid batches.
+4. For all batches with `lsn <= proven_durable`, data is guaranteed to have survived an earlier `FSYNC` — apply without reading data blocks.
+5. For the tail (`lsn > proven_durable`, typically 0-2 batches), read the referenced physical blocks from the Data Area and verify `XXH3_64bits(data) == rec.data_hash`. If any block in a batch did not reach disk (power loss / reorder / torn write), **that batch and everything after it is cleanly discarded**. Previously durable data remains intact thanks to RoW + quarantine up to `durable_lsn`.
+6. Rebuild `used_bitmap_` and O(1) `segments_` buckets in a single pass from the recovered in-RAM metadata.
 
 ---
 
-## 3. Потребление памяти (RAM Budget) — точный расчёт
+## 3. RAM Budget
 
-Формулы для одного OST-диска (при `seg_aus = 1024`, т.е. сегменты 4 MiB для 4K AU и 64 MiB для 64K AU):
+Formulas per OST disk (`seg_aus = 1024`, i.e. 4 MiB segments at 4K AU and 64 MiB segments at 64K AU):
 
-| Структура в RAM | Формула | 1 TiB NVMe (4K AU) | 4 TiB NVMe (4K AU) | 16 TiB NVMe (4K AU) | 16 TiB HDD (64K AU) |
+| RAM Structure | Formula | 1 TiB NVMe (4K AU) | 4 TiB NVMe (4K AU) | 16 TiB NVMe (4K AU) | 16 TiB HDD (64K AU) |
 |---|---|---|---|---|---|
 | **`used_bitmap_`** | `1 bit / AU` | 32 MiB | 128 MiB | 512 MiB | 32 MiB |
-| **`segments_` (O(1) бакеты)** | `16 B / segment` | 4 MiB | 16 MiB | 64 MiB | 4 MiB |
-| **`staging_[2]` + hash tables** | фикс. `2 × (4 MiB + 48 KiB)` | 8.1 MiB | 8.1 MiB | 8.1 MiB | 128 MiB *(при 1024 слотах)* |
-| **`AdaptiveMap` (seq / крупные экстенты)** | ~70–200 KiB / GiB | **~70–200 MiB** | **~0.3–0.8 GiB** | **~1.1–3.2 GiB** | **~70–200 MiB** |
-| **`AdaptiveMap` (worst-case 100% rand 4K, без снапов)** | `1 KiB / 1 MiB` (`uint32_t[256]`) | **1.00 GiB** | **4.00 GiB** | **16.0 GiB** | **1.00 GiB** |
-| **`AdaptiveMap` (worst-case + снапшоты, `uint32_t birth_gen`)** | `2 KiB / 1 MiB` | **2.00 GiB** | **8.00 GiB** | **32.0 GiB** | **2.00 GiB** |
-| **Итого RAM (типичный / worst-case без снапов)** | — | **0.2–1.05 GiB** | **0.6–4.15 GiB** | **2.0–16.6 GiB** | **0.3–1.17 GiB** |
+| **`segments_` (O(1) buckets)** | `16 B / segment` | 4 MiB | 16 MiB | 64 MiB | 4 MiB |
+| **`staging_[2]` + hash tables** | fixed `2 * (4 MiB + 48 KiB)` | 8.1 MiB | 8.1 MiB | 8.1 MiB | 128 MiB *(at 1024 slots)* |
+| **`AdaptiveMap` (seq / large extents)** | ~70-200 KiB / GiB | **~70-200 MiB** | **~0.3-0.8 GiB** | **~1.1-3.2 GiB** | **~70-200 MiB** |
+| **`AdaptiveMap` (worst-case 100% rand 4K, no snaps)** | `1 KiB / 1 MiB` (`uint32_t[256]`) | **1.00 GiB** | **4.00 GiB** | **16.0 GiB** | **1.00 GiB** |
+| **`AdaptiveMap` (worst-case + snaps, `uint16_t birth_gen`)** | `1.5 KiB / 1 MiB` | **1.50 GiB** | **6.00 GiB** | **24.0 GiB** | **1.50 GiB** |
+| **Total RAM (typical / worst-case no snaps)** | — | **0.2-1.05 GiB** | **0.6-4.15 GiB** | **2.0-16.6 GiB** | **0.3-1.17 GiB** |
 
-**Снапшотная дельта (`history` + `deadlists`):** растёт **только** пропорционально объёму перезаписанных блоков, удерживаемых живыми снапшотами:
-- В текущем прототипе (`unordered_map` + `vector`): ~80–100 байт на перезаписанный AU → **~20–25 MiB RAM на 1 GiB перезаписанной дельты**.
-- После замены на плоский slab/pool (см. проблему №3 ниже): ~16–20 байт/AU → **~4–5 MiB RAM на 1 GiB дельты**.
+**Snapshot delta (`HistoryPool` + `deadlists`):** grows **only** proportionally to overwritten blocks retained by live snapshots (~20-28 B/AU via the flat slab `HistoryPool`, ~5-7 MiB RAM per 1 GiB of overwritten delta).
 
 ---
 
-## 4. Сводка RAM-бенчмарков прототипа v0 *(software-path, `miner-xmr` остановлен)*
+## 4. Prototype Benchmark Summary *(software-path, 512 MiB store, 256 MiB object, 4 KiB AU, 4 MiB segments)*
 
-Стенд: 512 MiB RAM-стор, 256 MiB объект, `au_size = 4 KiB`, `seg = 4 MiB`, динамические `META`-сегменты (после прогона >600k записей осталось **2 `META`-сегмента = 8 MiB** на диске, 11 инкрементальных компакций).
+After >600k writes, the dynamic meta-log stays bounded at **2 `META` segments (8 MiB)** on disk (~10 incremental compactions).
 
-| Сценарий | `MemBlockDevice` (pure RAM) | `IoUringDevice` (`/dev/shm`, `O_DIRECT`) |
+| Workload | `MemBlockDevice` (pure RAM) | `IoUringDevice` (`/dev/shm`, `O_DIRECT`) |
 |---|---|---|
-| Rand 4K write (1T, NO flush) | 907.0k IOPS | 320.0k IOPS |
-| Rand 4K write (1T, flush/64, Threaded+compact) | **931.3k IOPS** (p50 27.5 µs / p99 33.9 µs) | **338.6k IOPS** (p50 118 µs / p99 145 µs) |
-| Rand 4K write + active snap (1T) | 701.4k IOPS (`snap_delete`: 3.5 ms) | 304.0k IOPS (`snap_delete`: 2.9 ms) |
-| Rand 4K `prepare+commit` (1T, flush/64) | 795.2k IOPS | 274.2k IOPS |
-| Rand 4K `read_batch` (1T / 4T / 8T, QD=64) | 1.78M / 6.03M / **11.58M IOPS** | 707k / 1.82M / **3.98M IOPS** |
-| Rand 4K write (4T / 8T, flush/64) | 383.7k / 321.1k IOPS | 275.7k / 278.7k IOPS |
-| Mixed `6R(QD16) + 2W(flush/64)` | R=1.22M, W=323.0k IOPS | R=1.35M, W=217.2k IOPS |
-| Cold mount / streaming meta-log replay | **20.6 ms** | **9.9 ms** |
+| Rand 4K write (1T, NO flush) | 876.5k IOPS | 339.5k IOPS |
+| Rand 4K write (1T, flush/64, Threaded+compact) | **902.5k IOPS** (p50 28.0 us / p99 34.9 us) | **313.8k IOPS** (p50 126 us / p99 153 us) |
+| Rand 4K write + active snap (1T) | 742.9k IOPS (`snap_delete`: 1.5 ms) | 287.9k IOPS (`snap_delete`: 1.0 ms) |
+| Rand 4K `prepare+commit` (1T, flush/64) | 775.2k IOPS | 282.5k IOPS |
+| Rand 4K `read_batch` (1T / 4T / 8T, QD=64) | 1.84M / 6.28M / **11.50M IOPS** | 461k / 1.87M / **3.62M IOPS** |
+| Rand 4K write (4T / 8T, NO flush) | 472.2k / 447.9k IOPS | 266.8k / 287.8k IOPS |
+| Rand 4K write (4T / 8T, flush/64) | 385.9k / 301.1k IOPS | 225.3k / 177.4k IOPS |
+| Mixed `6R(QD16) + 2W(flush/64)` | R=2.95M, W=227.4k IOPS | R=1.61M, W=162.4k IOPS |
+| Cold mount / streaming meta-log replay | **18.9 ms** | **14.5 ms** |
 
 ---
 
-## 5. Статус архитектурных проблем (кроме отложенного шардинга записи)
+## 5. Architectural Items Status
 
-- ✅ **Проблема №1 (Решена):** Фиксированное кольцо мета-лога заменено на **динамические `META`-сегменты из единого пула** (`LINK_NEXT_SEG`, резерв 2 `FREE` сегмента) + **инкрементальная компакция** по 1 старейшему сегменту + **`CompactDenseRegion`** (1552 B на 256 AU) + **потоковый реплей** по 1 сегменту при mount (Cold mount `9.9–12.1 ms`).
-- ⬜ **Проблема №2:** `uint32_t pba` ограничивает один диск до 16 TiB при 4 KiB AU (для 30–60 TiB QLC понадобится 40-битный PBA или `au_size >= 8–16 KiB`).
-- ✅ **Проблема №3 (Решена):** `history` переведена на плоский slab `HistoryPool` (1.75 MiB на 34.8k перезаписанных блоков, ноль per-entry `malloc`, `snap_delete` ускорился в ~3× до **1.0 ms**), а `birth_gen` сжат до `uint16_t` (RAM мапы со снапшотами упал с 522 KiB до **394 KiB** на 256 MiB → **1.5 GiB/TiB**).
-- ⬜ **Проблема №4:** Фрагментация крупных записей в Threaded mode («швейцарский сыр») — при необходимости позже добавляется опциональный idle-дефрагментатор.
-- ✅ **Проблема №5 (Решена):** Добавлен `Store::discard()` (`MetaOp::DISCARD`) с сохранением данных в активных снапшотах и автодемоутом опустевших dense-регионов обратно в extent-режим.
-- ⬜ **Проблема №6:** Проверка чексумм на обычном `read()` (bitrot / EC Stage 4) — сейчас `xxh3` проверяется на crash recovery, не в RAM на чтении.
+- **Done — Dynamic META segments:** Replaced fixed meta-log ring with dynamic `META` segments from the unified pool (`LINK_NEXT_SEG`, 2 reserved `FREE` segments) + incremental compaction of 1 oldest segment + `CompactDenseRegion` (1552 B per 256 AUs) + streaming 1-segment replay on mount.
+- **Open — 32-bit PBA limit:** `uint32_t pba` caps a single device at 16 TiB with 4 KiB AU (30-60 TiB QLC drives will need a 40-bit PBA or `au_size >= 8-16 KiB`).
+- **Done — Compact snapshot history:** Moved `history` to flat slab `HistoryPool` (zero per-entry `malloc`, `snap_delete` ~1.0 ms) and shrank `birth_gen` to `uint16_t` (394 KiB map RAM for 256 MiB random 4K -> 1.5 GiB/TiB).
+- **Open — Threaded-mode fragmentation:** Large sequential overwrites in Threaded mode can fragment across free holes; an optional idle defragmenter can be added later if needed.
+- **Done — Discard / TRIM:** Implemented `Store::discard()` (`MetaOp::DISCARD`) preserving blocks needed by active snapshots and auto-demoting empty dense regions back to extent mode.
+- **Open — Read-path checksum verification:** `XXH3` data hashes are currently verified during crash recovery (`Store::open`), not on regular live `read()` calls (for bitrot / EC Stage 4).
