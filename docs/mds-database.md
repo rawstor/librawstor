@@ -92,24 +92,6 @@ over the published records: at most one per chunk.
 `slots_by_ost` indexes `(ost_id, object_id)` to find live and version slots
 held at a location.
 
-## Database parameters
-
-`meta` holds the database's own parameters as key and value rows. `value` has
-no declared type: SQLite keeps what each key stores as it is.
-
-| `key` | `value` |
-|---|---|
-| `schema_version` | The layout version, currently 1. |
-
-```mermaid
-classDiagram
-    direction LR
-    class meta {
-      key PK
-      value
-    }
-```
-
 ## Local witness state
 
 When MDS hosts a witness, it persists that member's quorum state in
@@ -162,13 +144,13 @@ records older than 24 hours.
 
 MDS enables WAL, `synchronous=FULL` and foreign-key enforcement. UUIDs are
 16-byte `BLOB` values. The encoded witness and replay records are also
-`BLOB` values. `osts.location`, `osts.domain` and `meta.key` are `TEXT`.
+`BLOB` values. `osts.location` and `osts.domain` are `TEXT`.
 The remaining columns are `INTEGER`. All tables except `objects` use
 `WITHOUT ROWID`.
 
-On every open MDS creates the tables that are missing. A database without a
-`schema_version` row is new: MDS writes `schema_version`.
-Otherwise it rejects any `schema_version` but 1. Databases created with an
-earlier schema require a new file.
+MDS uses `PRAGMA user_version` to decide whether to initialize or open a
+database. Version 0 triggers initialization and version 1 identifies the
+current schema. Other versions are rejected. Databases created with an
+earlier schema require a new file, even if they also report version 1.
 See [reconstruction](mds.md#reconstruct--dr) for which live object
 metadata can be recovered from OSTs.

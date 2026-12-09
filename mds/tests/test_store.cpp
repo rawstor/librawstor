@@ -149,23 +149,18 @@ TEST_F(ObjectStoreTest, an_sqlite_connection_string_opens_the_file) {
     EXPECT_TRUE(std::filesystem::exists(path));
 }
 
-// Runs `sql` on the database file directly.
-void run_sql(const std::string& path, const char* sql) {
+TEST_F(ObjectStoreTest, rejects_unsupported_schema_version) {
+    std::string path = (dir.path() / "mds.db").string();
     sqlite3* db = nullptr;
     int rc = sqlite3_open(path.c_str(), &db);
     std::unique_ptr<sqlite3, decltype(&sqlite3_close)> connection(
         db, sqlite3_close
     );
     ASSERT_EQ(rc, SQLITE_OK);
-    ASSERT_EQ(sqlite3_exec(db, sql, nullptr, nullptr, nullptr), SQLITE_OK);
-}
-
-TEST_F(ObjectStoreTest, rejects_unsupported_schema_version) {
-    std::string path = (dir.path() / "mds.db").string();
-    {
-        ObjectStore store(dir.db_uri());
-    }
-    run_sql(path, "UPDATE meta SET value = 2 WHERE key = 'schema_version';");
+    ASSERT_EQ(
+        sqlite3_exec(db, "PRAGMA user_version=2;", nullptr, nullptr, nullptr),
+        SQLITE_OK
+    );
     EXPECT_EQ(errno_of([&] { ObjectStore store(dir.db_uri()); }), EPROTO);
 }
 

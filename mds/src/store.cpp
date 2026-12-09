@@ -39,13 +39,6 @@ constexpr uint64_t SCHEMA_VERSION = 1;
  * (docs/accounts.md); 16 zero bytes for none.
  */
 constexpr const char* SCHEMA =
-    /*
-     * The database's own parameters, `value` of whatever type a key takes:
-     * `schema_version`.
-     */
-    "CREATE TABLE IF NOT EXISTS meta ("
-    " key TEXT PRIMARY KEY, value"
-    ") WITHOUT ROWID;"
     "CREATE TABLE IF NOT EXISTS witnesses ("
     " object_id BLOB NOT NULL, chunk_offset INTEGER NOT NULL,"
     " record BLOB NOT NULL, account_id BLOB NOT NULL,"
@@ -214,23 +207,6 @@ void insert_chunks(
             descriptor.policy.width
         );
     }
-}
-
-void put_meta(Database& db, const char* key, uint64_t value) {
-    auto put = db.prepare(
-        "INSERT INTO meta (key, value) VALUES (?, ?)"
-        " ON CONFLICT(key) DO UPDATE SET value = excluded.value;"
-    );
-    put->bind_text(1, key).bind_int64(2, value).step();
-}
-
-std::optional<uint64_t> get_meta(Database& db, const char* key) {
-    auto get = db.prepare("SELECT value FROM meta WHERE key = ?;");
-    get->bind_text(1, key);
-    if (!get->step()) {
-        return std::nullopt;
-    }
-    return get->column_int64(0);
 }
 
 /*
@@ -527,12 +503,11 @@ ObjectStore::ObjectStore(const std::string& uri, const Opts& opts) :
     }
     _db = Database::open(uri);
     Transaction tx(*_db);
-    _db->exec(SCHEMA);
-    std::optional<uint64_t> version = get_meta(*_db, "schema_version");
-    if (!version) {
-        // A new database.
-        put_meta(*_db, "schema_version", SCHEMA_VERSION);
-    } else if (*version != SCHEMA_VERSION) {
+    uint64_t version = _db->schema_version();
+    if (version == 0) {
+        _db->exec(SCHEMA);
+        _db->set_schema_version(SCHEMA_VERSION);
+    } else if (version != SCHEMA_VERSION) {
         rawstd_error("MDS store has an unsupported layout\n");
         RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
     }

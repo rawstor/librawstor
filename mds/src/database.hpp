@@ -93,6 +93,10 @@ public:
 
     // Rows inserted, updated or deleted by the last statement that ran.
     virtual uint64_t changes() = 0;
+
+    // The layout version the store recorded; 0 for none.
+    virtual uint64_t schema_version() = 0;
+    virtual void set_schema_version(uint64_t version) = 0;
 };
 
 /* Scoped transaction: rolls back unless committed. */

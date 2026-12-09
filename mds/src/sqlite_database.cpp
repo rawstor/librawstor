@@ -162,6 +162,19 @@ uint64_t SqliteDatabase::changes() {
     return static_cast<uint64_t>(sqlite3_changes(_db));
 }
 
+uint64_t SqliteDatabase::schema_version() {
+    SqliteStatement version(_db, "PRAGMA user_version;");
+    if (!version.step()) {
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
+    return version.column_int64(0);
+}
+
+void SqliteDatabase::set_schema_version(uint64_t version) {
+    // PRAGMA takes no parameters.
+    exec(("PRAGMA user_version=" + std::to_string(version) + ";").c_str());
+}
+
 } // namespace db
 } // namespace mdsserver
 } // namespace rawstor
