@@ -2030,14 +2030,46 @@ bool Chunk::_below_write_quorum(size_t votes) const noexcept {
 }
 
 /*
+ * Whether the copies of `sync_id` decide the lineage when the histories do not
+ * join up: they are more than half of all the members, and every other
+ * in-sync candidate is at a strictly lower epoch than each of them. Every
+ * acknowledged write after that epoch went through a majority, which shares a
+ * member with these copies, so the others hold nothing the majority lacks:
+ * they fell behind further than the history reaches. An equal or higher epoch
+ * may hold writes the majority lacks, and stays a split brain.
+ */
+bool Chunk::_leads_by_majority(
+    const std::vector<MemberState>& state, uint64_t sync_id
+) const noexcept {
+    size_t votes = 0;
+    uint64_t lowest = std::numeric_limits<uint64_t>::max();
+    uint64_t others = 0;
+    for (size_t i = 0; i < _members.size(); ++i) {
+        if (state[i] != MemberState::IN_SYNC ||
+            _members[i].meta.config.sync_id == 0) {
+            continue;
+        }
+        const uint64_t epoch = _members[i].meta.config.epoch;
+        if (_members[i].meta.config.sync_id == sync_id) {
+            ++votes;
+            lowest = std::min(lowest, epoch);
+        } else {
+            others = std::max(others, epoch);
+        }
+    }
+    return !_below_write_quorum(votes) && others < lowest;
+}
+
+/*
  * Metadata comparison (docs/mirroring.md, comparison rules):
  * - SYNCING copies are untrusted (interrupted resync) and always stale.
  * - sync_id 0 marks a legacy copy: in-sync when the whole set is legacy,
  *   stale next to any established sync set.
  * - the newest sync_id is the one that has every other observed sync_id in
  *   its history; copies with an older sync_id are stale.
- * - disjoint histories mean split brain: unreachable through automatic
- *   paths, so refuse the open.
+ * - disjoint histories are decided by a majority at a strictly higher epoch
+ *   (the others fell behind past the history); without one they mean split
+ *   brain: unreachable through automatic paths, so refuse the open.
  * - all copies DIRTY with the same sync_id (client crash, case F5): they
  *   diverge only in unacknowledged regions and all stay in the set; the
  *   first CLEAN one (else the first) is the reference the others are
@@ -2100,6 +2132,17 @@ void Chunk::_reconcile_sync_set() {
             if (dominates) {
                 newest = x;
                 ++dominators;
+            }
+        }
+
+        if (dominators != 1) {
+            dominators = 0;
+            newest = 0;
+            for (uint64_t x : ids) {
+                if (_leads_by_majority(state, x)) {
+                    newest = x;
+                    ++dominators;
+                }
             }
         }
 
