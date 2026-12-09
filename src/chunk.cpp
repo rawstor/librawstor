@@ -60,6 +60,94 @@ bool has_witness(const RawstorObjectSpec& spec, size_t members) noexcept {
     return members == spec.width + 1;
 }
 
+/*
+ * The members whose answers count towards a decision of a chunk, by the voter
+ * sets of the membership its register records: a majority of the voters of
+ * `source` and, in a joint change, of `target` as well. A set's size is the
+ * quorum denominator and includes the voters this writer cannot reach, so the
+ * members it does not know to vote never count. A plain target has no sets:
+ * every member votes.
+ */
+class Voters {
+private:
+    std::vector<bool> _source;
+    std::vector<bool> _target;
+    size_t _source_size;
+    size_t _target_size;
+
+    static bool majority(
+        const std::vector<bool>& voters, size_t size,
+        const std::vector<bool>& present
+    ) noexcept {
+        size_t count = 0;
+        for (size_t i = 0; i < voters.size() && i < present.size(); ++i) {
+            count += voters[i] && present[i];
+        }
+        return count * 2 > size;
+    }
+
+public:
+    explicit Voters(size_t members) :
+        _source(members, true),
+        _target(),
+        _source_size(members),
+        _target_size(0) {}
+
+    // `target_size` is 0 unless the change is joint.
+    Voters(
+        std::vector<bool> source, size_t source_size, std::vector<bool> target,
+        size_t target_size
+    ) :
+        _source(std::move(source)),
+        _target(std::move(target)),
+        _source_size(source_size),
+        _target_size(target_size) {}
+
+    // Whether the members marked in `present`, by position, decide.
+    bool decided(const std::vector<bool>& present) const noexcept {
+        return majority(_source, _source_size, present) &&
+               (_target_size == 0 || majority(_target, _target_size, present));
+    }
+};
+
+bool same_voter_set(
+    const RawstorObjectVoterSet& a, const RawstorObjectVoterSet& b
+) noexcept {
+    return memcmp(a.revision, b.revision, sizeof(a.revision)) == 0 &&
+           a.data == b.data && a.witnesses == b.witnesses;
+}
+
+// The voters of the membership `config` names, among `members` positions:
+// `own(i)` is the record of the member at i, null when it is not known. A
+// member votes when its own record names the same set and says it belongs.
+template <typename Own>
+Voters voters_of(size_t members, const RawstorObjectConfig& config, Own own) {
+    if (rawstor_object_uuid_nil(config.revision)) {
+        return Voters(members);
+    }
+    const bool joint = config.phase == RAWSTOR_OBJECT_PHASE_JOINT;
+    std::vector<bool> source(members, false);
+    std::vector<bool> target(members, false);
+    for (size_t i = 0; i < members; ++i) {
+        const RawstorObjectConfig* c = own(i);
+        if (!c) {
+            continue;
+        }
+        source[i] =
+            c->source.member == 1 && same_voter_set(c->source, config.source);
+        target[i] = joint && c->target.member == 1 &&
+                    same_voter_set(c->target, config.target);
+    }
+    return Voters(
+        std::move(source),
+        static_cast<size_t>(config.source.data) + config.source.witnesses,
+        std::move(target),
+        joint
+            ? static_cast<size_t>(config.target.data) + config.target.witnesses
+            : 0
+    );
+}
+
 bool same_spec(
     const RawstorObjectSpec& a, const RawstorObjectSpec& b
 ) noexcept {
@@ -93,21 +181,33 @@ void copy_membership(
     to.target = from.target;
 }
 
-// Whether this writer can count quorums for the membership `config` names:
-// none at all (a plain target), or a settled one whose voters are exactly
-// the `members` this writer has, the copy recording it among them. Voter
-// sets that differ from the members, and the add and joint phases of a
-// change, need the MDS membership record to be counted.
+// Whether this writer can count quorums for the membership `config` names in
+// a chunk of `members` slots: none at all (a plain target), or voter sets that
+// fit the slots, the copy that recorded it among them. `own` is false for a
+// value that is not one copy's record, whose `member` bits belong to whichever
+// copy it was read from.
 bool membership_supported(
-    const RawstorObjectConfig& config, size_t members
+    const RawstorObjectConfig& config, size_t members, bool own = true
 ) noexcept {
     if (rawstor_object_uuid_nil(config.revision)) {
         return true;
     }
-    return config.phase == RAWSTOR_OBJECT_PHASE_SETTLED &&
-           config.source.member == 1 &&
-           static_cast<size_t>(config.source.data) + config.source.witnesses ==
-               members;
+    if (!rawstor_object_membership_valid(&config) ||
+        static_cast<size_t>(config.source.data) + config.source.witnesses >
+            members) {
+        return false;
+    }
+    if (config.phase == RAWSTOR_OBJECT_PHASE_JOINT &&
+        static_cast<size_t>(config.target.data) + config.target.witnesses >
+            members) {
+        return false;
+    }
+    if (!own) {
+        return true;
+    }
+    return config.phase == RAWSTOR_OBJECT_PHASE_SETTLED
+               ? config.source.member == 1
+               : config.source.member == 1 || config.target.member == 1;
 }
 
 bool member_matches_config(
@@ -138,14 +238,14 @@ bool member_behind_in_sync(
            member.config.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC;
 }
 
-// Whether `holders` of `members` recording a configuration show it was never
-// decided: every member answered, and those that accepted it are no
-// majority. A writer can die after its first accept. With a member out of
+// Whether the `holders` recording a configuration show it was never
+// decided: every member answered, and those that accepted it are no quorum of
+// the voters. A writer can die after its first accept. With a member out of
 // reach the configuration may have been decided with it.
 bool undecided_config(
-    size_t holders, size_t members, bool all_answered
+    const Voters& voters, const std::vector<bool>& holders, bool all_answered
 ) noexcept {
-    return all_answered && holders * 2 <= members;
+    return all_answered && !voters.decided(holders);
 }
 
 // Matching geometry alone does not authorize a record: when shapes conflict,
@@ -170,12 +270,17 @@ const RawstorObjectMeta* select_member_spec(
         if (!available[i]) {
             continue;
         }
-        size_t votes = 0;
+        std::vector<bool> votes(metas.size(), false);
         for (size_t j = 0; j < metas.size(); ++j) {
-            votes += available[j] && same_spec(metas[j].spec, metas[i].spec) &&
-                     member_matches_config(metas[j], metas[i].config);
+            votes[j] = available[j] &&
+                       same_spec(metas[j].spec, metas[i].spec) &&
+                       member_matches_config(metas[j], metas[i].config);
         }
-        if (votes * 2 > metas.size()) {
+        const Voters voters =
+            voters_of(metas.size(), metas[i].config, [&](size_t j) {
+                return available[j] ? &metas[j].config : nullptr;
+            });
+        if (voters.decided(votes)) {
             return &metas[i];
         }
     }
@@ -509,6 +614,10 @@ private:
     // transition lock.
     const uint64_t _proposer_id;
     rawstd::caspaxos::Proposer<MirrorConfig> _proposer;
+    // The voters of the membership the chunk is at, read without the control
+    // mutex by the write path.
+    mutable std::mutex _voters_mutex;
+    std::shared_ptr<const Voters> _voters;
     void _fill_roles(MirrorConfig& configuration) const {
         configuration.roles.resize(_states.size());
         for (size_t i = 0; i < _states.size(); ++i) {
@@ -529,12 +638,12 @@ private:
             }
         }
     }
-    bool _below_quorum() const noexcept {
-        size_t survivors = 0;
+    bool _below_quorum() const {
+        std::vector<bool> survivors(_states.size(), false);
         for (size_t i = 0; i < _states.size(); ++i) {
-            survivors += state(i) == MemberState::IN_SYNC;
+            survivors[i] = state(i) == MemberState::IN_SYNC;
         }
-        return survivors * 2 <= _states.size();
+        return !voters()->decided(survivors);
     }
     void _resync_changed() noexcept {
         _resync_seq.fetch_add(1, std::memory_order_acq_rel);
@@ -547,7 +656,11 @@ public:
         _locations(locations),
         _unhealed(locations.size(), false),
         _proposer_id(random_sync_id()),
-        _proposer(_proposer_id, locations.size()) {
+        _proposer(_proposer_id, locations.size()),
+        _voters(std::make_shared<const Voters>(locations.size())) {
+        _proposer.set_quorum([this](const std::vector<bool>& acked) {
+            return voters()->decided(acked);
+        });
         for (size_t i = 0; i < locations.size(); ++i) {
             _states.push_back(
                 std::make_unique<rawstd::Fsm<MemberState>>(
@@ -558,6 +671,15 @@ public:
     }
 
     std::mutex& mutex() noexcept { return _mutex; }
+    std::shared_ptr<const Voters> voters() const {
+        std::lock_guard<std::mutex> guard(_voters_mutex);
+        return _voters;
+    }
+    void set_voters(Voters voters) {
+        auto next = std::make_shared<const Voters>(std::move(voters));
+        std::lock_guard<std::mutex> guard(_voters_mutex);
+        _voters = std::move(next);
+    }
     rawstd::caspaxos::Proposer<MirrorConfig>& proposer() noexcept {
         return _proposer;
     }
@@ -1298,12 +1420,16 @@ rawstd::Task<void> recreate_missing(
         std::find(missing.begin(), missing.end(), true) == missing.end()) {
         co_return;
     }
-    size_t votes = 0;
+    std::vector<bool> votes(metas.size(), false);
     for (size_t i = 0; i < metas.size(); ++i) {
-        votes += opened[i] && same_spec(metas[i].spec, survivor->spec) &&
-                 member_matches_config(metas[i], survivor->config);
+        votes[i] = opened[i] && same_spec(metas[i].spec, survivor->spec) &&
+                   member_matches_config(metas[i], survivor->config);
     }
-    if (votes * 2 <= locations.size()) {
+    const Voters voters =
+        voters_of(metas.size(), survivor->config, [&](size_t i) {
+            return opened[i] ? &metas[i].config : nullptr;
+        });
+    if (!voters.decided(votes)) {
         rawstd_error(
             "Missing member not recreated: surviving records lack quorum\n"
         );
@@ -1800,14 +1926,14 @@ struct Chunk::RegisterTransport {
                    member.meta.accepted.proposer == accepted.proposer &&
                    member_has_config(member.meta, latest.config);
         };
-        size_t holders = 0;
+        std::vector<bool> holders(chunk._members.size(), false);
         bool all_answered = true;
         for (size_t i = 0; i < chunk._members.size(); ++i) {
-            holders += holds(i);
+            holders[i] = holds(i);
             all_answered &= accepting[i] && chunk._members[i].reachable;
         }
         const bool undecided =
-            undecided_config(holders, chunk._members.size(), all_answered);
+            undecided_config(*chunk._control->voters(), holders, all_answered);
         bool incomplete = false;
         for (size_t i = 0; i < chunk._members.size(); ++i) {
             const auto& member = chunk._members[i];
@@ -1860,6 +1986,7 @@ struct Chunk::RegisterTransport {
         try {
             auto request = value.config;
             request.role = value.roles[index];
+            chunk._own_membership(request, member);
             ok = co_await member.slot->sync_accept(
                 chunk._id, chunk._offset, static_cast<uint8_t>(index),
                 RawstorObjectBallot{ballot.counter, ballot.proposer},
@@ -1970,11 +2097,14 @@ rawstd::Task<void> Chunk::_decide(
  */
 void Chunk::_adopt_locked(const MirrorConfig& v) {
     MirrorControl& c = *_control;
-    if (!membership_supported(v.config, _members.size())) {
+    if (!membership_supported(v.config, _members.size(), false)) {
         rawstd_error("Unsupported chunk membership\n");
         c.freeze_locked();
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
+    c.set_voters(voters_of(_members.size(), v.config, [&](size_t i) {
+        return _members[i].reachable ? &_members[i].meta.config : nullptr;
+    }));
     std::vector<bool> usable(_members.size());
     for (size_t i = 0; i < _members.size(); ++i) {
         usable[i] = _members[i].slot && _members[i].reachable;
@@ -2024,8 +2154,39 @@ rawstd::Task<void> Chunk::_adopt() {
     }
 }
 
-bool Chunk::_below_write_quorum(size_t votes) const noexcept {
-    return votes * 2 <= _members.size();
+bool Chunk::_below_write_quorum(const std::vector<bool>& votes) const {
+    return !_control->voters()->decided(votes);
+}
+
+std::vector<bool> Chunk::_in_sync_members() const {
+    std::vector<bool> ret(_members.size(), false);
+    for (size_t i = 0; i < _members.size(); ++i) {
+        ret[i] = _state(i) == MemberState::IN_SYNC;
+    }
+    return ret;
+}
+
+// The membership `request` names, as the copy `member` records it: the copy
+// keeps its own `member` bits when it already holds those sets, and a value
+// that makes every member a voter of a settled membership makes this one.
+void Chunk::_own_membership(
+    RawstorObjectConfig& request, const Member& member
+) const {
+    if (rawstor_object_uuid_nil(request.revision)) {
+        return;
+    }
+    const RawstorObjectConfig& held = member.meta.config;
+    const bool everyone =
+        request.phase == RAWSTOR_OBJECT_PHASE_SETTLED &&
+        static_cast<size_t>(request.source.data) + request.source.witnesses ==
+            _members.size();
+    request.source.member =
+        everyone
+            ? 1
+            : (same_voter_set(held.source, request.source) ? held.source.member
+                                                           : 0);
+    request.target.member =
+        same_voter_set(held.target, request.target) ? held.target.member : 0;
 }
 
 /*
@@ -2040,7 +2201,7 @@ bool Chunk::_below_write_quorum(size_t votes) const noexcept {
 bool Chunk::_leads_by_majority(
     const std::vector<MemberState>& state, uint64_t sync_id
 ) const noexcept {
-    size_t votes = 0;
+    std::vector<bool> votes(_members.size(), false);
     uint64_t lowest = std::numeric_limits<uint64_t>::max();
     uint64_t others = 0;
     for (size_t i = 0; i < _members.size(); ++i) {
@@ -2050,7 +2211,7 @@ bool Chunk::_leads_by_majority(
         }
         const uint64_t epoch = _members[i].meta.config.epoch;
         if (_members[i].meta.config.sync_id == sync_id) {
-            ++votes;
+            votes[i] = true;
             lowest = std::min(lowest, epoch);
         } else {
             others = std::max(others, epoch);
@@ -2222,17 +2383,32 @@ void Chunk::_reconcile_sync_set() {
             RAWSTD_THROW_SYSTEM_ERROR(EOPNOTSUPP);
         }
     }
+    // The members that count are the voters of the membership the newest
+    // value records.
+    _control->set_voters(
+        current ? voters_of(
+                      _members.size(), *current,
+                      [&](size_t i) {
+                          return _members[i].reachable
+                                     ? &_members[i].meta.config
+                                     : nullptr;
+                      }
+                  )
+                : Voters(_members.size())
+    );
     // A configuration only some members recorded, while every member is
     // reachable, was never decided: the members behind it stay.
     bool undecided = false;
     if (current) {
-        size_t holders = 0;
+        std::vector<bool> holders(_members.size(), false);
         bool all_answered = true;
-        for (const Member& m : _members) {
-            holders += m.reachable && member_has_config(m.meta, *current);
+        for (size_t i = 0; i < _members.size(); ++i) {
+            const Member& m = _members[i];
+            holders[i] = m.reachable && member_has_config(m.meta, *current);
             all_answered &= m.reachable && !m.recreated;
         }
-        undecided = undecided_config(holders, _members.size(), all_answered);
+        undecided =
+            undecided_config(*_control->voters(), holders, all_answered);
     }
     auto behind_in_sync = [&](const RawstorObjectMeta& meta) {
         return undecided && member_behind_in_sync(meta, *current);
@@ -2251,7 +2427,7 @@ void Chunk::_reconcile_sync_set() {
                 _members[i].meta.config.role != RAWSTOR_OBJECT_MEMBER_HEALING;
         }
     }
-    size_t reachable = 0;
+    std::vector<bool> reachable(_members.size(), false);
     for (size_t i = 0; i < _members.size(); ++i) {
         const Member& member = _members[i];
         const RawstorObjectConfig& own = member.meta.config;
@@ -2262,7 +2438,7 @@ void Chunk::_reconcile_sync_set() {
              !behind_in_sync(member.meta))) {
             continue;
         }
-        ++reachable;
+        reachable[i] = true;
     }
     if (!_skip_quorum && _below_write_quorum(reachable)) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOTCONN);
@@ -2539,12 +2715,14 @@ rawstd::Task<void> Chunk::_record(bool bump, size_t joining, bool* joined) {
     for (;;) {
         std::vector<size_t> targets, leaving;
         std::vector<bool> accepting(_members.size(), false);
+        std::vector<bool> present(_members.size(), false);
         {
             std::lock_guard<std::mutex> guard(c.mutex());
             for (size_t i = 0; i < _members.size(); ++i) {
                 if (_state(i) == MemberState::IN_SYNC) {
                     targets.push_back(i);
                     accepting[i] = true;
+                    present[i] = true;
                 } else if (_state(i) == MemberState::LEAVING) {
                     leaving.push_back(i);
                     configuration.roles[i] = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
@@ -2563,12 +2741,12 @@ rawstd::Task<void> Chunk::_record(bool bump, size_t joining, bool* joined) {
                 // Without a majority among the members already in the set
                 // the joiner takes part in the decision itself. No write
                 // goes on then, for a write quorum is lacking.
-                joiner_votes = c.resync_locked()->heal() ||
-                               targets.size() * 2 <= _members.size();
+                joiner_votes =
+                    c.resync_locked()->heal() || _below_write_quorum(present);
                 accepting[joiner] = joiner_votes;
+                present[joiner] = true;
             }
-            if (targets.empty() ||
-                _below_write_quorum(targets.size() + (joining ? 1 : 0))) {
+            if (targets.empty() || _below_write_quorum(present)) {
                 c.freeze_locked();
                 RAWSTD_THROW_SYSTEM_ERROR(EIO);
             }
@@ -2894,7 +3072,7 @@ rawstd::Task<size_t> Chunk::_fan_out_write_once(
     }
 
     if (st->failed.empty() && !leaving) {
-        if (_control->frozen() || _below_write_quorum(_in_sync_count())) {
+        if (_control->frozen() || _below_write_quorum(_in_sync_members())) {
             RAWSTD_THROW_SYSTEM_ERROR(EIO);
         }
         outcome.done = true;
@@ -4324,7 +4502,7 @@ rawstd::DetachedTask Chunk::_probe_tick() {
             co_return;
         }
         if (missing) {
-            if (_below_write_quorum(_in_sync_count())) {
+            if (_below_write_quorum(_in_sync_members())) {
                 RAWSTD_THROW_SYSTEM_ERROR(ENOTCONN);
             }
             co_await slot->create(

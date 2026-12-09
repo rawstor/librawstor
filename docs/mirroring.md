@@ -752,5 +752,13 @@ configuration releases the resync owner and excludes syncing and healing copies,
 recovery starts a new resync. Full role vectors are internal client-side values. Each SYNC_ACCEPT
 contains the receiving member's role.
 
+A quorum is a majority of the voters of the membership the members record
+([Migration](migration.md#membership-and-local-slot-records)): a plain target
+has no membership and every member votes. A member the record does not name as
+a voter, such as one being added, is served and resynced like any other and is
+never counted; while a change is joint a decision needs a majority of the old
+voters and of the new ones. Each member keeps its own `member` bits when it
+accepts a decision, so the voters are read from the members' own records.
+
 The local `HEALING` role distinguishes a repair within the set from a
 `SYNCING` copy rejoining it. Either completion clears LOST only on the repaired copy.
