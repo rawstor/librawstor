@@ -13,6 +13,7 @@
 #include <rawstd/gpp.hpp>
 #include <rawstd/hash.h>
 #include <rawstd/logging.h>
+#include <rawstd/socket.h>
 #include <rawstd/uri.hpp>
 
 #include <rawstor/object.h>
@@ -912,7 +913,7 @@ TEST(OstIOTest, abandoned_during_reconnect_skips_the_backoff_wait) {
         reply.response.head.cmd = RAWSTOR_CMD_HANDSHAKE;
         reply.response.head.cid = request.head.cid;
         reply.response.body.res = sizeof(reply.payload);
-        ssize_t ignored = send(fd, &reply, sizeof(reply), MSG_NOSIGNAL);
+        ssize_t ignored = send(fd, &reply, sizeof(reply), RAWSTD_MSG_NOSIGNAL);
         (void)ignored;
     };
 
@@ -924,6 +925,7 @@ TEST(OstIOTest, abandoned_during_reconnect_skips_the_backoff_wait) {
         // The first session: handshake, then dropped on the request.
         int fd = accept(listen_fd, nullptr, nullptr);
         if (fd >= 0) {
+            rawstd_socket_set_nosigpipe(fd);
             handshake(fd);
             RawstorFrameBasic request;
             ssize_t ignored = recv(fd, &request, sizeof(request), MSG_WAITALL);
@@ -933,6 +935,7 @@ TEST(OstIOTest, abandoned_during_reconnect_skips_the_backoff_wait) {
         // The replacement: its handshake is held back.
         int second = accept(listen_fd, nullptr, nullptr);
         if (second >= 0) {
+            rawstd_socket_set_nosigpipe(second);
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 handshake_requested = true;
