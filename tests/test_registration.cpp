@@ -15,7 +15,6 @@
 #include <rawstd/uri.hpp>
 #include <rawstd/uuid.h>
 
-#include <rawstor/protocol.h>
 #include <rawstor/target.h>
 
 #include <gtest/gtest.h>
@@ -25,13 +24,7 @@
 #include <memory>
 #include <string>
 #include <thread>
-#include <vector>
 
-#include <cstring>
-
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
 #include <unistd.h>
 
 namespace {
@@ -150,64 +143,6 @@ RawstdUUID id_of(const char* text) {
     EXPECT_EQ(rawstd_uuid_from_string(&id, text), 0);
     return id;
 }
-
-// A plain TCP connection to an MDS that has handshaken, for one request at a
-// time.
-class Connection {
-private:
-    int _fd;
-
-    void _send(const void* data, size_t size) {
-        ASSERT_EQ(
-            send(_fd, data, size, MSG_NOSIGNAL), static_cast<ssize_t>(size)
-        );
-    }
-
-public:
-    explicit Connection(unsigned int port) :
-        _fd(socket(AF_INET, SOCK_STREAM, 0)) {
-        EXPECT_GE(_fd, 0);
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_port = htons(static_cast<uint16_t>(port));
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        EXPECT_EQ(
-            connect(_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0
-        );
-        RawstorFrameHandshake handshake{};
-        handshake.head.magic = RAWSTOR_MAGIC;
-        handshake.head.cmd = RAWSTOR_CMD_HANDSHAKE;
-        std::vector<unsigned char> payload;
-        EXPECT_EQ(exchange(&handshake, sizeof(handshake), payload), 8);
-    }
-
-    Connection(const Connection&) = delete;
-    Connection& operator=(const Connection&) = delete;
-
-    ~Connection() { ::close(_fd); }
-
-    // Sends `request` and returns the response's `res`, its payload, if
-    // any, in `payload`.
-    int32_t exchange(
-        const void* request, size_t size, std::vector<unsigned char>& payload
-    ) {
-        _send(request, size);
-        RawstorFrameResponse response{};
-        EXPECT_EQ(
-            recv(_fd, &response, sizeof(response), MSG_WAITALL),
-            static_cast<ssize_t>(sizeof(response))
-        );
-        payload.clear();
-        if (response.body.res > 0) {
-            payload.resize(static_cast<size_t>(response.body.res));
-            EXPECT_EQ(
-                recv(_fd, payload.data(), payload.size(), MSG_WAITALL),
-                static_cast<ssize_t>(payload.size())
-            );
-        }
-        return response.body.res;
-    }
-};
 
 } // namespace
 
