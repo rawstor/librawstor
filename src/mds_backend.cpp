@@ -807,11 +807,11 @@ rawstd::Task<void> Backend::resize(
      * chunks are in the layout either way, and retrying the same
      * idempotency_key finishes the job.
      */
+    bool existing = false;
     for (uint64_t i = resized.old_nchunks; i < added_end; ++i) {
         for (const auto& member : after.chunks[i]) {
             auto slot = co_await Slot::create(_queue, slot_location(member));
             std::exception_ptr error;
-            bool existed = false;
             try {
                 const auto role = member.slot_index == after.policy.width &&
                                           after.policy.width % 2 == 0
@@ -823,24 +823,12 @@ rawstd::Task<void> Backend::resize(
                 );
             } catch (const std::system_error& e) {
                 if (e.code().value() == EEXIST) {
-                    existed = true;
+                    existing = true;
                 } else {
                     error = std::current_exception();
                 }
             } catch (...) {
                 error = std::current_exception();
-            }
-            // A copy an earlier attempt made carries the owner that attempt
-            // had, which a transfer since then has changed in the MDS: it
-            // takes the owner the MDS has now, like the copies made here.
-            if (existed) {
-                try {
-                    co_await slot->set_owner(
-                        after.id, i * after.chunk_size, owner
-                    );
-                } catch (...) {
-                    error = std::current_exception();
-                }
             }
             co_await slot->close();
             if (error) {
@@ -853,7 +841,11 @@ rawstd::Task<void> Backend::resize(
     // layout, and these were not there yet, or did not exist. So the owner is
     // asked again after they are created (the same OBJ_RESIZE, which applies
     // nothing and reports the owner as it is then), and the new chunks follow
-    // it until the owner is the one they were written with.
+    // it until the owner is the one they were written with. A copy an earlier
+    // attempt of this resize made carries the owner that attempt had, which a
+    // transfer since then may have changed, so it is checked once against the
+    // owner as it is then: only a copy of another owner is written.
+    bool check = existing;
     const unsigned int max_rounds = 16;
     for (unsigned int round = 0; round < max_rounds; ++round) {
         mds::WireResized again =
@@ -862,12 +854,13 @@ rawstd::Task<void> Backend::resize(
             // Removed meanwhile.
             RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
         }
-        if (rawstd_uuid_cmp(&again.owner, &owner) == 0) {
+        if (rawstd_uuid_cmp(&again.owner, &owner) == 0 && !check) {
             co_return;
         }
         owner = again.owner;
+        check = false;
         co_await _set_members_owner(
-            after, resized.old_nchunks, added_end, owner
+            after, resized.old_nchunks, added_end, owner, true
         );
     }
     RAWSTD_THROW_SYSTEM_ERROR(EAGAIN);
@@ -910,10 +903,12 @@ rawstd::Task<RawstdUUID> Backend::_obj_transfer(
 }
 
 // Records `owner` with every member of the chunks of `layout` from
-// `first_chunk` up to `end_chunk`, one at a time.
+// `first_chunk` up to `end_chunk`, one at a time. With `only_if_different`
+// a member that already records it is not written, which takes no
+// administrator.
 rawstd::Task<void> Backend::_set_members_owner(
     const WireLayout& layout, uint64_t first_chunk, uint64_t end_chunk,
-    const RawstdUUID& owner
+    const RawstdUUID& owner, bool only_if_different
 ) {
     bool unaddressed = false;
     for (uint64_t i = first_chunk; i < end_chunk; ++i) {
@@ -928,9 +923,21 @@ rawstd::Task<void> Backend::_set_members_owner(
             auto slot = co_await Slot::create(_queue, slot_location(member));
             std::exception_ptr error;
             try {
-                co_await slot->set_owner(
-                    layout.id, i * layout.chunk_size, owner
-                );
+                bool current = false;
+                if (only_if_different) {
+                    auto metas =
+                        co_await slot->meta(layout.id, i * layout.chunk_size);
+                    current =
+                        !metas.empty() && memcmp(
+                                              metas.front().account_id,
+                                              owner.bytes, sizeof(owner.bytes)
+                                          ) == 0;
+                }
+                if (!current) {
+                    co_await slot->set_owner(
+                        layout.id, i * layout.chunk_size, owner
+                    );
+                }
             } catch (...) {
                 error = std::current_exception();
             }

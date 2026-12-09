@@ -102,7 +102,7 @@ private:
 
     rawstd::Task<void> _set_members_owner(
         const WireLayout& layout, uint64_t first_chunk, uint64_t end_chunk,
-        const RawstdUUID& owner
+        const RawstdUUID& owner, bool only_if_different = false
     );
 
     /* Returns the layout the object had, for the fan-out destroy. */
