@@ -267,7 +267,7 @@ TEST(URITest, child) {
     EXPECT_EQ(child_without_slash.str(), "http://user@example.com:80/foo");
 }
 
-TEST(URIsTest, basics) {
+TEST(URITest, basics) {
     {
         std::vector<rawstd::URI> uris = rawstd::URI::uriv("a,b,c");
         EXPECT_EQ(uris.size(), (size_t)3);
