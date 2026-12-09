@@ -3,6 +3,7 @@
 #include "register.hpp"
 #include "server.hpp"
 #include "session.hpp"
+#include "stderr_capture.hpp"
 
 #include <rawstd/gpp.hpp>
 #include <rawstd/logging.h>
@@ -727,10 +728,10 @@ TEST(MirrorQuorumTest, write_does_not_take_over_a_membership_it_cannot_count) {
     ASSERT_EQ(target_set_config(queue, members.target(0), decided), 0);
     ASSERT_EQ(target_set_config(queue, members.target(1), decided), 0);
 
-    testing::internal::CaptureStderr();
+    rawstor::tests::ScopedStderrCapture capture;
     std::string second = "second";
     object_write(queue, object, second.data(), second.size(), 16, EIO);
-    std::string log = testing::internal::GetCapturedStderr();
+    std::string log = capture.take();
     EXPECT_NE(log.find("Unsupported chunk membership"), std::string::npos)
         << log;
     for (size_t i = 0; i < 2; ++i) {
@@ -1457,7 +1458,7 @@ TEST(MirrorResyncTest, write_failing_on_rejoining_member_degrades_it) {
     }
     ASSERT_TRUE(final_state_sent);
 
-    testing::internal::CaptureStderr();
+    rawstor::tests::ScopedStderrCapture capture;
     bool written = false;
     auto cb = std::make_unique<std::function<void(size_t, int)>>(
         [&written](size_t result, int error) {
@@ -1484,7 +1485,7 @@ TEST(MirrorResyncTest, write_failing_on_rejoining_member_degrades_it) {
         rawio_wait_timeout(queue, 10);
     }
     ASSERT_TRUE(written);
-    std::string log = testing::internal::GetCapturedStderr();
+    std::string log = capture.take();
     size_t rejoined = log.find("rejoined the set");
     ASSERT_NE(rejoined, std::string::npos) << log;
     EXPECT_NE(log.find("Mirror member degraded", rejoined), std::string::npos)
@@ -1673,7 +1674,7 @@ TEST(MirrorQuorumTest, partial_decision_of_the_same_sync_set_keeps_the_set) {
     Members members(3, "00000000-0000-7000-8000-0000000000f1");
     RawstorObjectMeta before = seed_partial_decision(queue, members, false);
 
-    testing::internal::CaptureStderr();
+    rawstor::tests::ScopedStderrCapture capture;
     RawstorObject* object = nullptr;
     int res = target_open(queue, members.target_all(), &object);
     std::string second = "second";
@@ -1681,7 +1682,7 @@ TEST(MirrorQuorumTest, partial_decision_of_the_same_sync_set_keeps_the_set) {
         object_write(queue, object, second.data(), second.size(), 16, 0);
         object_close_clean(queue, object);
     }
-    std::string log = testing::internal::GetCapturedStderr();
+    std::string log = capture.take();
     ASSERT_EQ(res, 0) << log;
     EXPECT_EQ(log.find("Stale mirror member"), std::string::npos) << log;
     EXPECT_EQ(log.find("Mirror member degraded"), std::string::npos) << log;
@@ -1750,7 +1751,7 @@ TEST(
     majority.roles = {RAWSTOR_OBJECT_MEMBER_IN_SYNC};
     ASSERT_EQ(target_set_config(queue, members.target(1), majority), 0);
 
-    testing::internal::CaptureStderr();
+    rawstor::tests::ScopedStderrCapture capture;
     RawstorObject* object = nullptr;
     int res = target_open(queue, members.target_all(), &object);
     bool synced =
@@ -1759,7 +1760,7 @@ TEST(
     if (res == 0) {
         object_close_clean(queue, object);
     }
-    std::string log = testing::internal::GetCapturedStderr();
+    std::string log = capture.take();
     ASSERT_EQ(res, 0) << log;
     EXPECT_TRUE(synced) << log;
     EXPECT_NE(
@@ -1774,10 +1775,10 @@ TEST(MirrorQuorumTest, partial_decision_of_a_new_sync_set_excludes_the_others) {
     Members members(3, "00000000-0000-7000-8000-0000000000f3");
     seed_partial_decision(queue, members, true);
 
-    testing::internal::CaptureStderr();
+    rawstor::tests::ScopedStderrCapture capture;
     RawstorObject* object = nullptr;
     int res = target_open(queue, members.target_all(), &object);
-    std::string log = testing::internal::GetCapturedStderr();
+    std::string log = capture.take();
     ASSERT_EQ(res, 0) << log;
     for (size_t i : {1, 2}) {
         EXPECT_NE(
@@ -1828,10 +1829,10 @@ TEST(MirrorQuorumTest, write_takes_over_another_writers_decision) {
     ASSERT_EQ(target_set_config(queue, members.target(0), decided), 0);
     ASSERT_EQ(target_set_config(queue, members.target(1), decided), 0);
 
-    testing::internal::CaptureStderr();
+    rawstor::tests::ScopedStderrCapture capture;
     std::string second = "second";
     object_write(queue, object, second.data(), second.size(), 16, 0);
-    std::string log = testing::internal::GetCapturedStderr();
+    std::string log = capture.take();
     EXPECT_EQ(log.find("Mirror member degraded"), std::string::npos) << log;
 
     // This writer made no decision of its own, and wrote to the members the
@@ -2431,7 +2432,7 @@ TEST(MirrorResyncTest, resync_ends_when_its_lease_cannot_be_renewed) {
         members.target(0) +
         ",ost://127.0.0.1:8815/00000000-0000-7000-8000-0000000000d9," +
         "ost://127.0.0.1:8816/00000000-0000-7000-8000-0000000000d9";
-    testing::internal::CaptureStderr();
+    rawstor::tests::ScopedStderrCapture capture;
     RawstorObject* object = nullptr;
     ASSERT_EQ(target_open(queue, target, &object), 0);
     // The copy keeps the queue busy: wait by the clock, not by the number of
@@ -2442,7 +2443,7 @@ TEST(MirrorResyncTest, resync_ends_when_its_lease_cannot_be_renewed) {
         rawio_wait_timeout(queue, 10);
     }
     EXPECT_EQ(object_close(queue, object), 0);
-    std::string log = testing::internal::GetCapturedStderr();
+    std::string log = capture.take();
     EXPECT_NE(
         log.find("could not be renewed for a whole lease, ending the resync"),
         std::string::npos
@@ -4256,11 +4257,11 @@ TEST(MirrorOstTest, a_dirty_member_that_fails_once_is_replaced) {
     RawstorObject* object = nullptr;
     ASSERT_EQ(target_open(queue, target, &object), 0);
 
-    testing::internal::CaptureStderr();
+    rawstor::tests::ScopedStderrCapture capture;
     std::string ping = "ping";
     object_write(queue, object, ping.data(), ping.size(), 0, 0);
     object_close_clean(queue, object);
-    std::string log = testing::internal::GetCapturedStderr();
+    std::string log = capture.take();
     EXPECT_EQ(log.find("Mirror member degraded"), std::string::npos) << log;
 }
 

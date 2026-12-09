@@ -13,6 +13,7 @@
 #include "owner.hpp"
 #include "rawio_sync.hpp"
 #include "register.hpp"
+#include "stderr_capture.hpp"
 #include "target.hpp"
 #include "wire_backend.hpp"
 
@@ -52,29 +53,6 @@ T run(rawio::Queue& q, rawstd::Task<T> t) {
     }
     return t.get();
 }
-
-// Google Test's stderr capture is process-wide: if a fatal assertion returns
-// from the test before GetCapturedStderr(), the capture stays active and a
-// later one can terminate the process. This releases it on every exit path.
-class ScopedStderrCapture {
-public:
-    ScopedStderrCapture() { testing::internal::CaptureStderr(); }
-    ScopedStderrCapture(const ScopedStderrCapture&) = delete;
-    ScopedStderrCapture& operator=(const ScopedStderrCapture&) = delete;
-    ~ScopedStderrCapture() {
-        if (active_) {
-            (void)testing::internal::GetCapturedStderr();
-        }
-    }
-
-    std::string take() {
-        active_ = false;
-        return testing::internal::GetCapturedStderr();
-    }
-
-private:
-    bool active_ = true;
-};
 
 // A plain file:// target -- no MDS, no OST, nothing to connect to except
 // the local filesystem -- for the tests below that verify Backend::
@@ -1348,7 +1326,7 @@ TEST(ObjectMetaTest, chunk_uris_do_not_probe_for_witness_records) {
     spec.size = 2 * spec.chunk_size;
     ASSERT_EQ(target_create(*queue, uri, spec), 0);
     rawstor::Target object(rawstd::URI::uriv(uri.c_str()));
-    ScopedStderrCapture capture;
+    rawstor::tests::ScopedStderrCapture capture;
     auto chunks = run(*queue, object.chunks(*queue));
     ASSERT_EQ(chunks.size(), 2u);
     for (size_t index = 0; index < chunks.size(); ++index) {
