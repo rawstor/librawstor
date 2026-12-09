@@ -1,8 +1,8 @@
 #pragma once
 
 #include <cerrno>
-#include <cstdint>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <random>
@@ -12,25 +12,32 @@
 namespace rawlog {
 
 // Non-blocking async I/O queue interface mirroring librawstor's rawio::Queue
-// (allows OST worker threads to pass their own io_uring event loop directly into Store).
+// (allows OST worker threads to pass their own io_uring event loop directly
+// into Store).
 class AsyncIoQueue {
 public:
     virtual ~AsyncIoQueue() = default;
-    virtual void pread(uint64_t offset, void* buf, size_t len, std::function<void(int err)> cb) = 0;
-    virtual void pwrite(uint64_t offset, const void* buf, size_t len, std::function<void(int err)> cb) = 0;
+    virtual void pread(
+        uint64_t offset, void* buf, size_t len, std::function<void(int err)> cb
+    ) = 0;
+    virtual void pwrite(
+        uint64_t offset, const void* buf, size_t len,
+        std::function<void(int err)> cb
+    ) = 0;
     virtual void fsync(std::function<void(int err)> cb) = 0;
     virtual size_t submit_and_poll(size_t min_complete = 0) = 0;
-    // Identifies the underlying event loop so multiple adapters on the same loop
-    // (e.g. multiple Backend handles on one OST worker's rawio::Queue) share the flush lane.
+    // Identifies the underlying event loop so multiple adapters on the same
+    // loop (e.g. multiple Backend handles on one OST worker's rawio::Queue)
+    // share the flush lane.
     virtual const void* loop_key() const { return this; }
 };
 
 struct IoRequest {
     enum class Op : uint8_t { READ, WRITE };
-    Op       op     = Op::READ;
+    Op op = Op::READ;
     uint64_t offset = 0;
     uint32_t length = 0;
-    void*    buf    = nullptr;
+    void* buf = nullptr;
 };
 
 class BlockDevice {
@@ -43,7 +50,8 @@ public:
     virtual bool flush() = 0;
 };
 
-// Pure in-RAM block device (measures pure engine/software path without kernel syscalls)
+// Pure in-RAM block device (measures pure engine/software path without kernel
+// syscalls)
 class MemBlockDevice final : public BlockDevice {
 public:
     explicit MemBlockDevice(uint64_t size_bytes);
@@ -57,11 +65,15 @@ private:
     std::vector<uint8_t> data_;
 };
 
-// Real io_uring file / block device backend (supports O_DIRECT with fallback for tmpfs).
-// Thread-safe: lazily creates a dedicated io_uring ring per worker thread sharing fd_.
+// Real io_uring file / block device backend (supports O_DIRECT with fallback
+// for tmpfs). Thread-safe: lazily creates a dedicated io_uring ring per worker
+// thread sharing fd_.
 class IoUringDevice final : public BlockDevice {
 public:
-    IoUringDevice(const std::string& path, uint64_t size_bytes, bool direct_io = true, uint32_t queue_depth = 256);
+    IoUringDevice(
+        const std::string& path, uint64_t size_bytes, bool direct_io = true,
+        uint32_t queue_depth = 256
+    );
     ~IoUringDevice() override;
 
     IoUringDevice(const IoUringDevice&) = delete;
@@ -79,16 +91,17 @@ private:
     struct ThreadRing;
     ThreadRing* get_thread_ring();
 
-    int      fd_          = -1;
-    uint64_t size_bytes_  = 0;
-    bool     direct_io_   = false;
+    int fd_ = -1;
+    uint64_t size_bytes_ = 0;
+    bool direct_io_ = false;
     uint32_t queue_depth_ = 256;
     uint64_t instance_id_ = 0;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
 
-// Crash / power-loss simulator with arbitrary write reordering and torn 4 KiB writes
+// Crash / power-loss simulator with arbitrary write reordering and torn 4 KiB
+// writes
 class FaultInjectDevice final : public BlockDevice {
 public:
     explicit FaultInjectDevice(uint64_t size_bytes);
@@ -102,25 +115,30 @@ public:
 
     size_t pending_write_count() const { return pending_.size(); }
 
-    // Creates a post-crash disk image by applying a random subset of unflushed 4 KiB
-    // blocks in arbitrary order (simulating NVMe cache reordering & torn multi-block writes).
-    std::unique_ptr<FaultInjectDevice> simulate_power_loss(std::mt19937_64& rng) const;
+    // Creates a post-crash disk image by applying a random subset of unflushed
+    // 4 KiB blocks in arbitrary order (simulating NVMe cache reordering & torn
+    // multi-block writes).
+    std::unique_ptr<FaultInjectDevice>
+    simulate_power_loss(std::mt19937_64& rng) const;
 
-    // Creates a post-crash disk image where NO unflushed writes survived (pure durable state).
+    // Creates a post-crash disk image where NO unflushed writes survived (pure
+    // durable state).
     std::unique_ptr<FaultInjectDevice> simulate_clean_power_loss() const;
 
 private:
     struct PendingWrite {
-        uint64_t             offset;
+        uint64_t offset;
         std::vector<uint8_t> data;
     };
 
-    std::vector<uint8_t>      durable_;
-    std::vector<uint8_t>      visible_; // durable_ + all pending_ (what live OS reads see)
+    std::vector<uint8_t> durable_;
+    std::vector<uint8_t>
+        visible_; // durable_ + all pending_ (what live OS reads see)
     std::vector<PendingWrite> pending_;
 };
 
-// Standalone non-blocking io_uring AsyncIoQueue (1-to-1 mirror of rawio::Queue for OST integration)
+// Standalone non-blocking io_uring AsyncIoQueue (1-to-1 mirror of rawio::Queue
+// for OST integration)
 class IoUringAsyncQueue final : public AsyncIoQueue {
 public:
     IoUringAsyncQueue(int fd, uint32_t queue_depth = 256);
@@ -129,8 +147,13 @@ public:
     IoUringAsyncQueue(const IoUringAsyncQueue&) = delete;
     IoUringAsyncQueue& operator=(const IoUringAsyncQueue&) = delete;
 
-    void pread(uint64_t offset, void* buf, size_t len, std::function<void(int err)> cb) override;
-    void pwrite(uint64_t offset, const void* buf, size_t len, std::function<void(int err)> cb) override;
+    void pread(
+        uint64_t offset, void* buf, size_t len, std::function<void(int err)> cb
+    ) override;
+    void pwrite(
+        uint64_t offset, const void* buf, size_t len,
+        std::function<void(int err)> cb
+    ) override;
     void fsync(std::function<void(int err)> cb) override;
     size_t submit_and_poll(size_t min_complete = 0) override;
 
@@ -138,21 +161,27 @@ private:
     struct PendingOp {
         std::function<void(int)> cb;
         size_t expected_bytes = 0;
-        bool   is_fsync       = false;
+        bool is_fsync = false;
     };
-    int   fd_   = -1;
+    int fd_ = -1;
     void* ring_ = nullptr;
 };
 
-// Adapter wrapping any synchronous BlockDevice (e.g. MemBlockDevice / FaultInjectDevice) as AsyncIoQueue
+// Adapter wrapping any synchronous BlockDevice (e.g. MemBlockDevice /
+// FaultInjectDevice) as AsyncIoQueue
 class SyncAsyncQueueAdapter final : public AsyncIoQueue {
 public:
     explicit SyncAsyncQueueAdapter(BlockDevice* dev) : dev_(dev) {}
-    void pread(uint64_t offset, void* buf, size_t len, std::function<void(int err)> cb) override {
+    void pread(
+        uint64_t offset, void* buf, size_t len, std::function<void(int err)> cb
+    ) override {
         bool ok = dev_->pread_exact(offset, buf, len);
         cb(ok ? 0 : -EIO);
     }
-    void pwrite(uint64_t offset, const void* buf, size_t len, std::function<void(int err)> cb) override {
+    void pwrite(
+        uint64_t offset, const void* buf, size_t len,
+        std::function<void(int err)> cb
+    ) override {
         bool ok = dev_->pwrite_exact(offset, buf, len);
         cb(ok ? 0 : -EIO);
     }
@@ -168,7 +197,7 @@ private:
 
 // Aligned buffer helper for O_DIRECT
 struct AlignedBuffer {
-    void*  ptr  = nullptr;
+    void* ptr = nullptr;
     size_t size = 0;
 
     AlignedBuffer() = default;

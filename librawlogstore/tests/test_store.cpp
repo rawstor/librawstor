@@ -17,7 +17,8 @@ using namespace rawlog;
 
 namespace {
 
-std::vector<uint8_t> make_pattern(uint32_t au_size, uint16_t len_aus, uint64_t seed) {
+std::vector<uint8_t>
+make_pattern(uint32_t au_size, uint16_t len_aus, uint64_t seed) {
     std::vector<uint8_t> buf(static_cast<size_t>(len_aus) * au_size);
     uint64_t x = seed ^ 0x9E3779B97F4A7C15ULL;
     for (size_t i = 0; i < buf.size(); i += 8) {
@@ -33,9 +34,9 @@ std::vector<uint8_t> make_pattern(uint32_t au_size, uint16_t len_aus, uint64_t s
 void test_basic_rw_and_adaptive_map() {
     MemBlockDevice dev(32ULL << 20);
     StoreFormatConfig cfg;
-    cfg.au_size        = 4096;
-    cfg.seg_aus        = 256; // 1 MiB segments
-    cfg.total_bytes    = 32ULL << 20;
+    cfg.au_size = 4096;
+    cfg.seg_aus = 256; // 1 MiB segments
+    cfg.total_bytes = 32ULL << 20;
 
     auto store = Store::format(&dev, cfg);
     assert(store != nullptr);
@@ -53,7 +54,8 @@ void test_basic_rw_and_adaptive_map() {
     assert(store->read(1, 0, rbuf.data(), 64));
     assert(rbuf == seq_data);
 
-    // Random 4K overwrites in region 1 (LBAs 256..511) to trigger promotion to dense mode
+    // Random 4K overwrites in region 1 (LBAs 256..511) to trigger promotion to
+    // dense mode
     std::map<uint32_t, std::vector<uint8_t>> expected;
     for (uint32_t i = 0; i < 80; ++i) {
         uint32_t lba = 256 + i * 2;
@@ -90,9 +92,9 @@ void test_basic_rw_and_adaptive_map() {
 void test_snapshots_birth_death_and_delete() {
     MemBlockDevice dev(32ULL << 20);
     StoreFormatConfig cfg;
-    cfg.au_size        = 4096;
-    cfg.seg_aus        = 256;
-    cfg.total_bytes    = 32ULL << 20;
+    cfg.au_size = 4096;
+    cfg.seg_aus = 256;
+    cfg.total_bytes = 32ULL << 20;
 
     auto store = Store::format(&dev, cfg);
     assert(store->create_object(1, 512));
@@ -119,7 +121,8 @@ void test_snapshots_birth_death_and_delete() {
     assert(store->write(1, 1, v2_b.data(), 1));
     assert(store->flush());
 
-    auto check = [&](Store* st, uint64_t snap, uint32_t lba, const std::vector<uint8_t>& exp) {
+    auto check = [&](Store* st, uint64_t snap, uint32_t lba,
+                     const std::vector<uint8_t>& exp) {
         std::vector<uint8_t> got(4096);
         assert(st->read(1, lba, got.data(), 1, snap));
         assert(got == exp);
@@ -132,7 +135,8 @@ void test_snapshots_birth_death_and_delete() {
     check(store.get(), s0, 0, v0_a);
     check(store.get(), s0, 1, v0_b);
 
-    // Delete middle snapshot s1: v1_b must be freed, v0_a must stay alive for s0!
+    // Delete middle snapshot s1: v1_b must be freed, v0_a must stay alive for
+    // s0!
     auto live_before = store->stats().live_aus;
     assert(store->delete_snapshot(1, s1));
     assert(store->flush());
@@ -167,14 +171,14 @@ void test_snapshots_birth_death_and_delete() {
 void test_prepare_commit_abort_ec_semantics() {
     MemBlockDevice dev(32ULL << 20);
     StoreFormatConfig cfg;
-    cfg.au_size        = 4096;
-    cfg.seg_aus        = 256;
-    cfg.total_bytes    = 32ULL << 20;
+    cfg.au_size = 4096;
+    cfg.seg_aus = 256;
+    cfg.total_bytes = 32ULL << 20;
 
     auto store = Store::format(&dev, cfg);
     assert(store->create_object(1, 256));
 
-    auto d_old  = make_pattern(4096, 1, 10);
+    auto d_old = make_pattern(4096, 1, 10);
     auto d_new1 = make_pattern(4096, 1, 20);
     auto d_new2 = make_pattern(4096, 1, 30);
 
@@ -216,20 +220,23 @@ void test_prepare_commit_abort_ec_semantics() {
 }
 
 void test_threaded_logging_no_gc_endurance() {
-    // Small 8 MiB device (data area ~6 MiB = 1536 AUs) with 4 MiB object overwritten 10x!
-    // Must live cleanly without GC via Append -> Threaded Logging + Quarantine + Meta Compaction!
+    // Small 8 MiB device (data area ~6 MiB = 1536 AUs) with 4 MiB object
+    // overwritten 10x! Must live cleanly without GC via Append -> Threaded
+    // Logging + Quarantine + Meta Compaction!
     MemBlockDevice dev(8ULL << 20);
     StoreFormatConfig cfg;
-    cfg.au_size        = 4096;
-    cfg.seg_aus        = 128; // 512 KiB segments
-    cfg.total_bytes    = 8ULL << 20;
+    cfg.au_size = 4096;
+    cfg.seg_aus = 128; // 512 KiB segments
+    cfg.total_bytes = 8ULL << 20;
 
     auto store = Store::format(&dev, cfg);
     assert(store != nullptr);
     const uint32_t obj_aus = 1024; // 4 MiB (~67% of data capacity)
     assert(store->create_object(1, obj_aus));
 
-    std::vector<std::vector<uint8_t>> model(obj_aus, std::vector<uint8_t>(4096, 0));
+    std::vector<std::vector<uint8_t>> model(
+        obj_aus, std::vector<uint8_t>(4096, 0)
+    );
     std::mt19937_64 rng(12345);
 
     // Prefill all 1024 AUs
@@ -240,7 +247,8 @@ void test_threaded_logging_no_gc_endurance() {
     }
     assert(store->flush());
 
-    // 10,000 random 4K overwrites (40 MiB written on 6 MiB data area -> >6x turnover!)
+    // 10,000 random 4K overwrites (40 MiB written on 6 MiB data area -> >6x
+    // turnover!)
     for (int step = 0; step < 10000; ++step) {
         uint32_t lba = static_cast<uint32_t>(rng() % obj_aus);
         auto blk = make_pattern(4096, 1, 100000 + step);
@@ -275,14 +283,15 @@ void test_threaded_logging_no_gc_endurance() {
 }
 
 void test_crash_reorder_torn_write_fuzzer() {
-    // Simulates sudden power loss with arbitrary write reordering and torn 4 KiB sectors
-    // across writes, flushes, snapshots, prepare/commit/abort, threaded logging, and compaction!
+    // Simulates sudden power loss with arbitrary write reordering and torn 4
+    // KiB sectors across writes, flushes, snapshots, prepare/commit/abort,
+    // threaded logging, and compaction!
     StoreFormatConfig cfg;
-    cfg.au_size        = 4096;
-    cfg.seg_aus        = 128;
-    cfg.total_bytes    = 12ULL << 20;
+    cfg.au_size = 4096;
+    cfg.seg_aus = 128;
+    cfg.total_bytes = 12ULL << 20;
 
-    auto dev   = std::make_unique<FaultInjectDevice>(cfg.total_bytes);
+    auto dev = std::make_unique<FaultInjectDevice>(cfg.total_bytes);
     auto store = Store::format(dev.get(), cfg);
     assert(store != nullptr);
 
@@ -290,11 +299,13 @@ void test_crash_reorder_torn_write_fuzzer() {
     assert(store->create_object(1, obj_aus));
     assert(store->flush());
 
-    // Reference model of last FLUSHED (durable) state and current (unflushed) state
+    // Reference model of last FLUSHED (durable) state and current (unflushed)
+    // state
     struct Model {
         std::vector<std::vector<uint8_t>> live;
         std::map<uint64_t, std::vector<std::vector<uint8_t>>> snaps;
-        std::map<uint64_t, std::pair<uint32_t, std::vector<uint8_t>>> pending_tx;
+        std::map<uint64_t, std::pair<uint32_t, std::vector<uint8_t>>>
+            pending_tx;
     };
 
     Model durable_model;
@@ -311,10 +322,14 @@ void test_crash_reorder_torn_write_fuzzer() {
             // Random 1..4 AU write (unflushed)
             uint16_t len = static_cast<uint16_t>(1 + (rng() % 4));
             uint32_t lba = static_cast<uint32_t>(rng() % (obj_aus - len + 1));
-            auto data = make_pattern(4096, len, static_cast<uint64_t>(iter) * 1000 + lba);
+            auto data = make_pattern(
+                4096, len, static_cast<uint64_t>(iter) * 1000 + lba
+            );
             assert(store->write(1, lba, data.data(), len));
             for (uint16_t k = 0; k < len; ++k) {
-                live_model.live[lba + k].assign(data.begin() + k * 4096, data.begin() + (k + 1) * 4096);
+                live_model.live[lba + k].assign(
+                    data.begin() + k * 4096, data.begin() + (k + 1) * 4096
+                );
             }
         } else if (action < 70) {
             // Prepare TX (single AU)
@@ -349,7 +364,10 @@ void test_crash_reorder_torn_write_fuzzer() {
             uint32_t lba = static_cast<uint32_t>(rng() % (obj_aus - len + 1));
             assert(store->discard(1, lba, len));
             for (uint16_t k = 0; k < len; ++k) {
-                std::fill(live_model.live[lba + k].begin(), live_model.live[lba + k].end(), 0);
+                std::fill(
+                    live_model.live[lba + k].begin(),
+                    live_model.live[lba + k].end(), 0
+                );
             }
         } else {
             // Flush!
@@ -357,9 +375,11 @@ void test_crash_reorder_torn_write_fuzzer() {
             durable_model = live_model;
         }
 
-        // Every 8 iterations, simulate sudden power loss with arbitrary reorder/torn writes!
+        // Every 8 iterations, simulate sudden power loss with arbitrary
+        // reorder/torn writes!
         if ((iter % 8) == 7) {
-            // Test 1: clean power loss (no unflushed writes survived) -> MUST match durable_model exactly!
+            // Test 1: clean power loss (no unflushed writes survived) -> MUST
+            // match durable_model exactly!
             {
                 auto crashed_dev = dev->simulate_clean_power_loss();
                 auto rec = Store::open(crashed_dev.get());
@@ -377,13 +397,15 @@ void test_crash_reorder_torn_write_fuzzer() {
                     }
                 }
             }
-            // Test 2: dirty power loss (random subset/reorder/torn 4K writes) ->
-            // Must recover cleanly, never corrupt durable blocks, and every block must be valid!
+            // Test 2: dirty power loss (random subset/reorder/torn 4K writes)
+            // -> Must recover cleanly, never corrupt durable blocks, and every
+            // block must be valid!
             {
                 auto crashed_dev = dev->simulate_power_loss(rng);
                 auto rec = Store::open(crashed_dev.get());
                 assert(rec != nullptr);
-                // Any snapshot that existed in BOTH durable and live must match bit-for-bit!
+                // Any snapshot that existed in BOTH durable and live must match
+                // bit-for-bit!
                 for (const auto& [sg, snap_data] : durable_model.snaps) {
                     if (live_model.snaps.contains(sg)) {
                         for (uint32_t lba = 0; lba < obj_aus; ++lba) {
@@ -393,7 +415,8 @@ void test_crash_reorder_torn_write_fuzzer() {
                         }
                     }
                 }
-                // Any LBA not touched since last flush MUST still equal durable_model!
+                // Any LBA not touched since last flush MUST still equal
+                // durable_model!
                 for (uint32_t lba = 0; lba < obj_aus; ++lba) {
                     if (live_model.live[lba] == durable_model.live[lba]) {
                         std::vector<uint8_t> got(4096);
@@ -401,7 +424,8 @@ void test_crash_reorder_torn_write_fuzzer() {
                         assert(got == durable_model.live[lba]);
                     }
                 }
-                // Must be able to continue writing & flushing on the recovered store!
+                // Must be able to continue writing & flushing on the recovered
+                // store!
                 auto extra = make_pattern(4096, 1, 777777 + iter);
                 assert(rec->write(1, 0, extra.data(), 1));
                 assert(rec->flush());
@@ -413,7 +437,8 @@ void test_crash_reorder_torn_write_fuzzer() {
         }
     }
 
-    std::cout << "[PASS] test_crash_reorder_torn_write_fuzzer (" << crash_checks << " power-loss simulations)\n";
+    std::cout << "[PASS] test_crash_reorder_torn_write_fuzzer (" << crash_checks
+              << " power-loss simulations)\n";
 }
 
 void test_concurrent_readers_and_writers_iouring() {
@@ -422,9 +447,9 @@ void test_concurrent_readers_and_writers_iouring() {
 
     {
         StoreFormatConfig cfg;
-        cfg.au_size        = 4096;
-        cfg.seg_aus        = 128;
-        cfg.total_bytes    = 16ULL << 20;
+        cfg.au_size = 4096;
+        cfg.seg_aus = 128;
+        cfg.total_bytes = 16ULL << 20;
 
         IoUringDevice dev(path, cfg.total_bytes, /*direct_io=*/true, 128);
         auto store = Store::format(&dev, cfg);
@@ -438,7 +463,7 @@ void test_concurrent_readers_and_writers_iouring() {
             AlignedBuffer blk(4096, 4096);
             auto* u = reinterpret_cast<uint32_t*>(blk.ptr);
             for (size_t i = 0; i < 1024; i += 2) {
-                u[i]     = lba;
+                u[i] = lba;
                 u[i + 1] = 1;
             }
             assert(store->write(1, lba, blk.ptr, 1));
@@ -448,7 +473,8 @@ void test_concurrent_readers_and_writers_iouring() {
         std::atomic<bool> stop{false};
         std::atomic<uint64_t> reads_done{0};
 
-        // 4 concurrent reader threads doing read_batch(16) and checking NO torn/corrupt blocks!
+        // 4 concurrent reader threads doing read_batch(16) and checking NO
+        // torn/corrupt blocks!
         std::vector<std::thread> readers;
         for (int t = 0; t < 4; ++t) {
             readers.emplace_back([&, t]() {
@@ -458,13 +484,17 @@ void test_concurrent_readers_and_writers_iouring() {
                 while (!stop.load(std::memory_order_relaxed)) {
                     for (int k = 0; k < 16; ++k) {
                         uint32_t lba = static_cast<uint32_t>(rng() % obj_aus);
-                        ops[k] = {1, lba, batch_buf.bytes() + k * 4096, 1, kGenInfinity};
+                        ops[k] = {
+                            1, lba, batch_buf.bytes() + k * 4096, 1,
+                            kGenInfinity
+                        };
                     }
                     assert(store->read_batch(ops));
                     for (int k = 0; k < 16; ++k) {
-                        const auto* u = reinterpret_cast<const uint32_t*>(ops[k].buf);
+                        const auto* u =
+                            reinterpret_cast<const uint32_t*>(ops[k].buf);
                         uint32_t expected_lba = ops[k].lba_au;
-                        uint32_t tag          = u[1];
+                        uint32_t tag = u[1];
                         assert(tag >= 1);
                         for (size_t i = 0; i < 1024; i += 2) {
                             assert(u[i] == expected_lba);
@@ -476,25 +506,29 @@ void test_concurrent_readers_and_writers_iouring() {
             });
         }
 
-        // Writer thread overwriting 4000 random blocks with flushes (triggering Threaded mode + quarantine drain)
+        // Writer thread overwriting 4000 random blocks with flushes (triggering
+        // Threaded mode + quarantine drain)
         std::mt19937_64 wrng(777);
         AlignedBuffer wblk(4096, 4096);
         for (uint32_t step = 2; step <= 4001; ++step) {
             uint32_t lba = static_cast<uint32_t>(wrng() % obj_aus);
             auto* u = reinterpret_cast<uint32_t*>(wblk.ptr);
             for (size_t i = 0; i < 1024; i += 2) {
-                u[i]     = lba;
+                u[i] = lba;
                 u[i + 1] = step;
             }
             assert(store->write(1, lba, wblk.ptr, 1));
-            if ((step % 32) == 0) assert(store->flush());
+            if ((step % 32) == 0)
+                assert(store->flush());
         }
         assert(store->flush());
 
         stop.store(true, std::memory_order_relaxed);
-        for (auto& th : readers) th.join();
+        for (auto& th : readers)
+            th.join();
         assert(reads_done.load() > 0);
-        std::cout << "[PASS] test_concurrent_readers_and_writers_iouring (reads_verified="
+        std::cout << "[PASS] test_concurrent_readers_and_writers_iouring "
+                     "(reads_verified="
                   << reads_done.load() << ")\n";
     }
     ::unlink(path.c_str());
@@ -503,11 +537,12 @@ void test_concurrent_readers_and_writers_iouring() {
 void test_dynamic_meta_segments_and_dense_compaction() {
     // Small 256 KiB segments (seg_aus = 64) on a 16 MiB device:
     // Forces dynamic META segment allocation, incremental rolling compaction,
-    // CompactDenseRegion emission, and returning freed META segments to FREE pool!
+    // CompactDenseRegion emission, and returning freed META segments to FREE
+    // pool!
     MemBlockDevice dev(16ULL << 20);
     StoreFormatConfig cfg;
-    cfg.au_size     = 4096;
-    cfg.seg_aus     = 64; // 256 KiB segments
+    cfg.au_size = 4096;
+    cfg.seg_aus = 64; // 256 KiB segments
     cfg.total_bytes = 16ULL << 20;
 
     auto store = Store::format(&dev, cfg);
@@ -516,10 +551,13 @@ void test_dynamic_meta_segments_and_dense_compaction() {
     const uint32_t obj_aus = 512; // 2 MiB (2 regions of 256 AUs)
     assert(store->create_object(1, obj_aus));
 
-    std::vector<std::vector<uint8_t>> model(obj_aus, std::vector<uint8_t>(4096, 0));
+    std::vector<std::vector<uint8_t>> model(
+        obj_aus, std::vector<uint8_t>(4096, 0)
+    );
     std::mt19937_64 rng(20261209ULL);
 
-    // Promote both regions to dense and generate enough meta batches to span many 256 KiB META segments
+    // Promote both regions to dense and generate enough meta batches to span
+    // many 256 KiB META segments
     uint64_t snap0 = 0;
     std::vector<std::vector<uint8_t>> snap0_model;
 
@@ -533,7 +571,8 @@ void test_dynamic_meta_segments_and_dense_compaction() {
             assert(store->create_snapshot(1, snap0));
             snap0_model = model;
         }
-        // Flush frequently (every 16 ops) to create lots of 4 KiB meta batches and span many META segments
+        // Flush frequently (every 16 ops) to create lots of 4 KiB meta batches
+        // and span many META segments
         if ((step % 16) == 15) {
             assert(store->flush());
         }
@@ -548,7 +587,8 @@ void test_dynamic_meta_segments_and_dense_compaction() {
     assert(st.meta_compactions > 0);
     assert(st.dense_compactions > 0);
 
-    // Reopen via streaming segment-by-segment replay and verify live + snapshot bit-for-bit!
+    // Reopen via streaming segment-by-segment replay and verify live + snapshot
+    // bit-for-bit!
     store.reset();
     auto reopened = Store::open(&dev);
     assert(reopened != nullptr);
@@ -582,8 +622,8 @@ void test_dynamic_meta_segments_and_dense_compaction() {
 void test_discard_trim_and_snapshot_preservation() {
     MemBlockDevice dev(16ULL << 20);
     StoreFormatConfig cfg;
-    cfg.au_size     = 4096;
-    cfg.seg_aus     = 128;
+    cfg.au_size = 4096;
+    cfg.seg_aus = 128;
     cfg.total_bytes = 16ULL << 20;
 
     auto store = Store::format(&dev, cfg);
@@ -611,7 +651,8 @@ void test_discard_trim_and_snapshot_preservation() {
     assert(store->stats().dense_regions == 0);
     assert(store->stats().history_entries == 80);
 
-    // Live must read all zeros, while snapshot s0 must STILL read all original data!
+    // Live must read all zeros, while snapshot s0 must STILL read all original
+    // data!
     std::vector<uint8_t> zeros(4096, 0);
     for (const auto& [lba, exp] : orig) {
         std::vector<uint8_t> got_live(4096), got_snap(4096);
@@ -646,8 +687,8 @@ void test_discard_trim_and_snapshot_preservation() {
 void test_obj_meta_and_compaction() {
     MemBlockDevice dev(16ULL << 20);
     StoreFormatConfig cfg;
-    cfg.au_size     = 4096;
-    cfg.seg_aus     = 64; // 256 KiB segments
+    cfg.au_size = 4096;
+    cfg.seg_aus = 64; // 256 KiB segments
     cfg.total_bytes = 16ULL << 20;
 
     auto store = Store::format(&dev, cfg);
@@ -655,19 +696,25 @@ void test_obj_meta_and_compaction() {
 
     const std::string meta_v1 = "state=IN_SYNC;ballot=10;ec=5+2;owner=ost-1";
     const std::string meta_v2 = "state=DIRTY;ballot=11;ec=5+2;owner=ost-2";
-    assert(store->set_object_meta(1, meta_v1.data(), static_cast<uint32_t>(meta_v1.size())));
+    assert(store->set_object_meta(
+        1, meta_v1.data(), static_cast<uint32_t>(meta_v1.size())
+    ));
     assert(store->flush());
 
     std::vector<uint8_t> got;
     assert(store->get_object_meta(1, got));
     assert(std::string(got.begin(), got.end()) == meta_v1);
 
-    // Update meta, force compaction across segments, reopen and verify latest blob!
-    assert(store->set_object_meta(1, meta_v2.data(), static_cast<uint32_t>(meta_v2.size())));
+    // Update meta, force compaction across segments, reopen and verify latest
+    // blob!
+    assert(store->set_object_meta(
+        1, meta_v2.data(), static_cast<uint32_t>(meta_v2.size())
+    ));
     for (int i = 0; i < 200; ++i) {
         auto blk = make_pattern(4096, 1, 80000 + i);
         assert(store->write(1, i % 64, blk.data(), 1));
-        if ((i % 16) == 15) assert(store->flush());
+        if ((i % 16) == 15)
+            assert(store->flush());
     }
     assert(store->flush());
     assert(store->compact_meta_log());
@@ -684,8 +731,8 @@ void test_ec_swap_write_and_xor_apply() {
     // Simulates 2+1 EC stripe (obj 1 = D0, obj 2 = D1, obj 3 = P)
     MemBlockDevice dev(16ULL << 20);
     StoreFormatConfig cfg;
-    cfg.au_size     = 4096;
-    cfg.seg_aus     = 128;
+    cfg.au_size = 4096;
+    cfg.seg_aus = 128;
     cfg.total_bytes = 16ULL << 20;
 
     auto store = Store::format(&dev, cfg);
@@ -696,14 +743,16 @@ void test_ec_swap_write_and_xor_apply() {
     auto d0_old = make_pattern(4096, 1, 101);
     auto d1_old = make_pattern(4096, 1, 102);
     std::vector<uint8_t> p_old(4096);
-    for (size_t i = 0; i < 4096; ++i) p_old[i] = d0_old[i] ^ d1_old[i];
+    for (size_t i = 0; i < 4096; ++i)
+        p_old[i] = d0_old[i] ^ d1_old[i];
 
     assert(store->write(1, 0, d0_old.data(), 1));
     assert(store->write(2, 0, d1_old.data(), 1));
     assert(store->write(3, 0, p_old.data(), 1));
     assert(store->flush());
 
-    // Update D0 -> d0_new via swap_write + xor_apply (2-phase, write-hole-free!)
+    // Update D0 -> d0_new via swap_write + xor_apply (2-phase,
+    // write-hole-free!)
     auto d0_new = make_pattern(4096, 1, 201);
     std::vector<uint8_t> delta(4096, 0);
     assert(store->swap_write(100, 1, 0, d0_new.data(), 1, delta.data()));
@@ -738,8 +787,8 @@ void test_async_read_iouring_event_loop() {
 
     {
         StoreFormatConfig cfg;
-        cfg.au_size     = 4096;
-        cfg.seg_aus     = 128;
+        cfg.au_size = 4096;
+        cfg.seg_aus = 128;
         cfg.total_bytes = 16ULL << 20;
 
         IoUringDevice dev(path, cfg.total_bytes, /*direct_io=*/true, 128);
@@ -753,21 +802,28 @@ void test_async_read_iouring_event_loop() {
         }
         assert(store->flush());
 
-        // Caller-owned non-blocking io_uring queue (mirrors rawstor-ost rawio::Queue)
+        // Caller-owned non-blocking io_uring queue (mirrors rawstor-ost
+        // rawio::Queue)
         IoUringAsyncQueue q(dev.fd(), 128);
         AlignedBuffer out_buf(64 * 4096, 4096);
         int completed = 0;
         for (uint32_t i = 0; i < 64; ++i) {
-            store->read_async(&q, 1, i, out_buf.bytes() + i * 4096, 1, [&](bool ok) {
-                assert(ok);
-                completed++;
-            });
+            store->read_async(
+                &q, 1, i, out_buf.bytes() + i * 4096, 1, [&](bool ok) {
+                    assert(ok);
+                    completed++;
+                }
+            );
         }
         while (completed < 64) {
             q.submit_and_poll(1);
         }
         for (uint32_t i = 0; i < 64; ++i) {
-            assert(std::memcmp(out_buf.bytes() + i * 4096, expected[i].data(), 4096) == 0);
+            assert(
+                std::memcmp(
+                    out_buf.bytes() + i * 4096, expected[i].data(), 4096
+                ) == 0
+            );
         }
     }
     ::unlink(path.c_str());
@@ -778,15 +834,16 @@ void test_sub_au_hdd_64k_coalescing() {
     // Cold HDD mode: au_size = 64 KiB, seg_aus = 64 (4 MiB segments)
     MemBlockDevice dev(32ULL << 20);
     StoreFormatConfig cfg;
-    cfg.au_size     = 65536; // 64 KiB AU!
-    cfg.seg_aus     = 64;    // 4 MiB segments
+    cfg.au_size = 65536; // 64 KiB AU!
+    cfg.seg_aus = 64;    // 4 MiB segments
     cfg.total_bytes = 32ULL << 20;
 
     auto store = Store::format(&dev, cfg);
     assert(store != nullptr);
     assert(store->create_object(1, 32)); // 2 MiB object (32 x 64 KiB AUs)
 
-    // 1. Write 16 sequential 4 KiB blocks into AU 0 -> coalesces to full 64 KiB with ZERO RMW!
+    // 1. Write 16 sequential 4 KiB blocks into AU 0 -> coalesces to full 64 KiB
+    // with ZERO RMW!
     std::vector<uint8_t> au0_exp(65536);
     for (uint32_t s = 0; s < 16; ++s) {
         auto blk = make_pattern(4096, 1, 3000 + s);
@@ -794,14 +851,16 @@ void test_sub_au_hdd_64k_coalescing() {
         assert(store->write_bytes(1, s * 4096ULL, blk.data(), 4096));
     }
 
-    // 2. Write only two 4 KiB slices (slices 2 and 7) into AU 1 -> partial AU (deferred RMW on flush)
+    // 2. Write only two 4 KiB slices (slices 2 and 7) into AU 1 -> partial AU
+    // (deferred RMW on flush)
     auto s2 = make_pattern(4096, 1, 4002);
     auto s7 = make_pattern(4096, 1, 4007);
     assert(store->write_bytes(1, 65536ULL + 2 * 4096ULL, s2.data(), 4096));
     assert(store->write_bytes(1, 65536ULL + 7 * 4096ULL, s7.data(), 4096));
 
     // Verify reads BEFORE flush (served from sub-AU overlay)
-    std::vector<uint8_t> got_au0(65536), got_s2(4096), got_s7(4096), got_s0(4096), zeros(4096, 0);
+    std::vector<uint8_t> got_au0(65536), got_s2(4096), got_s7(4096),
+        got_s0(4096), zeros(4096, 0);
     assert(store->read_bytes(1, 0, got_au0.data(), 65536));
     assert(got_au0 == au0_exp);
     assert(store->read_bytes(1, 65536ULL + 2 * 4096ULL, got_s2.data(), 4096));
@@ -811,7 +870,8 @@ void test_sub_au_hdd_64k_coalescing() {
     assert(store->read_bytes(1, 65536ULL, got_s0.data(), 4096));
     assert(got_s0 == zeros);
 
-    // Flush + reopen -> verify persistence of both coalesced AU 0 and partial-RMW AU 1!
+    // Flush + reopen -> verify persistence of both coalesced AU 0 and
+    // partial-RMW AU 1!
     assert(store->flush());
     store.reset();
     auto rec = Store::open(&dev);
@@ -824,7 +884,8 @@ void test_sub_au_hdd_64k_coalescing() {
     assert(rec->read_bytes(1, 65536ULL + 7 * 4096ULL, got_s7.data(), 4096));
     assert(got_s7 == s7);
 
-    // Overwrite slice 2 again (RMW against existing on-disk AU 1, preserving slice 7!)
+    // Overwrite slice 2 again (RMW against existing on-disk AU 1, preserving
+    // slice 7!)
     auto s2_v2 = make_pattern(4096, 1, 4999);
     assert(rec->write_bytes(1, 65536ULL + 2 * 4096ULL, s2_v2.data(), 4096));
     assert(rec->flush());
@@ -839,8 +900,8 @@ void test_sub_au_hdd_64k_coalescing() {
 void test_hot_block_lockfree_coalescing() {
     MemBlockDevice dev(16ULL << 20);
     StoreFormatConfig cfg;
-    cfg.au_size     = 4096;
-    cfg.seg_aus     = 128;
+    cfg.au_size = 4096;
+    cfg.seg_aus = 128;
     cfg.total_bytes = 16ULL << 20;
 
     auto store = Store::format(&dev, cfg);
@@ -872,8 +933,8 @@ void test_hot_block_lockfree_coalescing() {
 void test_mid_log_corruption_detection() {
     MemBlockDevice dev(16ULL << 20);
     StoreFormatConfig cfg;
-    cfg.au_size     = 4096;
-    cfg.seg_aus     = 128;
+    cfg.au_size = 4096;
+    cfg.seg_aus = 128;
     cfg.total_bytes = 16ULL << 20;
 
     auto store = Store::format(&dev, cfg);
@@ -888,19 +949,22 @@ void test_mid_log_corruption_detection() {
     assert(store->flush()); // batch LSN 3 at meta_seg 0, offset 8192
     store.reset();
 
-    // Corrupt 1 byte inside batch LSN 2 payload (offset = data_offset(8192) + 4096 + 60)
+    // Corrupt 1 byte inside batch LSN 2 payload (offset = data_offset(8192) +
+    // 4096 + 60)
     uint64_t lsn2_byte_off = 8192 + 4096 + 60;
     uint8_t orig_byte = 0;
     assert(dev.pread_exact(lsn2_byte_off, &orig_byte, 1));
     uint8_t bad_byte = orig_byte ^ 0xFF;
     assert(dev.pwrite_exact(lsn2_byte_off, &bad_byte, 1));
 
-    // Mid-log payload corruption MUST fail Store::open() instead of silently truncating!
+    // Mid-log payload corruption MUST fail Store::open() instead of silently
+    // truncating!
     OpenStatus st = OpenStatus::Ok;
     auto failed_open = Store::open(&dev, &st);
     assert(failed_open == nullptr && st == OpenStatus::Corrupt);
 
-    // Restore payload byte, then corrupt batch LSN 2 header magic (offset 0 of LSN 2)!
+    // Restore payload byte, then corrupt batch LSN 2 header magic (offset 0 of
+    // LSN 2)!
     assert(dev.pwrite_exact(lsn2_byte_off, &orig_byte, 1));
     uint64_t lsn2_hdr_off = 8192 + 4096;
     uint8_t orig_magic_byte = 0;
@@ -908,7 +972,8 @@ void test_mid_log_corruption_detection() {
     uint8_t bad_magic_byte = orig_magic_byte ^ 0xFF;
     assert(dev.pwrite_exact(lsn2_hdr_off, &bad_magic_byte, 1));
 
-    // Mid-log header corruption MUST also fail Store::open() instead of silently truncating!
+    // Mid-log header corruption MUST also fail Store::open() instead of
+    // silently truncating!
     st = OpenStatus::Ok;
     auto failed_hdr_open = Store::open(&dev, &st);
     assert(failed_hdr_open == nullptr && st == OpenStatus::Corrupt);
@@ -930,8 +995,8 @@ void test_rawio_queue_adapter_integration() {
 
     {
         StoreFormatConfig cfg;
-        cfg.au_size     = 4096;
-        cfg.seg_aus     = 128;
+        cfg.au_size = 4096;
+        cfg.seg_aus = 128;
         cfg.total_bytes = 16ULL << 20;
 
         IoUringDevice dev(path, cfg.total_bytes, /*direct_io=*/true, 128);
@@ -951,24 +1016,37 @@ void test_rawio_queue_adapter_integration() {
         AlignedBuffer out_buf(32 * 4096, 4096);
         int completed = 0;
         for (uint32_t i = 0; i < 32; ++i) {
-            store->read_async(&adapter, 1, i, out_buf.bytes() + i * 4096, 1, [&](bool ok) {
-                assert(ok);
-                completed++;
-            });
+            store->read_async(
+                &adapter, 1, i, out_buf.bytes() + i * 4096, 1, [&](bool ok) {
+                    assert(ok);
+                    completed++;
+                }
+            );
         }
         while (completed < 32) {
             rq->wait();
         }
         for (uint32_t i = 0; i < 32; ++i) {
-            assert(std::memcmp(out_buf.bytes() + i * 4096, expected[i].data(), 4096) == 0);
+            assert(
+                std::memcmp(
+                    out_buf.bytes() + i * 4096, expected[i].data(), 4096
+                ) == 0
+            );
         }
 
-        // Also verify non-blocking flush_async() with group-commit piggybacking on rawio::Queue!
+        // Also verify non-blocking flush_async() with group-commit piggybacking
+        // on rawio::Queue!
         auto b_new = make_pattern(4096, 1, 99999);
         assert(store->write(1, 0, b_new.data(), 1));
         int flushes_done = 0;
-        store->flush_async(&adapter, [&](bool ok) { assert(ok); flushes_done++; });
-        store->flush_async(&adapter, [&](bool ok) { assert(ok); flushes_done++; });
+        store->flush_async(&adapter, [&](bool ok) {
+            assert(ok);
+            flushes_done++;
+        });
+        store->flush_async(&adapter, [&](bool ok) {
+            assert(ok);
+            flushes_done++;
+        });
         while (flushes_done < 2) {
             rq->wait();
         }
@@ -988,8 +1066,9 @@ void test_async_flush_compaction_and_mixed_sync() {
 
     {
         StoreFormatConfig cfg;
-        cfg.au_size     = 4096;
-        cfg.seg_aus     = 64; // 256 KiB segments -> triggers async rolling compaction
+        cfg.au_size = 4096;
+        cfg.seg_aus =
+            64; // 256 KiB segments -> triggers async rolling compaction
         cfg.total_bytes = 8ULL << 20;
 
         IoUringDevice dev(path, cfg.total_bytes, /*direct_io=*/true, 128);
@@ -1000,7 +1079,8 @@ void test_async_flush_compaction_and_mixed_sync() {
         auto rq = rawio::Queue::create(128);
         RawioQueueAdapter adapter(rq.get(), dev.fd());
 
-        // Spawn a thread that periodically calls sync flush() concurrently with flush_async()
+        // Spawn a thread that periodically calls sync flush() concurrently with
+        // flush_async()
         std::atomic<bool> stop_sync{false};
         std::thread sync_th([&] {
             while (!stop_sync.load(std::memory_order_relaxed)) {
@@ -1010,8 +1090,9 @@ void test_async_flush_compaction_and_mixed_sync() {
         });
 
         std::vector<uint8_t> last_blk;
-        // Each flush writes at least 1 4 KiB meta batch; 256 KiB seg holds ~63 batches ->
-        // 220 async flushes cross > 3 META segments and trigger compact_oldest_meta_seg_async!
+        // Each flush writes at least 1 4 KiB meta batch; 256 KiB seg holds ~63
+        // batches -> 220 async flushes cross > 3 META segments and trigger
+        // compact_oldest_meta_seg_async!
         for (int iter = 0; iter < 220; ++iter) {
             last_blk = make_pattern(4096, 1, 88000 + iter);
             assert(store->write(1, iter % 16, last_blk.data(), 1));
@@ -1047,7 +1128,8 @@ public:
     explicit FailInjectMemDevice(uint64_t size_bytes) : inner_(size_bytes) {}
     uint64_t size() const override { return inner_.size(); }
     bool pread_exact(uint64_t offset, void* buf, size_t len) override {
-        if (fail_reads) return false;
+        if (fail_reads)
+            return false;
         return inner_.pread_exact(offset, buf, len);
     }
     bool pwrite_exact(uint64_t offset, const void* buf, size_t len) override {
@@ -1072,37 +1154,46 @@ public:
         return inner_.flush();
     }
 
-    bool fail_reads       = false;
+    bool fail_reads = false;
     bool fail_next_pwrite = false;
     bool fail_next_submit = false;
-    bool fail_next_flush  = false;
+    bool fail_next_flush = false;
 
 private:
     MemBlockDevice inner_;
 };
 
-// Helper: deferred in-memory AsyncIoQueue that allows injecting concurrent writes
-// between pwrite submission and fsync completion.
+// Helper: deferred in-memory AsyncIoQueue that allows injecting concurrent
+// writes between pwrite submission and fsync completion.
 class DeferredMemAsyncQueue final : public AsyncIoQueue {
 public:
     explicit DeferredMemAsyncQueue(BlockDevice* dev) : dev_(dev) {}
 
-    void pread(uint64_t offset, void* buf, size_t len, std::function<void(int err)> cb) override {
-        pending_.push_back([this, offset, buf, len, cb = std::move(cb)]() mutable {
+    void pread(
+        uint64_t offset, void* buf, size_t len, std::function<void(int err)> cb
+    ) override {
+        pending_.push_back([this, offset, buf, len,
+                            cb = std::move(cb)]() mutable {
             bool ok = dev_->pread_exact(offset, buf, len);
-            if (cb) cb(ok ? 0 : -EIO);
+            if (cb)
+                cb(ok ? 0 : -EIO);
         });
     }
 
-    void pwrite(uint64_t offset, const void* buf, size_t len, std::function<void(int err)> cb) override {
+    void pwrite(
+        uint64_t offset, const void* buf, size_t len,
+        std::function<void(int err)> cb
+    ) override {
         if (on_first_pwrite) {
             auto hook = std::move(on_first_pwrite);
             on_first_pwrite = nullptr;
             hook();
         }
-        pending_.push_back([this, offset, buf, len, cb = std::move(cb)]() mutable {
+        pending_.push_back([this, offset, buf, len,
+                            cb = std::move(cb)]() mutable {
             bool ok = dev_->pwrite_exact(offset, buf, len);
-            if (cb) cb(ok ? 0 : -EIO);
+            if (cb)
+                cb(ok ? 0 : -EIO);
         });
     }
 
@@ -1114,7 +1205,8 @@ public:
                 hook();
             }
             bool ok = dev_->flush();
-            if (cb) cb(ok ? 0 : -EIO);
+            if (cb)
+                cb(ok ? 0 : -EIO);
         });
     }
 
@@ -1135,15 +1227,15 @@ public:
     std::function<void()> on_next_fsync;
 
 private:
-    BlockDevice*                       dev_;
+    BlockDevice* dev_;
     std::vector<std::function<void()>> pending_;
 };
 
 void test_staged_seq_not_stolen_across_buffers() {
     MemBlockDevice dev(16ULL << 20);
     StoreFormatConfig cfg;
-    cfg.au_size     = 4096;
-    cfg.seg_aus     = 128;
+    cfg.au_size = 4096;
+    cfg.seg_aus = 128;
     cfg.total_bytes = 16ULL << 20;
 
     auto store = Store::format(&dev, cfg);
@@ -1158,9 +1250,7 @@ void test_staged_seq_not_stolen_across_buffers() {
     DeferredMemAsyncQueue aq(&dev);
     // While flush_async wave 1 is submitting pwrite for the OLD staging buffer,
     // write b2 into the NEW staging buffer!
-    aq.on_first_pwrite = [&]() {
-        assert(store->write(1, 1, b2.data(), 1));
-    };
+    aq.on_first_pwrite = [&]() { assert(store->write(1, 1, b2.data(), 1)); };
 
     bool wave1_done = false;
     store->flush_async(&aq, [&](bool ok) {
@@ -1186,8 +1276,8 @@ void test_staged_seq_not_stolen_across_buffers() {
 void test_compaction_preserves_durable_overwritten_in_ram() {
     MemBlockDevice dev(8ULL << 20);
     StoreFormatConfig cfg;
-    cfg.au_size     = 4096;
-    cfg.seg_aus     = 64; // 256 KiB segments -> ~63 meta batches per segment
+    cfg.au_size = 4096;
+    cfg.seg_aus = 64; // 256 KiB segments -> ~63 meta batches per segment
     cfg.total_bytes = 8ULL << 20;
 
     auto store = Store::format(&dev, cfg);
@@ -1208,7 +1298,8 @@ void test_compaction_preserves_durable_overwritten_in_ram() {
         assert(store->write(1, 1 + (i % 15), blk.data(), 1));
         DeferredMemAsyncQueue aq(&dev);
         // On every flush once we have >=2 meta segments, inject an UNFLUSHED
-        // overwrite LBA 0 -> v2 right before fsync completes if this flush rolled to 3 segs.
+        // overwrite LBA 0 -> v2 right before fsync completes if this flush
+        // rolled to 3 segs.
         bool injected = false;
         if (store->stats().meta_segments == 2) {
             aq.on_next_fsync = [&]() {
@@ -1226,7 +1317,8 @@ void test_compaction_preserves_durable_overwritten_in_ram() {
         aq.submit_and_poll(1);
         assert(done);
         if (injected) {
-            // Compaction MUST have been skipped (not dropped v1!) because v2 is unflushed in RAM!
+            // Compaction MUST have been skipped (not dropped v1!) because v2 is
+            // unflushed in RAM!
             assert(store->stats().meta_compactions == compactions_before);
             assert(store->stats().meta_segments >= 3);
             break;
@@ -1242,7 +1334,8 @@ void test_compaction_preserves_durable_overwritten_in_ram() {
     assert(reopened->read(1, 0, got.data(), 1));
     assert(got == v1);
 
-    std::cout << "[PASS] test_compaction_preserves_durable_overwritten_in_ram\n";
+    std::cout
+        << "[PASS] test_compaction_preserves_durable_overwritten_in_ram\n";
 }
 
 void test_same_worker_sync_flush_and_multi_adapter_no_deadlock() {
@@ -1251,8 +1344,8 @@ void test_same_worker_sync_flush_and_multi_adapter_no_deadlock() {
 
     {
         StoreFormatConfig cfg;
-        cfg.au_size     = 4096;
-        cfg.seg_aus     = 128;
+        cfg.au_size = 4096;
+        cfg.seg_aus = 128;
         cfg.total_bytes = 16ULL << 20;
 
         IoUringDevice dev(path, cfg.total_bytes, /*direct_io=*/true, 128);
@@ -1265,26 +1358,37 @@ void test_same_worker_sync_flush_and_multi_adapter_no_deadlock() {
         RawioQueueAdapter adapter1(rq.get(), dev.fd());
         RawioQueueAdapter adapter2(rq.get(), dev.fd());
 
-        // 1. Two distinct adapters wrapping the SAME rawio::Queue must share the flush lane
+        // 1. Two distinct adapters wrapping the SAME rawio::Queue must share
+        // the flush lane
         //    without deadlocking the worker thread.
         auto b1 = make_pattern(4096, 1, 1111);
         auto b2 = make_pattern(4096, 1, 2222);
         assert(store->write(1, 0, b1.data(), 1));
         int done = 0;
-        store->flush_async(&adapter1, [&](bool ok) { assert(ok); done++; });
+        store->flush_async(&adapter1, [&](bool ok) {
+            assert(ok);
+            done++;
+        });
         assert(store->write(1, 1, b2.data(), 1));
-        store->flush_async(&adapter2, [&](bool ok) { assert(ok); done++; });
+        store->flush_async(&adapter2, [&](bool ok) {
+            assert(ok);
+            done++;
+        });
         while (done < 2) {
             rq->wait();
         }
 
-        // 2. Sync store->flush() called on the SAME thread while flush_async is in-flight
+        // 2. Sync store->flush() called on the SAME thread while flush_async is
+        // in-flight
         //    must pump active_flush_q_ instead of deadlocking!
         auto b3 = make_pattern(4096, 1, 3333);
         auto b4 = make_pattern(4096, 1, 4444);
         assert(store->write(1, 2, b3.data(), 1));
         bool async_done = false;
-        store->flush_async(&adapter1, [&](bool ok) { assert(ok); async_done = true; });
+        store->flush_async(&adapter1, [&](bool ok) {
+            assert(ok);
+            async_done = true;
+        });
         assert(store->write(1, 3, b4.data(), 1));
         assert(store->flush());
         while (!async_done) {
@@ -1301,18 +1405,19 @@ void test_same_worker_sync_flush_and_multi_adapter_no_deadlock() {
         assert(reopened->read(1, 3, got.data(), 1) && got == b4);
     }
     ::unlink(path.c_str());
-    std::cout << "[PASS] test_same_worker_sync_flush_and_multi_adapter_no_deadlock\n";
+    std::cout
+        << "[PASS] test_same_worker_sync_flush_and_multi_adapter_no_deadlock\n";
 }
 
 void test_large_write_bytes_65537_aus_and_prepare() {
     constexpr uint32_t kNumAus = 65537;
     constexpr uint32_t kAuSize = 4096;
-    const uint64_t dev_bytes   = 300ULL << 20;
+    const uint64_t dev_bytes = 300ULL << 20;
 
     MemBlockDevice dev(dev_bytes);
     StoreFormatConfig cfg;
-    cfg.au_size     = kAuSize;
-    cfg.seg_aus     = 1024; // 4 MiB segments
+    cfg.au_size = kAuSize;
+    cfg.seg_aus = 1024; // 4 MiB segments
     cfg.total_bytes = dev_bytes;
 
     auto store = Store::format(&dev, cfg);
@@ -1320,7 +1425,9 @@ void test_large_write_bytes_65537_aus_and_prepare() {
     assert(store->create_object(1, kNumAus));
 
     std::vector<uint8_t> wbuf(static_cast<size_t>(kNumAus) * kAuSize, 0x11);
-    std::memset(wbuf.data() + static_cast<size_t>(kNumAus - 1) * kAuSize, 34, kAuSize);
+    std::memset(
+        wbuf.data() + static_cast<size_t>(kNumAus - 1) * kAuSize, 34, kAuSize
+    );
     assert(store->write_bytes(1, 0, wbuf.data(), wbuf.size()));
     assert(store->flush());
 
@@ -1330,7 +1437,8 @@ void test_large_write_bytes_65537_aus_and_prepare() {
     assert(rbuf[static_cast<size_t>(kNumAus - 1) * kAuSize] == 34);
     assert(rbuf.back() == 34);
 
-    // Also test prepare() with > kStagingSlots (1024) AUs so it never overflows staging buffer!
+    // Also test prepare() with > kStagingSlots (1024) AUs so it never overflows
+    // staging buffer!
     std::vector<uint8_t> big_prep(1500ULL * kAuSize, 0x7A);
     assert(store->prepare(42, 1, 0, big_prep.data(), 1500));
     assert(store->commit(42));
@@ -1345,8 +1453,8 @@ void test_large_write_bytes_65537_aus_and_prepare() {
 void test_no_lsn_gap_after_io_error() {
     FailInjectMemDevice dev(16ULL << 20);
     StoreFormatConfig cfg;
-    cfg.au_size     = 4096;
-    cfg.seg_aus     = 128;
+    cfg.au_size = 4096;
+    cfg.seg_aus = 128;
     cfg.total_bytes = 16ULL << 20;
 
     auto store = Store::format(&dev, cfg);
@@ -1361,13 +1469,21 @@ void test_no_lsn_gap_after_io_error() {
     assert(store->write(1, 0, b1.data(), 1));
     assert(store->flush());
 
-    // Inject submit_batch failure: flush MUST fail and roll back next_lsn_/meta_head_off_!
+    // Inject submit_batch failure: flush MUST fail and roll back
+    // next_lsn_/meta_head_off_!
     dev.fail_next_submit = true;
     assert(store->write(1, 1, b2.data(), 1));
     assert(!store->flush());
 
-    // Subsequent write + flush MUST succeed with contiguous LSN!
+    // Subsequent write + flush MUST retry b2 AND persist b3 with contiguous
+    // LSN!
     assert(store->write(1, 2, b3.data(), 1));
+    // Also verify create + set_object_meta + delete in same batch never
+    // resurrects on replay!
+    assert(store->create_object(99, 4));
+    const char* tmp_meta = "transient";
+    assert(store->set_object_meta(99, tmp_meta, 9));
+    assert(store->delete_object(99));
     assert(store->flush());
     store.reset();
 
@@ -1376,27 +1492,30 @@ void test_no_lsn_gap_after_io_error() {
     assert(reopened != nullptr && st == OpenStatus::Ok);
     std::vector<uint8_t> got(4096);
     assert(reopened->read(1, 0, got.data(), 1) && got == b1);
+    assert(reopened->read(1, 1, got.data(), 1) && got == b2);
     assert(reopened->read(1, 2, got.data(), 1) && got == b3);
+    std::vector<uint8_t> dead_meta;
+    assert(!reopened->get_object_meta(99, dead_meta));
 
     std::cout << "[PASS] test_no_lsn_gap_after_io_error\n";
 }
 
 void test_sub_au_512k_no_corruption() {
     constexpr uint32_t kAuSize = 512 * 1024; // 128 x 4 KiB slices (> 64!)
-    const uint64_t dev_bytes   = 256ULL << 20;
+    const uint64_t dev_bytes = 256ULL << 20;
 
     MemBlockDevice dev(dev_bytes);
     StoreFormatConfig cfg;
-    cfg.au_size     = kAuSize;
-    cfg.seg_aus     = 64; // 32 MiB segments -> 8 segments in 256 MiB
+    cfg.au_size = kAuSize;
+    cfg.seg_aus = 64; // 32 MiB segments -> 8 segments in 256 MiB
     cfg.total_bytes = dev_bytes;
 
     auto store = Store::format(&dev, cfg);
     assert(store != nullptr);
     assert(store->create_object(1, 4));
 
-    auto s0   = make_pattern(4096, 1, 600);
-    auto s64  = make_pattern(4096, 1, 664);
+    auto s0 = make_pattern(4096, 1, 600);
+    auto s64 = make_pattern(4096, 1, 664);
     auto s127 = make_pattern(4096, 1, 727);
     std::vector<uint8_t> zeros(4096, 0);
 
@@ -1409,8 +1528,12 @@ void test_sub_au_512k_no_corruption() {
     assert(store->read_bytes(1, 0, got.data(), 4096) && got == s0);
     assert(store->read_bytes(1, 4096, got.data(), 4096) && got == zeros);
     assert(store->read_bytes(1, 64ULL * 4096, got.data(), 4096) && got == s64);
-    assert(store->read_bytes(1, 65ULL * 4096, got.data(), 4096) && got == zeros);
-    assert(store->read_bytes(1, 127ULL * 4096, got.data(), 4096) && got == s127);
+    assert(
+        store->read_bytes(1, 65ULL * 4096, got.data(), 4096) && got == zeros
+    );
+    assert(
+        store->read_bytes(1, 127ULL * 4096, got.data(), 4096) && got == s127
+    );
 
     // Flush + reopen and verify AFTER recovery
     assert(store->flush());
@@ -1420,9 +1543,15 @@ void test_sub_au_512k_no_corruption() {
     assert(reopened != nullptr);
     assert(reopened->read_bytes(1, 0, got.data(), 4096) && got == s0);
     assert(reopened->read_bytes(1, 4096, got.data(), 4096) && got == zeros);
-    assert(reopened->read_bytes(1, 64ULL * 4096, got.data(), 4096) && got == s64);
-    assert(reopened->read_bytes(1, 65ULL * 4096, got.data(), 4096) && got == zeros);
-    assert(reopened->read_bytes(1, 127ULL * 4096, got.data(), 4096) && got == s127);
+    assert(
+        reopened->read_bytes(1, 64ULL * 4096, got.data(), 4096) && got == s64
+    );
+    assert(
+        reopened->read_bytes(1, 65ULL * 4096, got.data(), 4096) && got == zeros
+    );
+    assert(
+        reopened->read_bytes(1, 127ULL * 4096, got.data(), 4096) && got == s127
+    );
 
     std::cout << "[PASS] test_sub_au_512k_no_corruption\n";
 }
@@ -1438,7 +1567,8 @@ void test_exclusive_device_flock() {
             IoUringDevice dev2(path, 8ULL << 20, /*direct_io=*/true, 64);
             (void)dev2;
         } catch (const std::system_error& e) {
-            threw = (e.code().value() == EWOULDBLOCK || e.code().value() == EAGAIN);
+            threw =
+                (e.code().value() == EWOULDBLOCK || e.code().value() == EAGAIN);
         }
         assert(threw);
     }

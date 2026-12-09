@@ -50,16 +50,16 @@ TEST(RawBackendTest, LifecycleReadWriteSnapshotsAndReopen) {
     rawstd::URI uri("raw://" + store_path + "?size=33554432"); // 32 MiB
 
     auto q = rawio::Queue::create(64);
-    RawstdUUID id      = make_uuid(1);
-    RawstdUUID owner   = make_uuid(2);
-    RawstdUUID owner2  = make_uuid(3);
-    RawstdUUID ver_id  = make_uuid(4);
+    RawstdUUID id = make_uuid(1);
+    RawstdUUID owner = make_uuid(2);
+    RawstdUUID owner2 = make_uuid(3);
+    RawstdUUID ver_id = make_uuid(4);
     RawstdUUID sess_id = make_uuid(5);
-    RawstdUUID idem    = make_uuid(6);
+    RawstdUUID idem = make_uuid(6);
 
     RawstorObjectSpec spec{};
-    spec.size       = 4ULL << 20; // 4 MiB
-    spec.width      = 1;
+    spec.size = 4ULL << 20; // 4 MiB
+    spec.width = 1;
     spec.chunk_size = 4ULL << 20;
 
     std::vector<uint8_t> v1(4096, 0xAA);
@@ -72,8 +72,12 @@ TEST(RawBackendTest, LifecycleReadWriteSnapshotsAndReopen) {
         run_task(*q, b->set_object(sess_id, id, 0, 0));
 
         // Write v1 + flush
-        EXPECT_EQ(run_task(*q, b->pwrite(v1.data(), v1.size(), 0, true, 0)), v1.size());
-        EXPECT_EQ(run_task(*q, b->pread(rbuf.data(), rbuf.size(), 0)), rbuf.size());
+        EXPECT_EQ(
+            run_task(*q, b->pwrite(v1.data(), v1.size(), 0, true, 0)), v1.size()
+        );
+        EXPECT_EQ(
+            run_task(*q, b->pread(rbuf.data(), rbuf.size(), 0)), rbuf.size()
+        );
         EXPECT_EQ(rbuf, v1);
 
         // Native O(1) CoW snapshot via create_version
@@ -83,24 +87,41 @@ TEST(RawBackendTest, LifecycleReadWriteSnapshotsAndReopen) {
         EXPECT_EQ(rawstd_uuid_cmp(&vers[0], &ver_id), 0);
 
         // Overwrite live with v2
-        EXPECT_EQ(run_task(*q, b->pwrite(v2.data(), v2.size(), 0, true, 0)), v2.size());
-        EXPECT_EQ(run_task(*q, b->pread(rbuf.data(), rbuf.size(), 0)), rbuf.size());
+        EXPECT_EQ(
+            run_task(*q, b->pwrite(v2.data(), v2.size(), 0, true, 0)), v2.size()
+        );
+        EXPECT_EQ(
+            run_task(*q, b->pread(rbuf.data(), rbuf.size(), 0)), rbuf.size()
+        );
         EXPECT_EQ(rbuf, v2);
 
         // Read snapshot ver_id -> must still see v1!
         auto b_snap = run_task(*q, rawstor::Backend::create(*q, uri));
         run_task(*q, b_snap->set_version(sess_id, id, 0, ver_id));
-        EXPECT_EQ(run_task(*q, b_snap->pread(rbuf.data(), rbuf.size(), 0)), rbuf.size());
+        EXPECT_EQ(
+            run_task(*q, b_snap->pread(rbuf.data(), rbuf.size(), 0)),
+            rbuf.size()
+        );
         EXPECT_EQ(rbuf, v1);
         run_task(*q, b_snap->close());
 
         // Meta / set_state / set_owner / list_chunks / info
-        run_task(*q, b->set_state(id, 0, RAWSTOR_OBJECT_SYNC_STATE_CLEAN, RAWSTOR_OBJECT_SYNC_STATE_DIRTY));
+        run_task(
+            *q, b->set_state(
+                    id, 0, RAWSTOR_OBJECT_SYNC_STATE_CLEAN,
+                    RAWSTOR_OBJECT_SYNC_STATE_DIRTY
+                )
+        );
         run_task(*q, b->set_owner(idem, id, 0, owner2));
         auto metas = run_task(*q, b->meta(id, 0));
         ASSERT_EQ(metas.size(), 1u);
         EXPECT_EQ(metas[0].state, RAWSTOR_OBJECT_SYNC_STATE_DIRTY);
-        EXPECT_EQ(std::memcmp(metas[0].account_id, owner2.bytes, sizeof(owner2.bytes)), 0);
+        EXPECT_EQ(
+            std::memcmp(
+                metas[0].account_id, owner2.bytes, sizeof(owner2.bytes)
+            ),
+            0
+        );
 
         std::vector<rawstor::ChunkGroup> groups;
         RawstdUUID token{};
@@ -122,18 +143,25 @@ TEST(RawBackendTest, LifecycleReadWriteSnapshotsAndReopen) {
     {
         auto b = run_task(*q, rawstor::Backend::create(*q, uri));
         run_task(*q, b->set_object(sess_id, id, 0, 0));
-        EXPECT_EQ(run_task(*q, b->pread(rbuf.data(), rbuf.size(), 0)), rbuf.size());
+        EXPECT_EQ(
+            run_task(*q, b->pread(rbuf.data(), rbuf.size(), 0)), rbuf.size()
+        );
         EXPECT_EQ(rbuf, v2);
 
         auto b_snap = run_task(*q, rawstor::Backend::create(*q, uri));
         run_task(*q, b_snap->set_version(sess_id, id, 0, ver_id));
-        EXPECT_EQ(run_task(*q, b_snap->pread(rbuf.data(), rbuf.size(), 0)), rbuf.size());
+        EXPECT_EQ(
+            run_task(*q, b_snap->pread(rbuf.data(), rbuf.size(), 0)),
+            rbuf.size()
+        );
         EXPECT_EQ(rbuf, v1);
         run_task(*q, b_snap->close());
 
         // write_zeroes on live -> live reads zeros, snapshot still sees v1
         EXPECT_EQ(run_task(*q, b->write_zeroes(4096, 0, true, true, 0)), 4096u);
-        EXPECT_EQ(run_task(*q, b->pread(rbuf.data(), rbuf.size(), 0)), rbuf.size());
+        EXPECT_EQ(
+            run_task(*q, b->pread(rbuf.data(), rbuf.size(), 0)), rbuf.size()
+        );
         EXPECT_EQ(rbuf, std::vector<uint8_t>(4096, 0));
 
         // Remove snapshot & remove chunk
@@ -150,15 +178,15 @@ TEST(RawBackendTest, IdempotencyPaginationAndReadOnlyErrors) {
     rawstd::URI uri("raw://" + store_path + "?size=33554432");
 
     auto q = rawio::Queue::create(64);
-    RawstdUUID owner1  = make_uuid(10);
-    RawstdUUID owner2  = make_uuid(20);
+    RawstdUUID owner1 = make_uuid(10);
+    RawstdUUID owner2 = make_uuid(20);
     RawstdUUID sess_id = make_uuid(30);
-    RawstdUUID idem1   = make_uuid(40);
-    RawstdUUID idem2   = make_uuid(50);
+    RawstdUUID idem1 = make_uuid(40);
+    RawstdUUID idem2 = make_uuid(50);
 
     RawstorObjectSpec spec{};
-    spec.size       = 1ULL << 20;
-    spec.width      = 1;
+    spec.size = 1ULL << 20;
+    spec.width = 1;
     spec.chunk_size = 1ULL << 20;
 
     auto b = run_task(*q, rawstor::Backend::create(*q, uri));
@@ -166,16 +194,25 @@ TEST(RawBackendTest, IdempotencyPaginationAndReadOnlyErrors) {
     // Create 5 chunks across 2 owners
     for (int i = 0; i < 5; ++i) {
         RawstdUUID id = make_uuid(static_cast<uint8_t>(100 + i * 5));
-        run_task(*q, b->create(idem1, id, 0, spec, RAWSTOR_MEMBER_DATA, (i < 3) ? owner1 : owner2));
+        run_task(
+            *q, b->create(
+                    idem1, id, 0, spec, RAWSTOR_MEMBER_DATA,
+                    (i < 3) ? owner1 : owner2
+                )
+        );
     }
 
     // Idempotent retry with SAME idempotency_key succeeds!
     RawstdUUID id0 = make_uuid(100);
-    EXPECT_NO_THROW(run_task(*q, b->create(idem1, id0, 0, spec, RAWSTOR_MEMBER_DATA, owner1)));
+    EXPECT_NO_THROW(run_task(
+        *q, b->create(idem1, id0, 0, spec, RAWSTOR_MEMBER_DATA, owner1)
+    ));
 
     // Duplicate create with DIFFERENT idempotency_key fails with EEXIST!
     try {
-        run_task(*q, b->create(idem2, id0, 0, spec, RAWSTOR_MEMBER_DATA, owner1));
+        run_task(
+            *q, b->create(idem2, id0, 0, spec, RAWSTOR_MEMBER_DATA, owner1)
+        );
         FAIL() << "Expected EEXIST";
     } catch (const std::system_error& e) {
         EXPECT_EQ(e.code().value(), EEXIST);
@@ -209,23 +246,23 @@ TEST(RawBackendTest, IdempotencyPaginationAndReadOnlyErrors) {
 }
 
 struct PublicSyncRes {
-    bool done  = false;
-    int  error = 0;
-    size_t n   = 0;
+    bool done = false;
+    int error = 0;
+    size_t n = 0;
 };
 
 int pub_status_cb(ssize_t res, void* data) {
     auto* r = static_cast<PublicSyncRes*>(data);
     r->error = (res < 0) ? static_cast<int>(-res) : 0;
-    r->done  = true;
+    r->done = true;
     return 0;
 }
 
 int pub_io_cb(size_t n, int err, void* data) {
     auto* r = static_cast<PublicSyncRes*>(data);
-    r->n     = n;
+    r->n = n;
     r->error = err;
-    r->done  = true;
+    r->done = true;
     return 0;
 }
 
@@ -238,29 +275,36 @@ void wait_pub(RawIOQueue* q, PublicSyncRes& r) {
 
 TEST(RawBackendTest, TwoWayMirrorOverRaw) {
     rawstor::tests::TmpDir dir;
-    std::string left_path  = (dir.path() / "mirror_left.img").string();
+    std::string left_path = (dir.path() / "mirror_left.img").string();
     std::string right_path = (dir.path() / "mirror_right.img").string();
     const std::string uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
-    std::string target = "raw://" + left_path + "/" + uuid + ",raw://" + right_path + "/" + uuid;
+    std::string target =
+        "raw://" + left_path + "/" + uuid + ",raw://" + right_path + "/" + uuid;
 
     RawIOQueue* q = nullptr;
     ASSERT_EQ(rawio_queue_create(128, &q), 0);
 
     RawstorObjectSpec spec{};
-    spec.size       = 4ULL << 20;
-    spec.width      = 2;
+    spec.size = 4ULL << 20;
+    spec.width = 2;
     spec.chunk_size = 4ULL << 20;
 
     {
         PublicSyncRes r;
-        ASSERT_EQ(rawstor_target_create(q, target.c_str(), &spec, pub_status_cb, &r), 0);
+        ASSERT_EQ(
+            rawstor_target_create(q, target.c_str(), &spec, pub_status_cb, &r),
+            0
+        );
         wait_pub(q, r);
     }
 
     RawstorObject* obj = nullptr;
     {
         PublicSyncRes r;
-        ASSERT_EQ(rawstor_target_open(q, target.c_str(), 0, &obj, pub_status_cb, &r), 0);
+        ASSERT_EQ(
+            rawstor_target_open(q, target.c_str(), 0, &obj, pub_status_cb, &r),
+            0
+        );
         wait_pub(q, r);
         ASSERT_NE(obj, nullptr);
     }
@@ -268,13 +312,23 @@ TEST(RawBackendTest, TwoWayMirrorOverRaw) {
     std::vector<uint8_t> wbuf(4096, 0x7E), rbuf(4096, 0);
     {
         PublicSyncRes r;
-        ASSERT_EQ(rawstor_object_pwrite(obj, wbuf.data(), wbuf.size(), 8192, true, pub_io_cb, &r), 0);
+        ASSERT_EQ(
+            rawstor_object_pwrite(
+                obj, wbuf.data(), wbuf.size(), 8192, true, pub_io_cb, &r
+            ),
+            0
+        );
         wait_pub(q, r);
         EXPECT_EQ(r.n, wbuf.size());
     }
     {
         PublicSyncRes r;
-        ASSERT_EQ(rawstor_object_pread(obj, rbuf.data(), rbuf.size(), 8192, pub_io_cb, &r), 0);
+        ASSERT_EQ(
+            rawstor_object_pread(
+                obj, rbuf.data(), rbuf.size(), 8192, pub_io_cb, &r
+            ),
+            0
+        );
         wait_pub(q, r);
         EXPECT_EQ(rbuf, wbuf);
     }
@@ -289,11 +343,21 @@ TEST(RawBackendTest, TwoWayMirrorOverRaw) {
         std::string single = "raw://" + leg + "/" + uuid;
         RawstorObject* lo = nullptr;
         PublicSyncRes r;
-        ASSERT_EQ(rawstor_target_open(q, single.c_str(), RAWSTOR_READONLY, &lo, pub_status_cb, &r), 0);
+        ASSERT_EQ(
+            rawstor_target_open(
+                q, single.c_str(), RAWSTOR_READONLY, &lo, pub_status_cb, &r
+            ),
+            0
+        );
         wait_pub(q, r);
         std::fill(rbuf.begin(), rbuf.end(), 0);
         PublicSyncRes rr;
-        ASSERT_EQ(rawstor_object_pread(lo, rbuf.data(), rbuf.size(), 8192, pub_io_cb, &rr), 0);
+        ASSERT_EQ(
+            rawstor_object_pread(
+                lo, rbuf.data(), rbuf.size(), 8192, pub_io_cb, &rr
+            ),
+            0
+        );
         wait_pub(q, rr);
         EXPECT_EQ(rbuf, wbuf);
         PublicSyncRes cr;
@@ -307,13 +371,15 @@ TEST(RawBackendTest, TwoWayMirrorOverRaw) {
 TEST(RawBackendTest, OstServerOverRawBackend) {
     rawstor::tests::TmpDir dir;
     std::string raw_path = (dir.path() / "ost_raw.img").string();
-    std::string ost_loc  = "raw://" + raw_path;
+    std::string ost_loc = "raw://" + raw_path;
 
     // Bind ephemeral localhost port for rawstor-ost server
     int listen_fd = rawstor::ostserver::Server::bind_listen("127.0.0.1", 0);
     sockaddr_in sin{};
     socklen_t slen = sizeof(sin);
-    ASSERT_EQ(::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&sin), &slen), 0);
+    ASSERT_EQ(
+        ::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&sin), &slen), 0
+    );
     uint16_t port = ntohs(sin.sin_port);
 
     rawstd::Pipe wake(rawstd::Pipe::Mode::NonBlocking);
@@ -325,13 +391,16 @@ TEST(RawBackendTest, OstServerOverRawBackend) {
 
     std::thread server_th([listen_fd, ost_loc, wake_r, ready]() {
         try {
-            rawstor::ostserver::Server s(256, listen_fd, ost_loc.c_str(), wake_r);
+            rawstor::ostserver::Server s(
+                256, listen_fd, ost_loc.c_str(), wake_r
+            );
             ready->set_value();
             s.loop();
         } catch (...) {
             try {
                 ready->set_exception(std::current_exception());
-            } catch (...) {}
+            } catch (...) {
+            }
         }
     });
     ready_fut.get();
@@ -343,20 +412,26 @@ TEST(RawBackendTest, OstServerOverRawBackend) {
     ASSERT_EQ(rawio_queue_create(128, &q), 0);
 
     RawstorObjectSpec spec{};
-    spec.size       = 4ULL << 20;
-    spec.width      = 1;
+    spec.size = 4ULL << 20;
+    spec.width = 1;
     spec.chunk_size = 4ULL << 20;
 
     {
         PublicSyncRes r;
-        ASSERT_EQ(rawstor_target_create(q, target.c_str(), &spec, pub_status_cb, &r), 0);
+        ASSERT_EQ(
+            rawstor_target_create(q, target.c_str(), &spec, pub_status_cb, &r),
+            0
+        );
         wait_pub(q, r);
     }
 
     RawstorObject* obj = nullptr;
     {
         PublicSyncRes r;
-        ASSERT_EQ(rawstor_target_open(q, target.c_str(), 0, &obj, pub_status_cb, &r), 0);
+        ASSERT_EQ(
+            rawstor_target_open(q, target.c_str(), 0, &obj, pub_status_cb, &r),
+            0
+        );
         wait_pub(q, r);
         ASSERT_NE(obj, nullptr);
     }
@@ -364,12 +439,22 @@ TEST(RawBackendTest, OstServerOverRawBackend) {
     std::vector<uint8_t> wbuf(4096, 0xC3), rbuf(4096, 0);
     {
         PublicSyncRes r;
-        ASSERT_EQ(rawstor_object_pwrite(obj, wbuf.data(), wbuf.size(), 4096, true, pub_io_cb, &r), 0);
+        ASSERT_EQ(
+            rawstor_object_pwrite(
+                obj, wbuf.data(), wbuf.size(), 4096, true, pub_io_cb, &r
+            ),
+            0
+        );
         wait_pub(q, r);
     }
     {
         PublicSyncRes r;
-        ASSERT_EQ(rawstor_object_pread(obj, rbuf.data(), rbuf.size(), 4096, pub_io_cb, &r), 0);
+        ASSERT_EQ(
+            rawstor_object_pread(
+                obj, rbuf.data(), rbuf.size(), 4096, pub_io_cb, &r
+            ),
+            0
+        );
         wait_pub(q, r);
         EXPECT_EQ(rbuf, wbuf);
     }
@@ -393,29 +478,41 @@ TEST(RawBackendTest, OstServerOverRawBackend) {
 TEST(RawBackendTest, UriParams64kAuAndReopen) {
     rawstor::tests::TmpDir dir;
     std::string img_path = (dir.path() / "hdd64k.img").string();
-    std::string uri_str  = "raw://" + img_path + "?size=64M&au_size=64k&seg_aus=64";
+    std::string uri_str =
+        "raw://" + img_path + "?size=64M&au_size=64k&seg_aus=64";
 
     auto q = rawio::Queue::create(64);
-    RawstdUUID owner  = make_uuid(61);
+    RawstdUUID owner = make_uuid(61);
     RawstdUUID obj_id = make_uuid(62);
-    RawstdUUID idem   = make_uuid(63);
+    RawstdUUID idem = make_uuid(63);
 
     RawstorObjectSpec sp{};
-    sp.size       = 256 * 1024;
+    sp.size = 256 * 1024;
     sp.chunk_size = 256 * 1024;
-    sp.width      = 1;
+    sp.width = 1;
 
     std::vector<uint8_t> wbuf(4096, 0x5C);
     std::vector<uint8_t> rbuf(4096, 0);
 
     {
-        auto b = run_task(*q, rawstor::Backend::create(*q, rawstd::URI(uri_str)));
-        run_task(*q, b->create(idem, obj_id, 0, sp, RAWSTOR_MEMBER_DATA, owner));
+        auto b =
+            run_task(*q, rawstor::Backend::create(*q, rawstd::URI(uri_str)));
+        run_task(
+            *q, b->create(idem, obj_id, 0, sp, RAWSTOR_MEMBER_DATA, owner)
+        );
         run_task(*q, b->set_object(RawstdUUID{}, obj_id, 0, 0));
 
         // Write a 4 KiB slice inside a 64 KiB AU (offset 64K + 8K) and flush
-        ASSERT_EQ(run_task(*q, b->pwrite(wbuf.data(), wbuf.size(), 65536 + 8192, true, 0)), 4096u);
-        ASSERT_EQ(run_task(*q, b->pread(rbuf.data(), rbuf.size(), 65536 + 8192)), 4096u);
+        ASSERT_EQ(
+            run_task(
+                *q, b->pwrite(wbuf.data(), wbuf.size(), 65536 + 8192, true, 0)
+            ),
+            4096u
+        );
+        ASSERT_EQ(
+            run_task(*q, b->pread(rbuf.data(), rbuf.size(), 65536 + 8192)),
+            4096u
+        );
         EXPECT_EQ(rbuf, wbuf);
         run_task(*q, b->close());
     }
@@ -424,10 +521,15 @@ TEST(RawBackendTest, UriParams64kAuAndReopen) {
 
     {
         // Reopen without query params: reads 64 KiB AU format from superblock!
-        auto b = run_task(*q, rawstor::Backend::create(*q, rawstd::URI("raw://" + img_path)));
+        auto b = run_task(
+            *q, rawstor::Backend::create(*q, rawstd::URI("raw://" + img_path))
+        );
         run_task(*q, b->set_object(RawstdUUID{}, obj_id, 0, RAWSTOR_READONLY));
         std::fill(rbuf.begin(), rbuf.end(), 0);
-        ASSERT_EQ(run_task(*q, b->pread(rbuf.data(), rbuf.size(), 65536 + 8192)), 4096u);
+        ASSERT_EQ(
+            run_task(*q, b->pread(rbuf.data(), rbuf.size(), 65536 + 8192)),
+            4096u
+        );
         EXPECT_EQ(rbuf, wbuf);
         run_task(*q, b->close());
     }
@@ -436,31 +538,37 @@ TEST(RawBackendTest, UriParams64kAuAndReopen) {
 TEST(RawBackendTest, CorruptStoreNotWipedOnOpen) {
     rawstor::tests::TmpDir dir;
     std::string img_path = (dir.path() / "corrupt_protect.img").string();
-    std::string uri_str  = "raw://" + img_path;
+    std::string uri_str = "raw://" + img_path;
 
     auto q = rawio::Queue::create(64);
-    RawstdUUID owner  = make_uuid(71);
+    RawstdUUID owner = make_uuid(71);
     RawstdUUID obj_id = make_uuid(72);
-    RawstdUUID idem   = make_uuid(73);
+    RawstdUUID idem = make_uuid(73);
 
     RawstorObjectSpec sp{};
-    sp.size       = 64 * 1024;
+    sp.size = 64 * 1024;
     sp.chunk_size = 64 * 1024;
-    sp.width      = 1;
+    sp.width = 1;
 
     std::vector<uint8_t> wbuf(4096, 0xAB);
     std::vector<uint8_t> rbuf(4096, 0);
 
     {
-        auto b = run_task(*q, rawstor::Backend::create(*q, rawstd::URI(uri_str)));
-        run_task(*q, b->create(idem, obj_id, 0, sp, RAWSTOR_MEMBER_DATA, owner));
+        auto b =
+            run_task(*q, rawstor::Backend::create(*q, rawstd::URI(uri_str)));
+        run_task(
+            *q, b->create(idem, obj_id, 0, sp, RAWSTOR_MEMBER_DATA, owner)
+        );
         run_task(*q, b->set_object(RawstdUUID{}, obj_id, 0, 0));
-        ASSERT_EQ(run_task(*q, b->pwrite(wbuf.data(), wbuf.size(), 0, true, 0)), 4096u);
+        ASSERT_EQ(
+            run_task(*q, b->pwrite(wbuf.data(), wbuf.size(), 0, true, 0)), 4096u
+        );
         run_task(*q, b->close());
     }
     rawstor::raw::Backend::evict_cached_store(img_path);
 
-    // Corrupt a byte in the active superblock (slot 1 at offset 4096; slot 0 is all zeros)
+    // Corrupt a byte in the active superblock (slot 1 at offset 4096; slot 0 is
+    // all zeros)
     int fd = ::open(img_path.c_str(), O_RDWR);
     ASSERT_GE(fd, 0);
     uint8_t orig_byte = 0;
@@ -469,7 +577,8 @@ TEST(RawBackendTest, CorruptStoreNotWipedOnOpen) {
     ASSERT_EQ(::pwrite(fd, &bad_byte, 1, 4096 + 16), 1);
     ::fsync(fd);
 
-    // Opening the corrupted store MUST fail with EIO and MUST NOT wipe/reformat it!
+    // Opening the corrupted store MUST fail with EIO and MUST NOT wipe/reformat
+    // it!
     EXPECT_THROW(
         (void)run_task(*q, rawstor::Backend::create(*q, rawstd::URI(uri_str))),
         std::system_error
@@ -482,7 +591,8 @@ TEST(RawBackendTest, CorruptStoreNotWipedOnOpen) {
 
     rawstor::raw::Backend::evict_cached_store(img_path);
     {
-        auto b = run_task(*q, rawstor::Backend::create(*q, rawstd::URI(uri_str)));
+        auto b =
+            run_task(*q, rawstor::Backend::create(*q, rawstd::URI(uri_str)));
         run_task(*q, b->set_object(RawstdUUID{}, obj_id, 0, RAWSTOR_READONLY));
         ASSERT_EQ(run_task(*q, b->pread(rbuf.data(), rbuf.size(), 0)), 4096u);
         EXPECT_EQ(rbuf, wbuf);

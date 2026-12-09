@@ -129,8 +129,9 @@ public:
     rawstd::Task<size_t>
     pread(void* buf, size_t size, uint64_t offset) override;
 
-    rawstd::Task<size_t>
-    preadv(iovec* iov, unsigned int niov, size_t size, uint64_t offset) override;
+    rawstd::Task<size_t> preadv(
+        iovec* iov, unsigned int niov, size_t size, uint64_t offset
+    ) override;
 
     rawstd::Task<size_t> pwrite(
         const void* buf, size_t size, uint64_t offset, bool sync, uint64_t epoch
@@ -158,7 +159,8 @@ public:
 
     rawstd::Task<void> flush(uint64_t epoch) override;
 
-    // Drops any cached process-wide StoreHandle for `path` (useful in tests to force reopen).
+    // Drops any cached process-wide StoreHandle for `path` (useful in tests to
+    // force reopen).
     static void evict_cached_store(const std::string& path);
 };
 

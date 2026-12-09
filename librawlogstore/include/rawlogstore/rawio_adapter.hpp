@@ -11,18 +11,30 @@
 
 namespace rawlog {
 
-// Bridges librawstor's coroutine-based rawio::Queue (used by rawstor-ost workers)
-// directly into rawlog::AsyncIoQueue so OST workers submit store I/O onto their own event loop.
+// Bridges librawstor's coroutine-based rawio::Queue (used by rawstor-ost
+// workers) directly into rawlog::AsyncIoQueue so OST workers submit store I/O
+// onto their own event loop.
 class RawioQueueAdapter final : public AsyncIoQueue {
 public:
     RawioQueueAdapter(rawio::Queue* queue, int fd) : queue_(queue), fd_(fd) {}
 
-    void pread(uint64_t offset, void* buf, size_t len, std::function<void(int err)> cb) override {
-        run_io(queue_->pread(fd_, buf, len, static_cast<off_t>(offset)), len, std::move(cb));
+    void pread(
+        uint64_t offset, void* buf, size_t len, std::function<void(int err)> cb
+    ) override {
+        run_io(
+            queue_->pread(fd_, buf, len, static_cast<off_t>(offset)), len,
+            std::move(cb)
+        );
     }
 
-    void pwrite(uint64_t offset, const void* buf, size_t len, std::function<void(int err)> cb) override {
-        run_io(queue_->pwrite(fd_, buf, len, static_cast<off_t>(offset), false), len, std::move(cb));
+    void pwrite(
+        uint64_t offset, const void* buf, size_t len,
+        std::function<void(int err)> cb
+    ) override {
+        run_io(
+            queue_->pwrite(fd_, buf, len, static_cast<off_t>(offset), false),
+            len, std::move(cb)
+        );
     }
 
     void fsync(std::function<void(int err)> cb) override {
@@ -50,20 +62,25 @@ private:
         };
     };
 
-    static DetachedCoro run_io(rawio::Awaitable<size_t> aw, size_t expected_len,
-                               std::function<void(int)> cb) {
+    static DetachedCoro run_io(
+        rawio::Awaitable<size_t> aw, size_t expected_len,
+        std::function<void(int)> cb
+    ) {
         int err = 0;
         try {
             size_t n = co_await aw;
-            if (n != expected_len) err = -EIO;
+            if (n != expected_len)
+                err = -EIO;
         } catch (const std::system_error& e) {
             int code = e.code().value();
             err = (code > 0) ? -code : (code != 0 ? code : -EIO);
         }
-        if (cb) cb(err);
+        if (cb)
+            cb(err);
     }
 
-    static DetachedCoro run_fsync(rawio::Awaitable<int> aw, std::function<void(int)> cb) {
+    static DetachedCoro
+    run_fsync(rawio::Awaitable<int> aw, std::function<void(int)> cb) {
         int err = 0;
         try {
             (void)co_await aw;
@@ -71,11 +88,12 @@ private:
             int code = e.code().value();
             err = (code > 0) ? -code : (code != 0 ? code : -EIO);
         }
-        if (cb) cb(err);
+        if (cb)
+            cb(err);
     }
 
     rawio::Queue* queue_;
-    int           fd_;
+    int fd_;
 };
 
 } // namespace rawlog

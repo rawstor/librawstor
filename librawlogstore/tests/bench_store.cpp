@@ -24,19 +24,23 @@ double sec_since(Clock::time_point t0) {
 }
 
 void run_suite(const std::string& label, BlockDevice* dev, uint64_t dev_bytes) {
-    std::cout << "\n==================================================================\n";
-    std::cout << "Benchmark suite: " << label << " (" << (dev_bytes >> 20) << " MiB RAM)\n";
-    std::cout << "==================================================================\n";
+    std::cout << "\n==========================================================="
+                 "=======\n";
+    std::cout << "Benchmark suite: " << label << " (" << (dev_bytes >> 20)
+              << " MiB RAM)\n";
+    std::cout << "============================================================="
+                 "=====\n";
 
     StoreFormatConfig cfg;
-    cfg.au_size     = 4096;
-    cfg.seg_aus     = 1024; // 4 MiB segments
+    cfg.au_size = 4096;
+    cfg.seg_aus = 1024; // 4 MiB segments
     cfg.total_bytes = dev_bytes;
 
     auto store = Store::format(dev, cfg);
     assert(store != nullptr);
 
-    // 256 MiB logical object on 512 MiB device (~50% fill, then >100% turnover -> triggers Threaded mode!)
+    // 256 MiB logical object on 512 MiB device (~50% fill, then >100% turnover
+    // -> triggers Threaded mode!)
     const uint32_t obj_aus = 65536; // 256 MiB
     assert(store->create_object(1, obj_aus));
     assert(store->flush());
@@ -54,15 +58,15 @@ void run_suite(const std::string& label, BlockDevice* dev, uint64_t dev_bytes) {
         for (uint32_t i = 0; i < ops; ++i) {
             *reinterpret_cast<uint32_t*>(wbuf64k.ptr) = i;
             assert(store->write(1, i * 16, wbuf64k.ptr, 16));
-            if ((i & 63) == 63) assert(store->flush());
+            if ((i & 63) == 63)
+                assert(store->flush());
         }
         assert(store->flush());
         double dt = sec_since(t0);
         auto st = store->stats();
         std::cout << std::fixed << std::setprecision(1)
-                  << "1. Seq 64K prefill (256 MiB, flush/64): "
-                  << (ops / dt) << " IOPS, "
-                  << ((256.0) / dt) << " MiB/s | "
+                  << "1. Seq 64K prefill (256 MiB, flush/64): " << (ops / dt)
+                  << " IOPS, " << ((256.0) / dt) << " MiB/s | "
                   << "extent_reg=" << st.extent_regions
                   << " dense_reg=" << st.dense_regions
                   << " map_ram=" << (st.map_ram_bytes / 1024.0) << " KiB\n";
@@ -82,14 +86,14 @@ void run_suite(const std::string& label, BlockDevice* dev, uint64_t dev_bytes) {
         double dt = sec_since(t0);
         assert(store->flush());
         auto st = store->stats();
-        std::cout << "2. Rand 4K write (NO flush, 100k ops):  "
-                  << (ops / dt) << " IOPS, "
-                  << (ops * 4.0 / 1024.0 / dt) << " MiB/s | "
+        std::cout << "2. Rand 4K write (NO flush, 100k ops):  " << (ops / dt)
+                  << " IOPS, " << (ops * 4.0 / 1024.0 / dt) << " MiB/s | "
                   << "append=" << st.append_allocs
                   << " threaded=" << st.threaded_allocs << "\n";
     }
 
-    // 3. Random 4K writes WITH group-commit flush every 64 ops (saturates -> Threaded Logging!)
+    // 3. Random 4K writes WITH group-commit flush every 64 ops (saturates ->
+    // Threaded Logging!)
     {
         const uint32_t ops = 100000;
         std::vector<double> flush_us;
@@ -111,15 +115,15 @@ void run_suite(const std::string& label, BlockDevice* dev, uint64_t dev_bytes) {
         double p50 = flush_us[flush_us.size() / 2];
         double p99 = flush_us[(flush_us.size() * 99) / 100];
         auto st = store->stats();
-        std::cout << "3. Rand 4K write (flush/64, 100k ops):  "
-                  << (ops / dt) << " IOPS, "
-                  << (ops * 4.0 / 1024.0 / dt) << " MiB/s | "
+        std::cout << "3. Rand 4K write (flush/64, 100k ops):  " << (ops / dt)
+                  << " IOPS, " << (ops * 4.0 / 1024.0 / dt) << " MiB/s | "
                   << "flush p50=" << p50 << "us p99=" << p99 << "us | "
                   << "threaded=" << st.threaded_allocs
                   << " compact=" << st.meta_compactions << "\n";
     }
 
-    // 4. Random 4K writes WITH active snapshot (CoW birth_gen/death_gen) + delete_snapshot
+    // 4. Random 4K writes WITH active snapshot (CoW birth_gen/death_gen) +
+    // delete_snapshot
     {
         uint64_t snap_gen = 0;
         assert(store->create_snapshot(1, snap_gen));
@@ -131,7 +135,8 @@ void run_suite(const std::string& label, BlockDevice* dev, uint64_t dev_bytes) {
             uint32_t lba = static_cast<uint32_t>(rng() % obj_aus);
             *reinterpret_cast<uint32_t*>(wbuf4k.ptr) = i + 400000;
             assert(store->write(1, lba, wbuf4k.ptr, 1));
-            if ((i & 63) == 63) assert(store->flush());
+            if ((i & 63) == 63)
+                assert(store->flush());
         }
         assert(store->flush());
         double dt = sec_since(t0);
@@ -142,10 +147,10 @@ void run_suite(const std::string& label, BlockDevice* dev, uint64_t dev_bytes) {
         assert(store->flush());
         double del_ms = sec_since(td0) * 1e3;
 
-        std::cout << "4. Rand 4K write + active snap (50k):   "
-                  << (ops / dt) << " IOPS | "
-                  << "hist=" << st_snap.history_entries
-                  << " (" << (st_snap.history_ram_bytes / 1024.0) << " KiB)"
+        std::cout << "4. Rand 4K write + active snap (50k):   " << (ops / dt)
+                  << " IOPS | "
+                  << "hist=" << st_snap.history_entries << " ("
+                  << (st_snap.history_ram_bytes / 1024.0) << " KiB)"
                   << " | snap_delete=" << del_ms << " ms\n";
     }
 
@@ -159,13 +164,13 @@ void run_suite(const std::string& label, BlockDevice* dev, uint64_t dev_bytes) {
             uint64_t tx = 1000000ULL + i;
             assert(store->prepare(tx, 1, lba, wbuf4k.ptr, 1));
             assert(store->commit(tx));
-            if ((i & 63) == 63) assert(store->flush());
+            if ((i & 63) == 63)
+                assert(store->flush());
         }
         assert(store->flush());
         double dt = sec_since(t0);
-        std::cout << "5. Rand 4K prepare+commit (flush/64):   "
-                  << (ops / dt) << " IOPS, "
-                  << (ops * 4.0 / 1024.0 / dt) << " MiB/s\n";
+        std::cout << "5. Rand 4K prepare+commit (flush/64):   " << (ops / dt)
+                  << " IOPS, " << (ops * 4.0 / 1024.0 / dt) << " MiB/s\n";
     }
 
     // 6. Random 4K reads (live, QD=1 vs batched QD=64)
@@ -177,9 +182,8 @@ void run_suite(const std::string& label, BlockDevice* dev, uint64_t dev_bytes) {
             assert(store->read(1, lba, rbuf4k.ptr, 1));
         }
         double dt = sec_since(t0);
-        std::cout << "6a. Rand 4K read (1T, sync QD=1):       "
-                  << (ops / dt) << " IOPS, "
-                  << (ops * 4.0 / 1024.0 / dt) << " MiB/s\n";
+        std::cout << "6a. Rand 4K read (1T, sync QD=1):       " << (ops / dt)
+                  << " IOPS, " << (ops * 4.0 / 1024.0 / dt) << " MiB/s\n";
     }
     {
         const uint32_t batch = 64;
@@ -214,17 +218,21 @@ void run_suite(const std::string& label, BlockDevice* dev, uint64_t dev_bytes) {
                 for (uint32_t b = 0; b < batches_per_t; ++b) {
                     for (uint32_t k = 0; k < batch; ++k) {
                         uint32_t lba = static_cast<uint32_t>(trng() % obj_aus);
-                        rops[k] = {1, lba, bbuf.bytes() + k * 4096, 1, kGenInfinity};
+                        rops[k] = {
+                            1, lba, bbuf.bytes() + k * 4096, 1, kGenInfinity
+                        };
                     }
                     assert(store->read_batch(rops));
                 }
             });
         }
-        for (auto& th : threads) th.join();
+        for (auto& th : threads)
+            th.join();
         double dt = sec_since(t0);
-        uint64_t total_ops = static_cast<uint64_t>(nthreads) * batches_per_t * batch;
-        std::cout << "6c. Rand 4K read_batch (" << nthreads << "T, QD=64):     "
-                  << (total_ops / dt) << " IOPS, "
+        uint64_t total_ops =
+            static_cast<uint64_t>(nthreads) * batches_per_t * batch;
+        std::cout << "6c. Rand 4K read_batch (" << nthreads
+                  << "T, QD=64):     " << (total_ops / dt) << " IOPS, "
                   << (total_ops * 4.0 / 1024.0 / dt) << " MiB/s\n";
     }
 
@@ -245,12 +253,13 @@ void run_suite(const std::string& label, BlockDevice* dev, uint64_t dev_bytes) {
                 }
             });
         }
-        for (auto& th : threads) th.join();
+        for (auto& th : threads)
+            th.join();
         double dt = sec_since(t0);
         assert(store->flush());
         uint64_t total_ops = static_cast<uint64_t>(nthreads) * ops_per_t;
-        std::cout << "7a. Rand 4K write (" << nthreads << "T, NO flush):       "
-                  << (total_ops / dt) << " IOPS, "
+        std::cout << "7a. Rand 4K write (" << nthreads
+                  << "T, NO flush):       " << (total_ops / dt) << " IOPS, "
                   << (total_ops * 4.0 / 1024.0 / dt) << " MiB/s\n";
     }
 
@@ -267,16 +276,18 @@ void run_suite(const std::string& label, BlockDevice* dev, uint64_t dev_bytes) {
                     uint32_t lba = static_cast<uint32_t>(trng() % obj_aus);
                     *reinterpret_cast<uint32_t*>(wb.ptr) = i;
                     assert(store->write(1, lba, wb.ptr, 1));
-                    if ((i & 63) == 63) assert(store->flush());
+                    if ((i & 63) == 63)
+                        assert(store->flush());
                 }
             });
         }
-        for (auto& th : threads) th.join();
+        for (auto& th : threads)
+            th.join();
         assert(store->flush());
         double dt = sec_since(t0);
         uint64_t total_ops = static_cast<uint64_t>(nthreads) * ops_per_t;
-        std::cout << "7b. Rand 4K write (" << nthreads << "T, flush/64):       "
-                  << (total_ops / dt) << " IOPS, "
+        std::cout << "7b. Rand 4K write (" << nthreads
+                  << "T, flush/64):       " << (total_ops / dt) << " IOPS, "
                   << (total_ops * 4.0 / 1024.0 / dt) << " MiB/s\n";
     }
 
@@ -295,7 +306,9 @@ void run_suite(const std::string& label, BlockDevice* dev, uint64_t dev_bytes) {
                 while (!stop.load(std::memory_order_relaxed)) {
                     for (int k = 0; k < 16; ++k) {
                         uint32_t lba = static_cast<uint32_t>(trng() % obj_aus);
-                        rops[k] = {1, lba, bbuf.bytes() + k * 4096, 1, kGenInfinity};
+                        rops[k] = {
+                            1, lba, bbuf.bytes() + k * 4096, 1, kGenInfinity
+                        };
                     }
                     assert(store->read_batch(rops));
                     r_ops.fetch_add(16, std::memory_order_relaxed);
@@ -311,14 +324,17 @@ void run_suite(const std::string& label, BlockDevice* dev, uint64_t dev_bytes) {
                     uint32_t lba = static_cast<uint32_t>(trng() % obj_aus);
                     *reinterpret_cast<uint32_t*>(wb.ptr) = i;
                     assert(store->write(1, lba, wb.ptr, 1));
-                    if ((i & 63) == 63) assert(store->flush());
+                    if ((i & 63) == 63)
+                        assert(store->flush());
                     w_ops.fetch_add(1, std::memory_order_relaxed);
                 }
             });
         }
-        for (auto& th : writers) th.join();
+        for (auto& th : writers)
+            th.join();
         stop.store(true, std::memory_order_relaxed);
-        for (auto& th : readers) th.join();
+        for (auto& th : readers)
+            th.join();
         assert(store->flush());
         double dt = sec_since(t0);
         std::cout << "8. Mixed 6R(QD16)+2W(flush/64):         "
@@ -329,7 +345,8 @@ void run_suite(const std::string& label, BlockDevice* dev, uint64_t dev_bytes) {
     auto st = store->stats();
     std::cout << "   RAM footprint (256 MiB obj / 512 MiB dev): "
               << "map=" << (st.map_ram_bytes / 1024.0) << " KiB "
-              << "(extent_reg=" << st.extent_regions << ", dense_reg=" << st.dense_regions << "), "
+              << "(extent_reg=" << st.extent_regions
+              << ", dense_reg=" << st.dense_regions << "), "
               << "bitmap+segs=" << (st.bitmap_ram_bytes / 1024.0) << " KiB, "
               << "meta_segs=" << st.meta_segments
               << " (compactions=" << st.meta_compactions
@@ -342,7 +359,8 @@ void run_suite(const std::string& label, BlockDevice* dev, uint64_t dev_bytes) {
         auto reopened = Store::open(dev);
         assert(reopened != nullptr);
         double ms = sec_since(t0) * 1e3;
-        std::cout << "7. Cold mount / meta-log replay:        " << ms << " ms\n";
+        std::cout << "7. Cold mount / meta-log replay:        " << ms
+                  << " ms\n";
     }
 }
 
@@ -356,7 +374,8 @@ int main(int argc, char** argv) {
         IoUringDevice dev(dev_path, dev_bytes, /*direct_io=*/true, 256);
         std::string mode = dev.direct_io() ? "O_DIRECT" : "buffered";
 
-        // Prefill entire 512 MiB test range so brd lazily-allocated pages are faulted in before measurement
+        // Prefill entire 512 MiB test range so brd lazily-allocated pages are
+        // faulted in before measurement
         {
             AlignedBuffer z(4ULL << 20, 4096);
             std::memset(z.ptr, 0, 4ULL << 20);
@@ -366,14 +385,19 @@ int main(int argc, char** argv) {
             assert(dev.flush());
         }
 
-        run_suite("IoUringDevice (" + dev_path + ", " + mode + ", prefilled)", &dev, dev_bytes);
+        run_suite(
+            "IoUringDevice (" + dev_path + ", " + mode + ", prefilled)", &dev,
+            dev_bytes
+        );
         return 0;
     }
 
     // Suite A: Pure in-RAM software path (no kernel syscalls)
     {
         MemBlockDevice mem_dev(dev_bytes);
-        run_suite("MemBlockDevice (pure RAM software-path)", &mem_dev, dev_bytes);
+        run_suite(
+            "MemBlockDevice (pure RAM software-path)", &mem_dev, dev_bytes
+        );
     }
 
     // Suite B: io_uring on /dev/shm (tmpfs RAM-backed file)
@@ -382,8 +406,11 @@ int main(int argc, char** argv) {
         ::unlink(path.c_str());
         {
             IoUringDevice uring_dev(path, dev_bytes, /*direct_io=*/true, 256);
-            std::string mode = uring_dev.direct_io() ? "O_DIRECT" : "buffered tmpfs";
-            run_suite("IoUringDevice (/dev/shm, " + mode + ")", &uring_dev, dev_bytes);
+            std::string mode =
+                uring_dev.direct_io() ? "O_DIRECT" : "buffered tmpfs";
+            run_suite(
+                "IoUringDevice (/dev/shm, " + mode + ")", &uring_dev, dev_bytes
+            );
         }
         ::unlink(path.c_str());
     }

@@ -95,13 +95,13 @@ struct alignas(8) CompactDenseRegion {
 
 ```mermaid
 flowchart LR
-    W["write() / prepare()"] -->|lock-free XXH3| S["active StagingBuffer (4 MiB)"]
-    S -->|buffer full| SUB0["submit_batch(data + MetaBatch)\nno FSYNC"]
-    F["flush()"] -->|piggyback: flushed_seq >= want_seq?| RET["instant return (0 I/O)"]
-    F -->|else swap staging_[0/1]| SUB1["1 io_uring submit:\ndata runs + 1 MetaBatch"]
+    W["write() / prepare()"] -->|"lock-free XXH3"| S["active StagingBuffer (4 MiB)"]
+    S -->|"buffer full"| SUB0["submit_batch(data + MetaBatch)\nno FSYNC"]
+    F["flush()"] -->|"piggyback: flushed_seq >= want_seq?"| RET["instant return (0 I/O)"]
+    F -->|"else swap staging 0/1"| SUB1["1 io_uring submit:\ndata runs + 1 MetaBatch"]
     SUB1 --> FSYNC["1x IORING_FSYNC_DATASYNC"]
     FSYNC --> Q["drain quarantine_\n(clear bits in used_bitmap_)"]
-    Q -->|meta_chain > target| COMP["Incremental Meta-Log Compaction\n+ Superblock ping-pong"]
+    Q -->|"meta_chain > target"| COMP["Incremental Meta-Log Compaction\n+ Superblock ping-pong"]
 ```
 
 | Operation | Data Area Writes | Meta-Log Writes | `FSYNC` Barriers | Notes |

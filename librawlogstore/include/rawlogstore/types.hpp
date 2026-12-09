@@ -1,24 +1,25 @@
 #pragma once
 
-#include <cstdint>
 #include <cstddef>
+#include <cstdint>
 
 namespace rawlog {
 
-static constexpr uint64_t kSuperblockMagic = 0x5241574C4F475330ULL; // "RAWLOGS0"
-static constexpr uint64_t kMetaBatchMagic  = 0x524C4D4241544348ULL; // "RLMBATCH"
-static constexpr uint32_t kFormatVersion   = 1;
-static constexpr uint32_t kBlockAlign      = 4096;
+static constexpr uint64_t kSuperblockMagic =
+    0x5241574C4F475330ULL;                                         // "RAWLOGS0"
+static constexpr uint64_t kMetaBatchMagic = 0x524C4D4241544348ULL; // "RLMBATCH"
+static constexpr uint32_t kFormatVersion = 1;
+static constexpr uint32_t kBlockAlign = 4096;
 
-static constexpr uint32_t kInvalidPba      = 0xFFFFFFFFu;
-static constexpr uint64_t kGenInfinity     = 0xFFFFFFFFFFFFFFFFULL;
-static constexpr uint32_t kRegionAus       = 256; // 1 MiB at 4 KiB AU
-static constexpr uint32_t kDenseThreshold  = 64;
+static constexpr uint32_t kInvalidPba = 0xFFFFFFFFu;
+static constexpr uint64_t kGenInfinity = 0xFFFFFFFFFFFFFFFFULL;
+static constexpr uint32_t kRegionAus = 256; // 1 MiB at 4 KiB AU
+static constexpr uint32_t kDenseThreshold = 64;
 
 struct StoreFormatConfig {
-    uint32_t au_size          = 4096;        // Allocation unit in bytes (power of 2, >= 4096)
-    uint32_t seg_aus          = 1024;        // AUs per segment (default 4 MiB at 4 KiB AU)
-    uint64_t total_bytes      = 64ULL << 20; // Total device size in bytes
+    uint32_t au_size = 4096; // Allocation unit in bytes (power of 2, >= 4096)
+    uint32_t seg_aus = 1024; // AUs per segment (default 4 MiB at 4 KiB AU)
+    uint64_t total_bytes = 64ULL << 20; // Total device size in bytes
 };
 
 // On-disk Superblock (fits in 4 KiB, ping-pong at offset 0 and 4096)
@@ -29,35 +30,42 @@ struct alignas(8) Superblock {
     uint32_t seg_aus;
     uint32_t total_segments;
     uint64_t total_bytes;
-    uint64_t data_offset;        // byte offset where segment 0 starts (always 8192 aligned to au_size)
-    uint64_t sb_seqno;           // monotonic superblock sequence number
-    uint32_t meta_tail_seg;      // first active META segment ID
+    uint64_t data_offset;   // byte offset where segment 0 starts (always 8192
+                            // aligned to au_size)
+    uint64_t sb_seqno;      // monotonic superblock sequence number
+    uint32_t meta_tail_seg; // first active META segment ID
     uint32_t reserved0;
-    uint64_t meta_tail_lsn;      // first LSN at offset 0 of meta_tail_seg
-    uint64_t checksum;           // XXH3_64bits of struct excluding checksum
+    uint64_t meta_tail_lsn; // first LSN at offset 0 of meta_tail_seg
+    uint64_t checksum;      // XXH3_64bits of struct excluding checksum
 };
 static_assert(sizeof(Superblock) <= kBlockAlign);
 
 enum class MetaOp : uint8_t {
-    PUT           = 1, // Committed single-phase write: (obj, lba, pba, len, aux0=birth_gen, data_hash)
-    PREPARE       = 2, // Staged write: (aux0=tx_id, obj, lba, pba, len, data_hash)
-    COMMIT        = 3, // Atomically commit tx_id
-    ABORT         = 4, // Abort tx_id
-    SNAP_CREATE   = 5, // Create RO snapshot (obj, aux0=snap_gen)
-    SNAP_DELETE   = 6, // Delete RO snapshot (obj, aux0=snap_gen)
-    OBJ_CREATE    = 7, // Create object/chunk (obj, aux0=cur_gen, aux1=size_aus)
-    OBJ_DELETE    = 8, // Delete object/chunk (obj)
-    COMPACT_LIVE  = 9, // Re-emitted live mapping during incremental meta compaction
-    COMPACT_HIST  = 10,// Re-emitted snapshot history version during incremental meta compaction
-    LINK_NEXT_SEG = 11,// End of current META segment: aux0 = next_meta_seg_id
-    DISCARD       = 12,// Unmap/trim logical range: (obj, lba, len)
-    OBJ_META      = 13,// Per-chunk metadata blob (stored in kBatchFlagObjMeta)
+    PUT = 1,     // Committed single-phase write: (obj, lba, pba, len,
+                 // aux0=birth_gen, data_hash)
+    PREPARE = 2, // Staged write: (aux0=tx_id, obj, lba, pba, len, data_hash)
+    COMMIT = 3,  // Atomically commit tx_id
+    ABORT = 4,   // Abort tx_id
+    SNAP_CREATE = 5, // Create RO snapshot (obj, aux0=snap_gen)
+    SNAP_DELETE = 6, // Delete RO snapshot (obj, aux0=snap_gen)
+    OBJ_CREATE = 7,  // Create object/chunk (obj, aux0=cur_gen, aux1=size_aus)
+    OBJ_DELETE = 8,  // Delete object/chunk (obj)
+    COMPACT_LIVE =
+        9, // Re-emitted live mapping during incremental meta compaction
+    COMPACT_HIST = 10, // Re-emitted snapshot history version during incremental
+                       // meta compaction
+    LINK_NEXT_SEG = 11, // End of current META segment: aux0 = next_meta_seg_id
+    DISCARD = 12,       // Unmap/trim logical range: (obj, lba, len)
+    OBJ_META = 13,      // Per-chunk metadata blob (stored in kBatchFlagObjMeta)
 };
 
 // Batch flags in MetaBatchHeader::flags
-static constexpr uint32_t kBatchFlagNormal      = 0; // payload = record_count * MetaRecord
-static constexpr uint32_t kBatchFlagDenseRegion = 1; // payload = record_count * CompactDenseRegion
-static constexpr uint32_t kBatchFlagObjMeta     = 2; // payload = ObjMetaHeader + raw blob bytes
+static constexpr uint32_t kBatchFlagNormal =
+    0; // payload = record_count * MetaRecord
+static constexpr uint32_t kBatchFlagDenseRegion =
+    1; // payload = record_count * CompactDenseRegion
+static constexpr uint32_t kBatchFlagObjMeta =
+    2; // payload = ObjMetaHeader + raw blob bytes
 
 struct alignas(8) ObjMetaHeader {
     uint32_t obj_id;
@@ -65,65 +73,73 @@ struct alignas(8) ObjMetaHeader {
 };
 static_assert(sizeof(ObjMetaHeader) == 8);
 
-// Compact dense region record for incremental compaction (1552 B for 256 AUs vs 10 KiB!)
+// Compact dense region record for incremental compaction (1552 B for 256 AUs vs
+// 10 KiB!)
 struct alignas(8) CompactDenseRegion {
     uint32_t obj_id;
-    uint32_t reg_idx;           // region index (lba_base = reg_idx * kRegionAus)
-    uint32_t has_birth_gen;     // 0 = all birth_gen are 0; 1 = birth_gen[256] valid
+    uint32_t reg_idx;       // region index (lba_base = reg_idx * kRegionAus)
+    uint32_t has_birth_gen; // 0 = all birth_gen are 0; 1 = birth_gen[256] valid
     uint32_t reserved;
     uint32_t pba[kRegionAus];
     uint16_t birth_gen[kRegionAus];
 };
-static_assert(sizeof(CompactDenseRegion) == 16 + kRegionAus * (sizeof(uint32_t) + sizeof(uint16_t)));
+static_assert(
+    sizeof(CompactDenseRegion) ==
+    16 + kRegionAus * (sizeof(uint32_t) + sizeof(uint16_t))
+);
 
 // Fixed-size compact record (40 bytes) — ~100 records per 4 KiB meta-log block!
 struct alignas(8) MetaRecord {
-    uint8_t  op;
-    uint8_t  flags;
-    uint16_t len_aus;       // length in AUs (up to 65535 AUs = 256 MiB at 4K)
-    uint32_t obj_id;        // chunk/object ID
-    uint32_t lba_au;        // logical offset in AUs
-    uint32_t pba_au;        // physical offset in AUs (from data_offset)
-    uint64_t aux0;          // tx_id / birth_gen / snap_gen / next_meta_seg_id
-    uint64_t aux1;          // death_gen / size_aus
-    uint64_t data_hash;     // XXH3_64bits of data payload (for 1-barrier crash verification)
+    uint8_t op;
+    uint8_t flags;
+    uint16_t len_aus;   // length in AUs (up to 65535 AUs = 256 MiB at 4K)
+    uint32_t obj_id;    // chunk/object ID
+    uint32_t lba_au;    // logical offset in AUs
+    uint32_t pba_au;    // physical offset in AUs (from data_offset)
+    uint64_t aux0;      // tx_id / birth_gen / snap_gen / next_meta_seg_id
+    uint64_t aux1;      // death_gen / size_aus
+    uint64_t data_hash; // XXH3_64bits of data payload (for 1-barrier crash
+                        // verification)
 };
 static_assert(sizeof(MetaRecord) == 40);
 
 // 4 KiB-aligned header for each batch appended to a META segment
 struct alignas(8) MetaBatchHeader {
     uint64_t magic;
-    uint64_t lsn;               // strictly monotonic (1, 2, 3, ...)
-    uint64_t durable_lsn;       // highest LSN guaranteed to have survived a prior FLUSH
+    uint64_t lsn; // strictly monotonic (1, 2, 3, ...)
+    uint64_t
+        durable_lsn; // highest LSN guaranteed to have survived a prior FLUSH
     uint32_t record_count;
-    uint32_t total_bytes;       // total 4 KiB-aligned size of this batch (header + payload + padding)
-    uint32_t flags;             // kBatchFlagNormal or kBatchFlagDenseRegion
+    uint32_t total_bytes; // total 4 KiB-aligned size of this batch (header +
+                          // payload + padding)
+    uint32_t flags;       // kBatchFlagNormal or kBatchFlagDenseRegion
     uint32_t reserved;
-    uint64_t header_and_body_hash; // XXH3_64bits over header (with this field = 0) + payload
+    uint64_t header_and_body_hash; // XXH3_64bits over header (with this field =
+                                   // 0) + payload
 };
 static_assert(sizeof(MetaBatchHeader) == 48);
 
 struct StoreStats {
-    uint64_t writes_total       = 0;
-    uint64_t write_aus_total    = 0;
-    uint64_t reads_total        = 0;
-    uint64_t flushes_total      = 0;
-    uint64_t meta_batches       = 0;
-    uint64_t meta_compactions   = 0;
-    uint64_t meta_segments      = 0;
-    uint64_t dense_compactions  = 0;
-    uint64_t append_allocs      = 0;
-    uint64_t threaded_allocs    = 0;
+    uint64_t writes_total = 0;
+    uint64_t write_aus_total = 0;
+    uint64_t reads_total = 0;
+    uint64_t flushes_total = 0;
+    uint64_t meta_batches = 0;
+    uint64_t meta_compactions = 0;
+    uint64_t meta_segments = 0;
+    uint64_t dense_compactions = 0;
+    uint64_t append_allocs = 0;
+    uint64_t threaded_allocs = 0;
     uint64_t quarantine_flushes = 0;
-    uint64_t free_segments      = 0;
-    uint64_t live_aus           = 0;
-    uint64_t quarantined_aus    = 0;
-    uint64_t extent_regions     = 0;
-    uint64_t dense_regions      = 0;
-    uint64_t map_ram_bytes      = 0;
-    uint64_t bitmap_ram_bytes   = 0;
-    uint64_t history_entries    = 0;
-    uint64_t history_ram_bytes  = 0;
+    uint64_t free_segments = 0;
+    uint64_t live_aus = 0;
+    uint64_t quarantined_aus = 0;
+    uint64_t extent_regions = 0;
+    uint64_t dense_regions = 0;
+    uint64_t map_ram_bytes = 0;
+    uint64_t bitmap_ram_bytes = 0;
+    uint64_t history_entries = 0;
+    uint64_t history_ram_bytes = 0;
 };
 
 } // namespace rawlog

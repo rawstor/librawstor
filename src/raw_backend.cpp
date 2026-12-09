@@ -1,7 +1,7 @@
 #include "raw_backend.hpp"
 
-#include "blk_backend.hpp"
 #include "3rdparty/nlohmann/json.hpp"
+#include "blk_backend.hpp"
 
 #include <rawlogstore/block_device.hpp>
 #include <rawlogstore/rawio_adapter.hpp>
@@ -31,49 +31,55 @@ namespace raw {
 
 namespace {
 
-static constexpr uint64_t kDefaultFileBytes   = 64ULL << 20; // 64 MiB default for fresh regular file
-static constexpr uint32_t kDefaultAuSize      = 4096;
-static constexpr uint32_t kDefaultSegAus      = 1024; // 4 MiB segments
+static constexpr uint64_t kDefaultFileBytes =
+    64ULL << 20; // 64 MiB default for fresh regular file
+static constexpr uint32_t kDefaultAuSize = 4096;
+static constexpr uint32_t kDefaultSegAus = 1024; // 4 MiB segments
 
 struct ChunkKey {
     RawstdUUID id;
-    uint64_t   offset;
+    uint64_t offset;
 
     bool operator<(const ChunkKey& o) const noexcept {
         int c = rawstd_uuid_cmp(&id, &o.id);
-        if (c != 0) return c < 0;
+        if (c != 0)
+            return c < 0;
         return offset < o.offset;
     }
 };
 
 struct VersionEntry {
-    RawstdUUID  version_id;
-    uint64_t    snap_gen = 0;
+    RawstdUUID version_id;
+    uint64_t snap_gen = 0;
     std::string meta_str;
 };
 
 struct ChunkEntry {
-    uint32_t                  obj_id = 0;
-    uint64_t                  size   = 0;
-    std::string               meta_str;
-    RawstdUUID                create_idem_key{};
+    uint32_t obj_id = 0;
+    uint64_t size = 0;
+    std::string meta_str;
+    RawstdUUID create_idem_key{};
     std::vector<VersionEntry> versions;
 };
 
 uint64_t detect_device_size(const std::string& path, uint64_t requested_size) {
-    struct stat st {};
+    struct stat st{};
     if (::stat(path.c_str(), &st) == 0) {
         if (S_ISBLK(st.st_mode)) {
             int fd = ::open(path.c_str(), O_RDONLY);
-            if (fd < 0) RAWSTD_THROW_SYSTEM_ERROR(errno);
+            if (fd < 0)
+                RAWSTD_THROW_SYSTEM_ERROR(errno);
             uint64_t sz = 0;
             int rc = ::ioctl(fd, BLKGETSIZE64, &sz);
             int err = errno;
             ::close(fd);
-            if (rc != 0) RAWSTD_THROW_SYSTEM_ERROR(err);
-            return (requested_size > 0 && requested_size < sz) ? requested_size : sz;
+            if (rc != 0)
+                RAWSTD_THROW_SYSTEM_ERROR(err);
+            return (requested_size > 0 && requested_size < sz) ? requested_size
+                                                               : sz;
         }
-        if (S_ISREG(st.st_mode) && static_cast<uint64_t>(st.st_size) >= (16ULL << 20)) {
+        if (S_ISREG(st.st_mode) &&
+            static_cast<uint64_t>(st.st_size) >= (16ULL << 20)) {
             return static_cast<uint64_t>(st.st_size);
         }
     }
@@ -99,10 +105,10 @@ RawstdUUID str_to_uuid(const std::string& s) {
 struct StoreHandle {
     std::string path;
     std::unique_ptr<rawlog::IoUringDevice> dev;
-    std::unique_ptr<rawlog::Store>         store;
+    std::unique_ptr<rawlog::Store> store;
 
-    mutable std::mutex         catalog_mu;
-    uint32_t                   next_obj_id = 1;
+    mutable std::mutex catalog_mu;
+    uint32_t next_obj_id = 1;
     std::map<ChunkKey, ChunkEntry> chunks;
 
     void load_catalog_locked() {
@@ -110,26 +116,32 @@ struct StoreHandle {
         next_obj_id = 1;
         auto ids = store->list_objects();
         for (uint32_t obj_id : ids) {
-            if (obj_id >= next_obj_id) next_obj_id = obj_id + 1;
+            if (obj_id >= next_obj_id)
+                next_obj_id = obj_id + 1;
             std::vector<uint8_t> blob;
             if (!store->get_object_meta(obj_id, blob) || blob.empty()) {
                 continue;
             }
             auto item = nlohmann::json::parse(blob.begin(), blob.end());
-            ChunkKey key{str_to_uuid(item["id"].get<std::string>()), item["offset"].get<uint64_t>()};
+            ChunkKey key{
+                str_to_uuid(item["id"].get<std::string>()),
+                item["offset"].get<uint64_t>()
+            };
             ChunkEntry ce;
-            ce.obj_id   = obj_id;
-            ce.size     = item["size"].get<uint64_t>();
+            ce.obj_id = obj_id;
+            ce.size = item["size"].get<uint64_t>();
             ce.meta_str = item["meta"].get<std::string>();
             if (item.contains("idem")) {
-                ce.create_idem_key = str_to_uuid(item["idem"].get<std::string>());
+                ce.create_idem_key =
+                    str_to_uuid(item["idem"].get<std::string>());
             }
             if (item.contains("versions")) {
                 for (const auto& v : item["versions"]) {
                     VersionEntry ve;
-                    ve.version_id = str_to_uuid(v["version_id"].get<std::string>());
-                    ve.snap_gen   = v["snap_gen"].get<uint64_t>();
-                    ve.meta_str   = v["meta"].get<std::string>();
+                    ve.version_id =
+                        str_to_uuid(v["version_id"].get<std::string>());
+                    ve.snap_gen = v["snap_gen"].get<uint64_t>();
+                    ve.meta_str = v["meta"].get<std::string>();
                     ce.versions.push_back(std::move(ve));
                 }
             }
@@ -137,14 +149,15 @@ struct StoreHandle {
         }
     }
 
-    // O(1) per-chunk metadata staging: appends ONLY this chunk's ~200 B OBJ_META blob!
-    // Caller must flush asynchronously via _flush_async() AFTER releasing catalog_mu.
+    // O(1) per-chunk metadata staging: appends ONLY this chunk's ~200 B
+    // OBJ_META blob! Caller must flush asynchronously via _flush_async() AFTER
+    // releasing catalog_mu.
     void stage_chunk_meta_locked(const ChunkKey& key, const ChunkEntry& ce) {
         nlohmann::json item;
-        item["id"]     = uuid_to_str(key.id);
+        item["id"] = uuid_to_str(key.id);
         item["offset"] = key.offset;
-        item["size"]   = ce.size;
-        item["meta"]   = ce.meta_str;
+        item["size"] = ce.size;
+        item["meta"] = ce.meta_str;
         if (!rawstd_uuid_is_nil(&ce.create_idem_key)) {
             item["idem"] = uuid_to_str(ce.create_idem_key);
         }
@@ -153,13 +166,15 @@ struct StoreHandle {
             for (const auto& ve : ce.versions) {
                 nlohmann::json vj;
                 vj["version_id"] = uuid_to_str(ve.version_id);
-                vj["snap_gen"]   = ve.snap_gen;
-                vj["meta"]       = ve.meta_str;
+                vj["snap_gen"] = ve.snap_gen;
+                vj["meta"] = ve.meta_str;
                 item["versions"].push_back(std::move(vj));
             }
         }
         std::string s = item.dump();
-        if (!store->set_object_meta(ce.obj_id, s.data(), static_cast<uint32_t>(s.size()))) {
+        if (!store->set_object_meta(
+                ce.obj_id, s.data(), static_cast<uint32_t>(s.size())
+            )) {
             RAWSTD_THROW_SYSTEM_ERROR(EIO);
         }
     }
@@ -168,23 +183,31 @@ struct StoreHandle {
 namespace {
 
 struct RawOpenOpts {
-    uint64_t req_size  = 0;
-    uint32_t au_size   = kDefaultAuSize;
-    uint32_t seg_aus   = kDefaultSegAus;
-    bool     direct_io = true;
+    uint64_t req_size = 0;
+    uint32_t au_size = kDefaultAuSize;
+    uint32_t seg_aus = kDefaultSegAus;
+    bool direct_io = true;
 };
 
 uint64_t parse_size_str(const std::string& val) {
-    if (val.empty()) RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    if (val.empty())
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     size_t idx = 0;
     uint64_t num = std::stoull(val, &idx);
     if (idx < val.size()) {
-        char suf = static_cast<char>(std::tolower(static_cast<unsigned char>(val[idx])));
-        if (suf == 'k') num <<= 10;
-        else if (suf == 'm') num <<= 20;
-        else if (suf == 'g') num <<= 30;
-        else if (suf == 't') num <<= 40;
-        else RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+        char suf = static_cast<char>(
+            std::tolower(static_cast<unsigned char>(val[idx]))
+        );
+        if (suf == 'k')
+            num <<= 10;
+        else if (suf == 'm')
+            num <<= 20;
+        else if (suf == 'g')
+            num <<= 30;
+        else if (suf == 't')
+            num <<= 40;
+        else
+            RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
     return num;
 }
@@ -194,7 +217,9 @@ RawOpenOpts parse_query_opts(const std::string& query) {
     size_t pos = 0;
     while (pos < query.size()) {
         size_t amp = query.find('&', pos);
-        std::string kv = (amp == std::string::npos) ? query.substr(pos) : query.substr(pos, amp - pos);
+        std::string kv = (amp == std::string::npos)
+                             ? query.substr(pos)
+                             : query.substr(pos, amp - pos);
         size_t eq = kv.find('=');
         if (eq != std::string::npos) {
             std::string k = kv.substr(0, eq);
@@ -203,28 +228,32 @@ RawOpenOpts parse_query_opts(const std::string& query) {
                 opts.req_size = parse_size_str(v);
             } else if (k == "au_size") {
                 uint64_t au = parse_size_str(v);
-                if (au < rawlog::kBlockAlign || (au & (au - 1)) != 0 || au > (1ULL << 20)) {
+                if (au < rawlog::kBlockAlign || (au & (au - 1)) != 0 ||
+                    au > (1ULL << 20)) {
                     RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
                 }
                 opts.au_size = static_cast<uint32_t>(au);
             } else if (k == "seg_aus") {
                 uint64_t sa = std::stoull(v);
-                if (sa < 16 || sa > 65536) RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+                if (sa < 16 || sa > 65536)
+                    RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
                 opts.seg_aus = static_cast<uint32_t>(sa);
             } else if (k == "direct") {
                 opts.direct_io = (v != "0" && v != "false");
             }
         }
-        if (amp == std::string::npos) break;
+        if (amp == std::string::npos)
+            break;
         pos = amp + 1;
     }
     return opts;
 }
 
-// Lock-free C++20 awaitable bridging callback-based rawlog::Store async ops onto rawio::Queue
+// Lock-free C++20 awaitable bridging callback-based rawlog::Store async ops
+// onto rawio::Queue
 struct BoolCallbackAwaitable {
     std::function<void(std::function<void(bool)>)> starter;
-    bool             ok = false;
+    bool ok = false;
     std::atomic<int> state{0};
 
     bool await_ready() const noexcept { return false; }
@@ -245,7 +274,8 @@ struct BoolCallbackAwaitable {
 std::mutex g_registry_mu;
 std::unordered_map<std::string, std::weak_ptr<StoreHandle>> g_registry;
 
-std::shared_ptr<StoreHandle> open_or_format_handle(const std::string& path, const RawOpenOpts& opts) {
+std::shared_ptr<StoreHandle>
+open_or_format_handle(const std::string& path, const RawOpenOpts& opts) {
     std::lock_guard<std::mutex> lk(g_registry_mu);
     auto it = g_registry.find(path);
     if (it != g_registry.end()) {
@@ -257,7 +287,9 @@ std::shared_ptr<StoreHandle> open_or_format_handle(const std::string& path, cons
     uint64_t dev_bytes = detect_device_size(path, opts.req_size);
     auto h = std::make_shared<StoreHandle>();
     h->path = path;
-    h->dev  = std::make_unique<rawlog::IoUringDevice>(path, dev_bytes, opts.direct_io, 256);
+    h->dev = std::make_unique<rawlog::IoUringDevice>(
+        path, dev_bytes, opts.direct_io, 256
+    );
 
     rawlog::OpenStatus open_status = rawlog::OpenStatus::Ok;
     h->store = rawlog::Store::open(h->dev.get(), &open_status);
@@ -268,8 +300,8 @@ std::shared_ptr<StoreHandle> open_or_format_handle(const std::string& path, cons
             );
         }
         rawlog::StoreFormatConfig cfg;
-        cfg.au_size     = opts.au_size;
-        cfg.seg_aus     = opts.seg_aus;
+        cfg.au_size = opts.au_size;
+        cfg.seg_aus = opts.seg_aus;
         cfg.total_bytes = dev_bytes;
         h->store = rawlog::Store::format(h->dev.get(), cfg);
         if (!h->store) {
@@ -291,11 +323,11 @@ RawstorObjectMeta decode_to_object_meta(const std::string& meta_str) {
     rawstor::blk::Backend::meta_decode(
         meta_str, &m.state, &m.config, &m.promised, &m.accepted, &identity
     );
-    m.spec.size       = identity.size;
-    m.spec.width      = identity.width;
+    m.spec.size = identity.size;
+    m.spec.width = identity.width;
     m.spec.chunk_size = identity.chunk_size;
-    m.member_role     = identity.member_role;
-    m.writers         = 0;
+    m.member_role = identity.member_role;
+    m.writers = 0;
     std::memcpy(m.account_id, identity.account.bytes, sizeof(m.account_id));
     return m;
 }
@@ -328,17 +360,17 @@ rawstd::Task<void> Backend::_connect() {
         path = raw_path.substr(0, qpos);
         opts = parse_query_opts(raw_path.substr(qpos + 1));
     }
-    _handle     = open_or_format_handle(path, opts);
-    _io_adapter = std::make_unique<rawlog::RawioQueueAdapter>(&_queue, _handle->dev->fd());
+    _handle = open_or_format_handle(path, opts);
+    _io_adapter = std::make_unique<rawlog::RawioQueueAdapter>(
+        &_queue, _handle->dev->fd()
+    );
     co_return;
 }
 
 rawstd::Task<void> Backend::_flush_async() {
-    BoolCallbackAwaitable aw{
-        [this](std::function<void(bool)> cb) {
-            _handle->store->flush_async(_io_adapter.get(), std::move(cb));
-        }
-    };
+    BoolCallbackAwaitable aw{[this](std::function<void(bool)> cb) {
+        _handle->store->flush_async(_io_adapter.get(), std::move(cb));
+    }};
     if (!(co_await aw)) {
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
@@ -349,28 +381,27 @@ rawstd::Task<void> Backend::_read_async(
     uint32_t obj_id, uint32_t lba_au, void* aligned_buf, uint32_t len_aus,
     uint64_t snap_gen
 ) {
-    auto* dst        = static_cast<uint8_t*>(aligned_buf);
+    auto* dst = static_cast<uint8_t*>(aligned_buf);
     uint32_t au_size = _handle->store->config().au_size;
-    uint32_t rem     = len_aus;
+    uint32_t rem = len_aus;
     uint32_t cur_lba = lba_au;
-    size_t   pos     = 0;
+    size_t pos = 0;
 
     while (rem > 0) {
         uint16_t chunk = static_cast<uint16_t>(std::min<uint32_t>(rem, 65000));
-        BoolCallbackAwaitable aw{
-            [this, obj_id, cur_lba, dst, pos, chunk, snap_gen](std::function<void(bool)> cb) {
-                _handle->store->read_async(
-                    _io_adapter.get(), obj_id, cur_lba, dst + pos, chunk,
-                    std::move(cb), snap_gen
-                );
-            }
-        };
+        BoolCallbackAwaitable aw{[this, obj_id, cur_lba, dst, pos, chunk,
+                                  snap_gen](std::function<void(bool)> cb) {
+            _handle->store->read_async(
+                _io_adapter.get(), obj_id, cur_lba, dst + pos, chunk,
+                std::move(cb), snap_gen
+            );
+        }};
         if (!(co_await aw)) {
             RAWSTD_THROW_SYSTEM_ERROR(EIO);
         }
         cur_lba += chunk;
-        rem     -= chunk;
-        pos     += static_cast<size_t>(chunk) * au_size;
+        rem -= chunk;
+        pos += static_cast<size_t>(chunk) * au_size;
     }
     co_return;
 }
@@ -403,7 +434,8 @@ rawstd::Task<void> Backend::_write_meta(
         RawstorObjectBallot old_prom{}, old_acc{};
         rawstor::blk::Backend::ChunkIdentity identity{};
         rawstor::blk::Backend::meta_decode(
-            it->second.meta_str, &old_state, &old_cfg, &old_prom, &old_acc, &identity
+            it->second.meta_str, &old_state, &old_cfg, &old_prom, &old_acc,
+            &identity
         );
         if (owner) {
             identity.account = *owner;
@@ -419,12 +451,14 @@ rawstd::Task<void> Backend::_write_meta(
 }
 
 rawstd::Task<void> Backend::set_state(
-    const RawstdUUID& id, uint64_t offset,
-    RawstorObjectSyncStateValue expected, RawstorObjectSyncStateValue state
+    const RawstdUUID& id, uint64_t offset, RawstorObjectSyncStateValue expected,
+    RawstorObjectSyncStateValue state
 ) {
     RawstorObjectMeta m = (co_await meta(id, offset, RawstdUUID{})).front();
     if (m.state == expected) {
-        co_await _write_meta(id, offset, state, m.config, m.promised, m.accepted);
+        co_await _write_meta(
+            id, offset, state, m.config, m.promised, m.accepted
+        );
     }
     co_return;
 }
@@ -434,7 +468,9 @@ rawstd::Task<void> Backend::set_owner(
     const RawstdUUID& owner
 ) {
     RawstorObjectMeta m = (co_await meta(id, offset, RawstdUUID{})).front();
-    co_await _write_meta(id, offset, m.state, m.config, m.promised, m.accepted, &owner);
+    co_await _write_meta(
+        id, offset, m.state, m.config, m.promised, m.accepted, &owner
+    );
     co_return;
 }
 
@@ -464,7 +500,8 @@ rawstd::Task<void> Backend::list_chunks(
                     break;
                 }
             }
-            if (!has_ver) continue;
+            if (!has_ver)
+                continue;
         }
 
         RawstorObjectMeta m = decode_to_object_meta(ce.meta_str);
@@ -477,7 +514,7 @@ rawstd::Task<void> Backend::list_chunks(
 
         if (all.empty() || rawstd_uuid_cmp(&all.back().id, &key.id) != 0) {
             ChunkGroup g{};
-            g.id      = key.id;
+            g.id = key.id;
             g.account = rawstd_uuid_is_nil(&id) ? acc : RawstdUUID{};
             g.offsets.push_back(key.offset);
             all.push_back(std::move(g));
@@ -488,18 +525,20 @@ rawstd::Task<void> Backend::list_chunks(
 
     if (!rawstd_uuid_is_nil(&id)) {
         chunks = std::move(all);
-        token  = RawstdUUID{};
+        token = RawstdUUID{};
         co_return;
     }
 
     size_t start = 0;
     if (!rawstd_uuid_is_nil(&token)) {
-        while (start < all.size() && rawstd_uuid_cmp(&all[start].id, &token) <= 0) {
+        while (start < all.size() &&
+               rawstd_uuid_cmp(&all[start].id, &token) <= 0) {
             ++start;
         }
     }
 
-    unsigned int cap = (limit == 0) ? static_cast<unsigned int>(all.size()) : limit;
+    unsigned int cap =
+        (limit == 0) ? static_cast<unsigned int>(all.size()) : limit;
     RawstdUUID next_token{};
     for (size_t i = start; i < all.size(); ++i) {
         if (chunks.size() >= cap) {
@@ -526,8 +565,9 @@ rawstd::Task<void> Backend::create(
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
 
-    uint32_t au_size  = _handle->store->config().au_size;
-    uint32_t size_aus = static_cast<uint32_t>((chunk_bytes + au_size - 1) / au_size);
+    uint32_t au_size = _handle->store->config().au_size;
+    uint32_t size_aus =
+        static_cast<uint32_t>((chunk_bytes + au_size - 1) / au_size);
 
     ChunkKey key{id, offset};
     uint32_t obj_id = 0;
@@ -536,7 +576,9 @@ rawstd::Task<void> Backend::create(
         auto existing = _handle->chunks.find(key);
         if (existing != _handle->chunks.end()) {
             if (!rawstd_uuid_is_nil(&idempotency_key) &&
-                rawstd_uuid_cmp(&existing->second.create_idem_key, &idempotency_key) == 0) {
+                rawstd_uuid_cmp(
+                    &existing->second.create_idem_key, &idempotency_key
+                ) == 0) {
                 co_return; // Idempotent retry!
             }
             RAWSTD_THROW_SYSTEM_ERROR(EEXIST);
@@ -549,20 +591,21 @@ rawstd::Task<void> Backend::create(
 
         rawstor::blk::Backend::ChunkIdentity identity{};
         identity.member_role = member_role;
-        identity.width       = sp.width;
-        identity.chunk_size  = sp.chunk_size;
-        identity.size        = sp.size;
-        identity.account     = owner;
+        identity.width = sp.width;
+        identity.chunk_size = sp.chunk_size;
+        identity.size = sp.size;
+        identity.account = owner;
 
         RawstorObjectConfig cfg{};
         RawstorObjectBallot zero_ballot{};
 
         ChunkEntry ce;
-        ce.obj_id          = obj_id;
-        ce.size            = chunk_bytes;
+        ce.obj_id = obj_id;
+        ce.size = chunk_bytes;
         ce.create_idem_key = idempotency_key;
-        ce.meta_str        = rawstor::blk::Backend::meta_encode(
-            RAWSTOR_OBJECT_SYNC_STATE_CLEAN, cfg, zero_ballot, zero_ballot, identity
+        ce.meta_str = rawstor::blk::Backend::meta_encode(
+            RAWSTOR_OBJECT_SYNC_STATE_CLEAN, cfg, zero_ballot, zero_ballot,
+            identity
         );
 
         auto [it, _] = _handle->chunks.emplace(key, std::move(ce));
@@ -585,9 +628,8 @@ rawstd::Task<void> Backend::create(
     co_return;
 }
 
-rawstd::Task<void> Backend::remove(
-    const RawstdUUID&, const RawstdUUID& id, uint64_t offset
-) {
+rawstd::Task<void>
+Backend::remove(const RawstdUUID&, const RawstdUUID& id, uint64_t offset) {
     {
         std::lock_guard<std::mutex> lk(_handle->catalog_mu);
         auto it = _handle->chunks.find(ChunkKey{id, offset});
@@ -630,7 +672,9 @@ rawstd::Task<void> Backend::create_version(
         if (!_handle->store->create_snapshot(it->second.obj_id, snap_gen)) {
             RAWSTD_THROW_SYSTEM_ERROR(EIO);
         }
-        it->second.versions.push_back({version_id, snap_gen, it->second.meta_str});
+        it->second.versions.push_back(
+            {version_id, snap_gen, it->second.meta_str}
+        );
         _handle->stage_chunk_meta_locked(it->first, it->second);
     }
     co_await _flush_async();
@@ -651,13 +695,16 @@ rawstd::Task<void> Backend::remove_version(
             RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
         }
         auto& vers = it->second.versions;
-        auto vit = std::find_if(vers.begin(), vers.end(), [&](const VersionEntry& ve) {
-            return rawstd_uuid_cmp(&ve.version_id, &version_id) == 0;
-        });
+        auto vit =
+            std::find_if(vers.begin(), vers.end(), [&](const VersionEntry& ve) {
+                return rawstd_uuid_cmp(&ve.version_id, &version_id) == 0;
+            });
         if (vit == vers.end()) {
             RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
         }
-        if (!_handle->store->delete_snapshot(it->second.obj_id, vit->snap_gen)) {
+        if (!_handle->store->delete_snapshot(
+                it->second.obj_id, vit->snap_gen
+            )) {
             RAWSTD_THROW_SYSTEM_ERROR(EIO);
         }
         vers.erase(vit);
@@ -682,19 +729,24 @@ Backend::list_versions(const RawstdUUID& id, uint64_t offset) {
     co_return out;
 }
 
-rawstd::Task<std::vector<RawstorObjectMeta>>
-Backend::meta(const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id) {
+rawstd::Task<std::vector<RawstorObjectMeta>> Backend::meta(
+    const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id
+) {
     std::lock_guard<std::mutex> lk(_handle->catalog_mu);
     auto it = _handle->chunks.find(ChunkKey{id, offset});
     if (it == _handle->chunks.end()) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
     }
     if (rawstd_uuid_is_nil(&version_id)) {
-        co_return std::vector<RawstorObjectMeta>{decode_to_object_meta(it->second.meta_str)};
+        co_return std::vector<RawstorObjectMeta>{
+            decode_to_object_meta(it->second.meta_str)
+        };
     }
     for (const auto& ve : it->second.versions) {
         if (rawstd_uuid_cmp(&ve.version_id, &version_id) == 0) {
-            co_return std::vector<RawstorObjectMeta>{decode_to_object_meta(ve.meta_str)};
+            co_return std::vector<RawstorObjectMeta>{
+                decode_to_object_meta(ve.meta_str)
+            };
         }
     }
     RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
@@ -705,7 +757,9 @@ rawstd::Task<bool> Backend::sync_prepare(
     bool proposed, RawstorObjectMeta& m
 ) {
     if (proposed) {
-        co_await _write_meta(id, offset, m.state, m.config, m.promised, m.accepted);
+        co_await _write_meta(
+            id, offset, m.state, m.config, m.promised, m.accepted
+        );
     }
     co_return proposed;
 }
@@ -716,18 +770,20 @@ rawstd::Task<bool> Backend::sync_accept(
     RawstorObjectMeta& m
 ) {
     if (proposed) {
-        co_await _write_meta(id, offset, m.state, m.config, m.promised, m.accepted);
+        co_await _write_meta(
+            id, offset, m.state, m.config, m.promised, m.accepted
+        );
     }
     co_return proposed;
 }
 
 rawstd::Task<RawstorLocationInfo> Backend::info() {
     auto st = _handle->store->stats();
-    uint64_t au    = _handle->store->config().au_size;
+    uint64_t au = _handle->store->config().au_size;
     uint64_t total = _handle->store->config().total_bytes;
-    uint64_t used  = st.live_aus * au;
+    uint64_t used = st.live_aus * au;
     RawstorLocationInfo li{};
-    li.used  = used;
+    li.used = used;
     li.total = total;
     co_return li;
 }
@@ -743,11 +799,11 @@ rawstd::Task<void> Backend::set_object(
     if (it == _handle->chunks.end()) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
     }
-    _bound_obj_id   = it->second.obj_id;
+    _bound_obj_id = it->second.obj_id;
     _bound_snap_gen = rawlog::kGenInfinity;
-    _bound_size     = it->second.size;
-    _readonly       = (flags & RAWSTOR_READONLY) != 0;
-    _bound          = true;
+    _bound_size = it->second.size;
+    _readonly = (flags & RAWSTOR_READONLY) != 0;
+    _bound = true;
     co_return;
 }
 
@@ -765,11 +821,11 @@ rawstd::Task<void> Backend::set_version(
     }
     for (const auto& ve : it->second.versions) {
         if (rawstd_uuid_cmp(&ve.version_id, &version_id) == 0) {
-            _bound_obj_id   = it->second.obj_id;
+            _bound_obj_id = it->second.obj_id;
             _bound_snap_gen = ve.snap_gen;
-            _bound_size     = it->second.size;
-            _readonly       = true;
-            _bound          = true;
+            _bound_size = it->second.size;
+            _readonly = true;
+            _bound = true;
             co_return;
         }
     }
@@ -777,34 +833,39 @@ rawstd::Task<void> Backend::set_version(
 }
 
 rawstd::Task<size_t> Backend::pread(void* buf, size_t size, uint64_t offset) {
-    if (!_bound) RAWSTD_THROW_SYSTEM_ERROR(EBADF);
-    if (offset >= _bound_size) co_return 0;
+    if (!_bound)
+        RAWSTD_THROW_SYSTEM_ERROR(EBADF);
+    if (offset >= _bound_size)
+        co_return 0;
     size_t to_read = std::min<size_t>(size, _bound_size - offset);
-    if (to_read == 0) co_return 0;
+    if (to_read == 0)
+        co_return 0;
 
     uint32_t au_size = _handle->store->config().au_size;
     if (au_size == rawlog::kBlockAlign) {
         bool off_ok = (offset % rawlog::kBlockAlign) == 0;
         bool len_ok = (to_read % rawlog::kBlockAlign) == 0;
-        bool ptr_ok = (reinterpret_cast<uintptr_t>(buf) % rawlog::kBlockAlign) == 0;
+        bool ptr_ok =
+            (reinterpret_cast<uintptr_t>(buf) % rawlog::kBlockAlign) == 0;
         if (off_ok && len_ok && ptr_ok) {
             co_await _read_async(
                 _bound_obj_id,
-                static_cast<uint32_t>(offset / rawlog::kBlockAlign),
-                buf,
+                static_cast<uint32_t>(offset / rawlog::kBlockAlign), buf,
                 static_cast<uint32_t>(to_read / rawlog::kBlockAlign),
                 _bound_snap_gen
             );
             co_return to_read;
         }
 
-        // Unaligned offset/length/pointer: non-blocking async read via 4 KiB-aligned bounce buffer
+        // Unaligned offset/length/pointer: non-blocking async read via 4
+        // KiB-aligned bounce buffer
         uint64_t a_start = (offset / rawlog::kBlockAlign) * rawlog::kBlockAlign;
-        uint64_t a_end   = ((offset + to_read + rawlog::kBlockAlign - 1) / rawlog::kBlockAlign) * rawlog::kBlockAlign;
+        uint64_t a_end = ((offset + to_read + rawlog::kBlockAlign - 1) /
+                          rawlog::kBlockAlign) *
+                         rawlog::kBlockAlign;
         rawlog::AlignedBuffer tmp(a_end - a_start, rawlog::kBlockAlign);
         co_await _read_async(
-            _bound_obj_id,
-            static_cast<uint32_t>(a_start / rawlog::kBlockAlign),
+            _bound_obj_id, static_cast<uint32_t>(a_start / rawlog::kBlockAlign),
             tmp.ptr,
             static_cast<uint32_t>((a_end - a_start) / rawlog::kBlockAlign),
             _bound_snap_gen
@@ -814,17 +875,24 @@ rawstd::Task<size_t> Backend::pread(void* buf, size_t size, uint64_t offset) {
     }
 
     // Sub-AU (e.g. 64 KiB HDD) path via coalescing overlay
-    if ((offset % rawlog::kBlockAlign) == 0 && (to_read % rawlog::kBlockAlign) == 0) {
-        if (!_handle->store->read_bytes(_bound_obj_id, offset, buf, to_read, _bound_snap_gen)) {
+    if ((offset % rawlog::kBlockAlign) == 0 &&
+        (to_read % rawlog::kBlockAlign) == 0) {
+        if (!_handle->store->read_bytes(
+                _bound_obj_id, offset, buf, to_read, _bound_snap_gen
+            )) {
             RAWSTD_THROW_SYSTEM_ERROR(EIO);
         }
         co_return to_read;
     }
 
     uint64_t a_start = (offset / rawlog::kBlockAlign) * rawlog::kBlockAlign;
-    uint64_t a_end   = ((offset + to_read + rawlog::kBlockAlign - 1) / rawlog::kBlockAlign) * rawlog::kBlockAlign;
+    uint64_t a_end =
+        ((offset + to_read + rawlog::kBlockAlign - 1) / rawlog::kBlockAlign) *
+        rawlog::kBlockAlign;
     rawlog::AlignedBuffer tmp(a_end - a_start, rawlog::kBlockAlign);
-    if (!_handle->store->read_bytes(_bound_obj_id, a_start, tmp.ptr, a_end - a_start, _bound_snap_gen)) {
+    if (!_handle->store->read_bytes(
+            _bound_obj_id, a_start, tmp.ptr, a_end - a_start, _bound_snap_gen
+        )) {
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
     std::memcpy(buf, tmp.bytes() + (offset - a_start), to_read);
@@ -836,10 +904,12 @@ Backend::preadv(iovec* iov, unsigned int niov, size_t size, uint64_t offset) {
     size_t done = 0;
     for (unsigned int i = 0; i < niov && done < size; ++i) {
         size_t chunk = std::min(iov[i].iov_len, size - done);
-        if (chunk == 0) continue;
+        if (chunk == 0)
+            continue;
         size_t n = co_await pread(iov[i].iov_base, chunk, offset + done);
         done += n;
-        if (n < chunk) break;
+        if (n < chunk)
+            break;
     }
     co_return done;
 }
@@ -847,24 +917,34 @@ Backend::preadv(iovec* iov, unsigned int niov, size_t size, uint64_t offset) {
 rawstd::Task<size_t> Backend::pwrite(
     const void* buf, size_t size, uint64_t offset, bool sync, uint64_t
 ) {
-    if (!_bound || _readonly) RAWSTD_THROW_SYSTEM_ERROR(EBADF);
-    if (offset + size > _bound_size) RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
-    if (size == 0) co_return 0;
+    if (!_bound || _readonly)
+        RAWSTD_THROW_SYSTEM_ERROR(EBADF);
+    if (offset + size > _bound_size)
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    if (size == 0)
+        co_return 0;
 
-    if ((offset % rawlog::kBlockAlign) == 0 && (size % rawlog::kBlockAlign) == 0) {
+    if ((offset % rawlog::kBlockAlign) == 0 &&
+        (size % rawlog::kBlockAlign) == 0) {
         if (!_handle->store->write_bytes(_bound_obj_id, offset, buf, size)) {
             RAWSTD_THROW_SYSTEM_ERROR(ENOSPC);
         }
     } else {
         // Unaligned byte write RMW fallback via 4 KiB-aligned bounce buffer
         uint64_t a_start = (offset / rawlog::kBlockAlign) * rawlog::kBlockAlign;
-        uint64_t a_end   = ((offset + size + rawlog::kBlockAlign - 1) / rawlog::kBlockAlign) * rawlog::kBlockAlign;
+        uint64_t a_end =
+            ((offset + size + rawlog::kBlockAlign - 1) / rawlog::kBlockAlign) *
+            rawlog::kBlockAlign;
         rawlog::AlignedBuffer tmp(a_end - a_start, rawlog::kBlockAlign);
-        if (!_handle->store->read_bytes(_bound_obj_id, a_start, tmp.ptr, a_end - a_start)) {
+        if (!_handle->store->read_bytes(
+                _bound_obj_id, a_start, tmp.ptr, a_end - a_start
+            )) {
             RAWSTD_THROW_SYSTEM_ERROR(EIO);
         }
         std::memcpy(tmp.bytes() + (offset - a_start), buf, size);
-        if (!_handle->store->write_bytes(_bound_obj_id, a_start, tmp.ptr, a_end - a_start)) {
+        if (!_handle->store->write_bytes(
+                _bound_obj_id, a_start, tmp.ptr, a_end - a_start
+            )) {
             RAWSTD_THROW_SYSTEM_ERROR(ENOSPC);
         }
     }
@@ -888,8 +968,11 @@ rawstd::Task<size_t> Backend::pwritev(
     size_t done = 0;
     for (unsigned int i = 0; i < niov && done < size; ++i) {
         size_t chunk = std::min(iov[i].iov_len, size - done);
-        if (chunk == 0) continue;
-        size_t n = co_await pwrite(iov[i].iov_base, chunk, offset + done, false, epoch);
+        if (chunk == 0)
+            continue;
+        size_t n = co_await pwrite(
+            iov[i].iov_base, chunk, offset + done, false, epoch
+        );
         done += n;
     }
     if (sync) {
@@ -898,23 +981,25 @@ rawstd::Task<size_t> Backend::pwritev(
     co_return done;
 }
 
-rawstd::Task<size_t>
-Backend::discard(size_t size, uint64_t offset, uint64_t) {
-    if (!_bound || _readonly) RAWSTD_THROW_SYSTEM_ERROR(EBADF);
-    if (offset + size > _bound_size) RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+rawstd::Task<size_t> Backend::discard(size_t size, uint64_t offset, uint64_t) {
+    if (!_bound || _readonly)
+        RAWSTD_THROW_SYSTEM_ERROR(EBADF);
+    if (offset + size > _bound_size)
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
 
     uint32_t au_size = _handle->store->config().au_size;
     uint64_t a_start = ((offset + au_size - 1) / au_size) * au_size;
-    uint64_t a_end   = ((offset + size) / au_size) * au_size;
+    uint64_t a_end = ((offset + size) / au_size) * au_size;
     if (a_end > a_start) {
-        uint32_t lba_au  = static_cast<uint32_t>(a_start / au_size);
+        uint32_t lba_au = static_cast<uint32_t>(a_start / au_size);
         uint32_t rem_aus = static_cast<uint32_t>((a_end - a_start) / au_size);
         while (rem_aus > 0) {
-            uint16_t chunk = static_cast<uint16_t>(std::min<uint32_t>(rem_aus, 65000));
+            uint16_t chunk =
+                static_cast<uint16_t>(std::min<uint32_t>(rem_aus, 65000));
             if (!_handle->store->discard(_bound_obj_id, lba_au, chunk)) {
                 RAWSTD_THROW_SYSTEM_ERROR(EIO);
             }
-            lba_au  += chunk;
+            lba_au += chunk;
             rem_aus -= chunk;
         }
     }
@@ -924,14 +1009,17 @@ Backend::discard(size_t size, uint64_t offset, uint64_t) {
 rawstd::Task<size_t> Backend::write_zeroes(
     size_t size, uint64_t offset, bool /*unmap*/, bool sync, uint64_t epoch
 ) {
-    if (!_bound || _readonly) RAWSTD_THROW_SYSTEM_ERROR(EBADF);
-    if (offset + size > _bound_size) RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    if (!_bound || _readonly)
+        RAWSTD_THROW_SYSTEM_ERROR(EBADF);
+    if (offset + size > _bound_size)
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
 
     uint32_t au_size = _handle->store->config().au_size;
     if ((offset % au_size) == 0 && (size % au_size) == 0) {
         // Our logstore guarantees discarded AUs read back as zero!
         co_await discard(size, offset, epoch);
-        if (sync) co_await _flush_async();
+        if (sync)
+            co_await _flush_async();
         co_return size;
     }
 
@@ -947,7 +1035,8 @@ rawstd::Task<size_t> Backend::resync_write_zeroes(
 }
 
 rawstd::Task<void> Backend::flush(uint64_t) {
-    if (!_bound) RAWSTD_THROW_SYSTEM_ERROR(EBADF);
+    if (!_bound)
+        RAWSTD_THROW_SYSTEM_ERROR(EBADF);
     co_await _flush_async();
     co_return;
 }

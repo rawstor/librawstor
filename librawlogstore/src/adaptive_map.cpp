@@ -10,13 +10,16 @@ AdaptiveMap::DenseLeaf::DenseLeaf() {
 }
 
 uint16_t AdaptiveMap::DenseLeaf::get_gen(uint16_t idx) const {
-    if (wide_gen) return wide_gen[idx];
-    if (delta_gen) return static_cast<uint16_t>(base_gen + delta_gen[idx]);
+    if (wide_gen)
+        return wide_gen[idx];
+    if (delta_gen)
+        return static_cast<uint16_t>(base_gen + delta_gen[idx]);
     return base_gen;
 }
 
 void AdaptiveMap::DenseLeaf::promote_to_wide() {
-    if (wide_gen) return;
+    if (wide_gen)
+        return;
     wide_gen = std::make_unique<uint16_t[]>(kRegionAus);
     if (delta_gen) {
         for (uint16_t i = 0; i < kRegionAus; ++i) {
@@ -33,7 +36,8 @@ void AdaptiveMap::DenseLeaf::set_gen(uint16_t idx, uint16_t gen) {
         wide_gen[idx] = gen;
         return;
     }
-    if (!delta_gen && gen == base_gen) return;
+    if (!delta_gen && gen == base_gen)
+        return;
     if (gen >= base_gen && static_cast<uint32_t>(gen - base_gen) <= 255u) {
         if (!delta_gen) {
             delta_gen = std::make_unique<uint8_t[]>(kRegionAus);
@@ -47,12 +51,14 @@ void AdaptiveMap::DenseLeaf::set_gen(uint16_t idx, uint16_t gen) {
 }
 
 void AdaptiveMap::Region::promote_to_dense() {
-    if (dense) return;
+    if (dense)
+        return;
     dense = std::make_unique<DenseLeaf>();
     if (!extents.empty()) {
         uint16_t min_g = extents[0].birth_gen;
         for (const auto& e : extents) {
-            if (e.birth_gen < min_g) min_g = e.birth_gen;
+            if (e.birth_gen < min_g)
+                min_g = e.birth_gen;
         }
         dense->base_gen = min_g;
     }
@@ -72,25 +78,31 @@ AdaptiveMap::AdaptiveMap(uint32_t size_aus) {
 
 void AdaptiveMap::resize_aus(uint32_t new_size_aus) {
     size_aus_ = new_size_aus;
-    size_t num_regions = (static_cast<size_t>(size_aus_) + kRegionAus - 1) / kRegionAus;
+    size_t num_regions =
+        (static_cast<size_t>(size_aus_) + kRegionAus - 1) / kRegionAus;
     regions_.resize(num_regions);
 }
 
 MapLookup AdaptiveMap::lookup(uint32_t lba_au) const {
-    if (lba_au >= size_aus_) return {};
+    if (lba_au >= size_aus_)
+        return {};
     uint32_t reg_idx = lba_au / kRegionAus;
-    uint16_t in_reg  = static_cast<uint16_t>(lba_au % kRegionAus);
-    const auto& reg  = regions_[reg_idx];
+    uint16_t in_reg = static_cast<uint16_t>(lba_au % kRegionAus);
+    const auto& reg = regions_[reg_idx];
 
     if (reg.is_dense()) {
         uint32_t p = reg.dense->pba[in_reg];
-        if (p == kInvalidPba) return {};
+        if (p == kInvalidPba)
+            return {};
         return {p, reg.dense->get_gen(in_reg)};
     }
 
-    auto it = std::upper_bound(reg.extents.begin(), reg.extents.end(), in_reg,
-                               [](uint16_t off, const Extent& e) { return off < e.off; });
-    if (it == reg.extents.begin()) return {};
+    auto it = std::upper_bound(
+        reg.extents.begin(), reg.extents.end(), in_reg,
+        [](uint16_t off, const Extent& e) { return off < e.off; }
+    );
+    if (it == reg.extents.begin())
+        return {};
     --it;
     if (in_reg >= it->off && in_reg < it->off + it->len) {
         return {it->pba + (in_reg - it->off), it->birth_gen};
@@ -98,16 +110,19 @@ MapLookup AdaptiveMap::lookup(uint32_t lba_au) const {
     return {};
 }
 
-void AdaptiveMap::set_range(uint32_t lba_au, uint16_t len_aus, uint32_t pba_au, uint16_t birth_gen,
-                            const OldRangeCb& on_old) {
-    uint32_t rem     = len_aus;
+void AdaptiveMap::set_range(
+    uint32_t lba_au, uint16_t len_aus, uint32_t pba_au, uint16_t birth_gen,
+    const OldRangeCb& on_old
+) {
+    uint32_t rem = len_aus;
     uint32_t cur_lba = lba_au;
     uint32_t cur_pba = pba_au;
 
     while (rem > 0) {
         uint32_t reg_idx = cur_lba / kRegionAus;
-        uint16_t in_reg  = static_cast<uint16_t>(cur_lba % kRegionAus);
-        uint16_t take    = static_cast<uint16_t>(std::min<uint32_t>(rem, kRegionAus - in_reg));
+        uint16_t in_reg = static_cast<uint16_t>(cur_lba % kRegionAus);
+        uint16_t take =
+            static_cast<uint16_t>(std::min<uint32_t>(rem, kRegionAus - in_reg));
         uint16_t end_reg = static_cast<uint16_t>(in_reg + take);
 
         if (reg_idx >= regions_.size()) {
@@ -124,7 +139,8 @@ void AdaptiveMap::set_range(uint32_t lba_au, uint16_t len_aus, uint32_t pba_au, 
                     uint16_t run = 1;
                     while (i + run < end_reg) {
                         uint32_t np = reg.dense->pba[i + run];
-                        uint16_t ng = reg.dense->get_gen(static_cast<uint16_t>(i + run));
+                        uint16_t ng =
+                            reg.dense->get_gen(static_cast<uint16_t>(i + run));
                         if (np == old_p + run && ng == old_g) {
                             ++run;
                         } else {
@@ -140,13 +156,16 @@ void AdaptiveMap::set_range(uint32_t lba_au, uint16_t len_aus, uint32_t pba_au, 
                 }
             }
             if (in_reg == 0 && take == kRegionAus) {
-                // Full-region contiguous overwrite: demote dense leaf back to a single 12 B Extent!
+                // Full-region contiguous overwrite: demote dense leaf back to a
+                // single 12 B Extent!
                 reg.dense.reset();
                 reg.extents.push_back({0, kRegionAus, cur_pba, birth_gen, 0});
             } else {
                 for (uint16_t k = 0; k < take; ++k) {
                     reg.dense->pba[in_reg + k] = cur_pba + k;
-                    reg.dense->set_gen(static_cast<uint16_t>(in_reg + k), birth_gen);
+                    reg.dense->set_gen(
+                        static_cast<uint16_t>(in_reg + k), birth_gen
+                    );
                 }
             }
         } else {
@@ -181,17 +200,20 @@ void AdaptiveMap::set_range(uint32_t lba_au, uint16_t len_aus, uint32_t pba_au, 
                     push_coalesced(e);
                 } else {
                     if (e.off < in_reg) {
-                        uint16_t left_len = static_cast<uint16_t>(in_reg - e.off);
-                        push_coalesced({e.off, left_len, e.pba, e.birth_gen, 0});
+                        uint16_t left_len =
+                            static_cast<uint16_t>(in_reg - e.off);
+                        push_coalesced(
+                            {e.off, left_len, e.pba, e.birth_gen, 0}
+                        );
                     }
                     uint16_t ov_start = std::max(e.off, in_reg);
-                    uint16_t ov_end   = std::min(e_end, end_reg);
-                    uint16_t ov_len   = static_cast<uint16_t>(ov_end - ov_start);
+                    uint16_t ov_end = std::min(e_end, end_reg);
+                    uint16_t ov_len = static_cast<uint16_t>(ov_end - ov_start);
                     if (on_old && ov_len > 0) {
-                        on_old(reg_idx * kRegionAus + ov_start,
-                               e.pba + (ov_start - e.off),
-                               ov_len,
-                               e.birth_gen);
+                        on_old(
+                            reg_idx * kRegionAus + ov_start,
+                            e.pba + (ov_start - e.off), ov_len, e.birth_gen
+                        );
                     }
                     if (!inserted) {
                         push_coalesced(neo);
@@ -199,8 +221,12 @@ void AdaptiveMap::set_range(uint32_t lba_au, uint16_t len_aus, uint32_t pba_au, 
                     }
                     if (e_end > end_reg) {
                         uint16_t right_off = end_reg;
-                        uint16_t right_len = static_cast<uint16_t>(e_end - end_reg);
-                        push_coalesced({right_off, right_len, e.pba + (right_off - e.off), e.birth_gen, 0});
+                        uint16_t right_len =
+                            static_cast<uint16_t>(e_end - end_reg);
+                        push_coalesced(
+                            {right_off, right_len, e.pba + (right_off - e.off),
+                             e.birth_gen, 0}
+                        );
                     }
                 }
             }
@@ -216,21 +242,25 @@ void AdaptiveMap::set_range(uint32_t lba_au, uint16_t len_aus, uint32_t pba_au, 
 
         cur_lba += take;
         cur_pba += take;
-        rem     -= take;
+        rem -= take;
     }
 }
 
-void AdaptiveMap::clear_range(uint32_t lba_au, uint16_t len_aus, const OldRangeCb& on_old) {
-    uint32_t rem     = len_aus;
+void AdaptiveMap::clear_range(
+    uint32_t lba_au, uint16_t len_aus, const OldRangeCb& on_old
+) {
+    uint32_t rem = len_aus;
     uint32_t cur_lba = lba_au;
 
     while (rem > 0 && cur_lba < size_aus_) {
         uint32_t reg_idx = cur_lba / kRegionAus;
-        uint16_t in_reg  = static_cast<uint16_t>(cur_lba % kRegionAus);
-        uint16_t take    = static_cast<uint16_t>(std::min<uint32_t>(rem, kRegionAus - in_reg));
+        uint16_t in_reg = static_cast<uint16_t>(cur_lba % kRegionAus);
+        uint16_t take =
+            static_cast<uint16_t>(std::min<uint32_t>(rem, kRegionAus - in_reg));
         uint16_t end_reg = static_cast<uint16_t>(in_reg + take);
 
-        if (reg_idx >= regions_.size()) break;
+        if (reg_idx >= regions_.size())
+            break;
         auto& reg = regions_[reg_idx];
 
         if (reg.is_dense()) {
@@ -242,7 +272,8 @@ void AdaptiveMap::clear_range(uint32_t lba_au, uint16_t len_aus, const OldRangeC
                     uint16_t run = 1;
                     while (i + run < end_reg) {
                         uint32_t np = reg.dense->pba[i + run];
-                        uint16_t ng = reg.dense->get_gen(static_cast<uint16_t>(i + run));
+                        uint16_t ng =
+                            reg.dense->get_gen(static_cast<uint16_t>(i + run));
                         if (np == old_p + run && ng == old_g) {
                             ++run;
                         } else {
@@ -265,7 +296,8 @@ void AdaptiveMap::clear_range(uint32_t lba_au, uint16_t len_aus, const OldRangeC
                     reg.dense->delta_gen[in_reg + k] = 0;
                 }
             }
-            // If dense region is now completely empty, demote back to extent mode to free RAM!
+            // If dense region is now completely empty, demote back to extent
+            // mode to free RAM!
             bool any_live = false;
             for (uint16_t k = 0; k < kRegionAus; ++k) {
                 if (reg.dense->pba[k] != kInvalidPba) {
@@ -285,20 +317,25 @@ void AdaptiveMap::clear_range(uint32_t lba_au, uint16_t len_aus, const OldRangeC
                     next.push_back(e);
                 } else {
                     if (e.off < in_reg) {
-                        next.push_back({e.off, static_cast<uint16_t>(in_reg - e.off), e.pba, e.birth_gen, 0});
+                        next.push_back(
+                            {e.off, static_cast<uint16_t>(in_reg - e.off),
+                             e.pba, e.birth_gen, 0}
+                        );
                     }
                     uint16_t ov_start = std::max(e.off, in_reg);
-                    uint16_t ov_end   = std::min(e_end, end_reg);
-                    uint16_t ov_len   = static_cast<uint16_t>(ov_end - ov_start);
+                    uint16_t ov_end = std::min(e_end, end_reg);
+                    uint16_t ov_len = static_cast<uint16_t>(ov_end - ov_start);
                     if (on_old && ov_len > 0) {
-                        on_old(reg_idx * kRegionAus + ov_start,
-                               e.pba + (ov_start - e.off),
-                               ov_len,
-                               e.birth_gen);
+                        on_old(
+                            reg_idx * kRegionAus + ov_start,
+                            e.pba + (ov_start - e.off), ov_len, e.birth_gen
+                        );
                     }
                     if (e_end > end_reg) {
-                        next.push_back({end_reg, static_cast<uint16_t>(e_end - end_reg),
-                                        e.pba + (end_reg - e.off), e.birth_gen, 0});
+                        next.push_back(
+                            {end_reg, static_cast<uint16_t>(e_end - end_reg),
+                             e.pba + (end_reg - e.off), e.birth_gen, 0}
+                        );
                     }
                 }
             }
@@ -306,14 +343,14 @@ void AdaptiveMap::clear_range(uint32_t lba_au, uint16_t len_aus, const OldRangeC
         }
 
         cur_lba += take;
-        rem     -= take;
+        rem -= take;
     }
 }
 
 void AdaptiveMap::for_each_live(const LiveRangeCb& cb) const {
     for (uint32_t r = 0; r < regions_.size(); ++r) {
         const auto& reg = regions_[r];
-        uint32_t base   = r * kRegionAus;
+        uint32_t base = r * kRegionAus;
         if (reg.is_dense()) {
             uint16_t i = 0;
             while (i < kRegionAus) {
@@ -326,7 +363,8 @@ void AdaptiveMap::for_each_live(const LiveRangeCb& cb) const {
                 uint16_t run = 1;
                 while (i + run < kRegionAus) {
                     uint32_t np = reg.dense->pba[i + run];
-                    uint16_t ng = reg.dense->get_gen(static_cast<uint16_t>(i + run));
+                    uint16_t ng =
+                        reg.dense->get_gen(static_cast<uint16_t>(i + run));
                     if (np == p + run && ng == g) {
                         ++run;
                     } else {
@@ -348,14 +386,18 @@ bool AdaptiveMap::is_dense_region(uint32_t reg_idx) const {
     return reg_idx < regions_.size() && regions_[reg_idx].is_dense();
 }
 
-bool AdaptiveMap::export_dense_region(uint32_t obj_id, uint32_t reg_idx, CompactDenseRegion& out) const {
-    if (reg_idx >= regions_.size() || !regions_[reg_idx].is_dense()) return false;
+bool AdaptiveMap::export_dense_region(
+    uint32_t obj_id, uint32_t reg_idx, CompactDenseRegion& out
+) const {
+    if (reg_idx >= regions_.size() || !regions_[reg_idx].is_dense())
+        return false;
     const auto& d = *regions_[reg_idx].dense;
-    out.obj_id        = obj_id;
-    out.reg_idx       = reg_idx;
-    bool has_nonzero  = (d.base_gen != 0) || (d.delta_gen != nullptr) || (d.wide_gen != nullptr);
+    out.obj_id = obj_id;
+    out.reg_idx = reg_idx;
+    bool has_nonzero = (d.base_gen != 0) || (d.delta_gen != nullptr) ||
+                       (d.wide_gen != nullptr);
     out.has_birth_gen = has_nonzero ? 1u : 0u;
-    out.reserved      = 0;
+    out.reserved = 0;
     std::memcpy(out.pba, d.pba, sizeof(out.pba));
     if (has_nonzero) {
         for (uint16_t i = 0; i < kRegionAus; ++i) {
@@ -386,7 +428,8 @@ void AdaptiveMap::import_dense_region(const CompactDenseRegion& in) {
         bool any_live = false;
         for (uint16_t i = 0; i < kRegionAus; ++i) {
             if (in.pba[i] != kInvalidPba) {
-                if (in.birth_gen[i] < min_g) min_g = in.birth_gen[i];
+                if (in.birth_gen[i] < min_g)
+                    min_g = in.birth_gen[i];
                 any_live = true;
             }
         }
