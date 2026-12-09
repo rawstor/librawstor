@@ -136,6 +136,7 @@ jobs:
 
   export:
     needs: perftest
+    if: github.actor != 'dependabot[bot]'
 
     runs-on: ubuntu-latest
 
