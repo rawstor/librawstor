@@ -405,12 +405,6 @@ bool Store::alloc_aus_locked(uint16_t want_aus, SmallRuns& out_runs) {
     return true;
 }
 
-void Store::record_staged_seq_locked(StagingBuffer& stg) {
-    uint64_t seq = staged_seq_.fetch_add(1, std::memory_order_acq_rel) + 1;
-    if (stg.min_seq == 0 || seq < stg.min_seq) stg.min_seq = seq;
-    if (seq > stg.max_seq) stg.max_seq = seq;
-}
-
 Store::MetaLogCheckpoint Store::save_meta_log_checkpoint() const {
     return {meta_chain_.size(), meta_head_off_, next_lsn_};
 }
@@ -426,8 +420,7 @@ void Store::rollback_meta_log_checkpoint(const MetaLogCheckpoint& cp) {
     next_lsn_      = cp.next_lsn;
 }
 
-void Store::wait_if_compact_quiesced() {
-    if (!compact_quiesce_.load(std::memory_order_acquire)) return;
+void Store::wait_compact_quiesce_slow() {
     std::unique_lock<std::mutex> qlk(quiesce_mu_);
     quiesce_cv_.wait(qlk, [&] {
         return !compact_quiesce_.load(std::memory_order_acquire);
@@ -1585,8 +1578,9 @@ bool Store::should_auto_compact() const {
 }
 
 bool Store::should_force_compact_quiesce() const {
+    if (meta_chain_.size() >= 3) return true;
     ReadGuard lk(mu_);
-    return free_seg_count_ <= kReservedMetaFreeSegs + 1 || meta_chain_.size() >= 6;
+    return free_seg_count_ == 0 && meta_chain_.size() >= 2;
 }
 
 bool Store::acquire_sync_flush_lane(bool piggyback, uint64_t want_seq) {
@@ -1687,6 +1681,9 @@ bool Store::submit_pending_io(bool do_fsync, uint64_t want_seq) {
 }
 
 bool Store::submit_pending_io_under_flush_lane(bool do_fsync, uint64_t& done_seq, bool allow_auto_compact) {
+    if (!do_fsync && allow_auto_compact && meta_chain_.size() >= 3) {
+        do_fsync = true; // Promote to durable flush so quarantine & meta compaction can reclaim segments
+    }
     uint8_t  flushing_idx = 0;
     bool     nothing_to_write = false;
     uint64_t prev_lsn_if_empty = 0;
@@ -1697,6 +1694,7 @@ bool Store::submit_pending_io_under_flush_lane(bool do_fsync, uint64_t& done_seq
         batch_seq = staged_seq_.load(std::memory_order_acquire);
         auto& cur = staging_[active_staging_];
         if (cur.meta.empty() && cur.used == 0 && cur.obj_metas.empty() &&
+            cur.slot_cursor.load(std::memory_order_acquire) == 0 &&
             cur.writers_in_flight.load(std::memory_order_acquire) == 0) {
             nothing_to_write  = true;
             prev_lsn_if_empty = next_lsn_ - 1;
@@ -1729,8 +1727,8 @@ bool Store::submit_pending_io_under_flush_lane(bool do_fsync, uint64_t& done_seq
     while (flushing.writers_in_flight.load(std::memory_order_acquire) > 0) {
         std::this_thread::yield();
     }
-    // Compute exact contiguous prefix guaranteed to be in `flushing` (never include ops in new active buffer!)
-    {
+    // Compute exact contiguous prefix guaranteed to be in `flushing` (only needed when do_fsync is true!)
+    if (do_fsync) {
         ReadGuard lk(mu_);
         const auto& other = staging_[active_staging_];
         if (other.min_seq > 0) {
@@ -1767,7 +1765,7 @@ bool Store::submit_pending_io_under_flush_lane(bool do_fsync, uint64_t& done_seq
         return false;
     };
 
-    uint64_t batch_lsn = durable_lsn_;
+    uint64_t batch_lsn = (next_lsn_ > 1) ? (next_lsn_ - 1) : 0;
     if (!flushing.meta.empty() || !reqs.empty()) {
         uint32_t payload_bytes = static_cast<uint32_t>(flushing.meta.size() * sizeof(MetaRecord));
         if (!append_meta_batch_under_flush_mu(kBatchFlagNormal,
@@ -1972,6 +1970,7 @@ void Store::start_async_flush_wave(AsyncIoQueue* q, uint64_t /*want_seq*/, std::
         batch_seq = staged_seq_.load(std::memory_order_acquire);
         auto& cur = staging_[active_staging_];
         if (cur.meta.empty() && cur.used == 0 && cur.obj_metas.empty() &&
+            cur.slot_cursor.load(std::memory_order_acquire) == 0 &&
             cur.writers_in_flight.load(std::memory_order_acquire) == 0) {
             nothing_to_write  = true;
             prev_lsn_if_empty = next_lsn_ - 1;
@@ -2035,7 +2034,7 @@ void Store::start_async_flush_wave(AsyncIoQueue* q, uint64_t /*want_seq*/, std::
     ctx->q            = q;
     ctx->flushing_idx = flushing_idx;
     ctx->batch_seq    = batch_seq;
-    ctx->batch_lsn    = durable_lsn_;
+    ctx->batch_lsn    = (next_lsn_ > 1) ? (next_lsn_ - 1) : 0;
     ctx->cp           = save_meta_log_checkpoint();
     ctx->leader_cb    = std::move(cb);
 

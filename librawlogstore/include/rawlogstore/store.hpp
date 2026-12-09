@@ -557,13 +557,22 @@ private:
         uint32_t head_off   = 0;
         uint64_t next_lsn   = 0;
     };
-    void record_staged_seq_locked(StagingBuffer& stg);
+    inline void record_staged_seq_locked(StagingBuffer& stg) {
+        uint64_t seq = staged_seq_.load(std::memory_order_relaxed) + 1;
+        staged_seq_.store(seq, std::memory_order_release);
+        if (stg.min_seq == 0 || seq < stg.min_seq) stg.min_seq = seq;
+        if (seq > stg.max_seq) stg.max_seq = seq;
+    }
     MetaLogCheckpoint save_meta_log_checkpoint() const;
     void rollback_meta_log_checkpoint(const MetaLogCheckpoint& cp);
     bool flush_sub_au_cache();
     bool submit_pending_io(bool do_fsync, uint64_t want_seq = 0);
     bool submit_pending_io_under_flush_lane(bool do_fsync, uint64_t& done_seq, bool allow_auto_compact);
-    void wait_if_compact_quiesced();
+    inline void wait_if_compact_quiesced() {
+        if (__builtin_expect(!compact_quiesce_.load(std::memory_order_relaxed), 1)) return;
+        wait_compact_quiesce_slow();
+    }
+    void wait_compact_quiesce_slow();
     bool append_meta_batch_under_flush_mu(uint32_t flags, const void* payload, uint32_t payload_bytes,
                                           uint32_t record_count, std::vector<IoRequest>& extra_reqs,
                                           uint64_t& out_batch_lsn, bool do_submit_now);
@@ -653,8 +662,9 @@ private:
     std::vector<AsyncFlushWaiter> async_flush_waiters_;
 
     // Brief write-quiesce gate used ONLY when urgent compaction must drain active staging
-    std::atomic<bool>             compact_quiesce_{false};
-    std::mutex                    quiesce_mu_;
+    // Isolated on its own cache line to prevent false sharing with flush_lane_mu_ on 4T/8T writes.
+    alignas(64) std::atomic<bool> compact_quiesce_{false};
+    alignas(64) std::mutex        quiesce_mu_;
     std::condition_variable       quiesce_cv_;
 
     bool acquire_sync_flush_lane(bool piggyback, uint64_t want_seq);
