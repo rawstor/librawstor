@@ -2,10 +2,12 @@
 // (stage 2)"), exercised against a real rawstor::mdsserver::Server +
 // rawstor::ostserver::Server pair (object_env.hpp) -- the actual wire
 // path a `mds://` target goes through, not a hand-scripted mock of it.
-// The OST's only backend is file://, which has no native CoW, so every
-// case here is a negative-path/error-propagation test: the positive CoW
-// path needs a live zfs pool and isn't reachable from a portable test
-// (see object_env.hpp's own doc comment).
+// The OST's only backend is file://, which has no native CoW. These tests
+// therefore cover copy-based version/snapshot behavior (including successful
+// create/remove flows) rather than native CoW semantics; native CoW paths
+// need a backend with native snapshots (a live zfs pool or an LVM volume
+// group) and aren't reachable from a portable test (see object_env.hpp's own
+// doc comment).
 #include "backend.hpp"
 #include "location.hpp"
 #include "object.hpp"
