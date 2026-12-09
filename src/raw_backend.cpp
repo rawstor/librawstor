@@ -27,7 +27,6 @@ namespace raw {
 
 namespace {
 
-static constexpr uint32_t kCatalogObjId       = 0;
 static constexpr uint64_t kDefaultFileBytes   = 64ULL << 20; // 64 MiB default for fresh regular file
 static constexpr uint32_t kDefaultAuSize      = 4096;
 static constexpr uint32_t kDefaultSegAus      = 1024; // 4 MiB segments
@@ -53,6 +52,7 @@ struct ChunkEntry {
     uint32_t                  obj_id = 0;
     uint64_t                  size   = 0;
     std::string               meta_str;
+    RawstdUUID                create_idem_key{};
     std::vector<VersionEntry> versions;
 };
 
@@ -104,18 +104,22 @@ struct StoreHandle {
     void load_catalog_locked() {
         chunks.clear();
         next_obj_id = 1;
-        std::vector<uint8_t> blob;
-        if (!store->get_object_meta(kCatalogObjId, blob) || blob.empty()) {
-            return;
-        }
-        auto j = nlohmann::json::parse(blob.begin(), blob.end());
-        next_obj_id = j.value("next_obj_id", 1u);
-        for (const auto& item : j["chunks"]) {
+        auto ids = store->list_objects();
+        for (uint32_t obj_id : ids) {
+            if (obj_id >= next_obj_id) next_obj_id = obj_id + 1;
+            std::vector<uint8_t> blob;
+            if (!store->get_object_meta(obj_id, blob) || blob.empty()) {
+                continue;
+            }
+            auto item = nlohmann::json::parse(blob.begin(), blob.end());
             ChunkKey key{str_to_uuid(item["id"].get<std::string>()), item["offset"].get<uint64_t>()};
             ChunkEntry ce;
-            ce.obj_id   = item["obj_id"].get<uint32_t>();
+            ce.obj_id   = obj_id;
             ce.size     = item["size"].get<uint64_t>();
             ce.meta_str = item["meta"].get<std::string>();
+            if (item.contains("idem")) {
+                ce.create_idem_key = str_to_uuid(item["idem"].get<std::string>());
+            }
             if (item.contains("versions")) {
                 for (const auto& v : item["versions"]) {
                     VersionEntry ve;
@@ -129,31 +133,28 @@ struct StoreHandle {
         }
     }
 
-    void persist_catalog_locked() {
-        nlohmann::json j;
-        j["next_obj_id"] = next_obj_id;
-        j["chunks"]      = nlohmann::json::array();
-        for (const auto& [key, ce] : chunks) {
-            nlohmann::json item;
-            item["id"]     = uuid_to_str(key.id);
-            item["offset"] = key.offset;
-            item["obj_id"] = ce.obj_id;
-            item["size"]   = ce.size;
-            item["meta"]   = ce.meta_str;
-            if (!ce.versions.empty()) {
-                item["versions"] = nlohmann::json::array();
-                for (const auto& ve : ce.versions) {
-                    nlohmann::json vj;
-                    vj["version_id"] = uuid_to_str(ve.version_id);
-                    vj["snap_gen"]   = ve.snap_gen;
-                    vj["meta"]       = ve.meta_str;
-                    item["versions"].push_back(std::move(vj));
-                }
-            }
-            j["chunks"].push_back(std::move(item));
+    // O(1) per-chunk metadata persistence: writes ONLY this chunk's ~200 B OBJ_META blob!
+    void persist_chunk_locked(const ChunkKey& key, const ChunkEntry& ce) {
+        nlohmann::json item;
+        item["id"]     = uuid_to_str(key.id);
+        item["offset"] = key.offset;
+        item["size"]   = ce.size;
+        item["meta"]   = ce.meta_str;
+        if (!rawstd_uuid_is_nil(&ce.create_idem_key)) {
+            item["idem"] = uuid_to_str(ce.create_idem_key);
         }
-        std::string s = j.dump();
-        if (!store->set_object_meta(kCatalogObjId, s.data(), static_cast<uint32_t>(s.size()))) {
+        if (!ce.versions.empty()) {
+            item["versions"] = nlohmann::json::array();
+            for (const auto& ve : ce.versions) {
+                nlohmann::json vj;
+                vj["version_id"] = uuid_to_str(ve.version_id);
+                vj["snap_gen"]   = ve.snap_gen;
+                vj["meta"]       = ve.meta_str;
+                item["versions"].push_back(std::move(vj));
+            }
+        }
+        std::string s = item.dump();
+        if (!store->set_object_meta(ce.obj_id, s.data(), static_cast<uint32_t>(s.size()))) {
             RAWSTD_THROW_SYSTEM_ERROR(EIO);
         }
         if (!store->flush()) {
@@ -189,9 +190,6 @@ std::shared_ptr<StoreHandle> open_or_format_handle(const std::string& path, uint
         cfg.total_bytes = dev_bytes;
         h->store = rawlog::Store::format(h->dev.get(), cfg);
         if (!h->store) {
-            RAWSTD_THROW_SYSTEM_ERROR(EIO);
-        }
-        if (!h->store->create_object(kCatalogObjId, 1) || !h->store->flush()) {
             RAWSTD_THROW_SYSTEM_ERROR(EIO);
         }
     }
@@ -290,7 +288,7 @@ void Backend::_write_meta(
     it->second.meta_str = rawstor::blk::Backend::meta_encode(
         state, config, promised, accepted, identity
     );
-    _handle->persist_catalog_locked();
+    _handle->persist_chunk_locked(it->first, it->second);
 }
 
 rawstd::Task<void> Backend::set_state(
@@ -388,7 +386,7 @@ rawstd::Task<void> Backend::list_chunks(
 }
 
 rawstd::Task<void> Backend::create(
-    const RawstdUUID&, const RawstdUUID& id, uint64_t offset,
+    const RawstdUUID& idempotency_key, const RawstdUUID& id, uint64_t offset,
     const RawstorObjectSpec& sp, RawstorMemberRole member_role,
     const RawstdUUID& owner
 ) {
@@ -406,7 +404,12 @@ rawstd::Task<void> Backend::create(
 
     std::lock_guard<std::mutex> lk(_handle->catalog_mu);
     ChunkKey key{id, offset};
-    if (_handle->chunks.contains(key)) {
+    auto existing = _handle->chunks.find(key);
+    if (existing != _handle->chunks.end()) {
+        if (!rawstd_uuid_is_nil(&idempotency_key) &&
+            rawstd_uuid_cmp(&existing->second.create_idem_key, &idempotency_key) == 0) {
+            co_return; // Idempotent retry!
+        }
         RAWSTD_THROW_SYSTEM_ERROR(EEXIST);
     }
 
@@ -426,14 +429,15 @@ rawstd::Task<void> Backend::create(
     RawstorObjectBallot zero_ballot{};
 
     ChunkEntry ce;
-    ce.obj_id   = obj_id;
-    ce.size     = chunk_bytes;
-    ce.meta_str = rawstor::blk::Backend::meta_encode(
+    ce.obj_id          = obj_id;
+    ce.size            = chunk_bytes;
+    ce.create_idem_key = idempotency_key;
+    ce.meta_str        = rawstor::blk::Backend::meta_encode(
         RAWSTOR_OBJECT_SYNC_STATE_CLEAN, cfg, zero_ballot, zero_ballot, identity
     );
 
-    _handle->chunks.emplace(key, std::move(ce));
-    _handle->persist_catalog_locked();
+    auto [it, _] = _handle->chunks.emplace(key, std::move(ce));
+    _handle->persist_chunk_locked(it->first, it->second);
     co_return;
 }
 
@@ -449,11 +453,10 @@ rawstd::Task<void> Backend::remove(
         RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
     }
     uint32_t obj_id = it->second.obj_id;
-    if (!_handle->store->delete_object(obj_id)) {
+    if (!_handle->store->delete_object(obj_id) || !_handle->store->flush()) {
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
     _handle->chunks.erase(it);
-    _handle->persist_catalog_locked();
     co_return;
 }
 
@@ -480,7 +483,7 @@ rawstd::Task<void> Backend::create_version(
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
     it->second.versions.push_back({version_id, snap_gen, it->second.meta_str});
-    _handle->persist_catalog_locked();
+    _handle->persist_chunk_locked(it->first, it->second);
     co_return;
 }
 
@@ -507,7 +510,7 @@ rawstd::Task<void> Backend::remove_version(
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
     vers.erase(vit);
-    _handle->persist_catalog_locked();
+    _handle->persist_chunk_locked(it->first, it->second);
     co_return;
 }
 

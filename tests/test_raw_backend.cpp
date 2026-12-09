@@ -2,18 +2,28 @@
 #include "raw_backend.hpp"
 #include "tmp_dir.hpp"
 
+#include <ost/server.hpp>
+
 #include <rawio/queue.hpp>
 
+#include <rawstd/pipe.hpp>
 #include <rawstd/uri.hpp>
 #include <rawstd/uuid.h>
 
 #include <rawstor/object.h>
+#include <rawstor/rawio.h>
 #include <rawstor/target.h>
 
 #include <gtest/gtest.h>
 
 #include <cstring>
+#include <future>
+#include <netinet/in.h>
 #include <string>
+#include <sys/socket.h>
+#include <system_error>
+#include <thread>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -132,6 +142,252 @@ TEST(RawBackendTest, LifecycleReadWriteSnapshotsAndReopen) {
         run_task(*q, b->remove(idem, id, 0));
         run_task(*q, b->close());
     }
+}
+
+TEST(RawBackendTest, IdempotencyPaginationAndReadOnlyErrors) {
+    rawstor::tests::TmpDir dir;
+    std::string store_path = (dir.path() / "raw_idem.img").string();
+    rawstd::URI uri("raw://" + store_path + "?size=33554432");
+
+    auto q = rawio::Queue::create(64);
+    RawstdUUID owner1  = make_uuid(10);
+    RawstdUUID owner2  = make_uuid(20);
+    RawstdUUID sess_id = make_uuid(30);
+    RawstdUUID idem1   = make_uuid(40);
+    RawstdUUID idem2   = make_uuid(50);
+
+    RawstorObjectSpec spec{};
+    spec.size       = 1ULL << 20;
+    spec.width      = 1;
+    spec.chunk_size = 1ULL << 20;
+
+    auto b = run_task(*q, rawstor::Backend::create(*q, uri));
+
+    // Create 5 chunks across 2 owners
+    for (int i = 0; i < 5; ++i) {
+        RawstdUUID id = make_uuid(static_cast<uint8_t>(100 + i * 5));
+        run_task(*q, b->create(idem1, id, 0, spec, RAWSTOR_MEMBER_DATA, (i < 3) ? owner1 : owner2));
+    }
+
+    // Idempotent retry with SAME idempotency_key succeeds!
+    RawstdUUID id0 = make_uuid(100);
+    EXPECT_NO_THROW(run_task(*q, b->create(idem1, id0, 0, spec, RAWSTOR_MEMBER_DATA, owner1)));
+
+    // Duplicate create with DIFFERENT idempotency_key fails with EEXIST!
+    try {
+        run_task(*q, b->create(idem2, id0, 0, spec, RAWSTOR_MEMBER_DATA, owner1));
+        FAIL() << "Expected EEXIST";
+    } catch (const std::system_error& e) {
+        EXPECT_EQ(e.code().value(), EEXIST);
+    }
+
+    // Paginate list_chunks with limit=2
+    std::vector<rawstor::ChunkGroup> page;
+    RawstdUUID token{};
+    size_t total_listed = 0;
+    do {
+        run_task(*q, b->list_chunks(RawstdUUID{}, 2, page, token));
+        total_listed += page.size();
+    } while (!rawstd_uuid_is_nil(&token));
+    EXPECT_EQ(total_listed, 5u);
+
+    // Filter by owner2 -> must return exactly 2 chunks
+    token = RawstdUUID{};
+    run_task(*q, b->list_chunks(RawstdUUID{}, 10, page, token, owner2));
+    EXPECT_EQ(page.size(), 2u);
+
+    // Readonly bind rejects pwrite and discard with EBADF
+    run_task(*q, b->set_object(sess_id, id0, 0, RAWSTOR_READONLY));
+    std::vector<uint8_t> buf(4096, 1);
+    try {
+        run_task(*q, b->pwrite(buf.data(), buf.size(), 0, false, 0));
+        FAIL() << "Expected EBADF on readonly write";
+    } catch (const std::system_error& e) {
+        EXPECT_EQ(e.code().value(), EBADF);
+    }
+    run_task(*q, b->close());
+}
+
+struct PublicSyncRes {
+    bool done  = false;
+    int  error = 0;
+    size_t n   = 0;
+};
+
+int pub_status_cb(ssize_t res, void* data) {
+    auto* r = static_cast<PublicSyncRes*>(data);
+    r->error = (res < 0) ? static_cast<int>(-res) : 0;
+    r->done  = true;
+    return 0;
+}
+
+int pub_io_cb(size_t n, int err, void* data) {
+    auto* r = static_cast<PublicSyncRes*>(data);
+    r->n     = n;
+    r->error = err;
+    r->done  = true;
+    return 0;
+}
+
+void wait_pub(RawIOQueue* q, PublicSyncRes& r) {
+    while (!r.done) {
+        ASSERT_EQ(rawio_wait(q), 0);
+    }
+    ASSERT_EQ(r.error, 0);
+}
+
+TEST(RawBackendTest, TwoWayMirrorOverRaw) {
+    rawstor::tests::TmpDir dir;
+    std::string left_path  = (dir.path() / "mirror_left.img").string();
+    std::string right_path = (dir.path() / "mirror_right.img").string();
+    const std::string uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    std::string target = "raw://" + left_path + "/" + uuid + ",raw://" + right_path + "/" + uuid;
+
+    RawIOQueue* q = nullptr;
+    ASSERT_EQ(rawio_queue_create(128, &q), 0);
+
+    RawstorObjectSpec spec{};
+    spec.size       = 4ULL << 20;
+    spec.width      = 2;
+    spec.chunk_size = 4ULL << 20;
+
+    {
+        PublicSyncRes r;
+        ASSERT_EQ(rawstor_target_create(q, target.c_str(), &spec, pub_status_cb, &r), 0);
+        wait_pub(q, r);
+    }
+
+    RawstorObject* obj = nullptr;
+    {
+        PublicSyncRes r;
+        ASSERT_EQ(rawstor_target_open(q, target.c_str(), 0, &obj, pub_status_cb, &r), 0);
+        wait_pub(q, r);
+        ASSERT_NE(obj, nullptr);
+    }
+
+    std::vector<uint8_t> wbuf(4096, 0x7E), rbuf(4096, 0);
+    {
+        PublicSyncRes r;
+        ASSERT_EQ(rawstor_object_pwrite(obj, wbuf.data(), wbuf.size(), 8192, true, pub_io_cb, &r), 0);
+        wait_pub(q, r);
+        EXPECT_EQ(r.n, wbuf.size());
+    }
+    {
+        PublicSyncRes r;
+        ASSERT_EQ(rawstor_object_pread(obj, rbuf.data(), rbuf.size(), 8192, pub_io_cb, &r), 0);
+        wait_pub(q, r);
+        EXPECT_EQ(rbuf, wbuf);
+    }
+    {
+        PublicSyncRes r;
+        ASSERT_EQ(rawstor_object_close(obj, pub_status_cb, &r), 0);
+        wait_pub(q, r);
+    }
+
+    // Verify BOTH mirror legs independently have the exact data!
+    for (const auto& leg : {left_path, right_path}) {
+        std::string single = "raw://" + leg + "/" + uuid;
+        RawstorObject* lo = nullptr;
+        PublicSyncRes r;
+        ASSERT_EQ(rawstor_target_open(q, single.c_str(), RAWSTOR_READONLY, &lo, pub_status_cb, &r), 0);
+        wait_pub(q, r);
+        std::fill(rbuf.begin(), rbuf.end(), 0);
+        PublicSyncRes rr;
+        ASSERT_EQ(rawstor_object_pread(lo, rbuf.data(), rbuf.size(), 8192, pub_io_cb, &rr), 0);
+        wait_pub(q, rr);
+        EXPECT_EQ(rbuf, wbuf);
+        PublicSyncRes cr;
+        ASSERT_EQ(rawstor_object_close(lo, pub_status_cb, &cr), 0);
+        wait_pub(q, cr);
+    }
+
+    rawio_queue_delete(q);
+}
+
+TEST(RawBackendTest, OstServerOverRawBackend) {
+    rawstor::tests::TmpDir dir;
+    std::string raw_path = (dir.path() / "ost_raw.img").string();
+    std::string ost_loc  = "raw://" + raw_path;
+
+    // Bind ephemeral localhost port for rawstor-ost server
+    int listen_fd = rawstor::ostserver::Server::bind_listen("127.0.0.1", 0);
+    sockaddr_in sin{};
+    socklen_t slen = sizeof(sin);
+    ASSERT_EQ(::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&sin), &slen), 0);
+    uint16_t port = ntohs(sin.sin_port);
+
+    rawstd::Pipe wake(rawstd::Pipe::Mode::NonBlocking);
+    int wake_w = wake.release_write();
+    int wake_r = wake.release_read();
+
+    auto ready = std::make_shared<std::promise<void>>();
+    auto ready_fut = ready->get_future();
+
+    std::thread server_th([listen_fd, ost_loc, wake_r, ready]() {
+        try {
+            rawstor::ostserver::Server s(256, listen_fd, ost_loc.c_str(), wake_r);
+            ready->set_value();
+            s.loop();
+        } catch (...) {
+            try {
+                ready->set_exception(std::current_exception());
+            } catch (...) {}
+        }
+    });
+    ready_fut.get();
+
+    const std::string uuid = "12345678-1234-1234-1234-123456789abc";
+    std::string target = "ost://127.0.0.1:" + std::to_string(port) + "/" + uuid;
+
+    RawIOQueue* q = nullptr;
+    ASSERT_EQ(rawio_queue_create(128, &q), 0);
+
+    RawstorObjectSpec spec{};
+    spec.size       = 4ULL << 20;
+    spec.width      = 1;
+    spec.chunk_size = 4ULL << 20;
+
+    {
+        PublicSyncRes r;
+        ASSERT_EQ(rawstor_target_create(q, target.c_str(), &spec, pub_status_cb, &r), 0);
+        wait_pub(q, r);
+    }
+
+    RawstorObject* obj = nullptr;
+    {
+        PublicSyncRes r;
+        ASSERT_EQ(rawstor_target_open(q, target.c_str(), 0, &obj, pub_status_cb, &r), 0);
+        wait_pub(q, r);
+        ASSERT_NE(obj, nullptr);
+    }
+
+    std::vector<uint8_t> wbuf(4096, 0xC3), rbuf(4096, 0);
+    {
+        PublicSyncRes r;
+        ASSERT_EQ(rawstor_object_pwrite(obj, wbuf.data(), wbuf.size(), 4096, true, pub_io_cb, &r), 0);
+        wait_pub(q, r);
+    }
+    {
+        PublicSyncRes r;
+        ASSERT_EQ(rawstor_object_pread(obj, rbuf.data(), rbuf.size(), 4096, pub_io_cb, &r), 0);
+        wait_pub(q, r);
+        EXPECT_EQ(rbuf, wbuf);
+    }
+    {
+        PublicSyncRes r;
+        ASSERT_EQ(rawstor_object_close(obj, pub_status_cb, &r), 0);
+        wait_pub(q, r);
+    }
+
+    rawio_queue_delete(q);
+
+    // Gracefully stop OST server
+    char byte = 1;
+    EXPECT_EQ(::write(wake_w, &byte, 1), 1);
+    server_th.join();
+    ::close(wake_w);
+    ::close(wake_r);
+    ::close(listen_fd);
 }
 
 } // namespace
