@@ -16,18 +16,18 @@ object and its versions together.
 MDS routes objects and versions using `slots`. Each row names a location
 in `osts` for one byte offset, membership revision and slot index. Live
 objects record their placement slots. Versions record the DATA copies that
-hold the snapshot, at revision 0 with no votes. The OST addresses a snapshot
+hold the snapshot, under a nil revision with no votes. The OST addresses a snapshot
 by the origin UUID, byte offset and version UUID.
 
 Each chunk of a live object has immutable membership records in
 `memberships`, one per revision
 ([Migration](migration.md#immutable-membership-records-in-mds)). A record
-holds its phase (`0` settled, `1` add, `2` joint) and the `plan_seq` of the
-plan that introduced it, 0 for none. Its slots are the `slots` rows of the
+holds its phase (`0` settled, `1` add, `2` joint) and the `plan_id` (a UUID)
+of the plan that introduced it, nil for none. Its slots are the `slots` rows of the
 same object, offset and revision: each with its `member_role` (`1` DATA,
 `2` WITNESS) and whether it counts in the record's voter set (`voter`) and,
-during a joint change, in the previous one (`prev_voter`). Revisions are drawn
-from the object's `membership_counter`. One record per chunk is `published`:
+during a joint change, in the previous one (`prev_voter`). A revision is a
+UUID the MDS draws. One record per chunk is `published`:
 the one `RESOLVE` returns.
 
 ```mermaid
@@ -49,14 +49,13 @@ classDiagram
       stripe_width
       placement_seed
       revision
-      membership_counter
     }
     class memberships {
       object_id PK
       offset PK
       revision PK
       phase
-      plan_seq
+      plan_id
       published
     }
     class slots {
@@ -101,7 +100,6 @@ no declared type: SQLite keeps what each key stores as it is.
 | `key` | `value` |
 |---|---|
 | `schema_version` | The layout version, currently 1. |
-| `incarnation` | A random nonzero 64-bit value drawn when the database is created and drawn again by reconstruct. Membership revisions are meaningful only within it; MDS returns it in `RESOLVE` and in the reply to an OST's registration. |
 
 ```mermaid
 classDiagram
@@ -169,7 +167,7 @@ The remaining columns are `INTEGER`. All tables except `objects` use
 `WITHOUT ROWID`.
 
 On every open MDS creates the tables that are missing. A database without a
-`schema_version` row is new: MDS writes `schema_version` and `incarnation`.
+`schema_version` row is new: MDS writes `schema_version`.
 Otherwise it rejects any `schema_version` but 1. Databases created with an
 earlier schema require a new file.
 See [reconstruction](mds.md#reconstruct--dr) for which live object

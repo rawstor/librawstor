@@ -214,9 +214,8 @@ extern "C" {
  * (docs/migration.md, "Resolving slots during a change"): rides
  * RawstorFrameResolveMembership, and its response payload is the chunk's
  * RawstorFrameObjChunkEntry followed by its RawstorFrameObjChunkSlot records,
- * as in RESOLVE. -ESTALE for an incarnation other than the MDS's or a
- * revision it does not hold, -ENOENT for an unknown object or chunk. An OST
- * answers -ENOSYS.
+ * as in RESOLVE. -ESTALE for a revision the chunk does not have, -ENOENT
+ * for an unknown object or chunk. An OST answers -ENOSYS.
  */
 #define RAWSTOR_CMD_RESOLVE_MEMBERSHIP 0x4b
 
@@ -438,15 +437,13 @@ struct RawstorFrameOstRegister {
  * again (`heartbeat_interval`; an OST that has not registered for three of
  * them is unavailable), how long a sample is good for (`info_interval`), and
  * how long after a member was created or removed it takes the next one
- * (`info_refresh_delay`). `reserved` is 0. `incarnation` is the MDS
- * database's (docs/migration.md, "Membership and local slot records").
+ * (`info_refresh_delay`). `reserved` is 0.
  */
 struct RawstorFrameOstRegisteredPayload {
     uint32_t heartbeat_interval;
     uint32_t info_interval;
     uint32_t info_refresh_delay;
     uint32_t reserved;
-    uint64_t incarnation;
 } RAWSTOR_PACKED;
 
 /* One LIST_VERSIONS response row. */
@@ -500,8 +497,7 @@ struct RawstorFrameIO {
  * receiving copy belongs to it.
  */
 struct RawstorFrameVoterSet {
-    uint64_t incarnation;
-    uint64_t revision;
+    uint8_t revision[16];
     uint8_t data;
     uint8_t witnesses;
     uint8_t member;
@@ -524,9 +520,8 @@ struct RawstorFrameConfig {
     uint8_t role;
     uint8_t phase; /* enum RawstorObjectMembershipPhase */
     uint8_t reserved[6];
-    uint64_t incarnation;
-    uint64_t revision;
-    uint64_t plan_seq;
+    uint8_t revision[16];
+    uint8_t plan_id[16];
     uint64_t plan_gen;
     struct RawstorFrameVoterSet source;
     struct RawstorFrameVoterSet target;
@@ -754,14 +749,12 @@ struct RawstorFrameObjTransferredPayload {
  * fan-out destroy of its chunks) response payload: the descriptor
  * followed by nchunks chunk entries, each entry followed by its width slots
  * (RawstorFrameObjChunkEntry, then that many RawstorFrameObjChunkSlot
- * records). `incarnation` is the MDS database's: the chunks' membership
- * revisions are counters of it.
+ * records).
  */
 struct RawstorFrameObjDescriptorPayload {
     uint8_t id[16];
     uint64_t logical_size;
     uint64_t revision;
-    uint64_t incarnation;
     struct RawstorFrameObjPolicy policy;
     uint8_t chunk_shift; /* log2(chunk_size), see OBJ_CREATE's */
     uint32_t nchunks;
@@ -773,14 +766,14 @@ struct RawstorFrameObjDescriptorPayload {
  * DATA indices precede it. Version layouts contain DATA members only.
  *
  * A live chunk's entry is its published membership record
- * (docs/migration.md, "Immutable membership records in MDS"): `revision`,
- * the record's `phase` (enum RawstorObjectMembershipPhase) and the
- * `plan_seq` of the plan that introduced it, 0 for none. A version's layout
- * has no membership record: revision 0.
+ * (docs/migration.md, "Immutable membership records in MDS"): `revision`
+ * (a UUID), the record's `phase` (enum RawstorObjectMembershipPhase) and the
+ * `plan_id` of the plan that introduced it, nil for none. A version's layout
+ * has no membership record: a nil revision.
  */
 struct RawstorFrameObjChunkEntry {
-    uint64_t revision;
-    uint64_t plan_seq;
+    uint8_t revision[16];
+    uint8_t plan_id[16];
     uint8_t phase;
     uint8_t width; /* slots that follow */
 } RAWSTOR_PACKED;
@@ -811,13 +804,12 @@ struct RawstorFrameObjChunkSlot {
 
 /*
  * RESOLVE_MEMBERSHIP request: the chunk (`id` and the chunk's `offset`) and
- * the membership record by its incarnation and revision.
+ * the membership record by its revision.
  */
 struct RawstorFrameResolveMembershipPayload {
     uint8_t id[16];
     uint64_t offset;
-    uint64_t incarnation;
-    uint64_t revision;
+    uint8_t revision[16];
 } RAWSTOR_PACKED;
 
 struct RawstorFrameResolveMembership {
@@ -863,8 +855,7 @@ static inline void rawstor_frame_voter_set_encode(
     struct RawstorFrameVoterSet* out, const struct RawstorObjectVoterSet* in
 ) {
     memset(out, 0, sizeof(*out));
-    out->incarnation = in->incarnation;
-    out->revision = in->revision;
+    memcpy(out->revision, in->revision, sizeof(out->revision));
     out->data = in->data;
     out->witnesses = in->witnesses;
     out->member = in->member;
@@ -874,8 +865,7 @@ static inline void rawstor_frame_voter_set_decode(
     const struct RawstorFrameVoterSet* in, struct RawstorObjectVoterSet* out
 ) {
     memset(out, 0, sizeof(*out));
-    out->incarnation = in->incarnation;
-    out->revision = in->revision;
+    memcpy(out->revision, in->revision, sizeof(out->revision));
     out->data = in->data;
     out->witnesses = in->witnesses;
     out->member = in->member;
@@ -897,9 +887,8 @@ static inline int rawstor_frame_config_encode(
     }
     out->role = (uint8_t)in->role;
     out->phase = (uint8_t)in->phase;
-    out->incarnation = in->incarnation;
-    out->revision = in->revision;
-    out->plan_seq = in->plan_seq;
+    memcpy(out->revision, in->revision, sizeof(out->revision));
+    memcpy(out->plan_id, in->plan_id, sizeof(out->plan_id));
     out->plan_gen = in->plan_gen;
     rawstor_frame_voter_set_encode(&out->source, &in->source);
     rawstor_frame_voter_set_encode(&out->target, &in->target);
@@ -922,9 +911,8 @@ static inline int rawstor_frame_config_decode(
     }
     out->role = (enum RawstorObjectMemberRole)in->role;
     out->phase = (enum RawstorObjectMembershipPhase)in->phase;
-    out->incarnation = in->incarnation;
-    out->revision = in->revision;
-    out->plan_seq = in->plan_seq;
+    memcpy(out->revision, in->revision, sizeof(out->revision));
+    memcpy(out->plan_id, in->plan_id, sizeof(out->plan_id));
     out->plan_gen = in->plan_gen;
     rawstor_frame_voter_set_decode(&in->source, &out->source);
     rawstor_frame_voter_set_decode(&in->target, &out->target);
@@ -1047,23 +1035,23 @@ RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameListLocationsPayload, 20);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameLocationPage, 16);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameLocationEntry, 2);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameOstRegisterPayload, 64);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameOstRegisteredPayload, 24);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameOstRegisteredPayload, 16);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameIOPayload, 29);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorObjectBallot, 16);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameVoterSet, 24);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameConfig, 144);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameSyncProposePayload, 200);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameConfig, 152);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameSyncProposePayload, 208);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameAllocatePayload, 60);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameResponseBody, 12);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameMetaPayload, 208);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameSyncReplyPayload, 209);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameMetaPayload, 216);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameSyncReplyPayload, 217);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjPolicy, 19);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjCreatePayload, 76);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjOpPayload, 56);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjResizedPayload, 28);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjTransferredPayload, 16);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjDescriptorPayload, 64);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjChunkEntry, 18);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjDescriptorPayload, 56);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjChunkEntry, 34);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjChunkSlot, 21);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameResolveMembershipPayload, 40);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjCommitVersionPayload, 52);

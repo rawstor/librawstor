@@ -76,7 +76,6 @@ WireLayout decode_object_layout(const std::vector<unsigned char>& data) {
     layout.chunk_size = 1ull << descriptor.chunk_shift;
     layout.policy = descriptor.policy;
     layout.revision = descriptor.revision;
-    layout.incarnation = descriptor.incarnation;
     // Every chunk entry takes at least sizeof(RawstorFrameObjChunkEntry)
     // bytes, so a count the remaining payload can't hold is malformed --
     // rejected before it sizes an allocation.
@@ -95,11 +94,13 @@ WireLayout decode_object_layout(const std::vector<unsigned char>& data) {
         if (entry.phase > RAWSTOR_OBJECT_PHASE_JOINT) {
             RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
         }
-        layout.memberships[i] = WireMembership{
-            .revision = entry.revision,
-            .phase = static_cast<RawstorObjectMembershipPhase>(entry.phase),
-            .plan_seq = entry.plan_seq,
-        };
+        WireMembership& membership = layout.memberships[i];
+        memcpy(
+            membership.revision.bytes, entry.revision, sizeof(entry.revision)
+        );
+        membership.phase =
+            static_cast<RawstorObjectMembershipPhase>(entry.phase);
+        memcpy(membership.plan_id.bytes, entry.plan_id, sizeof(entry.plan_id));
 
         std::vector<WireSlot>& slots = layout.chunks[i];
         slots.resize(entry.width);
@@ -279,8 +280,8 @@ RawstorObjectSpec object_spec(const WireLayout& layout) {
  * The membership the register of each chunk in [first, end) of `layout` is
  * created with (docs/migration.md, "Membership and local slot records"): the
  * reference to its published record and the summary of its voter set, which
- * that record names by its own incarnation and revision, with each member's
- * own bit. A new chunk's record is settled; any other is EPROTO.
+ * that record names by its own revision, with each member's own bit. A new
+ * chunk's record is settled; any other is EPROTO.
  */
 std::vector<std::vector<RawstorObjectConfig>>
 chunk_memberships(const WireLayout& layout, uint64_t first, uint64_t end) {
@@ -288,17 +289,12 @@ chunk_memberships(const WireLayout& layout, uint64_t first, uint64_t end) {
     for (uint64_t i = first; i < end; ++i) {
         const WireMembership& m = layout.memberships[i];
         const std::vector<WireSlot>& slots = layout.chunks[i];
-        if (layout.incarnation == 0 || m.revision == 0 ||
+        if (rawstd_uuid_is_nil(&m.revision) ||
             m.phase != RAWSTOR_OBJECT_PHASE_SETTLED) {
             RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
         }
-        RawstorObjectVoterSet voters{
-            .incarnation = layout.incarnation,
-            .revision = m.revision,
-            .data = 0,
-            .witnesses = 0,
-            .member = 0,
-        };
+        RawstorObjectVoterSet voters{};
+        memcpy(voters.revision, m.revision.bytes, sizeof(voters.revision));
         for (const WireSlot& slot : slots) {
             if (!slot.voter) {
                 continue;
@@ -314,10 +310,9 @@ chunk_memberships(const WireLayout& layout, uint64_t first, uint64_t end) {
         std::vector<RawstorObjectConfig> members(slots.size());
         for (size_t j = 0; j < slots.size(); ++j) {
             RawstorObjectConfig& c = members[j];
-            c.incarnation = layout.incarnation;
-            c.revision = m.revision;
+            memcpy(c.revision, m.revision.bytes, sizeof(c.revision));
             c.phase = m.phase;
-            c.plan_seq = m.plan_seq;
+            memcpy(c.plan_id, m.plan_id.bytes, sizeof(c.plan_id));
             c.source = voters;
             c.source.member = slots[j].voter ? 1 : 0;
             if (!rawstor_object_membership_valid(&c)) {
@@ -711,7 +706,6 @@ Backend::register_ost(const OstRegistration& registration) {
         .heartbeat_interval = registered.heartbeat_interval,
         .info_interval = registered.info_interval,
         .info_refresh_delay = registered.info_refresh_delay,
-        .incarnation = registered.incarnation,
     };
 }
 

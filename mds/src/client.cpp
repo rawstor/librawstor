@@ -87,12 +87,11 @@ void encode_chunk(
     const rawstor::mdsserver::ChunkMembership& membership,
     std::vector<unsigned char>& data
 ) {
-    RawstorFrameObjChunkEntry entry{
-        .revision = membership.revision,
-        .plan_seq = membership.plan_seq,
-        .phase = static_cast<uint8_t>(membership.phase),
-        .width = static_cast<uint8_t>(slots.size()),
-    };
+    RawstorFrameObjChunkEntry entry{};
+    memcpy(entry.revision, membership.revision.bytes, sizeof(entry.revision));
+    memcpy(entry.plan_id, membership.plan_id.bytes, sizeof(entry.plan_id));
+    entry.phase = static_cast<uint8_t>(membership.phase);
+    entry.width = static_cast<uint8_t>(slots.size());
     append(data, &entry, sizeof(entry));
 
     for (size_t i = 0; i < slots.size(); ++i) {
@@ -128,7 +127,6 @@ encode_object_layout(const Topology& topology, const ObjectLayout& layout) {
     memcpy(descriptor.id, layout.descriptor.id.bytes, sizeof(descriptor.id));
     descriptor.logical_size = layout.descriptor.logical_size;
     descriptor.revision = layout.descriptor.revision;
-    descriptor.incarnation = layout.incarnation;
     descriptor.policy = RawstorFrameObjPolicy{
         .stripe_width = layout.descriptor.policy.stripe_width,
         .placement_seed = layout.descriptor.policy.seed,
@@ -369,7 +367,6 @@ rawstd::Task<void> Client::_dispatch(
             out.heartbeat_interval = opts.heartbeat_interval;
             out.info_interval = opts.info_interval;
             out.info_refresh_delay = opts.info_refresh_delay;
-            out.incarnation = store.incarnation();
             res = sizeof(out);
         } catch (const std::system_error& e) {
             res = -e.code().value();
@@ -585,9 +582,8 @@ rawstd::Task<void> Client::_dispatch(
             RawstdUUID id = uuid_of(payload.id);
             auto access =
                 store.authorize(client->_transport->peer(), head.cmd, id, {});
-            rawstor::mdsserver::MembershipRecord record = store.membership(
-                id, payload.offset, payload.incarnation, payload.revision
-            );
+            rawstor::mdsserver::MembershipRecord record =
+                store.membership(id, payload.offset, uuid_of(payload.revision));
             encode_chunk(
                 *store.topology(), record.slots, record.membership, data
             );

@@ -31,11 +31,11 @@ struct WireSlot {
     bool prev_voter = false;
 };
 
-/* A chunk's membership record, as RESOLVE names it (revision 0: none). */
+/* A chunk's membership record, as RESOLVE names it (a nil revision: none). */
 struct WireMembership {
-    uint64_t revision = 0;
+    RawstdUUID revision{};
     RawstorObjectMembershipPhase phase = RAWSTOR_OBJECT_PHASE_SETTLED;
-    uint64_t plan_seq = 0;
+    RawstdUUID plan_id{};
 };
 
 struct WireLayout {
@@ -44,7 +44,6 @@ struct WireLayout {
     uint64_t chunk_size;
     RawstorFrameObjPolicy policy;
     uint64_t revision;
-    uint64_t incarnation = 0;
     std::vector<std::vector<WireSlot>> chunks;
     std::vector<WireMembership> memberships;
 };

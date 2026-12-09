@@ -1,6 +1,7 @@
 #include "opts.h"
 #include "rawio_sync.hpp"
 #include "register.hpp"
+#include "revision.hpp"
 #include "server.hpp"
 #include "session.hpp"
 
@@ -556,8 +557,7 @@ void set_managed_members(
     fresh.config.epoch = 3;
     fresh.config.sync_id = 0x1111111111111111ull;
     fresh.config.sync_id_history[0] = 0x2222222222222222ull;
-    fresh.config.incarnation = source.incarnation;
-    fresh.config.revision = source.revision;
+    memcpy(fresh.config.revision, source.revision, sizeof(source.revision));
     fresh.config.phase = phase;
     fresh.config.source = source;
     fresh.config.target = target;
@@ -584,7 +584,7 @@ TEST(MirrorQuorumTest, rejoin_keeps_the_membership) {
         .failure_domain = 0,
     };
     ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
-    const RawstorObjectVoterSet voters{0x77, 7, 2, 0, 1};
+    const RawstorObjectVoterSet voters = rawstor::tests::voter_set(7, 2, 0, 1);
     set_managed_members(queue, members, voters);
 
     RawstorObject* object = nullptr;
@@ -595,15 +595,14 @@ TEST(MirrorQuorumTest, rejoin_keeps_the_membership) {
     object_close_clean(queue, object);
 
     RawstorObjectConfig expected{};
-    expected.incarnation = 0x77;
-    expected.revision = 7;
+    rawstor::tests::set_uuid(expected.revision, 7);
     expected.source = voters;
     for (size_t i = 0; i < 2; ++i) {
         RawstorObjectMeta meta{};
         ASSERT_EQ(target_meta(queue, members.target(i), &meta), 0);
         EXPECT_GT(meta.config.epoch, 3u);
         EXPECT_TRUE(rawstor_object_same_membership(&meta.config, &expected, 1))
-            << "member " << i << " revision " << meta.config.revision;
+            << "member " << i;
     }
 }
 
@@ -623,7 +622,7 @@ TEST(MirrorQuorumTest, membership_this_writer_cannot_count_is_not_opened) {
     ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
 
     // Three voters behind two members.
-    set_managed_members(queue, members, {0x77, 7, 3, 0, 1});
+    set_managed_members(queue, members, rawstor::tests::voter_set(7, 3, 0, 1));
     RawstorObject* object = nullptr;
     EXPECT_EQ(target_open(queue, members.target_all(), &object), -EOPNOTSUPP);
 
@@ -646,10 +645,10 @@ TEST(MirrorQuorumTest, membership_this_writer_cannot_count_is_not_opened) {
         later.config = meta.config;
         ++later.config.epoch;
         ++later.config.epoch;
-        later.config.revision = 8;
+        rawstor::tests::set_uuid(later.config.revision, 8);
         later.config.phase = RAWSTOR_OBJECT_PHASE_ADD;
-        later.config.source = {0x77, 7, 2, 0, 1};
-        later.config.target = {0x77, 8, 3, 0, 1};
+        later.config.source = rawstor::tests::voter_set(7, 2, 0, 1);
+        later.config.target = rawstor::tests::voter_set(8, 3, 0, 1);
         ASSERT_EQ(target_set_config(queue, members.target(i), later), 0);
     }
     EXPECT_EQ(target_open(queue, members.target_all(), &object), -EOPNOTSUPP);
@@ -674,9 +673,8 @@ TEST(MirrorQuorumTest, single_copy_of_a_wider_membership_is_not_opened) {
     rawstor::tests::Configuration wider{};
     wider.config = meta.config;
     ++wider.config.epoch;
-    wider.config.incarnation = 0x77;
-    wider.config.revision = 7;
-    wider.config.source = {0x77, 7, 3, 0, 1};
+    rawstor::tests::set_uuid(wider.config.revision, 7);
+    wider.config.source = rawstor::tests::voter_set(7, 3, 0, 1);
     ASSERT_EQ(target_set_config(queue, members.target(0), wider), 0);
 
     RawstorObject* object = nullptr;
@@ -721,9 +719,8 @@ TEST(MirrorQuorumTest, write_does_not_take_over_a_membership_it_cannot_count) {
     rawstor::tests::Configuration decided = before.config;
     decided.roles.assign(2, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     ++decided.config.epoch;
-    decided.config.incarnation = 0x77;
-    decided.config.revision = 7;
-    decided.config.source = {0x77, 7, 3, 0, 1};
+    rawstor::tests::set_uuid(decided.config.revision, 7);
+    decided.config.source = rawstor::tests::voter_set(7, 3, 0, 1);
     ASSERT_EQ(target_set_config(queue, members.target(0), decided), 0);
     ASSERT_EQ(target_set_config(queue, members.target(1), decided), 0);
 
@@ -1386,9 +1383,8 @@ TEST(MirrorResyncTest, write_failing_on_rejoining_member_degrades_it) {
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
                 .phase = RAWSTOR_OBJECT_PHASE_SETTLED,
                 .reserved = {},
-                .incarnation = 0,
-                .revision = 0,
-                .plan_seq = 0,
+                .revision = {},
+                .plan_id = {},
                 .plan_gen = 0,
                 .source = {},
                 .target = {},
@@ -1544,9 +1540,8 @@ TEST(MirrorResyncTest, member_refusing_its_rejoin_is_excluded_again) {
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
                 .phase = RAWSTOR_OBJECT_PHASE_SETTLED,
                 .reserved = {},
-                .incarnation = 0,
-                .revision = 0,
-                .plan_seq = 0,
+                .revision = {},
+                .plan_id = {},
                 .plan_gen = 0,
                 .source = {},
                 .target = {},
@@ -2279,9 +2274,8 @@ TEST(MirrorResyncTest, resync_renews_the_register_while_a_write_is_pending) {
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
                 .phase = RAWSTOR_OBJECT_PHASE_SETTLED,
                 .reserved = {},
-                .incarnation = 0,
-                .revision = 0,
-                .plan_seq = 0,
+                .revision = {},
+                .plan_id = {},
                 .plan_gen = 0,
                 .source = {},
                 .target = {},
@@ -2945,9 +2939,8 @@ TEST(MirrorResyncTest, closing_during_the_rejoin_keeps_the_member) {
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
                 .phase = RAWSTOR_OBJECT_PHASE_SETTLED,
                 .reserved = {},
-                .incarnation = 0,
-                .revision = 0,
-                .plan_seq = 0,
+                .revision = {},
+                .plan_id = {},
                 .plan_gen = 0,
                 .source = {},
                 .target = {},
@@ -3690,9 +3683,8 @@ TEST(MirrorOstTest, read_failover_and_repair) {
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
                 .phase = RAWSTOR_OBJECT_PHASE_SETTLED,
                 .reserved = {},
-                .incarnation = 0,
-                .revision = 0,
-                .plan_seq = 0,
+                .revision = {},
+                .plan_id = {},
                 .plan_gen = 0,
                 .source = {},
                 .target = {},
@@ -3784,9 +3776,8 @@ TEST(MirrorOstTest, two_members_freeze_below_majority) {
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
                 .phase = RAWSTOR_OBJECT_PHASE_SETTLED,
                 .reserved = {},
-                .incarnation = 0,
-                .revision = 0,
-                .plan_seq = 0,
+                .revision = {},
+                .plan_id = {},
                 .plan_gen = 0,
                 .source = {},
                 .target = {},
@@ -3854,9 +3845,8 @@ RawstorFrameMetaPayload clean_legacy_meta() {
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
                 .phase = RAWSTOR_OBJECT_PHASE_SETTLED,
                 .reserved = {},
-                .incarnation = 0,
-                .revision = 0,
-                .plan_seq = 0,
+                .revision = {},
+                .plan_id = {},
                 .plan_gen = 0,
                 .source = {},
                 .target = {},
@@ -4004,9 +3994,8 @@ TEST(MirrorOstTest, all_mirrors_stale_write_reports_eio) {
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
                 .phase = RAWSTOR_OBJECT_PHASE_SETTLED,
                 .reserved = {},
-                .incarnation = 0,
-                .revision = 0,
-                .plan_seq = 0,
+                .revision = {},
+                .plan_id = {},
                 .plan_gen = 0,
                 .source = {},
                 .target = {},
@@ -4086,9 +4075,8 @@ TEST(MirrorOstTest, session_loss_while_dirty_excludes_member) {
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
                 .phase = RAWSTOR_OBJECT_PHASE_SETTLED,
                 .reserved = {},
-                .incarnation = 0,
-                .revision = 0,
-                .plan_seq = 0,
+                .revision = {},
+                .plan_id = {},
                 .plan_gen = 0,
                 .source = {},
                 .target = {},

@@ -4,6 +4,7 @@
 #include "opts.h"
 #include "owner.hpp"
 #include "register.hpp"
+#include "revision.hpp"
 #include "slot.hpp"
 #include "target.hpp"
 #include "tmp_dir.hpp"
@@ -920,7 +921,7 @@ TEST(ProtocolTest, config_encoding_preserves_the_local_role) {
     ASSERT_EQ(rawstor_frame_config_encode(&wire, &config), 0);
     EXPECT_EQ(wire.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     EXPECT_EQ(wire.epoch, 0u);
-    EXPECT_EQ(sizeof(wire), 144u);
+    EXPECT_EQ(sizeof(wire), 152u);
     for (uint8_t byte : wire.reserved) {
         EXPECT_EQ(byte, 0u);
     }
@@ -937,19 +938,18 @@ TEST(ProtocolTest, config_encoding_preserves_the_local_role) {
 TEST(ProtocolTest, config_encoding_carries_the_membership) {
     RawstorObjectConfig config{};
     config.epoch = 3;
-    config.incarnation = 0x1111;
-    config.revision = 41;
+    rawstor::tests::set_uuid(config.revision, 41);
     config.phase = RAWSTOR_OBJECT_PHASE_ADD;
-    config.plan_seq = 7;
+    rawstor::tests::set_uuid(config.plan_id, 7);
     config.plan_gen = 2;
-    config.source = {0x1111, 40, 2, 1, 1};
-    config.target = {0x1111, 42, 3, 0, 0};
+    config.source = rawstor::tests::voter_set(40, 2, 1, 1);
+    config.target = rawstor::tests::voter_set(42, 3, 0, 0);
     RawstorFrameConfig wire;
     ASSERT_EQ(rawstor_frame_config_encode(&wire, &config), 0);
     RawstorObjectConfig decoded;
     ASSERT_EQ(rawstor_frame_config_decode(&wire, &decoded), 0);
     EXPECT_TRUE(rawstor_object_same_membership(&decoded, &config, 1));
-    EXPECT_EQ(decoded.plan_seq, 7u);
+    EXPECT_EQ(memcmp(decoded.plan_id, config.plan_id, 16), 0);
     EXPECT_EQ(decoded.target.data, 3u);
 
     // The holders of one revision differ only in their own bits.
@@ -973,7 +973,7 @@ TEST(ProtocolTest, config_encoding_carries_the_membership) {
     bad.source.member = 2;
     EXPECT_EQ(rawstor_frame_config_decode(&bad, &decoded), EINVAL);
     RawstorObjectConfig plain{};
-    plain.plan_seq = 1;
+    rawstor::tests::set_uuid(plain.plan_id, 1);
     EXPECT_EQ(rawstor_frame_config_encode(&wire, &plain), EINVAL);
 }
 

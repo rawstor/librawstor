@@ -371,7 +371,7 @@ client sends back the one the previous page returned and does not read it.
      +-------------------------------------------+
 ```
 
-### Config — 144 bytes
+### Config — 152 bytes
 
 The configuration carries the sync set, the current recovery owner,
 this copy's role and the membership the value refers to. The role is
@@ -384,12 +384,12 @@ that copy's LOST state.
 
 The membership ([Migration](migration.md#membership-and-local-slot-records))
 is a reference and a fixed-size summary, never the addresses of other
-copies: `incarnation` is the MDS database that wrote the value,
-`revision` its immutable membership record, `phase` how the voter sets
-count (`SETTLED = 0`, `ADD = 1`, `JOINT = 2`), `plan_seq` and `plan_gen`
-the plan that last changed the members and its owner's generation, and
-`source` and `target` the voter sets. A plain target has none: every
-membership field is zero. Otherwise `revision` and `source` are set, and
+copies: `revision` is the UUID of its immutable membership record, `phase`
+how the voter sets count (`SETTLED = 0`, `ADD = 1`, `JOINT = 2`), `plan_id`
+and `plan_gen` the UUID of the plan that last changed the members (nil for
+none) and its owner's generation, and `source` and `target` the voter sets. A
+plain target has none: every membership field is zero. Otherwise `revision`
+and `source` are set, and
 `target` is set exactly when the phase is not `SETTLED`. A copy accepts a
 value that changes the membership, its own `member` bits included, or its
 role only with a strictly higher `epoch`. A malformed membership is
@@ -424,39 +424,40 @@ is internal client state. META returns the same per-copy configuration.
  56  |   role   |  phase   |                       uint8_t reserved[6]                       |
      |          |          |                                                                 |
      +----------+----------+-----------------------------------------------------------------+
- 64  |                                  uint64_t incarnation                                 |
+ 64  |                                  uint8_t revision[16]                                 |
+     |                                                                                       |
+ 72  |                                                                                       |
      |                                                                                       |
      +---------------------------------------------------------------------------------------+
- 72  |                                   uint64_t revision                                   |
+ 80  |                                  uint8_t plan_id[16]                                  |
+     |                                                                                       |
+ 88  |                                                                                       |
      |                                                                                       |
      +---------------------------------------------------------------------------------------+
- 80  |                                   uint64_t plan_seq                                   |
+ 96  |                                   uint64_t plan_gen                                   |
      |                                                                                       |
      +---------------------------------------------------------------------------------------+
- 88  |                                   uint64_t plan_gen                                   |
-     |                                                                                       |
-     +---------------------------------------------------------------------------------------+
- 96  |                               VoterSet source (24 bytes)                              |
-     |                                                                                       |
-104  |                                                                                       |
+104  |                               VoterSet source (24 bytes)                              |
      |                                                                                       |
 112  |                                                                                       |
      |                                                                                       |
-     +---------------------------------------------------------------------------------------+
-120  |                               VoterSet target (24 bytes)                              |
+120  |                                                                                       |
      |                                                                                       |
-128  |                                                                                       |
+     +---------------------------------------------------------------------------------------+
+128  |                               VoterSet target (24 bytes)                              |
      |                                                                                       |
 136  |                                                                                       |
      |                                                                                       |
+144  |                                                                                       |
+     |                                                                                       |
      +---------------------------------------------------------------------------------------+
-144
+152
 ```
 
 ### VoterSet — 24 bytes
 
 One voter set of the membership summary. The set is named by the
-`incarnation` and `revision` that first made it count; `data` and
+`revision` (a UUID) that first made it count; `data` and
 `witnesses` are its size by allocation kind, unreachable members
 included; `member` is 1 if the receiving copy belongs to it. All zero:
 no set.
@@ -464,10 +465,9 @@ no set.
 ```text
      +0         +1         +2         +3         +4         +5         +6         +7
      +---------------------------------------------------------------------------------------+
-  0  |                                  uint64_t incarnation                                 |
+  0  |                                  uint8_t revision[16]                                 |
      |                                                                                       |
-     +---------------------------------------------------------------------------------------+
-  8  |                                   uint64_t revision                                   |
+  8  |                                                                                       |
      |                                                                                       |
      +----------+----------+----------+------------------------------------------------------+
  16  |   data   |witnesses |  member  |                 uint8_t reserved[5]                  |
@@ -512,7 +512,7 @@ OST shutdown stops socket reception, including incomplete requests, then
 drains admitted requests and slot departures before destroying the I/O queue,
 allowing the final consistency state to reach storage.
 
-### SyncPropose — 200 bytes
+### SyncPropose — 208 bytes
 
 SYNC_PREPARE uses the object ID, chunk offset and ballot. SYNC_ACCEPT also
 sends `next` and the receiving member's configuration. The role is carried
@@ -539,7 +539,7 @@ in `config.role`.
  48  |                                                                                       |
      |                                                                                       |
      +---------------------------------------------------------------------------------------+
- 56  |                               Config config (144 bytes)                               |
+ 56  |                               Config config (152 bytes)                               |
      |                                                                                       |
  64  |                                                                                       |
      |                                                                                       |
@@ -575,8 +575,10 @@ in `config.role`.
      |                                                                                       |
 192  |                                                                                       |
      |                                                                                       |
+200  |                                                                                       |
+     |                                                                                       |
      +---------------------------------------------------------------------------------------+
-200
+208
 ```
 
 
@@ -693,7 +695,7 @@ null-terminated. An OST answers `-ENOSYS`.
      +---------------------+
 ```
 
-### Meta — 208 bytes
+### Meta — 216 bytes
 
 The response describes one copy. `config.role` is its own
 `RawstorObjectMemberRole` at `config.epoch`. Clients reconstruct membership from the
@@ -713,7 +715,7 @@ local roles reported by the members.
  24  |  state   |  chunk_  |  width   | member_  |              uint32_t writers             |
      |          |  shift   |          |   role   |                                           |
      +----------+----------+----------+----------+-------------------------------------------+
- 32  |                               Config config (144 bytes)                               |
+ 32  |                               Config config (152 bytes)                               |
      |                                                                                       |
  40  |                                                                                       |
      |                                                                                       |
@@ -749,25 +751,27 @@ local roles reported by the members.
      |                                                                                       |
 168  |                                                                                       |
      |                                                                                       |
-     +---------------------------------------------------------------------------------------+
-176  |                               Ballot promised (16 bytes)                              |
-     |                                                                                       |
-184  |                                                                                       |
+176  |                                                                                       |
      |                                                                                       |
      +---------------------------------------------------------------------------------------+
-192  |                               Ballot accepted (16 bytes)                              |
+184  |                               Ballot promised (16 bytes)                              |
      |                                                                                       |
-200  |                                                                                       |
+192  |                                                                                       |
      |                                                                                       |
      +---------------------------------------------------------------------------------------+
-208
+200  |                               Ballot accepted (16 bytes)                              |
+     |                                                                                       |
+208  |                                                                                       |
+     |                                                                                       |
+     +---------------------------------------------------------------------------------------+
+216
 ```
 
 
-### SyncReply — 209 bytes
+### SyncReply — 217 bytes
 
 `SYNC_PREPARE` and `SYNC_ACCEPT` return an `ok` byte followed by
-[Meta](#meta--208-bytes) at offset 1. Both acceptance and refusal return the
+[Meta](#meta--216-bytes) at offset 1. Both acceptance and refusal return the
 copy's actual record. The C callback returns 1 for acceptance, 0 for
 refusal, or negative errno for failure.
 
@@ -912,15 +916,13 @@ from, so a retried resize still knows which chunks it has to create, and the
      +-------------------------------------------+
 ```
 
-### ObjDescriptor — 64 bytes, then the chunk layout
+### ObjDescriptor — 56 bytes, then the chunk layout
 
 `RESOLVE`'s reply (and `OBJ_REMOVE`'s: the layout the object had): the
-descriptor, then `nchunks` chunk entries of 18 bytes, each followed by its
+descriptor, then `nchunks` chunk entries of 34 bytes, each followed by its
 `width` slots. A slot is 21 bytes followed by `location_len` bytes of its OST's
 location URI (e.g. `ost://host:7777`, not null-terminated); `location_len` is 0
-when the topology no longer lists that OST. `incarnation` is the MDS
-database's: the chunks' membership revisions are counters of it
-([Migration](migration.md#membership-and-local-slot-records)).
+when the topology no longer lists that OST.
 
 ```text
      +0         +1         +2         +3         +4         +5         +6         +7
@@ -936,16 +938,13 @@ database's: the chunks' membership revisions are counters of it
  24  |                                   uint64_t revision                                   |
      |                                                                                       |
      +---------------------------------------------------------------------------------------+
- 32  |                                  uint64_t incarnation                                 |
+ 32  |                                  policy.stripe_width                                  |
      |                                                                                       |
      +---------------------------------------------------------------------------------------+
- 40  |                                  policy.stripe_width                                  |
-     |                                                                                       |
-     +---------------------------------------------------------------------------------------+
- 48  |                                 policy.placement_seed                                 |
+ 40  |                                 policy.placement_seed                                 |
      |                                                                                       |
      +----------+----------+----------+----------+-------------------------------------------+
- 56  |redundancy|  width   | failure_ |  chunk_  |              uint32_t nchunks             |
+ 48  |redundancy|  width   | failure_ |  chunk_  |              uint32_t nchunks             |
      |          |          |  domain  |  shift   |                                           |
      +----------+----------+----------+----------+-------------------------------------------+
 ```
@@ -957,20 +956,24 @@ including that witness. Version layouts contain DATA members only.
 
 Each chunk entry is a live chunk's published membership record
 ([Migration](migration.md#immutable-membership-records-in-mds)): its
-`revision`, the record's `phase` (`0` settled, `1` add, `2` joint) and the
-`plan_seq` of the plan that introduced it, 0 for none. A version's layout has
-no record: `revision` 0.
+`revision` (a UUID), the record's `phase` (`0` settled, `1` add, `2` joint)
+and the `plan_id` of the plan that introduced it, nil for none. A version's
+layout has no record: a nil `revision`.
 
 ```text
      +0         +1         +2         +3         +4         +5         +6         +7
      +---------------------------------------------------------------------------------------+
-  0  |                                   uint64_t revision                                   |
+  0  |                                  uint8_t revision[16]                                 |
+     |                                                                                       |
+  8  |                                                                                       |
      |                                                                                       |
      +---------------------------------------------------------------------------------------+
-  8  |                                   uint64_t plan_seq                                   |
+ 16  |                                  uint8_t plan_id[16]                                  |
+     |                                                                                       |
+ 24  |                                                                                       |
      |                                                                                       |
      +----------+----------+-----------------------------------------------------------------+
- 16  |  phase   |  width   |                          width slots...                         |
+ 32  |  phase   |  width   |                          width slots...                         |
      |          |          |                                                                 |
      +----------+----------+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~+
 ```
@@ -1083,14 +1086,13 @@ information,
      +----------+--------------------------------+---------------------+---------------------+
 ```
 
-### OstRegistered — 24 bytes
+### OstRegistered — 16 bytes
 
 What the MDS asks of the OST, in milliseconds: `heartbeat_interval` until it
 registers again (an OST that has not registered for three of them is
 unavailable), `info_interval` that a sample is good for, and
 `info_refresh_delay` after the OST created or removed a member before it takes
-the next one. `reserved` is 0. `incarnation` is the MDS database's
-([Migration](migration.md#membership-and-local-slot-records)).
+the next one. `reserved` is 0.
 
 ```text
      +0         +1         +2         +3         +4         +5         +6         +7
@@ -1099,19 +1101,15 @@ the next one. `reserved` is 0. `incarnation` is the MDS database's
      +-------------------------------------------+-------------------------------------------+
   8  |        uint32_t info_refresh_delay        |             uint32_t reserved             |
      +-------------------------------------------+-------------------------------------------+
- 16  |                                 uint64_t incarnation                                  |
-     |                                                                                       |
-     +---------------------------------------------------------------------------------------+
 ```
 
 ### ResolveMembership — 40 bytes
 
 `RESOLVE_MEMBERSHIP`'s request: one live chunk (`id` and the chunk's `offset`)
-and its membership record by `incarnation` and `revision`
+and its membership record by `revision`
 ([Migration](migration.md#resolving-slots-during-a-change)). The reply is that
-chunk's entry and slots, as in ObjDescriptor's chunk layout. `-ESTALE` for an
-incarnation other than the MDS's or a revision it does not hold, `-ENOENT`
-for an unknown object or chunk.
+chunk's entry and slots, as in ObjDescriptor's chunk layout. `-ESTALE` for a
+revision the chunk does not have, `-ENOENT` for an unknown object or chunk.
 
 ```text
      +0         +1         +2         +3         +4         +5         +6         +7
@@ -1124,10 +1122,9 @@ for an unknown object or chunk.
  16  |                                    uint64_t offset                                    |
      |                                                                                       |
      +---------------------------------------------------------------------------------------+
- 24  |                                  uint64_t incarnation                                 |
+ 24  |                                  uint8_t revision[16]                                 |
      |                                                                                       |
-     +---------------------------------------------------------------------------------------+
- 32  |                                   uint64_t revision                                   |
+ 32  |                                                                                       |
      |                                                                                       |
      +---------------------------------------------------------------------------------------+
 ```

@@ -77,19 +77,19 @@ static size_t format_voter_set(
     return n < 0 ? 0 : (size_t)n;
 }
 
-/* The membership the copy's record refers to, as "incarnation/revision
- * phase source[ -> target]" with the incarnation in hexadecimal, or nothing
- * for a plain target's (revision 0). */
+/* The membership the copy's record refers to, as "revision phase
+ * source[ -> target]" with the revision as the 8 hexadecimal digits that
+ * end its UUID, or nothing for a plain target's (a nil revision). */
 static int format_membership(
     const struct RawstorObjectConfig* config, char* buf, size_t size
 ) {
     static const char* const phases[] = {"settled", "add", "joint"};
-    if (config->revision == 0) {
+    if (rawstor_object_uuid_nil(config->revision)) {
         return 0;
     }
     size_t len = (size_t)snprintf(
-        buf, size, "%llx/%llu %s ", (unsigned long long)config->incarnation,
-        (unsigned long long)config->revision,
+        buf, size, "%02x%02x%02x%02x %s ", config->revision[12],
+        config->revision[13], config->revision[14], config->revision[15],
         (unsigned int)config->phase <= RAWSTOR_OBJECT_PHASE_JOINT
             ? phases[config->phase]
             : "?"

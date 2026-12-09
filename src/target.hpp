@@ -237,7 +237,7 @@ public:
 
     // The same, with the membership each chunk's register is created
     // with: one entry per chunk, in offset order, of one configuration per
-    // member, of which only the membership fields (incarnation, revision,
+    // member, of which only the membership fields (revision,
     // phase, plan guards and the source/target summary) are taken. Empty
     // for none. EINVAL if the counts do not match.
     rawstd::Task<void> create(

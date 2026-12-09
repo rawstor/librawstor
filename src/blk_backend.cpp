@@ -37,6 +37,21 @@ std::string trim(const std::string& s) {
     return s.substr(begin, end - begin + 1);
 }
 
+void uuid_text(const uint8_t bytes[16], RawstdUUIDString& out) {
+    RawstdUUID id;
+    memcpy(id.bytes, bytes, sizeof(id.bytes));
+    rawstd_uuid_to_string(&id, &out);
+}
+
+bool uuid_parse(const char* text, uint8_t bytes[16]) {
+    RawstdUUID id;
+    if (rawstd_uuid_from_string(&id, text) < 0) {
+        return false;
+    }
+    memcpy(bytes, id.bytes, sizeof(id.bytes));
+    return true;
+}
+
 #if defined(RAWSTD_ON_LINUX)
 // Either errno a fallocate() mode can fail with when the underlying
 // filesystem/backing store just doesn't implement it -- distinct from a
@@ -324,6 +339,15 @@ std::string Backend::meta_encode(
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
 
+    RawstdUUIDString revision_text;
+    RawstdUUIDString plan_text;
+    RawstdUUIDString source_text;
+    RawstdUUIDString target_text;
+    uuid_text(c.revision, revision_text);
+    uuid_text(c.plan_id, plan_text);
+    uuid_text(c.source.revision, source_text);
+    uuid_text(c.target.revision, target_text);
+
     char buf[META_MAX_SIZE];
     int n = snprintf(
         buf, sizeof(buf),
@@ -331,21 +355,19 @@ std::string Backend::meta_encode(
         ":h1=%" PRIx64 ":h2=%" PRIx64 ":h3=%" PRIx64 ":resync_owner=%" PRIx64
         ":promised=%" PRIx64 ".%" PRIx64 ":accepted=%" PRIx64 ".%" PRIx64
         ":role=%u:member_role=%u:width=%u:chunk_size=%" PRIx64 ":size=%" PRIx64
-        ":account=%s:incarnation=%" PRIx64 ":revision=%" PRIx64
-        ":phase=%u:plan_seq=%" PRIx64 ":plan_gen=%" PRIx64 ":source=%" PRIx64
-        ".%" PRIx64 ".%x.%x.%x:target=%" PRIx64 ".%" PRIx64 ".%x.%x.%x",
+        ":account=%s:revision=%s:phase=%u:plan_id=%s:plan_gen=%" PRIx64
+        ":source=%s.%x.%x.%x:target=%s.%x.%x.%x",
         META_FORMAT_VERSION, (unsigned int)state, c.epoch, c.sync_id,
         c.sync_id_history[0], c.sync_id_history[1], c.sync_id_history[2],
         c.sync_id_history[3], c.resync_owner, promised.counter,
         promised.proposer, accepted.counter, accepted.proposer,
         (unsigned int)c.role, (unsigned int)identity.member_role,
         (unsigned int)identity.width, identity.chunk_size, identity.size,
-        account_text, c.incarnation, c.revision, (unsigned int)c.phase,
-        c.plan_seq, c.plan_gen, c.source.incarnation, c.source.revision,
-        (unsigned int)c.source.data, (unsigned int)c.source.witnesses,
-        (unsigned int)c.source.member, c.target.incarnation, c.target.revision,
-        (unsigned int)c.target.data, (unsigned int)c.target.witnesses,
-        (unsigned int)c.target.member
+        account_text, revision_text, (unsigned int)c.phase, plan_text,
+        c.plan_gen, source_text, (unsigned int)c.source.data,
+        (unsigned int)c.source.witnesses, (unsigned int)c.source.member,
+        target_text, (unsigned int)c.target.data,
+        (unsigned int)c.target.witnesses, (unsigned int)c.target.member
     );
     if (n < 0 || static_cast<size_t>(n) >= sizeof(buf)) {
         RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
@@ -399,19 +421,26 @@ void Backend::meta_decode(
     unsigned int phase = 0;
     unsigned int source[3] = {};
     unsigned int target[3] = {};
+    char revision_text[sizeof(RawstdUUIDString)] = {};
+    char plan_text[sizeof(RawstdUUIDString)] = {};
+    char source_text[sizeof(RawstdUUIDString)] = {};
+    char target_text[sizeof(RawstdUUIDString)] = {};
     int rest = 0;
     int m = sscanf(
         v.c_str() + consumed,
-        ":incarnation=%" SCNx64 ":revision=%" SCNx64 ":phase=%u"
-        ":plan_seq=%" SCNx64 ":plan_gen=%" SCNx64 ":source=%" SCNx64 ".%" SCNx64
-        ".%x.%x.%x:target=%" SCNx64 ".%" SCNx64 ".%x.%x.%x%n",
-        &c.incarnation, &c.revision, &phase, &c.plan_seq, &c.plan_gen,
-        &c.source.incarnation, &c.source.revision, &source[0], &source[1],
-        &source[2], &c.target.incarnation, &c.target.revision, &target[0],
-        &target[1], &target[2], &rest
+        ":revision=%36[0-9a-fA-F-]:phase=%u:plan_id=%36[0-9a-fA-F-]"
+        ":plan_gen=%" SCNx64 ":source=%36[0-9a-fA-F-].%x.%x.%x"
+        ":target=%36[0-9a-fA-F-].%x.%x.%x%n",
+        revision_text, &phase, plan_text, &c.plan_gen, source_text, &source[0],
+        &source[1], &source[2], target_text, &target[0], &target[1], &target[2],
+        &rest
     );
-    if (m != 15 || static_cast<size_t>(consumed + rest) != v.size() ||
-        phase > RAWSTOR_OBJECT_PHASE_JOINT) {
+    if (m != 12 || static_cast<size_t>(consumed + rest) != v.size() ||
+        phase > RAWSTOR_OBJECT_PHASE_JOINT ||
+        !uuid_parse(revision_text, c.revision) ||
+        !uuid_parse(plan_text, c.plan_id) ||
+        !uuid_parse(source_text, c.source.revision) ||
+        !uuid_parse(target_text, c.target.revision)) {
         RAWSTD_THROW_SYSTEM_ERROR(EILSEQ);
     }
     for (unsigned int field :

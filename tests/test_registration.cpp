@@ -276,8 +276,8 @@ TEST(RegistrationTest, a_change_of_members_is_sampled) {
 }
 
 // RESOLVE_MEMBERSHIP answers one chunk's membership record by its exact
-// incarnation and revision: the chunk entry and its slots, as RESOLVE lays
-// them out; another incarnation is stale.
+// revision: the chunk entry and its slots, as RESOLVE lays them out; a
+// revision the chunk does not have is stale.
 TEST(RegistrationTest, a_membership_is_resolved_by_its_revision) {
     Mds mds(8952, fast_opts());
     rawstor::OstRegistration registration;
@@ -303,8 +303,10 @@ TEST(RegistrationTest, a_membership_is_resolved_by_its_revision) {
     request.head.cmd = RAWSTOR_CMD_RESOLVE_MEMBERSHIP;
     memcpy(request.payload.id, id.bytes, sizeof(request.payload.id));
     request.payload.offset = chunk_size;
-    request.payload.incarnation = layout.incarnation;
-    request.payload.revision = layout.memberships[1].revision;
+    memcpy(
+        request.payload.revision, layout.memberships[1].revision.bytes,
+        sizeof(request.payload.revision)
+    );
 
     Connection connection(8952);
     std::vector<unsigned char> payload;
@@ -318,9 +320,15 @@ TEST(RegistrationTest, a_membership_is_resolved_by_its_revision) {
     );
     RawstorFrameObjChunkEntry entry{};
     memcpy(&entry, payload.data(), sizeof(entry));
-    EXPECT_EQ(entry.revision, layout.memberships[1].revision);
+    EXPECT_EQ(
+        memcmp(
+            entry.revision, layout.memberships[1].revision.bytes,
+            sizeof(entry.revision)
+        ),
+        0
+    );
     EXPECT_EQ(entry.phase, RAWSTOR_OBJECT_PHASE_SETTLED);
-    EXPECT_EQ(entry.plan_seq, 0u);
+    EXPECT_TRUE(rawstor_object_uuid_nil(entry.plan_id));
     ASSERT_EQ(entry.width, 1u);
     RawstorFrameObjChunkSlot slot{};
     memcpy(&slot, payload.data() + sizeof(entry), sizeof(slot));
@@ -338,35 +346,16 @@ TEST(RegistrationTest, a_membership_is_resolved_by_its_revision) {
         location
     );
 
-    // The incarnation is the one every OST learns when it registers.
-    struct {
-        RawstorFrameOstRegister frame;
-        char location[sizeof("ost://127.0.0.1:1") - 1];
-        char domain[sizeof("host1") - 1];
-    } __attribute__((packed)) registering{};
-    registering.frame.head.magic = RAWSTOR_MAGIC;
-    registering.frame.head.cmd = RAWSTOR_CMD_OST_REGISTER;
+    // The revision of the other chunk is not this chunk's.
     memcpy(
-        registering.frame.payload.ost_id, registration.id.bytes,
-        sizeof(registering.frame.payload.ost_id)
+        request.payload.revision, layout.memberships[0].revision.bytes,
+        sizeof(request.payload.revision)
     );
-    registering.frame.payload.weight = 1;
-    registering.frame.payload.location_len = sizeof(registering.location);
-    memcpy(registering.location, location.data(), sizeof(registering.location));
-    registering.frame.payload.domain_len = sizeof(registering.domain);
-    memcpy(registering.domain, "host1", sizeof(registering.domain));
-    ASSERT_EQ(
-        connection.exchange(&registering, sizeof(registering), payload),
-        static_cast<int32_t>(sizeof(RawstorFrameOstRegisteredPayload))
-    );
-    RawstorFrameOstRegisteredPayload registered{};
-    memcpy(&registered, payload.data(), sizeof(registered));
-    EXPECT_EQ(registered.incarnation, layout.incarnation);
-    EXPECT_EQ(registered.incarnation, mds.store().incarnation());
-
-    request.payload.incarnation = layout.incarnation + 1;
     EXPECT_EQ(connection.exchange(&request, sizeof(request), payload), -ESTALE);
-    request.payload.incarnation = layout.incarnation;
+    memcpy(
+        request.payload.revision, layout.memberships[1].revision.bytes,
+        sizeof(request.payload.revision)
+    );
     request.payload.offset = 2 * chunk_size;
     EXPECT_EQ(connection.exchange(&request, sizeof(request), payload), -ENOENT);
 }

@@ -169,17 +169,6 @@ TEST_F(ObjectStoreTest, rejects_unsupported_schema_version) {
     EXPECT_EQ(errno_of([&] { ObjectStore store(dir.db_uri()); }), EPROTO);
 }
 
-// The incarnation is drawn when the database is created: a database that
-// lacks it is damaged, not new.
-TEST_F(ObjectStoreTest, a_database_without_an_incarnation_is_refused) {
-    std::string path = (dir.path() / "mds.db").string();
-    {
-        ObjectStore store(dir.db_uri());
-    }
-    run_sql(path, "DELETE FROM meta WHERE key = 'incarnation';");
-    EXPECT_EQ(errno_of([&] { ObjectStore store(dir.db_uri()); }), EIO);
-}
-
 TEST_F(ObjectStoreTest, a_connection_string_it_does_not_take_is_refused) {
     std::string path = (dir.path() / "mds.db").string();
     const std::vector<std::string> uris = {
@@ -726,10 +715,14 @@ TEST_F(ObjectStoreTest, remove_replays_the_removed_layout) {
         );
     }
     EXPECT_EQ(again.descriptor.logical_size, 2 * chunk_size);
-    EXPECT_EQ(again.incarnation, first.incarnation);
     ASSERT_EQ(again.memberships.size(), 2u);
     for (size_t i = 0; i < 2; ++i) {
-        EXPECT_EQ(again.memberships[i].revision, first.memberships[i].revision);
+        EXPECT_EQ(
+            rawstd_uuid_cmp(
+                &again.memberships[i].revision, &first.memberships[i].revision
+            ),
+            0
+        );
         ASSERT_EQ(again.memberships[i].slots.size(), 1u);
         EXPECT_TRUE(again.memberships[i].slots[0].voter);
     }
@@ -936,7 +929,7 @@ TEST_F(ObjectStoreTest, a_version_layout_has_no_membership) {
     ObjectLayout version_layout = store.open(id, version_id);
     ASSERT_EQ(version_layout.memberships.size(), 2u);
     for (const ChunkMembership& m : version_layout.memberships) {
-        EXPECT_EQ(m.revision, 0u);
+        EXPECT_TRUE(rawstd_uuid_is_nil(&m.revision));
         ASSERT_EQ(m.slots.size(), 1u);
         EXPECT_FALSE(m.slots[0].voter);
     }
@@ -1663,12 +1656,16 @@ TEST_F(ObjectStoreTest, witness_takes_a_new_membership_with_a_higher_epoch) {
     store.sync_accept(id, 0, {1, 1}, {}, config, ok);
     ASSERT_TRUE(ok);
 
-    config.incarnation = 9;
-    config.revision = 4;
-    config.source = {9, 4, 2, 1, 1};
+    config.revision[15] = 4;
+    config.source.revision[15] = 4;
+    config.source.data = 2;
+    config.source.witnesses = 1;
+    config.source.member = 1;
     store.sync_accept(id, 0, {2, 1}, {}, config, ok);
     EXPECT_FALSE(ok);
-    EXPECT_EQ(store.witness_meta(id, 0).config.revision, 0u);
+    EXPECT_TRUE(
+        rawstor_object_uuid_nil(store.witness_meta(id, 0).config.revision)
+    );
 
     ++config.epoch;
     store.sync_accept(id, 0, {3, 1}, {}, config, ok);
@@ -2174,15 +2171,6 @@ TEST_F(ObjectStoreTest, only_an_admin_lists_the_locations) {
     }
 }
 
-// The database draws its incarnation once, when it is created, and keeps it.
-TEST_F(ObjectStoreTest, the_incarnation_outlives_a_restart) {
-    uint64_t incarnation = make_store().incarnation();
-    EXPECT_NE(incarnation, 0u);
-    _store.reset();
-    ObjectStore reopened(dir.db_uri());
-    EXPECT_EQ(reopened.incarnation(), incarnation);
-}
-
 // Every chunk of a created object has a settled record of its own revision
 // whose voters are all its slots, data members first, then the witness.
 TEST_F(ObjectStoreTest, created_chunks_have_settled_membership_records) {
@@ -2194,14 +2182,18 @@ TEST_F(ObjectStoreTest, created_chunks_have_settled_membership_records) {
     );
 
     ObjectLayout layout = store.open(id, RawstdUUID{});
-    EXPECT_EQ(layout.incarnation, store.incarnation());
     ASSERT_EQ(layout.memberships.size(), 2u);
-    EXPECT_NE(layout.memberships[0].revision, layout.memberships[1].revision);
+    EXPECT_NE(
+        rawstd_uuid_cmp(
+            &layout.memberships[0].revision, &layout.memberships[1].revision
+        ),
+        0
+    );
     for (size_t i = 0; i < 2; ++i) {
         const ChunkMembership& m = layout.memberships[i];
-        EXPECT_NE(m.revision, 0u);
+        EXPECT_FALSE(rawstd_uuid_is_nil(&m.revision));
         EXPECT_EQ(m.phase, RAWSTOR_OBJECT_PHASE_SETTLED);
-        EXPECT_EQ(m.plan_seq, 0u);
+        EXPECT_TRUE(rawstd_uuid_is_nil(&m.plan_id));
         ASSERT_EQ(m.slots.size(), 3u);
         ASSERT_EQ(layout.chunks[i].size(), 3u);
         for (size_t j = 0; j < 3; ++j) {
@@ -2224,20 +2216,28 @@ TEST_F(ObjectStoreTest, resize_records_the_added_chunks_only) {
     store.create(
         RawstdUUID{}, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
     );
-    uint64_t kept = store.open(id, RawstdUUID{}).memberships[0].revision;
+    const RawstdUUID kept =
+        store.open(id, RawstdUUID{}).memberships[0].revision;
 
     store.resize(RawstdUUID{}, id, 3 * chunk_size);
 
     ObjectLayout layout = store.open(id, RawstdUUID{});
     ASSERT_EQ(layout.memberships.size(), 3u);
-    EXPECT_EQ(layout.memberships[0].revision, kept);
-    EXPECT_GT(layout.memberships[1].revision, kept);
-    EXPECT_GT(layout.memberships[2].revision, layout.memberships[1].revision);
+    EXPECT_EQ(rawstd_uuid_cmp(&layout.memberships[0].revision, &kept), 0);
+    for (size_t i = 1; i < 3; ++i) {
+        EXPECT_FALSE(rawstd_uuid_is_nil(&layout.memberships[i].revision));
+        EXPECT_NE(rawstd_uuid_cmp(&layout.memberships[i].revision, &kept), 0);
+    }
+    EXPECT_NE(
+        rawstd_uuid_cmp(
+            &layout.memberships[1].revision, &layout.memberships[2].revision
+        ),
+        0
+    );
 }
 
-// A record is found by its exact incarnation and revision; another
-// incarnation or a revision the database does not hold is stale, an unknown
-// object or chunk is not found.
+// A record is found by its exact revision; a revision the chunk does not have
+// is stale, an unknown object or chunk is not found.
 TEST_F(ObjectStoreTest, a_membership_is_found_by_its_exact_revision) {
     ObjectStore& store = make_store();
     RawstdUUID id = make_id();
@@ -2246,12 +2246,10 @@ TEST_F(ObjectStoreTest, a_membership_is_found_by_its_exact_revision) {
         make_policy(2)
     );
     ObjectLayout layout = store.open(id, RawstdUUID{});
-    const uint64_t incarnation = layout.incarnation;
-    const uint64_t revision = layout.memberships[1].revision;
+    const RawstdUUID revision = layout.memberships[1].revision;
 
-    MembershipRecord record =
-        store.membership(id, chunk_size, incarnation, revision);
-    EXPECT_EQ(record.membership.revision, revision);
+    MembershipRecord record = store.membership(id, chunk_size, revision);
+    EXPECT_EQ(rawstd_uuid_cmp(&record.membership.revision, &revision), 0);
     EXPECT_EQ(record.membership.phase, RAWSTOR_OBJECT_PHASE_SETTLED);
     ASSERT_EQ(record.slots.size(), layout.chunks[1].size());
     ASSERT_EQ(record.membership.slots.size(), layout.chunks[1].size());
@@ -2268,53 +2266,42 @@ TEST_F(ObjectStoreTest, a_membership_is_found_by_its_exact_revision) {
         );
     }
 
+    // A revision nothing has.
     EXPECT_EQ(
-        errno_of([&] {
-            store.membership(id, chunk_size, incarnation + 1, revision);
-        }),
-        ESTALE
-    );
-    EXPECT_EQ(
-        errno_of([&] {
-            store.membership(id, chunk_size, incarnation, revision + 100);
-        }),
-        ESTALE
+        errno_of([&] { store.membership(id, chunk_size, make_id()); }), ESTALE
     );
     // The revision of the other chunk is not this chunk's.
     EXPECT_EQ(
         errno_of([&] {
-            store.membership(
-                id, chunk_size, incarnation, layout.memberships[0].revision
-            );
+            store.membership(id, chunk_size, layout.memberships[0].revision);
         }),
         ESTALE
     );
     EXPECT_EQ(
-        errno_of([&] {
-            store.membership(id, 2 * chunk_size, incarnation, revision);
-        }),
+        errno_of([&] { store.membership(id, 2 * chunk_size, revision); }),
         ENOENT
     );
     EXPECT_EQ(
-        errno_of([&] {
-            store.membership(id, chunk_size / 2, incarnation, revision);
-        }),
+        errno_of([&] { store.membership(id, chunk_size / 2, revision); }),
         ENOENT
     );
     EXPECT_EQ(
-        errno_of([&] {
-            store.membership(make_id(), 0, incarnation, revision);
-        }),
-        ENOENT
+        errno_of([&] { store.membership(make_id(), 0, revision); }), ENOENT
     );
 }
 
-// Reconstruct replaces the database: a new incarnation, and every chunk it
-// rebuilds gets a settled record whose voters are the copies it found.
-TEST_F(ObjectStoreTest, reconstruct_draws_a_new_incarnation) {
+// Reconstruct replaces the database's records: every chunk it rebuilds gets a
+// settled record of a new revision whose voters are the copies it found, and
+// the revisions of the replaced database are unknown.
+TEST_F(ObjectStoreTest, reconstruct_publishes_new_revisions) {
     ObjectStore& store = make_store();
-    const uint64_t before = store.incarnation();
     RawstdUUID id = make_id();
+    store.create(
+        RawstdUUID{}, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(2)
+    );
+    const RawstdUUID before =
+        store.open(id, RawstdUUID{}).memberships[0].revision;
+
     RawstdUUID ost0 = make_id();
     RawstdUUID ost1 = make_id();
     std::vector<ScanRecord> records{
@@ -2323,23 +2310,16 @@ TEST_F(ObjectStoreTest, reconstruct_draws_a_new_incarnation) {
     };
     store.reconstruct(records);
 
-    const uint64_t after = store.incarnation();
-    EXPECT_NE(after, 0u);
-    EXPECT_NE(after, before);
     ObjectLayout layout = store.open(id, RawstdUUID{});
-    EXPECT_EQ(layout.incarnation, after);
     ASSERT_EQ(layout.memberships.size(), 1u);
     const ChunkMembership& m = layout.memberships[0];
-    EXPECT_NE(m.revision, 0u);
+    EXPECT_FALSE(rawstd_uuid_is_nil(&m.revision));
+    EXPECT_NE(rawstd_uuid_cmp(&m.revision, &before), 0);
     EXPECT_EQ(m.phase, RAWSTOR_OBJECT_PHASE_SETTLED);
     ASSERT_EQ(m.slots.size(), 2u);
     for (const MembershipSlot& slot : m.slots) {
         EXPECT_TRUE(slot.voter);
         EXPECT_EQ(slot.member_role, RAWSTOR_MEMBER_DATA);
     }
-    EXPECT_EQ(
-        errno_of([&] { store.membership(id, 0, before, m.revision); }), ESTALE
-    );
-    _store.reset();
-    EXPECT_EQ(ObjectStore(dir.db_uri()).incarnation(), after);
+    EXPECT_EQ(errno_of([&] { store.membership(id, 0, before); }), ESTALE);
 }

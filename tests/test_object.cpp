@@ -29,7 +29,6 @@
 
 #include <gtest/gtest.h>
 
-#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <list>
@@ -969,8 +968,7 @@ TEST(ObjectResizeTest, every_chunk_starts_at_its_membership_record) {
     ASSERT_EQ(target_create(*queue, target, spec), 0);
     ASSERT_EQ(object_resize(*queue, target, 3 * spec.chunk_size), 0);
 
-    std::vector<uint64_t> revisions;
-    uint64_t incarnation = 0;
+    std::set<std::string> revisions;
     for (uint64_t i = 0; i < 3; ++i) {
         SCOPED_TRACE(i);
         RawstorObjectMeta meta{};
@@ -979,24 +977,18 @@ TEST(ObjectResizeTest, every_chunk_starts_at_its_membership_record) {
         );
         const RawstorObjectConfig& c = meta.config;
         EXPECT_EQ(c.epoch, 1u);
-        EXPECT_NE(c.incarnation, 0u);
-        EXPECT_NE(c.revision, 0u);
+        EXPECT_FALSE(rawstor_object_uuid_nil(c.revision));
         EXPECT_EQ(c.phase, RAWSTOR_OBJECT_PHASE_SETTLED);
-        EXPECT_EQ(c.plan_seq, 0u);
-        EXPECT_EQ(c.source.incarnation, c.incarnation);
-        EXPECT_EQ(c.source.revision, c.revision);
+        EXPECT_TRUE(rawstor_object_uuid_nil(c.plan_id));
+        EXPECT_EQ(memcmp(c.source.revision, c.revision, 16), 0);
         EXPECT_EQ(c.source.data, 1u);
         EXPECT_EQ(c.source.witnesses, 0u);
         EXPECT_EQ(c.source.member, 1u);
-        EXPECT_EQ(c.target.revision, 0u);
-        if (i != 0) {
-            EXPECT_EQ(c.incarnation, incarnation);
-        }
-        incarnation = c.incarnation;
-        revisions.push_back(c.revision);
+        EXPECT_TRUE(rawstor_object_uuid_nil(c.target.revision));
+        revisions.emplace(reinterpret_cast<const char*>(c.revision), 16);
     }
-    std::sort(revisions.begin(), revisions.end());
-    EXPECT_EQ(std::unique(revisions.begin(), revisions.end()), revisions.end());
+    // Each chunk is at a record of its own.
+    EXPECT_EQ(revisions.size(), 3u);
 
     EXPECT_EQ(target_remove(*queue, target), 0);
 }

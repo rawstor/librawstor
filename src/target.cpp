@@ -337,10 +337,9 @@ rawstd::Task<void> initialize_members(
     for (size_t i = 0; i < members.size(); ++i) {
         if (membership) {
             const RawstorObjectConfig& m = (*membership)[i];
-            config.incarnation = m.incarnation;
-            config.revision = m.revision;
+            memcpy(config.revision, m.revision, sizeof(config.revision));
             config.phase = m.phase;
-            config.plan_seq = m.plan_seq;
+            memcpy(config.plan_id, m.plan_id, sizeof(config.plan_id));
             config.plan_gen = m.plan_gen;
             config.source = m.source;
             config.target = m.target;

@@ -170,11 +170,11 @@ protected:
     // (the latter stamped at create, its owner changed only by set_owner()) as
     // a compact colon-separated string of hex fields, a ballot as
     // "counter.proposer" and a voter set of the membership summary as
-    // "incarnation.revision.data.witnesses.member", e.g. "version=1:state=1:
+    // "revision.data.witnesses.member", e.g. "version=1:state=1:
     // epoch=1:sync_id=5:h0=0:h1=0:h2=0:h3=0:resync_owner=0:promised=0.0:
     // accepted=0.0:role=1:member_role=1:width=1:chunk_size=0:size=100000:
-    // account=<uuid>:incarnation=0:revision=0:phase=0:plan_seq=0:plan_gen=0:
-    // source=0.0.0.0.0:target=0.0.0.0.0" -- shared by every blk-backed
+    // account=<uuid>:revision=<uuid>:phase=0:plan_id=<uuid>:plan_gen=0:
+    // source=<uuid>.0.0.0:target=<uuid>.0.0.0" -- shared by every blk-backed
     // subclass's own native per-copy metadata storage: lvm::Backend's LVM tag,
     // zfs::Backend's ZFS user property, and file::Backend's own on-disk .meta
     // file (NUL-padded out to META_MAX_SIZE bytes -- see its own doc comment

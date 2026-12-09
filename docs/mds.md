@@ -11,7 +11,7 @@ numbers its stages separately.
 | `rawstor-mds` server, `-w/--workers` threads | 1 | ✅ | `mds/src/main.cpp`, `mds/src/server.cpp` |
 | SQLite store (WAL, `synchronous=FULL`) | 1 | ✅ | `mds/src/store.cpp`, `mds/src/sqlite_database.cpp` |
 | `OBJ_CREATE` / `RESOLVE` / `OBJ_RESIZE` / `OBJ_REMOVE` | 1 | ✅ | `mds/src/client.cpp`, `src/mds_backend.cpp` |
-| Immutable membership records per chunk, the database's `incarnation`, `RESOLVE_MEMBERSHIP` | 1 | ✅ | `mds/src/store.cpp`, `mds/src/client.cpp`; [Migration](migration.md#immutable-membership-records-in-mds) |
+| Immutable membership records per chunk, `RESOLVE_MEMBERSHIP` | 1 | ✅ | `mds/src/store.cpp`, `mds/src/client.cpp`; [Migration](migration.md#immutable-membership-records-in-mds) |
 | Explicit chunk layout, client-side routing by chunk | 1 | ✅ | `src/mds_backend.cpp`, `src/object.cpp` |
 | Weighted HRW placement, `failure_domain`, `stripe_width` | 1 | ✅ | `mds/src/placement.cpp` |
 | Unsatisfiable topology hard-fails | 1 | ✅ | `mds/src/placement.cpp` |
@@ -279,10 +279,9 @@ chunk_meta {
   size, state, epoch, sync_id, sync_id_history[4], role,
   resync_owner, promised, accepted
   // planned migration: local reference, guards and quorum summary, no peers
-  revision                 // references immutable MDS membership; not a write fence
-  incarnation              // MDS database that wrote the value; qualifies the counters
+  revision                 // UUID of the immutable MDS membership; not a write fence
   phase                    // settled | add | joint
-  plan_seq, plan_gen
+  plan_id, plan_gen        // UUID of the plan that changed the members, its owner's generation
   source, target           // {set, data, witnesses, member} of the record's voter sets
   data_checksum            // per-slot, v3+ (scrub); reserved
   versions[]               // version list present on this slot; reserved for stage 2
@@ -523,8 +522,8 @@ Example `CMD_RESOLVE`:
 ```
 req  body: { id[16], version_id[16] }                      // nil = live
 resp: { res, len, hash }; body:
-      { descriptor{..., incarnation u64, ...}, nchunks u32,
-        entry[nchunks] { revision u64, plan_seq u64, phase u8, width u8,
+      { descriptor{...}, nchunks u32,
+        entry[nchunks] { revision[16], plan_id[16], phase u8, width u8,
                          (ost_id[16], location_len u16, slot_index u8,
                           member_role u8, flags u8,
                           location[location_len]) * width } }
@@ -690,16 +689,16 @@ but distinct revisions.
 
 **Planned reconfiguration.** An accepted slot record carries `revision`,
 a reference to an immutable MDS membership record for that object and chunk.
-MDS allocates it from the object's counter before proposal. Source, add,
+MDS draws it, a fresh UUID, before proposal. Source, add,
 joint, settled and aborted memberships use distinct revisions, even if they
 share slot addresses. Health-only changes preserve revision and advance epoch
 as needed. Changing local role or revision requires a higher epoch.
-`plan_seq` and `plan_gen` are local allocation/ownership guards; they do not
+`plan_id` and `plan_gen` are local allocation/ownership guards; they do not
 encode the member list. The record's phase (settled, add or joint) and a
 summary of its source and target voter sets (their names, sizes and whether
 the slot belongs to them) are accepted with the revision. Revisions and plan
-sequences are counters of one MDS `incarnation`, a random id drawn when the
-database is created and by every reconstruct and stored with the value.
+ids are UUIDs, unique without the database that drew them: one it does not
+know, from before a reconstruct or a restore, is simply stale.
 
 MDS records contain ordered targets, allocation kinds, current voters and,
 during joint commit, previous voters. Clients resolve peers and compute
@@ -709,7 +708,7 @@ IDs identify the endpoints in a reconstruct scan. Revision is neither a quorum
 certificate nor a substitute for epoch fencing.
 
 Ordinary `RESOLVE` returns the published membership for bootstrap; exact
-lookup uses object, chunk, incarnation and revision; another incarnation
+lookup uses object, chunk and revision; a revision the chunk does not have
 returns `-ESTALE`. A client seeing an uncached revision
 obtains its record before using it. Cached membership supports I/O without
 MDS. Begin durably prepares records before register accepts; finalize publishes
@@ -1221,9 +1220,9 @@ scan did not find stays in the published membership as a placeholder, so the
 denominator does not shrink. When its OST registers again and the member
 digest reports the slot, the MDS reads its summary and binds it back to the
 placeholder by a register decision of a new revision, never by changing the
-published one; it releases only a copy whose summary proves it is not a voter. The reconstructed database draws a new
-incarnation, so its counters restart without aliasing the old ones, and an
-old executor's plan is refused even if it never reached a slot. The operation
+published one; it releases only a copy whose summary proves it is not a voter. The reconstructed database
+knows none of the old revisions or plan ids, so an old executor's plan is
+refused even if it never reached a slot. The operation
 and its plans are lost; running the command
 again starts a new plan. See [Reconstructing after loss of the MDS
 database](migration.md#reconstructing-after-loss-of-the-mds-database).
@@ -1328,9 +1327,7 @@ itself there: `rawstor-ost --mds mds://host:port` sends `OST_REGISTER`
 with its id, the location the clients reach its store at (`--advertise`), its
 failure domain (`--domain-path`, `[[[dc/]row/]rack/]server`) and its share of new
 chunks (`--weight`, 100 by default), and sends it again every heartbeat
-interval the MDS answers with. For [planned reconfiguration](migration.md#idempotency)
-the reply also carries the MDS database's incarnation, and the OST refuses
-plan-bound `ALLOCATE` and `RELEASE` of any other. The MDS keeps no list of its own: any OST that
+interval the MDS answers with. The MDS keeps no list of its own: any OST that
 registers is in the topology, and every OST is a DATA and witness candidate.
 With TLS the id is that of the OST's certificate (`spiffe://<trust
 domain>/ost/<id>`): the MDS refuses any other id from it (`-EPERM`), and an OST
@@ -1391,8 +1388,8 @@ does the OST. The OST is listed again only once the two digests have changed,
 and `OST ... agrees with the layout again` is logged once they agree. All the
 members of an OST registered with an MDS are taken to be of its cluster.
 
-Planned for reconfiguration: a reported member of another incarnation is read
-and either bound back to a placeholder voter, released when its summary proves
+Planned for reconfiguration: a reported member whose revision the database does
+not know is read and either bound back to a placeholder voter, released when its summary proves
 it is not a voter, or kept and reported, as
 [Migration](migration.md#idempotency) describes. Only that case changes the
 layout; every other disagreement is still only logged.
