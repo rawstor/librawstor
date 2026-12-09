@@ -439,13 +439,19 @@ static RawstorCliTable* identity_table(const struct RawstorPkiInfo* info) {
     for (size_t i = 0; i < info->permissions.count; ++i) {
         const struct RawstorPkiObjectPermissions* entry =
             &info->permissions.objects[i];
-        used += (size_t)snprintf(
+        int n = snprintf(
             object_permissions + used, sizeof(object_permissions) - used,
             "%s%s:%c%c%c", i ? "," : "", entry->object_id,
             entry->permissions & RAWSTOR_PERM_READ ? 'r' : '-',
             entry->permissions & RAWSTOR_PERM_WRITE ? 'w' : '-',
             entry->permissions & RAWSTOR_PERM_MANAGE ? 'x' : '-'
         );
+        /* snprintf returns the length it wanted, not what fit: on truncation
+         * stop, so that "used" never passes the end of the buffer. */
+        if (n < 0 || (size_t)n >= sizeof(object_permissions) - used) {
+            break;
+        }
+        used += (size_t)n;
     }
     RawstorCliCell cells[] = {
         rawstor_cli_cell_string(info->identity),
