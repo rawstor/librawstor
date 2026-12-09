@@ -20,6 +20,9 @@ public:
     virtual void pwrite(uint64_t offset, const void* buf, size_t len, std::function<void(int err)> cb) = 0;
     virtual void fsync(std::function<void(int err)> cb) = 0;
     virtual size_t submit_and_poll(size_t min_complete = 0) = 0;
+    // Identifies the underlying event loop so multiple adapters on the same loop
+    // (e.g. multiple Backend handles on one OST worker's rawio::Queue) share the flush lane.
+    virtual const void* loop_key() const { return this; }
 };
 
 struct IoRequest {

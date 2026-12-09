@@ -44,7 +44,7 @@ private:
         uint64_t snap_gen
     );
 
-    void _write_meta(
+    rawstd::Task<void> _write_meta(
         const RawstdUUID& id, uint64_t offset,
         RawstorObjectSyncStateValue state, const RawstorObjectConfig& config,
         const RawstorObjectBallot& promised,

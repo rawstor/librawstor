@@ -433,4 +433,61 @@ TEST(RawBackendTest, UriParams64kAuAndReopen) {
     }
 }
 
+TEST(RawBackendTest, CorruptStoreNotWipedOnOpen) {
+    rawstor::tests::TmpDir dir;
+    std::string img_path = (dir.path() / "corrupt_protect.img").string();
+    std::string uri_str  = "raw://" + img_path;
+
+    auto q = rawio::Queue::create(64);
+    RawstdUUID owner  = make_uuid(71);
+    RawstdUUID obj_id = make_uuid(72);
+    RawstdUUID idem   = make_uuid(73);
+
+    RawstorObjectSpec sp{};
+    sp.size       = 64 * 1024;
+    sp.chunk_size = 64 * 1024;
+    sp.width      = 1;
+
+    std::vector<uint8_t> wbuf(4096, 0xAB);
+    std::vector<uint8_t> rbuf(4096, 0);
+
+    {
+        auto b = run_task(*q, rawstor::Backend::create(*q, rawstd::URI(uri_str)));
+        run_task(*q, b->create(idem, obj_id, 0, sp, RAWSTOR_MEMBER_DATA, owner));
+        run_task(*q, b->set_object(RawstdUUID{}, obj_id, 0, 0));
+        ASSERT_EQ(run_task(*q, b->pwrite(wbuf.data(), wbuf.size(), 0, true, 0)), 4096u);
+        run_task(*q, b->close());
+    }
+    rawstor::raw::Backend::evict_cached_store(img_path);
+
+    // Corrupt a byte in the active superblock (slot 1 at offset 4096; slot 0 is all zeros)
+    int fd = ::open(img_path.c_str(), O_RDWR);
+    ASSERT_GE(fd, 0);
+    uint8_t orig_byte = 0;
+    ASSERT_EQ(::pread(fd, &orig_byte, 1, 4096 + 16), 1);
+    uint8_t bad_byte = orig_byte ^ 0xFF;
+    ASSERT_EQ(::pwrite(fd, &bad_byte, 1, 4096 + 16), 1);
+    ::fsync(fd);
+
+    // Opening the corrupted store MUST fail with EIO and MUST NOT wipe/reformat it!
+    EXPECT_THROW(
+        (void)run_task(*q, rawstor::Backend::create(*q, rawstd::URI(uri_str))),
+        std::system_error
+    );
+
+    // Restore the corrupted byte: original data MUST still be intact!
+    ASSERT_EQ(::pwrite(fd, &orig_byte, 1, 4096 + 16), 1);
+    ::fsync(fd);
+    ::close(fd);
+
+    rawstor::raw::Backend::evict_cached_store(img_path);
+    {
+        auto b = run_task(*q, rawstor::Backend::create(*q, rawstd::URI(uri_str)));
+        run_task(*q, b->set_object(RawstdUUID{}, obj_id, 0, RAWSTOR_READONLY));
+        ASSERT_EQ(run_task(*q, b->pread(rbuf.data(), rbuf.size(), 0)), 4096u);
+        EXPECT_EQ(rbuf, wbuf);
+        run_task(*q, b->close());
+    }
+}
+
 } // namespace

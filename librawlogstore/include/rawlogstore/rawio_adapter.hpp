@@ -37,6 +37,8 @@ public:
         return 0;
     }
 
+    const void* loop_key() const override { return queue_; }
+
 private:
     struct DetachedCoro {
         struct promise_type {

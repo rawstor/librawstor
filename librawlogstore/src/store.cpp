@@ -96,27 +96,47 @@ std::unique_ptr<Store> Store::format(BlockDevice* dev, const StoreFormatConfig& 
     return store;
 }
 
-std::unique_ptr<Store> Store::open(BlockDevice* dev) {
-    if (!dev || dev->size() < 2 * kBlockAlign) return nullptr;
+std::unique_ptr<Store> Store::open(BlockDevice* dev, OpenStatus* out_status) {
+    auto set_status = [&](OpenStatus st) -> std::unique_ptr<Store> {
+        if (out_status) *out_status = st;
+        return nullptr;
+    };
+    if (!dev || dev->size() < 2 * kBlockAlign) return set_status(OpenStatus::InvalidDevice);
 
     AlignedBuffer sb_buf(2 * kBlockAlign, kBlockAlign);
-    if (!dev->pread_exact(0, sb_buf.ptr, 2 * kBlockAlign)) return nullptr;
+    if (!dev->pread_exact(0, sb_buf.ptr, 2 * kBlockAlign)) return set_status(OpenStatus::IoError);
 
     Superblock best{};
     bool found = false;
+    bool saw_unsupported_version = false;
     for (int i = 0; i < 2; ++i) {
         Superblock cand{};
         std::memcpy(&cand, sb_buf.bytes() + i * kBlockAlign, sizeof(Superblock));
-        if (cand.magic == kSuperblockMagic &&
-            cand.version == kFormatVersion &&
-            cand.checksum == compute_sb_checksum(cand)) {
-            if (!found || cand.sb_seqno > best.sb_seqno) {
-                best  = cand;
-                found = true;
+        if (cand.magic == kSuperblockMagic) {
+            if (cand.version != kFormatVersion) {
+                saw_unsupported_version = true;
+                continue;
+            }
+            if (cand.checksum == compute_sb_checksum(cand)) {
+                if (!found || cand.sb_seqno > best.sb_seqno) {
+                    best  = cand;
+                    found = true;
+                }
             }
         }
     }
-    if (!found) return nullptr;
+    if (!found) {
+        if (saw_unsupported_version) return set_status(OpenStatus::UnsupportedVersion);
+        bool all_zero = true;
+        const uint8_t* p = sb_buf.bytes();
+        for (size_t i = 0; i < 2 * kBlockAlign; ++i) {
+            if (p[i] != 0) {
+                all_zero = false;
+                break;
+            }
+        }
+        return set_status(all_zero ? OpenStatus::Unformatted : OpenStatus::Corrupt);
+    }
 
     StoreFormatConfig cfg;
     cfg.au_size     = best.au_size;
@@ -126,8 +146,9 @@ std::unique_ptr<Store> Store::open(BlockDevice* dev) {
     auto store = std::make_unique<Store>(dev, cfg);
     store->sb_seqno_ = best.sb_seqno;
 
-    if (!store->replay_meta_log(best)) return nullptr;
+    if (!store->replay_meta_log(best)) return set_status(OpenStatus::Corrupt);
     store->rebuild_allocator_from_ram();
+    if (out_status) *out_status = OpenStatus::Ok;
     return store;
 }
 
@@ -384,7 +405,37 @@ bool Store::alloc_aus_locked(uint16_t want_aus, SmallRuns& out_runs) {
     return true;
 }
 
+void Store::record_staged_seq_locked(StagingBuffer& stg) {
+    uint64_t seq = staged_seq_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (stg.min_seq == 0 || seq < stg.min_seq) stg.min_seq = seq;
+    if (seq > stg.max_seq) stg.max_seq = seq;
+}
+
+Store::MetaLogCheckpoint Store::save_meta_log_checkpoint() const {
+    return {meta_chain_.size(), meta_head_off_, next_lsn_};
+}
+
+void Store::rollback_meta_log_checkpoint(const MetaLogCheckpoint& cp) {
+    WriteGuard lk(mu_);
+    while (meta_chain_.size() > cp.chain_size) {
+        uint32_t seg = meta_chain_.back().seg_id;
+        meta_chain_.pop_back();
+        free_meta_seg_locked(seg);
+    }
+    meta_head_off_ = cp.head_off;
+    next_lsn_      = cp.next_lsn;
+}
+
+void Store::wait_if_compact_quiesced() {
+    if (!compact_quiesce_.load(std::memory_order_acquire)) return;
+    std::unique_lock<std::mutex> qlk(quiesce_mu_);
+    quiesce_cv_.wait(qlk, [&] {
+        return !compact_quiesce_.load(std::memory_order_acquire);
+    });
+}
+
 bool Store::create_object(uint32_t obj_id, uint32_t size_aus) {
+    wait_if_compact_quiesced();
     WriteGuard lk(mu_);
     if (objects_.contains(obj_id) || size_aus == 0) return false;
     ObjectState obj;
@@ -397,12 +448,14 @@ bool Store::create_object(uint32_t obj_id, uint32_t size_aus) {
     rec.op     = static_cast<uint8_t>(MetaOp::OBJ_CREATE);
     rec.obj_id = obj_id;
     rec.aux1   = size_aus;
-    staging_[active_staging_].meta.push_back(rec);
-    staged_seq_.fetch_add(1, std::memory_order_release);
+    auto& stg  = staging_[active_staging_];
+    stg.meta.push_back(rec);
+    record_staged_seq_locked(stg);
     return true;
 }
 
 bool Store::delete_object(uint32_t obj_id) {
+    wait_if_compact_quiesced();
     {
         std::lock_guard<std::mutex> slk(sub_au_mu_);
         for (auto it = sub_au_cache_.begin(); it != sub_au_cache_.end();) {
@@ -429,21 +482,24 @@ bool Store::delete_object(uint32_t obj_id) {
     MetaRecord rec{};
     rec.op     = static_cast<uint8_t>(MetaOp::OBJ_DELETE);
     rec.obj_id = obj_id;
-    staging_[active_staging_].meta.push_back(rec);
-    staged_seq_.fetch_add(1, std::memory_order_release);
+    auto& stg  = staging_[active_staging_];
+    stg.meta.push_back(rec);
+    record_staged_seq_locked(stg);
     return true;
 }
 
 bool Store::set_object_meta(uint32_t obj_id, const void* data, uint32_t len) {
     if (len > seg_bytes_ - 2 * kBlockAlign) return false;
+    wait_if_compact_quiesced();
     WriteGuard lk(mu_);
     auto it = objects_.find(obj_id);
     if (it == objects_.end()) return false;
 
     const auto* bytes = static_cast<const uint8_t*>(data);
     it->second.meta_blob.assign(bytes, bytes + len);
-    staging_[active_staging_].obj_metas.push_back({obj_id, it->second.meta_blob});
-    staged_seq_.fetch_add(1, std::memory_order_release);
+    auto& stg = staging_[active_staging_];
+    stg.obj_metas.push_back({obj_id, it->second.meta_blob});
+    record_staged_seq_locked(stg);
     return true;
 }
 
@@ -502,6 +558,7 @@ void Store::apply_live_discard(ObjectState& obj, uint32_t lba_au, uint16_t len_a
 bool Store::discard(uint32_t obj_id, uint32_t lba_au, uint16_t len_aus) {
     if (len_aus == 0) return false;
     if (!flush_sub_au_cache()) return false;
+    wait_if_compact_quiesced();
     WriteGuard lk(mu_);
     auto it = objects_.find(obj_id);
     if (it == objects_.end()) return false;
@@ -515,8 +572,9 @@ bool Store::discard(uint32_t obj_id, uint32_t lba_au, uint16_t len_aus) {
     rec.len_aus = len_aus;
     rec.obj_id  = obj_id;
     rec.lba_au  = lba_au;
-    staging_[active_staging_].meta.push_back(rec);
-    staged_seq_.fetch_add(1, std::memory_order_release);
+    auto& stg   = staging_[active_staging_];
+    stg.meta.push_back(rec);
+    record_staged_seq_locked(stg);
     return true;
 }
 
@@ -528,6 +586,7 @@ bool Store::write(uint32_t obj_id, uint32_t lba_au, const void* buf, uint16_t le
     uint64_t whole_hash = XXH3_64bits(bytes, static_cast<size_t>(len_aus) * cfg_.au_size);
 
     for (;;) {
+        wait_if_compact_quiesced();
         // 2. For normal writes (<= kStagingSlots), reserve staging slot and memcpy 4 KiB+ LOCK-FREE!
         if (len_aus <= kStagingSlots) {
             uint8_t sidx = active_staging_atomic_.load(std::memory_order_acquire);
@@ -575,7 +634,7 @@ bool Store::write(uint32_t obj_id, uint32_t lba_au, const void* buf, uint16_t le
                                     stg.insert_pba(cur.pba, base_slot, midx);
                                     if (base_slot + 1 > stg.used) stg.used = base_slot + 1;
                                     rec.data_hash = whole_hash;
-                                    staged_seq_.fetch_add(1, std::memory_order_release);
+                                    record_staged_seq_locked(stg);
                                     stats_.writes_total++;
                                     stats_.write_aus_total += 1;
                                     ok = true;
@@ -632,7 +691,7 @@ bool Store::write(uint32_t obj_id, uint32_t lba_au, const void* buf, uint16_t le
                                     cur_slot  += r.len;
                                     off_bytes += run_bytes;
                                 }
-                                staged_seq_.fetch_add(1, std::memory_order_release);
+                                record_staged_seq_locked(stg);
                                 stats_.writes_total++;
                                 stats_.write_aus_total += len_aus;
                                 ok = true;
@@ -706,7 +765,7 @@ bool Store::write(uint32_t obj_id, uint32_t lba_au, const void* buf, uint16_t le
             off_bytes += run_bytes;
         }
 
-        staged_seq_.fetch_add(1, std::memory_order_release);
+        record_staged_seq_locked(stg);
         stats_.writes_total++;
         stats_.write_aus_total += len_aus;
         return true;
@@ -726,18 +785,17 @@ bool Store::flush_sub_au_cache() {
     }
 
     uint32_t slices_per_au = cfg_.au_size / kBlockAlign;
-    uint64_t full_mask     = (slices_per_au >= 64) ? ~0ULL : ((1ULL << slices_per_au) - 1ULL);
     AlignedBuffer base_buf(cfg_.au_size, kBlockAlign);
 
     for (auto& [key, entry] : dirty) {
         uint32_t obj_id = static_cast<uint32_t>(key >> 32);
         uint32_t lba_au = static_cast<uint32_t>(key & 0xFFFFFFFFu);
 
-        if (entry.dirty_4k_mask != full_mask) {
+        if (entry.dirty_count != slices_per_au) {
             // Partial AU: read underlying AU once and merge dirty 4 KiB slices
             if (!read(obj_id, lba_au, base_buf.ptr, 1)) return false;
             for (uint32_t s = 0; s < slices_per_au; ++s) {
-                if (entry.dirty_4k_mask & (1ULL << s)) {
+                if (entry.test(s)) {
                     std::memcpy(base_buf.bytes() + static_cast<size_t>(s) * kBlockAlign,
                                 entry.data.data() + static_cast<size_t>(s) * kBlockAlign,
                                 kBlockAlign);
@@ -755,25 +813,36 @@ bool Store::flush_sub_au_cache() {
 bool Store::write_bytes(uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len) {
     if (len == 0 || (byte_off % kBlockAlign) != 0 || (len % kBlockAlign) != 0) return false;
 
-    // Fast path: aligned to au_size and no pending sub-AU overlay for this range
+    const auto* bytes = static_cast<const uint8_t*>(buf);
+
+    // Fast path: aligned to au_size (chunked to avoid uint16_t len_aus truncation!)
     if ((byte_off % cfg_.au_size) == 0 && (len % cfg_.au_size) == 0) {
-        uint32_t lba_au  = static_cast<uint32_t>(byte_off / cfg_.au_size);
-        uint16_t len_aus = static_cast<uint16_t>(len / cfg_.au_size);
-        {
-            std::lock_guard<std::mutex> lk(sub_au_mu_);
-            if (!sub_au_cache_.empty()) {
-                for (uint16_t i = 0; i < len_aus; ++i) {
-                    sub_au_cache_.erase((static_cast<uint64_t>(obj_id) << 32) | (lba_au + i));
+        uint64_t start_au = byte_off / cfg_.au_size;
+        uint64_t rem_aus  = len / cfg_.au_size;
+        if (start_au + rem_aus > UINT32_MAX) return false;
+
+        uint32_t cur_lba = static_cast<uint32_t>(start_au);
+        size_t   pos     = 0;
+        while (rem_aus > 0) {
+            uint16_t chunk = static_cast<uint16_t>(std::min<uint64_t>(rem_aus, 65000));
+            {
+                std::lock_guard<std::mutex> lk(sub_au_mu_);
+                if (!sub_au_cache_.empty()) {
+                    for (uint16_t i = 0; i < chunk; ++i) {
+                        sub_au_cache_.erase((static_cast<uint64_t>(obj_id) << 32) | (cur_lba + i));
+                    }
                 }
             }
+            if (!write(obj_id, cur_lba, bytes + pos, chunk)) return false;
+            cur_lba += chunk;
+            rem_aus -= chunk;
+            pos     += static_cast<size_t>(chunk) * cfg_.au_size;
         }
-        return write(obj_id, lba_au, buf, len_aus);
+        return true;
     }
 
-    // Sub-AU path (e.g. 4 KiB writes on a 64 KiB HDD store): coalesce in RAM overlay!
-    const auto* bytes      = static_cast<const uint8_t*>(buf);
+    // Sub-AU path (e.g. 4 KiB writes on a 64 KiB+ HDD store): coalesce in RAM overlay!
     uint32_t slices_per_au = cfg_.au_size / kBlockAlign;
-    uint64_t full_mask     = (slices_per_au >= 64) ? ~0ULL : ((1ULL << slices_per_au) - 1ULL);
 
     size_t pos = 0;
     while (pos < len) {
@@ -794,14 +863,14 @@ bool Store::write_bytes(uint32_t obj_id, uint64_t byte_off, const void* buf, siz
             {
                 std::lock_guard<std::mutex> lk(sub_au_mu_);
                 auto& entry = sub_au_cache_[key];
-                if (entry.data.empty()) entry.data.resize(cfg_.au_size, 0);
+                if (entry.data.empty()) entry.init(cfg_.au_size, slices_per_au);
                 std::memcpy(entry.data.data() + in_au, bytes + pos, take);
                 uint32_t s_start = in_au / kBlockAlign;
                 uint32_t s_count = take / kBlockAlign;
                 for (uint32_t s = 0; s < s_count; ++s) {
-                    entry.dirty_4k_mask |= (1ULL << (s_start + s));
+                    entry.set(s_start + s);
                 }
-                if (entry.dirty_4k_mask == full_mask) {
+                if (entry.dirty_count == slices_per_au) {
                     ready_full_au = std::move(entry.data);
                     sub_au_cache_.erase(key);
                 }
@@ -819,6 +888,8 @@ bool Store::write_bytes(uint32_t obj_id, uint64_t byte_off, const void* buf, siz
 bool Store::read_bytes(uint32_t obj_id, uint64_t byte_off, void* buf, size_t len, uint64_t snap_gen) {
     if (len == 0 || (byte_off % kBlockAlign) != 0 || (len % kBlockAlign) != 0) return false;
 
+    auto* out = static_cast<uint8_t*>(buf);
+
     if ((byte_off % cfg_.au_size) == 0 && (len % cfg_.au_size) == 0) {
         bool has_overlay = false;
         if (snap_gen == kGenInfinity) {
@@ -826,12 +897,23 @@ bool Store::read_bytes(uint32_t obj_id, uint64_t byte_off, void* buf, size_t len
             has_overlay = !sub_au_cache_.empty();
         }
         if (!has_overlay) {
-            return read(obj_id, static_cast<uint32_t>(byte_off / cfg_.au_size),
-                        buf, static_cast<uint16_t>(len / cfg_.au_size), snap_gen);
+            uint64_t start_au = byte_off / cfg_.au_size;
+            uint64_t rem_aus  = len / cfg_.au_size;
+            if (start_au + rem_aus > UINT32_MAX) return false;
+
+            uint32_t cur_lba = static_cast<uint32_t>(start_au);
+            size_t   pos     = 0;
+            while (rem_aus > 0) {
+                uint16_t chunk = static_cast<uint16_t>(std::min<uint64_t>(rem_aus, 65000));
+                if (!read(obj_id, cur_lba, out + pos, chunk, snap_gen)) return false;
+                cur_lba += chunk;
+                rem_aus -= chunk;
+                pos     += static_cast<size_t>(chunk) * cfg_.au_size;
+            }
+            return true;
         }
     }
 
-    auto* out = static_cast<uint8_t*>(buf);
     AlignedBuffer tmp(cfg_.au_size, kBlockAlign);
     size_t pos = 0;
     while (pos < len) {
@@ -848,7 +930,7 @@ bool Store::read_bytes(uint32_t obj_id, uint64_t byte_off, void* buf, size_t len
             if (it != sub_au_cache_.end()) {
                 uint32_t slices_per_au = cfg_.au_size / kBlockAlign;
                 for (uint32_t s = 0; s < slices_per_au; ++s) {
-                    if (it->second.dirty_4k_mask & (1ULL << s)) {
+                    if (it->second.test(s)) {
                         std::memcpy(tmp.bytes() + static_cast<size_t>(s) * kBlockAlign,
                                     it->second.data.data() + static_cast<size_t>(s) * kBlockAlign,
                                     kBlockAlign);
@@ -1180,6 +1262,7 @@ bool Store::prepare(uint64_t tx_id, uint32_t obj_id, uint32_t lba_au, const void
     uint64_t whole_hash = XXH3_64bits(bytes, static_cast<size_t>(len_aus) * cfg_.au_size);
 
     for (;;) {
+        wait_if_compact_quiesced();
         WriteGuard lk(mu_);
         auto it = objects_.find(obj_id);
         if (it == objects_.end()) return false;
@@ -1200,17 +1283,23 @@ bool Store::prepare(uint64_t tx_id, uint32_t obj_id, uint32_t lba_au, const void
             }
             return false;
         }
-        if (len_aus <= kStagingSlots && stg.slot_cursor.load(std::memory_order_relaxed) + len_aus > kStagingSlots) {
-            lk.unlock();
-            if (!submit_pending_io(/*do_fsync=*/false, 0)) return false;
-            continue;
+        uint32_t reserved_base = 0;
+        const bool use_staging = (len_aus <= kStagingSlots);
+        if (use_staging) {
+            reserved_base = stg.slot_cursor.fetch_add(len_aus, std::memory_order_acq_rel);
+            if (reserved_base + len_aus > kStagingSlots) {
+                lk.unlock();
+                if (!submit_pending_io(/*do_fsync=*/false, 0)) return false;
+                continue;
+            }
         }
 
         SmallRuns runs;
         if (!alloc_aus_locked(len_aus, runs)) return false;
 
-        uint32_t cur_lba = lba_au;
-        size_t   off     = 0;
+        uint32_t cur_lba  = lba_au;
+        uint32_t cur_slot = reserved_base;
+        size_t   off      = 0;
         auto& tx_vec = pending_txs_[tx_id];
 
         for (size_t ri = 0; ri < runs.size(); ++ri) {
@@ -1218,19 +1307,19 @@ bool Store::prepare(uint64_t tx_id, uint32_t obj_id, uint32_t lba_au, const void
             size_t run_bytes = static_cast<size_t>(r.len) * cfg_.au_size;
             uint64_t dhash = (runs.size() == 1) ? whole_hash : XXH3_64bits(bytes + off, run_bytes);
 
-            if (r.len > kStagingSlots) {
+            if (!use_staging) {
                 AlignedBuffer big(run_bytes, kBlockAlign);
                 std::memcpy(big.ptr, bytes + off, run_bytes);
                 if (!dev_->pwrite_exact(pba_to_disk_offset(r.pba), big.ptr, run_bytes)) return false;
             } else {
-                uint32_t base_slot = stg.slot_cursor.fetch_add(r.len, std::memory_order_acq_rel);
-                std::memcpy(stg.buf.bytes() + static_cast<size_t>(base_slot) * cfg_.au_size,
+                std::memcpy(stg.buf.bytes() + static_cast<size_t>(cur_slot) * cfg_.au_size,
                             bytes + off, run_bytes);
                 for (uint16_t i = 0; i < r.len; ++i) {
-                    stg.slot_to_pba[base_slot + i] = r.pba + i;
-                    stg.insert_pba(r.pba + i, base_slot + i, StagingBuffer::kNoMeta);
+                    stg.slot_to_pba[cur_slot + i] = r.pba + i;
+                    stg.insert_pba(r.pba + i, cur_slot + i, StagingBuffer::kNoMeta);
                 }
-                if (base_slot + r.len > stg.used) stg.used = base_slot + r.len;
+                if (cur_slot + r.len > stg.used) stg.used = cur_slot + r.len;
+                cur_slot += r.len;
             }
 
             tx_vec.push_back({obj_id, cur_lba, r.pba, r.len, dhash});
@@ -1248,12 +1337,13 @@ bool Store::prepare(uint64_t tx_id, uint32_t obj_id, uint32_t lba_au, const void
             cur_lba += r.len;
             off     += run_bytes;
         }
-        staged_seq_.fetch_add(1, std::memory_order_release);
+        record_staged_seq_locked(stg);
         return true;
     }
 }
 
 bool Store::commit(uint64_t tx_id) {
+    wait_if_compact_quiesced();
     WriteGuard lk(mu_);
     auto it = pending_txs_.find(tx_id);
     if (it == pending_txs_.end()) return false;
@@ -1271,12 +1361,14 @@ bool Store::commit(uint64_t tx_id) {
     MetaRecord rec{};
     rec.op   = static_cast<uint8_t>(MetaOp::COMMIT);
     rec.aux0 = tx_id;
-    staging_[active_staging_].meta.push_back(rec);
-    staged_seq_.fetch_add(1, std::memory_order_release);
+    auto& stg = staging_[active_staging_];
+    stg.meta.push_back(rec);
+    record_staged_seq_locked(stg);
     return true;
 }
 
 bool Store::abort(uint64_t tx_id) {
+    wait_if_compact_quiesced();
     WriteGuard lk(mu_);
     auto it = pending_txs_.find(tx_id);
     if (it == pending_txs_.end()) return false;
@@ -1289,8 +1381,9 @@ bool Store::abort(uint64_t tx_id) {
     MetaRecord rec{};
     rec.op   = static_cast<uint8_t>(MetaOp::ABORT);
     rec.aux0 = tx_id;
-    staging_[active_staging_].meta.push_back(rec);
-    staged_seq_.fetch_add(1, std::memory_order_release);
+    auto& stg = staging_[active_staging_];
+    stg.meta.push_back(rec);
+    record_staged_seq_locked(stg);
     return true;
 }
 
@@ -1307,6 +1400,7 @@ std::vector<uint64_t> Store::list_pending_txs() const {
 
 bool Store::create_snapshot(uint32_t obj_id, uint64_t& out_snap_gen) {
     if (!flush_sub_au_cache()) return false;
+    wait_if_compact_quiesced();
     WriteGuard lk(mu_);
     auto it = objects_.find(obj_id);
     if (it == objects_.end()) return false;
@@ -1322,12 +1416,14 @@ bool Store::create_snapshot(uint32_t obj_id, uint64_t& out_snap_gen) {
     rec.op     = static_cast<uint8_t>(MetaOp::SNAP_CREATE);
     rec.obj_id = obj_id;
     rec.aux0   = snap_gen;
-    staging_[active_staging_].meta.push_back(rec);
-    staged_seq_.fetch_add(1, std::memory_order_release);
+    auto& stg  = staging_[active_staging_];
+    stg.meta.push_back(rec);
+    record_staged_seq_locked(stg);
     return true;
 }
 
 bool Store::delete_snapshot(uint32_t obj_id, uint64_t snap_gen) {
+    wait_if_compact_quiesced();
     WriteGuard lk(mu_);
     auto it = objects_.find(obj_id);
     if (it == objects_.end()) return false;
@@ -1357,8 +1453,9 @@ bool Store::delete_snapshot(uint32_t obj_id, uint64_t snap_gen) {
     rec.op     = static_cast<uint8_t>(MetaOp::SNAP_DELETE);
     rec.obj_id = obj_id;
     rec.aux0   = sg;
-    staging_[active_staging_].meta.push_back(rec);
-    staged_seq_.fetch_add(1, std::memory_order_release);
+    auto& stg  = staging_[active_staging_];
+    stg.meta.push_back(rec);
+    record_staged_seq_locked(stg);
     return true;
 }
 
@@ -1487,20 +1584,39 @@ bool Store::should_auto_compact() const {
     return meta_chain_.size() > target_segs;
 }
 
+bool Store::should_force_compact_quiesce() const {
+    ReadGuard lk(mu_);
+    return free_seg_count_ <= kReservedMetaFreeSegs + 1 || meta_chain_.size() >= 6;
+}
+
 bool Store::acquire_sync_flush_lane(bool piggyback, uint64_t want_seq) {
     std::unique_lock<std::mutex> lk(flush_lane_mu_);
-    flush_lane_cv_.wait(lk, [&] {
+    for (;;) {
         if (piggyback && want_seq > 0 && flushed_seq_.load(std::memory_order_acquire) >= want_seq) {
+            return false; // Already flushed by another wave (sync or async)
+        }
+        if (!flush_in_progress_) {
+            flush_in_progress_   = true;
+            active_flush_q_      = nullptr;
+            active_flush_thread_ = std::this_thread::get_id();
             return true;
         }
-        return !flush_in_progress_;
-    });
-    if (piggyback && want_seq > 0 && flushed_seq_.load(std::memory_order_acquire) >= want_seq) {
-        return false; // Already flushed by another wave (sync or async)
+        if (active_flush_q_ != nullptr && active_flush_thread_ == std::this_thread::get_id()) {
+            // Same event-loop thread owns the in-flight async flush: pump its queue
+            // instead of blocking on flush_lane_cv_ (which would deadlock the event loop!).
+            AsyncIoQueue* q = active_flush_q_;
+            lk.unlock();
+            q->submit_and_poll(1);
+            lk.lock();
+            continue;
+        }
+        flush_lane_cv_.wait(lk, [&] {
+            if (piggyback && want_seq > 0 && flushed_seq_.load(std::memory_order_acquire) >= want_seq) {
+                return true;
+            }
+            return !flush_in_progress_;
+        });
     }
-    flush_in_progress_ = true;
-    active_flush_q_    = nullptr;
-    return true;
 }
 
 void Store::release_flush_lane(bool last_ok, uint64_t done_seq, std::function<void(bool)> leader_cb) {
@@ -1525,12 +1641,15 @@ void Store::release_flush_lane(bool last_ok, uint64_t done_seq, std::function<vo
             for (size_t i = 1; i < still_waiting.size(); ++i) {
                 async_flush_waiters_.push_back(std::move(still_waiting[i]));
             }
-            start_next = true;
+            active_flush_q_      = next_leader.q;
+            active_flush_thread_ = std::this_thread::get_id();
+            start_next           = true;
             // Notify sync waiters that might piggyback on the updated flushed_seq_
             flush_lane_cv_.notify_all();
         } else {
-            flush_in_progress_ = false;
-            active_flush_q_    = nullptr;
+            flush_in_progress_   = false;
+            active_flush_q_      = nullptr;
+            active_flush_thread_ = std::thread::id{};
             flush_lane_cv_.notify_all();
         }
     }
@@ -1563,6 +1682,11 @@ bool Store::submit_pending_io(bool do_fsync, uint64_t want_seq) {
         }
     } lane_guard{this, ok, done_seq};
 
+    ok = submit_pending_io_under_flush_lane(do_fsync, done_seq, /*allow_auto_compact=*/true);
+    return ok;
+}
+
+bool Store::submit_pending_io_under_flush_lane(bool do_fsync, uint64_t& done_seq, bool allow_auto_compact) {
     uint8_t  flushing_idx = 0;
     bool     nothing_to_write = false;
     uint64_t prev_lsn_if_empty = 0;
@@ -1589,11 +1713,13 @@ bool Store::submit_pending_io(bool do_fsync, uint64_t want_seq) {
             WriteGuard lk(mu_);
             stats_.flushes_total++;
             durable_lsn_ = prev_lsn_if_empty;
-            flushed_seq_.store(batch_seq, std::memory_order_release);
-            done_seq = batch_seq;
+            uint64_t prev_flushed = flushed_seq_.load(std::memory_order_relaxed);
+            if (batch_seq > prev_flushed) {
+                flushed_seq_.store(batch_seq, std::memory_order_release);
+            }
+            done_seq = flushed_seq_.load(std::memory_order_relaxed);
             drain_quarantine(/*wait_for_readers=*/false);
         }
-        ok = true;
         return true;
     }
 
@@ -1603,8 +1729,16 @@ bool Store::submit_pending_io(bool do_fsync, uint64_t want_seq) {
     while (flushing.writers_in_flight.load(std::memory_order_acquire) > 0) {
         std::this_thread::yield();
     }
-    // Refresh batch_seq after in-flight writers completed their registrations
-    batch_seq = std::max(batch_seq, staged_seq_.load(std::memory_order_acquire));
+    // Compute exact contiguous prefix guaranteed to be in `flushing` (never include ops in new active buffer!)
+    {
+        ReadGuard lk(mu_);
+        const auto& other = staging_[active_staging_];
+        if (other.min_seq > 0) {
+            batch_seq = other.min_seq - 1;
+        } else {
+            batch_seq = staged_seq_.load(std::memory_order_acquire);
+        }
+    }
 
     std::vector<IoRequest> reqs;
     uint32_t s = 0;
@@ -1625,6 +1759,14 @@ bool Store::submit_pending_io(bool do_fsync, uint64_t want_seq) {
         s += run;
     }
 
+    MetaLogCheckpoint cp = save_meta_log_checkpoint();
+    auto fail_and_rollback = [&]() -> bool {
+        rollback_meta_log_checkpoint(cp);
+        WriteGuard lk(mu_);
+        flushing.clear();
+        return false;
+    };
+
     uint64_t batch_lsn = durable_lsn_;
     if (!flushing.meta.empty() || !reqs.empty()) {
         uint32_t payload_bytes = static_cast<uint32_t>(flushing.meta.size() * sizeof(MetaRecord));
@@ -1635,7 +1777,7 @@ bool Store::submit_pending_io(bool do_fsync, uint64_t want_seq) {
                                               reqs,
                                               batch_lsn,
                                               /*do_submit_now=*/true)) {
-            return false;
+            return fail_and_rollback();
         }
     }
 
@@ -1652,12 +1794,12 @@ bool Store::submit_pending_io(bool do_fsync, uint64_t want_seq) {
                                               payload.data(),
                                               static_cast<uint32_t>(payload.size()),
                                               1, oreqs, batch_lsn, /*do_submit_now=*/true)) {
-            return false;
+            return fail_and_rollback();
         }
     }
 
     if (do_fsync) {
-        if (!dev_->flush()) return false;
+        if (!dev_->flush()) return fail_and_rollback();
     }
 
     {
@@ -1667,18 +1809,20 @@ bool Store::submit_pending_io(bool do_fsync, uint64_t want_seq) {
         if (do_fsync) {
             stats_.flushes_total++;
             durable_lsn_ = batch_lsn;
-            flushed_seq_.store(batch_seq, std::memory_order_release);
-            done_seq = batch_seq;
+            uint64_t prev_flushed = flushed_seq_.load(std::memory_order_relaxed);
+            if (batch_seq > prev_flushed) {
+                flushed_seq_.store(batch_seq, std::memory_order_release);
+            }
+            done_seq = flushed_seq_.load(std::memory_order_relaxed);
             drain_quarantine(/*wait_for_readers=*/false);
         }
     }
 
     // Incremental rolling compaction: compact ONLY 1 oldest META segment if chain grew > 2x live!
-    if (do_fsync && should_auto_compact()) {
-        if (!compact_oldest_meta_seg_under_flush_mu()) return false;
+    if (do_fsync && allow_auto_compact && should_auto_compact()) {
+        if (!compact_oldest_meta_seg_under_flush_mu(/*force_quiesce=*/false)) return false;
     }
 
-    ok = true;
     return true;
 }
 
@@ -1707,22 +1851,28 @@ void Store::flush_async(AsyncIoQueue* q, std::function<void(bool ok)> cb) {
     {
         std::unique_lock<std::mutex> lk(flush_lane_mu_);
         // Never enqueue onto a different thread's AsyncIoQueue or a sync flush lane;
-        // wait until either our seq is flushed, the lane is free, or our own queue owns it.
+        // wait until either our seq is flushed, the lane is free, or our own event loop owns it.
+        auto same_loop = [&]() {
+            return active_flush_q_ != nullptr &&
+                   (active_flush_q_->loop_key() == q->loop_key() ||
+                    active_flush_thread_ == std::this_thread::get_id());
+        };
         flush_lane_cv_.wait(lk, [&] {
             if (want_seq > 0 && flushed_seq_.load(std::memory_order_acquire) >= want_seq) {
                 return true;
             }
-            return !flush_in_progress_ || active_flush_q_ == q;
+            return !flush_in_progress_ || same_loop();
         });
         if (want_seq > 0 && flushed_seq_.load(std::memory_order_acquire) >= want_seq) {
             already_flushed = true;
         } else if (flush_in_progress_) {
-            // Same queue owns the lane: non-blocking group-commit piggyback!
+            // Same event loop owns the lane: non-blocking group-commit piggyback!
             async_flush_waiters_.push_back({want_seq, q, std::move(cb)});
             return;
         } else {
-            flush_in_progress_ = true;
-            active_flush_q_    = q;
+            flush_in_progress_   = true;
+            active_flush_q_      = q;
+            active_flush_thread_ = std::this_thread::get_id();
         }
     }
     if (already_flushed) {
@@ -1811,7 +1961,7 @@ bool Store::enqueue_meta_batch_async(uint32_t flags, const void* payload, uint32
     return true;
 }
 
-void Store::start_async_flush_wave(AsyncIoQueue* q, uint64_t want_seq, std::function<void(bool)> cb) {
+void Store::start_async_flush_wave(AsyncIoQueue* q, uint64_t /*want_seq*/, std::function<void(bool)> cb) {
     uint8_t  flushing_idx      = 0;
     bool     nothing_to_write  = false;
     uint64_t prev_lsn_if_empty = 0;
@@ -1835,14 +1985,19 @@ void Store::start_async_flush_wave(AsyncIoQueue* q, uint64_t want_seq, std::func
     if (nothing_to_write) {
         q->fsync([this, prev_lsn_if_empty, batch_seq, cb = std::move(cb)](int err) mutable {
             bool ok = (err == 0);
+            uint64_t done_seq = flushed_seq_.load(std::memory_order_acquire);
             if (ok) {
                 WriteGuard lk(mu_);
                 stats_.flushes_total++;
                 durable_lsn_ = prev_lsn_if_empty;
-                flushed_seq_.store(batch_seq, std::memory_order_release);
+                uint64_t prev_flushed = flushed_seq_.load(std::memory_order_relaxed);
+                if (batch_seq > prev_flushed) {
+                    flushed_seq_.store(batch_seq, std::memory_order_release);
+                }
+                done_seq = flushed_seq_.load(std::memory_order_relaxed);
                 drain_quarantine(/*wait_for_readers=*/false);
             }
-            release_flush_lane(ok, batch_seq, std::move(cb));
+            release_flush_lane(ok, done_seq, std::move(cb));
         });
         return;
     }
@@ -1851,7 +2006,16 @@ void Store::start_async_flush_wave(AsyncIoQueue* q, uint64_t want_seq, std::func
     while (flushing.writers_in_flight.load(std::memory_order_acquire) > 0) {
         std::this_thread::yield();
     }
-    batch_seq = std::max(batch_seq, staged_seq_.load(std::memory_order_acquire));
+    // Compute exact contiguous prefix guaranteed to be in `flushing` (never include ops in new active buffer!)
+    {
+        ReadGuard lk(mu_);
+        const auto& other = staging_[active_staging_];
+        if (other.min_seq > 0) {
+            batch_seq = other.min_seq - 1;
+        } else {
+            batch_seq = staged_seq_.load(std::memory_order_acquire);
+        }
+    }
 
     struct AsyncFlushCtx {
         Store*                     store;
@@ -1859,6 +2023,7 @@ void Store::start_async_flush_wave(AsyncIoQueue* q, uint64_t want_seq, std::func
         uint8_t                    flushing_idx;
         uint64_t                   batch_seq;
         uint64_t                   batch_lsn;
+        MetaLogCheckpoint          cp;
         std::atomic<size_t>        remaining{0};
         std::atomic<bool>          failed{false};
         std::vector<AlignedBuffer> owned_meta_bufs;
@@ -1871,6 +2036,7 @@ void Store::start_async_flush_wave(AsyncIoQueue* q, uint64_t want_seq, std::func
     ctx->flushing_idx = flushing_idx;
     ctx->batch_seq    = batch_seq;
     ctx->batch_lsn    = durable_lsn_;
+    ctx->cp           = save_meta_log_checkpoint();
     ctx->leader_cb    = std::move(cb);
 
     std::vector<IoRequest> reqs;
@@ -1909,11 +2075,14 @@ void Store::start_async_flush_wave(AsyncIoQueue* q, uint64_t want_seq, std::func
     }
 
     if (!prep_ok || reqs.empty()) {
+        if (!prep_ok) {
+            rollback_meta_log_checkpoint(ctx->cp);
+        }
         {
             WriteGuard lk(mu_);
             flushing.clear();
         }
-        release_flush_lane(prep_ok, want_seq, std::move(ctx->leader_cb));
+        release_flush_lane(prep_ok, flushed_seq_.load(std::memory_order_acquire), std::move(ctx->leader_cb));
         return;
     }
 
@@ -1923,42 +2092,53 @@ void Store::start_async_flush_wave(AsyncIoQueue* q, uint64_t want_seq, std::func
             if (err != 0) ctx->failed.store(true, std::memory_order_relaxed);
             if (ctx->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                 if (ctx->failed.load(std::memory_order_relaxed)) {
+                    ctx->store->rollback_meta_log_checkpoint(ctx->cp);
                     {
                         WriteGuard lk(ctx->store->mu_);
                         ctx->store->staging_[ctx->flushing_idx].clear();
                     }
-                    ctx->store->release_flush_lane(false, ctx->batch_seq, std::move(ctx->leader_cb));
+                    ctx->store->release_flush_lane(false, ctx->store->flushed_seq_.load(std::memory_order_acquire),
+                                                   std::move(ctx->leader_cb));
                     return;
                 }
                 // All data + meta pwrites done -> issue 1 async FSYNC!
                 ctx->q->fsync([ctx](int ferr) mutable {
                     bool ok = (ferr == 0);
+                    uint64_t done_seq = ctx->store->flushed_seq_.load(std::memory_order_acquire);
+                    if (!ok) {
+                        ctx->store->rollback_meta_log_checkpoint(ctx->cp);
+                    }
                     {
                         WriteGuard lk(ctx->store->mu_);
                         ctx->store->staging_[ctx->flushing_idx].clear();
-                        ctx->store->stats_.meta_batches++;
                         if (ok) {
+                            ctx->store->stats_.meta_batches++;
                             ctx->store->stats_.flushes_total++;
                             ctx->store->durable_lsn_ = ctx->batch_lsn;
-                            ctx->store->flushed_seq_.store(ctx->batch_seq, std::memory_order_release);
+                            uint64_t prev_flushed = ctx->store->flushed_seq_.load(std::memory_order_relaxed);
+                            if (ctx->batch_seq > prev_flushed) {
+                                ctx->store->flushed_seq_.store(ctx->batch_seq, std::memory_order_release);
+                            }
+                            done_seq = ctx->store->flushed_seq_.load(std::memory_order_relaxed);
                             ctx->store->drain_quarantine(/*wait_for_readers=*/false);
                         }
                     }
                     if (ok && ctx->store->should_auto_compact()) {
                         ctx->store->compact_oldest_meta_seg_async(
-                            ctx->q, [ctx](bool cok) mutable {
-                                ctx->store->release_flush_lane(cok, ctx->batch_seq, std::move(ctx->leader_cb));
+                            ctx->q, [ctx, done_seq](bool cok) mutable {
+                                ctx->store->release_flush_lane(cok, done_seq, std::move(ctx->leader_cb));
                             });
                         return;
                     }
-                    ctx->store->release_flush_lane(ok, ctx->batch_seq, std::move(ctx->leader_cb));
+                    ctx->store->release_flush_lane(ok, done_seq, std::move(ctx->leader_cb));
                 });
             }
         });
     }
 }
 
-bool Store::write_superblock() {
+bool Store::write_superblock(const MetaSegEntry* override_tail) {
+    const MetaSegEntry& tail = override_tail ? *override_tail : meta_chain_.front();
     Superblock sb{};
     sb.magic          = kSuperblockMagic;
     sb.version        = kFormatVersion;
@@ -1968,8 +2148,8 @@ bool Store::write_superblock() {
     sb.total_bytes    = cfg_.total_bytes;
     sb.data_offset    = data_offset_;
     sb.sb_seqno       = sb_seqno_++;
-    sb.meta_tail_seg  = meta_chain_.front().seg_id;
-    sb.meta_tail_lsn  = meta_chain_.front().first_lsn;
+    sb.meta_tail_seg  = tail.seg_id;
+    sb.meta_tail_lsn  = tail.first_lsn;
     sb.checksum       = compute_sb_checksum(sb);
 
     AlignedBuffer blk(kBlockAlign, kBlockAlign);
@@ -1995,7 +2175,9 @@ bool Store::compact_meta_log() {
     // Compact all old closed META segments one by one (leaving the active head segment)
     size_t to_compact = (meta_chain_.size() > 1) ? (meta_chain_.size() - 1) : 0;
     for (size_t i = 0; i < to_compact; ++i) {
-        if (!compact_oldest_meta_seg_under_flush_mu()) return false;
+        bool skipped_dirty = false;
+        if (!compact_oldest_meta_seg_under_flush_mu(/*force_quiesce=*/true, &skipped_dirty)) return false;
+        if (skipped_dirty) break;
     }
     ok = true;
     return true;
@@ -2066,6 +2248,14 @@ Store::FilteredMetaSeg Store::parse_and_filter_meta_seg(const uint8_t* seg_data,
 
     {
         ReadGuard lk(mu_);
+
+        // CRITICAL: RAM objects_ MUST equal durable on-disk state when filtering old_seg!
+        // If any unflushed mutations exist in the active staging buffer, filtering against
+        // RAM would drop still-needed durable mappings or export unflushed PBAs into dense regions.
+        if (!staging_[active_staging_].is_empty()) {
+            out.skipped_dirty = true;
+            return out;
+        }
 
         auto maybe_emit_dense = [&](const ObjectState& obj, uint32_t reg_idx) {
             uint64_t key = (static_cast<uint64_t>(obj.id) << 32) | reg_idx;
@@ -2267,21 +2457,65 @@ Store::FilteredMetaSeg Store::parse_and_filter_meta_seg(const uint8_t* seg_data,
     return out;
 }
 
-bool Store::compact_oldest_meta_seg_under_flush_mu() {
+bool Store::compact_oldest_meta_seg_under_flush_mu(bool force_quiesce, bool* out_skipped_dirty) {
+    if (out_skipped_dirty) *out_skipped_dirty = false;
     if (meta_chain_.size() < 2) return true;
+
+    // Fast pre-check BEFORE reading the full META segment from disk:
+    // if active staging is dirty and we are not at the urgent threshold, skip with zero disk I/O!
+    bool dirty_now = false;
+    {
+        ReadGuard lk(mu_);
+        dirty_now = !staging_[active_staging_].is_empty();
+    }
+    bool need_quiesce = force_quiesce || should_force_compact_quiesce();
+    if (dirty_now && !need_quiesce) {
+        if (out_skipped_dirty) *out_skipped_dirty = true;
+        return true;
+    }
 
     uint32_t     old_seg    = meta_chain_[0].seg_id;
     uint64_t     start_lsn  = meta_chain_[0].first_lsn;
     MetaSegEntry next_entry = meta_chain_[1];
 
-    // 1. Read ONLY the single oldest META segment from disk (OUTSIDE mu_!)
+    // 1. Read ONLY the single oldest META segment from disk (OUTSIDE mu_ and BEFORE quiescing writers!)
     AlignedBuffer seg_buf(seg_bytes_, kBlockAlign);
     if (!dev_->pread_exact(seg_to_disk_offset(old_seg), seg_buf.ptr, seg_bytes_)) return false;
 
-    // 2-3. Parse & filter live records
-    auto f = parse_and_filter_meta_seg(seg_buf.bytes(), start_lsn);
+    // 2-3. Parse & filter live records (if urgent and dirty, briefly quiesce writers & drain staging)
+    FilteredMetaSeg f = parse_and_filter_meta_seg(seg_buf.bytes(), start_lsn);
+    if (f.skipped_dirty) {
+        if (!need_quiesce) {
+            if (out_skipped_dirty) *out_skipped_dirty = true;
+            return true;
+        }
+        struct QuiesceGuard {
+            Store* s;
+            explicit QuiesceGuard(Store* st) : s(st) {
+                s->compact_quiesce_.store(true, std::memory_order_release);
+            }
+            ~QuiesceGuard() {
+                {
+                    std::lock_guard<std::mutex> qlk(s->quiesce_mu_);
+                    s->compact_quiesce_.store(false, std::memory_order_release);
+                }
+                s->quiesce_cv_.notify_all();
+            }
+        } qg{this};
+
+        uint64_t dummy_seq = flushed_seq_.load(std::memory_order_acquire);
+        if (!submit_pending_io_under_flush_lane(/*do_fsync=*/true, dummy_seq, /*allow_auto_compact=*/false)) {
+            return false;
+        }
+        f = parse_and_filter_meta_seg(seg_buf.bytes(), start_lsn);
+        if (f.skipped_dirty) {
+            if (out_skipped_dirty) *out_skipped_dirty = true;
+            return true;
+        }
+    }
 
     // 4. Append surviving records + dense regions to head of META chain (OUTSIDE mu_!)
+    MetaLogCheckpoint cp = save_meta_log_checkpoint();
     uint64_t last_lsn = durable_lsn_;
     const uint32_t max_normal_per_batch = (std::min<uint32_t>(256 * 1024, seg_bytes_ - 2 * kBlockAlign) -
                                            static_cast<uint32_t>(sizeof(MetaBatchHeader))) /
@@ -2297,6 +2531,7 @@ bool Store::compact_oldest_meta_seg_under_flush_mu() {
                                               f.coalesced_recs.data() + off,
                                               cnt * static_cast<uint32_t>(sizeof(MetaRecord)),
                                               cnt, reqs, last_lsn, /*do_submit_now=*/true)) {
+            rollback_meta_log_checkpoint(cp);
             return false;
         }
     }
@@ -2306,6 +2541,7 @@ bool Store::compact_oldest_meta_seg_under_flush_mu() {
                                               f.keep_dense.data() + off,
                                               cnt * static_cast<uint32_t>(sizeof(CompactDenseRegion)),
                                               cnt, reqs, last_lsn, /*do_submit_now=*/true)) {
+            rollback_meta_log_checkpoint(cp);
             return false;
         }
     }
@@ -2318,19 +2554,23 @@ bool Store::compact_oldest_meta_seg_under_flush_mu() {
                                               payload.data(),
                                               static_cast<uint32_t>(payload.size()),
                                               1, reqs, last_lsn, /*do_submit_now=*/true)) {
+            rollback_meta_log_checkpoint(cp);
             return false;
         }
     }
 
     if (!f.coalesced_recs.empty() || !f.keep_dense.empty() || !f.keep_obj_metas.empty()) {
-        if (!dev_->flush()) return false;
+        if (!dev_->flush()) {
+            rollback_meta_log_checkpoint(cp);
+            return false;
+        }
     }
 
-    // 5. Advance meta_tail_seg -> next_entry, persist Superblock + FSYNC!
+    // 5. Persist Superblock pointing to next_entry + FSYNC before popping old_seg!
+    if (!write_superblock(&next_entry)) return false;
+    if (!dev_->flush()) return false;
     meta_chain_.pop_front();
     assert(!meta_chain_.empty() && meta_chain_.front().seg_id == next_entry.seg_id);
-    if (!write_superblock()) return false;
-    if (!dev_->flush()) return false;
 
     // 6. Free old_seg back to the unified FREE segment pool!
     {
@@ -2348,6 +2588,14 @@ void Store::compact_oldest_meta_seg_async(AsyncIoQueue* q, std::function<void(bo
         done_cb(true);
         return;
     }
+    // Fast pre-check BEFORE issuing a full META segment pread!
+    {
+        ReadGuard lk(mu_);
+        if (!staging_[active_staging_].is_empty()) {
+            done_cb(true);
+            return;
+        }
+    }
 
     struct AsyncCompactCtx {
         Store*                     store;
@@ -2355,6 +2603,7 @@ void Store::compact_oldest_meta_seg_async(AsyncIoQueue* q, std::function<void(bo
         uint32_t                   old_seg;
         uint64_t                   start_lsn;
         MetaSegEntry               next_entry;
+        MetaLogCheckpoint          cp;
         AlignedBuffer              seg_buf;
         std::vector<AlignedBuffer> owned_bufs;
         AlignedBuffer              sb_buf;
@@ -2367,6 +2616,7 @@ void Store::compact_oldest_meta_seg_async(AsyncIoQueue* q, std::function<void(bo
         AsyncCompactCtx(Store* s, AsyncIoQueue* qq, uint32_t oseg, uint64_t slsn,
                         MetaSegEntry ne, uint32_t sbytes, std::function<void(bool)> c)
             : store(s), q(qq), old_seg(oseg), start_lsn(slsn), next_entry(ne),
+              cp(s->save_meta_log_checkpoint()),
               seg_buf(sbytes, kBlockAlign), sb_buf(kBlockAlign, kBlockAlign),
               last_lsn(s->durable_lsn_), cb(std::move(c)) {}
     };
@@ -2377,8 +2627,6 @@ void Store::compact_oldest_meta_seg_async(AsyncIoQueue* q, std::function<void(bo
 
     auto write_sb_and_finish = [ctx]() {
         auto* s = ctx->store;
-        s->meta_chain_.pop_front();
-        assert(!s->meta_chain_.empty() && s->meta_chain_.front().seg_id == ctx->next_entry.seg_id);
 
         Superblock sb{};
         sb.magic          = kSuperblockMagic;
@@ -2389,8 +2637,8 @@ void Store::compact_oldest_meta_seg_async(AsyncIoQueue* q, std::function<void(bo
         sb.total_bytes    = s->cfg_.total_bytes;
         sb.data_offset    = s->data_offset_;
         sb.sb_seqno       = s->sb_seqno_++;
-        sb.meta_tail_seg  = s->meta_chain_.front().seg_id;
-        sb.meta_tail_lsn  = s->meta_chain_.front().first_lsn;
+        sb.meta_tail_seg  = ctx->next_entry.seg_id;
+        sb.meta_tail_lsn  = ctx->next_entry.first_lsn;
         sb.checksum       = compute_sb_checksum(sb);
 
         std::memcpy(ctx->sb_buf.ptr, &sb, sizeof(sb));
@@ -2406,6 +2654,9 @@ void Store::compact_oldest_meta_seg_async(AsyncIoQueue* q, std::function<void(bo
                     ctx->cb(false);
                     return;
                 }
+                ctx->store->meta_chain_.pop_front();
+                assert(!ctx->store->meta_chain_.empty() &&
+                       ctx->store->meta_chain_.front().seg_id == ctx->next_entry.seg_id);
                 {
                     WriteGuard lk(ctx->store->mu_);
                     if (ctx->last_lsn > ctx->store->durable_lsn_) {
@@ -2429,7 +2680,12 @@ void Store::compact_oldest_meta_seg_async(AsyncIoQueue* q, std::function<void(bo
         }
         auto* s = ctx->store;
         auto f = s->parse_and_filter_meta_seg(ctx->seg_buf.bytes(), ctx->start_lsn);
+        if (f.skipped_dirty) {
+            ctx->cb(true);
+            return;
+        }
         ctx->dense_cnt = f.keep_dense.size();
+        ctx->cp        = s->save_meta_log_checkpoint();
 
         const uint32_t max_normal_per_batch = (std::min<uint32_t>(256 * 1024, s->seg_bytes_ - 2 * kBlockAlign) -
                                                static_cast<uint32_t>(sizeof(MetaBatchHeader))) /
@@ -2464,6 +2720,7 @@ void Store::compact_oldest_meta_seg_async(AsyncIoQueue* q, std::function<void(bo
         }
 
         if (!prep_ok) {
+            s->rollback_meta_log_checkpoint(ctx->cp);
             ctx->cb(false);
             return;
         }
@@ -2478,11 +2735,13 @@ void Store::compact_oldest_meta_seg_async(AsyncIoQueue* q, std::function<void(bo
                 if (werr != 0) ctx->failed.store(true, std::memory_order_relaxed);
                 if (ctx->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                     if (ctx->failed.load(std::memory_order_relaxed)) {
+                        ctx->store->rollback_meta_log_checkpoint(ctx->cp);
                         ctx->cb(false);
                         return;
                     }
                     ctx->q->fsync([ctx, write_sb_and_finish](int ferr) mutable {
                         if (ferr != 0) {
+                            ctx->store->rollback_meta_log_checkpoint(ctx->cp);
                             ctx->cb(false);
                             return;
                         }
@@ -2651,12 +2910,50 @@ bool Store::replay_meta_log(const Superblock& sb) {
         uint32_t pos = 0;
         uint32_t next_seg = kInvalidSeg;
 
+        auto has_valid_next_lsn_after = [&](uint32_t from_pos, uint64_t next_lsn_target) -> bool {
+            for (uint32_t scan = from_pos; scan + kBlockAlign <= seg_bytes_; scan += kBlockAlign) {
+                MetaBatchHeader nhdr{};
+                std::memcpy(&nhdr, seg_buf.bytes() + scan, sizeof(nhdr));
+                if (nhdr.magic != kMetaBatchMagic || nhdr.lsn != next_lsn_target) continue;
+                if (nhdr.total_bytes < kBlockAlign || (nhdr.total_bytes % kBlockAlign) != 0) continue;
+                if (scan + nhdr.total_bytes > seg_bytes_) continue;
+
+                size_t pbytes = 0;
+                if (nhdr.flags == kBatchFlagNormal) {
+                    pbytes = static_cast<size_t>(nhdr.record_count) * sizeof(MetaRecord);
+                } else if (nhdr.flags == kBatchFlagDenseRegion) {
+                    pbytes = static_cast<size_t>(nhdr.record_count) * sizeof(CompactDenseRegion);
+                } else if (nhdr.flags == kBatchFlagObjMeta) {
+                    if (sizeof(MetaBatchHeader) + sizeof(ObjMetaHeader) > nhdr.total_bytes) continue;
+                    ObjMetaHeader oh{};
+                    std::memcpy(&oh, seg_buf.bytes() + scan + sizeof(nhdr), sizeof(oh));
+                    pbytes = sizeof(ObjMetaHeader) + oh.blob_len;
+                } else {
+                    continue;
+                }
+                if (sizeof(MetaBatchHeader) + pbytes > nhdr.total_bytes) continue;
+                if (compute_batch_hash(nhdr, seg_buf.bytes() + scan + sizeof(nhdr), pbytes) ==
+                    nhdr.header_and_body_hash) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
         while (pos + kBlockAlign <= seg_bytes_) {
             MetaBatchHeader hdr{};
             std::memcpy(&hdr, seg_buf.bytes() + pos, sizeof(hdr));
-            if (hdr.magic != kMetaBatchMagic || hdr.lsn != expected_lsn) break;
-            if (hdr.total_bytes < kBlockAlign || (hdr.total_bytes % kBlockAlign) != 0) break;
-            if (pos + hdr.total_bytes > seg_bytes_) break;
+            if (hdr.magic != kMetaBatchMagic || hdr.lsn != expected_lsn ||
+                hdr.total_bytes < kBlockAlign || (hdr.total_bytes % kBlockAlign) != 0 ||
+                pos + hdr.total_bytes > seg_bytes_) {
+                if (cur_seg == sb.meta_tail_seg && pos == 0 && sb.meta_tail_lsn > 1) {
+                    return false; // Tail segment's first batch was fsynced before SB update -> corrupt!
+                }
+                if (has_valid_next_lsn_after(pos + kBlockAlign, expected_lsn + 1)) {
+                    return false; // Mid-log header corruption detected!
+                }
+                break;
+            }
 
             ParsedBatch pb;
             pb.lsn         = hdr.lsn;

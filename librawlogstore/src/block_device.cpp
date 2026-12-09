@@ -8,7 +8,9 @@
 #include <liburing.h>
 #include <mutex>
 #include <stdexcept>
+#include <sys/file.h>
 #include <sys/stat.h>
+#include <system_error>
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
@@ -118,6 +120,14 @@ IoUringDevice::IoUringDevice(const std::string& path, uint64_t size_bytes, bool 
     }
     if (fd_ < 0) {
         throw std::runtime_error("IoUringDevice: open failed for " + path + ": " + std::strerror(errno));
+    }
+
+    if (::flock(fd_, LOCK_EX | LOCK_NB) != 0) {
+        int err = errno;
+        ::close(fd_);
+        fd_ = -1;
+        throw std::system_error(err, std::generic_category(),
+                                "IoUringDevice: failed to acquire exclusive flock on " + path);
     }
 
     struct stat st {};

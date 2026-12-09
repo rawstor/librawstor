@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <pthread.h>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -72,6 +73,15 @@ struct ReadOp {
     uint64_t snap_gen = kGenInfinity;
 };
 
+enum class OpenStatus : uint8_t {
+    Ok = 0,
+    Unformatted,
+    IoError,
+    Corrupt,
+    UnsupportedVersion,
+    InvalidDevice,
+};
+
 class Store {
 public:
     Store(BlockDevice* dev, const StoreFormatConfig& cfg);
@@ -80,7 +90,7 @@ public:
     static std::unique_ptr<Store> format(BlockDevice* dev, const StoreFormatConfig& cfg);
 
     // Open and crash-recover an existing store from device.
-    static std::unique_ptr<Store> open(BlockDevice* dev);
+    static std::unique_ptr<Store> open(BlockDevice* dev, OpenStatus* out_status = nullptr);
 
     // Object / chunk lifecycle & per-chunk metadata blob (stored atomically in meta-log)
     bool create_object(uint32_t obj_id, uint32_t size_aus);
@@ -361,8 +371,25 @@ private:
     };
 
     struct SubAuEntry {
-        std::vector<uint8_t> data;
-        uint64_t             dirty_4k_mask = 0; // bit i = 4 KiB slice i within AU is dirty
+        std::vector<uint8_t>  data;
+        std::vector<uint64_t> dirty_words; // bit i = 4 KiB slice i within AU is dirty
+        uint32_t              dirty_count = 0;
+
+        void init(uint32_t au_size, uint32_t slices_per_au) {
+            data.assign(au_size, 0);
+            dirty_words.assign((slices_per_au + 63) / 64, 0ULL);
+            dirty_count = 0;
+        }
+        bool test(uint32_t s) const {
+            return (dirty_words[s >> 6] & (1ULL << (s & 63))) != 0;
+        }
+        void set(uint32_t s) {
+            uint64_t bit = 1ULL << (s & 63);
+            if ((dirty_words[s >> 6] & bit) == 0) {
+                dirty_words[s >> 6] |= bit;
+                ++dirty_count;
+            }
+        }
     };
 
     struct PhysRun {
@@ -435,6 +462,12 @@ private:
         std::vector<uint16_t> dirty_hash_slots;
         std::vector<MetaRecord> meta;
         std::vector<PendingObjMeta> obj_metas;
+        uint64_t              min_seq = 0;
+        uint64_t              max_seq = 0;
+
+        bool is_empty() const {
+            return meta.empty() && used == 0 && obj_metas.empty();
+        }
 
         StagingBuffer() = default;
         void init(uint32_t slots, uint32_t au_size) {
@@ -444,6 +477,8 @@ private:
             dirty_hash_slots.reserve(slots);
             meta.reserve(slots);
             used = 0;
+            min_seq = 0;
+            max_seq = 0;
             slot_cursor.store(0, std::memory_order_relaxed);
             writers_in_flight.store(0, std::memory_order_relaxed);
         }
@@ -452,6 +487,8 @@ private:
                 slot_to_pba[i] = kInvalidPba;
             }
             used = 0;
+            min_seq = 0;
+            max_seq = 0;
             slot_cursor.store(0, std::memory_order_relaxed);
             for (uint16_t idx : dirty_hash_slots) {
                 hash_tab[idx].pba = kInvalidPba;
@@ -513,9 +550,20 @@ private:
         std::vector<MetaRecord>         coalesced_recs;
         std::vector<CompactDenseRegion> keep_dense;
         std::vector<PendingObjMeta>     keep_obj_metas;
+        bool                            skipped_dirty = false;
     };
+    struct MetaLogCheckpoint {
+        size_t   chain_size = 0;
+        uint32_t head_off   = 0;
+        uint64_t next_lsn   = 0;
+    };
+    void record_staged_seq_locked(StagingBuffer& stg);
+    MetaLogCheckpoint save_meta_log_checkpoint() const;
+    void rollback_meta_log_checkpoint(const MetaLogCheckpoint& cp);
     bool flush_sub_au_cache();
     bool submit_pending_io(bool do_fsync, uint64_t want_seq = 0);
+    bool submit_pending_io_under_flush_lane(bool do_fsync, uint64_t& done_seq, bool allow_auto_compact);
+    void wait_if_compact_quiesced();
     bool append_meta_batch_under_flush_mu(uint32_t flags, const void* payload, uint32_t payload_bytes,
                                           uint32_t record_count, std::vector<IoRequest>& extra_reqs,
                                           uint64_t& out_batch_lsn, bool do_submit_now);
@@ -523,10 +571,11 @@ private:
                                   uint32_t record_count, std::vector<AlignedBuffer>& owned_bufs,
                                   std::vector<IoRequest>& reqs, uint64_t& out_batch_lsn);
     FilteredMetaSeg parse_and_filter_meta_seg(const uint8_t* seg_data, uint64_t start_lsn);
-    bool compact_oldest_meta_seg_under_flush_mu();
+    bool compact_oldest_meta_seg_under_flush_mu(bool force_quiesce = false, bool* out_skipped_dirty = nullptr);
     void compact_oldest_meta_seg_async(AsyncIoQueue* q, std::function<void(bool)> done_cb);
     bool should_auto_compact() const;
-    bool write_superblock();
+    bool should_force_compact_quiesce() const;
+    bool write_superblock(const MetaSegEntry* override_tail = nullptr);
     bool lookup_staged_slot(uint32_t pba, uint8_t* dst) const;
 
     // Recovery helpers
@@ -600,7 +649,13 @@ private:
     std::condition_variable       flush_lane_cv_;
     bool                          flush_in_progress_ = false;
     AsyncIoQueue*                 active_flush_q_    = nullptr;
+    std::thread::id               active_flush_thread_{};
     std::vector<AsyncFlushWaiter> async_flush_waiters_;
+
+    // Brief write-quiesce gate used ONLY when urgent compaction must drain active staging
+    std::atomic<bool>             compact_quiesce_{false};
+    std::mutex                    quiesce_mu_;
+    std::condition_variable       quiesce_cv_;
 
     bool acquire_sync_flush_lane(bool piggyback, uint64_t want_seq);
     void release_flush_lane(bool last_ok, uint64_t done_seq, std::function<void(bool)> leader_cb = {});

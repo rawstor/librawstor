@@ -137,8 +137,9 @@ struct StoreHandle {
         }
     }
 
-    // O(1) per-chunk metadata persistence: writes ONLY this chunk's ~200 B OBJ_META blob!
-    void persist_chunk_locked(const ChunkKey& key, const ChunkEntry& ce) {
+    // O(1) per-chunk metadata staging: appends ONLY this chunk's ~200 B OBJ_META blob!
+    // Caller must flush asynchronously via _flush_async() AFTER releasing catalog_mu.
+    void stage_chunk_meta_locked(const ChunkKey& key, const ChunkEntry& ce) {
         nlohmann::json item;
         item["id"]     = uuid_to_str(key.id);
         item["offset"] = key.offset;
@@ -159,9 +160,6 @@ struct StoreHandle {
         }
         std::string s = item.dump();
         if (!store->set_object_meta(ce.obj_id, s.data(), static_cast<uint32_t>(s.size()))) {
-            RAWSTD_THROW_SYSTEM_ERROR(EIO);
-        }
-        if (!store->flush()) {
             RAWSTD_THROW_SYSTEM_ERROR(EIO);
         }
     }
@@ -261,8 +259,14 @@ std::shared_ptr<StoreHandle> open_or_format_handle(const std::string& path, cons
     h->path = path;
     h->dev  = std::make_unique<rawlog::IoUringDevice>(path, dev_bytes, opts.direct_io, 256);
 
-    h->store = rawlog::Store::open(h->dev.get());
+    rawlog::OpenStatus open_status = rawlog::OpenStatus::Ok;
+    h->store = rawlog::Store::open(h->dev.get(), &open_status);
     if (!h->store) {
+        if (open_status != rawlog::OpenStatus::Unformatted) {
+            RAWSTD_THROW_SYSTEM_ERROR(
+                open_status == rawlog::OpenStatus::InvalidDevice ? EINVAL : EIO
+            );
+        }
         rawlog::StoreFormatConfig cfg;
         cfg.au_size     = opts.au_size;
         cfg.seg_aus     = opts.seg_aus;
@@ -345,16 +349,28 @@ rawstd::Task<void> Backend::_read_async(
     uint32_t obj_id, uint32_t lba_au, void* aligned_buf, uint32_t len_aus,
     uint64_t snap_gen
 ) {
-    BoolCallbackAwaitable aw{
-        [this, obj_id, lba_au, aligned_buf, len_aus, snap_gen](std::function<void(bool)> cb) {
-            _handle->store->read_async(
-                _io_adapter.get(), obj_id, lba_au, aligned_buf, len_aus,
-                std::move(cb), snap_gen
-            );
+    auto* dst        = static_cast<uint8_t*>(aligned_buf);
+    uint32_t au_size = _handle->store->config().au_size;
+    uint32_t rem     = len_aus;
+    uint32_t cur_lba = lba_au;
+    size_t   pos     = 0;
+
+    while (rem > 0) {
+        uint16_t chunk = static_cast<uint16_t>(std::min<uint32_t>(rem, 65000));
+        BoolCallbackAwaitable aw{
+            [this, obj_id, cur_lba, dst, pos, chunk, snap_gen](std::function<void(bool)> cb) {
+                _handle->store->read_async(
+                    _io_adapter.get(), obj_id, cur_lba, dst + pos, chunk,
+                    std::move(cb), snap_gen
+                );
+            }
+        };
+        if (!(co_await aw)) {
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
         }
-    };
-    if (!(co_await aw)) {
-        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        cur_lba += chunk;
+        rem     -= chunk;
+        pos     += static_cast<size_t>(chunk) * au_size;
     }
     co_return;
 }
@@ -370,32 +386,36 @@ rawstd::Task<void> Backend::leave() {
     co_return;
 }
 
-void Backend::_write_meta(
+rawstd::Task<void> Backend::_write_meta(
     const RawstdUUID& id, uint64_t offset, RawstorObjectSyncStateValue state,
     const RawstorObjectConfig& config, const RawstorObjectBallot& promised,
     const RawstorObjectBallot& accepted, const RawstdUUID* owner
 ) {
-    std::lock_guard<std::mutex> lk(_handle->catalog_mu);
-    auto it = _handle->chunks.find(ChunkKey{id, offset});
-    if (it == _handle->chunks.end()) {
-        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
-    }
+    {
+        std::lock_guard<std::mutex> lk(_handle->catalog_mu);
+        auto it = _handle->chunks.find(ChunkKey{id, offset});
+        if (it == _handle->chunks.end()) {
+            RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+        }
 
-    RawstorObjectSyncStateValue old_state{};
-    RawstorObjectConfig old_cfg{};
-    RawstorObjectBallot old_prom{}, old_acc{};
-    rawstor::blk::Backend::ChunkIdentity identity{};
-    rawstor::blk::Backend::meta_decode(
-        it->second.meta_str, &old_state, &old_cfg, &old_prom, &old_acc, &identity
-    );
-    if (owner) {
-        identity.account = *owner;
-    }
+        RawstorObjectSyncStateValue old_state{};
+        RawstorObjectConfig old_cfg{};
+        RawstorObjectBallot old_prom{}, old_acc{};
+        rawstor::blk::Backend::ChunkIdentity identity{};
+        rawstor::blk::Backend::meta_decode(
+            it->second.meta_str, &old_state, &old_cfg, &old_prom, &old_acc, &identity
+        );
+        if (owner) {
+            identity.account = *owner;
+        }
 
-    it->second.meta_str = rawstor::blk::Backend::meta_encode(
-        state, config, promised, accepted, identity
-    );
-    _handle->persist_chunk_locked(it->first, it->second);
+        it->second.meta_str = rawstor::blk::Backend::meta_encode(
+            state, config, promised, accepted, identity
+        );
+        _handle->stage_chunk_meta_locked(it->first, it->second);
+    }
+    co_await _flush_async();
+    co_return;
 }
 
 rawstd::Task<void> Backend::set_state(
@@ -404,7 +424,7 @@ rawstd::Task<void> Backend::set_state(
 ) {
     RawstorObjectMeta m = (co_await meta(id, offset, RawstdUUID{})).front();
     if (m.state == expected) {
-        _write_meta(id, offset, state, m.config, m.promised, m.accepted);
+        co_await _write_meta(id, offset, state, m.config, m.promised, m.accepted);
     }
     co_return;
 }
@@ -414,7 +434,7 @@ rawstd::Task<void> Backend::set_owner(
     const RawstdUUID& owner
 ) {
     RawstorObjectMeta m = (co_await meta(id, offset, RawstdUUID{})).front();
-    _write_meta(id, offset, m.state, m.config, m.promised, m.accepted, &owner);
+    co_await _write_meta(id, offset, m.state, m.config, m.promised, m.accepted, &owner);
     co_return;
 }
 
@@ -509,61 +529,81 @@ rawstd::Task<void> Backend::create(
     uint32_t au_size  = _handle->store->config().au_size;
     uint32_t size_aus = static_cast<uint32_t>((chunk_bytes + au_size - 1) / au_size);
 
-    std::lock_guard<std::mutex> lk(_handle->catalog_mu);
     ChunkKey key{id, offset};
-    auto existing = _handle->chunks.find(key);
-    if (existing != _handle->chunks.end()) {
-        if (!rawstd_uuid_is_nil(&idempotency_key) &&
-            rawstd_uuid_cmp(&existing->second.create_idem_key, &idempotency_key) == 0) {
-            co_return; // Idempotent retry!
+    uint32_t obj_id = 0;
+    {
+        std::lock_guard<std::mutex> lk(_handle->catalog_mu);
+        auto existing = _handle->chunks.find(key);
+        if (existing != _handle->chunks.end()) {
+            if (!rawstd_uuid_is_nil(&idempotency_key) &&
+                rawstd_uuid_cmp(&existing->second.create_idem_key, &idempotency_key) == 0) {
+                co_return; // Idempotent retry!
+            }
+            RAWSTD_THROW_SYSTEM_ERROR(EEXIST);
         }
-        RAWSTD_THROW_SYSTEM_ERROR(EEXIST);
+
+        obj_id = _handle->next_obj_id++;
+        if (!_handle->store->create_object(obj_id, size_aus)) {
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        }
+
+        rawstor::blk::Backend::ChunkIdentity identity{};
+        identity.member_role = member_role;
+        identity.width       = sp.width;
+        identity.chunk_size  = sp.chunk_size;
+        identity.size        = sp.size;
+        identity.account     = owner;
+
+        RawstorObjectConfig cfg{};
+        RawstorObjectBallot zero_ballot{};
+
+        ChunkEntry ce;
+        ce.obj_id          = obj_id;
+        ce.size            = chunk_bytes;
+        ce.create_idem_key = idempotency_key;
+        ce.meta_str        = rawstor::blk::Backend::meta_encode(
+            RAWSTOR_OBJECT_SYNC_STATE_CLEAN, cfg, zero_ballot, zero_ballot, identity
+        );
+
+        auto [it, _] = _handle->chunks.emplace(key, std::move(ce));
+        try {
+            _handle->stage_chunk_meta_locked(it->first, it->second);
+        } catch (...) {
+            _handle->chunks.erase(it);
+            (void)_handle->store->delete_object(obj_id);
+            throw;
+        }
     }
-
-    uint32_t obj_id = _handle->next_obj_id++;
-    if (!_handle->store->create_object(obj_id, size_aus)) {
-        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    try {
+        co_await _flush_async();
+    } catch (...) {
+        std::lock_guard<std::mutex> lk(_handle->catalog_mu);
+        _handle->chunks.erase(key);
+        (void)_handle->store->delete_object(obj_id);
+        throw;
     }
-
-    rawstor::blk::Backend::ChunkIdentity identity{};
-    identity.member_role = member_role;
-    identity.width       = sp.width;
-    identity.chunk_size  = sp.chunk_size;
-    identity.size        = sp.size;
-    identity.account     = owner;
-
-    RawstorObjectConfig cfg{};
-    RawstorObjectBallot zero_ballot{};
-
-    ChunkEntry ce;
-    ce.obj_id          = obj_id;
-    ce.size            = chunk_bytes;
-    ce.create_idem_key = idempotency_key;
-    ce.meta_str        = rawstor::blk::Backend::meta_encode(
-        RAWSTOR_OBJECT_SYNC_STATE_CLEAN, cfg, zero_ballot, zero_ballot, identity
-    );
-
-    auto [it, _] = _handle->chunks.emplace(key, std::move(ce));
-    _handle->persist_chunk_locked(it->first, it->second);
     co_return;
 }
 
 rawstd::Task<void> Backend::remove(
     const RawstdUUID&, const RawstdUUID& id, uint64_t offset
 ) {
-    std::lock_guard<std::mutex> lk(_handle->catalog_mu);
-    auto it = _handle->chunks.find(ChunkKey{id, offset});
-    if (it == _handle->chunks.end()) {
-        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+    {
+        std::lock_guard<std::mutex> lk(_handle->catalog_mu);
+        auto it = _handle->chunks.find(ChunkKey{id, offset});
+        if (it == _handle->chunks.end()) {
+            RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+        }
+        if (!it->second.versions.empty()) {
+            RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
+        }
+        uint32_t obj_id = it->second.obj_id;
+        if (!_handle->store->delete_object(obj_id)) {
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        }
+        _handle->chunks.erase(it);
     }
-    if (!it->second.versions.empty()) {
-        RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
-    }
-    uint32_t obj_id = it->second.obj_id;
-    if (!_handle->store->delete_object(obj_id) || !_handle->store->flush()) {
-        RAWSTD_THROW_SYSTEM_ERROR(EIO);
-    }
-    _handle->chunks.erase(it);
+    co_await _flush_async();
     co_return;
 }
 
@@ -574,23 +614,26 @@ rawstd::Task<void> Backend::create_version(
     if (rawstd_uuid_is_nil(&version_id)) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
-    std::lock_guard<std::mutex> lk(_handle->catalog_mu);
-    auto it = _handle->chunks.find(ChunkKey{id, offset});
-    if (it == _handle->chunks.end()) {
-        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
-    }
-    for (const auto& ve : it->second.versions) {
-        if (rawstd_uuid_cmp(&ve.version_id, &version_id) == 0) {
-            co_return; // idempotent
+    {
+        std::lock_guard<std::mutex> lk(_handle->catalog_mu);
+        auto it = _handle->chunks.find(ChunkKey{id, offset});
+        if (it == _handle->chunks.end()) {
+            RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
         }
-    }
+        for (const auto& ve : it->second.versions) {
+            if (rawstd_uuid_cmp(&ve.version_id, &version_id) == 0) {
+                co_return; // idempotent
+            }
+        }
 
-    uint64_t snap_gen = 0;
-    if (!_handle->store->create_snapshot(it->second.obj_id, snap_gen)) {
-        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        uint64_t snap_gen = 0;
+        if (!_handle->store->create_snapshot(it->second.obj_id, snap_gen)) {
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        }
+        it->second.versions.push_back({version_id, snap_gen, it->second.meta_str});
+        _handle->stage_chunk_meta_locked(it->first, it->second);
     }
-    it->second.versions.push_back({version_id, snap_gen, it->second.meta_str});
-    _handle->persist_chunk_locked(it->first, it->second);
+    co_await _flush_async();
     co_return;
 }
 
@@ -601,23 +644,26 @@ rawstd::Task<void> Backend::remove_version(
     if (rawstd_uuid_is_nil(&version_id)) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
-    std::lock_guard<std::mutex> lk(_handle->catalog_mu);
-    auto it = _handle->chunks.find(ChunkKey{id, offset});
-    if (it == _handle->chunks.end()) {
-        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+    {
+        std::lock_guard<std::mutex> lk(_handle->catalog_mu);
+        auto it = _handle->chunks.find(ChunkKey{id, offset});
+        if (it == _handle->chunks.end()) {
+            RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+        }
+        auto& vers = it->second.versions;
+        auto vit = std::find_if(vers.begin(), vers.end(), [&](const VersionEntry& ve) {
+            return rawstd_uuid_cmp(&ve.version_id, &version_id) == 0;
+        });
+        if (vit == vers.end()) {
+            RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+        }
+        if (!_handle->store->delete_snapshot(it->second.obj_id, vit->snap_gen)) {
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        }
+        vers.erase(vit);
+        _handle->stage_chunk_meta_locked(it->first, it->second);
     }
-    auto& vers = it->second.versions;
-    auto vit = std::find_if(vers.begin(), vers.end(), [&](const VersionEntry& ve) {
-        return rawstd_uuid_cmp(&ve.version_id, &version_id) == 0;
-    });
-    if (vit == vers.end()) {
-        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
-    }
-    if (!_handle->store->delete_snapshot(it->second.obj_id, vit->snap_gen)) {
-        RAWSTD_THROW_SYSTEM_ERROR(EIO);
-    }
-    vers.erase(vit);
-    _handle->persist_chunk_locked(it->first, it->second);
+    co_await _flush_async();
     co_return;
 }
 
@@ -659,7 +705,7 @@ rawstd::Task<bool> Backend::sync_prepare(
     bool proposed, RawstorObjectMeta& m
 ) {
     if (proposed) {
-        _write_meta(id, offset, m.state, m.config, m.promised, m.accepted);
+        co_await _write_meta(id, offset, m.state, m.config, m.promised, m.accepted);
     }
     co_return proposed;
 }
@@ -670,7 +716,7 @@ rawstd::Task<bool> Backend::sync_accept(
     RawstorObjectMeta& m
 ) {
     if (proposed) {
-        _write_meta(id, offset, m.state, m.config, m.promised, m.accepted);
+        co_await _write_meta(id, offset, m.state, m.config, m.promised, m.accepted);
     }
     co_return proposed;
 }
