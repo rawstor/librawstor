@@ -1,5 +1,6 @@
 #include "opts.h"
 #include "rawio_sync.hpp"
+#include "stderr_capture.hpp"
 
 #include <rawstd/gpp.hpp>
 #include <rawstd/logging.h>
@@ -517,7 +518,7 @@ void resync_while_queues_write(const char* object_id) {
     std::atomic<bool> synced{false};
     std::atomic<int> failures{0};
 
-    testing::internal::CaptureStderr();
+    rawstor::tests::ScopedStderrCapture capture;
     std::vector<std::thread> threads;
     for (size_t t = 0; t < nthreads; ++t) {
         threads.emplace_back([&, t]() {
@@ -572,7 +573,7 @@ void resync_while_queues_write(const char* object_id) {
     for (std::thread& th : threads) {
         th.join();
     }
-    std::string log = testing::internal::GetCapturedStderr();
+    std::string log = capture.take();
 
     ASSERT_EQ(failures.load(), 0) << log;
     EXPECT_TRUE(synced);

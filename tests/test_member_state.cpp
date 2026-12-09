@@ -5,6 +5,7 @@
 #include "owner.hpp"
 #include "register.hpp"
 #include "slot.hpp"
+#include "stderr_capture.hpp"
 #include "target.hpp"
 #include "tmp_dir.hpp"
 
@@ -1079,14 +1080,14 @@ TEST(MemberStateTest, malformed_persisted_metadata_is_not_retried) {
             malformed.resize(3);
         }
         write_meta(malformed);
-        testing::internal::CaptureStderr();
+        rawstor::tests::ScopedStderrCapture capture;
         int error = 0;
         try {
             run(*queue, slot->meta(id, 0, RawstdUUID{}));
         } catch (const std::system_error& e) {
             error = e.code().value();
         }
-        const auto log = testing::internal::GetCapturedStderr();
+        const auto log = capture.take();
         EXPECT_EQ(error, EILSEQ);
         EXPECT_NE(log.find("Malformed object meta:"), std::string::npos);
         EXPECT_EQ(

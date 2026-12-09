@@ -27,6 +27,7 @@ test_all_SOURCES = main.cpp \
                    server.hpp \
                    session.cpp \
                    session.hpp \
+                   stderr_capture.hpp \
                    tmp_dir.cpp \
                    tmp_dir.hpp \
                    test_blk_backend.cpp \
