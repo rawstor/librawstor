@@ -795,6 +795,11 @@ rawstd::Task<void> Backend::resize(
     /* The new chunks belong to the object's own owner, as the MDS has it. */
     RawstdUUID owner = resized.owner;
 
+    // The chunks this resize added. A grow that ran meanwhile added the ones
+    // after them, and it materializes and repairs those itself.
+    const uint64_t added_end =
+        std::min<uint64_t>(after.chunks.size(), new_size / before.chunk_size);
+
     /*
      * Materialize the new chunks, one copy at a time: a copy that already
      * exists was made by an earlier attempt of this same resize, so a
@@ -802,7 +807,7 @@ rawstd::Task<void> Backend::resize(
      * chunks are in the layout either way, and retrying the same
      * idempotency_key finishes the job.
      */
-    for (uint64_t i = resized.old_nchunks; i < after.chunks.size(); ++i) {
+    for (uint64_t i = resized.old_nchunks; i < added_end; ++i) {
         for (const auto& member : after.chunks[i]) {
             auto slot = co_await Slot::create(_queue, slot_location(member));
             std::exception_ptr error;
@@ -846,7 +851,9 @@ rawstd::Task<void> Backend::resize(
             co_return;
         }
         owner = again.owner;
-        co_await _set_members_owner(after, resized.old_nchunks, owner);
+        co_await _set_members_owner(
+            after, resized.old_nchunks, added_end, owner
+        );
     }
     RAWSTD_THROW_SYSTEM_ERROR(EAGAIN);
 }
@@ -888,12 +895,13 @@ rawstd::Task<RawstdUUID> Backend::_obj_transfer(
 }
 
 // Records `owner` with every member of the chunks of `layout` from
-// `first_chunk` on, one at a time.
+// `first_chunk` up to `end_chunk`, one at a time.
 rawstd::Task<void> Backend::_set_members_owner(
-    const WireLayout& layout, uint64_t first_chunk, const RawstdUUID& owner
+    const WireLayout& layout, uint64_t first_chunk, uint64_t end_chunk,
+    const RawstdUUID& owner
 ) {
     bool unaddressed = false;
-    for (uint64_t i = first_chunk; i < layout.chunks.size(); ++i) {
+    for (uint64_t i = first_chunk; i < end_chunk; ++i) {
         for (const auto& member : layout.chunks[i]) {
             // A member the topology has no address for cannot be reached:
             // the others are done first, then the transfer fails, so that
@@ -938,7 +946,7 @@ rawstd::Task<void> Backend::set_owner(
     const unsigned int max_rounds = 16;
     for (unsigned int round = 0; round < max_rounds; ++round) {
         WireLayout layout = co_await _resolve(id, RawstdUUID{});
-        co_await _set_members_owner(layout, 0, written);
+        co_await _set_members_owner(layout, 0, layout.chunks.size(), written);
 
         RawstdUUID current = co_await _obj_transfer(idempotency_key, id, owner);
         if (rawstd_uuid_is_nil(&current)) {
