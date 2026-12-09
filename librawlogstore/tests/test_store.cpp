@@ -974,6 +974,65 @@ void test_rawio_queue_adapter_integration() {
     std::cout << "[PASS] test_rawio_queue_adapter_integration\n";
 }
 
+void test_async_flush_compaction_and_mixed_sync() {
+    const std::string path = "/dev/shm/rawlogstore_async_compact_test.img";
+    ::unlink(path.c_str());
+
+    {
+        StoreFormatConfig cfg;
+        cfg.au_size     = 4096;
+        cfg.seg_aus     = 64; // 256 KiB segments -> triggers async rolling compaction
+        cfg.total_bytes = 8ULL << 20;
+
+        IoUringDevice dev(path, cfg.total_bytes, /*direct_io=*/true, 128);
+        auto store = Store::format(&dev, cfg);
+        assert(store != nullptr);
+        assert(store->create_object(1, 16));
+
+        auto rq = rawio::Queue::create(128);
+        RawioQueueAdapter adapter(rq.get(), dev.fd());
+
+        // Spawn a thread that periodically calls sync flush() concurrently with flush_async()
+        std::atomic<bool> stop_sync{false};
+        std::thread sync_th([&] {
+            while (!stop_sync.load(std::memory_order_relaxed)) {
+                assert(store->flush());
+                std::this_thread::yield();
+            }
+        });
+
+        std::vector<uint8_t> last_blk;
+        // Each flush writes at least 1 4 KiB meta batch; 256 KiB seg holds ~63 batches ->
+        // 220 async flushes cross > 3 META segments and trigger compact_oldest_meta_seg_async!
+        for (int iter = 0; iter < 220; ++iter) {
+            last_blk = make_pattern(4096, 1, 88000 + iter);
+            assert(store->write(1, iter % 16, last_blk.data(), 1));
+            bool done = false;
+            store->flush_async(&adapter, [&](bool ok) {
+                assert(ok);
+                done = true;
+            });
+            while (!done) {
+                rq->wait();
+            }
+        }
+
+        stop_sync.store(true, std::memory_order_relaxed);
+        sync_th.join();
+
+        auto st = store->stats();
+        assert(st.meta_compactions > 0);
+
+        store.reset();
+        auto reopened = Store::open(&dev);
+        assert(reopened != nullptr);
+        std::vector<uint8_t> got(4096);
+        assert(reopened->read(1, 219 % 16, got.data(), 1) && got == last_blk);
+    }
+    ::unlink(path.c_str());
+    std::cout << "[PASS] test_async_flush_compaction_and_mixed_sync\n";
+}
+
 } // namespace
 
 int main() {
@@ -992,6 +1051,7 @@ int main() {
     test_hot_block_lockfree_coalescing();
     test_mid_log_corruption_detection();
     test_rawio_queue_adapter_integration();
+    test_async_flush_compaction_and_mixed_sync();
     std::cout << "ALL TESTS PASSED!\n";
     return 0;
 }

@@ -6,6 +6,7 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -507,13 +508,23 @@ private:
                               uint32_t pba_au, uint16_t birth_gen, bool track_quarantine);
     void apply_live_discard(ObjectState& obj, uint32_t lba_au, uint16_t len_aus, bool track_quarantine);
 
-    // Double-buffered flush & incremental meta-segment compaction (caller holds flush_io_mu_)
+    // Double-buffered flush & incremental meta-segment compaction (caller owns flush lane)
+    struct FilteredMetaSeg {
+        std::vector<MetaRecord>         coalesced_recs;
+        std::vector<CompactDenseRegion> keep_dense;
+        std::vector<PendingObjMeta>     keep_obj_metas;
+    };
     bool flush_sub_au_cache();
     bool submit_pending_io(bool do_fsync, uint64_t want_seq = 0);
     bool append_meta_batch_under_flush_mu(uint32_t flags, const void* payload, uint32_t payload_bytes,
                                           uint32_t record_count, std::vector<IoRequest>& extra_reqs,
                                           uint64_t& out_batch_lsn, bool do_submit_now);
+    bool enqueue_meta_batch_async(uint32_t flags, const void* payload, uint32_t payload_bytes,
+                                  uint32_t record_count, std::vector<AlignedBuffer>& owned_bufs,
+                                  std::vector<IoRequest>& reqs, uint64_t& out_batch_lsn);
+    FilteredMetaSeg parse_and_filter_meta_seg(const uint8_t* seg_data, uint64_t start_lsn);
     bool compact_oldest_meta_seg_under_flush_mu();
+    void compact_oldest_meta_seg_async(AsyncIoQueue* q, std::function<void(bool)> done_cb);
     bool should_auto_compact() const;
     bool write_superblock();
     bool lookup_staged_slot(uint32_t pba, uint8_t* dst) const;
@@ -531,8 +542,7 @@ private:
     uint32_t          total_segments_  = 0;
     uint32_t          total_data_aus_  = 0;
 
-    // Lock ordering: ALWAYS flush_io_mu_ BEFORE mu_!
-    std::mutex                    flush_io_mu_;
+    // Lock ordering: ALWAYS flush lane ownership BEFORE mu_!
     mutable WriterPrefRwLock      mu_;
     mutable std::atomic<uint32_t> active_disk_readers_{0};
 
@@ -579,16 +589,21 @@ private:
     mutable std::mutex                             sub_au_mu_;
     std::unordered_map<uint64_t, SubAuEntry>       sub_au_cache_; // key = (obj_id << 32) | lba_au
 
-    // Non-blocking async flush coordinator (zero lock held across async I/O callbacks)
+    // Unified flush-lane coordinator (serializes sync flush(), compact_meta_log(),
+    // and non-blocking flush_async() without holding a mutex across async I/O)
     struct AsyncFlushWaiter {
         uint64_t                  want_seq = 0;
         AsyncIoQueue*             q        = nullptr;
         std::function<void(bool)> cb;
     };
-    std::mutex                    async_flush_mu_;
-    bool                          async_flush_active_ = false;
+    std::mutex                    flush_lane_mu_;
+    std::condition_variable       flush_lane_cv_;
+    bool                          flush_in_progress_ = false;
+    AsyncIoQueue*                 active_flush_q_    = nullptr;
     std::vector<AsyncFlushWaiter> async_flush_waiters_;
 
+    bool acquire_sync_flush_lane(bool piggyback, uint64_t want_seq);
+    void release_flush_lane(bool last_ok, uint64_t done_seq, std::function<void(bool)> leader_cb = {});
     void start_async_flush_wave(AsyncIoQueue* q, uint64_t want_seq, std::function<void(bool)> cb);
 
     // Reusable aligned buffer for meta batch writes (owned by flush_io_mu_)
