@@ -11,7 +11,7 @@ numbers its stages separately.
 | `rawstor-mds` server, `-w/--workers` threads | 1 | ✅ | `mds/src/main.cpp`, `mds/src/server.cpp` |
 | SQLite store (WAL, `synchronous=FULL`) | 1 | ✅ | `mds/src/store.cpp`, `mds/src/sqlite_database.cpp` |
 | `OBJ_CREATE` / `RESOLVE` / `OBJ_RESIZE` / `OBJ_REMOVE` | 1 | ✅ | `mds/src/client.cpp`, `src/mds_backend.cpp` |
-| Immutable membership records per chunk, `RESOLVE_MEMBERSHIP` | 1 | ✅ | `mds/src/store.cpp`, `mds/src/client.cpp`; [Migration](migration.md#immutable-membership-records-in-mds) |
+| Immutable membership records per chunk | 1 | ✅ | `mds/src/store.cpp`, `mds/src/client.cpp`; [Migration](migration.md#immutable-membership-records-in-mds) |
 | Explicit chunk layout, client-side routing by chunk | 1 | ✅ | `src/mds_backend.cpp`, `src/object.cpp` |
 | Weighted HRW placement, `failure_domain`, `stripe_width` | 1 | ✅ | `mds/src/placement.cpp` |
 | Unsatisfiable topology hard-fails | 1 | ✅ | `mds/src/placement.cpp` |
@@ -489,7 +489,7 @@ reserved ranges per role:
 0x01..  data:            READ, WRITE, DISCARD, ALLOCATE, RELEASE, FLUSH
 0x40..  object (MDS):    OBJ_CREATE, RESOLVE, OBJ_RESIZE, OBJ_REMOVE,
                          OBJ_COMMIT_VERSION, OBJ_REMOVE_VERSION,
-                         OBJ_TRANSFER, OST_REGISTER, RESOLVE_MEMBERSHIP
+                         OBJ_TRANSFER, OST_REGISTER
 ```
 
 - `HANDSHAKE` is the mandatory first request on **every** connection: the

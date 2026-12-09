@@ -74,12 +74,6 @@ struct ObjectLayout {
     std::vector<ChunkMembership> memberships;
 };
 
-/* One chunk's membership record with its slots, by exact revision. */
-struct MembershipRecord {
-    std::vector<PlacementSlot> slots;
-    ChunkMembership membership;
-};
-
 /*
  * One stored chunk copy found by the reconstruct scan of one OST.
  * `obj_id` is the whole object's own id for every one of its chunks
@@ -380,16 +374,6 @@ public:
      * size frozen at commit, chunks routed to the recorded members only.
      */
     ObjectLayout open(const RawstdUUID& id, const RawstdUUID& version_id);
-
-    /*
-     * The membership record of the live chunk at `offset` of `id` by its
-     * exact `revision` (docs/migration.md, "Resolving slots during a
-     * change"). ESTALE for a revision the chunk does not have, ENOENT for an
-     * unknown object or chunk.
-     */
-    MembershipRecord membership(
-        const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision
-    );
 
     /* Grow-only in v1. */
     ResizeResult resize(
