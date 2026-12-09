@@ -276,6 +276,74 @@ TEST_F(WitnessTest, witness_newer_generation_vetoes_ancestor) {
     refused();
 }
 
+namespace {
+
+// The majority's configuration, five sync sets on: the data member 1 and
+// the witness have taken it, the data member 0 is left to the caller.
+rawstor::tests::Configuration
+five_sets_on(rawstor::tests::Configuration config, uint64_t epoch_ahead) {
+    config.config.epoch += epoch_ahead;
+    config.config.sync_id = 0x5555555555555555ull;
+    config.config.sync_id_history[0] = 0x4444444444444444ull;
+    config.config.sync_id_history[1] = 0x3333333333333333ull;
+    config.config.sync_id_history[2] = 0x2222222222222222ull;
+    config.config.sync_id_history[3] = 0x1111111111111111ull;
+    return config;
+}
+
+} // namespace
+
+// A data member down for five degraded opens has dropped out of the history
+// of the others (case F4 of docs/mirroring.md, then F7). The witness and the
+// other data member are the majority and agree on a lineage; the returning
+// member is at a lower epoch. It is stale and is resynced, not a split brain.
+TEST_F(WitnessTest, data_member_left_behind_beyond_the_history_is_resynced) {
+    create();
+    seed();
+    // The data member 0 stays as it was, behind.
+    auto survivor = five_sets_on(proposed_config(), 5);
+    survivor.roles[0] = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
+    run(*queue, rawstor::tests::force_config(*queue, *target, 1, survivor));
+    set_witness_config(survivor);
+
+    auto object = run(*queue, target->open(*queue, 0));
+    write(*object, "newer");
+    bool rejoined = false;
+    for (unsigned i = 0; i < 2000; ++i) {
+        auto metadata = metas();
+        if (metadata[0].config.sync_id == metadata[1].config.sync_id &&
+            metadata[0].config.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC) {
+            rejoined = true;
+            break;
+        }
+        run(*queue, pause(*queue));
+    }
+    ASSERT_TRUE(rejoined);
+    run(*queue, object->close(true));
+    EXPECT_EQ(metas()[0].config.sync_id, metas()[1].config.sync_id);
+}
+
+// The returning member is not at a lower epoch than the majority: it may
+// hold writes the majority lacks, so the lineages cannot be told apart.
+TEST_F(WitnessTest, member_of_the_same_epoch_on_another_lineage_is_refused) {
+    create();
+    seed();
+    auto survivor = five_sets_on(proposed_config(), 5);
+    survivor.roles[0] = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
+    run(*queue, rawstor::tests::force_config(*queue, *target, 1, survivor));
+    set_witness_config(survivor);
+
+    auto other = survivor;
+    other.config.sync_id = 0x7777777777777777ull;
+    other.config.sync_id_history[0] = 0x6666666666666666ull;
+    other.config.sync_id_history[1] = 0;
+    other.config.sync_id_history[2] = 0;
+    other.config.sync_id_history[3] = 0;
+    other.roles[0] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+    run(*queue, rawstor::tests::force_config(*queue, *target, 0, other));
+    refused();
+}
+
 // A configuration of the same sync set recorded on the witness alone was not
 // decided: the data members that missed it open the chunk and write.
 TEST_F(WitnessTest, partial_decision_on_witness_keeps_the_set) {
