@@ -4139,6 +4139,77 @@ TEST(MirrorOstTest, session_loss_while_dirty_excludes_member) {
 }
 
 /*
+ * Two of three copies are out of reach while the object is DIRTY: a read is
+ * served by the live copy, and the dead ones leave the set at once. Below
+ * the write quorum the chunk is frozen, so the next write fails with EIO
+ * without spending a retry budget on the dead members again.
+ */
+TEST(MirrorOstTest, read_below_quorum_freezes_writes_without_new_budgets) {
+    Queue queue(16);
+    Members members(3, "00000000-0000-7000-8000-0000000000e1");
+    RawstorObjectSpec spec{
+        .size = 1ull << 20,
+        .width = 3,
+        .chunk_size = 0,
+        .stripe_width = 0,
+        .failure_domain = 0,
+    };
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+
+    // The first two members are scripted OSTs that answer as the copies
+    // they replace, then lose their sessions when read from.
+    RawstorObjectMeta replaced{};
+    ASSERT_EQ(target_meta(queue, members.target(0), &replaced), 0);
+    RawstorFrameMetaPayload meta{};
+    ASSERT_EQ(rawstor_frame_meta_encode(&meta, &replaced), 0);
+
+    rawstor::tests::Server server1(8870, 256);
+    rawstor::tests::Server server2(8871, 256);
+    for (rawstor::tests::Server* server : {&server1, &server2}) {
+        {
+            rawstor::tests::Session s(*server);
+            s.cmd_meta(RAWSTOR_MAGIC, 0, 0, meta);
+            s.cmd_set_object(RAWSTOR_MAGIC, 1, 0);
+            s.cmd_meta(RAWSTOR_MAGIC, 2, 0, meta);
+            // The first write's dirty gate: a prepare and an accept.
+            s.cmd_sync_prepare(RAWSTOR_MAGIC, 3, 0, meta);
+            s.cmd_sync_accept(RAWSTOR_MAGIC, 5, 0, meta);
+            s.cmd_write(RAWSTOR_MAGIC, 7, 4);
+            s.cmd_read_error(RAWSTOR_MAGIC, 8, -EIO);
+        }
+        // The read is repeated on replacement sessions for the whole retry
+        // budget, and fails every time.
+        for (int attempt = 2; attempt <= 3; ++attempt) {
+            rawstor::tests::Session s(*server);
+            s.cmd_set_object(RAWSTOR_MAGIC, 0, 0);
+            s.cmd_meta(RAWSTOR_MAGIC, 1, 0, meta);
+            s.cmd_read_error(RAWSTOR_MAGIC, 2, -EIO);
+        }
+    }
+
+    std::string target =
+        "ost://127.0.0.1:8870/00000000-0000-7000-8000-0000000000e1,"
+        "ost://127.0.0.1:8871/00000000-0000-7000-8000-0000000000e1," +
+        members.target(2);
+    RawstorObject* object = nullptr;
+    ASSERT_EQ(target_open(queue, target, &object), 0);
+
+    std::string ping = "ping";
+    object_write(queue, object, ping.data(), ping.size(), 0, 0);
+
+    std::string data(4, '\0');
+    object_read(queue, object, data.data(), data.size(), 0);
+    EXPECT_EQ(data, "ping");
+
+    // The degrade started by the read froze the chunk before it returned:
+    // nothing is scripted for this write, and a request reaching either
+    // scripted member would wait for a session no one accepts.
+    object_write(queue, object, ping.data(), ping.size(), 8, EIO);
+
+    object_close(queue, object);
+}
+
+/*
  * A copy that cannot leave cleanly is not clean: LEAVE fails on one data
  * member, and the close touches nothing else on it. The other members left
  * on their own and are CLEAN, so the next open has a reference to heal the
