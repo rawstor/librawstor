@@ -291,6 +291,12 @@ private:
     // Every voting member participates in the same strict majority.
     bool _below_write_quorum(size_t votes) const noexcept;
 
+    // Whether the copies of `sync_id` are a majority at a higher epoch than
+    // every other candidate (lineages that do not join up in the history).
+    bool _leads_by_majority(
+        const std::vector<MemberState>& state, uint64_t sync_id
+    ) const noexcept;
+
     // Metadata comparison at open (docs/mirroring.md, "Comparison rules"):
     // excludes SYNCING/stale members, picks the newest sync_id, refuses a
     // split brain -- demoting members as needed, and deriving the chunk's
