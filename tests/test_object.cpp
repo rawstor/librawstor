@@ -5,8 +5,9 @@
 // The OST's only backend is file://, which has no native CoW. These tests
 // therefore cover copy-based version/snapshot behavior (including successful
 // create/remove flows) rather than native CoW semantics; native CoW paths
-// need a live zfs pool and aren't reachable from a portable test
-// (see object_env.hpp's own doc comment).
+// need a backend with native snapshots (a live zfs pool or an LVM volume
+// group) and aren't reachable from a portable test (see object_env.hpp's own
+// doc comment).
 #include "backend.hpp"
 #include "location.hpp"
 #include "object.hpp"
