@@ -1006,6 +1006,182 @@ TEST(MirrorQuorumTest, split_brain_refused) {
     EXPECT_EQ(object, nullptr);
 }
 
+namespace {
+
+// A configuration of the given epoch on its own lineage: `sync_id` and the
+// `history` before it, newest first.
+rawstor::tests::Configuration lineage(
+    uint64_t epoch, uint64_t sync_id, std::initializer_list<uint64_t> history
+) {
+    rawstor::tests::Configuration ret{};
+    ret.config.epoch = epoch;
+    ret.config.sync_id = sync_id;
+    size_t i = 0;
+    for (uint64_t ancestor : history) {
+        ret.config.sync_id_history[i++] = ancestor;
+    }
+    return ret;
+}
+
+// Three copies of an object; the copies 1 and 2 are on the same lineage,
+// five sync sets after its start.
+struct ThreeCopies {
+    Queue& queue;
+    Members members;
+
+    ThreeCopies(Queue& queue, const std::string& uuid) :
+        queue(queue),
+        members(3, uuid) {
+        RawstorObjectSpec spec{
+            .size = 1ull << 20,
+            .width = 3,
+            .chunk_size = 0,
+            .stripe_width = 0,
+            .failure_domain = 0,
+        };
+        EXPECT_EQ(target_create(queue, members.target_all(), spec), 0);
+    }
+
+    void set(size_t i, const rawstor::tests::Configuration& config) {
+        ASSERT_EQ(target_set_config(queue, members.target(i), config), 0);
+    }
+
+    void majority(size_t i) {
+        set(i, lineage(
+                   6, 0x5555555555555555ull,
+                   {0x4444444444444444ull, 0x3333333333333333ull,
+                    0x2222222222222222ull, 0x1111111111111111ull}
+               ));
+    }
+
+    void expect_refused() {
+        RawstorObject* object = nullptr;
+        EXPECT_EQ(
+            target_open(queue, members.target_all(), &object), -ENOTRECOVERABLE
+        );
+        EXPECT_EQ(object, nullptr);
+    }
+};
+
+} // namespace
+
+/*
+ * A copy that missed more sync sets than the history keeps is not a split
+ * brain: the other two agree on a lineage, and it is far ahead of the third
+ * (case F4 of docs/mirroring.md reopened several times, then F7). The third
+ * copy's sync_id has dropped out of the history, but its epoch is below the
+ * majority's, so it holds no write the majority lacks. It is resynced.
+ */
+TEST(MirrorQuorumTest, minority_left_behind_beyond_the_history_is_resynced) {
+    Queue queue(16);
+    ThreeCopies copies(queue, "00000000-0000-7000-8000-0000000000f5");
+    copies.majority(1);
+    copies.majority(2);
+    copies.set(0, lineage(1, 0x0000000000000001ull, {}));
+
+    /* The data the majority holds. */
+    std::string ping = "ping";
+    object_write_single(
+        queue, copies.members.target(1), ping.data(), ping.size(), 0
+    );
+    object_write_single(
+        queue, copies.members.target(2), ping.data(), ping.size(), 0
+    );
+
+    RawstorObject* object = nullptr;
+    ASSERT_EQ(target_open(queue, copies.members.target_all(), &object), 0);
+
+    EXPECT_TRUE(wait_member_config_synced(
+        queue, copies.members.target(1), copies.members.target(0)
+    ));
+
+    object_close_clean(queue, object);
+
+    /* The resynced copy carries the data now. */
+    RawstorObject* member = nullptr;
+    ASSERT_EQ(target_open(queue, copies.members.target(0), &member), 0);
+    std::string data(4, '\0');
+    object_read(queue, member, data.data(), data.size(), 0);
+    EXPECT_EQ(data, "ping");
+    EXPECT_EQ(object_close(queue, member), 0);
+}
+
+/*
+ * The epoch is what tells the stale copy from a forked one: a copy off the
+ * majority's lineage with the same epoch may hold writes the majority lacks.
+ */
+TEST(MirrorQuorumTest, minority_of_the_same_epoch_is_refused) {
+    Queue queue(16);
+    ThreeCopies copies(queue, "00000000-0000-7000-8000-0000000000f6");
+    copies.majority(1);
+    copies.majority(2);
+    copies.set(0, lineage(6, 0x7777777777777777ull, {0x6666666666666666ull}));
+
+    copies.expect_refused();
+}
+
+TEST(MirrorQuorumTest, minority_of_a_higher_epoch_is_refused) {
+    Queue queue(16);
+    ThreeCopies copies(queue, "00000000-0000-7000-8000-0000000000f7");
+    copies.majority(1);
+    copies.majority(2);
+    copies.set(0, lineage(9, 0x7777777777777777ull, {0x6666666666666666ull}));
+
+    copies.expect_refused();
+}
+
+/* No two copies agree on a lineage: there is no majority to decide. */
+TEST(MirrorQuorumTest, disjoint_copies_without_a_majority_are_refused) {
+    Queue queue(16);
+    ThreeCopies copies(queue, "00000000-0000-7000-8000-0000000000f8");
+    copies.set(0, lineage(1, 0x0000000000000001ull, {}));
+    copies.set(1, lineage(6, 0x5555555555555555ull, {0x4444444444444444ull}));
+    copies.set(2, lineage(6, 0x7777777777777777ull, {0x6666666666666666ull}));
+
+    copies.expect_refused();
+}
+
+/*
+ * Two copies cannot make a majority between them: the one with the lower
+ * epoch is not taken for stale on the strength of that alone.
+ */
+TEST(MirrorQuorumTest, two_disjoint_copies_of_different_epochs_are_refused) {
+    Queue queue(16);
+    Members members(2, "00000000-0000-7000-8000-0000000000f9");
+
+    RawstorObjectSpec spec{
+        .size = 1ull << 20,
+        .width = 2,
+        .chunk_size = 0,
+        .stripe_width = 0,
+        .failure_domain = 0,
+    };
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+
+    ASSERT_EQ(
+        target_set_config(
+            queue, members.target(0),
+            lineage(
+                6, 0x5555555555555555ull,
+                {0x4444444444444444ull, 0x3333333333333333ull}
+            )
+        ),
+        0
+    );
+    ASSERT_EQ(
+        target_set_config(
+            queue, members.target(1), lineage(1, 0x0000000000000001ull, {})
+        ),
+        0
+    );
+
+    RawstorObject* object = nullptr;
+    EXPECT_EQ(
+        target_open(queue, members.target_all(), &object), -ENOTRECOVERABLE
+    );
+    EXPECT_EQ(object, nullptr);
+}
+
 TEST(MirrorQuorumTest, all_dirty_same_sync_id_opens) {
     Queue queue(16);
     Members members(2, "00000000-0000-7000-8000-0000000000a4");
