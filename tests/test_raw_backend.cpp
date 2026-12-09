@@ -390,4 +390,47 @@ TEST(RawBackendTest, OstServerOverRawBackend) {
     ::close(listen_fd);
 }
 
+TEST(RawBackendTest, UriParams64kAuAndReopen) {
+    rawstor::tests::TmpDir dir;
+    std::string img_path = (dir.path() / "hdd64k.img").string();
+    std::string uri_str  = "raw://" + img_path + "?size=64M&au_size=64k&seg_aus=64";
+
+    auto q = rawio::Queue::create(64);
+    RawstdUUID owner  = make_uuid(61);
+    RawstdUUID obj_id = make_uuid(62);
+    RawstdUUID idem   = make_uuid(63);
+
+    RawstorObjectSpec sp{};
+    sp.size       = 256 * 1024;
+    sp.chunk_size = 256 * 1024;
+    sp.width      = 1;
+
+    std::vector<uint8_t> wbuf(4096, 0x5C);
+    std::vector<uint8_t> rbuf(4096, 0);
+
+    {
+        auto b = run_task(*q, rawstor::Backend::create(*q, rawstd::URI(uri_str)));
+        run_task(*q, b->create(idem, obj_id, 0, sp, RAWSTOR_MEMBER_DATA, owner));
+        run_task(*q, b->set_object(RawstdUUID{}, obj_id, 0, 0));
+
+        // Write a 4 KiB slice inside a 64 KiB AU (offset 64K + 8K) and flush
+        ASSERT_EQ(run_task(*q, b->pwrite(wbuf.data(), wbuf.size(), 65536 + 8192, true, 0)), 4096u);
+        ASSERT_EQ(run_task(*q, b->pread(rbuf.data(), rbuf.size(), 65536 + 8192)), 4096u);
+        EXPECT_EQ(rbuf, wbuf);
+        run_task(*q, b->close());
+    }
+
+    rawstor::raw::Backend::evict_cached_store(img_path);
+
+    {
+        // Reopen without query params: reads 64 KiB AU format from superblock!
+        auto b = run_task(*q, rawstor::Backend::create(*q, rawstd::URI("raw://" + img_path)));
+        run_task(*q, b->set_object(RawstdUUID{}, obj_id, 0, RAWSTOR_READONLY));
+        std::fill(rbuf.begin(), rbuf.end(), 0);
+        ASSERT_EQ(run_task(*q, b->pread(rbuf.data(), rbuf.size(), 65536 + 8192)), 4096u);
+        EXPECT_EQ(rbuf, wbuf);
+        run_task(*q, b->close());
+    }
+}
+
 } // namespace

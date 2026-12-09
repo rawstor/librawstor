@@ -4,6 +4,7 @@
 #include "3rdparty/nlohmann/json.hpp"
 
 #include <rawlogstore/block_device.hpp>
+#include <rawlogstore/rawio_adapter.hpp>
 #include <rawlogstore/store.hpp>
 
 #include <rawstd/gpp.hpp>
@@ -11,7 +12,10 @@
 #include <rawstd/uuid.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <cerrno>
+#include <coroutine>
 #include <cstring>
 #include <fcntl.h>
 #include <linux/fs.h>
@@ -165,10 +169,85 @@ struct StoreHandle {
 
 namespace {
 
+struct RawOpenOpts {
+    uint64_t req_size  = 0;
+    uint32_t au_size   = kDefaultAuSize;
+    uint32_t seg_aus   = kDefaultSegAus;
+    bool     direct_io = true;
+};
+
+uint64_t parse_size_str(const std::string& val) {
+    if (val.empty()) RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    size_t idx = 0;
+    uint64_t num = std::stoull(val, &idx);
+    if (idx < val.size()) {
+        char suf = static_cast<char>(std::tolower(static_cast<unsigned char>(val[idx])));
+        if (suf == 'k') num <<= 10;
+        else if (suf == 'm') num <<= 20;
+        else if (suf == 'g') num <<= 30;
+        else if (suf == 't') num <<= 40;
+        else RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    return num;
+}
+
+RawOpenOpts parse_query_opts(const std::string& query) {
+    RawOpenOpts opts;
+    size_t pos = 0;
+    while (pos < query.size()) {
+        size_t amp = query.find('&', pos);
+        std::string kv = (amp == std::string::npos) ? query.substr(pos) : query.substr(pos, amp - pos);
+        size_t eq = kv.find('=');
+        if (eq != std::string::npos) {
+            std::string k = kv.substr(0, eq);
+            std::string v = kv.substr(eq + 1);
+            if (k == "size") {
+                opts.req_size = parse_size_str(v);
+            } else if (k == "au_size") {
+                uint64_t au = parse_size_str(v);
+                if (au < rawlog::kBlockAlign || (au & (au - 1)) != 0 || au > (1ULL << 20)) {
+                    RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+                }
+                opts.au_size = static_cast<uint32_t>(au);
+            } else if (k == "seg_aus") {
+                uint64_t sa = std::stoull(v);
+                if (sa < 16 || sa > 65536) RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+                opts.seg_aus = static_cast<uint32_t>(sa);
+            } else if (k == "direct") {
+                opts.direct_io = (v != "0" && v != "false");
+            }
+        }
+        if (amp == std::string::npos) break;
+        pos = amp + 1;
+    }
+    return opts;
+}
+
+// Lock-free C++20 awaitable bridging callback-based rawlog::Store async ops onto rawio::Queue
+struct BoolCallbackAwaitable {
+    std::function<void(std::function<void(bool)>)> starter;
+    bool             ok = false;
+    std::atomic<int> state{0};
+
+    bool await_ready() const noexcept { return false; }
+
+    bool await_suspend(std::coroutine_handle<> h) {
+        starter([this, h](bool res) {
+            ok = res;
+            if (state.exchange(1, std::memory_order_acq_rel) == 1) {
+                h.resume();
+            }
+        });
+        return state.exchange(1, std::memory_order_acq_rel) == 0;
+    }
+
+    bool await_resume() const noexcept { return ok; }
+};
+
 std::mutex g_registry_mu;
 std::unordered_map<std::string, std::weak_ptr<StoreHandle>> g_registry;
 
-std::shared_ptr<StoreHandle> open_or_format_handle(const std::string& path, uint64_t req_size) {
+std::shared_ptr<StoreHandle> open_or_format_handle(const std::string& path, const RawOpenOpts& opts) {
     std::lock_guard<std::mutex> lk(g_registry_mu);
     auto it = g_registry.find(path);
     if (it != g_registry.end()) {
@@ -177,16 +256,16 @@ std::shared_ptr<StoreHandle> open_or_format_handle(const std::string& path, uint
         }
     }
 
-    uint64_t dev_bytes = detect_device_size(path, req_size);
+    uint64_t dev_bytes = detect_device_size(path, opts.req_size);
     auto h = std::make_shared<StoreHandle>();
     h->path = path;
-    h->dev  = std::make_unique<rawlog::IoUringDevice>(path, dev_bytes, /*direct_io=*/true, 256);
+    h->dev  = std::make_unique<rawlog::IoUringDevice>(path, dev_bytes, opts.direct_io, 256);
 
     h->store = rawlog::Store::open(h->dev.get());
     if (!h->store) {
         rawlog::StoreFormatConfig cfg;
-        cfg.au_size     = kDefaultAuSize;
-        cfg.seg_aus     = kDefaultSegAus;
+        cfg.au_size     = opts.au_size;
+        cfg.seg_aus     = opts.seg_aus;
         cfg.total_bytes = dev_bytes;
         h->store = rawlog::Store::format(h->dev.get(), cfg);
         if (!h->store) {
@@ -238,23 +317,51 @@ rawstd::Task<void> Backend::_connect() {
     if (raw_path.empty()) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
-    uint64_t req_size = 0;
-    std::string path  = raw_path;
+    RawOpenOpts opts;
+    std::string path = raw_path;
     auto qpos = raw_path.find('?');
     if (qpos != std::string::npos) {
         path = raw_path.substr(0, qpos);
-        std::string query = raw_path.substr(qpos + 1);
-        auto spos = query.find("size=");
-        if (spos != std::string::npos) {
-            req_size = std::stoull(query.substr(spos + 5));
-        }
+        opts = parse_query_opts(raw_path.substr(qpos + 1));
     }
-    _handle = open_or_format_handle(path, req_size);
+    _handle     = open_or_format_handle(path, opts);
+    _io_adapter = std::make_unique<rawlog::RawioQueueAdapter>(&_queue, _handle->dev->fd());
+    co_return;
+}
+
+rawstd::Task<void> Backend::_flush_async() {
+    BoolCallbackAwaitable aw{
+        [this](std::function<void(bool)> cb) {
+            _handle->store->flush_async(_io_adapter.get(), std::move(cb));
+        }
+    };
+    if (!(co_await aw)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
+    co_return;
+}
+
+rawstd::Task<void> Backend::_read_async(
+    uint32_t obj_id, uint32_t lba_au, void* aligned_buf, uint32_t len_aus,
+    uint64_t snap_gen
+) {
+    BoolCallbackAwaitable aw{
+        [this, obj_id, lba_au, aligned_buf, len_aus, snap_gen](std::function<void(bool)> cb) {
+            _handle->store->read_async(
+                _io_adapter.get(), obj_id, lba_au, aligned_buf, len_aus,
+                std::move(cb), snap_gen
+            );
+        }
+    };
+    if (!(co_await aw)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
     co_return;
 }
 
 rawstd::Task<void> Backend::close() {
     _bound = false;
+    _io_adapter.reset();
     _handle.reset();
     co_return;
 }
@@ -629,6 +736,38 @@ rawstd::Task<size_t> Backend::pread(void* buf, size_t size, uint64_t offset) {
     size_t to_read = std::min<size_t>(size, _bound_size - offset);
     if (to_read == 0) co_return 0;
 
+    uint32_t au_size = _handle->store->config().au_size;
+    if (au_size == rawlog::kBlockAlign) {
+        bool off_ok = (offset % rawlog::kBlockAlign) == 0;
+        bool len_ok = (to_read % rawlog::kBlockAlign) == 0;
+        bool ptr_ok = (reinterpret_cast<uintptr_t>(buf) % rawlog::kBlockAlign) == 0;
+        if (off_ok && len_ok && ptr_ok) {
+            co_await _read_async(
+                _bound_obj_id,
+                static_cast<uint32_t>(offset / rawlog::kBlockAlign),
+                buf,
+                static_cast<uint32_t>(to_read / rawlog::kBlockAlign),
+                _bound_snap_gen
+            );
+            co_return to_read;
+        }
+
+        // Unaligned offset/length/pointer: non-blocking async read via 4 KiB-aligned bounce buffer
+        uint64_t a_start = (offset / rawlog::kBlockAlign) * rawlog::kBlockAlign;
+        uint64_t a_end   = ((offset + to_read + rawlog::kBlockAlign - 1) / rawlog::kBlockAlign) * rawlog::kBlockAlign;
+        rawlog::AlignedBuffer tmp(a_end - a_start, rawlog::kBlockAlign);
+        co_await _read_async(
+            _bound_obj_id,
+            static_cast<uint32_t>(a_start / rawlog::kBlockAlign),
+            tmp.ptr,
+            static_cast<uint32_t>((a_end - a_start) / rawlog::kBlockAlign),
+            _bound_snap_gen
+        );
+        std::memcpy(buf, tmp.bytes() + (offset - a_start), to_read);
+        co_return to_read;
+    }
+
+    // Sub-AU (e.g. 64 KiB HDD) path via coalescing overlay
     if ((offset % rawlog::kBlockAlign) == 0 && (to_read % rawlog::kBlockAlign) == 0) {
         if (!_handle->store->read_bytes(_bound_obj_id, offset, buf, to_read, _bound_snap_gen)) {
             RAWSTD_THROW_SYSTEM_ERROR(EIO);
@@ -636,7 +775,6 @@ rawstd::Task<size_t> Backend::pread(void* buf, size_t size, uint64_t offset) {
         co_return to_read;
     }
 
-    // Unaligned byte read fallback via 4 KiB-aligned bounce buffer
     uint64_t a_start = (offset / rawlog::kBlockAlign) * rawlog::kBlockAlign;
     uint64_t a_end   = ((offset + to_read + rawlog::kBlockAlign - 1) / rawlog::kBlockAlign) * rawlog::kBlockAlign;
     rawlog::AlignedBuffer tmp(a_end - a_start, rawlog::kBlockAlign);
@@ -686,7 +824,7 @@ rawstd::Task<size_t> Backend::pwrite(
     }
 
     if (sync) {
-        if (!_handle->store->flush()) RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        co_await _flush_async();
     }
     co_return size;
 }
@@ -709,7 +847,7 @@ rawstd::Task<size_t> Backend::pwritev(
         done += n;
     }
     if (sync) {
-        if (!_handle->store->flush()) RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        co_await _flush_async();
     }
     co_return done;
 }
@@ -747,7 +885,7 @@ rawstd::Task<size_t> Backend::write_zeroes(
     if ((offset % au_size) == 0 && (size % au_size) == 0) {
         // Our logstore guarantees discarded AUs read back as zero!
         co_await discard(size, offset, epoch);
-        if (sync && !_handle->store->flush()) RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        if (sync) co_await _flush_async();
         co_return size;
     }
 
@@ -764,9 +902,7 @@ rawstd::Task<size_t> Backend::resync_write_zeroes(
 
 rawstd::Task<void> Backend::flush(uint64_t) {
     if (!_bound) RAWSTD_THROW_SYSTEM_ERROR(EBADF);
-    if (!_handle->store->flush()) {
-        RAWSTD_THROW_SYSTEM_ERROR(EIO);
-    }
+    co_await _flush_async();
     co_return;
 }
 

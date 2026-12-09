@@ -18,6 +18,10 @@
 #include <string>
 #include <vector>
 
+namespace rawlog {
+class RawioQueueAdapter;
+}
+
 namespace rawstor {
 namespace raw {
 
@@ -26,6 +30,7 @@ struct StoreHandle;
 class Backend final : public rawstor::Backend {
 private:
     std::shared_ptr<StoreHandle> _handle;
+    std::unique_ptr<rawlog::RawioQueueAdapter> _io_adapter;
     uint32_t _bound_obj_id = 0;
     uint64_t _bound_snap_gen = 0xFFFFFFFFFFFFFFFFULL;
     uint64_t _bound_size = 0;
@@ -33,6 +38,11 @@ private:
     bool _readonly = false;
 
     rawstd::Task<void> _connect() override;
+    rawstd::Task<void> _flush_async();
+    rawstd::Task<void> _read_async(
+        uint32_t obj_id, uint32_t lba_au, void* aligned_buf, uint32_t len_aus,
+        uint64_t snap_gen
+    );
 
     void _write_meta(
         const RawstdUUID& id, uint64_t offset,
