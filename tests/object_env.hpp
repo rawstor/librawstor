@@ -35,12 +35,11 @@ void enter_topology(
 // the same way tests/test_mirror.cpp's tests::Server exercises the OST
 // wire protocol for plain Chunks. The OST's one backend is a fresh
 // TmpDir's file:// -- the only backend guaranteed available in a build/
-// test environment, which means every chunk's Backend::create_version()/
-// remove() with a non-nil version_id always answers -ENOTSUP (docs/mds.md:
-// "file:// backend has no CoW"). That is exactly the negative path this
-// environment exists to exercise end to end (the reservation/rollback
-// bookkeeping around a failed CoW); the real CoW positive path needs a
-// live zfs pool, out of reach in a portable test.
+// test environment. file:// has no native CoW: its Backend::create_version()
+// makes a full-copy ("fake") snapshot (docs/mds.md, src/file_backend.cpp), so
+// this environment exercises end to end the version create/remove flows over
+// that copy-based path. Native CoW (zfs snapshots, lvm snapshot LVs) needs a
+// live zfs pool or LVM volume group, out of reach in a portable test.
 class ObjectEnv {
 private:
     TmpDir _ost_dir;
