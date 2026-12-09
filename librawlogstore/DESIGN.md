@@ -140,7 +140,7 @@ Formulas per OST disk (`seg_aus = 1024`, i.e. 4 MiB segments at 4K AU and 64 MiB
 | **`staging_[2]` + hash tables** | fixed `2 * (4 MiB + 48 KiB)` | 8.1 MiB | 8.1 MiB | 8.1 MiB | 128 MiB *(at 1024 slots)* |
 | **`AdaptiveMap` (seq / large extents)** | ~70-200 KiB / GiB | **~70-200 MiB** | **~0.3-0.8 GiB** | **~1.1-3.2 GiB** | **~70-200 MiB** |
 | **`AdaptiveMap` (worst-case 100% rand 4K, no snaps)** | `1 KiB / 1 MiB` (`uint32_t[256]`) | **1.00 GiB** | **4.00 GiB** | **16.0 GiB** | **1.00 GiB** |
-| **`AdaptiveMap` (worst-case + snaps, `uint16_t birth_gen`)** | `1.5 KiB / 1 MiB` | **1.50 GiB** | **6.00 GiB** | **24.0 GiB** | **1.50 GiB** |
+| **`AdaptiveMap` (worst-case + live snaps, `delta_gen` 8-bit)** | `1.25 KiB / 1 MiB` *(collapses to `1.00` when snaps deleted)* | **1.25 GiB** | **5.00 GiB** | **20.0 GiB** | **1.25 GiB** |
 | **Total RAM (typical / worst-case no snaps)** | — | **0.2-1.05 GiB** | **0.6-4.15 GiB** | **2.0-16.6 GiB** | **0.3-1.17 GiB** |
 
 **Snapshot delta (`HistoryPool` + `deadlists`):** grows **only** proportionally to overwritten blocks retained by live snapshots (~20-28 B/AU via the flat slab `HistoryPool`, ~5-7 MiB RAM per 1 GiB of overwritten delta).
@@ -169,7 +169,7 @@ After >600k writes, the dynamic meta-log stays bounded at **2 `META` segments (8
 
 - **Done — Dynamic META segments:** Replaced fixed meta-log ring with dynamic `META` segments from the unified pool (`LINK_NEXT_SEG`, 2 reserved `FREE` segments) + incremental compaction of 1 oldest segment + `CompactDenseRegion` (1552 B per 256 AUs) + streaming 1-segment replay on mount.
 - **Open — 32-bit PBA limit:** `uint32_t pba` caps a single device at 16 TiB with 4 KiB AU (30-60 TiB QLC drives will need a 40-bit PBA or `au_size >= 8-16 KiB`).
-- **Done — Compact snapshot history:** Moved `history` to flat slab `HistoryPool` (zero per-entry `malloc`, `snap_delete` ~1.0 ms) and shrank `birth_gen` to `uint16_t` (394 KiB map RAM for 256 MiB random 4K -> 1.5 GiB/TiB).
+- **Done — Compact snapshot history & dense-leaf RAM:** Moved `history` to flat slab `HistoryPool` (zero per-entry `malloc`, `snap_delete` ~1.0 ms), compressed `DenseLeaf` generations to `base_gen + uint8_t delta_gen[256]` (1.25 GiB/TiB with live snapshots, collapsing to 1.00 GiB/TiB via `collapse_birth_gen()` once the last snapshot is deleted), and added dense-to-extent demotion on full-region overwrites (`kDenseThreshold = 64`).
 - **Open — Threaded-mode fragmentation:** Large sequential overwrites in Threaded mode can fragment across free holes; an optional idle defragmenter can be added later if needed.
 - **Done — Discard / TRIM:** Implemented `Store::discard()` (`MetaOp::DISCARD`) preserving blocks needed by active snapshots and auto-demoting empty dense regions back to extent mode.
 - **Open — Read-path checksum verification:** `XXH3` data hashes are currently verified during crash recovery (`Store::open`), not on regular live `read()` calls (for bitrot / EC Stage 4).
