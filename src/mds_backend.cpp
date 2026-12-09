@@ -811,6 +811,7 @@ rawstd::Task<void> Backend::resize(
         for (const auto& member : after.chunks[i]) {
             auto slot = co_await Slot::create(_queue, slot_location(member));
             std::exception_ptr error;
+            bool existed = false;
             try {
                 const auto role = member.slot_index == after.policy.width &&
                                           after.policy.width % 2 == 0
@@ -821,11 +822,25 @@ rawstd::Task<void> Backend::resize(
                     owner
                 );
             } catch (const std::system_error& e) {
-                if (e.code().value() != EEXIST) {
+                if (e.code().value() == EEXIST) {
+                    existed = true;
+                } else {
                     error = std::current_exception();
                 }
             } catch (...) {
                 error = std::current_exception();
+            }
+            // A copy an earlier attempt made carries the owner that attempt
+            // had, which a transfer since then has changed in the MDS: it
+            // takes the owner the MDS has now, like the copies made here.
+            if (existed) {
+                try {
+                    co_await slot->set_owner(
+                        after.id, i * after.chunk_size, owner
+                    );
+                } catch (...) {
+                    error = std::current_exception();
+                }
             }
             co_await slot->close();
             if (error) {
