@@ -164,12 +164,20 @@ RawstdUUID new_idempotency_key() {
 // retries on a genuinely transient rejection we don't recognize than to
 // silently give up on one that would have gone away on its own (e.g.
 // EBUSY, EIO).
+} // namespace
+
+namespace rawstor {
+
 bool is_permanent_backend_error(int error) {
     return error == ENOENT || error == EEXIST || error == EINVAL ||
            error == ENOTSUP || error == EOPNOTSUPP || error == ENOSYS ||
            error == ECANCELED || error == ESTALE || error == EILSEQ ||
            error == EPERM || error == EACCES || error == ENOSPC;
 }
+
+} // namespace rawstor
+
+namespace {
 
 // Binds `backend` to `id`/`offset`'s live version, or one previously
 // created version of it if `version_id` isn't nil (Backend::
@@ -201,7 +209,10 @@ rawstd::Task<void> set_object_or_version(
 // exists to ride out) must not cut the budget short, so the retry just
 // goes ahead immediately. A cancelled wait is a cancelled retry, not a
 // failed timer.
-rawstd::Task<void> wait_backoff(rawio::Queue& queue, unsigned int attempt) {
+rawstd::Task<void> wait_backoff(
+    rawio::Queue& queue, unsigned int attempt,
+    std::vector<rawio::Event*>* pending = nullptr
+) {
     unsigned int delay_ms = backoff_delay_ms(
         attempt, rawstor_opts_io_retry_backoff_base(),
         rawstor_opts_io_retry_backoff_max(),
@@ -210,8 +221,24 @@ rawstd::Task<void> wait_backoff(rawio::Queue& queue, unsigned int attempt) {
     if (delay_ms == 0) {
         co_return;
     }
+    // `pending` lists the timer while it runs, for whoever must be able to
+    // cut the wait short (Slot::abandon_retries()).
+    struct Pending {
+        std::vector<rawio::Event*>* events;
+        rawio::Event* event = nullptr;
+        ~Pending() {
+            if (events != nullptr && event != nullptr) {
+                std::erase(*events, event);
+            }
+        }
+    } guard{pending};
     try {
-        co_await queue.timeout(delay_ms * 1000u);
+        auto timer = queue.timeout(delay_ms * 1000u);
+        if (pending != nullptr) {
+            guard.event = timer.event();
+            pending->push_back(guard.event);
+        }
+        co_await timer;
     } catch (const std::system_error& e) {
         if (e.code().value() == ECANCELED) {
             throw;
@@ -861,6 +888,8 @@ rawstd::Task<T> Slot::_with_retry(
     // own write-throttling (see blk_backend.hpp's _throttle_acquire()),
     // so reconnecting would only cost a round trip for no benefit.
     unsigned int attempt = 0;
+    // The failure the retry under way follows: reported if it is abandoned.
+    std::exception_ptr last;
 
     for (;;) {
         std::shared_ptr<Backend> be = _get_backend();
@@ -951,7 +980,15 @@ rawstd::Task<T> Slot::_with_retry(
             }
 
             ++attempt;
-            if (attempt >= rawstor_opts_io_attempts()) {
+            if (_abandon_retries) {
+                rawstd_warning(
+                    "IO %s: error on %s: %s; attempt %u; retries abandoned; "
+                    "failing...\n",
+                    func_name, be->str().c_str(), std::strerror(error), attempt
+                );
+                give_up = true;
+                eptr = std::current_exception();
+            } else if (attempt >= rawstor_opts_io_attempts()) {
                 rawstd_error(
                     "IO %s: error on %s: %s; attempt %u of %u; "
                     "failing...\n",
@@ -972,6 +1009,7 @@ rawstd::Task<T> Slot::_with_retry(
                 give_up = true;
                 eptr = std::current_exception();
             } else {
+                last = std::current_exception();
                 rawstd_warning(
                     "IO %s: error on %s: %s; attempt: %u of %u; "
                     "retrying...\n",
@@ -1026,8 +1064,38 @@ rawstd::Task<T> Slot::_with_retry(
                 }
             }
 
-            co_await wait_backoff(_queue, attempt);
+            bool abandoned = _abandon_retries;
+            if (!abandoned) {
+                try {
+                    co_await wait_backoff(_queue, attempt, &_backoffs);
+                } catch (const std::system_error& e) {
+                    if (e.code().value() != ECANCELED || !_abandon_retries) {
+                        throw;
+                    }
+                    abandoned = true;
+                }
+            }
+            if (abandoned || _abandon_retries) {
+                rawstd_warning(
+                    "IO %s: error on %s: %s; attempt %u; retries abandoned; "
+                    "failing...\n",
+                    func_name, be->str().c_str(), std::strerror(error), attempt
+                );
+                std::rethrow_exception(last);
+            }
         }
+    }
+}
+
+void Slot::abandon_retries(bool abandon) noexcept {
+    _abandon_retries = abandon;
+    if (!abandon) {
+        return;
+    }
+    // Fire and forget: each wait ends with ECANCELED, which _with_retry()
+    // takes for the abandonment.
+    for (rawio::Event* event : _backoffs) {
+        (void)_queue.cancel(event);
     }
 }
 

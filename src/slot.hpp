@@ -27,6 +27,11 @@
 
 namespace rawstor {
 
+// An error retrying can never turn into success: the member answered and
+// refused the request itself (no space, no rights, a malformed request, a
+// missing object, ...), as opposed to being out of reach.
+bool is_permanent_backend_error(int error);
+
 class Slot final {
 private:
     rawio::Queue& _queue;
@@ -124,6 +129,11 @@ private:
     // How many times _reconnect() has replaced _backend.
     uint64_t _reconnects;
 
+    // Set by abandon_retries(): _with_retry() stops at the next failure,
+    // and the backoff waits under way (`_backoffs`) are cancelled.
+    bool _abandon_retries = false;
+    std::vector<rawio::Event*> _backoffs;
+
     // Every data-path/metadata method's terminal path -- success or final
     // failure -- runs through here exactly once; records the cross-retry
     // call-to-completion latency. Per-attempt telemetry, including the
@@ -214,6 +224,12 @@ public:
     // that trusts the copy only as far as the session it read the copy's
     // state through checks that state again once this has changed.
     uint64_t reconnects() const noexcept { return _reconnects; }
+
+    // While set, an operation that fails is not retried: it fails at once
+    // with its own error, and one waiting out its backoff stops waiting.
+    // A closing Chunk sets it so its background work on a dead member does
+    // not hold close() for a whole retry budget (docs/mirroring.md, F3).
+    void abandon_retries(bool abandon) noexcept;
 
     // The session this Slot serves (nil before open()): a Slot that
     // replaces this one opens under the same id, so the copy takes it

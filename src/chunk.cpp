@@ -1176,10 +1176,34 @@ void Chunk::_abort_background() noexcept {
 }
 
 rawstd::Task<void> Chunk::_stop_background() {
+    // A resync this Chunk is committing is waited for, retries included
+    // (_abort_background()). Any other background work is abandoned, so
+    // its operations are not retried either: on dead members each would
+    // otherwise hold close() for a whole retry budget (docs/mirroring.md,
+    // F3).
+    bool committing = false;
+    if (_control) {
+        std::lock_guard<std::mutex> lock(_control->mutex());
+        MirrorResync* r = _control->resync_locked();
+        committing = r != nullptr && r->owned_by(this) && r->committing();
+    }
     _abort_background();
 
+    if (!committing) {
+        for (Member& member : _members) {
+            if (member.slot) {
+                member.slot->abandon_retries(true);
+            }
+        }
+    }
     while (_background > 0) {
         co_await _background_barrier.at_least(_background_barrier.value() + 1);
+    }
+    // What close() still does on the members is retried as usual.
+    for (Member& member : _members) {
+        if (member.slot) {
+            member.slot->abandon_retries(false);
+        }
     }
 }
 
@@ -2617,6 +2641,9 @@ struct Chunk::FanOutWriteState {
     size_t result = static_cast<size_t>(-1);
     bool any_success = false;
     std::vector<size_t> failed;
+    // The members in `failed` that answered and refused the request
+    // itself, rather than being out of reach.
+    std::vector<size_t> refused;
     bool has_syncing = false;
     bool syncing_ok = false;
     // A member refused the write for an epoch below its own that no
@@ -2639,6 +2666,9 @@ rawstd::Task<void> Chunk::_fan_out_write_one(
         } catch (const std::system_error& e) {
             if (e.code().value() != ESTALE) {
                 st->failed.push_back(idx);
+                if (is_permanent_backend_error(e.code().value())) {
+                    st->refused.push_back(idx);
+                }
                 co_return;
             }
         }
@@ -2830,6 +2860,29 @@ rawstd::Task<size_t> Chunk::_fan_out_write_once(
     }
 
     if (!st->any_success) {
+        // Every in-sync member failed it. Nothing was acknowledged, and
+        // the members that were out of reach, each after its whole retry
+        // budget (docs/mirroring.md, F3), leave the set like any failed
+        // member: below the write quorum the chunk freezes without
+        // contacting them again, so further writes and flushes, close()'s
+        // included, fail at once instead of spending another budget each.
+        // A member that answered and refused the request itself (no
+        // space, no rights, ...) is alive and stays: the refusal may not
+        // last. A single copy has no set to leave: its next write tries
+        // it again.
+        std::vector<size_t> unreachable;
+        for (size_t idx : st->failed) {
+            if (std::find(st->refused.begin(), st->refused.end(), idx) ==
+                st->refused.end()) {
+                unreachable.push_back(idx);
+            }
+        }
+        if (_members.size() > 1 && !unreachable.empty()) {
+            try {
+                co_await _degrade(std::move(unreachable));
+            } catch (const std::system_error&) {
+            }
+        }
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
 

@@ -3,6 +3,7 @@
 #include "rawio_sync.hpp"
 #include "server.hpp"
 #include "session.hpp"
+#include "slot.hpp"
 #include "tmp_dir.hpp"
 
 #include <rawio/awaitable.hpp>
@@ -12,6 +13,7 @@
 #include <rawstd/gpp.hpp>
 #include <rawstd/hash.h>
 #include <rawstd/logging.h>
+#include <rawstd/socket.h>
 #include <rawstd/uri.hpp>
 
 #include <rawstor/object.h>
@@ -21,10 +23,21 @@
 #include <gtest/gtest.h>
 
 #include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <system_error>
+#include <thread>
+#include <vector>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 namespace {
 
@@ -753,6 +766,256 @@ TEST(OstIOTest, write_access_denied_is_not_retried) {
 // only delays the failure.
 TEST(OstIOTest, write_no_space_is_not_retried) {
     expect_write_refused_without_retry(ENOSPC);
+}
+
+// A Slot told to abandon its retries fails an operation on its first
+// failure: the retry on a replacement session that would have succeeded is
+// not made. Once told to retry again, the next operation replaces the
+// session as usual.
+TEST(OstIOTest, abandoned_retries_fail_at_once) {
+    rawstor::tests::Server server(8753, 256);
+    auto queue = rawio::Queue::create(16);
+    auto run = [&queue]<typename T>(rawstd::Task<T> t) -> T {
+        while (!t.done()) {
+            queue->wait_timeout(rawstor_opts_tcp_user_timeout());
+        }
+        return t.get();
+    };
+    RawstdUUID id{};
+    ASSERT_EQ(
+        rawstd_uuid_from_string(&id, "00000000-0000-7000-8000-000000000000"), 0
+    );
+
+    {
+        rawstor::tests::Session s(server);
+        s.cmd_meta(RAWSTOR_MAGIC, 0, -EIO, clean_meta_1mb);
+    }
+    {
+        rawstor::tests::Session s(server);
+        s.cmd_meta(RAWSTOR_MAGIC, 0, 0, clean_meta_1mb);
+    }
+
+    std::unique_ptr<rawstor::Slot> slot =
+        run(rawstor::Slot::create(*queue, rawstd::URI("ost://127.0.0.1:8753")));
+
+    slot->abandon_retries(true);
+    try {
+        run(slot->meta(id, 0));
+        ADD_FAILURE() << "meta() succeeded";
+    } catch (const std::system_error& e) {
+        EXPECT_EQ(e.code().value(), EIO);
+    }
+
+    slot->abandon_retries(false);
+    std::vector<RawstorObjectMeta> metas = run(slot->meta(id, 0));
+    ASSERT_EQ(metas.size(), 1u);
+    EXPECT_EQ(metas.front().spec.size, clean_meta_1mb.size);
+
+    run(slot->close());
+}
+
+// Abandoning the retries of an operation that waits out its backoff ends
+// the wait: the operation fails at once with the error it was retrying.
+TEST(OstIOTest, abandoned_retries_end_the_backoff_wait) {
+    RawstorOpts opts{};
+    opts.io_attempts = 10;
+    opts.io_retry_backoff_base = 10000;
+    rawstor_opts_initialize(&opts);
+    struct Restore {
+        ~Restore() { rawstor_opts_initialize(nullptr); }
+    } restore;
+
+    rawstor::tests::Server server(8753, 256);
+    auto queue = rawio::Queue::create(16);
+    RawstdUUID id{};
+    ASSERT_EQ(
+        rawstd_uuid_from_string(&id, "00000000-0000-7000-8000-000000000000"), 0
+    );
+
+    {
+        rawstor::tests::Session s(server);
+        s.cmd_meta(RAWSTOR_MAGIC, 0, -EIO, clean_meta_1mb);
+    }
+    // The reconnect succeeds; the retry then waits out its backoff.
+    {
+        rawstor::tests::Session s(server);
+    }
+
+    rawstd::Task<std::unique_ptr<rawstor::Slot>> create =
+        rawstor::Slot::create(*queue, rawstd::URI("ost://127.0.0.1:8753"));
+    while (!create.done()) {
+        queue->wait_timeout(rawstor_opts_tcp_user_timeout());
+    }
+    std::unique_ptr<rawstor::Slot> slot = create.get();
+
+    rawstd::Task<std::vector<RawstorObjectMeta>> meta = slot->meta(id, 0);
+    bool parked = false;
+    for (int i = 0; i < 100 && !parked && !meta.done(); ++i) {
+        try {
+            queue->wait_timeout(100);
+        } catch (const std::system_error& e) {
+            parked = e.code().value() == ETIME;
+        }
+    }
+    ASSERT_TRUE(parked);
+    ASSERT_FALSE(meta.done());
+
+    slot->abandon_retries(true);
+    auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!meta.done() && std::chrono::steady_clock::now() < until) {
+        try {
+            queue->wait_timeout(100);
+        } catch (const std::system_error&) {
+        }
+    }
+    ASSERT_TRUE(meta.done());
+    try {
+        meta.get();
+        ADD_FAILURE() << "meta() succeeded";
+    } catch (const std::system_error& e) {
+        EXPECT_EQ(e.code().value(), EIO);
+    }
+
+    rawstd::Task<void> close = slot->close();
+    while (!close.done()) {
+        queue->wait_timeout(rawstor_opts_tcp_user_timeout());
+    }
+    close.get();
+}
+
+// Retries abandoned while the session is being replaced do not start the
+// backoff wait once the replacement is there: the operation fails at once.
+TEST(OstIOTest, abandoned_during_reconnect_skips_the_backoff_wait) {
+    RawstorOpts opts{};
+    opts.io_attempts = 10;
+    opts.io_retry_backoff_base = 10000;
+    rawstor_opts_initialize(&opts);
+    struct Restore {
+        ~Restore() { rawstor_opts_initialize(nullptr); }
+    } restore;
+
+    int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(listen_fd, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t addr_len = sizeof(addr);
+    ASSERT_EQ(bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), addr_len), 0);
+    ASSERT_EQ(
+        getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &addr_len), 0
+    );
+    ASSERT_EQ(listen(listen_fd, 4), 0);
+
+    auto handshake = [](int fd) {
+        RawstorFrameHandshake request;
+        if (recv(fd, &request, sizeof(request), MSG_WAITALL) !=
+            static_cast<ssize_t>(sizeof(request))) {
+            return;
+        }
+        struct {
+            RawstorFrameResponse response;
+            RawstorFrameHandshakePayload payload;
+        } reply = {};
+        reply.response.head.magic = RAWSTOR_MAGIC;
+        reply.response.head.cmd = RAWSTOR_CMD_HANDSHAKE;
+        reply.response.head.cid = request.head.cid;
+        reply.response.body.res = sizeof(reply.payload);
+        ssize_t ignored = send(fd, &reply, sizeof(reply), RAWSTD_MSG_NOSIGNAL);
+        (void)ignored;
+    };
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool handshake_requested = false;
+    bool release_handshake = false;
+    std::thread peer([&]() {
+        // The first session: handshake, then dropped on the request.
+        int fd = accept(listen_fd, nullptr, nullptr);
+        if (fd >= 0) {
+            rawstd_socket_set_nosigpipe(fd);
+            handshake(fd);
+            RawstorFrameBasic request;
+            ssize_t ignored = recv(fd, &request, sizeof(request), MSG_WAITALL);
+            (void)ignored;
+            ::close(fd);
+        }
+        // The replacement: its handshake is held back.
+        int second = accept(listen_fd, nullptr, nullptr);
+        if (second >= 0) {
+            rawstd_socket_set_nosigpipe(second);
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                handshake_requested = true;
+            }
+            cv.notify_all();
+            std::unique_lock<std::mutex> lock(mutex);
+            cv.wait_for(lock, std::chrono::seconds(5), [&]() {
+                return release_handshake;
+            });
+            lock.unlock();
+            handshake(second);
+            ::close(second);
+        }
+    });
+
+    auto queue = rawio::Queue::create(16);
+    RawstdUUID id{};
+    ASSERT_EQ(
+        rawstd_uuid_from_string(&id, "00000000-0000-7000-8000-000000000000"), 0
+    );
+    rawstd::Task<std::unique_ptr<rawstor::Slot>> create = rawstor::Slot::create(
+        *queue,
+        rawstd::URI("ost://127.0.0.1:" + std::to_string(ntohs(addr.sin_port)))
+    );
+    while (!create.done()) {
+        queue->wait_timeout(rawstor_opts_tcp_user_timeout());
+    }
+    std::unique_ptr<rawstor::Slot> slot = create.get();
+
+    rawstd::Task<std::vector<RawstorObjectMeta>> meta = slot->meta(id, 0);
+    // The replacement is connected and waits for its handshake.
+    auto wait_until =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    for (;;) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (handshake_requested) {
+                break;
+            }
+        }
+        ASSERT_LT(std::chrono::steady_clock::now(), wait_until);
+        try {
+            queue->wait_timeout(20);
+        } catch (const std::system_error&) {
+        }
+    }
+    ASSERT_FALSE(meta.done());
+
+    slot->abandon_retries(true);
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        release_handshake = true;
+    }
+    cv.notify_all();
+
+    auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!meta.done() && std::chrono::steady_clock::now() < until) {
+        try {
+            queue->wait_timeout(100);
+        } catch (const std::system_error&) {
+        }
+    }
+    peer.join();
+    ::close(listen_fd);
+    ASSERT_TRUE(meta.done());
+    EXPECT_THROW(meta.get(), std::system_error);
+
+    slot->abandon_retries(false);
+    rawstd::Task<void> close = slot->close();
+    while (!close.done()) {
+        queue->wait_timeout(rawstor_opts_tcp_user_timeout());
+    }
+    close.get();
 }
 
 TEST(OstIOTest, write_busy_retries_without_reconnect) {
