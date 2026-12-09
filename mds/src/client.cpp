@@ -75,6 +75,11 @@ std::string ost_location(const Topology& topology, const RawstdUUID& ost_id) {
     return std::string(); // no longer in the topology -- unreachable
 }
 
+void append(std::vector<unsigned char>& data, const void* bytes, size_t size) {
+    const unsigned char* begin = static_cast<const unsigned char*>(bytes);
+    data.insert(data.end(), begin, begin + size);
+}
+
 // Appends one chunk's RawstorFrameObjChunkEntry and its
 // RawstorFrameObjChunkSlot records, each followed by its location, to `data`.
 void encode_chunk(
@@ -88,9 +93,7 @@ void encode_chunk(
         .phase = static_cast<uint8_t>(membership.phase),
         .width = static_cast<uint8_t>(slots.size()),
     };
-    size_t off = data.size();
-    data.resize(off + sizeof(entry));
-    memcpy(data.data() + off, &entry, sizeof(entry));
+    append(data, &entry, sizeof(entry));
 
     for (size_t i = 0; i < slots.size(); ++i) {
         const PlacementSlot& slot = slots[i];
@@ -111,13 +114,8 @@ void encode_chunk(
                               (m.prev_voter ? RAWSTOR_OBJ_SLOT_PREV_VOTER : 0);
         }
 
-        off = data.size();
-        data.resize(off + sizeof(wire_slot) + location.size());
-        memcpy(data.data() + off, &wire_slot, sizeof(wire_slot));
-        memcpy(
-            data.data() + off + sizeof(wire_slot), location.data(),
-            location.size()
-        );
+        append(data, &wire_slot, sizeof(wire_slot));
+        append(data, location.data(), location.size());
     }
 }
 
