@@ -3,6 +3,7 @@
 #include <rawlogstore/rawio_adapter.hpp>
 #include <rawlogstore/store.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <cstring>
@@ -1273,7 +1274,7 @@ void test_staged_seq_not_stolen_across_buffers() {
     std::cout << "[PASS] test_staged_seq_not_stolen_across_buffers\n";
 }
 
-void test_compaction_preserves_durable_overwritten_in_ram() {
+void test_async_compaction_drains_dirty_staging() {
     MemBlockDevice dev(8ULL << 20);
     StoreFormatConfig cfg;
     cfg.au_size = 4096;
@@ -1293,6 +1294,8 @@ void test_compaction_preserves_durable_overwritten_in_ram() {
     // is nearly full, so the next async flush rolls onto a 3rd meta segment and
     // triggers should_auto_compact() == true right after fsync!
     uint64_t compactions_before = store->stats().meta_compactions;
+    bool injected_any = false;
+    bool followup_done = false;
     for (int i = 0; i < 140; ++i) {
         auto blk = make_pattern(4096, 1, 500 + i);
         assert(store->write(1, 1 + (i % 15), blk.data(), 1));
@@ -1306,6 +1309,10 @@ void test_compaction_preserves_durable_overwritten_in_ram() {
                 if (store->stats().meta_segments >= 3) {
                     assert(store->write(1, 0, v2.data(), 1));
                     injected = true;
+                    store->flush_async(&aq, [&](bool ok) {
+                        assert(ok);
+                        followup_done = true;
+                    });
                 }
             };
         }
@@ -1317,25 +1324,25 @@ void test_compaction_preserves_durable_overwritten_in_ram() {
         aq.submit_and_poll(1);
         assert(done);
         if (injected) {
-            // Compaction MUST have been skipped (not dropped v1!) because v2 is
-            // unflushed in RAM!
-            assert(store->stats().meta_compactions == compactions_before);
-            assert(store->stats().meta_segments >= 3);
+            assert(followup_done);
+            injected_any = true;
+            // Urgent async compaction must quiesce and flush v2 before
+            // filtering the old segment rather than skipping compaction
+            // indefinitely.
+            assert(store->stats().meta_compactions > compactions_before);
             break;
         }
     }
-    assert(store->stats().meta_segments >= 3);
+    assert(injected_any);
 
-    // Simulate power loss BEFORE v2 is flushed: LBA 0 MUST still recover v1!
     store.reset();
     auto reopened = Store::open(&dev);
     assert(reopened != nullptr);
     std::vector<uint8_t> got(4096);
     assert(reopened->read(1, 0, got.data(), 1));
-    assert(got == v1);
+    assert(got == v2);
 
-    std::cout
-        << "[PASS] test_compaction_preserves_durable_overwritten_in_ram\n";
+    std::cout << "[PASS] test_async_compaction_drains_dirty_staging\n";
 }
 
 void test_same_worker_sync_flush_and_multi_adapter_no_deadlock() {
@@ -1780,9 +1787,23 @@ void test_sub_au_drain_race_and_error_retry_and_quarantine() {
     assert(store->write_bytes(1, 0, s0.data(), 4096));
     assert(store->write_bytes(1, 256ULL * kAuSize, s256.data(), 4096));
 
-    // Must trigger quarantine flush inside write() during flush_sub_au_cache()
-    // and complete without deadlocking!
+    // An outstanding async read on the same event loop must turn the low-space
+    // retry into a transient failure, not a busy loop that blocks its callback.
+    DeferredMemAsyncQueue read_queue(&dev);
+    AlignedBuffer async_buf(kAuSize, kBlockAlign);
+    bool async_read_done = false;
+    store->read_async(&read_queue, 2, 8, async_buf.ptr, 1, [&](bool ok) {
+        assert(ok);
+        async_read_done = true;
+    });
     uint64_t qf_before = store->stats().quarantine_flushes;
+    assert(!store->flush());
+    assert(!async_read_done);
+    read_queue.submit_and_poll(1);
+    assert(async_read_done);
+
+    // With the reader completed, retry must reclaim quarantine and drain both
+    // same-stripe overlays without deadlocking.
     assert(store->flush());
     assert(store->stats().quarantine_flushes > qf_before);
     assert(store->read_bytes(1, 0, got_slice.data(), 4096) && got_slice == s0);
@@ -1793,6 +1814,273 @@ void test_sub_au_drain_race_and_error_retry_and_quarantine() {
 
     std::cout
         << "[PASS] test_sub_au_drain_race_and_error_retry_and_quarantine\n";
+}
+
+void test_non_durable_meta_gap_recovers() {
+    class CrashWaveDevice final : public BlockDevice {
+    public:
+        explicit CrashWaveDevice(uint64_t bytes) :
+            durable_(bytes, 0),
+            visible_(durable_) {}
+
+        uint64_t size() const override { return durable_.size(); }
+        bool pread_exact(uint64_t off, void* buf, size_t len) override {
+            if (off + len > visible_.size())
+                return false;
+            std::memcpy(buf, visible_.data() + off, len);
+            return true;
+        }
+        bool pwrite_exact(uint64_t off, const void* buf, size_t len) override {
+            if (off + len > visible_.size())
+                return false;
+            std::memcpy(visible_.data() + off, buf, len);
+            const auto* bytes = static_cast<const uint8_t*>(buf);
+            pending_.push_back({off, std::vector<uint8_t>(bytes, bytes + len)});
+            return true;
+        }
+        bool submit_batch(const std::vector<IoRequest>& reqs) override {
+            for (const auto& req : reqs) {
+                bool ok = req.op == IoRequest::Op::READ
+                              ? pread_exact(req.offset, req.buf, req.length)
+                              : pwrite_exact(req.offset, req.buf, req.length);
+                if (!ok)
+                    return false;
+            }
+            return true;
+        }
+        bool flush() override {
+            if (fail_flush)
+                return false;
+            for (const auto& pw : pending_) {
+                std::memcpy(
+                    durable_.data() + pw.offset, pw.data.data(), pw.data.size()
+                );
+            }
+            pending_.clear();
+            visible_ = durable_;
+            return true;
+        }
+        void crash_with_only_last_pending() {
+            assert(!pending_.empty());
+            const auto& pw = pending_.back();
+            std::memcpy(
+                durable_.data() + pw.offset, pw.data.data(), pw.data.size()
+            );
+            pending_.clear();
+            visible_ = durable_;
+            fail_flush = false;
+        }
+
+        bool fail_flush = false;
+
+    private:
+        struct PendingWrite {
+            uint64_t offset;
+            std::vector<uint8_t> data;
+        };
+        std::vector<uint8_t> durable_;
+        std::vector<uint8_t> visible_;
+        std::vector<PendingWrite> pending_;
+    };
+
+    StoreFormatConfig cfg;
+    cfg.au_size = 4096;
+    cfg.seg_aus = 128;
+    cfg.total_bytes = 16ULL << 20;
+    CrashWaveDevice dev(cfg.total_bytes);
+    auto store = Store::format(&dev, cfg);
+    assert(store != nullptr);
+    assert(store->create_object(1, 64));
+
+    auto old_data = make_pattern(4096, 1, 7101);
+    auto new_data = make_pattern(4096, 1, 7102);
+    const std::string old_meta = "old-catalog";
+    const std::string new_meta = "new-catalog";
+    assert(store->write(1, 0, old_data.data(), 1));
+    assert(store->set_object_meta(1, old_meta.data(), old_meta.size()));
+    assert(store->flush());
+
+    assert(store->write(1, 0, new_data.data(), 1));
+    assert(store->set_object_meta(1, new_meta.data(), new_meta.size()));
+    dev.fail_flush = true;
+    assert(!store->flush());
+
+    // Keep only the later OBJ_META from the failed flush wave. Its preceding
+    // normal batch is absent, just as after a reordered power-loss writeback.
+    dev.crash_with_only_last_pending();
+    store.reset();
+    OpenStatus status = OpenStatus::Ok;
+    auto reopened = Store::open(&dev, &status);
+    assert(reopened != nullptr && status == OpenStatus::Ok);
+
+    std::vector<uint8_t> got(4096);
+    assert(reopened->read(1, 0, got.data(), 1) && got == old_data);
+    std::vector<uint8_t> got_meta;
+    assert(reopened->get_object_meta(1, got_meta));
+    assert(std::string(got_meta.begin(), got_meta.end()) == old_meta);
+    std::cout << "[PASS] test_non_durable_meta_gap_recovers\n";
+}
+
+void test_replay_delete_drops_prepared_extents() {
+    MemBlockDevice dev(16ULL << 20);
+    StoreFormatConfig cfg;
+    cfg.au_size = 4096;
+    cfg.seg_aus = 128;
+    cfg.total_bytes = 16ULL << 20;
+    auto store = Store::format(&dev, cfg);
+    assert(store != nullptr);
+    assert(store->create_object(77, 8));
+    assert(store->flush());
+
+    auto data = make_pattern(4096, 1, 7201);
+    assert(store->prepare(9001, 77, 0, data.data(), 1));
+    assert(store->delete_object(77));
+    assert(store->commit(9001));
+    assert(store->flush());
+    store.reset();
+
+    auto reopened = Store::open(&dev);
+    assert(reopened != nullptr);
+    const auto ids = reopened->list_objects();
+    assert(std::find(ids.begin(), ids.end(), 77) == ids.end());
+    assert(reopened->list_pending_txs().empty());
+    std::cout << "[PASS] test_replay_delete_drops_prepared_extents\n";
+}
+
+void test_oversized_device_rejected() {
+    class OversizedDevice final : public BlockDevice {
+    public:
+        uint64_t size() const override { return 17ULL << 40; }
+        bool pread_exact(uint64_t, void*, size_t) override { return false; }
+        bool pwrite_exact(uint64_t, const void*, size_t) override {
+            return false;
+        }
+        bool submit_batch(const std::vector<IoRequest>&) override {
+            return false;
+        }
+        bool flush() override { return false; }
+    } dev;
+
+    StoreFormatConfig cfg;
+    cfg.au_size = 4096;
+    cfg.seg_aus = 1024;
+    cfg.total_bytes = dev.size();
+    assert(Store::format(&dev, cfg) == nullptr);
+    std::cout << "[PASS] test_oversized_device_rejected\n";
+}
+
+void test_large_metadata_batches_split() {
+    for (bool async : {false, true}) {
+        MemBlockDevice dev(32ULL << 20);
+        StoreFormatConfig cfg;
+        cfg.au_size = 4096;
+        cfg.seg_aus = 64;
+        cfg.total_bytes = 32ULL << 20;
+        auto store = Store::format(&dev, cfg);
+        assert(store != nullptr);
+
+        constexpr uint32_t object_count = 7000;
+        for (uint32_t id = 1; id <= object_count; ++id) {
+            assert(store->create_object(id, 1));
+        }
+        if (async) {
+            DeferredMemAsyncQueue queue(&dev);
+            bool done = false;
+            store->flush_async(&queue, [&](bool ok) {
+                assert(ok);
+                done = true;
+            });
+            queue.submit_and_poll(1);
+            assert(done);
+        } else {
+            assert(store->flush());
+        }
+        store.reset();
+
+        auto reopened = Store::open(&dev);
+        assert(reopened != nullptr);
+        assert(reopened->list_objects().size() == object_count);
+    }
+    std::cout << "[PASS] test_large_metadata_batches_split\n";
+}
+
+void test_compaction_rejects_corrupt_segment() {
+    MemBlockDevice dev(16ULL << 20);
+    StoreFormatConfig cfg;
+    cfg.au_size = 4096;
+    cfg.seg_aus = 64;
+    cfg.total_bytes = 16ULL << 20;
+    auto store = Store::format(&dev, cfg);
+    assert(store != nullptr);
+    assert(store->create_object(1, 64));
+    assert(store->flush());
+
+    auto latest = make_pattern(4096, 1, 7301);
+    while (store->stats().meta_segments < 2) {
+        latest = make_pattern(4096, 1, 7301 + store->stats().meta_batches);
+        assert(store->write(1, 0, latest.data(), 1));
+        assert(store->flush());
+    }
+
+    const uint64_t corrupt_off = 8192 + 60;
+    uint8_t original = 0;
+    assert(dev.pread_exact(corrupt_off, &original, 1));
+    const uint8_t corrupt = original ^ 0xFF;
+    assert(dev.pwrite_exact(corrupt_off, &corrupt, 1));
+    const uint64_t compactions = store->stats().meta_compactions;
+    assert(!store->compact_meta_log());
+    assert(store->stats().meta_compactions == compactions);
+    assert(dev.pwrite_exact(corrupt_off, &original, 1));
+
+    assert(store->compact_meta_log());
+    store.reset();
+    auto reopened = Store::open(&dev);
+    assert(reopened != nullptr);
+    std::vector<uint8_t> got(4096);
+    assert(reopened->read(1, 0, got.data(), 1) && got == latest);
+    std::cout << "[PASS] test_compaction_rejects_corrupt_segment\n";
+}
+
+void test_compaction_preserves_split_pending_transaction() {
+    MemBlockDevice dev(8ULL << 20);
+    StoreFormatConfig cfg;
+    cfg.au_size = 4096;
+    cfg.seg_aus = 64;
+    cfg.total_bytes = 8ULL << 20;
+    auto store = Store::format(&dev, cfg);
+    assert(store != nullptr);
+    assert(store->create_object(1, 32));
+    assert(store->flush());
+
+    constexpr uint64_t tx_id = 7400;
+    auto first = make_pattern(4096, 1, 7401);
+    auto second = make_pattern(4096, 1, 7402);
+    assert(store->prepare(tx_id, 1, 0, first.data(), 1));
+    assert(store->flush());
+    while (store->stats().meta_segments < 2) {
+        auto filler = make_pattern(4096, 1, 7500 + store->stats().meta_batches);
+        assert(store->write(1, 2, filler.data(), 1));
+        assert(store->flush());
+    }
+    assert(store->prepare(tx_id, 1, 1, second.data(), 1));
+    assert(store->flush());
+    assert(store->compact_meta_log());
+    store.reset();
+
+    auto recovered = Store::open(&dev);
+    assert(recovered != nullptr);
+    const auto txs = recovered->list_pending_txs();
+    assert(txs.size() == 1 && txs.front() == tx_id);
+    assert(recovered->commit(tx_id));
+    assert(recovered->flush());
+    recovered.reset();
+
+    auto reopened = Store::open(&dev);
+    assert(reopened != nullptr);
+    std::vector<uint8_t> got(4096);
+    assert(reopened->read(1, 0, got.data(), 1) && got == first);
+    assert(reopened->read(1, 1, got.data(), 1) && got == second);
+    std::cout << "[PASS] test_compaction_preserves_split_pending_transaction\n";
 }
 
 } // namespace
@@ -1815,7 +2103,7 @@ int main() {
     test_rawio_queue_adapter_integration();
     test_async_flush_compaction_and_mixed_sync();
     test_staged_seq_not_stolen_across_buffers();
-    test_compaction_preserves_durable_overwritten_in_ram();
+    test_async_compaction_drains_dirty_staging();
     test_same_worker_sync_flush_and_multi_adapter_no_deadlock();
     test_large_write_bytes_65537_aus_and_prepare();
     test_no_lsn_gap_after_io_error();
@@ -1823,6 +2111,12 @@ int main() {
     test_exclusive_device_flock();
     test_obj_meta_preserved_after_create_compacted();
     test_sub_au_drain_race_and_error_retry_and_quarantine();
-    std::cout << "ALL 25 TESTS PASSED!\n";
+    test_non_durable_meta_gap_recovers();
+    test_replay_delete_drops_prepared_extents();
+    test_oversized_device_rejected();
+    test_large_metadata_batches_split();
+    test_compaction_rejects_corrupt_segment();
+    test_compaction_preserves_split_pending_transaction();
+    std::cout << "ALL 31 TESTS PASSED!\n";
     return 0;
 }

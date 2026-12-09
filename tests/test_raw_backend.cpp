@@ -600,4 +600,38 @@ TEST(RawBackendTest, CorruptStoreNotWipedOnOpen) {
     }
 }
 
+TEST(RawBackendTest, WitnessIsMetadataOnly) {
+    rawstor::tests::TmpDir dir;
+    std::string img_path = (dir.path() / "witness.img").string();
+    auto q = rawio::Queue::create(64);
+    RawstdUUID owner = make_uuid(81);
+    RawstdUUID obj_id = make_uuid(82);
+    RawstdUUID idem = make_uuid(83);
+
+    RawstorObjectSpec spec{};
+    spec.size = 4ULL << 20;
+    spec.chunk_size = spec.size;
+    spec.width = 2;
+
+    auto backend = run_task(
+        *q, rawstor::Backend::create(*q, rawstd::URI("raw://" + img_path))
+    );
+    run_task(
+        *q,
+        backend->create(idem, obj_id, 0, spec, RAWSTOR_MEMBER_WITNESS, owner)
+    );
+    const auto meta = run_task(*q, backend->meta(obj_id, 0));
+    ASSERT_EQ(meta.size(), 1u);
+    EXPECT_EQ(meta.front().member_role, RAWSTOR_MEMBER_WITNESS);
+    EXPECT_EQ(meta.front().spec.size, spec.size);
+
+    try {
+        run_task(*q, backend->set_object(RawstdUUID{}, obj_id, 0, 0));
+        FAIL() << "witness data binding succeeded";
+    } catch (const std::system_error& e) {
+        EXPECT_EQ(e.code().value(), ENOTSUP);
+    }
+    run_task(*q, backend->close());
+}
+
 } // namespace

@@ -497,7 +497,8 @@ private:
     struct QuarantinedRun {
         uint32_t pba = 0;
         uint16_t len = 0;
-        uint64_t free_after_lsn = 0;
+        uint64_t free_after_lsn = UINT64_MAX;
+        uint8_t staging_idx = 0;
     };
 
     struct SegmentInfo {
@@ -623,16 +624,17 @@ private:
     bool alloc_aus_locked(uint16_t want_aus, SmallRuns& out_runs);
     uint32_t alloc_meta_seg_locked();
     void free_meta_seg_locked(uint32_t seg_id);
-    void quarantine_run(uint32_t pba_au, uint16_t len_aus);
-    void drain_quarantine(bool wait_for_readers);
+    void quarantine_run(uint32_t pba_au, uint16_t len_aus, uint8_t staging_idx);
+    void assign_quarantine_lsn(uint8_t staging_idx, uint64_t batch_lsn);
+    void drain_quarantine(bool wait_for_readers = false);
 
     void apply_live_overwrite(
         ObjectState& obj, uint32_t lba_au, uint16_t len_aus, uint32_t pba_au,
-        uint16_t birth_gen, bool track_quarantine
+        uint16_t birth_gen, bool track_quarantine, uint8_t staging_idx
     );
     void apply_live_discard(
         ObjectState& obj, uint32_t lba_au, uint16_t len_aus,
-        bool track_quarantine
+        bool track_quarantine, uint8_t staging_idx
     );
 
     // Double-buffered flush & incremental meta-segment compaction (caller owns
@@ -642,6 +644,7 @@ private:
         std::vector<CompactDenseRegion> keep_dense;
         std::vector<PendingObjMeta> keep_obj_metas;
         bool skipped_dirty = false;
+        bool corrupt = false;
     };
     struct MetaLogCheckpoint {
         size_t chain_size = 0;
@@ -688,8 +691,14 @@ private:
     bool compact_oldest_meta_seg_under_flush_mu(
         bool force_quiesce = false, bool* out_skipped_dirty = nullptr
     );
+    struct AsyncQuiesceGuard {
+        explicit AsyncQuiesceGuard(Store* s) : store(s) {}
+        Store* store;
+        ~AsyncQuiesceGuard();
+    };
     void compact_oldest_meta_seg_async(
-        AsyncIoQueue* q, std::function<void(bool)> done_cb
+        AsyncIoQueue* q, std::function<void(bool)> done_cb,
+        std::shared_ptr<AsyncQuiesceGuard> quiesce_guard = nullptr
     );
     bool should_auto_compact() const;
     bool should_force_compact_quiesce() const;
@@ -715,6 +724,7 @@ private:
     // Lock ordering: ALWAYS flush lane ownership BEFORE mu_!
     mutable WriterPrefRwLock mu_;
     mutable std::atomic<uint32_t> active_disk_readers_{0};
+    mutable std::atomic<uint32_t> active_async_readers_{0};
 
     // Group-commit sequence counters for flush piggybacking
     std::atomic<uint64_t> staged_seq_{0};
@@ -807,7 +817,10 @@ private:
         bool last_ok, uint64_t done_seq,
         std::function<void(bool)> leader_cb = {}
     );
-    void start_async_flush_wave(AsyncIoQueue* q, std::function<void(bool)> cb);
+    void start_async_flush_wave(
+        AsyncIoQueue* q, std::function<void(bool)> cb,
+        bool allow_auto_compact = true, bool release_lane = true
+    );
 
     // Reusable aligned buffer for meta batch writes (owned by flush_io_mu_)
     AlignedBuffer meta_io_buf_;

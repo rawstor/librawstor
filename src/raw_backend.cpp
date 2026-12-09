@@ -567,7 +567,9 @@ rawstd::Task<void> Backend::create(
 
     uint32_t au_size = _handle->store->config().au_size;
     uint32_t size_aus =
-        static_cast<uint32_t>((chunk_bytes + au_size - 1) / au_size);
+        member_role == RAWSTOR_MEMBER_WITNESS
+            ? 1
+            : static_cast<uint32_t>((chunk_bytes + au_size - 1) / au_size);
 
     ChunkKey key{id, offset};
     uint32_t obj_id = 0;
@@ -799,6 +801,10 @@ rawstd::Task<void> Backend::set_object(
     if (it == _handle->chunks.end()) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
     }
+    if (decode_to_object_meta(it->second.meta_str).member_role ==
+        RAWSTOR_MEMBER_WITNESS) {
+        RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
+    }
     _bound_obj_id = it->second.obj_id;
     _bound_snap_gen = rawlog::kGenInfinity;
     _bound_size = it->second.size;
@@ -818,6 +824,10 @@ rawstd::Task<void> Backend::set_version(
     auto it = _handle->chunks.find(ChunkKey{object_id, offset});
     if (it == _handle->chunks.end()) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+    }
+    if (decode_to_object_meta(it->second.meta_str).member_role ==
+        RAWSTOR_MEMBER_WITNESS) {
+        RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
     }
     for (const auto& ve : it->second.versions) {
         if (rawstd_uuid_cmp(&ve.version_id, &version_id) == 0) {
