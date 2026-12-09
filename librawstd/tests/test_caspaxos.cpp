@@ -438,3 +438,49 @@ TEST(CasPaxosProposerTest, fatal_transport_error_waits_for_other_requests) {
     transport.drain();
     EXPECT_EQ(retry.get(), 1);
 }
+
+// A quorum that counts only some acceptors: the third is a learner, its answer
+// is never needed and its absence never blocks a decision.
+TEST(CasPaxosProposerTest, a_quorum_counts_only_the_acceptors_it_names) {
+    MemoryTransport transport;
+    transport.unavailable = {false, false, true};
+    IntProposer proposer(1, 3);
+    proposer.set_quorum([](const std::vector<bool>& acked) {
+        return acked[0] && acked[1];
+    });
+    EXPECT_EQ(proposer.change(transport, increment).get(), 1);
+
+    // The default majority of three is also met by two, but not by the
+    // one the named quorum lacks.
+    transport.unavailable = {false, true, false};
+    expect_error(proposer.change(transport, increment), EHOSTUNREACH);
+}
+
+// A joint quorum: a majority of {0, 1, 2} and a majority of {2, 3, 4}. Three
+// acceptors that are a majority of the whole set are not enough.
+TEST(CasPaxosProposerTest, a_joint_quorum_needs_a_majority_of_each_set) {
+    struct Transport : MemoryTransport {
+        Transport() {
+            states.assign(5, IntState{});
+            unavailable.assign(5, false);
+            lose_accept_reply.assign(5, false);
+        }
+    };
+    auto joint = [](const std::vector<bool>& acked) {
+        size_t old_set = acked[0] + acked[1] + acked[2];
+        size_t new_set = acked[2] + acked[3] + acked[4];
+        return old_set >= 2 && new_set >= 2;
+    };
+
+    Transport transport;
+    IntProposer proposer(1, 5);
+    proposer.set_quorum(joint);
+
+    // 0, 1 and 2 are a majority of five but only a minority of {2, 3, 4}.
+    transport.unavailable = {false, false, false, true, true};
+    expect_error(proposer.change(transport, increment), EHOSTUNREACH);
+
+    // 1, 2 and 3 are a majority of each set.
+    transport.unavailable = {true, false, false, false, true};
+    EXPECT_EQ(proposer.change(transport, increment).get(), 1);
+}
