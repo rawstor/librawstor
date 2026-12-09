@@ -31,7 +31,9 @@
 
 namespace {
 
+using rawstor::mdsserver::ChunkMembership;
 using rawstor::mdsserver::Level;
+using rawstor::mdsserver::MembershipSlot;
 using rawstor::mdsserver::ObjectDescriptor;
 using rawstor::mdsserver::ObjectLayout;
 using rawstor::mdsserver::ObjectStore;
@@ -707,6 +709,17 @@ TEST_F(ObjectStoreTest, remove_replays_the_removed_layout) {
         );
     }
     EXPECT_EQ(again.descriptor.logical_size, 2 * chunk_size);
+    ASSERT_EQ(again.memberships.size(), 2u);
+    for (size_t i = 0; i < 2; ++i) {
+        EXPECT_EQ(
+            rawstd_uuid_cmp(
+                &again.memberships[i].revision, &first.memberships[i].revision
+            ),
+            0
+        );
+        ASSERT_EQ(again.memberships[i].slots.size(), 1u);
+        EXPECT_TRUE(again.memberships[i].slots[0].voter);
+    }
 
     // Without the idempotency_key it's a plain remove of a missing object.
     EXPECT_THROW(store.remove(make_id(), id), std::system_error);
@@ -888,6 +901,31 @@ TEST_F(ObjectStoreTest, commit_version_and_open_round_trip) {
             ),
             0
         );
+    }
+}
+
+// A version's layout has no membership record and no votes.
+TEST_F(ObjectStoreTest, a_version_layout_has_no_membership) {
+    ObjectStore& store = make_store();
+    RawstdUUID id = make_id();
+    store.create(
+        RawstdUUID{}, RawstdUUID{}, id, 2 * chunk_size, chunk_size,
+        make_policy(1)
+    );
+    ObjectLayout live = store.open(id, RawstdUUID{});
+    RawstdUUID version_id = make_id();
+    std::vector<VersionMember> members;
+    for (size_t index = 0; index < live.chunks.size(); ++index) {
+        members.push_back(VersionMember{index, live.chunks[index][0].ost_id});
+    }
+    store.commit_version(RawstdUUID{}, id, version_id, members);
+
+    ObjectLayout version_layout = store.open(id, version_id);
+    ASSERT_EQ(version_layout.memberships.size(), 2u);
+    for (const ChunkMembership& m : version_layout.memberships) {
+        EXPECT_TRUE(rawstd_uuid_is_nil(&m.revision));
+        ASSERT_EQ(m.slots.size(), 1u);
+        EXPECT_FALSE(m.slots[0].voter);
     }
 }
 
@@ -1612,12 +1650,16 @@ TEST_F(ObjectStoreTest, witness_takes_a_new_membership_with_a_higher_epoch) {
     store.sync_accept(id, 0, {1, 1}, {}, config, ok);
     ASSERT_TRUE(ok);
 
-    config.incarnation = 9;
-    config.revision = 4;
-    config.source = {9, 4, 2, 1, 1};
+    config.revision[15] = 4;
+    config.source.revision[15] = 4;
+    config.source.data = 2;
+    config.source.witnesses = 1;
+    config.source.member = 1;
     store.sync_accept(id, 0, {2, 1}, {}, config, ok);
     EXPECT_FALSE(ok);
-    EXPECT_EQ(store.witness_meta(id, 0).config.revision, 0u);
+    EXPECT_TRUE(
+        rawstor_object_uuid_nil(store.witness_meta(id, 0).config.revision)
+    );
 
     ++config.epoch;
     store.sync_accept(id, 0, {3, 1}, {}, config, ok);
@@ -2120,5 +2162,102 @@ TEST_F(ObjectStoreTest, only_an_admin_lists_the_locations) {
         FAIL() << "expected EACCES";
     } catch (const std::system_error& e) {
         EXPECT_EQ(e.code().value(), EACCES);
+    }
+}
+
+// Every chunk of a created object has a settled record of its own revision
+// whose voters are all its slots, data members first, then the witness.
+TEST_F(ObjectStoreTest, created_chunks_have_settled_membership_records) {
+    ObjectStore& store = make_store();
+    RawstdUUID id = make_id();
+    store.create(
+        RawstdUUID{}, RawstdUUID{}, id, 2 * chunk_size, chunk_size,
+        make_policy(2)
+    );
+
+    ObjectLayout layout = store.open(id, RawstdUUID{});
+    ASSERT_EQ(layout.memberships.size(), 2u);
+    EXPECT_NE(
+        rawstd_uuid_cmp(
+            &layout.memberships[0].revision, &layout.memberships[1].revision
+        ),
+        0
+    );
+    for (size_t i = 0; i < 2; ++i) {
+        const ChunkMembership& m = layout.memberships[i];
+        EXPECT_FALSE(rawstd_uuid_is_nil(&m.revision));
+        EXPECT_EQ(m.phase, RAWSTOR_OBJECT_PHASE_SETTLED);
+        EXPECT_TRUE(rawstd_uuid_is_nil(&m.plan_id));
+        ASSERT_EQ(m.slots.size(), 3u);
+        ASSERT_EQ(layout.chunks[i].size(), 3u);
+        for (size_t j = 0; j < 3; ++j) {
+            EXPECT_TRUE(m.slots[j].voter) << i << "/" << j;
+            EXPECT_FALSE(m.slots[j].prev_voter) << i << "/" << j;
+            EXPECT_EQ(
+                m.slots[j].member_role,
+                j < 2 ? RAWSTOR_MEMBER_DATA : RAWSTOR_MEMBER_WITNESS
+            ) << i
+              << "/" << j;
+        }
+    }
+}
+
+// A resize records new revisions for the chunks it adds; the ones it keeps
+// keep theirs.
+TEST_F(ObjectStoreTest, resize_records_the_added_chunks_only) {
+    ObjectStore& store = make_store();
+    RawstdUUID id = make_id();
+    store.create(
+        RawstdUUID{}, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
+    );
+    const RawstdUUID kept =
+        store.open(id, RawstdUUID{}).memberships[0].revision;
+
+    store.resize(RawstdUUID{}, id, 3 * chunk_size);
+
+    ObjectLayout layout = store.open(id, RawstdUUID{});
+    ASSERT_EQ(layout.memberships.size(), 3u);
+    EXPECT_EQ(rawstd_uuid_cmp(&layout.memberships[0].revision, &kept), 0);
+    for (size_t i = 1; i < 3; ++i) {
+        EXPECT_FALSE(rawstd_uuid_is_nil(&layout.memberships[i].revision));
+        EXPECT_NE(rawstd_uuid_cmp(&layout.memberships[i].revision, &kept), 0);
+    }
+    EXPECT_NE(
+        rawstd_uuid_cmp(
+            &layout.memberships[1].revision, &layout.memberships[2].revision
+        ),
+        0
+    );
+}
+
+// Reconstruct replaces the database's records: every chunk it rebuilds gets a
+// settled record of a new revision whose voters are the copies it found.
+TEST_F(ObjectStoreTest, reconstruct_publishes_new_revisions) {
+    ObjectStore& store = make_store();
+    RawstdUUID id = make_id();
+    store.create(
+        RawstdUUID{}, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(2)
+    );
+    const RawstdUUID before =
+        store.open(id, RawstdUUID{}).memberships[0].revision;
+
+    RawstdUUID ost0 = make_id();
+    RawstdUUID ost1 = make_id();
+    std::vector<ScanRecord> records{
+        ScanRecord{ost0, id, 0, make_meta(chunk_size, 2)},
+        ScanRecord{ost1, id, 0, make_meta(chunk_size, 2)},
+    };
+    store.reconstruct(records);
+
+    ObjectLayout layout = store.open(id, RawstdUUID{});
+    ASSERT_EQ(layout.memberships.size(), 1u);
+    const ChunkMembership& m = layout.memberships[0];
+    EXPECT_FALSE(rawstd_uuid_is_nil(&m.revision));
+    EXPECT_NE(rawstd_uuid_cmp(&m.revision, &before), 0);
+    EXPECT_EQ(m.phase, RAWSTOR_OBJECT_PHASE_SETTLED);
+    ASSERT_EQ(m.slots.size(), 2u);
+    for (const MembershipSlot& slot : m.slots) {
+        EXPECT_TRUE(slot.voter);
+        EXPECT_EQ(slot.member_role, RAWSTOR_MEMBER_DATA);
     }
 }

@@ -26,6 +26,16 @@ struct WireSlot {
     uint8_t slot_index;
     RawstdUUID ost_id;
     std::string location; /* location URI; empty = unresolved */
+    RawstorMemberRole member_role = RAWSTOR_MEMBER_DATA;
+    bool voter = false;
+    bool prev_voter = false;
+};
+
+/* A chunk's membership record, as RESOLVE names it (a nil revision: none). */
+struct WireMembership {
+    RawstdUUID revision{};
+    RawstorObjectMembershipPhase phase = RAWSTOR_OBJECT_PHASE_SETTLED;
+    RawstdUUID plan_id{};
 };
 
 struct WireLayout {
@@ -35,6 +45,7 @@ struct WireLayout {
     RawstorFrameObjPolicy policy;
     uint64_t revision;
     std::vector<std::vector<WireSlot>> chunks;
+    std::vector<WireMembership> memberships;
 };
 
 /*
@@ -90,7 +101,8 @@ private:
     );
 
     rawstd::Task<void> _set_members_owner(
-        const WireLayout& layout, uint64_t first_chunk, const RawstdUUID& owner
+        const WireLayout& layout, uint64_t first_chunk, uint64_t end_chunk,
+        const RawstdUUID& owner
     );
 
     /* Returns the layout the object had, for the fan-out destroy. */

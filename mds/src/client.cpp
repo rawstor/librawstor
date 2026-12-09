@@ -75,6 +75,49 @@ std::string ost_location(const Topology& topology, const RawstdUUID& ost_id) {
     return std::string(); // no longer in the topology -- unreachable
 }
 
+void append(std::vector<unsigned char>& data, const void* bytes, size_t size) {
+    const unsigned char* begin = static_cast<const unsigned char*>(bytes);
+    data.insert(data.end(), begin, begin + size);
+}
+
+// Appends one chunk's RawstorFrameObjChunkEntry and its
+// RawstorFrameObjChunkSlot records, each followed by its location, to `data`.
+void encode_chunk(
+    const Topology& topology, const std::vector<PlacementSlot>& slots,
+    const rawstor::mdsserver::ChunkMembership& membership,
+    std::vector<unsigned char>& data
+) {
+    RawstorFrameObjChunkEntry entry{};
+    memcpy(entry.revision, membership.revision.bytes, sizeof(entry.revision));
+    memcpy(entry.plan_id, membership.plan_id.bytes, sizeof(entry.plan_id));
+    entry.phase = static_cast<uint8_t>(membership.phase);
+    entry.width = static_cast<uint8_t>(slots.size());
+    append(data, &entry, sizeof(entry));
+
+    for (size_t i = 0; i < slots.size(); ++i) {
+        const PlacementSlot& slot = slots[i];
+        std::string location = ost_location(topology, slot.ost_id);
+        if (location.size() > UINT16_MAX) {
+            RAWSTD_THROW_SYSTEM_ERROR(ENAMETOOLONG);
+        }
+
+        RawstorFrameObjChunkSlot wire_slot{};
+        wire_slot.slot_index = slot.slot_index;
+        memcpy(wire_slot.ost_id, slot.ost_id.bytes, sizeof(wire_slot.ost_id));
+        wire_slot.location_len = static_cast<uint16_t>(location.size());
+        wire_slot.member_role = RAWSTOR_MEMBER_DATA;
+        if (i < membership.slots.size()) {
+            const rawstor::mdsserver::MembershipSlot& m = membership.slots[i];
+            wire_slot.member_role = static_cast<uint8_t>(m.member_role);
+            wire_slot.flags = (m.voter ? RAWSTOR_OBJ_SLOT_VOTER : 0) |
+                              (m.prev_voter ? RAWSTOR_OBJ_SLOT_PREV_VOTER : 0);
+        }
+
+        append(data, &wire_slot, sizeof(wire_slot));
+        append(data, location.data(), location.size());
+    }
+}
+
 // Serializes an ObjectLayout into an RESOLVE response payload: descriptor,
 // then one RawstorFrameObjChunkEntry + its width RawstorFrameObjChunkSlot
 // records per chunk (docs/mds.md, "Wire protocol").
@@ -101,35 +144,14 @@ encode_object_layout(const Topology& topology, const ObjectLayout& layout) {
     std::vector<unsigned char> data(sizeof(descriptor));
     memcpy(data.data(), &descriptor, sizeof(descriptor));
 
-    for (const std::vector<PlacementSlot>& slots : layout.chunks) {
-        RawstorFrameObjChunkEntry entry{
-            .width = static_cast<uint8_t>(slots.size()),
-        };
-        size_t off = data.size();
-        data.resize(off + sizeof(entry));
-        memcpy(data.data() + off, &entry, sizeof(entry));
-
-        for (const PlacementSlot& slot : slots) {
-            std::string location = ost_location(topology, slot.ost_id);
-            if (location.size() > UINT16_MAX) {
-                RAWSTD_THROW_SYSTEM_ERROR(ENAMETOOLONG);
-            }
-
-            RawstorFrameObjChunkSlot wire_slot{};
-            wire_slot.slot_index = slot.slot_index;
-            memcpy(
-                wire_slot.ost_id, slot.ost_id.bytes, sizeof(wire_slot.ost_id)
-            );
-            wire_slot.location_len = static_cast<uint16_t>(location.size());
-
-            off = data.size();
-            data.resize(off + sizeof(wire_slot) + location.size());
-            memcpy(data.data() + off, &wire_slot, sizeof(wire_slot));
-            memcpy(
-                data.data() + off + sizeof(wire_slot), location.data(),
-                location.size()
-            );
-        }
+    for (size_t i = 0; i < layout.chunks.size(); ++i) {
+        encode_chunk(
+            topology, layout.chunks[i],
+            i < layout.memberships.size()
+                ? layout.memberships[i]
+                : rawstor::mdsserver::ChunkMembership{},
+            data
+        );
     }
 
     return data;
