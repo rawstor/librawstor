@@ -3,6 +3,9 @@ name: perftest
 on:
   push:
 
+permissions:
+  contents: read
+
 jobs:
   perftest:
 
