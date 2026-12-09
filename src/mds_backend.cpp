@@ -871,6 +871,11 @@ rawstd::Task<void> Backend::resize(
     /* The new chunks belong to the object's own owner, as the MDS has it. */
     RawstdUUID owner = resized.owner;
 
+    // The chunks this resize added. A grow that ran meanwhile added the ones
+    // after them, and it initializes those itself.
+    const uint64_t added_end =
+        std::min<uint64_t>(after.chunks.size(), new_size / before.chunk_size);
+
     /*
      * Materialize the new chunks, one copy at a time: a copy that already
      * exists was made by an earlier attempt of this same resize, so a
@@ -878,7 +883,7 @@ rawstd::Task<void> Backend::resize(
      * chunks are in the layout either way, and retrying the same
      * idempotency_key finishes the job.
      */
-    for (uint64_t i = resized.old_nchunks; i < after.chunks.size(); ++i) {
+    for (uint64_t i = resized.old_nchunks; i < added_end; ++i) {
         for (const auto& member : after.chunks[i]) {
             auto slot = co_await Slot::create(_queue, slot_location(member));
             std::exception_ptr error;
@@ -908,16 +913,16 @@ rawstd::Task<void> Backend::resize(
     // The new chunks' registers start at their membership records. A retry
     // of this resize writes the same first value (the generation comes from
     // its idempotency key), and a register a writer has meanwhile started is
-    // left to it.
-    if (resized.old_nchunks < after.chunks.size()) {
+    // left to it. Only this resize's chunks are initialized, so no chunk has
+    // two initializers with different generations.
+    if (resized.old_nchunks < added_end) {
         std::vector<rawstd::URI> uris;
-        for (uint64_t i = resized.old_nchunks; i < after.chunks.size(); ++i) {
+        for (uint64_t i = resized.old_nchunks; i < added_end; ++i) {
             std::vector<rawstd::URI> chunk = chunk_targets(after, i);
             uris.insert(uris.end(), chunk.begin(), chunk.end());
         }
         co_await Target(uris).initialize(
-            _queue,
-            chunk_memberships(after, resized.old_nchunks, after.chunks.size()),
+            _queue, chunk_memberships(after, resized.old_nchunks, added_end),
             resize_generation(idempotency_key)
         );
     }
