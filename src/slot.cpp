@@ -890,6 +890,23 @@ rawstd::Task<T> Slot::_with_retry(
     unsigned int attempt = 0;
     // The failure the retry under way follows: reported if it is abandoned.
     std::exception_ptr last;
+    // Counts this operation in Slot::retrying() from its first failed
+    // attempt to its end, however it ends.
+    struct Retrying {
+        unsigned int& count;
+        bool counted = false;
+        void enter() noexcept {
+            if (!counted) {
+                counted = true;
+                ++count;
+            }
+        }
+        ~Retrying() {
+            if (counted) {
+                --count;
+            }
+        }
+    } retrying{_retrying};
 
     for (;;) {
         std::shared_ptr<Backend> be = _get_backend();
@@ -980,6 +997,7 @@ rawstd::Task<T> Slot::_with_retry(
             }
 
             ++attempt;
+            retrying.enter();
             if (_abandon_retries) {
                 rawstd_warning(
                     "IO %s: error on %s: %s; attempt %u; retries abandoned; "
