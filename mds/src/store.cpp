@@ -77,7 +77,7 @@ constexpr const char* SCHEMA =
      * record per chunk is published. A record's slots are the rows of
      * `slots` with its revision. `plan_id` is nil for none.
      */
-    "CREATE TABLE IF NOT EXISTS memberships ("
+    "CREATE TABLE IF NOT EXISTS chunks ("
     "  object_id BLOB NOT NULL"
     "    REFERENCES objects(id) ON DELETE CASCADE,"
     "  offset INTEGER NOT NULL,"
@@ -87,8 +87,8 @@ constexpr const char* SCHEMA =
     "  published INTEGER NOT NULL,"
     "  PRIMARY KEY (object_id, offset, revision)"
     ") WITHOUT ROWID;"
-    "CREATE UNIQUE INDEX IF NOT EXISTS memberships_published"
-    " ON memberships(object_id, offset) WHERE published;"
+    "CREATE UNIQUE INDEX IF NOT EXISTS chunks_published"
+    " ON chunks(object_id, offset) WHERE published;"
     /*
      * The slots of a chunk's membership records, and of a version's layout
      * (a nil revision, no votes). `member_role` is a RawstorMemberRole.
@@ -161,7 +161,7 @@ void publish_settled(
     }
 
     auto record = db.prepare(
-        "INSERT INTO memberships"
+        "INSERT INTO chunks"
         " (object_id, offset, revision, phase, plan_id, published)"
         " VALUES (?, ?, ?, ?, zeroblob(16), 1);"
     );
@@ -1554,7 +1554,7 @@ ObjectStore::_open_layout(const RawstdUUID& id, const RawstdUUID& version_id) {
     auto select = _db->prepare(
         live ? "SELECT s.offset, s.slot_index, s.ost_id, s.member_role,"
                " s.voter, s.prev_voter, m.revision, m.phase, m.plan_id"
-               " FROM slots s JOIN memberships m"
+               " FROM slots s JOIN chunks m"
                " ON m.object_id = s.object_id AND m.offset = s.offset"
                " AND m.revision = s.revision"
                " WHERE s.object_id = ? AND m.published"
@@ -1629,7 +1629,7 @@ MembershipRecord ObjectStore::membership(
     MembershipRecord ret{};
     {
         auto record = _db->prepare(
-            "SELECT phase, plan_id FROM memberships"
+            "SELECT phase, plan_id FROM chunks"
             " WHERE object_id = ? AND offset = ? AND revision = ?;"
         );
         record->bind_blob(1, id.bytes, sizeof(id.bytes))

@@ -19,8 +19,8 @@ objects record their placement slots. Versions record the DATA copies that
 hold the snapshot, under a nil revision with no votes. The OST addresses a snapshot
 by the origin UUID, byte offset and version UUID.
 
-Each chunk of a live object has immutable membership records in
-`memberships`, one per revision
+Each chunk of a live object has a row in `chunks` for each of its immutable
+membership records, one per revision
 ([Migration](migration.md#immutable-membership-records-in-mds)). A record
 holds its phase (`0` settled, `1` add, `2` joint) and the `plan_id` (a UUID)
 of the plan that introduced it, nil for none. Its slots are the `slots` rows of the
@@ -33,10 +33,10 @@ the one `RESOLVE` returns.
 ```mermaid
 classDiagram
     direction LR
-    objects "1" *-- "*" memberships : object_id, cascade
+    objects "1" *-- "*" chunks : object_id, cascade
     objects "1" *-- "*" slots : object_id, cascade
     objects "0..1" -- "*" objects : origin_id, restrict
-    memberships "1" ..> "*" slots : offset, revision
+    chunks "1" ..> "*" slots : offset, revision
     slots "*" ..> "1" osts : ost_id
     class objects {
       id PK
@@ -50,7 +50,7 @@ classDiagram
       placement_seed
       revision
     }
-    class memberships {
+    class chunks {
       object_id PK
       offset PK
       revision PK
@@ -87,7 +87,7 @@ A version keeps the revision assigned when it was committed. The
 MDS reports `EBUSY` in that case.
 
 `objects_by_origin` indexes `(origin_id, id)` for listing versions.
-`memberships_published` is a unique partial index on `(object_id, offset)`
+`chunks_published` is a unique partial index on `(object_id, offset)`
 over the published records: at most one per chunk.
 `slots_by_ost` indexes `(ost_id, object_id)` to find live and version slots
 held at a location.
