@@ -103,10 +103,9 @@ static int prepare_member(
 static struct RawstorObjectConfig with_own_membership(
     struct RawstorObjectConfig config, const struct RawstorObjectConfig* own
 ) {
-    config.incarnation = own->incarnation;
-    config.revision = own->revision;
+    memcpy(config.revision, own->revision, sizeof(config.revision));
     config.phase = own->phase;
-    config.plan_seq = own->plan_seq;
+    memcpy(config.plan_id, own->plan_id, sizeof(config.plan_id));
     config.plan_gen = own->plan_gen;
     config.source = own->source;
     config.target = own->target;

@@ -85,10 +85,9 @@ bool member_has_config(
 void copy_membership(
     RawstorObjectConfig& to, const RawstorObjectConfig& from
 ) noexcept {
-    to.incarnation = from.incarnation;
-    to.revision = from.revision;
+    memcpy(to.revision, from.revision, sizeof(to.revision));
     to.phase = from.phase;
-    to.plan_seq = from.plan_seq;
+    memcpy(to.plan_id, from.plan_id, sizeof(to.plan_id));
     to.plan_gen = from.plan_gen;
     to.source = from.source;
     to.target = from.target;
@@ -102,7 +101,7 @@ void copy_membership(
 bool membership_supported(
     const RawstorObjectConfig& config, size_t members
 ) noexcept {
-    if (config.revision == 0) {
+    if (rawstor_object_uuid_nil(config.revision)) {
         return true;
     }
     return config.phase == RAWSTOR_OBJECT_PHASE_SETTLED &&

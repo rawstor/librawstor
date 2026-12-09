@@ -23,6 +23,7 @@ test_all_SOURCES = main.cpp \
                    owner.hpp \
                    rawio_sync.hpp \
                    register.hpp \
+                   revision.hpp \
                    server.cpp \
                    server.hpp \
                    session.cpp \
