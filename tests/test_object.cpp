@@ -15,6 +15,7 @@
 #include "owner.hpp"
 #include "rawio_sync.hpp"
 #include "register.hpp"
+#include "slot.hpp"
 #include "stderr_capture.hpp"
 #include "target.hpp"
 #include "wire_backend.hpp"
@@ -977,6 +978,62 @@ TEST(ObjectResizeTest, new_chunks_belong_to_the_owner_of_the_object) {
         rawstor::Target({rawstd::URI(mds, id)}).resize(*queue, 2ull << 20));
 
     for (uint64_t offset : {0ull, 512ull << 10, 1024ull << 10, 1536ull << 10}) {
+        std::ostringstream hex;
+        hex << std::hex << offset;
+        rawstor::Target chunk({rawstd::URI(rawstd::URI(mds, id), hex.str())});
+        auto metas = run(*queue, chunk.meta(*queue));
+        ASSERT_FALSE(metas.empty());
+        RawstdUUID got;
+        memcpy(got.bytes, metas.front().account_id, sizeof(got.bytes));
+        EXPECT_EQ(rawstd_uuid_cmp(&got, &owner), 0) << "offset " << offset;
+    }
+
+    run(*queue, rawstor::Target({rawstd::URI(mds, id)}).remove(*queue));
+}
+
+// A chunk copy that exists when a grow materializes its chunk, as one an
+// earlier attempt of the same grow made, takes the owner the MDS has now: the
+// owner that attempt wrote it with may be the one a transfer has replaced.
+TEST(ObjectResizeTest, an_existing_copy_takes_the_owner_the_mds_has) {
+    rawstor::tests::ObjectEnv env(8932, 8933);
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(4);
+
+    rawstd::URI mds(env.location());
+    RawstdUUID owner;
+    ASSERT_EQ(rawstd_uuid7_init(&owner), 0);
+    RawstdUUID former;
+    ASSERT_EQ(rawstd_uuid7_init(&former), 0);
+
+    const char* id = "018f4e2a-3000-7000-8000-000000000041";
+    const uint64_t chunk_size = 512ull << 10;
+    RawstorObjectSpec spec{};
+    spec.size = chunk_size;
+    spec.width = 1;
+    spec.chunk_size = chunk_size;
+    run(*queue, rawstor::Target(
+                    {rawstd::URI(rawstor::tests::with_account(mds, owner), id)}
+                )
+                    .create(*queue, spec));
+
+    // The copy of the chunk the grow adds, made beforehand under the former
+    // owner.
+    RawstdUUID object;
+    ASSERT_EQ(rawstd_uuid_from_string(&object, id), 0);
+    {
+        auto slot = run(
+            *queue,
+            rawstor::Slot::create(*queue, rawstd::URI("ost://127.0.0.1:8933"))
+        );
+        run(*queue, slot->create(
+                        object, chunk_size, spec, RAWSTOR_MEMBER_DATA, former
+                    ));
+        run(*queue, slot->close());
+    }
+
+    run(*queue,
+        rawstor::Target({rawstd::URI(mds, id)}).resize(*queue, 2 * chunk_size));
+
+    for (uint64_t offset : {uint64_t{0}, chunk_size}) {
         std::ostringstream hex;
         hex << std::hex << offset;
         rawstor::Target chunk({rawstd::URI(rawstd::URI(mds, id), hex.str())});
