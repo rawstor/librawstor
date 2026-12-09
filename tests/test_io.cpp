@@ -23,12 +23,20 @@
 
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <system_error>
+#include <thread>
 #include <vector>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 namespace {
 
@@ -860,6 +868,139 @@ TEST(OstIOTest, abandoned_retries_end_the_backoff_wait) {
         EXPECT_EQ(e.code().value(), EIO);
     }
 
+    rawstd::Task<void> close = slot->close();
+    while (!close.done()) {
+        queue->wait_timeout(rawstor_opts_tcp_user_timeout());
+    }
+    close.get();
+}
+
+// Retries abandoned while the session is being replaced do not start the
+// backoff wait once the replacement is there: the operation fails at once.
+TEST(OstIOTest, abandoned_during_reconnect_skips_the_backoff_wait) {
+    RawstorOpts opts{};
+    opts.io_attempts = 10;
+    opts.io_retry_backoff_base = 10000;
+    rawstor_opts_initialize(&opts);
+    struct Restore {
+        ~Restore() { rawstor_opts_initialize(nullptr); }
+    } restore;
+
+    int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(listen_fd, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t addr_len = sizeof(addr);
+    ASSERT_EQ(bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), addr_len), 0);
+    ASSERT_EQ(
+        getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &addr_len), 0
+    );
+    ASSERT_EQ(listen(listen_fd, 4), 0);
+
+    auto handshake = [](int fd) {
+        RawstorFrameHandshake request;
+        if (recv(fd, &request, sizeof(request), MSG_WAITALL) !=
+            static_cast<ssize_t>(sizeof(request))) {
+            return;
+        }
+        struct {
+            RawstorFrameResponse response;
+            RawstorFrameHandshakePayload payload;
+        } reply = {};
+        reply.response.head.magic = RAWSTOR_MAGIC;
+        reply.response.head.cmd = RAWSTOR_CMD_HANDSHAKE;
+        reply.response.head.cid = request.head.cid;
+        reply.response.body.res = sizeof(reply.payload);
+        ssize_t ignored = send(fd, &reply, sizeof(reply), MSG_NOSIGNAL);
+        (void)ignored;
+    };
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool handshake_requested = false;
+    bool release_handshake = false;
+    std::thread peer([&]() {
+        // The first session: handshake, then dropped on the request.
+        int fd = accept(listen_fd, nullptr, nullptr);
+        if (fd >= 0) {
+            handshake(fd);
+            RawstorFrameBasic request;
+            ssize_t ignored = recv(fd, &request, sizeof(request), MSG_WAITALL);
+            (void)ignored;
+            ::close(fd);
+        }
+        // The replacement: its handshake is held back.
+        int second = accept(listen_fd, nullptr, nullptr);
+        if (second >= 0) {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                handshake_requested = true;
+            }
+            cv.notify_all();
+            std::unique_lock<std::mutex> lock(mutex);
+            cv.wait_for(lock, std::chrono::seconds(5), [&]() {
+                return release_handshake;
+            });
+            lock.unlock();
+            handshake(second);
+            ::close(second);
+        }
+    });
+
+    auto queue = rawio::Queue::create(16);
+    RawstdUUID id{};
+    ASSERT_EQ(
+        rawstd_uuid_from_string(&id, "00000000-0000-7000-8000-000000000000"), 0
+    );
+    rawstd::Task<std::unique_ptr<rawstor::Slot>> create = rawstor::Slot::create(
+        *queue,
+        rawstd::URI("ost://127.0.0.1:" + std::to_string(ntohs(addr.sin_port)))
+    );
+    while (!create.done()) {
+        queue->wait_timeout(rawstor_opts_tcp_user_timeout());
+    }
+    std::unique_ptr<rawstor::Slot> slot = create.get();
+
+    rawstd::Task<std::vector<RawstorObjectMeta>> meta = slot->meta(id, 0);
+    // The replacement is connected and waits for its handshake.
+    auto wait_until =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    for (;;) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (handshake_requested) {
+                break;
+            }
+        }
+        ASSERT_LT(std::chrono::steady_clock::now(), wait_until);
+        try {
+            queue->wait_timeout(20);
+        } catch (const std::system_error&) {
+        }
+    }
+    ASSERT_FALSE(meta.done());
+
+    slot->abandon_retries(true);
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        release_handshake = true;
+    }
+    cv.notify_all();
+
+    auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!meta.done() && std::chrono::steady_clock::now() < until) {
+        try {
+            queue->wait_timeout(100);
+        } catch (const std::system_error&) {
+        }
+    }
+    peer.join();
+    ::close(listen_fd);
+    ASSERT_TRUE(meta.done());
+    EXPECT_THROW(meta.get(), std::system_error);
+
+    slot->abandon_retries(false);
     rawstd::Task<void> close = slot->close();
     while (!close.done()) {
         queue->wait_timeout(rawstor_opts_tcp_user_timeout());

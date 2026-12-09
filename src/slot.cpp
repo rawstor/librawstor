@@ -164,12 +164,20 @@ RawstdUUID new_idempotency_key() {
 // retries on a genuinely transient rejection we don't recognize than to
 // silently give up on one that would have gone away on its own (e.g.
 // EBUSY, EIO).
+} // namespace
+
+namespace rawstor {
+
 bool is_permanent_backend_error(int error) {
     return error == ENOENT || error == EEXIST || error == EINVAL ||
            error == ENOTSUP || error == EOPNOTSUPP || error == ENOSYS ||
            error == ECANCELED || error == ESTALE || error == EILSEQ ||
            error == EPERM || error == EACCES || error == ENOSPC;
 }
+
+} // namespace rawstor
+
+namespace {
 
 // Binds `backend` to `id`/`offset`'s live version, or one previously
 // created version of it if `version_id` isn't nil (Backend::
@@ -1056,14 +1064,16 @@ rawstd::Task<T> Slot::_with_retry(
                 }
             }
 
-            bool abandoned = false;
-            try {
-                co_await wait_backoff(_queue, attempt, &_backoffs);
-            } catch (const std::system_error& e) {
-                if (e.code().value() != ECANCELED || !_abandon_retries) {
-                    throw;
+            bool abandoned = _abandon_retries;
+            if (!abandoned) {
+                try {
+                    co_await wait_backoff(_queue, attempt, &_backoffs);
+                } catch (const std::system_error& e) {
+                    if (e.code().value() != ECANCELED || !_abandon_retries) {
+                        throw;
+                    }
+                    abandoned = true;
                 }
-                abandoned = true;
             }
             if (abandoned || _abandon_retries) {
                 rawstd_warning(

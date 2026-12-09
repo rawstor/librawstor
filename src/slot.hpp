@@ -27,6 +27,11 @@
 
 namespace rawstor {
 
+// An error retrying can never turn into success: the member answered and
+// refused the request itself (no space, no rights, a malformed request, a
+// missing object, ...), as opposed to being out of reach.
+bool is_permanent_backend_error(int error);
+
 class Slot final {
 private:
     rawio::Queue& _queue;

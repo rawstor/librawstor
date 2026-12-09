@@ -3490,6 +3490,64 @@ TEST(MirrorOstTest, close_after_every_member_failed_does_not_retry_them) {
 }
 
 /*
+ * Every member answers a write with a refusal of the request itself (no
+ * space): they are alive, so they stay in the set and the chunk does not
+ * freeze. Once they take writes again, the next one is acknowledged.
+ */
+TEST(MirrorOstTest, refusal_by_every_member_does_not_freeze_the_chunk) {
+    Queue queue(16);
+    rawstor::tests::Server server1(8761, 256);
+    rawstor::tests::Server server2(8762, 256);
+    std::string target =
+        "ost://127.0.0.1:8761/00000000-0000-7000-8000-0000000000b5,"
+        "ost://127.0.0.1:8762/00000000-0000-7000-8000-0000000000b5";
+
+    RawstorFrameMetaPayload legacy = {
+        .account_id = {},
+        .size = 1ull << 20,
+        .state = RAWSTOR_OBJECT_SYNC_STATE_CLEAN,
+        .chunk_shift = 0,
+        .width = 1,
+        .member_role = RAWSTOR_MEMBER_DATA,
+
+        .writers = 0,
+        .config =
+            {
+                .epoch = 0,
+                .sync_id = 0,
+                .sync_id_history = {},
+                .resync_owner = 0,
+                .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
+                .reserved = {},
+            },
+        .promised = {},
+        .accepted = {},
+    };
+
+    for (rawstor::tests::Server* server : {&server1, &server2}) {
+        rawstor::tests::Session s(*server);
+        s.cmd_set_object(RAWSTOR_MAGIC, 0, 0);
+        s.cmd_meta(RAWSTOR_MAGIC, 1, 0, legacy);
+        s.cmd_sync_prepare(RAWSTOR_MAGIC, 2, 0, legacy);
+        s.cmd_sync_accept(RAWSTOR_MAGIC, 4, 0, legacy);
+        // A refusal is not retried, and the session stays.
+        s.cmd_write_request(4);
+        s.cmd_write_response(RAWSTOR_MAGIC, 6, -ENOSPC);
+        s.cmd_write(RAWSTOR_MAGIC, 7, 4);
+        s.cmd_flush(RAWSTOR_MAGIC, 8, 0);
+    }
+
+    RawstorObject* object = nullptr;
+    ASSERT_EQ(target_open(queue, target, &object), 0);
+
+    std::string ping = "ping";
+    object_write(queue, object, ping.data(), ping.size(), 0, EIO);
+    object_write(queue, object, ping.data(), ping.size(), 8, 0);
+
+    EXPECT_EQ(object_close(queue, object), 0);
+}
+
+/*
  * F3 (docs/mirroring.md): open() succeeds while every member is still
  * reachable, but the first write's dirty barrier fans SET_SYNC_STATE out
  * to an empty set once both have already gone stale -- see

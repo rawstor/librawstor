@@ -2576,6 +2576,9 @@ struct Chunk::FanOutWriteState {
     size_t result = static_cast<size_t>(-1);
     bool any_success = false;
     std::vector<size_t> failed;
+    // The members in `failed` that answered and refused the request
+    // itself, rather than being out of reach.
+    std::vector<size_t> refused;
     bool has_syncing = false;
     bool syncing_ok = false;
     // A member refused the write for an epoch below its own that no
@@ -2598,6 +2601,9 @@ rawstd::Task<void> Chunk::_fan_out_write_one(
         } catch (const std::system_error& e) {
             if (e.code().value() != ESTALE) {
                 st->failed.push_back(idx);
+                if (is_permanent_backend_error(e.code().value())) {
+                    st->refused.push_back(idx);
+                }
                 co_return;
             }
         }
@@ -2789,16 +2795,26 @@ rawstd::Task<size_t> Chunk::_fan_out_write_once(
     }
 
     if (!st->any_success) {
-        // Every in-sync member failed it, each after its whole retry
-        // budget (docs/mirroring.md, F3). Nothing was acknowledged, and
-        // they leave the set like any failed member: below the write
-        // quorum the chunk freezes without contacting them again, so
-        // further writes and flushes, close()'s included, fail at once
-        // instead of spending another budget each. A single copy has no
-        // set to leave: its next write tries it again.
-        if (_members.size() > 1) {
+        // Every in-sync member failed it. Nothing was acknowledged, and
+        // the members that were out of reach, each after its whole retry
+        // budget (docs/mirroring.md, F3), leave the set like any failed
+        // member: below the write quorum the chunk freezes without
+        // contacting them again, so further writes and flushes, close()'s
+        // included, fail at once instead of spending another budget each.
+        // A member that answered and refused the request itself (no
+        // space, no rights, ...) is alive and stays: the refusal may not
+        // last. A single copy has no set to leave: its next write tries
+        // it again.
+        std::vector<size_t> unreachable;
+        for (size_t idx : st->failed) {
+            if (std::find(st->refused.begin(), st->refused.end(), idx) ==
+                st->refused.end()) {
+                unreachable.push_back(idx);
+            }
+        }
+        if (_members.size() > 1 && !unreachable.empty()) {
             try {
-                co_await _degrade(std::move(st->failed));
+                co_await _degrade(std::move(unreachable));
             } catch (const std::system_error&) {
             }
         }
