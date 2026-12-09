@@ -55,6 +55,12 @@ test_all_SOURCES = main.cpp \
                    test_target.cpp
 test_all_LDADD = $(top_builddir)/src/librawstor.la
 
+if WITH_LIBXXHASH
+if WITH_LIBURING
+test_all_SOURCES += test_raw_backend.cpp
+endif
+endif
+
 # Object::create_version()/version_remove()'s real MDS+OST wire path
 # needs a live rawstor::mdsserver::Server + rawstor::ostserver::Server pair
 # (object_env.*) -- the OST side is always built, but mds/ (and its

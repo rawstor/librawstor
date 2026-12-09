@@ -1,0 +1,771 @@
+#include "raw_backend.hpp"
+
+#include "blk_backend.hpp"
+#include "3rdparty/nlohmann/json.hpp"
+
+#include <rawlogstore/block_device.hpp>
+#include <rawlogstore/store.hpp>
+
+#include <rawstd/gpp.hpp>
+#include <rawstd/logging.h>
+#include <rawstd/uuid.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <linux/fs.h>
+#include <map>
+#include <mutex>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <unordered_map>
+
+namespace rawstor {
+namespace raw {
+
+namespace {
+
+static constexpr uint32_t kCatalogObjId       = 0;
+static constexpr uint64_t kDefaultFileBytes   = 64ULL << 20; // 64 MiB default for fresh regular file
+static constexpr uint32_t kDefaultAuSize      = 4096;
+static constexpr uint32_t kDefaultSegAus      = 1024; // 4 MiB segments
+
+struct ChunkKey {
+    RawstdUUID id;
+    uint64_t   offset;
+
+    bool operator<(const ChunkKey& o) const noexcept {
+        int c = rawstd_uuid_cmp(&id, &o.id);
+        if (c != 0) return c < 0;
+        return offset < o.offset;
+    }
+};
+
+struct VersionEntry {
+    RawstdUUID  version_id;
+    uint64_t    snap_gen = 0;
+    std::string meta_str;
+};
+
+struct ChunkEntry {
+    uint32_t                  obj_id = 0;
+    uint64_t                  size   = 0;
+    std::string               meta_str;
+    std::vector<VersionEntry> versions;
+};
+
+uint64_t detect_device_size(const std::string& path, uint64_t requested_size) {
+    struct stat st {};
+    if (::stat(path.c_str(), &st) == 0) {
+        if (S_ISBLK(st.st_mode)) {
+            int fd = ::open(path.c_str(), O_RDONLY);
+            if (fd < 0) RAWSTD_THROW_SYSTEM_ERROR(errno);
+            uint64_t sz = 0;
+            int rc = ::ioctl(fd, BLKGETSIZE64, &sz);
+            int err = errno;
+            ::close(fd);
+            if (rc != 0) RAWSTD_THROW_SYSTEM_ERROR(err);
+            return (requested_size > 0 && requested_size < sz) ? requested_size : sz;
+        }
+        if (S_ISREG(st.st_mode) && static_cast<uint64_t>(st.st_size) >= (16ULL << 20)) {
+            return static_cast<uint64_t>(st.st_size);
+        }
+    }
+    return requested_size > 0 ? requested_size : kDefaultFileBytes;
+}
+
+std::string uuid_to_str(const RawstdUUID& u) {
+    RawstdUUIDString s;
+    rawstd_uuid_to_string(&u, &s);
+    return std::string(s);
+}
+
+RawstdUUID str_to_uuid(const std::string& s) {
+    RawstdUUID u{};
+    if (rawstd_uuid_from_string(&u, s.c_str()) != 0) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    return u;
+}
+
+} // namespace
+
+struct StoreHandle {
+    std::string path;
+    std::unique_ptr<rawlog::IoUringDevice> dev;
+    std::unique_ptr<rawlog::Store>         store;
+
+    mutable std::mutex         catalog_mu;
+    uint32_t                   next_obj_id = 1;
+    std::map<ChunkKey, ChunkEntry> chunks;
+
+    void load_catalog_locked() {
+        chunks.clear();
+        next_obj_id = 1;
+        std::vector<uint8_t> blob;
+        if (!store->get_object_meta(kCatalogObjId, blob) || blob.empty()) {
+            return;
+        }
+        auto j = nlohmann::json::parse(blob.begin(), blob.end());
+        next_obj_id = j.value("next_obj_id", 1u);
+        for (const auto& item : j["chunks"]) {
+            ChunkKey key{str_to_uuid(item["id"].get<std::string>()), item["offset"].get<uint64_t>()};
+            ChunkEntry ce;
+            ce.obj_id   = item["obj_id"].get<uint32_t>();
+            ce.size     = item["size"].get<uint64_t>();
+            ce.meta_str = item["meta"].get<std::string>();
+            if (item.contains("versions")) {
+                for (const auto& v : item["versions"]) {
+                    VersionEntry ve;
+                    ve.version_id = str_to_uuid(v["version_id"].get<std::string>());
+                    ve.snap_gen   = v["snap_gen"].get<uint64_t>();
+                    ve.meta_str   = v["meta"].get<std::string>();
+                    ce.versions.push_back(std::move(ve));
+                }
+            }
+            chunks.emplace(key, std::move(ce));
+        }
+    }
+
+    void persist_catalog_locked() {
+        nlohmann::json j;
+        j["next_obj_id"] = next_obj_id;
+        j["chunks"]      = nlohmann::json::array();
+        for (const auto& [key, ce] : chunks) {
+            nlohmann::json item;
+            item["id"]     = uuid_to_str(key.id);
+            item["offset"] = key.offset;
+            item["obj_id"] = ce.obj_id;
+            item["size"]   = ce.size;
+            item["meta"]   = ce.meta_str;
+            if (!ce.versions.empty()) {
+                item["versions"] = nlohmann::json::array();
+                for (const auto& ve : ce.versions) {
+                    nlohmann::json vj;
+                    vj["version_id"] = uuid_to_str(ve.version_id);
+                    vj["snap_gen"]   = ve.snap_gen;
+                    vj["meta"]       = ve.meta_str;
+                    item["versions"].push_back(std::move(vj));
+                }
+            }
+            j["chunks"].push_back(std::move(item));
+        }
+        std::string s = j.dump();
+        if (!store->set_object_meta(kCatalogObjId, s.data(), static_cast<uint32_t>(s.size()))) {
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        }
+        if (!store->flush()) {
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        }
+    }
+};
+
+namespace {
+
+std::mutex g_registry_mu;
+std::unordered_map<std::string, std::weak_ptr<StoreHandle>> g_registry;
+
+std::shared_ptr<StoreHandle> open_or_format_handle(const std::string& path, uint64_t req_size) {
+    std::lock_guard<std::mutex> lk(g_registry_mu);
+    auto it = g_registry.find(path);
+    if (it != g_registry.end()) {
+        if (auto sp = it->second.lock()) {
+            return sp;
+        }
+    }
+
+    uint64_t dev_bytes = detect_device_size(path, req_size);
+    auto h = std::make_shared<StoreHandle>();
+    h->path = path;
+    h->dev  = std::make_unique<rawlog::IoUringDevice>(path, dev_bytes, /*direct_io=*/true, 256);
+
+    h->store = rawlog::Store::open(h->dev.get());
+    if (!h->store) {
+        rawlog::StoreFormatConfig cfg;
+        cfg.au_size     = kDefaultAuSize;
+        cfg.seg_aus     = kDefaultSegAus;
+        cfg.total_bytes = dev_bytes;
+        h->store = rawlog::Store::format(h->dev.get(), cfg);
+        if (!h->store) {
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        }
+        if (!h->store->create_object(kCatalogObjId, 1) || !h->store->flush()) {
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> clk(h->catalog_mu);
+        h->load_catalog_locked();
+    }
+
+    g_registry[path] = h;
+    return h;
+}
+
+RawstorObjectMeta decode_to_object_meta(const std::string& meta_str) {
+    RawstorObjectMeta m{};
+    rawstor::blk::Backend::ChunkIdentity identity{};
+    rawstor::blk::Backend::meta_decode(
+        meta_str, &m.state, &m.config, &m.promised, &m.accepted, &identity
+    );
+    m.spec.size       = identity.size;
+    m.spec.width      = identity.width;
+    m.spec.chunk_size = identity.chunk_size;
+    m.member_role     = identity.member_role;
+    m.writers         = 0;
+    std::memcpy(m.account_id, identity.account.bytes, sizeof(m.account_id));
+    return m;
+}
+
+} // namespace
+
+void Backend::evict_cached_store(const std::string& path) {
+    std::lock_guard<std::mutex> lk(g_registry_mu);
+    g_registry.erase(path);
+}
+
+Backend::Backend(Private p, rawio::Queue& queue, const rawstd::URI& location) :
+    rawstor::Backend(p, queue, location) {
+    if (location.scheme() != "raw") {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+}
+
+Backend::~Backend() = default;
+
+rawstd::Task<void> Backend::_connect() {
+    std::string raw_path = location().path().str();
+    if (raw_path.empty()) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    uint64_t req_size = 0;
+    std::string path  = raw_path;
+    auto qpos = raw_path.find('?');
+    if (qpos != std::string::npos) {
+        path = raw_path.substr(0, qpos);
+        std::string query = raw_path.substr(qpos + 1);
+        auto spos = query.find("size=");
+        if (spos != std::string::npos) {
+            req_size = std::stoull(query.substr(spos + 5));
+        }
+    }
+    _handle = open_or_format_handle(path, req_size);
+    co_return;
+}
+
+rawstd::Task<void> Backend::close() {
+    _bound = false;
+    _handle.reset();
+    co_return;
+}
+
+rawstd::Task<void> Backend::leave() {
+    co_return;
+}
+
+void Backend::_write_meta(
+    const RawstdUUID& id, uint64_t offset, RawstorObjectSyncStateValue state,
+    const RawstorObjectConfig& config, const RawstorObjectBallot& promised,
+    const RawstorObjectBallot& accepted, const RawstdUUID* owner
+) {
+    std::lock_guard<std::mutex> lk(_handle->catalog_mu);
+    auto it = _handle->chunks.find(ChunkKey{id, offset});
+    if (it == _handle->chunks.end()) {
+        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+    }
+
+    RawstorObjectSyncStateValue old_state{};
+    RawstorObjectConfig old_cfg{};
+    RawstorObjectBallot old_prom{}, old_acc{};
+    rawstor::blk::Backend::ChunkIdentity identity{};
+    rawstor::blk::Backend::meta_decode(
+        it->second.meta_str, &old_state, &old_cfg, &old_prom, &old_acc, &identity
+    );
+    if (owner) {
+        identity.account = *owner;
+    }
+
+    it->second.meta_str = rawstor::blk::Backend::meta_encode(
+        state, config, promised, accepted, identity
+    );
+    _handle->persist_catalog_locked();
+}
+
+rawstd::Task<void> Backend::set_state(
+    const RawstdUUID& id, uint64_t offset,
+    RawstorObjectSyncStateValue expected, RawstorObjectSyncStateValue state
+) {
+    RawstorObjectMeta m = (co_await meta(id, offset, RawstdUUID{})).front();
+    if (m.state == expected) {
+        _write_meta(id, offset, state, m.config, m.promised, m.accepted);
+    }
+    co_return;
+}
+
+rawstd::Task<void> Backend::set_owner(
+    const RawstdUUID&, const RawstdUUID& id, uint64_t offset,
+    const RawstdUUID& owner
+) {
+    RawstorObjectMeta m = (co_await meta(id, offset, RawstdUUID{})).front();
+    _write_meta(id, offset, m.state, m.config, m.promised, m.accepted, &owner);
+    co_return;
+}
+
+rawstd::Task<void> Backend::list_chunks(
+    RawstdUUID id, unsigned int limit, std::vector<ChunkGroup>& chunks,
+    RawstdUUID& token, RawstdUUID account, RawstdUUID version_id,
+    std::string held_by
+) {
+    if (!held_by.empty()) {
+        RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
+    }
+    chunks.clear();
+
+    std::lock_guard<std::mutex> lk(_handle->catalog_mu);
+
+    // Group offsets by UUID (catalog map is already sorted by (id, offset))
+    std::vector<ChunkGroup> all;
+    for (const auto& [key, ce] : _handle->chunks) {
+        if (!rawstd_uuid_is_nil(&id) && rawstd_uuid_cmp(&key.id, &id) != 0) {
+            continue;
+        }
+        if (!rawstd_uuid_is_nil(&version_id)) {
+            bool has_ver = false;
+            for (const auto& ve : ce.versions) {
+                if (rawstd_uuid_cmp(&ve.version_id, &version_id) == 0) {
+                    has_ver = true;
+                    break;
+                }
+            }
+            if (!has_ver) continue;
+        }
+
+        RawstorObjectMeta m = decode_to_object_meta(ce.meta_str);
+        RawstdUUID acc{};
+        std::memcpy(acc.bytes, m.account_id, sizeof(acc.bytes));
+        if (rawstd_uuid_is_nil(&id) && !rawstd_uuid_is_nil(&account) &&
+            rawstd_uuid_cmp(&acc, &account) != 0) {
+            continue;
+        }
+
+        if (all.empty() || rawstd_uuid_cmp(&all.back().id, &key.id) != 0) {
+            ChunkGroup g{};
+            g.id      = key.id;
+            g.account = rawstd_uuid_is_nil(&id) ? acc : RawstdUUID{};
+            g.offsets.push_back(key.offset);
+            all.push_back(std::move(g));
+        } else {
+            all.back().offsets.push_back(key.offset);
+        }
+    }
+
+    if (!rawstd_uuid_is_nil(&id)) {
+        chunks = std::move(all);
+        token  = RawstdUUID{};
+        co_return;
+    }
+
+    size_t start = 0;
+    if (!rawstd_uuid_is_nil(&token)) {
+        while (start < all.size() && rawstd_uuid_cmp(&all[start].id, &token) <= 0) {
+            ++start;
+        }
+    }
+
+    unsigned int cap = (limit == 0) ? static_cast<unsigned int>(all.size()) : limit;
+    RawstdUUID next_token{};
+    for (size_t i = start; i < all.size(); ++i) {
+        if (chunks.size() >= cap) {
+            next_token = chunks.back().id;
+            break;
+        }
+        chunks.push_back(std::move(all[i]));
+    }
+    token = next_token;
+    co_return;
+}
+
+rawstd::Task<void> Backend::create(
+    const RawstdUUID&, const RawstdUUID& id, uint64_t offset,
+    const RawstorObjectSpec& sp, RawstorMemberRole member_role,
+    const RawstdUUID& owner
+) {
+    if (rawstd_uuid_is_nil(&owner)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+
+    uint64_t chunk_bytes = (sp.chunk_size != 0) ? sp.chunk_size : sp.size;
+    if (chunk_bytes == 0) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+
+    uint32_t au_size  = _handle->store->config().au_size;
+    uint32_t size_aus = static_cast<uint32_t>((chunk_bytes + au_size - 1) / au_size);
+
+    std::lock_guard<std::mutex> lk(_handle->catalog_mu);
+    ChunkKey key{id, offset};
+    if (_handle->chunks.contains(key)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EEXIST);
+    }
+
+    uint32_t obj_id = _handle->next_obj_id++;
+    if (!_handle->store->create_object(obj_id, size_aus)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
+
+    rawstor::blk::Backend::ChunkIdentity identity{};
+    identity.member_role = member_role;
+    identity.width       = sp.width;
+    identity.chunk_size  = sp.chunk_size;
+    identity.size        = sp.size;
+    identity.account     = owner;
+
+    RawstorObjectConfig cfg{};
+    RawstorObjectBallot zero_ballot{};
+
+    ChunkEntry ce;
+    ce.obj_id   = obj_id;
+    ce.size     = chunk_bytes;
+    ce.meta_str = rawstor::blk::Backend::meta_encode(
+        RAWSTOR_OBJECT_SYNC_STATE_CLEAN, cfg, zero_ballot, zero_ballot, identity
+    );
+
+    _handle->chunks.emplace(key, std::move(ce));
+    _handle->persist_catalog_locked();
+    co_return;
+}
+
+rawstd::Task<void> Backend::remove(
+    const RawstdUUID&, const RawstdUUID& id, uint64_t offset
+) {
+    std::lock_guard<std::mutex> lk(_handle->catalog_mu);
+    auto it = _handle->chunks.find(ChunkKey{id, offset});
+    if (it == _handle->chunks.end()) {
+        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+    }
+    if (!it->second.versions.empty()) {
+        RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
+    }
+    uint32_t obj_id = it->second.obj_id;
+    if (!_handle->store->delete_object(obj_id)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
+    _handle->chunks.erase(it);
+    _handle->persist_catalog_locked();
+    co_return;
+}
+
+rawstd::Task<void> Backend::create_version(
+    const RawstdUUID&, const RawstdUUID& id, uint64_t offset,
+    const RawstdUUID& version_id
+) {
+    if (rawstd_uuid_is_nil(&version_id)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    std::lock_guard<std::mutex> lk(_handle->catalog_mu);
+    auto it = _handle->chunks.find(ChunkKey{id, offset});
+    if (it == _handle->chunks.end()) {
+        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+    }
+    for (const auto& ve : it->second.versions) {
+        if (rawstd_uuid_cmp(&ve.version_id, &version_id) == 0) {
+            co_return; // idempotent
+        }
+    }
+
+    uint64_t snap_gen = 0;
+    if (!_handle->store->create_snapshot(it->second.obj_id, snap_gen)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
+    it->second.versions.push_back({version_id, snap_gen, it->second.meta_str});
+    _handle->persist_catalog_locked();
+    co_return;
+}
+
+rawstd::Task<void> Backend::remove_version(
+    const RawstdUUID&, const RawstdUUID& id, uint64_t offset,
+    const RawstdUUID& version_id
+) {
+    if (rawstd_uuid_is_nil(&version_id)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    std::lock_guard<std::mutex> lk(_handle->catalog_mu);
+    auto it = _handle->chunks.find(ChunkKey{id, offset});
+    if (it == _handle->chunks.end()) {
+        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+    }
+    auto& vers = it->second.versions;
+    auto vit = std::find_if(vers.begin(), vers.end(), [&](const VersionEntry& ve) {
+        return rawstd_uuid_cmp(&ve.version_id, &version_id) == 0;
+    });
+    if (vit == vers.end()) {
+        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+    }
+    if (!_handle->store->delete_snapshot(it->second.obj_id, vit->snap_gen)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
+    vers.erase(vit);
+    _handle->persist_catalog_locked();
+    co_return;
+}
+
+rawstd::Task<std::vector<RawstdUUID>>
+Backend::list_versions(const RawstdUUID& id, uint64_t offset) {
+    std::lock_guard<std::mutex> lk(_handle->catalog_mu);
+    auto it = _handle->chunks.find(ChunkKey{id, offset});
+    if (it == _handle->chunks.end()) {
+        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+    }
+    std::vector<RawstdUUID> out;
+    out.reserve(it->second.versions.size());
+    for (const auto& ve : it->second.versions) {
+        out.push_back(ve.version_id);
+    }
+    co_return out;
+}
+
+rawstd::Task<std::vector<RawstorObjectMeta>>
+Backend::meta(const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id) {
+    std::lock_guard<std::mutex> lk(_handle->catalog_mu);
+    auto it = _handle->chunks.find(ChunkKey{id, offset});
+    if (it == _handle->chunks.end()) {
+        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+    }
+    if (rawstd_uuid_is_nil(&version_id)) {
+        co_return std::vector<RawstorObjectMeta>{decode_to_object_meta(it->second.meta_str)};
+    }
+    for (const auto& ve : it->second.versions) {
+        if (rawstd_uuid_cmp(&ve.version_id, &version_id) == 0) {
+            co_return std::vector<RawstorObjectMeta>{decode_to_object_meta(ve.meta_str)};
+        }
+    }
+    RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+}
+
+rawstd::Task<bool> Backend::sync_prepare(
+    const RawstdUUID& id, uint64_t offset, const RawstorObjectBallot&,
+    bool proposed, RawstorObjectMeta& m
+) {
+    if (proposed) {
+        _write_meta(id, offset, m.state, m.config, m.promised, m.accepted);
+    }
+    co_return proposed;
+}
+
+rawstd::Task<bool> Backend::sync_accept(
+    const RawstdUUID& id, uint64_t offset, uint8_t, const RawstorObjectBallot&,
+    const RawstorObjectBallot&, const RawstorObjectConfig&, bool proposed,
+    RawstorObjectMeta& m
+) {
+    if (proposed) {
+        _write_meta(id, offset, m.state, m.config, m.promised, m.accepted);
+    }
+    co_return proposed;
+}
+
+rawstd::Task<RawstorLocationInfo> Backend::info() {
+    auto st = _handle->store->stats();
+    uint64_t au    = _handle->store->config().au_size;
+    uint64_t total = _handle->store->config().total_bytes;
+    uint64_t used  = st.live_aus * au;
+    RawstorLocationInfo li{};
+    li.used  = used;
+    li.total = total;
+    co_return li;
+}
+
+rawstd::Task<void> Backend::set_object(
+    const RawstdUUID&, const RawstdUUID& id, uint64_t offset, int flags
+) {
+    if (_bound) {
+        throw std::runtime_error("Object already set");
+    }
+    std::lock_guard<std::mutex> lk(_handle->catalog_mu);
+    auto it = _handle->chunks.find(ChunkKey{id, offset});
+    if (it == _handle->chunks.end()) {
+        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+    }
+    _bound_obj_id   = it->second.obj_id;
+    _bound_snap_gen = rawlog::kGenInfinity;
+    _bound_size     = it->second.size;
+    _readonly       = (flags & RAWSTOR_READONLY) != 0;
+    _bound          = true;
+    co_return;
+}
+
+rawstd::Task<void> Backend::set_version(
+    const RawstdUUID&, const RawstdUUID& object_id, uint64_t offset,
+    const RawstdUUID& version_id
+) {
+    if (_bound) {
+        throw std::runtime_error("Object already set");
+    }
+    std::lock_guard<std::mutex> lk(_handle->catalog_mu);
+    auto it = _handle->chunks.find(ChunkKey{object_id, offset});
+    if (it == _handle->chunks.end()) {
+        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+    }
+    for (const auto& ve : it->second.versions) {
+        if (rawstd_uuid_cmp(&ve.version_id, &version_id) == 0) {
+            _bound_obj_id   = it->second.obj_id;
+            _bound_snap_gen = ve.snap_gen;
+            _bound_size     = it->second.size;
+            _readonly       = true;
+            _bound          = true;
+            co_return;
+        }
+    }
+    RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+}
+
+rawstd::Task<size_t> Backend::pread(void* buf, size_t size, uint64_t offset) {
+    if (!_bound) RAWSTD_THROW_SYSTEM_ERROR(EBADF);
+    if (offset >= _bound_size) co_return 0;
+    size_t to_read = std::min<size_t>(size, _bound_size - offset);
+    if (to_read == 0) co_return 0;
+
+    if ((offset % rawlog::kBlockAlign) == 0 && (to_read % rawlog::kBlockAlign) == 0) {
+        if (!_handle->store->read_bytes(_bound_obj_id, offset, buf, to_read, _bound_snap_gen)) {
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        }
+        co_return to_read;
+    }
+
+    // Unaligned byte read fallback via 4 KiB-aligned bounce buffer
+    uint64_t a_start = (offset / rawlog::kBlockAlign) * rawlog::kBlockAlign;
+    uint64_t a_end   = ((offset + to_read + rawlog::kBlockAlign - 1) / rawlog::kBlockAlign) * rawlog::kBlockAlign;
+    rawlog::AlignedBuffer tmp(a_end - a_start, rawlog::kBlockAlign);
+    if (!_handle->store->read_bytes(_bound_obj_id, a_start, tmp.ptr, a_end - a_start, _bound_snap_gen)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
+    std::memcpy(buf, tmp.bytes() + (offset - a_start), to_read);
+    co_return to_read;
+}
+
+rawstd::Task<size_t>
+Backend::preadv(iovec* iov, unsigned int niov, size_t size, uint64_t offset) {
+    size_t done = 0;
+    for (unsigned int i = 0; i < niov && done < size; ++i) {
+        size_t chunk = std::min(iov[i].iov_len, size - done);
+        if (chunk == 0) continue;
+        size_t n = co_await pread(iov[i].iov_base, chunk, offset + done);
+        done += n;
+        if (n < chunk) break;
+    }
+    co_return done;
+}
+
+rawstd::Task<size_t> Backend::pwrite(
+    const void* buf, size_t size, uint64_t offset, bool sync, uint64_t
+) {
+    if (!_bound || _readonly) RAWSTD_THROW_SYSTEM_ERROR(EBADF);
+    if (offset + size > _bound_size) RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    if (size == 0) co_return 0;
+
+    if ((offset % rawlog::kBlockAlign) == 0 && (size % rawlog::kBlockAlign) == 0) {
+        if (!_handle->store->write_bytes(_bound_obj_id, offset, buf, size)) {
+            RAWSTD_THROW_SYSTEM_ERROR(ENOSPC);
+        }
+    } else {
+        // Unaligned byte write RMW fallback via 4 KiB-aligned bounce buffer
+        uint64_t a_start = (offset / rawlog::kBlockAlign) * rawlog::kBlockAlign;
+        uint64_t a_end   = ((offset + size + rawlog::kBlockAlign - 1) / rawlog::kBlockAlign) * rawlog::kBlockAlign;
+        rawlog::AlignedBuffer tmp(a_end - a_start, rawlog::kBlockAlign);
+        if (!_handle->store->read_bytes(_bound_obj_id, a_start, tmp.ptr, a_end - a_start)) {
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        }
+        std::memcpy(tmp.bytes() + (offset - a_start), buf, size);
+        if (!_handle->store->write_bytes(_bound_obj_id, a_start, tmp.ptr, a_end - a_start)) {
+            RAWSTD_THROW_SYSTEM_ERROR(ENOSPC);
+        }
+    }
+
+    if (sync) {
+        if (!_handle->store->flush()) RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
+    co_return size;
+}
+
+rawstd::Task<size_t> Backend::resync_pwrite(
+    const void* buf, size_t size, uint64_t offset, bool sync, uint64_t epoch
+) {
+    co_return co_await pwrite(buf, size, offset, sync, epoch);
+}
+
+rawstd::Task<size_t> Backend::pwritev(
+    const iovec* iov, unsigned int niov, size_t size, uint64_t offset,
+    bool sync, uint64_t epoch
+) {
+    size_t done = 0;
+    for (unsigned int i = 0; i < niov && done < size; ++i) {
+        size_t chunk = std::min(iov[i].iov_len, size - done);
+        if (chunk == 0) continue;
+        size_t n = co_await pwrite(iov[i].iov_base, chunk, offset + done, false, epoch);
+        done += n;
+    }
+    if (sync) {
+        if (!_handle->store->flush()) RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
+    co_return done;
+}
+
+rawstd::Task<size_t>
+Backend::discard(size_t size, uint64_t offset, uint64_t) {
+    if (!_bound || _readonly) RAWSTD_THROW_SYSTEM_ERROR(EBADF);
+    if (offset + size > _bound_size) RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+
+    uint32_t au_size = _handle->store->config().au_size;
+    uint64_t a_start = ((offset + au_size - 1) / au_size) * au_size;
+    uint64_t a_end   = ((offset + size) / au_size) * au_size;
+    if (a_end > a_start) {
+        uint32_t lba_au  = static_cast<uint32_t>(a_start / au_size);
+        uint32_t rem_aus = static_cast<uint32_t>((a_end - a_start) / au_size);
+        while (rem_aus > 0) {
+            uint16_t chunk = static_cast<uint16_t>(std::min<uint32_t>(rem_aus, 65000));
+            if (!_handle->store->discard(_bound_obj_id, lba_au, chunk)) {
+                RAWSTD_THROW_SYSTEM_ERROR(EIO);
+            }
+            lba_au  += chunk;
+            rem_aus -= chunk;
+        }
+    }
+    co_return size;
+}
+
+rawstd::Task<size_t> Backend::write_zeroes(
+    size_t size, uint64_t offset, bool /*unmap*/, bool sync, uint64_t epoch
+) {
+    if (!_bound || _readonly) RAWSTD_THROW_SYSTEM_ERROR(EBADF);
+    if (offset + size > _bound_size) RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+
+    uint32_t au_size = _handle->store->config().au_size;
+    if ((offset % au_size) == 0 && (size % au_size) == 0) {
+        // Our logstore guarantees discarded AUs read back as zero!
+        co_await discard(size, offset, epoch);
+        if (sync && !_handle->store->flush()) RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        co_return size;
+    }
+
+    // Partial-AU zeroing fallback
+    std::vector<uint8_t> zeros(size, 0);
+    co_return co_await pwrite(zeros.data(), size, offset, sync, epoch);
+}
+
+rawstd::Task<size_t> Backend::resync_write_zeroes(
+    size_t size, uint64_t offset, bool unmap, bool sync, uint64_t epoch
+) {
+    co_return co_await write_zeroes(size, offset, unmap, sync, epoch);
+}
+
+rawstd::Task<void> Backend::flush(uint64_t) {
+    if (!_bound) RAWSTD_THROW_SYSTEM_ERROR(EBADF);
+    if (!_handle->store->flush()) {
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
+    co_return;
+}
+
+} // namespace raw
+} // namespace rawstor

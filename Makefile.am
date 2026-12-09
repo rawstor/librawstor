@@ -1,18 +1,19 @@
 SUBDIRS = librawstd \
           librawio \
           librawthread \
-          librawtls \
-          src \
-          cli \
-          vhost \
-          vhost-qemu \
-          ost
+          librawtls
 
 if WITH_LIBXXHASH
 if WITH_LIBURING
     SUBDIRS += librawlogstore
 endif
 endif
+
+SUBDIRS += src \
+           cli \
+           vhost \
+           vhost-qemu \
+           ost
 
 if ENABLE_VDUSE_BACKEND
     SUBDIRS += vduse
