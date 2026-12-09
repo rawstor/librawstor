@@ -1583,6 +1583,218 @@ void test_exclusive_device_flock() {
     std::cout << "[PASS] test_exclusive_device_flock\n";
 }
 
+void test_obj_meta_preserved_after_create_compacted() {
+    // Regression: OBJ_CREATE in segment 0, OBJ_META in segment 1.
+    // Compacting segment 0 moves OBJ_CREATE to segment 2 (after OBJ_META).
+    // On reopen, replay must still preserve OBJ_META for live objects while
+    // never resurrecting deleted objects.
+    const uint64_t dev_bytes = 32ULL << 20;
+    MemBlockDevice dev(dev_bytes);
+    StoreFormatConfig cfg;
+    cfg.au_size = 4096;
+    cfg.seg_aus = 64; // 256 KiB segments -> rolls over quickly
+    cfg.total_bytes = dev_bytes;
+
+    auto store = Store::format(&dev, cfg);
+    assert(store != nullptr);
+    assert(store->create_object(1, 64));
+    assert(store->create_object(2, 64));
+    assert(store->flush());
+
+    // Push enough small meta batches to roll over from segment 0 into segment 1
+    auto blk = make_pattern(4096, 1, 900);
+    while (store->stats().meta_segments < 2) {
+        assert(store->write(1, 0, blk.data(), 1));
+        assert(store->flush());
+    }
+    assert(store->stats().meta_segments >= 2);
+
+    // Emit OBJ_META in segment 1+ (NOT segment 0!)
+    const std::string meta1 = "live-catalog-meta-v1";
+    const std::string meta2 = "doomed-catalog-meta";
+    assert(store->set_object_meta(1, meta1.data(), meta1.size()));
+    assert(store->set_object_meta(2, meta2.data(), meta2.size()));
+    assert(store->flush());
+
+    // Delete object 2 in a subsequent batch (so its OBJ_META stays in segment
+    // 1 while OBJ_DELETE is later in the log)
+    assert(store->delete_object(2));
+    assert(store->flush());
+
+    // Compact segment 0: moves OBJ_CREATE(1) to the head segment (AFTER
+    // OBJ_META(1))
+    assert(store->compact_meta_log());
+    store.reset();
+
+    OpenStatus st = OpenStatus::Ok;
+    auto reopened = Store::open(&dev, &st);
+    assert(reopened != nullptr && st == OpenStatus::Ok);
+
+    std::vector<uint8_t> got_meta;
+    assert(reopened->get_object_meta(1, got_meta));
+    assert(std::string(got_meta.begin(), got_meta.end()) == meta1);
+
+    std::vector<uint8_t> dead_meta;
+    assert(!reopened->get_object_meta(2, dead_meta));
+
+    std::cout << "[PASS] test_obj_meta_preserved_after_create_compacted\n";
+}
+
+void test_sub_au_drain_race_and_error_retry_and_quarantine() {
+    // Custom device wrapper that can inject a one-shot pread error or pause
+    // during pread to deterministically exercise:
+    // 1) concurrent full-AU write vs in-progress drain of the last cached AU;
+    // 2) transient read error during flush_sub_au_cache() retaining dirty data;
+    // 3) low-space quarantine flush during sub-AU drain of same-stripe LBAs.
+    struct HookDev : BlockDevice {
+        MemBlockDevice inner;
+        std::atomic<bool> fail_next_pread{false};
+        std::atomic<bool> pause_pread{false};
+        std::atomic<bool> in_pread{false};
+        std::atomic<bool> release_pread{false};
+
+        explicit HookDev(uint64_t bytes) : inner(bytes) {}
+        uint64_t size() const override { return inner.size(); }
+        bool pread_exact(uint64_t off, void* buf, size_t len) override {
+            if (fail_next_pread.exchange(false, std::memory_order_acq_rel)) {
+                return false;
+            }
+            if (pause_pread.exchange(false, std::memory_order_acq_rel)) {
+                in_pread.store(true, std::memory_order_release);
+                while (!release_pread.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+            }
+            return inner.pread_exact(off, buf, len);
+        }
+        bool pwrite_exact(uint64_t off, const void* buf, size_t len) override {
+            return inner.pwrite_exact(off, buf, len);
+        }
+        bool submit_batch(const std::vector<IoRequest>& reqs) override {
+            for (const auto& r : reqs) {
+                if (r.op == IoRequest::Op::READ) {
+                    if (!pread_exact(r.offset, r.buf, r.length))
+                        return false;
+                } else {
+                    if (!pwrite_exact(r.offset, r.buf, r.length))
+                        return false;
+                }
+            }
+            return true;
+        }
+        bool flush() override { return inner.flush(); }
+    };
+
+    constexpr uint32_t kAuSize = 64 * 1024;
+    const uint64_t dev_bytes = 64ULL << 20;
+    HookDev dev(dev_bytes);
+    StoreFormatConfig cfg;
+    cfg.au_size = kAuSize;
+    cfg.seg_aus = 64; // 4 MiB segments -> 16 segments total
+    cfg.total_bytes = dev_bytes;
+
+    auto store = Store::format(&dev, cfg);
+    assert(store != nullptr);
+    assert(store->create_object(1, 512));
+
+    // Seed LBA 0 on disk so partial sub-AU drain must issue a pread()
+    auto base_au = make_pattern(kAuSize, 1, 100);
+    assert(store->write_bytes(1, 0, base_au.data(), kAuSize));
+    assert(store->flush());
+
+    // --- Part 1: Transient pread error during drain must NOT lose sub-AU write
+    auto sub_slice = make_pattern(4096, 1, 200);
+    assert(store->write_bytes(1, 0, sub_slice.data(), 4096));
+    dev.fail_next_pread.store(true, std::memory_order_release);
+    assert(!store->flush()); // Fails on read() inside flush_sub_au_cache()
+
+    // Retry flush -> must still drain sub_slice and persist it!
+    assert(store->flush());
+    std::vector<uint8_t> got_slice(4096);
+    assert(store->read_bytes(1, 0, got_slice.data(), 4096));
+    assert(got_slice == sub_slice);
+
+    // --- Part 2: Concurrent full-AU write while draining the ONLY cached AU
+    auto stale_slice = make_pattern(4096, 1, 300);
+    auto newer_full_au = make_pattern(kAuSize, 1, 400);
+    assert(store->write_bytes(1, 0, stale_slice.data(), 4096));
+
+    dev.in_pread.store(false, std::memory_order_release);
+    dev.release_pread.store(false, std::memory_order_release);
+    dev.pause_pread.store(true, std::memory_order_release);
+
+    std::thread drain_thr([&] { assert(store->flush()); });
+    while (!dev.in_pread.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+
+    // Now drain_thr is mid-RMW on the ONLY cached AU!
+    // Launch a full-AU write on LBA 0: it must serialize behind drain_thr,
+    // never slip past and get overwritten by drain_thr's stale merged image!
+    std::atomic<bool> full_write_done{false};
+    std::thread full_thr([&] {
+        assert(store->write_bytes(1, 0, newer_full_au.data(), kAuSize));
+        full_write_done.store(true, std::memory_order_release);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    assert(!full_write_done.load(std::memory_order_acquire));
+
+    dev.release_pread.store(true, std::memory_order_release);
+    drain_thr.join();
+    full_thr.join();
+    assert(store->flush());
+
+    std::vector<uint8_t> got_au(kAuSize);
+    assert(store->read_bytes(1, 0, got_au.data(), kAuSize));
+    assert(got_au == newer_full_au);
+
+    // --- Part 3: Low-space quarantine flush during sub-AU drain of same-stripe
+    // LBAs (0 and 256) must NOT deadlock!
+    assert(store->create_object(2, 1024));
+    std::vector<uint8_t> filler(kAuSize, 0x5A);
+    for (uint32_t i = 0; i < 512; ++i) {
+        assert(store->write(1, i, filler.data(), 1));
+    }
+    assert(store->flush());
+    uint32_t obj2_written = 0;
+    while (obj2_written < 1024) {
+        if (!store->write(2, obj2_written, filler.data(), 1))
+            break;
+        obj2_written++;
+    }
+    assert(obj2_written > 10);
+    assert(store->flush());
+
+    // Free 8 AUs via discard + flush, then overwrite 8 AUs on obj 2 without
+    // flushing so free_aus_ drops back to reserved while quarantine_ has 8 AUs!
+    assert(store->discard(2, obj2_written - 8, 8));
+    assert(store->flush());
+    for (uint32_t i = 0; i < 8; ++i) {
+        assert(store->write(2, i, filler.data(), 1));
+    }
+    assert(store->stats().quarantined_aus >= 8);
+
+    // Stage two sub-AU writes on obj 1 at LBA 0 and LBA 256 (same rmw_stripe!)
+    auto s0 = make_pattern(4096, 1, 501);
+    auto s256 = make_pattern(4096, 1, 502);
+    assert(store->write_bytes(1, 0, s0.data(), 4096));
+    assert(store->write_bytes(1, 256ULL * kAuSize, s256.data(), 4096));
+
+    // Must trigger quarantine flush inside write() during flush_sub_au_cache()
+    // and complete without deadlocking!
+    uint64_t qf_before = store->stats().quarantine_flushes;
+    assert(store->flush());
+    assert(store->stats().quarantine_flushes > qf_before);
+    assert(store->read_bytes(1, 0, got_slice.data(), 4096) && got_slice == s0);
+    assert(
+        store->read_bytes(1, 256ULL * kAuSize, got_slice.data(), 4096) &&
+        got_slice == s256
+    );
+
+    std::cout
+        << "[PASS] test_sub_au_drain_race_and_error_retry_and_quarantine\n";
+}
+
 } // namespace
 
 int main() {
@@ -1609,6 +1821,8 @@ int main() {
     test_no_lsn_gap_after_io_error();
     test_sub_au_512k_no_corruption();
     test_exclusive_device_flock();
-    std::cout << "ALL 22 TESTS PASSED!\n";
+    test_obj_meta_preserved_after_create_compacted();
+    test_sub_au_drain_race_and_error_retry_and_quarantine();
+    std::cout << "ALL 25 TESTS PASSED!\n";
     return 0;
 }

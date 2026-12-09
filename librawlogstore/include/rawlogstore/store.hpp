@@ -699,7 +699,10 @@ private:
     // Recovery helpers
     bool replay_meta_log(const Superblock& sb);
     bool verify_batch_data_hashes(const std::vector<MetaRecord>& recs);
-    void apply_replay_record(const MetaRecord& rec);
+    void apply_replay_record(
+        const MetaRecord& rec,
+        std::unordered_map<uint32_t, std::vector<uint8_t>>& deferred_obj_metas
+    );
     void rebuild_allocator_from_ram();
 
     BlockDevice* dev_ = nullptr;

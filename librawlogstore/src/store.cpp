@@ -508,7 +508,7 @@ bool Store::delete_object(uint32_t obj_id) {
             if (static_cast<uint32_t>(it->first >> 32) == obj_id) {
                 sub_au_cache_bytes_ -= it->second.data.size();
                 it = sub_au_cache_.erase(it);
-                sub_au_active_.fetch_sub(1, std::memory_order_relaxed);
+                sub_au_active_.fetch_sub(1, std::memory_order_release);
             } else {
                 ++it;
             }
@@ -823,7 +823,10 @@ bool Store::write(
             if (ok)
                 return true;
             if (need_quarantine_flush) {
-                if (!flush())
+                if (!submit_pending_io(
+                        /*do_fsync=*/true,
+                        staged_seq_.load(std::memory_order_acquire)
+                    ))
                     return false;
                 WriteGuard lk2(mu_);
                 drain_quarantine(/*wait_for_readers=*/true);
@@ -848,7 +851,10 @@ bool Store::write(
             if (!quarantine_.empty()) {
                 stats_.quarantine_flushes++;
                 lk.unlock();
-                if (!flush())
+                if (!submit_pending_io(
+                        /*do_fsync=*/true,
+                        staged_seq_.load(std::memory_order_acquire)
+                    ))
                     return false;
                 WriteGuard lk2(mu_);
                 drain_quarantine(/*wait_for_readers=*/true);
@@ -924,39 +930,53 @@ bool Store::flush_sub_au_cache() {
         uint32_t lba_au = static_cast<uint32_t>(key & 0xFFFFFFFFu);
 
         // Serialize per-AU RMW drain against overlapping full-AU writes!
+        // Keep the entry in sub_au_cache_ (and sub_au_active_ > 0) until
+        // write() succeeds so:
+        // 1) concurrent full-AU writes cannot skip rmw_locks_ while this drain
+        //    is still in flight;
+        // 2) an I/O error on read()/write() never discards an earlier
+        //    acknowledged sub-AU write.
         std::lock_guard<std::mutex> rlk(rmw_locks_[rmw_stripe(obj_id, lba_au)]);
-        SubAuEntry entry;
+        SubAuEntry snapshot;
         {
             std::lock_guard<std::mutex> lk(sub_au_mu_);
             auto it = sub_au_cache_.find(key);
             if (it == sub_au_cache_.end())
                 continue; // Already overwritten/erased by a newer full-AU write
-            entry = std::move(it->second);
-            sub_au_cache_bytes_ -= entry.data.size();
-            sub_au_cache_.erase(it);
-            sub_au_active_.fetch_sub(1, std::memory_order_relaxed);
+            snapshot = it->second;
         }
 
-        if (entry.dirty_count != slices_per_au) {
+        bool ok = false;
+        if (snapshot.dirty_count != slices_per_au) {
             // Partial AU: read underlying AU once and merge dirty 4 KiB slices
             if (!read(obj_id, lba_au, base_buf.ptr, 1))
                 return false;
             for (uint32_t s = 0; s < slices_per_au; ++s) {
-                if (entry.test(s)) {
+                if (snapshot.test(s)) {
                     std::memcpy(
                         base_buf.bytes() + static_cast<size_t>(s) * kBlockAlign,
-                        entry.data.data() +
+                        snapshot.data.data() +
                             static_cast<size_t>(s) * kBlockAlign,
                         kBlockAlign
                     );
                 }
             }
-            if (!write(obj_id, lba_au, base_buf.ptr, 1))
-                return false;
+            ok = write(obj_id, lba_au, base_buf.ptr, 1);
         } else {
             // Full AU coalesced in RAM: ZERO RMW!
-            if (!write(obj_id, lba_au, entry.data.data(), 1))
-                return false;
+            ok = write(obj_id, lba_au, snapshot.data.data(), 1);
+        }
+        if (!ok)
+            return false;
+
+        {
+            std::lock_guard<std::mutex> lk(sub_au_mu_);
+            auto it = sub_au_cache_.find(key);
+            if (it != sub_au_cache_.end()) {
+                sub_au_cache_bytes_ -= it->second.data.size();
+                sub_au_cache_.erase(it);
+                sub_au_active_.fetch_sub(1, std::memory_order_release);
+            }
         }
     }
     return true;
@@ -990,6 +1010,13 @@ bool Store::write_bytes(
                     std::lock_guard<std::mutex> rlk(
                         rmw_locks_[rmw_stripe(obj_id, lba)]
                     );
+                    if (!write(
+                            obj_id, lba,
+                            bytes + pos + static_cast<size_t>(i) * cfg_.au_size,
+                            1
+                        )) {
+                        return false;
+                    }
                     {
                         std::lock_guard<std::mutex> lk(sub_au_mu_);
                         auto it = sub_au_cache_.find(
@@ -999,16 +1026,9 @@ bool Store::write_bytes(
                             sub_au_cache_bytes_ -= it->second.data.size();
                             sub_au_cache_.erase(it);
                             sub_au_active_.fetch_sub(
-                                1, std::memory_order_relaxed
+                                1, std::memory_order_release
                             );
                         }
-                    }
-                    if (!write(
-                            obj_id, lba,
-                            bytes + pos + static_cast<size_t>(i) * cfg_.au_size,
-                            1
-                        )) {
-                        return false;
                     }
                 }
             } else {
@@ -1039,6 +1059,8 @@ bool Store::write_bytes(
             std::lock_guard<std::mutex> rlk(
                 rmw_locks_[rmw_stripe(obj_id, lba_au)]
             );
+            if (!write(obj_id, lba_au, bytes + pos, 1))
+                return false;
             {
                 std::lock_guard<std::mutex> lk(sub_au_mu_);
                 auto it = sub_au_cache_.find(
@@ -1047,11 +1069,9 @@ bool Store::write_bytes(
                 if (it != sub_au_cache_.end()) {
                     sub_au_cache_bytes_ -= it->second.data.size();
                     sub_au_cache_.erase(it);
-                    sub_au_active_.fetch_sub(1, std::memory_order_relaxed);
+                    sub_au_active_.fetch_sub(1, std::memory_order_release);
                 }
             }
-            if (!write(obj_id, lba_au, bytes + pos, 1))
-                return false;
         } else {
             uint64_t key = (static_cast<uint64_t>(obj_id) << 32) | lba_au;
             // Enforce RAM cap on sparse sub-AU cache before inserting a new AU
@@ -1079,7 +1099,7 @@ bool Store::write_bytes(
                 if (entry.data.empty()) {
                     entry.init(cfg_.au_size, slices_per_au);
                     sub_au_cache_bytes_ += entry.data.size();
-                    sub_au_active_.fetch_add(1, std::memory_order_relaxed);
+                    sub_au_active_.fetch_add(1, std::memory_order_release);
                 }
                 std::memcpy(entry.data.data() + in_au, bytes + pos, take);
                 uint32_t s_start = in_au / kBlockAlign;
@@ -1088,16 +1108,20 @@ bool Store::write_bytes(
                     entry.set(s_start + s);
                 }
                 if (entry.dirty_count == slices_per_au) {
-                    sub_au_cache_bytes_ -= entry.data.size();
-                    ready_full_au = std::move(entry.data);
-                    sub_au_cache_.erase(key);
-                    sub_au_active_.fetch_sub(1, std::memory_order_relaxed);
+                    ready_full_au = entry.data;
                 }
             }
             if (!ready_full_au.empty()) {
                 // Entire AU coalesced in RAM -> write directly with ZERO RMW!
                 if (!write(obj_id, lba_au, ready_full_au.data(), 1))
                     return false;
+                std::lock_guard<std::mutex> lk(sub_au_mu_);
+                auto it = sub_au_cache_.find(key);
+                if (it != sub_au_cache_.end()) {
+                    sub_au_cache_bytes_ -= it->second.data.size();
+                    sub_au_cache_.erase(it);
+                    sub_au_active_.fetch_sub(1, std::memory_order_release);
+                }
             }
         }
         pos += take;
@@ -1114,11 +1138,8 @@ bool Store::read_bytes(
     auto* out = static_cast<uint8_t*>(buf);
 
     if ((byte_off % cfg_.au_size) == 0 && (len % cfg_.au_size) == 0) {
-        bool has_overlay = false;
-        if (snap_gen == kGenInfinity) {
-            std::lock_guard<std::mutex> lk(sub_au_mu_);
-            has_overlay = !sub_au_cache_.empty();
-        }
+        bool has_overlay = (snap_gen == kGenInfinity) &&
+                           (sub_au_active_.load(std::memory_order_acquire) > 0);
         if (!has_overlay) {
             uint64_t start_au = byte_off / cfg_.au_size;
             uint64_t rem_aus = len / cfg_.au_size;
@@ -1581,7 +1602,10 @@ bool Store::prepare(
             if (!quarantine_.empty()) {
                 stats_.quarantine_flushes++;
                 lk.unlock();
-                if (!flush())
+                if (!submit_pending_io(
+                        /*do_fsync=*/true,
+                        staged_seq_.load(std::memory_order_acquire)
+                    ))
                     return false;
                 WriteGuard lk2(mu_);
                 drain_quarantine(/*wait_for_readers=*/true);
@@ -3380,7 +3404,10 @@ bool Store::verify_batch_data_hashes(const std::vector<MetaRecord>& recs) {
     return true;
 }
 
-void Store::apply_replay_record(const MetaRecord& rec) {
+void Store::apply_replay_record(
+    const MetaRecord& rec,
+    std::unordered_map<uint32_t, std::vector<uint8_t>>& deferred_obj_metas
+) {
     auto ensure_obj = [&](uint32_t obj_id,
                           uint32_t min_size_aus) -> ObjectState& {
         auto it = objects_.find(obj_id);
@@ -3389,6 +3416,11 @@ void Store::apply_replay_record(const MetaRecord& rec) {
             obj.id = obj_id;
             obj.cur_gen = 0;
             obj.live.resize_aus(min_size_aus);
+            auto dit = deferred_obj_metas.find(obj_id);
+            if (dit != deferred_obj_metas.end()) {
+                obj.meta_blob = std::move(dit->second);
+                deferred_obj_metas.erase(dit);
+            }
             it = objects_.emplace(obj_id, std::move(obj)).first;
         } else if (min_size_aus > it->second.live.size_aus()) {
             it->second.live.resize_aus(min_size_aus);
@@ -3406,6 +3438,7 @@ void Store::apply_replay_record(const MetaRecord& rec) {
     }
     case MetaOp::OBJ_DELETE: {
         objects_.erase(rec.obj_id);
+        deferred_obj_metas.erase(rec.obj_id);
         break;
     }
     case MetaOp::PUT: {
@@ -3727,6 +3760,8 @@ bool Store::replay_meta_log(const Superblock& sb) {
     uint32_t final_off = 0;
     uint64_t final_lsn = sb.meta_tail_lsn;
 
+    std::unordered_map<uint32_t, std::vector<uint8_t>> deferred_obj_metas;
+
     for (const auto& b : batches) {
         if (b.lsn > proven_durable && b.flags == kBatchFlagNormal) {
             if (!verify_batch_data_hashes(b.recs)) {
@@ -3735,7 +3770,7 @@ bool Store::replay_meta_log(const Superblock& sb) {
         }
         if (b.flags == kBatchFlagNormal) {
             for (const auto& rec : b.recs) {
-                apply_replay_record(rec);
+                apply_replay_record(rec, deferred_obj_metas);
             }
         } else if (b.flags == kBatchFlagDenseRegion) {
             for (const auto& dr : b.dense) {
@@ -3743,6 +3778,11 @@ bool Store::replay_meta_log(const Superblock& sb) {
                 if (it == objects_.end()) {
                     ObjectState obj;
                     obj.id = dr.obj_id;
+                    auto dit = deferred_obj_metas.find(dr.obj_id);
+                    if (dit != deferred_obj_metas.end()) {
+                        obj.meta_blob = std::move(dit->second);
+                        deferred_obj_metas.erase(dit);
+                    }
                     it = objects_.emplace(dr.obj_id, std::move(obj)).first;
                 }
                 it->second.live.import_dense_region(dr);
@@ -3751,6 +3791,9 @@ bool Store::replay_meta_log(const Superblock& sb) {
             auto it = objects_.find(b.obj_meta.obj_id);
             if (it != objects_.end()) {
                 it->second.meta_blob = b.obj_meta.blob;
+                deferred_obj_metas.erase(b.obj_meta.obj_id);
+            } else {
+                deferred_obj_metas[b.obj_meta.obj_id] = b.obj_meta.blob;
             }
         }
 
