@@ -3,6 +3,9 @@ name: dist
 on:
   push:
 
+permissions:
+  contents: read
+
 jobs:
   linter:
 
