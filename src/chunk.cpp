@@ -1215,8 +1215,9 @@ void Chunk::_unlock() noexcept {
 // is safe to let unwind through a throwing constructor.
 Chunk::Chunk(
     Private, rawio::Queue& queue, const RawstdUUID& id, uint64_t offset,
-    bool readonly, bool force, RawstorObjectSpec spec, const RawstdUUID& owner,
-    std::vector<Member> members, std::shared_ptr<MirrorControl> control
+    bool readonly, bool force, RawstorObjectSpec spec,
+    const std::optional<RawstdUUID>& owner, std::vector<Member> members,
+    std::shared_ptr<MirrorControl> control
 ) :
     _queue(queue),
     _id(id),
@@ -1770,9 +1771,10 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     members.reserve(locations.size());
     reachable = 0;
     RawstorObjectSpec spec = agreed ? agreed->spec : RawstorObjectSpec{};
-    RawstdUUID owner{};
+    std::optional<RawstdUUID> owner;
     if (agreed) {
-        memcpy(owner.bytes, agreed->account_id, sizeof(owner.bytes));
+        owner.emplace();
+        memcpy(owner->bytes, agreed->account_id, sizeof(owner->bytes));
     }
     for (size_t i = 0; i < locations.size(); ++i) {
         members.push_back(
@@ -4586,7 +4588,7 @@ rawstd::DetachedTask Chunk::_probe_tick() {
     uint64_t offset = _offset;
     const bool data_io = !_members[idx].witness;
     const RawstorObjectSpec spec = _spec;
-    const RawstdUUID owner = _owner;
+    const std::optional<RawstdUUID> owner = _owner;
     // The replacement serves the session of the Slot it replaces.
     const RawstdUUID session =
         _members[idx].slot ? _members[idx].slot->session_id() : RawstdUUID{};
@@ -4619,9 +4621,12 @@ rawstd::DetachedTask Chunk::_probe_tick() {
             if (_below_write_quorum(_in_sync_members())) {
                 RAWSTD_THROW_SYSTEM_ERROR(ENOTCONN);
             }
+            if (!owner) {
+                RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+            }
             co_await slot->create(
                 id, offset, spec,
-                data_io ? RAWSTOR_MEMBER_DATA : RAWSTOR_MEMBER_WITNESS, owner
+                data_io ? RAWSTOR_MEMBER_DATA : RAWSTOR_MEMBER_WITNESS, *owner
             );
             meta = co_await open_member(
                 *slot, id, offset, 0, RawstdUUID{}, data_io, session
