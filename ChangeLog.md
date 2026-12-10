@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - CLI help and usage errors are reported before TLS initialization.
 - Closing a mirrored object whose members all died returns within one retry budget instead of minutes.
+- A chunk without writes in flight excludes a dead mirror member within one retry budget of the failure instead of one more.
 - A mirror member left behind further than the sync ID history reaches is resynced instead of the open being refused as a split brain.
 - Retrying an `mds://` resize after an ownership transfer gives the chunk copies the earlier attempt made the current owner instead of leaving the former one.
 
