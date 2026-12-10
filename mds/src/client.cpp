@@ -623,10 +623,15 @@ rawstd::Task<void> Client::_dispatch(
                 client->_transport->peer(), head.cmd, {},
                 scoped ? uuid_of(payload.account_id) : RawstdUUID{}
             );
-            // An account's client lists its own account, whatever it asked
-            // for; anyone else lists the scope it asked for.
+            // An account's client lists its own account and no other, the nil
+            // UUID included; anyone else lists the scope it asked for.
             std::optional<RawstdUUID> account;
             if (!rawstd_uuid_is_nil(&access.account)) {
+                const RawstdUUID requested = uuid_of(payload.account_id);
+                if (scoped &&
+                    rawstd_uuid_cmp(&access.account, &requested) != 0) {
+                    RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+                }
                 account = access.account;
             } else if (scoped) {
                 account = uuid_of(payload.account_id);
