@@ -138,18 +138,19 @@ class TestTarget(unittest.TestCase):
             target = rawstor.Location(f"file://{temp_dir}").create(
                 size=65536, width=1)
             config = rawstor.librawstor.ObjectConfig(
-                epoch=1, sync_id=41, role=rawstor.OBJECT_MEMBER_IN_SYNC)
+                epoch=1, sync_history=(41, 0, 0, 0, 0),
+                role=rawstor.OBJECT_MEMBER_IN_SYNC)
             self.assertTrue(target.sync_accept(config, 5, 1))
-            self.assertEqual(target.meta()[0].sync_id, 41)
+            self.assertEqual(target.meta()[0].sync_history[0], 41)
             # A copy keeps its own state when it accepts a configuration.
             self.assertEqual(target.meta()[0].state,
                              rawstor.OBJECT_SYNC_STATE_CLEAN)
-            config.sync_id = 42
+            config.sync_history = (42, 0, 0, 0, 0)
             # A ballot at or below the accepted one is refused.
             self.assertFalse(target.sync_accept(config, 5, 1))
-            self.assertEqual(target.meta()[0].sync_id, 41)
+            self.assertEqual(target.meta()[0].sync_history[0], 41)
             self.assertTrue(target.sync_accept(config, 6, 1))
-            self.assertEqual(target.meta()[0].sync_id, 42)
+            self.assertEqual(target.meta()[0].sync_history[0], 42)
             config.epoch = 2
             config.role = rawstor.OBJECT_MEMBER_HEALING
             self.assertTrue(target.sync_accept(config, 7, 1))

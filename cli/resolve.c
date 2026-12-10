@@ -222,14 +222,14 @@ static int resolve_chunk(
 
     /* The new sync_id must dominate every other reachable mirror's own
      * sync_id (docs/mirroring.md's dominance rule, Object::
-     * _reconcile_sync_set() in src/object.cpp): its own sync_id_history
-     * must contain each of theirs, or the next open still sees disjoint
-     * histories and refuses with -ENOTRECOVERABLE again. This includes
+     * _reconcile_sync_set() in src/object.cpp): its own ancestors in
+     * sync_history must contain each of theirs, or the next open still sees
+     * disjoint histories and refuses with -ENOTRECOVERABLE again. This includes
      * every OTHER winner's own current sync_id too, in case they were
      * declared jointly authoritative despite having diverged from each
      * other on paper (e.g. a manually-restored backup copied to more than
      * one member) -- only members left out of --winner get resynced. */
-    uint64_t history[RAWSTOR_OBJECT_SYNC_ID_HISTORY] = {0};
+    uint64_t history[RAWSTOR_OBJECT_SYNC_HISTORY - 1] = {0};
     size_t history_len = 0;
     uint64_t max_epoch = 0;
     uint64_t max_ballot = 0;
@@ -251,12 +251,12 @@ static int resolve_chunk(
         if (is_winner(winners, num_winners, (size_t)i)) {
             continue;
         }
-        if (m->config.sync_id == 0 ||
-            history_contains(history, history_len, m->config.sync_id)) {
+        if (m->config.sync_history[0] == 0 ||
+            history_contains(history, history_len, m->config.sync_history[0])) {
             continue;
         }
-        if (history_len < RAWSTOR_OBJECT_SYNC_ID_HISTORY) {
-            history[history_len++] = m->config.sync_id;
+        if (history_len < RAWSTOR_OBJECT_SYNC_HISTORY - 1) {
+            history[history_len++] = m->config.sync_history[0];
         } else {
             dropped++;
         }
@@ -265,9 +265,9 @@ static int resolve_chunk(
         fprintf(
             stderr,
             "warning: chunk[%llx]: %d other mirror sync_id(s) didn't fit "
-            "in the new sync_id_history (capacity %d); those mirrors "
+            "in the new sync_history (capacity %d); those mirrors "
             "will still resync, just not via a recorded ancestry\n",
-            (unsigned long long)offset, dropped, RAWSTOR_OBJECT_SYNC_ID_HISTORY
+            (unsigned long long)offset, dropped, RAWSTOR_OBJECT_SYNC_HISTORY - 1
         );
     }
 
@@ -278,8 +278,8 @@ static int resolve_chunk(
         return rawstd_exitcode_for_errno(EOVERFLOW);
     }
     new_config.epoch = max_epoch + 1;
-    new_config.sync_id = random_sync_id();
-    memcpy(new_config.sync_id_history, history, sizeof(history));
+    new_config.sync_history[0] = random_sync_id();
+    memcpy(&new_config.sync_history[1], history, sizeof(history));
     new_config.role = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
 
     /* The operator is the register's only proposer for this one decision:
@@ -341,9 +341,9 @@ static int resolve_chunk(
     /* The operator declares the winners consistent. Each accepts HEALING
      * first, then IN_SYNC at a higher epoch, clearing its own LOST mark. */
     struct RawstorObjectConfig heal_config = new_config;
-    heal_config.sync_id = metas[winners[0]].config.sync_id;
-    if (heal_config.sync_id == new_config.sync_id) {
-        heal_config.sync_id = 0;
+    heal_config.sync_history[0] = metas[winners[0]].config.sync_history[0];
+    if (heal_config.sync_history[0] == new_config.sync_history[0]) {
+        heal_config.sync_history[0] = 0;
     }
     heal_config.resync_owner = ballot.proposer;
     heal_config.role = RAWSTOR_OBJECT_MEMBER_HEALING;
@@ -381,11 +381,11 @@ static int resolve_chunk(
         snprintf(slot_buf, sizeof(slot_buf), "%zu", winners[i]);
         snprintf(
             old_sync_buf, sizeof(old_sync_buf), "%llx",
-            (unsigned long long)metas[winners[i]].config.sync_id
+            (unsigned long long)metas[winners[i]].config.sync_history[0]
         );
         snprintf(
             new_sync_buf, sizeof(new_sync_buf), "%llx",
-            (unsigned long long)new_config.sync_id
+            (unsigned long long)new_config.sync_history[0]
         );
         snprintf(
             old_epoch_buf, sizeof(old_epoch_buf), "%llu",

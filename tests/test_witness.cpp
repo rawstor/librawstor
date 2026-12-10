@@ -170,8 +170,10 @@ TEST_F(WitnessTest, metadata_only_creation_and_clean_close) {
     EXPECT_EQ(metadata[2].spec.width, 2u);
     EXPECT_EQ(run(*queue, target->spec(*queue)).width, 2u);
     EXPECT_EQ(metadata[2].state, RAWSTOR_OBJECT_SYNC_STATE_CLEAN);
-    EXPECT_EQ(metadata[2].config.sync_id, metadata[0].config.sync_id);
-    EXPECT_NE(metadata[2].config.sync_id, 0u);
+    EXPECT_EQ(
+        metadata[2].config.sync_history[0], metadata[0].config.sync_history[0]
+    );
+    EXPECT_NE(metadata[2].config.sync_history[0], 0u);
 }
 
 TEST_F(WitnessTest, rejects_member_role_inconsistent_with_location_order) {
@@ -198,7 +200,7 @@ TEST_F(WitnessTest, rejects_member_role_inconsistent_with_location_order) {
 TEST_F(WitnessTest, clean_witness_allows_one_data_member_down) {
     create();
     seed();
-    auto previous = metas()[2].config.sync_id;
+    auto previous = metas()[2].config.sync_history[0];
     HiddenLocation offline(b);
     auto object = run(*queue, target->open(*queue, 0));
     std::string data(5, '\0');
@@ -206,9 +208,36 @@ TEST_F(WitnessTest, clean_witness_allows_one_data_member_down) {
     EXPECT_EQ(data, "hello");
     write(*object, "newer");
     auto metadata = metas();
-    EXPECT_NE(metadata[2].config.sync_id, previous);
-    EXPECT_EQ(metadata[2].config.sync_id, metadata[0].config.sync_id);
+    EXPECT_NE(metadata[2].config.sync_history[0], previous);
+    EXPECT_EQ(
+        metadata[2].config.sync_history[0], metadata[0].config.sync_history[0]
+    );
     run(*queue, object->close(true));
+}
+
+TEST_F(WitnessTest, witness_never_takes_a_sync_set_no_data_member_took) {
+    auto server_b = std::make_unique<rawstor::tests::ObjectEnv>(29621, 29622);
+    create("", "ost://127.0.0.1:29622");
+    auto object = run(*queue, target->open(*queue, 0));
+    write(*object);
+    const auto before = metas();
+    server_b.reset();
+    {
+        // The survivor answers the data write on its open file, but not the
+        // configuration that excludes its peer.
+        HiddenLocation offline(a);
+        std::string value = "newer";
+        EXPECT_THROW(
+            run(*queue, object->pwrite(value.data(), value.size(), 0, false)),
+            std::system_error
+        );
+        const auto witness_record = metas()[2];
+        EXPECT_EQ(
+            witness_record.config.sync_history[0],
+            before[2].config.sync_history[0]
+        );
+    }
+    EXPECT_THROW(run(*queue, object->close(false)), std::system_error);
 }
 
 TEST_F(WitnessTest, degraded_witness_only_approves_recorded_survivor) {
@@ -250,7 +279,8 @@ TEST_F(WitnessTest, empty_witness_abstains_and_data_quorum_reattaches) {
     bool rejoined = false;
     for (unsigned i = 0; i < 2000; ++i) {
         auto metadata = metas();
-        if (metadata[2].config.sync_id == metadata[0].config.sync_id &&
+        if (metadata[2].config.sync_history[0] ==
+                metadata[0].config.sync_history[0] &&
             metadata[2].config.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC) {
             rejoined = true;
             break;
@@ -259,15 +289,17 @@ TEST_F(WitnessTest, empty_witness_abstains_and_data_quorum_reattaches) {
     }
     ASSERT_TRUE(rejoined);
     run(*queue, object->close(true));
-    EXPECT_EQ(metas()[2].config.sync_id, metas()[0].config.sync_id);
+    EXPECT_EQ(
+        metas()[2].config.sync_history[0], metas()[0].config.sync_history[0]
+    );
 }
 
 TEST_F(WitnessTest, witness_newer_generation_vetoes_ancestor) {
     create();
     seed();
     auto config = proposed_config();
-    config.config.sync_id_history[0] = config.config.sync_id;
-    config.config.sync_id ^= 0x12345678;
+    config.config.sync_history[1] = config.config.sync_history[0];
+    config.config.sync_history[0] ^= 0x12345678;
     ++config.config.epoch;
     config.roles[1] = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
     run(*queue, rawstor::tests::force_config(*queue, *target, 0, config));
@@ -283,11 +315,11 @@ namespace {
 rawstor::tests::Configuration
 five_sets_on(rawstor::tests::Configuration config, uint64_t epoch_ahead) {
     config.config.epoch += epoch_ahead;
-    config.config.sync_id = 0x5555555555555555ull;
-    config.config.sync_id_history[0] = 0x4444444444444444ull;
-    config.config.sync_id_history[1] = 0x3333333333333333ull;
-    config.config.sync_id_history[2] = 0x2222222222222222ull;
-    config.config.sync_id_history[3] = 0x1111111111111111ull;
+    config.config.sync_history[0] = 0x5555555555555555ull;
+    config.config.sync_history[1] = 0x4444444444444444ull;
+    config.config.sync_history[2] = 0x3333333333333333ull;
+    config.config.sync_history[3] = 0x2222222222222222ull;
+    config.config.sync_history[4] = 0x1111111111111111ull;
     return config;
 }
 
@@ -311,7 +343,8 @@ TEST_F(WitnessTest, data_member_left_behind_beyond_the_history_is_resynced) {
     bool rejoined = false;
     for (unsigned i = 0; i < 2000; ++i) {
         auto metadata = metas();
-        if (metadata[0].config.sync_id == metadata[1].config.sync_id &&
+        if (metadata[0].config.sync_history[0] ==
+                metadata[1].config.sync_history[0] &&
             metadata[0].config.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC) {
             rejoined = true;
             break;
@@ -320,7 +353,9 @@ TEST_F(WitnessTest, data_member_left_behind_beyond_the_history_is_resynced) {
     }
     ASSERT_TRUE(rejoined);
     run(*queue, object->close(true));
-    EXPECT_EQ(metas()[0].config.sync_id, metas()[1].config.sync_id);
+    EXPECT_EQ(
+        metas()[0].config.sync_history[0], metas()[1].config.sync_history[0]
+    );
 }
 
 // The returning member is not at a lower epoch than the majority: it may
@@ -334,11 +369,11 @@ TEST_F(WitnessTest, member_of_the_same_epoch_on_another_lineage_is_refused) {
     set_witness_config(survivor);
 
     auto other = survivor;
-    other.config.sync_id = 0x7777777777777777ull;
-    other.config.sync_id_history[0] = 0x6666666666666666ull;
-    other.config.sync_id_history[1] = 0;
-    other.config.sync_id_history[2] = 0;
-    other.config.sync_id_history[3] = 0;
+    other.config.sync_history[0] = 0x7777777777777777ull;
+    other.config.sync_history[1] = 0x6666666666666666ull;
+    other.config.sync_history[2] = 0;
+    other.config.sync_history[3] = 0;
+    other.config.sync_history[4] = 0;
     other.roles[0] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
     run(*queue, rawstor::tests::force_config(*queue, *target, 0, other));
     refused();
@@ -357,7 +392,10 @@ TEST_F(WitnessTest, partial_decision_on_witness_keeps_the_set) {
     for (size_t i = 0; i < metadata.size(); ++i) {
         EXPECT_EQ(metadata[i].config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC) << i;
         EXPECT_EQ(metadata[i].config.epoch, metadata[2].config.epoch) << i;
-        EXPECT_EQ(metadata[i].config.sync_id, metadata[2].config.sync_id) << i;
+        EXPECT_EQ(
+            metadata[i].config.sync_history[0],
+            metadata[2].config.sync_history[0]
+        ) << i;
     }
 }
 
@@ -377,7 +415,10 @@ TEST_F(WitnessTest, partial_decision_on_witness_waits_for_all) {
     auto metadata = metas();
     for (size_t i = 0; i < metadata.size(); ++i) {
         EXPECT_EQ(metadata[i].config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC) << i;
-        EXPECT_EQ(metadata[i].config.sync_id, metadata[2].config.sync_id) << i;
+        EXPECT_EQ(
+            metadata[i].config.sync_history[0],
+            metadata[2].config.sync_history[0]
+        ) << i;
     }
 }
 
@@ -394,7 +435,10 @@ TEST_F(WitnessTest, partial_decision_on_a_data_member_keeps_the_set) {
     for (size_t i = 0; i < metadata.size(); ++i) {
         EXPECT_EQ(metadata[i].config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC) << i;
         EXPECT_EQ(metadata[i].config.epoch, metadata[0].config.epoch) << i;
-        EXPECT_EQ(metadata[i].config.sync_id, metadata[0].config.sync_id) << i;
+        EXPECT_EQ(
+            metadata[i].config.sync_history[0],
+            metadata[0].config.sync_history[0]
+        ) << i;
     }
 }
 
@@ -493,7 +537,9 @@ TEST_F(
     servers.reset();
     write(*object, "newer");
     auto metadata = metas();
-    EXPECT_EQ(metadata[2].config.sync_id, metadata[0].config.sync_id);
+    EXPECT_EQ(
+        metadata[2].config.sync_history[0], metadata[0].config.sync_history[0]
+    );
     EXPECT_LT(metadata[1].config.epoch, metadata[2].config.epoch);
     run(*queue, object->close(false));
     object = run(*queue, target->open(*queue, 0));
@@ -516,7 +562,8 @@ TEST_F(WitnessTest, witness_quorum_recreates_missing_copy_and_resyncs) {
     bool synced = false;
     for (unsigned i = 0; i < 2000; ++i) {
         metadata = metas();
-        if (metadata[1].config.sync_id == metadata[0].config.sync_id &&
+        if (metadata[1].config.sync_history[0] ==
+                metadata[0].config.sync_history[0] &&
             metadata[1].config.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC) {
             synced = true;
             break;
@@ -525,7 +572,9 @@ TEST_F(WitnessTest, witness_quorum_recreates_missing_copy_and_resyncs) {
     }
     ASSERT_TRUE(synced);
     run(*queue, object->close(true));
-    EXPECT_EQ(metas()[2].config.sync_id, metas()[0].config.sync_id);
+    EXPECT_EQ(
+        metas()[2].config.sync_history[0], metas()[0].config.sync_history[0]
+    );
     HiddenLocation offline(a);
     object = run(*queue, target->open(*queue, 0));
     std::string data(5, '\0');
@@ -557,17 +606,17 @@ TEST_F(WitnessTest, readonly_open_never_rewrites_witness) {
     set_witness_config(config);
     auto object = run(*queue, target->open(*queue, RAWSTOR_READONLY));
     run(*queue, object->close(true));
-    EXPECT_EQ(metas()[2].config.sync_id, config.config.sync_id);
+    EXPECT_EQ(metas()[2].config.sync_history[0], config.config.sync_history[0]);
 }
 
 TEST_F(WitnessTest, newly_created_object_can_open_degraded_before_first_write) {
     create();
-    auto previous = metas()[2].config.sync_id;
+    auto previous = metas()[2].config.sync_history[0];
     ASSERT_NE(previous, 0u);
     HiddenLocation offline(b);
     auto object = run(*queue, target->open(*queue, 0));
     write(*object);
-    EXPECT_NE(metas()[2].config.sync_id, previous);
+    EXPECT_NE(metas()[2].config.sync_history[0], previous);
     run(*queue, object->close(true));
 }
 
@@ -622,9 +671,13 @@ TEST_F(WitnessTest, witness_records_and_votes_are_per_chunk) {
         run(*queue, run(*queue, target->chunks(*queue)).front().meta(*queue));
     auto second =
         run(*queue, run(*queue, target->chunks(*queue)).at(1).meta(*queue));
-    EXPECT_EQ(first[2].config.sync_id, first[0].config.sync_id);
-    EXPECT_EQ(second[2].config.sync_id, second[0].config.sync_id);
-    EXPECT_NE(first[2].config.sync_id, second[2].config.sync_id);
+    EXPECT_EQ(first[2].config.sync_history[0], first[0].config.sync_history[0]);
+    EXPECT_EQ(
+        second[2].config.sync_history[0], second[0].config.sync_history[0]
+    );
+    EXPECT_NE(
+        first[2].config.sync_history[0], second[2].config.sync_history[0]
+    );
 }
 
 TEST_F(
@@ -732,8 +785,12 @@ TEST_F(WitnessTest, four_data_members_write_and_restart_on_half_plus_witness) {
     write(*object, "newer");
     auto metadata = metas();
     ASSERT_EQ(metadata.size(), 5u);
-    EXPECT_EQ(metadata[4].config.sync_id, metadata[0].config.sync_id);
-    EXPECT_EQ(metadata[4].config.sync_id, metadata[1].config.sync_id);
+    EXPECT_EQ(
+        metadata[4].config.sync_history[0], metadata[0].config.sync_history[0]
+    );
+    EXPECT_EQ(
+        metadata[4].config.sync_history[0], metadata[1].config.sync_history[0]
+    );
     EXPECT_LT(metadata[2].config.epoch, metadata[4].config.epoch);
     EXPECT_LT(metadata[3].config.epoch, metadata[4].config.epoch);
     EXPECT_EQ(metadata[4].config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
@@ -792,8 +849,12 @@ TEST_F(WitnessTest, four_runtime_degrade_persists_witness_before_ack) {
     server_d.reset();
     write(*object, "newer");
     auto metadata = metas();
-    EXPECT_EQ(metadata[4].config.sync_id, metadata[0].config.sync_id);
-    EXPECT_EQ(metadata[4].config.sync_id, metadata[1].config.sync_id);
+    EXPECT_EQ(
+        metadata[4].config.sync_history[0], metadata[0].config.sync_history[0]
+    );
+    EXPECT_EQ(
+        metadata[4].config.sync_history[0], metadata[1].config.sync_history[0]
+    );
     EXPECT_LT(metadata[2].config.epoch, metadata[4].config.epoch);
     EXPECT_LT(metadata[3].config.epoch, metadata[4].config.epoch);
     run(*queue, object->close(false));
@@ -830,8 +891,12 @@ TEST_F(WitnessTest, four_data_members_continue_on_three_without_witness) {
     write(*object, "newer");
     auto metadata = metas();
     EXPECT_LT(metadata[4].config.epoch, metadata[0].config.epoch);
-    EXPECT_EQ(metadata[1].config.sync_id, metadata[0].config.sync_id);
-    EXPECT_EQ(metadata[2].config.sync_id, metadata[0].config.sync_id);
+    EXPECT_EQ(
+        metadata[1].config.sync_history[0], metadata[0].config.sync_history[0]
+    );
+    EXPECT_EQ(
+        metadata[2].config.sync_history[0], metadata[0].config.sync_history[0]
+    );
     run(*queue, object->close(true));
 }
 
@@ -851,7 +916,9 @@ TEST_F(WitnessTest, six_data_members_write_on_three_plus_witness) {
     HiddenLocation offline_d(d), offline_e(e), offline_f(f);
     auto object = run(*queue, target->open(*queue, 0));
     write(*object, "newer");
-    EXPECT_EQ(metas()[6].config.sync_id, metas()[0].config.sync_id);
+    EXPECT_EQ(
+        metas()[6].config.sync_history[0], metas()[0].config.sync_history[0]
+    );
     run(*queue, object->close(false));
     object = run(*queue, target->open(*queue, 0));
     run(*queue, object->close(true));
@@ -872,14 +939,17 @@ TEST_F(WitnessTest, rejects_witness_with_single_data_member) {
 TEST_F(WitnessTest, metadata_failure_records_final_composition_before_ack) {
     rawstor::tests::TmpDir c, d;
     create_four(c.uri(), d.uri());
-    auto previous = metas()[0].config.sync_id;
+    auto previous = metas()[0].config.sync_history[0];
     auto object = run(*queue, target->open(*queue, 0));
     HiddenLocation offline_d(d);
     write(*object, "newer");
     auto metadata = metas();
-    EXPECT_NE(metadata[0].config.sync_id, previous);
+    EXPECT_NE(metadata[0].config.sync_history[0], previous);
     for (size_t index : {0u, 1u, 2u, 4u}) {
-        EXPECT_EQ(metadata[index].config.sync_id, metadata[0].config.sync_id);
+        EXPECT_EQ(
+            metadata[index].config.sync_history[0],
+            metadata[0].config.sync_history[0]
+        );
         EXPECT_LT(metadata[3].config.epoch, metadata[index].config.epoch);
         EXPECT_EQ(metadata[4].config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     }
@@ -990,8 +1060,12 @@ TEST_F(WitnessTest, concurrent_writer_queues_share_half_plus_witness) {
     ASSERT_EQ(failures.load(), 0u);
     auto metadata = metas();
     EXPECT_EQ(metadata[4].state, RAWSTOR_OBJECT_SYNC_STATE_CLEAN);
-    EXPECT_EQ(metadata[4].config.sync_id, metadata[0].config.sync_id);
-    EXPECT_EQ(metadata[4].config.sync_id, metadata[1].config.sync_id);
+    EXPECT_EQ(
+        metadata[4].config.sync_history[0], metadata[0].config.sync_history[0]
+    );
+    EXPECT_EQ(
+        metadata[4].config.sync_history[0], metadata[1].config.sync_history[0]
+    );
     auto object = run(*queue, target->open(*queue, 0));
     for (size_t index = 0; index < writers; ++index) {
         std::string expected = "writer-" + std::to_string(index);
@@ -1033,7 +1107,8 @@ TEST_F(WitnessTest, returning_witness_rejoins_without_data_io) {
     bool rejoined = false;
     for (unsigned i = 0; i < 2000; ++i) {
         auto metadata = metas();
-        if (metadata[2].config.sync_id == metadata[0].config.sync_id &&
+        if (metadata[2].config.sync_history[0] ==
+                metadata[0].config.sync_history[0] &&
             metadata[2].config.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC) {
             rejoined = true;
             break;
@@ -1062,7 +1137,8 @@ TEST_F(WitnessTest, witness_rejoin_without_client_write_closes_cleanly) {
     bool rejoined = false;
     for (unsigned i = 0; i < 2000; ++i) {
         auto metadata = metas();
-        if (metadata[2].config.sync_id == metadata[0].config.sync_id &&
+        if (metadata[2].config.sync_history[0] ==
+                metadata[0].config.sync_history[0] &&
             metadata[2].config.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC) {
             rejoined = true;
             break;
@@ -1301,12 +1377,15 @@ TEST_F(WitnessTest, creation_initializes_plain_mirror_configuration) {
     auto records =
         run(*queue, run(*queue, data.chunks(*queue)).front().meta(*queue));
     ASSERT_EQ(records.size(), 2u);
-    ASSERT_NE(records.front().config.sync_id, 0u);
+    ASSERT_NE(records.front().config.sync_history[0], 0u);
     for (const auto& record : records) {
         EXPECT_EQ(record.member_role, RAWSTOR_MEMBER_DATA);
         EXPECT_EQ(record.state, RAWSTOR_OBJECT_SYNC_STATE_CLEAN);
         EXPECT_EQ(record.config.epoch, 1u);
-        EXPECT_EQ(record.config.sync_id, records.front().config.sync_id);
+        EXPECT_EQ(
+            record.config.sync_history[0],
+            records.front().config.sync_history[0]
+        );
 
         EXPECT_EQ(record.config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     }
@@ -1439,7 +1518,10 @@ TEST_F(WitnessTest, conflicting_member_shapes_require_an_agreeing_quorum) {
         );
         run(*queue, object->close(true));
         auto records = metas();
-        EXPECT_NE(records[index].config.sync_id, records[1].config.sync_id);
+        EXPECT_NE(
+            records[index].config.sync_history[0],
+            records[1].config.sync_history[0]
+        );
         EXPECT_EQ(records[index].spec.size, oversized.size);
         auto missing =
             run(*queue, rawstor::Slot::create(*queue, rawstd::URI(b.uri())));
@@ -1531,8 +1613,10 @@ TEST_F(WitnessTest, data_only_mirror_uses_the_matching_quorum) {
     }
     auto record = run(*queue, divergent->meta(id, 0)).front();
     EXPECT_EQ(record.spec.size, wrong.size);
-    EXPECT_EQ(record.config.sync_id, config.config.sync_id);
-    EXPECT_NE(metas()[0].config.sync_id, metas()[1].config.sync_id);
+    EXPECT_EQ(record.config.sync_history[0], config.config.sync_history[0]);
+    EXPECT_NE(
+        metas()[0].config.sync_history[0], metas()[1].config.sync_history[0]
+    );
     run(*queue, divergent->close());
 }
 
@@ -1570,10 +1654,12 @@ TEST_F(WitnessTest, divergent_spec_fields_do_not_override_the_quorum) {
             tail.size()
         );
         run(*queue, object->close(true));
-        EXPECT_NE(metas()[0].config.sync_id, metas()[1].config.sync_id);
+        EXPECT_NE(
+            metas()[0].config.sync_history[0], metas()[1].config.sync_history[0]
+        );
         EXPECT_EQ(
-            run(*queue, slot->meta(id, 0)).front().config.sync_id,
-            config.config.sync_id
+            run(*queue, slot->meta(id, 0)).front().config.sync_history[0],
+            config.config.sync_history[0]
         );
         run(*queue, slot->close());
     }
@@ -1612,7 +1698,9 @@ TEST_F(WitnessTest, replacements_use_the_quorum_spec_with_a_divergent_member) {
         run(*queue, object->close(true));
         auto records = metas();
         EXPECT_EQ(records[index].spec.size, wrong.size);
-        EXPECT_EQ(records[index].config.sync_id, config.config.sync_id);
+        EXPECT_EQ(
+            records[index].config.sync_history[0], config.config.sync_history[0]
+        );
         EXPECT_EQ(records[1].spec.size, spec.size);
         EXPECT_LT(
             records[index].config.epoch,
@@ -1712,9 +1800,11 @@ TEST_F(WitnessTest, repaired_spec_rejoins_through_the_probe) {
         run(*queue, pause(*queue));
     }
     auto records = metas();
-    EXPECT_NE(records[2].config.sync_id, records[0].config.sync_id);
+    EXPECT_NE(
+        records[2].config.sync_history[0], records[0].config.sync_history[0]
+    );
     EXPECT_EQ(records[2].spec.size, wrong.size);
-    EXPECT_EQ(records[2].config.sync_id, config.config.sync_id);
+    EXPECT_EQ(records[2].config.sync_history[0], config.config.sync_history[0]);
     // The probe owns recreation while this mirror is open. Removing the
     // divergent copy lets it allocate the canonical shape without racing
     // a second creator in this test.
@@ -1725,7 +1815,8 @@ TEST_F(WitnessTest, repaired_spec_rejoins_through_the_probe) {
         records = metas();
         rejoined = records[2].config.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC &&
                    records[2].config.epoch == records[0].config.epoch &&
-                   records[2].config.sync_id == records[0].config.sync_id;
+                   records[2].config.sync_history[0] ==
+                       records[0].config.sync_history[0];
     }
     EXPECT_TRUE(rejoined);
     EXPECT_EQ(records[2].spec.size, spec.size);
@@ -1770,7 +1861,8 @@ TEST_F(WitnessTest, resync_commit_rechecks_the_returned_spec) {
         auto record =
             run(*queue, run(*queue, data.chunks(*queue)).front().meta(*queue))
                 .front();
-        excluded = record.config.sync_id != metadata[0].config.sync_id &&
+        excluded = record.config.sync_history[0] !=
+                       metadata[0].config.sync_history[0] &&
                    record.config.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC &&
                    record.config.resync_owner == 0;
     }

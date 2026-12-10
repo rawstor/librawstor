@@ -42,16 +42,16 @@ static const char* role_to_string(const struct RawstorObjectConfig* config) {
     }
 }
 
-/* Stored ancestors are newest first; the lineage is written oldest first,
- * followed by the current sync id, space-separated. All ids use hexadecimal
+/* The stored sync ids are newest first, the current one at entry 0; the
+ * lineage is written oldest first, space-separated. All ids use hexadecimal
  * notation. */
 static void format_sync_ids(
     const struct RawstorObjectConfig* config, char* buf, size_t size
 ) {
     size_t len = 0;
     buf[0] = '\0';
-    for (size_t i = RAWSTOR_OBJECT_SYNC_ID_HISTORY; i > 0; --i) {
-        uint64_t id = config->sync_id_history[i - 1];
+    for (size_t i = RAWSTOR_OBJECT_SYNC_HISTORY; i > 1; --i) {
+        uint64_t id = config->sync_history[i - 1];
         if (id != 0 && len < size) {
             len += (size_t)snprintf(
                 buf + len, size - len, "%llx ", (unsigned long long)id
@@ -60,7 +60,8 @@ static void format_sync_ids(
     }
     if (len < size) {
         snprintf(
-            buf + len, size - len, "%llx", (unsigned long long)config->sync_id
+            buf + len, size - len, "%llx",
+            (unsigned long long)config->sync_history[0]
         );
     }
 }
