@@ -593,6 +593,7 @@ rawstd::Task<void> Backend::create(
     ChunkKey key{id, offset};
     uint32_t obj_id = 0;
     std::shared_ptr<rawthread::Wake> create_wake;
+    uint32_t retry_obj_id = 0;
     bool retry_pending = false;
     {
         std::lock_guard<std::mutex> lk(_handle->catalog_mu);
@@ -609,6 +610,7 @@ rawstd::Task<void> Backend::create(
                 co_return;
             }
             create_wake = existing->second.create_wake;
+            retry_obj_id = existing->second.obj_id;
             retry_pending = true;
         } else {
             obj_id = _handle->next_obj_id++;
@@ -651,7 +653,10 @@ rawstd::Task<void> Backend::create(
         co_await create_wake->wait(_queue);
         std::lock_guard<std::mutex> lk(_handle->catalog_mu);
         auto it = _handle->chunks.find(key);
-        if (it == _handle->chunks.end() || !it->second.create_durable) {
+        if (it == _handle->chunks.end() || !it->second.create_durable ||
+            it->second.obj_id != retry_obj_id ||
+            rawstd_uuid_cmp(&it->second.create_idem_key, &idempotency_key) !=
+                0) {
             RAWSTD_THROW_SYSTEM_ERROR(EIO);
         }
         co_return;

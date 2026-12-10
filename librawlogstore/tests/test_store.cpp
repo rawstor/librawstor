@@ -953,6 +953,13 @@ void test_sparse_object_map_allocates_only_written_regions() {
     assert(reopened->read(1, UINT32_MAX - 1, got.data(), 1));
     assert(got == zero);
 
+    auto written = make_pattern(4096, 1, 1500);
+    assert(reopened->write(1, UINT32_MAX - 1, written.data(), 1));
+    assert(reopened->stats().extent_regions == 1);
+    assert(reopened->discard(1, UINT32_MAX - 1, 1));
+    assert(reopened->stats().extent_regions == 0);
+    assert(reopened->stats().map_ram_bytes < 4096);
+
     std::cout
         << "[PASS] test_sparse_object_map_allocates_only_written_regions\n";
 }
@@ -1683,6 +1690,28 @@ void test_obj_meta_preserved_after_create_compacted() {
 
     std::vector<uint8_t> dead_meta;
     assert(!reopened->get_object_meta(2, dead_meta));
+    reopened.reset();
+
+    // Compaction must persist the LSN of every compacted batch as durable. A
+    // corrupt non-initial batch in the new tail must therefore reject open.
+    Superblock sbs[2]{};
+    assert(dev.pread_exact(0, &sbs[0], sizeof(Superblock)));
+    assert(dev.pread_exact(kBlockAlign, &sbs[1], sizeof(Superblock)));
+    const Superblock& active =
+        sbs[1].sb_seqno > sbs[0].sb_seqno ? sbs[1] : sbs[0];
+    uint64_t tail_off = 8192 + static_cast<uint64_t>(active.meta_tail_seg) *
+                                   cfg.seg_aus * cfg.au_size;
+    MetaBatchHeader second{};
+    assert(dev.pread_exact(tail_off + kBlockAlign, &second, sizeof(second)));
+    assert(second.magic == kMetaBatchMagic);
+    assert(second.lsn == active.meta_tail_lsn + 1);
+    assert(second.lsn <= active.durable_lsn);
+    second.magic ^= 0xFF;
+    assert(dev.pwrite_exact(
+        tail_off + kBlockAlign, &second.magic, sizeof(second.magic)
+    ));
+    auto rejected = Store::open(&dev, &st);
+    assert(rejected == nullptr && st == OpenStatus::Corrupt);
 
     std::cout << "[PASS] test_obj_meta_preserved_after_create_compacted\n";
 }
@@ -1788,6 +1817,7 @@ void test_sub_au_drain_race_and_error_retry_and_quarantine() {
     while (!full_write_started.load(std::memory_order_acquire)) {
         std::this_thread::yield();
     }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
     assert(!full_write_done.load(std::memory_order_acquire));
 
     dev.release_pread.store(true, std::memory_order_release);

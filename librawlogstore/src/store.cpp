@@ -3172,6 +3172,8 @@ rawstd::Task<bool> Store::compact_oldest_meta_seg(
 
     AlignedBuffer sb_buf(kBlockAlign, kBlockAlign);
     Superblock sb = make_superblock(next_entry);
+    sb.durable_lsn = last_lsn;
+    sb.checksum = compute_sb_checksum(sb);
     std::memcpy(sb_buf.ptr, &sb, sizeof(sb));
     uint64_t slot_off = (sb.sb_seqno & 1) ? kBlockAlign : 0;
     {

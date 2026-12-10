@@ -352,6 +352,8 @@ void AdaptiveMap::clear_range(
             reg.extents = std::move(next);
         }
 
+        if (!reg.is_dense() && reg.extents.empty())
+            regions_.erase(rit);
         cur_lba += take;
         rem -= take;
     }
