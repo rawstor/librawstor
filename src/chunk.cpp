@@ -4150,11 +4150,12 @@ rawstd::DetachedTask Chunk::_lost_watch() {
             }
             if (failure) {
                 // A member that cannot answer after its whole retry budget
-                // is out of reach like one that failed a write. While DIRTY
-                // it is excluded here, so a chunk no write is waiting on
-                // does not leave it to the first write that comes, which
-                // would spend a budget of its own.
-                if (unreachable && _control->dirty()) {
+                // is out of reach like one that failed a write, and is
+                // excluded here (while CLEAN the recording waits for the
+                // dirty gate), so a chunk no write is waiting on does not
+                // leave it to the first write that comes, which would spend
+                // a budget of its own.
+                if (unreachable) {
                     try {
                         co_await _degrade({data[k]});
                     } catch (const std::system_error&) {
