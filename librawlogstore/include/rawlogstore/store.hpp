@@ -185,8 +185,7 @@ public:
     bool delete_snapshot(uint32_t obj_id, uint64_t snap_gen);
     std::vector<uint64_t> list_snapshots(uint32_t obj_id) const;
 
-    // Durability flush: submits data + meta in parallel, then persists the
-    // durable LSN in the superblock after the data/metadata FSYNC.
+    // Durability flush: submits data + meta in parallel, then issues one FSYNC.
     bool flush();
 
     // Non-blocking async flush onto caller's AsyncIoQueue (with automatic

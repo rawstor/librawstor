@@ -21,11 +21,11 @@ Offset 0          4 KiB             8 KiB (data_offset)                         
 | (4 KiB, even)   | (4 KiB, odd)    | [META] -> [DATA] -> [DATA] -> [META] -> [FREE] -> ...     |
 +-----------------+-----------------+-----------------------------------------------------------+
   ping-pong via sb_seqno & 1          META segments are linked via LINK_NEXT_SEG;
-  updated on flush and tail moves     grow/shrink dynamically from the shared pool (2 FREE reserved)
+  updated when meta_tail_seg moves    grow/shrink dynamically from the shared pool (2 FREE reserved)
 ```
 
-### 1.1. Superblock (80 bytes, padded to 4 KiB)
-Two copies at offsets `0` and `4096` (ping-pong by `sb_seqno & 1`). Every successful non-empty `flush()` persists the wave's last LSN in `durable_lsn`; advancing `meta_tail_seg` after incremental compaction also updates the superblock.
+### 1.1. Superblock (72 bytes, padded to 4 KiB)
+Two copies at offsets `0` and `4096` (ping-pong by `sb_seqno & 1`). The superblock is written on `format()` and when advancing `meta_tail_seg` after incremental compaction of the oldest `META` segment.
 
 ```cpp
 struct alignas(8) Superblock {
@@ -40,9 +40,8 @@ struct alignas(8) Superblock {
     uint32_t meta_tail_seg;    // ID of the oldest active META segment
     uint32_t reserved0;
     uint64_t meta_tail_lsn;    // first LSN at offset 0 of meta_tail_seg
-    uint64_t durable_lsn;      // highest LSN covered by a completed flush
     uint64_t checksum;         // XXH3_64bits over the struct (with checksum = 0)
-}; // 80 bytes (padded to 4096 bytes)
+}; // 72 bytes (padded to 4096 bytes)
 ```
 
 ### 1.2. Meta-Log Batch (48-byte header, batch aligned to 4 KiB)
@@ -110,7 +109,7 @@ flowchart LR
 | Operation | Data Area Writes | Meta-Log Writes | `FSYNC` Barriers | Notes |
 |---|---|---|---|---|
 | **`write()` (no flush)** | **0** (buffered in RAM `staging_`, up to 4 MiB) | **0** (in RAM `stg.meta`) | **0** | Repeated 4K writes to the same `lba` in the same generation coalesce **in-place in RAM** (0 allocs, 0 disk writes). Overflowing the 4 MiB staging buffer submits data+meta without `FSYNC`. |
-| **`flush()`** | All dirty slots from `flushing` (coalesced contiguous runs) | Data/metadata batches, then a superblock with the wave's durable LSN | **2** (or fewer with group-commit piggybacking) | The first `FSYNC` makes the wave durable; the second persists its durable LSN. Then quarantined blocks are freed. |
+| **`flush()`** | All dirty slots from `flushing` (coalesced contiguous runs) | Data/metadata batches | **1** (or **0** with group-commit piggybacking) | The `FSYNC` makes the wave durable. Then `durable_lsn` advances and quarantined blocks are freed. |
 | **`prepare(tx_id)`** | Written to new RoW `pba` (via `staging_`) | 1 `PREPARE` (40 B) | **0** (until `flush`) | Old `lba` is **not overwritten** and stays readable until `commit`. |
 | **`commit(tx_id)` / `abort(tx_id)`** | **0** | 1 `COMMIT` / `ABORT` (40 B) | **0** (until `flush`) | On `abort`, staged `pba` extents are quarantined. |
 | **`create_snapshot()`** | **0** | 1 `SNAP_CREATE` (40 B) | **0** (until `flush`) | O(1), increments `obj.cur_gen`. |
@@ -125,7 +124,7 @@ flowchart LR
 ### Crash Recovery (`Store::open`)
 1. Read `Superblock #0` and `#1`; select the valid copy with the highest `sb_seqno` (returning `OpenStatus::Unformatted` only when all 8 KiB are zero, and `OpenStatus::Corrupt` / `IoError` / `UnsupportedVersion` on errors so existing stores are never wiped).
 2. Stream the active `META` segment chain starting from `meta_tail_seg` with `expected_lsn = meta_tail_lsn`, verifying `magic`, `lsn`, and `header_and_body_hash`. The first invalid or missing batch ends recovery; never scan past a gap or apply a later batch.
-3. Take `proven_durable` from the superblock's `durable_lsn`, persisted only after the corresponding wave passed `FSYNC`. A gap at or below this LSN is metadata corruption and makes `open()` fail instead of silently discarding acknowledged data.
+3. Take `proven_durable` from the last batch in the valid prefix (`durable_lsn` is nondecreasing). A later batch carries the LSN that had passed `FSYNC` before that batch was submitted.
 4. For all batches with `lsn <= proven_durable`, data is guaranteed to have survived an earlier `FSYNC` — apply without reading data blocks.
 5. For the remaining tail (`lsn > proven_durable`), read the referenced physical blocks from the Data Area and verify `XXH3_64bits(data) == rec.data_hash`. If any block in a batch did not reach disk (power loss / reorder / torn write), **that batch and everything after it is cleanly discarded**. Previously durable data remains intact thanks to RoW + quarantine up to `durable_lsn`.
 6. Rebuild `used_bitmap_` and O(1) `segments_` buckets in a single pass from the recovered in-RAM metadata.

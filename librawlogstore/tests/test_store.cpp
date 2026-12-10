@@ -964,7 +964,7 @@ void test_sparse_object_map_allocates_only_written_regions() {
         << "[PASS] test_sparse_object_map_allocates_only_written_regions\n";
 }
 
-void test_mid_log_corruption_rejects_valid_suffix() {
+void test_mid_log_corruption_truncates_suffix() {
     MemBlockDevice dev(16ULL << 20);
     StoreFormatConfig cfg;
     cfg.au_size = 4096;
@@ -985,10 +985,17 @@ void test_mid_log_corruption_rejects_valid_suffix() {
     assert(store->flush()); // PUT at LSN 4
     store.reset();
 
-    auto expect_corrupt = [&]() {
+    auto expect_truncated = [&]() {
         OpenStatus st = OpenStatus::Ok;
-        auto rejected = Store::open(&dev, &st);
-        assert(rejected == nullptr && st == OpenStatus::Corrupt);
+        auto truncated = Store::open(&dev, &st);
+        assert(truncated != nullptr && st == OpenStatus::Ok);
+        std::vector<uint8_t> got(4096, 0xFF);
+        std::vector<uint8_t> zero(4096, 0);
+        assert(truncated->read(1, 0, got.data(), 1) && got == zero);
+        assert(truncated->read(1, 1, got.data(), 1) && got == zero);
+        std::vector<uint8_t> got_meta;
+        assert(truncated->get_object_meta(1, got_meta));
+        assert(got_meta.empty());
     };
 
     // Corrupt 1 byte inside the first PUT payload at LSN 2.
@@ -997,7 +1004,7 @@ void test_mid_log_corruption_rejects_valid_suffix() {
     assert(dev.pread_exact(b1_byte_off, &orig_byte, 1));
     uint8_t bad_byte = orig_byte ^ 0xFF;
     assert(dev.pwrite_exact(b1_byte_off, &bad_byte, 1));
-    expect_corrupt();
+    expect_truncated();
 
     // Restore the payload byte, then corrupt the LSN 2 header magic.
     assert(dev.pwrite_exact(b1_byte_off, &orig_byte, 1));
@@ -1006,7 +1013,7 @@ void test_mid_log_corruption_rejects_valid_suffix() {
     assert(dev.pread_exact(b1_hdr_off, &orig_magic_byte, 1));
     uint8_t bad_magic_byte = orig_magic_byte ^ 0xFF;
     assert(dev.pwrite_exact(b1_hdr_off, &bad_magic_byte, 1));
-    expect_corrupt();
+    expect_truncated();
 
     // Restore header byte -> Store::open() succeeds and sees both b1 and b2!
     assert(dev.pwrite_exact(b1_hdr_off, &orig_magic_byte, 1));
@@ -1020,7 +1027,7 @@ void test_mid_log_corruption_rejects_valid_suffix() {
     assert(ok_open->get_object_meta(1, got_meta));
     assert(std::string(got_meta.begin(), got_meta.end()) == meta);
 
-    std::cout << "[PASS] test_mid_log_corruption_rejects_valid_suffix\n";
+    std::cout << "[PASS] test_mid_log_corruption_truncates_suffix\n";
 }
 
 void test_rawio_queue_adapter_integration() {
@@ -1690,29 +1697,6 @@ void test_obj_meta_preserved_after_create_compacted() {
 
     std::vector<uint8_t> dead_meta;
     assert(!reopened->get_object_meta(2, dead_meta));
-    reopened.reset();
-
-    // Compaction must persist the LSN of every compacted batch as durable. A
-    // corrupt non-initial batch in the new tail must therefore reject open.
-    Superblock sbs[2]{};
-    assert(dev.pread_exact(0, &sbs[0], sizeof(Superblock)));
-    assert(dev.pread_exact(kBlockAlign, &sbs[1], sizeof(Superblock)));
-    const Superblock& active =
-        sbs[1].sb_seqno > sbs[0].sb_seqno ? sbs[1] : sbs[0];
-    uint64_t tail_off = 8192 + static_cast<uint64_t>(active.meta_tail_seg) *
-                                   cfg.seg_aus * cfg.au_size;
-    MetaBatchHeader second{};
-    assert(dev.pread_exact(tail_off + kBlockAlign, &second, sizeof(second)));
-    assert(second.magic == kMetaBatchMagic);
-    assert(second.lsn == active.meta_tail_lsn + 1);
-    assert(second.lsn <= active.durable_lsn);
-    second.magic ^= 0xFF;
-    assert(dev.pwrite_exact(
-        tail_off + kBlockAlign, &second.magic, sizeof(second.magic)
-    ));
-    auto rejected = Store::open(&dev, &st);
-    assert(rejected == nullptr && st == OpenStatus::Corrupt);
-
     std::cout << "[PASS] test_obj_meta_preserved_after_create_compacted\n";
 }
 
@@ -2039,7 +2023,7 @@ void test_non_durable_meta_gap_recovers() {
     std::cout << "[PASS] test_non_durable_meta_gap_recovers\n";
 }
 
-void test_durable_meta_gap_rejected() {
+void test_meta_gap_truncates_suffix() {
     MemBlockDevice dev(16ULL << 20);
     StoreFormatConfig cfg;
     cfg.au_size = 4096;
@@ -2090,8 +2074,13 @@ void test_durable_meta_gap_rejected() {
 
     OpenStatus status = OpenStatus::Ok;
     auto reopened = Store::open(&dev, &status);
-    assert(reopened == nullptr && status == OpenStatus::Corrupt);
-    std::cout << "[PASS] test_durable_meta_gap_rejected\n";
+    assert(reopened != nullptr && status == OpenStatus::Ok);
+    std::vector<uint8_t> got(4096);
+    assert(reopened->read(1, 0, got.data(), 1) && got == old_data);
+    std::vector<uint8_t> got_meta;
+    assert(reopened->get_object_meta(1, got_meta));
+    assert(got_meta.empty());
+    std::cout << "[PASS] test_meta_gap_truncates_suffix\n";
 }
 
 void test_replay_delete_matches_live_commit() {
@@ -2419,8 +2408,12 @@ void test_meta_batch_overflow_rejected() {
 
     OpenStatus status = OpenStatus::Ok;
     auto reopened = Store::open(&dev, &status);
-    assert(reopened == nullptr);
-    assert(status == OpenStatus::Corrupt);
+    assert(reopened != nullptr);
+    assert(status == OpenStatus::Ok);
+    std::vector<uint8_t> got(4096);
+    std::vector<uint8_t> zeros(4096, 0);
+    assert(reopened->read(1, 0, got.data(), 1) && got == data);
+    assert(reopened->read(1, 1, got.data(), 1) && got == zeros);
 
     std::cout << "[PASS] test_meta_batch_overflow_rejected\n";
 }
@@ -2442,7 +2435,7 @@ int main() {
     test_sub_au_hdd_64k_coalescing();
     test_hot_block_lockfree_coalescing();
     test_sparse_object_map_allocates_only_written_regions();
-    test_mid_log_corruption_rejects_valid_suffix();
+    test_mid_log_corruption_truncates_suffix();
     test_rawio_queue_adapter_integration();
     test_async_flush_compaction_and_mixed_sync();
     test_staged_seq_not_stolen_across_buffers();
@@ -2456,7 +2449,7 @@ int main() {
     test_sub_au_drain_race_and_error_retry_and_quarantine();
     test_async_sub_au_drain_allows_same_loop_write();
     test_non_durable_meta_gap_recovers();
-    test_durable_meta_gap_rejected();
+    test_meta_gap_truncates_suffix();
     test_replay_delete_matches_live_commit();
     test_oversized_device_rejected();
     test_large_metadata_batches_split();

@@ -36,7 +36,6 @@ struct alignas(8) Superblock {
     uint32_t meta_tail_seg; // first active META segment ID
     uint32_t reserved0;
     uint64_t meta_tail_lsn; // first LSN at offset 0 of meta_tail_seg
-    uint64_t durable_lsn;   // highest LSN fsynced before this superblock
     uint64_t checksum;      // XXH3_64bits of struct excluding checksum
 };
 static_assert(sizeof(Superblock) <= kBlockAlign);

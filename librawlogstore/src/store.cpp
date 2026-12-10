@@ -2447,25 +2447,6 @@ rawstd::Task<bool> Store::flush_wave(
             if (co_await op != 0)
                 co_return fail_and_retain();
         }
-        if (do_fsync) {
-            AlignedBuffer sb_buf(kBlockAlign, kBlockAlign);
-            Superblock sb = make_superblock(meta_chain_.front());
-            sb.durable_lsn = batch_lsn;
-            sb.checksum = compute_sb_checksum(sb);
-            std::memcpy(sb_buf.ptr, &sb, sizeof(sb));
-            uint64_t slot_off = (sb.sb_seqno & 1) ? kBlockAlign : 0;
-            AsyncOpAwaitable write_op;
-            q->pwrite(slot_off, sb_buf.ptr, kBlockAlign, [&write_op](int err) {
-                write_op.complete(err);
-            });
-            if (co_await write_op != 0)
-                co_return fail_and_retain();
-            AsyncOpAwaitable fsync_op;
-            q->fsync([&fsync_op](int err) { fsync_op.complete(err); });
-            if (co_await fsync_op != 0)
-                co_return fail_and_retain();
-        }
-
         bool more_staged_after_retry = false;
         {
             WriteGuard lk(mu_);
@@ -2675,7 +2656,6 @@ Superblock Store::make_superblock(const MetaSegEntry& tail) {
     sb.sb_seqno = sb_seqno_++;
     sb.meta_tail_seg = tail.seg_id;
     sb.meta_tail_lsn = tail.first_lsn;
-    sb.durable_lsn = durable_lsn_;
     sb.checksum = compute_sb_checksum(sb);
     return sb;
 }
@@ -3172,8 +3152,6 @@ rawstd::Task<bool> Store::compact_oldest_meta_seg(
 
     AlignedBuffer sb_buf(kBlockAlign, kBlockAlign);
     Superblock sb = make_superblock(next_entry);
-    sb.durable_lsn = last_lsn;
-    sb.checksum = compute_sb_checksum(sb);
     std::memcpy(sb_buf.ptr, &sb, sizeof(sb));
     uint64_t slot_off = (sb.sb_seqno & 1) ? kBlockAlign : 0;
     {
@@ -3381,6 +3359,7 @@ bool Store::replay_meta_log(const Superblock& sb) {
 
     struct ParsedBatch {
         uint64_t lsn;
+        uint64_t durable_lsn;
         uint32_t seg_id;
         uint32_t next_off;
         uint32_t flags;
@@ -3419,13 +3398,12 @@ bool Store::replay_meta_log(const Superblock& sb) {
                     return false; // Tail segment's first batch was fsynced
                                   // before SB update -> corrupt!
                 }
-                if (expected_lsn <= sb.durable_lsn)
-                    return false;
                 break;
             }
 
             ParsedBatch pb;
             pb.lsn = batch.hdr.lsn;
+            pb.durable_lsn = batch.hdr.durable_lsn;
             pb.seg_id = cur_seg;
             pb.next_off = pos + batch.hdr.total_bytes;
             pb.flags = batch.hdr.flags;
@@ -3465,7 +3443,7 @@ bool Store::replay_meta_log(const Superblock& sb) {
         cur_seg = next_seg;
     }
 
-    uint64_t proven_durable = sb.durable_lsn;
+    uint64_t proven_durable = batches.empty() ? 0 : batches.back().durable_lsn;
     uint32_t final_seg = sb.meta_tail_seg;
     uint32_t final_off = 0;
     uint64_t final_lsn = sb.meta_tail_lsn;
