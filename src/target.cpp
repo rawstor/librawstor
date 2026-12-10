@@ -1405,14 +1405,8 @@ Target::create(rawio::Queue& queue, const RawstorObjectSpec& sp) const {
 }
 
 rawstd::Task<void> Target::create(
-    rawio::Queue& queue, const RawstorObjectSpec& sp, const RawstdUUID& owner
-) const {
-    co_await create(queue, sp, owner, {});
-}
-
-rawstd::Task<void> Target::create(
     rawio::Queue& queue, const RawstorObjectSpec& sp, const RawstdUUID& owner,
-    const std::vector<std::vector<RawstorObjectConfig>>& memberships
+    std::vector<std::vector<RawstorObjectConfig>> memberships
 ) const {
     if (is_logical_chunk(_uris)) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
