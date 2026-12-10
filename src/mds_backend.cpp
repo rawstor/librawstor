@@ -984,10 +984,6 @@ rawstd::Task<void> Backend::resize(
     for (unsigned int round = 0; round < max_rounds; ++round) {
         mds::WireResized again =
             co_await _obj_resize(idempotency_key, id, new_size);
-        if (rawstd_uuid_is_nil(&again.owner)) {
-            // Removed meanwhile.
-            RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
-        }
         if (rawstd_uuid_cmp(&again.owner, &owner) == 0 && !check) {
             co_return;
         }
@@ -1105,10 +1101,6 @@ rawstd::Task<void> Backend::set_owner(
         co_await _set_members_owner(layout, 0, layout.chunks.size(), written);
 
         RawstdUUID current = co_await _obj_transfer(idempotency_key, id, owner);
-        if (rawstd_uuid_is_nil(&current)) {
-            // Removed meanwhile.
-            RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
-        }
         if (rawstd_uuid_cmp(&current, &written) == 0) {
             co_return;
         }

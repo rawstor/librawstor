@@ -96,10 +96,17 @@ TEST(Account, address_with_account) {
     EXPECT_EQ(rawstd_uuid_cmp(&id, &expected), 0);
 }
 
+// The nil UUID is an account like any other, not the default one.
+TEST(Account, address_with_the_nil_account) {
+    RawstdUUID id = owner_of_address(
+        "ost://00000000-0000-0000-0000-000000000000@10.0.0.1:7777"
+    );
+    EXPECT_TRUE(rawstd_uuid_is_nil(&id));
+}
+
 TEST(Account, address_with_bad_account) {
     for (const char* address :
-         {"ost://acme@10.0.0.1:7777", "ost://*@10.0.0.1:7777",
-          "ost://00000000-0000-0000-0000-000000000000@10.0.0.1:7777"}) {
+         {"ost://acme@10.0.0.1:7777", "ost://*@10.0.0.1:7777"}) {
         try {
             owner_of_address(address);
             FAIL() << address << " names an account";
@@ -488,8 +495,39 @@ TEST(AccountTest, a_transfer_makes_another_account_the_owner_of_every_copy) {
     }
 }
 
-// Every object has an owner: a copy is not created for the nil account.
-TEST(AccountTest, an_object_needs_an_owner) {
+// The nil account owns objects like any other: what it owns is listed for it,
+// and an address that names no account still lists every object.
+TEST(AccountTest, the_nil_account_owns_an_object) {
+    rawstor::tests::TmpDir dir;
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(4);
+    rawstd::URI uri(dir.uri());
+    const RawstdUUID nil{};
+
+    rawstor::Target target =
+        run(*queue, rawstor::Location({rawstor::tests::with_account(uri, nil)})
+                        .create(*queue, small_spec()));
+
+    RawstdUUID owner = target.owner();
+    EXPECT_TRUE(rawstd_uuid_is_nil(&owner));
+    for (const auto& meta : run(*queue, target.meta(*queue))) {
+        RawstdUUID got;
+        memcpy(got.bytes, meta.account_id, sizeof(got.bytes));
+        EXPECT_TRUE(rawstd_uuid_is_nil(&got));
+    }
+    EXPECT_EQ(listed(*queue, rawstor::tests::with_account(uri, nil)), 1u);
+    EXPECT_EQ(listed(*queue, rawstor::tests::with_account(uri, new_id())), 0u);
+    EXPECT_EQ(
+        listed(
+            *queue,
+            rawstor::tests::with_account(uri, rawstor::tests::default_owner())
+        ),
+        0u
+    );
+    EXPECT_EQ(listed(*queue, uri), 1u);
+}
+
+// A copy is created for the nil account, a data one and a witness alike.
+TEST(AccountTest, a_copy_is_created_for_the_nil_account) {
     rawstor::tests::TmpDir dir;
     std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(4);
     std::unique_ptr<rawstor::Slot> slot =
@@ -497,30 +535,38 @@ TEST(AccountTest, an_object_needs_an_owner) {
 
     for (RawstorMemberRole role :
          {RAWSTOR_MEMBER_DATA, RAWSTOR_MEMBER_WITNESS}) {
-        try {
-            run(*queue,
-                slot->create(new_id(), 0, small_spec(), role, RawstdUUID{}));
-            FAIL() << "created a copy without an owner";
-        } catch (const std::system_error& e) {
-            EXPECT_EQ(e.code().value(), EINVAL);
-        }
+        RawstdUUID id = new_id();
+        run(*queue, slot->create(id, 0, small_spec(), role, RawstdUUID{}));
+        auto metas = run(*queue, slot->meta(id, 0));
+        ASSERT_EQ(metas.size(), 1u);
+        RawstdUUID owner;
+        memcpy(owner.bytes, metas.front().account_id, sizeof(owner.bytes));
+        EXPECT_TRUE(rawstd_uuid_is_nil(&owner));
     }
 }
 
-TEST(AccountTest, a_transfer_needs_a_account) {
+// An object is transferred to the nil account and back.
+TEST(AccountTest, a_transfer_to_the_nil_account) {
     rawstor::tests::TmpDir dir;
     std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(4);
-    rawstor::Target target = run(
-        *queue,
-        rawstor::Location({rawstd::URI(dir.uri())}).create(*queue, small_spec())
-    );
+    rawstd::URI uri(dir.uri());
+    rawstor::Target target =
+        run(*queue, rawstor::Location({uri}).create(*queue, small_spec()));
+    const RawstdUUID nil{};
+    const RawstdUUID fallback = rawstor::tests::default_owner();
 
-    try {
-        run(*queue, target.transfer(*queue, RawstdUUID{}));
-        FAIL() << "transferred to the nil account";
-    } catch (const std::system_error& e) {
-        EXPECT_EQ(e.code().value(), EINVAL);
+    run(*queue, target.transfer(*queue, nil));
+    for (const auto& meta : run(*queue, target.meta(*queue))) {
+        RawstdUUID owner;
+        memcpy(owner.bytes, meta.account_id, sizeof(owner.bytes));
+        EXPECT_TRUE(rawstd_uuid_is_nil(&owner));
     }
+    EXPECT_EQ(listed(*queue, rawstor::tests::with_account(uri, nil)), 1u);
+    EXPECT_EQ(listed(*queue, rawstor::tests::with_account(uri, fallback)), 0u);
+
+    run(*queue, target.transfer(*queue, fallback));
+    EXPECT_EQ(listed(*queue, rawstor::tests::with_account(uri, nil)), 0u);
+    EXPECT_EQ(listed(*queue, rawstor::tests::with_account(uri, fallback)), 1u);
 
     // The C API refuses what is not an account before it starts anything.
     std::string address = rawstd::URI::uris(target.uris());

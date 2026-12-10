@@ -134,8 +134,8 @@ classDiagram
     }
 ```
 
-The `account_id` columns store owner UUIDs issued through the PKI. A nil UUID
-represents an unowned record where applicable.
+The `account_id` columns store owner UUIDs; the nil UUID is an account like
+any other.
 `applied_mutations.result` holds the encoded result of the operation.
 When recording a new result, MDS uses `created_at` to remove replay
 records older than 24 hours.

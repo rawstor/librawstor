@@ -98,7 +98,7 @@ struct ScanRecord {
 
 /*
  * What resize() did: the new revision, the chunk count it grew from and the
- * owner of the object now (nil if it is gone).
+ * owner of the object now.
  */
 struct ResizeResult {
     uint64_t revision;
@@ -202,7 +202,8 @@ public:
     // Holds ownership state stable through the synchronous operation.
     Access authorize(
         const rawtls::SpiffeId* peer, RawstorCommandType command,
-        const RawstdUUID& object = {}, const RawstdUUID& account = {},
+        const RawstdUUID& object = {},
+        const std::optional<RawstdUUID>& account = std::nullopt,
         const RawstdUUID& mutation = {}
     );
 
@@ -226,7 +227,7 @@ public:
     ObjectStore& operator=(const ObjectStore&) = delete;
     ObjectStore& operator=(ObjectStore&&) = delete;
 
-    // `account` owns the object (docs/accounts.md); nil for none.
+    // `account` owns the object (docs/accounts.md).
     void create_witness(
         const RawstdUUID& account, const RawstdUUID& id, uint64_t offset,
         const RawstorObjectSpec& spec
@@ -236,13 +237,13 @@ public:
 
     /*
      * Makes `account` the owner of the object (docs/accounts.md): ENOENT for an
-     * unknown object, EINVAL for the nil account.
+     * unknown object.
      * Idempotent by `idempotency_key` like every mutation: a repeat of it
      * is answered without applying it again. Either way it returns the owner
-     * the object has now, which a repeat reports as it is at that time (nil if
-     * the object is gone), so that a caller can tell whether another transfer
-     * has come in since. set_witness_owner() does the same for a witness
-     * record, which a repeat leaves as it is anyway.
+     * the object has now, which a repeat reports as it is at that time (ENOENT
+     * if the object is gone), so that a caller can tell whether another
+     * transfer has come in since. set_witness_owner() does the same for a
+     * witness record, which a repeat leaves as it is anyway.
      */
     RawstdUUID transfer(
         const RawstdUUID& idempotency_key, const RawstdUUID& id,

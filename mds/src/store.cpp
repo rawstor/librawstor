@@ -36,7 +36,7 @@ constexpr uint64_t SCHEMA_VERSION = 1;
 
 /*
  * An object has one account, its owner, recorded when it is created
- * (docs/accounts.md); 16 zero bytes for none.
+ * (docs/accounts.md); the nil UUID is an account like any other.
  */
 constexpr const char* SCHEMA =
     "CREATE TABLE IF NOT EXISTS witnesses ("
@@ -698,22 +698,33 @@ void ObjectStore::remove_witness(const RawstdUUID& id, uint64_t offset) {
     }
 }
 
-/* The owner of the object, nil if there is none. */
-static RawstdUUID object_owner(Database& db, const RawstdUUID& id) {
+/* The owner of the object, none if there is no such object. */
+static std::optional<RawstdUUID>
+object_owner(Database& db, const RawstdUUID& id) {
     auto select = db.prepare(
         "SELECT account_id FROM objects WHERE id = ? AND origin_id IS NULL;"
     );
     select->bind_blob(1, id.bytes, sizeof(id.bytes));
-    RawstdUUID ret{};
-    if (select->step()) {
-        select->column_uuid(0, &ret);
+    if (!select->step()) {
+        return std::nullopt;
     }
+    RawstdUUID ret{};
+    select->column_uuid(0, &ret);
     return ret;
+}
+
+/* The owner of the object, ENOENT if there is no such object. */
+static RawstdUUID existing_owner(Database& db, const RawstdUUID& id) {
+    std::optional<RawstdUUID> owner = object_owner(db, id);
+    if (!owner) {
+        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+    }
+    return *owner;
 }
 
 ObjectStore::Access ObjectStore::authorize(
     const rawtls::SpiffeId* peer, RawstorCommandType command,
-    const RawstdUUID& object, const RawstdUUID& account,
+    const RawstdUUID& object, const std::optional<RawstdUUID>& account,
     const RawstdUUID& mutation
 ) {
     Access result{
@@ -772,8 +783,7 @@ ObjectStore::Access ObjectStore::authorize(
             result.permissions |= entry.second;
         }
     }
-    if (!rawstd_uuid_is_nil(&account) &&
-        rawstd_uuid_cmp(&account, &result.account)) {
+    if (account && rawstd_uuid_cmp(&*account, &result.account)) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
     }
     if (rawstd_uuid_is_nil(&object)) {
@@ -791,14 +801,14 @@ ObjectStore::Access ObjectStore::authorize(
         }
     }
     if (!rawstd_uuid_is_nil(&object)) {
-        RawstdUUID owner = object_owner(*_db, object);
+        std::optional<RawstdUUID> owner = object_owner(*_db, object);
         bool new_object = false;
-        if (command == RAWSTOR_CMD_OBJ_CREATE && rawstd_uuid_is_nil(&owner)) {
+        if (command == RAWSTOR_CMD_OBJ_CREATE && !owner) {
             auto existing = _db->prepare("SELECT 1 FROM objects WHERE id=?;");
             existing->bind_blob(1, object.bytes, sizeof(object.bytes));
             new_object = !existing->step();
         }
-        if (rawstd_uuid_is_nil(&owner) && command == RAWSTOR_CMD_OBJ_REMOVE &&
+        if (!owner && command == RAWSTOR_CMD_OBJ_REMOVE &&
             !rawstd_uuid_is_nil(&mutation)) {
             auto removed = _db->prepare(
                 "SELECT account_id FROM removed_owners WHERE "
@@ -807,10 +817,12 @@ ObjectStore::Access ObjectStore::authorize(
             removed->bind_blob(1, mutation.bytes, sizeof(mutation.bytes))
                 .bind_blob(2, object.bytes, sizeof(object.bytes));
             if (removed->step()) {
-                removed->column_uuid(0, &owner);
+                owner.emplace();
+                removed->column_uuid(0, &*owner);
             }
         }
-        if (rawstd_uuid_cmp(&owner, &result.account) && !new_object) {
+        if (!new_object &&
+            (!owner || rawstd_uuid_cmp(&*owner, &result.account))) {
             RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
         }
     }
@@ -890,14 +902,12 @@ RawstdUUID ObjectStore::transfer(
     const RawstdUUID& idempotency_key, const RawstdUUID& id,
     const RawstdUUID& account
 ) {
-    if (rawstd_uuid_is_nil(&account)) {
-        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
-    }
     std::lock_guard<std::recursive_mutex> guard(_mutex);
     Transaction tx(*_db);
     if (replay_mutation(*_db, idempotency_key, MutationType::transfer, id)) {
-        // Not applied again: the owner is whoever has it now.
-        return object_owner(*_db, id);
+        // Not applied again: the owner is whoever has it now, ENOENT if the
+        // object is gone.
+        return existing_owner(*_db, id);
     }
     auto update = _db->prepare(
         "UPDATE objects SET account_id = ?"
@@ -918,9 +928,6 @@ RawstdUUID ObjectStore::transfer(
 void ObjectStore::set_witness_owner(
     const RawstdUUID& id, uint64_t offset, const RawstdUUID& account
 ) {
-    if (rawstd_uuid_is_nil(&account)) {
-        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
-    }
     std::lock_guard<std::recursive_mutex> guard(_mutex);
     Transaction tx(*_db);
     RawstorObjectMeta meta = _load_witness(id, offset);
@@ -1682,7 +1689,7 @@ ResizeResult ObjectStore::resize(
         ret.revision = r.get<uint64_t>();
         ret.old_nchunks = r.get<uint64_t>();
         // Not recorded: the owner may have changed since.
-        ret.account = object_owner(*_db, id);
+        ret.account = existing_owner(*_db, id);
         return ret;
     }
 
@@ -1721,7 +1728,7 @@ ResizeResult ObjectStore::resize(
         ResultWriter().put(revision).put(old_chunks).data()
     );
 
-    ResizeResult result{revision, old_chunks, object_owner(*_db, id)};
+    ResizeResult result{revision, old_chunks, existing_owner(*_db, id)};
     tx.commit();
     return result;
 }
@@ -1908,7 +1915,7 @@ ObjectStore::remove(const RawstdUUID& idempotency_key, const RawstdUUID& id) {
 
     // ENOENT if there is no such object.
     ObjectLayout ret = _open_layout(id, {});
-    RawstdUUID owner = object_owner(*_db, id);
+    RawstdUUID owner = existing_owner(*_db, id);
 
     {
         auto del = _db->prepare("DELETE FROM objects WHERE id = ?;");

@@ -39,16 +39,15 @@
 namespace {
 
 // The owner an address stands for (docs/accounts.md): the account it names as
-// user information, the default account when it names none. EINVAL for a
-// account that is not a non-nil UUID.
+// user information, the default account when it names none. EINVAL for an
+// account that is not a UUID.
 RawstdUUID owner_of(const rawstd::URI& uri) {
     RawstdUUID id;
     const std::string& name = uri.username();
     if (name.empty()) {
         return rawstor::tls::default_owner();
     }
-    if (rawstd_uuid_from_string(&id, name.c_str()) < 0 ||
-        rawstd_uuid_is_nil(&id)) {
+    if (rawstd_uuid_from_string(&id, name.c_str()) < 0) {
         // Not the whole URI: its user information may carry a password.
         rawstd_error(
             "%s://%s%s: account \"%s\" is not a UUID\n", uri.scheme().c_str(),
@@ -2080,7 +2079,7 @@ Target::resize(rawio::Queue& queue, uint64_t new_size) const {
 
 rawstd::Task<void>
 Target::transfer(rawio::Queue& queue, const RawstdUUID& account) const {
-    if (is_logical_chunk(_uris) || rawstd_uuid_is_nil(&account)) {
+    if (is_logical_chunk(_uris)) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
 
@@ -2312,8 +2311,7 @@ int rawstor_target_transfer(
 ) noexcept {
     try {
         RawstdUUID id;
-        if (rawstd_uuid_from_string(&id, account) < 0 ||
-            rawstd_uuid_is_nil(&id)) {
+        if (rawstd_uuid_from_string(&id, account) < 0) {
             return -EINVAL;
         }
         rawstor::Target t(rawstd::URI::uriv(target));

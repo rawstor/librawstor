@@ -1808,10 +1808,6 @@ TEST_F(ObjectStoreTest, an_object_is_transferred_to_another_account) {
     );
 
     EXPECT_EQ(
-        errno_of([&] { store.transfer(RawstdUUID{}, id, RawstdUUID{}); }),
-        EINVAL
-    );
-    EXPECT_EQ(
         errno_of([&] { store.transfer(RawstdUUID{}, make_id(), other); }),
         ENOENT
     );
@@ -1828,6 +1824,45 @@ TEST_F(ObjectStoreTest, an_object_is_transferred_to_another_account) {
     EXPECT_EQ(store.list_chunks(other, token, 0).size(), 1u);
     token = {};
     EXPECT_TRUE(store.list_chunks(acme, token, 0).empty());
+}
+
+// The nil UUID is an account like any other: an object is transferred to it,
+// owned by it and transferred away again.
+TEST_F(ObjectStoreTest, an_object_is_transferred_to_the_nil_account) {
+    ObjectStore& store = make_store();
+    RawstdUUID acme = make_id();
+    RawstdUUID id = make_id();
+    store.create(
+        acme, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
+    );
+
+    RawstdUUID owner = store.transfer(RawstdUUID{}, id, RawstdUUID{});
+    EXPECT_TRUE(rawstd_uuid_is_nil(&owner));
+
+    RawstdUUID token{};
+    EXPECT_EQ(store.list_chunks(RawstdUUID{}, token, 0).size(), 1u);
+    token = {};
+    EXPECT_TRUE(store.list_chunks(acme, token, 0).empty());
+
+    owner = store.transfer(RawstdUUID{}, id, acme);
+    EXPECT_EQ(rawstd_uuid_cmp(&owner, &acme), 0);
+}
+
+// A repeat of a transfer for an object that is gone is ENOENT, not a nil owner
+// that could be mistaken for the nil account.
+TEST_F(ObjectStoreTest, a_replayed_transfer_of_a_removed_object_is_refused) {
+    ObjectStore& store = make_store();
+    RawstdUUID acme = make_id();
+    RawstdUUID other = make_id();
+    RawstdUUID id = make_id();
+    store.create(
+        acme, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
+    );
+    RawstdUUID key = make_id();
+    store.transfer(key, id, other);
+    store.remove(make_id(), id);
+
+    EXPECT_EQ(errno_of([&] { store.transfer(key, id, other); }), ENOENT);
 }
 
 // A transfer resent after a lost reply is answered, not applied again: it

@@ -394,7 +394,7 @@ rawstd::Task<void> Client::_dispatch(
                 RAWSTD_THROW_SYSTEM_ERROR(error);
             }
             const RawstdUUID owner = uuid_of(payload.account_id);
-            if (role != RAWSTOR_MEMBER_WITNESS || rawstd_uuid_is_nil(&owner)) {
+            if (role != RAWSTOR_MEMBER_WITNESS) {
                 RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
             }
             store.create_witness(
@@ -545,11 +545,7 @@ rawstd::Task<void> Client::_dispatch(
             if (rawstd_uuid_is_nil(&object)) {
                 RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
             }
-            // Every object has an owner (docs/accounts.md).
             const RawstdUUID owner = uuid_of(payload.account_id);
-            if (rawstd_uuid_is_nil(&owner)) {
-                RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
-            }
             PlacementPolicy policy{
                 .width = payload.policy.width,
                 .failure_domain = level_of(payload.policy.failure_domain),
@@ -646,19 +642,19 @@ rawstd::Task<void> Client::_dispatch(
                 RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
             }
             const bool scoped = payload.scope == RAWSTOR_LIST_SCOPE_ACCOUNT;
+            std::optional<RawstdUUID> requested;
+            if (scoped) {
+                requested = uuid_of(payload.account_id);
+            }
+            // Refuses an account's client another account, the nil one
+            // included.
             auto access = store.authorize(
-                client->_transport->peer(), head.cmd, {},
-                scoped ? uuid_of(payload.account_id) : RawstdUUID{}
+                client->_transport->peer(), head.cmd, {}, requested
             );
-            // An account's client lists its own account and no other, the nil
-            // UUID included; anyone else lists the scope it asked for.
+            // An account's client lists its own account whatever it asked
+            // for; anyone else lists the scope it asked for.
             std::optional<RawstdUUID> account;
             if (!rawstd_uuid_is_nil(&access.account)) {
-                const RawstdUUID requested = uuid_of(payload.account_id);
-                if (scoped &&
-                    rawstd_uuid_cmp(&access.account, &requested) != 0) {
-                    RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
-                }
                 account = access.account;
             } else if (scoped) {
                 account = uuid_of(payload.account_id);
