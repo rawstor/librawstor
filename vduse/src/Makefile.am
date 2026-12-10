@@ -4,11 +4,12 @@ bin_PROGRAMS = rawstor-vduse
 
 AM_CXXFLAGS = $(GENERIC_CXXFLAGS) \
               $(ASAN_CFLAGS) \
+              $(COVERAGE_CFLAGS) \
               -I$(top_srcdir)/vduse/include \
               -I$(top_srcdir)/librawstd/include \
               -I$(top_srcdir)/include
 
-AM_LDFLAGS = $(ASAN_LDFLAGS)
+AM_LDFLAGS = $(ASAN_LDFLAGS) $(COVERAGE_LDFLAGS)
 
 
 libvduse_la_SOURCES = $(top_srcdir)/vduse/include/vduse/inflight.hpp \

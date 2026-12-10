@@ -32,3 +32,9 @@
 /missing
 /stamp-h1
 /site/
+*.gcda
+*.gcno
+*.gcov
+/coverage.xml
+/pyrawstor/coverage.xml
+/pyrawstor/.coverage
