@@ -607,9 +607,9 @@ TEST(MirrorQuorumTest, rejoin_keeps_the_membership) {
     }
 }
 
-// A writer counts quorums over the members it has. A membership it cannot
-// count them for -- voters other than those members, or a change in
-// flight -- is not opened.
+// A writer counts quorums over the voters of the membership its members
+// record. A membership it cannot count them for -- voters it has no members
+// for -- is not opened.
 TEST(MirrorQuorumTest, membership_this_writer_cannot_count_is_not_opened) {
     Queue queue(16);
     Members members(2, "00000000-0000-7000-8000-0000000000a7");
@@ -638,7 +638,7 @@ TEST(MirrorQuorumTest, membership_this_writer_cannot_count_is_not_opened) {
     EXPECT_EQ(object_close(queue, object), 0);
     object = nullptr;
 
-    // A change adding a third member.
+    // A joint change to three voters, with only two members to count them.
     rawstor::tests::Configuration later{};
     for (size_t i = 0; i < 2; ++i) {
         RawstorObjectMeta meta{};
@@ -647,12 +647,119 @@ TEST(MirrorQuorumTest, membership_this_writer_cannot_count_is_not_opened) {
         ++later.config.epoch;
         ++later.config.epoch;
         rawstor::tests::set_uuid(later.config.revision, 8);
-        later.config.phase = RAWSTOR_OBJECT_PHASE_ADD;
+        later.config.phase = RAWSTOR_OBJECT_PHASE_JOINT;
         later.config.source = rawstor::tests::voter_set(7, 2, 0, 1);
         later.config.target = rawstor::tests::voter_set(8, 3, 0, 1);
         ASSERT_EQ(target_set_config(queue, members.target(i), later), 0);
     }
     EXPECT_EQ(target_open(queue, members.target_all(), &object), -EOPNOTSUPP);
+}
+
+namespace {
+// Every member of `members` at one epoch and sync set, under one membership
+// whose `source` and `target` voters are the members marked in `in_source`
+// and `in_target`: each records its own bits.
+void set_voted_members(
+    Queue& queue, const Members& members, RawstorObjectMembershipPhase phase,
+    const RawstorObjectVoterSet& source, const std::vector<bool>& in_source,
+    const RawstorObjectVoterSet& target, const std::vector<bool>& in_target
+) {
+    for (size_t i = 0; i < in_source.size(); ++i) {
+        rawstor::tests::Configuration value{};
+        value.config.epoch = 3;
+        value.config.sync_id = 0x1111111111111111ull;
+        memcpy(value.config.revision, source.revision, sizeof(source.revision));
+        value.config.phase = phase;
+        value.config.source = source;
+        value.config.source.member = in_source[i] ? 1 : 0;
+        value.config.target = target;
+        value.config.target.member = in_target[i] ? 1 : 0;
+        ASSERT_EQ(target_set_config(queue, members.target(i), value), 0);
+    }
+}
+} // namespace
+
+// The quorum is a majority of the voters, not of the members: with one voter
+// and two members being added, the voter alone decides. A majority of the
+// members would refuse it.
+TEST(MirrorQuorumTest, an_added_member_is_not_a_voter) {
+    Queue queue(16);
+    Members members(3, "00000000-0000-7000-8000-0000000000c1");
+    RawstorObjectSpec spec{
+        .size = 1ull << 20,
+        .width = 3,
+        .chunk_size = 0,
+        .stripe_width = 0,
+        .failure_domain = 0,
+    };
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+    set_voted_members(
+        queue, members, RAWSTOR_OBJECT_PHASE_ADD,
+        rawstor::tests::voter_set(7, 1, 0, 0), {true, false, false},
+        rawstor::tests::voter_set(8, 3, 0, 0), {true, true, true}
+    );
+    members.drop(1);
+    members.drop(2);
+
+    RawstorObject* object = nullptr;
+    ASSERT_EQ(target_open(queue, members.target_all(), &object), 0);
+    std::string data = "voter";
+    object_write(queue, object, data.data(), data.size(), 0, 0);
+    EXPECT_EQ(object_close(queue, object), 0);
+}
+
+// A joint change needs a majority of the old voters and of the new ones. Three
+// of five members are a majority of the members, and of the old voters, but
+// one of the three new voters.
+TEST(MirrorQuorumTest, a_joint_change_needs_both_majorities) {
+    Queue queue(16);
+    Members members(5, "00000000-0000-7000-8000-0000000000c2");
+    RawstorObjectSpec spec{
+        .size = 1ull << 20,
+        .width = 5,
+        .chunk_size = 0,
+        .stripe_width = 0,
+        .failure_domain = 0,
+    };
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+    set_voted_members(
+        queue, members, RAWSTOR_OBJECT_PHASE_JOINT,
+        rawstor::tests::voter_set(7, 3, 0, 0), {true, true, true, false, false},
+        rawstor::tests::voter_set(8, 3, 0, 0), {false, false, true, true, true}
+    );
+
+    // The old voters are all there, the new ones but one are not.
+    members.drop(3);
+    members.drop(4);
+    RawstorObject* object = nullptr;
+    EXPECT_EQ(target_open(queue, members.target_all(), &object), -ENOTCONN);
+    EXPECT_EQ(object, nullptr);
+}
+
+// Two of the three old voters and two of the three new ones, with the one
+// they share among them.
+TEST(MirrorQuorumTest, a_joint_change_is_served_by_both_majorities) {
+    Queue queue(16);
+    Members members(5, "00000000-0000-7000-8000-0000000000c3");
+    RawstorObjectSpec spec{
+        .size = 1ull << 20,
+        .width = 5,
+        .chunk_size = 0,
+        .stripe_width = 0,
+        .failure_domain = 0,
+    };
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+    set_voted_members(
+        queue, members, RAWSTOR_OBJECT_PHASE_JOINT,
+        rawstor::tests::voter_set(7, 3, 0, 0), {true, true, true, false, false},
+        rawstor::tests::voter_set(8, 3, 0, 0), {false, false, true, true, true}
+    );
+
+    members.drop(0);
+    members.drop(4);
+    RawstorObject* object = nullptr;
+    ASSERT_EQ(target_open(queue, members.target_all(), &object), 0);
+    EXPECT_EQ(object_close(queue, object), 0);
 }
 
 // A single copy recording voters it does not stand for alone is not opened
