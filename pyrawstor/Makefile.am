@@ -7,9 +7,10 @@ endif
 AM_CFLAGS = $(GENERIC_CFLAGS) \
             $(LIBXXHASH_CFLAGS) \
             $(ASAN_CFLAGS) \
+            $(COVERAGE_CFLAGS) \
             -I$(top_srcdir)/include
 
-AM_LDFLAGS = $(ASAN_LDFLAGS)
+AM_LDFLAGS = $(ASAN_LDFLAGS) $(COVERAGE_LDFLAGS)
 
 C_SOURCES = \
     rawstor/libpki/module.c \

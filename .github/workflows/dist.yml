@@ -95,7 +95,8 @@ jobs:
     - name: install dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y libxxhash-dev libssl-dev libsqlite3-dev libgtest-dev python3-build ${{ matrix.packages }}
+        sudo apt-get install -y libxxhash-dev libssl-dev libsqlite3-dev libgtest-dev python3-build gcovr ${{ matrix.packages }}
+        pip install --user coverage
     - uses: actions/download-artifact@v8
       with:
         name: sources
@@ -110,7 +111,7 @@ jobs:
       run: |
         tar -xzf ${LIBRAWSTOR_TAR_GZ}
         cd ${LIBRAWSTOR}
-        ./configure --enable-asan ${{ matrix.without-liburing }}
+        ./configure --enable-asan --enable-coverage ${{ matrix.without-liburing }}
     - name: make
       run: |
         cd ${LIBRAWSTOR}
@@ -119,6 +120,80 @@ jobs:
       run: |
         cd ${LIBRAWSTOR}
         make test
+    # One matrix leg is enough to report coverage from.
+    - name: coverage report (C/C++)
+      if: matrix.without-liburing == ''
+      run: |
+        cd ${LIBRAWSTOR}
+        gcovr --root . --cobertura ${GITHUB_WORKSPACE}/coverage-cpp.xml \
+            --exclude '(.*/)?tests/.*' --exclude '(.*/)?3rdparty/.*' \
+            --gcov-ignore-parse-errors=negative_hits.warn_once_per_file
+    - name: coverage report (Python)
+      if: matrix.without-liburing == ''
+      run: |
+        cd ${LIBRAWSTOR}/pyrawstor
+        export LD_PRELOAD="$(gcc -print-file-name=libasan.so):$(gcc -print-file-name=libstdc++.so)"
+        export ASAN_OPTIONS=detect_odr_violation=0,detect_leaks=0
+        LD_LIBRARY_PATH=../src/.libs python3 -m coverage run --source=rawstor --omit='rawstor/librawstor/*,rawstor/libpki/*' -m unittest discover -s ./tests -t .
+        python3 -m coverage xml -o ${GITHUB_WORKSPACE}/coverage-python.xml
+    - name: upload coverage artifact (C/C++)
+      if: matrix.without-liburing == ''
+      uses: actions/upload-artifact@v7
+      with:
+        name: coverage-report-c++
+        path: coverage-cpp.xml
+        if-no-files-found: error
+    - name: upload coverage artifact (Python)
+      if: matrix.without-liburing == ''
+      uses: actions/upload-artifact@v7
+      with:
+        name: coverage-report-python
+        path: coverage-python.xml
+        if-no-files-found: error
+
+  upload-coverage-cpp:
+    needs: sources-unittest
+
+    if: ${{ !cancelled() && needs.sources-unittest.result == 'success' }}
+
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      code-quality: write
+
+    steps:
+    - name: download coverage artifact
+      uses: actions/download-artifact@v8
+      with:
+        name: coverage-report-c++
+    - uses: actions/upload-code-coverage@v1
+      with:
+        file: coverage-cpp.xml
+        language: C++
+        label: code-coverage-agent
+
+  upload-coverage-python:
+    needs: sources-unittest
+
+    if: ${{ !cancelled() && needs.sources-unittest.result == 'success' }}
+
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      code-quality: write
+
+    steps:
+    - name: download coverage artifact
+      uses: actions/download-artifact@v8
+      with:
+        name: coverage-report-python
+    - uses: actions/upload-code-coverage@v1
+      with:
+        file: coverage-python.xml
+        language: Python
+        label: code-coverage-agent
 
   sources-testio:
     needs: sources

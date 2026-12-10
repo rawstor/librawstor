@@ -3,6 +3,7 @@ noinst_PROGRAMS = test_all
 
 AM_CXXFLAGS = $(GENERIC_CXXFLAGS) \
               $(ASAN_CFLAGS) \
+              $(COVERAGE_CFLAGS) \
               $(GTEST_CFLAGS) \
               $(OPENSSL_CFLAGS) \
               -I$(top_srcdir)/librawtls/include \
@@ -10,7 +11,7 @@ AM_CXXFLAGS = $(GENERIC_CXXFLAGS) \
               -I$(top_srcdir)/librawstd/include \
               -I$(top_srcdir)/include
 
-AM_LDFLAGS = $(ASAN_LDFLAGS) -pthread \
+AM_LDFLAGS = $(ASAN_LDFLAGS) $(COVERAGE_LDFLAGS) -pthread \
              $(GTEST_LIBS) \
              $(OPENSSL_LIBS)
 
