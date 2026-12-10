@@ -614,16 +614,29 @@ rawstd::Task<void> Client::_dispatch(
         int32_t res = 0;
         std::vector<RawstorFrameListEntry> entries;
         try {
+            if (payload.scope != RAWSTOR_LIST_SCOPE_ALL &&
+                payload.scope != RAWSTOR_LIST_SCOPE_ACCOUNT) {
+                RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+            }
+            const bool scoped = payload.scope == RAWSTOR_LIST_SCOPE_ACCOUNT;
             auto access = store.authorize(
                 client->_transport->peer(), head.cmd, {},
-                uuid_of(payload.account_id)
+                scoped ? uuid_of(payload.account_id) : RawstdUUID{}
             );
-            auto records = store.list_chunks(
-                rawstd_uuid_is_nil(&access.account)
-                    ? uuid_of(payload.account_id)
-                    : access.account,
-                token, limit, held_by
-            );
+            // An account's client lists its own account and no other, the nil
+            // UUID included; anyone else lists the scope it asked for.
+            std::optional<RawstdUUID> account;
+            if (!rawstd_uuid_is_nil(&access.account)) {
+                const RawstdUUID requested = uuid_of(payload.account_id);
+                if (scoped &&
+                    rawstd_uuid_cmp(&access.account, &requested) != 0) {
+                    RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+                }
+                account = access.account;
+            } else if (scoped) {
+                account = uuid_of(payload.account_id);
+            }
+            auto records = store.list_chunks(account, token, limit, held_by);
             for (const auto& record : records) {
                 if (client->_transport->peer() &&
                     client->_transport->peer()->type() ==

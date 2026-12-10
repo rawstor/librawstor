@@ -357,8 +357,9 @@ private:
 public:
     BackendOpList(
         const std::shared_ptr<rawstor::wire::Backend>& backend, uint16_t cid,
-        const RawstdUUID& token, unsigned int limit, const RawstdUUID& account,
-        const std::string& held_by, const rawstd::TraceEvent& trace_event
+        const RawstdUUID& token, unsigned int limit,
+        const std::optional<RawstdUUID>& account, const std::string& held_by,
+        const rawstd::TraceEvent& trace_event
     ) :
         BackendOp(backend, cid, trace_event, "list", 0, 0) {
         if (held_by.size() > UINT16_MAX) {
@@ -376,12 +377,19 @@ public:
                 .token_id = {},
                 .limit = limit,
                 .held_by_len = static_cast<uint16_t>(held_by.size()),
+                .scope = static_cast<uint8_t>(
+                    account ? RAWSTOR_LIST_SCOPE_ACCOUNT
+                            : RAWSTOR_LIST_SCOPE_ALL
+                ),
+                .reserved = 0,
             },
         };
-        memcpy(
-            request.payload.account_id, account.bytes,
-            sizeof(request.payload.account_id)
-        );
+        if (account) {
+            memcpy(
+                request.payload.account_id, account->bytes,
+                sizeof(request.payload.account_id)
+            );
+        }
         memcpy(
             request.payload.token_id, token.bytes,
             sizeof(request.payload.token_id)
@@ -895,7 +903,7 @@ rawstd::Task<std::vector<unsigned char>> Backend::exchange(
 
 rawstd::Task<void> Backend::_wire_list_chunks(
     RawstdUUID id, unsigned int limit, std::vector<ChunkGroup>& chunks,
-    RawstdUUID& token, RawstdUUID account, RawstdUUID version_id,
+    RawstdUUID& token, std::optional<RawstdUUID> account, RawstdUUID version_id,
     std::string held_by
 ) {
     co_await _ensure_large_receive_ring();
