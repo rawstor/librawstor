@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <vector>
 
@@ -21,8 +22,9 @@ struct AdaptiveMapStats {
 };
 
 // Adaptive per-chunk logical-to-physical map:
-// Splits logical space into 256-AU regions (1 MiB at 4 KiB AU).
-// Each region starts as a sorted extent vector and promotes to a flat
+// Splits logical space into 256-AU regions (1 MiB at 4 KiB AU), allocated only
+// when a region gains a mapping. Each region starts as a sorted extent vector
+// and promotes to a flat
 // uint32_t[256] dense leaf once fragmented beyond kDenseThreshold.
 // birth_gen[256] (uint16_t, 512 B) in dense leaves is allocated lazily only
 // when birth_gen > 0.
@@ -104,7 +106,7 @@ private:
     };
 
     uint32_t size_aus_ = 0;
-    std::vector<Region> regions_;
+    std::map<uint32_t, Region> regions_;
 };
 
 } // namespace rawlog

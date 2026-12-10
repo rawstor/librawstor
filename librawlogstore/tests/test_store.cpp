@@ -931,7 +931,33 @@ void test_hot_block_lockfree_coalescing() {
     std::cout << "[PASS] test_hot_block_lockfree_coalescing\n";
 }
 
-void test_mid_log_corruption_truncates_suffix() {
+void test_sparse_object_map_allocates_only_written_regions() {
+    MemBlockDevice dev(16ULL << 20);
+    StoreFormatConfig cfg;
+    cfg.au_size = 4096;
+    cfg.seg_aus = 128;
+    cfg.total_bytes = dev.size();
+
+    auto store = Store::format(&dev, cfg);
+    assert(store != nullptr);
+    assert(store->create_object(1, UINT32_MAX));
+    assert(store->stats().map_ram_bytes < 4096);
+    assert(store->flush());
+    store.reset();
+
+    auto reopened = Store::open(&dev);
+    assert(reopened != nullptr);
+    assert(reopened->stats().map_ram_bytes < 4096);
+    std::vector<uint8_t> got(4096, 0xFF);
+    std::vector<uint8_t> zero(4096, 0);
+    assert(reopened->read(1, UINT32_MAX - 1, got.data(), 1));
+    assert(got == zero);
+
+    std::cout
+        << "[PASS] test_sparse_object_map_allocates_only_written_regions\n";
+}
+
+void test_mid_log_corruption_rejects_valid_suffix() {
     MemBlockDevice dev(16ULL << 20);
     StoreFormatConfig cfg;
     cfg.au_size = 4096;
@@ -944,20 +970,18 @@ void test_mid_log_corruption_truncates_suffix() {
 
     auto b1 = make_pattern(4096, 1, 111);
     auto b2 = make_pattern(4096, 1, 222);
+    const std::string meta = "catalog metadata in the same flush wave";
     assert(store->write(1, 0, b1.data(), 1));
-    assert(store->flush()); // PUT at LSN 2
+    assert(store->set_object_meta(1, meta.data(), meta.size()));
+    assert(store->flush()); // PUT at LSN 2 and OBJ_META at LSN 3
     assert(store->write(1, 1, b2.data(), 1));
-    assert(store->flush()); // PUT at LSN 3
+    assert(store->flush()); // PUT at LSN 4
     store.reset();
 
-    auto expect_truncated = [&]() {
+    auto expect_corrupt = [&]() {
         OpenStatus st = OpenStatus::Ok;
-        auto truncated = Store::open(&dev, &st);
-        assert(truncated != nullptr && st == OpenStatus::Ok);
-        std::vector<uint8_t> got(4096, 0xFF);
-        std::vector<uint8_t> zero(4096, 0);
-        assert(truncated->read(1, 0, got.data(), 1) && got == zero);
-        assert(truncated->read(1, 1, got.data(), 1) && got == zero);
+        auto rejected = Store::open(&dev, &st);
+        assert(rejected == nullptr && st == OpenStatus::Corrupt);
     };
 
     // Corrupt 1 byte inside the first PUT payload at LSN 2.
@@ -966,7 +990,7 @@ void test_mid_log_corruption_truncates_suffix() {
     assert(dev.pread_exact(b1_byte_off, &orig_byte, 1));
     uint8_t bad_byte = orig_byte ^ 0xFF;
     assert(dev.pwrite_exact(b1_byte_off, &bad_byte, 1));
-    expect_truncated();
+    expect_corrupt();
 
     // Restore the payload byte, then corrupt the LSN 2 header magic.
     assert(dev.pwrite_exact(b1_byte_off, &orig_byte, 1));
@@ -975,7 +999,7 @@ void test_mid_log_corruption_truncates_suffix() {
     assert(dev.pread_exact(b1_hdr_off, &orig_magic_byte, 1));
     uint8_t bad_magic_byte = orig_magic_byte ^ 0xFF;
     assert(dev.pwrite_exact(b1_hdr_off, &bad_magic_byte, 1));
-    expect_truncated();
+    expect_corrupt();
 
     // Restore header byte -> Store::open() succeeds and sees both b1 and b2!
     assert(dev.pwrite_exact(b1_hdr_off, &orig_magic_byte, 1));
@@ -985,8 +1009,11 @@ void test_mid_log_corruption_truncates_suffix() {
     std::vector<uint8_t> got(4096);
     assert(ok_open->read(1, 0, got.data(), 1) && got == b1);
     assert(ok_open->read(1, 1, got.data(), 1) && got == b2);
+    std::vector<uint8_t> got_meta;
+    assert(ok_open->get_object_meta(1, got_meta));
+    assert(std::string(got_meta.begin(), got_meta.end()) == meta);
 
-    std::cout << "[PASS] test_mid_log_corruption_truncates_suffix\n";
+    std::cout << "[PASS] test_mid_log_corruption_rejects_valid_suffix\n";
 }
 
 void test_rawio_queue_adapter_integration() {
@@ -1751,12 +1778,16 @@ void test_sub_au_drain_race_and_error_retry_and_quarantine() {
     // Now drain_thr is mid-RMW on the ONLY cached AU!
     // Launch a full-AU write on LBA 0: it must serialize behind drain_thr,
     // never slip past and get overwritten by drain_thr's stale merged image!
+    std::atomic<bool> full_write_started{false};
     std::atomic<bool> full_write_done{false};
     std::thread full_thr([&] {
+        full_write_started.store(true, std::memory_order_release);
         assert(store->write_bytes(1, 0, newer_full_au.data(), kAuSize));
         full_write_done.store(true, std::memory_order_release);
     });
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    while (!full_write_started.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
     assert(!full_write_done.load(std::memory_order_acquire));
 
     dev.release_pread.store(true, std::memory_order_release);
@@ -1827,6 +1858,50 @@ void test_sub_au_drain_race_and_error_retry_and_quarantine() {
 
     std::cout
         << "[PASS] test_sub_au_drain_race_and_error_retry_and_quarantine\n";
+}
+
+void test_async_sub_au_drain_allows_same_loop_write() {
+    constexpr uint32_t kAuSize = 64 * 1024;
+    MemBlockDevice dev(32ULL << 20);
+    StoreFormatConfig cfg;
+    cfg.au_size = kAuSize;
+    cfg.seg_aus = 64;
+    cfg.total_bytes = dev.size();
+
+    auto store = Store::format(&dev, cfg);
+    assert(store != nullptr);
+    assert(store->create_object(1, 64));
+    auto base = make_pattern(kAuSize, 1, 600);
+    assert(store->write_bytes(1, 0, base.data(), kAuSize));
+    assert(store->flush());
+
+    auto old_slice = make_pattern(4096, 1, 601);
+    auto new_slice = make_pattern(4096, 1, 602);
+    assert(store->write_bytes(1, 0, old_slice.data(), old_slice.size()));
+
+    DeferredMemAsyncQueue queue(&dev);
+    bool flush_done = false;
+    store->flush_async(&queue, [&](bool ok) {
+        assert(ok);
+        flush_done = true;
+    });
+    assert(!flush_done);
+    assert(queue.reads_submitted == 1);
+
+    assert(store->write_bytes(1, 0, new_slice.data(), new_slice.size()));
+    queue.submit_and_poll(1);
+    assert(flush_done);
+
+    std::vector<uint8_t> got(4096);
+    assert(store->read_bytes(1, 0, got.data(), got.size()));
+    assert(got == new_slice);
+    store.reset();
+    auto reopened = Store::open(&dev);
+    assert(reopened != nullptr);
+    assert(reopened->read_bytes(1, 0, got.data(), got.size()));
+    assert(got == new_slice);
+
+    std::cout << "[PASS] test_async_sub_au_drain_allows_same_loop_write\n";
 }
 
 void test_non_durable_meta_gap_recovers() {
@@ -1934,7 +2009,7 @@ void test_non_durable_meta_gap_recovers() {
     std::cout << "[PASS] test_non_durable_meta_gap_recovers\n";
 }
 
-void test_meta_gap_truncates_suffix() {
+void test_durable_meta_gap_rejected() {
     MemBlockDevice dev(16ULL << 20);
     StoreFormatConfig cfg;
     cfg.au_size = 4096;
@@ -1985,13 +2060,8 @@ void test_meta_gap_truncates_suffix() {
 
     OpenStatus status = OpenStatus::Ok;
     auto reopened = Store::open(&dev, &status);
-    assert(reopened != nullptr && status == OpenStatus::Ok);
-    std::vector<uint8_t> got(4096);
-    assert(reopened->read(1, 0, got.data(), 1) && got == old_data);
-    std::vector<uint8_t> got_meta;
-    assert(reopened->get_object_meta(1, got_meta));
-    assert(got_meta.empty());
-    std::cout << "[PASS] test_meta_gap_truncates_suffix\n";
+    assert(reopened == nullptr && status == OpenStatus::Corrupt);
+    std::cout << "[PASS] test_durable_meta_gap_rejected\n";
 }
 
 void test_replay_delete_matches_live_commit() {
@@ -2319,12 +2389,8 @@ void test_meta_batch_overflow_rejected() {
 
     OpenStatus status = OpenStatus::Ok;
     auto reopened = Store::open(&dev, &status);
-    assert(reopened != nullptr);
-    assert(status == OpenStatus::Ok);
-    std::vector<uint8_t> got(4096);
-    std::vector<uint8_t> zeros(4096, 0);
-    assert(reopened->read(1, 0, got.data(), 1) && got == data);
-    assert(reopened->read(1, 1, got.data(), 1) && got == zeros);
+    assert(reopened == nullptr);
+    assert(status == OpenStatus::Corrupt);
 
     std::cout << "[PASS] test_meta_batch_overflow_rejected\n";
 }
@@ -2345,7 +2411,8 @@ int main() {
     test_async_read_iouring_event_loop();
     test_sub_au_hdd_64k_coalescing();
     test_hot_block_lockfree_coalescing();
-    test_mid_log_corruption_truncates_suffix();
+    test_sparse_object_map_allocates_only_written_regions();
+    test_mid_log_corruption_rejects_valid_suffix();
     test_rawio_queue_adapter_integration();
     test_async_flush_compaction_and_mixed_sync();
     test_staged_seq_not_stolen_across_buffers();
@@ -2357,8 +2424,9 @@ int main() {
     test_exclusive_device_flock();
     test_obj_meta_preserved_after_create_compacted();
     test_sub_au_drain_race_and_error_retry_and_quarantine();
+    test_async_sub_au_drain_allows_same_loop_write();
     test_non_durable_meta_gap_recovers();
-    test_meta_gap_truncates_suffix();
+    test_durable_meta_gap_rejected();
     test_replay_delete_matches_live_commit();
     test_oversized_device_rejected();
     test_large_metadata_batches_split();

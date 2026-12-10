@@ -564,14 +564,16 @@ TEST(RawBackendTest, CorruptStoreNotWipedOnOpen) {
         run_task(*q, b->close());
     }
 
-    // Corrupt a byte in the active superblock (slot 1 at offset 4096; slot 0 is
-    // all zeros)
+    // Corrupt both ping-pong superblocks so neither can be selected on open.
     int fd = ::open(img_path.c_str(), O_RDWR);
     ASSERT_GE(fd, 0);
-    uint8_t orig_byte = 0;
-    ASSERT_EQ(::pread(fd, &orig_byte, 1, 4096 + 16), 1);
-    uint8_t bad_byte = orig_byte ^ 0xFF;
-    ASSERT_EQ(::pwrite(fd, &bad_byte, 1, 4096 + 16), 1);
+    uint8_t orig_bytes[2] = {};
+    for (size_t slot = 0; slot < 2; ++slot) {
+        off_t off = static_cast<off_t>(slot * 4096 + 16);
+        ASSERT_EQ(::pread(fd, &orig_bytes[slot], 1, off), 1);
+        uint8_t bad_byte = orig_bytes[slot] ^ 0xFF;
+        ASSERT_EQ(::pwrite(fd, &bad_byte, 1, off), 1);
+    }
     ::fsync(fd);
 
     // Opening the corrupted store MUST fail with EIO and MUST NOT wipe/reformat
@@ -581,8 +583,11 @@ TEST(RawBackendTest, CorruptStoreNotWipedOnOpen) {
         std::system_error
     );
 
-    // Restore the corrupted byte: original data MUST still be intact!
-    ASSERT_EQ(::pwrite(fd, &orig_byte, 1, 4096 + 16), 1);
+    // Restore the corrupted bytes: original data MUST still be intact!
+    for (size_t slot = 0; slot < 2; ++slot) {
+        off_t off = static_cast<off_t>(slot * 4096 + 16);
+        ASSERT_EQ(::pwrite(fd, &orig_bytes[slot], 1, off), 1);
+    }
     ::fsync(fd);
     ::close(fd);
 

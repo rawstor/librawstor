@@ -20,6 +20,7 @@
 #include <cerrno>
 #include <coroutine>
 #include <cstring>
+#include <exception>
 #include <fcntl.h>
 #include <linux/fs.h>
 #include <map>
@@ -62,6 +63,8 @@ struct ChunkEntry {
     uint64_t size = 0;
     std::string meta_str;
     RawstdUUID create_idem_key{};
+    std::shared_ptr<rawthread::Wake> create_wake;
+    bool create_durable = false;
     std::vector<VersionEntry> versions;
 };
 
@@ -134,6 +137,7 @@ struct StoreHandle {
             ce.obj_id = obj_id;
             ce.size = item["size"].get<uint64_t>();
             ce.meta_str = item["meta"].get<std::string>();
+            ce.create_durable = true;
             if (item.contains("idem")) {
                 ce.create_idem_key =
                     str_to_uuid(item["idem"].get<std::string>());
@@ -422,7 +426,8 @@ rawstd::Task<void> Backend::leave() {
 rawstd::Task<void> Backend::_write_meta(
     const RawstdUUID& id, uint64_t offset, RawstorObjectSyncStateValue state,
     const RawstorObjectConfig& config, const RawstorObjectBallot& promised,
-    const RawstorObjectBallot& accepted, const RawstdUUID* owner
+    const RawstorObjectBallot& accepted, const RawstdUUID* owner,
+    const RawstorObjectSyncStateValue* expected_state
 ) {
     {
         std::lock_guard<std::mutex> lk(_handle->catalog_mu);
@@ -439,12 +444,21 @@ rawstd::Task<void> Backend::_write_meta(
             it->second.meta_str, &old_state, &old_cfg, &old_prom, &old_acc,
             &identity
         );
+        if (expected_state && old_state != *expected_state) {
+            co_return;
+        }
         if (owner) {
             identity.account = *owner;
         }
+        const auto& new_config = (owner || expected_state) ? old_cfg : config;
+        const auto& new_promised =
+            (owner || expected_state) ? old_prom : promised;
+        const auto& new_accepted =
+            (owner || expected_state) ? old_acc : accepted;
 
         it->second.meta_str = rawstor::blk::Backend::meta_encode(
-            state, config, promised, accepted, identity
+            expected_state ? state : old_state, new_config, new_promised,
+            new_accepted, identity
         );
         _handle->stage_chunk_meta_locked(it->first, it->second);
     }
@@ -456,12 +470,11 @@ rawstd::Task<void> Backend::set_state(
     const RawstdUUID& id, uint64_t offset, RawstorObjectSyncStateValue expected,
     RawstorObjectSyncStateValue state
 ) {
-    RawstorObjectMeta m = (co_await meta(id, offset, RawstdUUID{})).front();
-    if (m.state == expected) {
-        co_await _write_meta(
-            id, offset, state, m.config, m.promised, m.accepted
-        );
-    }
+    RawstorObjectConfig cfg{};
+    RawstorObjectBallot zero_ballot{};
+    co_await _write_meta(
+        id, offset, state, cfg, zero_ballot, zero_ballot, nullptr, &expected
+    );
     co_return;
 }
 
@@ -469,9 +482,11 @@ rawstd::Task<void> Backend::set_owner(
     const RawstdUUID&, const RawstdUUID& id, uint64_t offset,
     const RawstdUUID& owner
 ) {
-    RawstorObjectMeta m = (co_await meta(id, offset, RawstdUUID{})).front();
+    RawstorObjectConfig cfg{};
+    RawstorObjectBallot zero_ballot{};
     co_await _write_meta(
-        id, offset, m.state, m.config, m.promised, m.accepted, &owner
+        id, offset, RAWSTOR_OBJECT_SYNC_STATE_CLEAN, cfg, zero_ballot,
+        zero_ballot, &owner
     );
     co_return;
 }
@@ -577,60 +592,96 @@ rawstd::Task<void> Backend::create(
 
     ChunkKey key{id, offset};
     uint32_t obj_id = 0;
+    std::shared_ptr<rawthread::Wake> create_wake;
+    bool retry_pending = false;
     {
         std::lock_guard<std::mutex> lk(_handle->catalog_mu);
         auto existing = _handle->chunks.find(key);
         if (existing != _handle->chunks.end()) {
-            if (!rawstd_uuid_is_nil(&idempotency_key) &&
+            if (rawstd_uuid_is_nil(&idempotency_key) ||
                 rawstd_uuid_cmp(
                     &existing->second.create_idem_key, &idempotency_key
-                ) == 0) {
-                co_return; // Idempotent retry!
+                ) != 0) {
+                RAWSTD_THROW_SYSTEM_ERROR(EEXIST);
             }
-            RAWSTD_THROW_SYSTEM_ERROR(EEXIST);
-        }
+            if (existing->second.create_durable ||
+                !existing->second.create_wake) {
+                co_return;
+            }
+            create_wake = existing->second.create_wake;
+            retry_pending = true;
+        } else {
+            obj_id = _handle->next_obj_id++;
+            if (!_handle->store->create_object(obj_id, stored_size_aus)) {
+                RAWSTD_THROW_SYSTEM_ERROR(EIO);
+            }
 
-        obj_id = _handle->next_obj_id++;
-        if (!_handle->store->create_object(obj_id, stored_size_aus)) {
+            rawstor::blk::Backend::ChunkIdentity identity{};
+            identity.member_role = member_role;
+            identity.width = sp.width;
+            identity.chunk_size = sp.chunk_size;
+            identity.size = sp.size;
+            identity.account = owner;
+
+            RawstorObjectConfig cfg{};
+            RawstorObjectBallot zero_ballot{};
+
+            ChunkEntry ce;
+            ce.obj_id = obj_id;
+            ce.size = chunk_bytes;
+            ce.create_idem_key = idempotency_key;
+            ce.create_wake = std::make_shared<rawthread::Wake>();
+            create_wake = ce.create_wake;
+            ce.meta_str = rawstor::blk::Backend::meta_encode(
+                RAWSTOR_OBJECT_SYNC_STATE_CLEAN, cfg, zero_ballot, zero_ballot,
+                identity
+            );
+
+            auto [it, _] = _handle->chunks.emplace(key, std::move(ce));
+            try {
+                _handle->stage_chunk_meta_locked(it->first, it->second);
+            } catch (...) {
+                _handle->chunks.erase(it);
+                (void)_handle->store->delete_object(obj_id);
+                throw;
+            }
+        }
+    }
+    if (retry_pending) {
+        co_await create_wake->wait(_queue);
+        std::lock_guard<std::mutex> lk(_handle->catalog_mu);
+        auto it = _handle->chunks.find(key);
+        if (it == _handle->chunks.end() || !it->second.create_durable) {
             RAWSTD_THROW_SYSTEM_ERROR(EIO);
         }
-
-        rawstor::blk::Backend::ChunkIdentity identity{};
-        identity.member_role = member_role;
-        identity.width = sp.width;
-        identity.chunk_size = sp.chunk_size;
-        identity.size = sp.size;
-        identity.account = owner;
-
-        RawstorObjectConfig cfg{};
-        RawstorObjectBallot zero_ballot{};
-
-        ChunkEntry ce;
-        ce.obj_id = obj_id;
-        ce.size = chunk_bytes;
-        ce.create_idem_key = idempotency_key;
-        ce.meta_str = rawstor::blk::Backend::meta_encode(
-            RAWSTOR_OBJECT_SYNC_STATE_CLEAN, cfg, zero_ballot, zero_ballot,
-            identity
-        );
-
-        auto [it, _] = _handle->chunks.emplace(key, std::move(ce));
-        try {
-            _handle->stage_chunk_meta_locked(it->first, it->second);
-        } catch (...) {
-            _handle->chunks.erase(it);
-            (void)_handle->store->delete_object(obj_id);
-            throw;
-        }
+        co_return;
     }
     try {
         co_await _flush_async();
     } catch (...) {
-        std::lock_guard<std::mutex> lk(_handle->catalog_mu);
-        _handle->chunks.erase(key);
-        (void)_handle->store->delete_object(obj_id);
-        throw;
+        auto failure = std::current_exception();
+        {
+            std::lock_guard<std::mutex> lk(_handle->catalog_mu);
+            auto it = _handle->chunks.find(key);
+            if (it != _handle->chunks.end() && it->second.obj_id == obj_id) {
+                _handle->chunks.erase(it);
+            }
+            (void)_handle->store->delete_object(obj_id);
+        }
+        try {
+            create_wake->signal();
+        } catch (...) {
+        }
+        std::rethrow_exception(failure);
     }
+    {
+        std::lock_guard<std::mutex> lk(_handle->catalog_mu);
+        auto it = _handle->chunks.find(key);
+        if (it != _handle->chunks.end() && it->second.obj_id == obj_id) {
+            it->second.create_durable = true;
+        }
+    }
+    create_wake->signal();
     co_return;
 }
 

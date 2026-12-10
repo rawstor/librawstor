@@ -185,8 +185,8 @@ public:
     bool delete_snapshot(uint32_t obj_id, uint64_t snap_gen);
     std::vector<uint64_t> list_snapshots(uint32_t obj_id) const;
 
-    // 1-barrier durability flush (submits data + meta batch in parallel, then 1
-    // FSYNC)
+    // Durability flush: submits data + meta in parallel, then persists the
+    // durable LSN in the superblock after the data/metadata FSYNC.
     bool flush();
 
     // Non-blocking async flush onto caller's AsyncIoQueue (with automatic
@@ -450,6 +450,7 @@ private:
         std::vector<uint64_t>
             dirty_words; // bit i = 4 KiB slice i within AU is dirty
         uint32_t dirty_count = 0;
+        uint64_t generation = 0;
 
         void init(uint32_t au_size, uint32_t slices_per_au) {
             data.assign(au_size, 0);
@@ -783,6 +784,7 @@ private:
     std::unordered_map<uint64_t, SubAuEntry>
         sub_au_cache_; // key = (obj_id << 32) | lba_au
     size_t sub_au_cache_bytes_ = 0;
+    uint64_t next_sub_au_generation_ = 0;
     std::atomic<size_t> sub_au_active_{0};
 
     // Unified flush-lane coordinator (serializes sync flush(),

@@ -77,10 +77,13 @@ AdaptiveMap::AdaptiveMap(uint32_t size_aus) {
 }
 
 void AdaptiveMap::resize_aus(uint32_t new_size_aus) {
+    if (new_size_aus < size_aus_) {
+        uint32_t num_regions = static_cast<uint32_t>(
+            (static_cast<uint64_t>(new_size_aus) + kRegionAus - 1) / kRegionAus
+        );
+        regions_.erase(regions_.lower_bound(num_regions), regions_.end());
+    }
     size_aus_ = new_size_aus;
-    size_t num_regions =
-        (static_cast<size_t>(size_aus_) + kRegionAus - 1) / kRegionAus;
-    regions_.resize(num_regions);
 }
 
 MapLookup AdaptiveMap::lookup(uint32_t lba_au) const {
@@ -88,7 +91,10 @@ MapLookup AdaptiveMap::lookup(uint32_t lba_au) const {
         return {};
     uint32_t reg_idx = lba_au / kRegionAus;
     uint16_t in_reg = static_cast<uint16_t>(lba_au % kRegionAus);
-    const auto& reg = regions_[reg_idx];
+    auto rit = regions_.find(reg_idx);
+    if (rit == regions_.end())
+        return {};
+    const auto& reg = rit->second;
 
     if (reg.is_dense()) {
         uint32_t p = reg.dense->pba[in_reg];
@@ -125,7 +131,7 @@ void AdaptiveMap::set_range(
             static_cast<uint16_t>(std::min<uint32_t>(rem, kRegionAus - in_reg));
         uint16_t end_reg = static_cast<uint16_t>(in_reg + take);
 
-        if (reg_idx >= regions_.size()) {
+        if (cur_lba + rem > size_aus_) {
             resize_aus(cur_lba + rem);
         }
         auto& reg = regions_[reg_idx];
@@ -259,9 +265,13 @@ void AdaptiveMap::clear_range(
             static_cast<uint16_t>(std::min<uint32_t>(rem, kRegionAus - in_reg));
         uint16_t end_reg = static_cast<uint16_t>(in_reg + take);
 
-        if (reg_idx >= regions_.size())
-            break;
-        auto& reg = regions_[reg_idx];
+        auto rit = regions_.find(reg_idx);
+        if (rit == regions_.end()) {
+            cur_lba += take;
+            rem -= take;
+            continue;
+        }
+        auto& reg = rit->second;
 
         if (reg.is_dense()) {
             uint16_t i = in_reg;
@@ -348,8 +358,7 @@ void AdaptiveMap::clear_range(
 }
 
 void AdaptiveMap::for_each_live(const LiveRangeCb& cb) const {
-    for (uint32_t r = 0; r < regions_.size(); ++r) {
-        const auto& reg = regions_[r];
+    for (const auto& [r, reg] : regions_) {
         uint32_t base = r * kRegionAus;
         if (reg.is_dense()) {
             uint16_t i = 0;
@@ -383,15 +392,17 @@ void AdaptiveMap::for_each_live(const LiveRangeCb& cb) const {
 }
 
 bool AdaptiveMap::is_dense_region(uint32_t reg_idx) const {
-    return reg_idx < regions_.size() && regions_[reg_idx].is_dense();
+    auto it = regions_.find(reg_idx);
+    return it != regions_.end() && it->second.is_dense();
 }
 
 bool AdaptiveMap::export_dense_region(
     uint32_t obj_id, uint32_t reg_idx, CompactDenseRegion& out
 ) const {
-    if (reg_idx >= regions_.size() || !regions_[reg_idx].is_dense())
+    auto it = regions_.find(reg_idx);
+    if (it == regions_.end() || !it->second.is_dense())
         return false;
-    const auto& d = *regions_[reg_idx].dense;
+    const auto& d = *it->second.dense;
     out.obj_id = obj_id;
     out.reg_idx = reg_idx;
     bool has_nonzero = (d.base_gen != 0) || (d.delta_gen != nullptr) ||
@@ -445,7 +456,7 @@ void AdaptiveMap::import_dense_region(const CompactDenseRegion& in) {
 }
 
 void AdaptiveMap::collapse_birth_gen(uint16_t uniform_gen) {
-    for (auto& reg : regions_) {
+    for (auto& [_, reg] : regions_) {
         if (reg.is_dense()) {
             reg.dense->delta_gen.reset();
             reg.dense->wide_gen.reset();
@@ -460,8 +471,9 @@ void AdaptiveMap::collapse_birth_gen(uint16_t uniform_gen) {
 
 AdaptiveMapStats AdaptiveMap::stats() const {
     AdaptiveMapStats s;
-    s.ram_bytes += sizeof(AdaptiveMap) + regions_.capacity() * sizeof(Region);
-    for (const auto& reg : regions_) {
+    s.ram_bytes = sizeof(AdaptiveMap);
+    for (const auto& [_, reg] : regions_) {
+        s.ram_bytes += sizeof(uint32_t) + sizeof(Region);
         if (reg.is_dense()) {
             ++s.dense_regions;
             s.ram_bytes += sizeof(DenseLeaf);

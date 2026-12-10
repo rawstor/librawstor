@@ -162,7 +162,7 @@ Currently, six URI schemes are supported:
 | `file` | Local filesystem backend (a folder path) |
 | `lvm`  | Local LVM volume group backend |
 | `zfs`  | Local ZFS pool backend |
-| `raw`  | Local log-structured store in a regular file or block device (see [DESIGN.md](../librawlogstore/DESIGN.md)) |
+| `raw`  | Local log-structured store in a regular file or block device (see [DESIGN.md](https://github.com/rawstor/librawstor/blob/main/librawlogstore/DESIGN.md)) |
 | `mds`  | Metadata server addressing a whole chunked, possibly multi-copy object rather than a single physical store (see [mds.md](mds.md)) |
 
 ### Single backend examples

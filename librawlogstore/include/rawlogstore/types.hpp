@@ -36,6 +36,7 @@ struct alignas(8) Superblock {
     uint32_t meta_tail_seg; // first active META segment ID
     uint32_t reserved0;
     uint64_t meta_tail_lsn; // first LSN at offset 0 of meta_tail_seg
+    uint64_t durable_lsn;   // highest LSN fsynced before this superblock
     uint64_t checksum;      // XXH3_64bits of struct excluding checksum
 };
 static_assert(sizeof(Superblock) <= kBlockAlign);
@@ -98,8 +99,7 @@ struct alignas(8) MetaRecord {
     uint32_t pba_au;    // physical offset in AUs (from data_offset)
     uint64_t aux0;      // tx_id / birth_gen / snap_gen / next_meta_seg_id
     uint64_t aux1;      // death_gen / size_aus
-    uint64_t data_hash; // XXH3_64bits of data payload (for 1-barrier crash
-                        // verification)
+    uint64_t data_hash; // XXH3_64bits of data payload for crash recovery
 };
 static_assert(sizeof(MetaRecord) == 40);
 
