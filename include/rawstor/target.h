@@ -374,8 +374,7 @@ static inline int rawstor_object_same_membership(
  */
 struct RawstorObjectMeta {
     /**
-     * The account that owns the object (docs/accounts.md); all zero for an
-     * object created without one.
+     * The account that owns the object (docs/accounts.md).
      */
     uint8_t account_id[16];
     struct RawstorObjectSpec spec;
@@ -1358,7 +1357,7 @@ int rawstor_target_create_from_target(
  *
  * @param queue     Queue used to drive the asynchronous operation.
  * @param target    The object.
- * @param account   Non-nil UUID string of the new owner.
+ * @param account   UUID string of the new owner.
  * @param cb        Callback invoked on completion; @p result is zero on
  *                  success, or a negative errno.
  * @param data      Passed to @p cb.

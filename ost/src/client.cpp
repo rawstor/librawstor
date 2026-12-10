@@ -1204,9 +1204,6 @@ rawstd::DetachedTask Client::_set_owner(
     } ownership_change;
     int result = 0;
     try {
-        if (rawstd_uuid_is_nil(&owner)) {
-            RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
-        }
         co_await with_slot(
             client->_queue, client->_server.locations(),
             client->_server.meta_cache(),

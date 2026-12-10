@@ -59,6 +59,16 @@ TEST(SpiffeTest, Account) {
     EXPECT_FALSE(id.is_server());
 }
 
+// The nil UUID is an account like any other, unlike the id of an OST or an MDS.
+TEST(SpiffeTest, NilAccount) {
+    rawtls::SpiffeId id(
+        "spiffe://cluster.example/account/"
+        "00000000-0000-0000-0000-000000000000/client/a"
+    );
+    EXPECT_EQ(id.type(), rawtls::Type::account);
+    EXPECT_EQ(id.cert_id(), "00000000-0000-0000-0000-000000000000");
+}
+
 TEST(SpiffeTest, NamesAreCaseSensitive) {
     rawtls::SpiffeId id =
         rawtls::SpiffeId("spiffe://cluster.example/admin/Ops-One");
@@ -135,10 +145,6 @@ TEST(SpiffeTest, Uuids) {
     );
     expect_rejected(
         "spiffe://cluster.example/ost/0198F1A2-3B4C-7D5E-8F90-A1B2C3D4E5F6"
-    );
-    expect_rejected(
-        "spiffe://cluster.example/account/"
-        "00000000-0000-0000-0000-000000000000/client/a"
     );
     expect_rejected("spiffe://cluster.example/account/team/client/a");
 }

@@ -47,13 +47,13 @@ bool is_trust_domain(std::string_view s) noexcept {
     return true;
 }
 
-// A non-nil UUID spelled the way rawstd prints it.
-bool is_uuid(const std::string& s) noexcept {
+// A UUID spelled the way rawstd prints it, the nil one only if `nil_allowed`.
+bool is_uuid(const std::string& s, bool nil_allowed = false) noexcept {
     RawstdUUID uuid;
     if (rawstd_uuid_from_string(&uuid, s.c_str()) < 0) {
         return false;
     }
-    if (rawstd_uuid_is_nil(&uuid)) {
+    if (!nil_allowed && rawstd_uuid_is_nil(&uuid)) {
         return false;
     }
     RawstdUUIDString canonical;
@@ -104,7 +104,7 @@ SpiffeId::SpiffeId(const std::string& uri) : _uri(uri), _type(Type::ost) {
     } else if (segments.size() == 2 && segments[0] == "admin") {
         _type = Type::admin;
     } else if (segments.size() == 4 && segments[0] == "account" &&
-               is_uuid(segments[1]) && segments[2] == "client") {
+               is_uuid(segments[1], true) && segments[2] == "client") {
         _type = Type::account;
         _client_id = segments[3];
     } else {

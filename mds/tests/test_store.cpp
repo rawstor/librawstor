@@ -1808,10 +1808,6 @@ TEST_F(ObjectStoreTest, an_object_is_transferred_to_another_account) {
     );
 
     EXPECT_EQ(
-        errno_of([&] { store.transfer(RawstdUUID{}, id, RawstdUUID{}); }),
-        EINVAL
-    );
-    EXPECT_EQ(
         errno_of([&] { store.transfer(RawstdUUID{}, make_id(), other); }),
         ENOENT
     );
@@ -1828,6 +1824,45 @@ TEST_F(ObjectStoreTest, an_object_is_transferred_to_another_account) {
     EXPECT_EQ(store.list_chunks(other, token, 0).size(), 1u);
     token = {};
     EXPECT_TRUE(store.list_chunks(acme, token, 0).empty());
+}
+
+// The nil UUID is an account like any other: an object is transferred to it,
+// owned by it and transferred away again.
+TEST_F(ObjectStoreTest, an_object_is_transferred_to_the_nil_account) {
+    ObjectStore& store = make_store();
+    RawstdUUID acme = make_id();
+    RawstdUUID id = make_id();
+    store.create(
+        acme, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
+    );
+
+    RawstdUUID owner = store.transfer(RawstdUUID{}, id, RawstdUUID{});
+    EXPECT_TRUE(rawstd_uuid_is_nil(&owner));
+
+    RawstdUUID token{};
+    EXPECT_EQ(store.list_chunks(RawstdUUID{}, token, 0).size(), 1u);
+    token = {};
+    EXPECT_TRUE(store.list_chunks(acme, token, 0).empty());
+
+    owner = store.transfer(RawstdUUID{}, id, acme);
+    EXPECT_EQ(rawstd_uuid_cmp(&owner, &acme), 0);
+}
+
+// A repeat of a transfer for an object that is gone is ENOENT, not a nil owner
+// that could be mistaken for the nil account.
+TEST_F(ObjectStoreTest, a_replayed_transfer_of_a_removed_object_is_refused) {
+    ObjectStore& store = make_store();
+    RawstdUUID acme = make_id();
+    RawstdUUID other = make_id();
+    RawstdUUID id = make_id();
+    store.create(
+        acme, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
+    );
+    RawstdUUID key = make_id();
+    store.transfer(key, id, other);
+    store.remove(make_id(), id);
+
+    EXPECT_EQ(errno_of([&] { store.transfer(key, id, other); }), ENOENT);
 }
 
 // A transfer resent after a lost reply is answered, not applied again: it
@@ -2068,6 +2103,50 @@ TEST_F(
         store.authorize_witness(&peer, RAWSTOR_CMD_RELEASE, object, 0),
         std::system_error
     );
+}
+
+// A client of the nil account is an account's client like any other: it is
+// refused the objects and the accounts of others, and it never passes for a
+// peer that names no account.
+TEST_F(ObjectStoreTest, a_client_of_the_nil_account_is_an_account_client) {
+    ObjectStore& store = make_store();
+    RawstdUUID mine{}, other = make_id();
+    RawstdUUID own_object = make_id(), foreign = make_id();
+    store.create(
+        mine, make_id(), own_object, chunk_size, chunk_size, make_policy(1)
+    );
+    store.create(
+        other, make_id(), foreign, chunk_size, chunk_size, make_policy(1)
+    );
+    rawtls::SpiffeId peer(
+        "spiffe://cluster.example/account/"
+        "00000000-0000-0000-0000-000000000000/client/user"
+    );
+    peer.permissions({RAWSTOR_ROLE_MANAGER, {}});
+
+    auto access = store.authorize(&peer, RAWSTOR_CMD_LIST);
+    ASSERT_TRUE(access.account.has_value());
+    EXPECT_TRUE(rawstd_uuid_is_nil(&*access.account));
+
+    EXPECT_NO_THROW(store.authorize(&peer, RAWSTOR_CMD_OBJ_REMOVE, own_object));
+    EXPECT_EQ(
+        errno_of([&] {
+            store.authorize(&peer, RAWSTOR_CMD_OBJ_REMOVE, foreign);
+        }),
+        ENOENT
+    );
+    EXPECT_EQ(
+        errno_of([&] {
+            store.authorize(&peer, RAWSTOR_CMD_OBJ_CREATE, make_id(), other);
+        }),
+        ENOENT
+    );
+    EXPECT_NO_THROW(
+        store.authorize(&peer, RAWSTOR_CMD_OBJ_CREATE, make_id(), RawstdUUID{})
+    );
+    // A peer that is not an account's names none.
+    rawtls::SpiffeId admin("spiffe://cluster.example/admin/ops");
+    EXPECT_FALSE(store.authorize(&admin, RAWSTOR_CMD_LIST).account.has_value());
 }
 
 TEST_F(

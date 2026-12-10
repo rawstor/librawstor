@@ -202,6 +202,28 @@ class TestAccounts(unittest.TestCase):
             [meta] = target.meta()
             self.assertEqual(meta.account, self.ACCOUNT)
 
+    def test_the_nil_account_owns_objects(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            nil = "00000000-0000-0000-0000-000000000000"
+            location = rawstor.Location(f"file://{nil}@{temp_dir}")
+            everyone = rawstor.Location(f"file://{temp_dir}")
+
+            target = location.create(size=1 << 20, width=1)
+
+            self.assertEqual(target.account, nil)
+            self.assertIn(f"{nil}@", target.uri)
+            [meta] = target.meta()
+            self.assertEqual(meta.account, nil)
+            self.assertEqual(list(location.objects()), [target])
+            self.assertEqual(list(everyone.objects()), [target])
+
+            target.transfer(self.ACCOUNT)
+            self.assertEqual(list(location.objects()), [])
+            owned = rawstor.Location(f"file://{self.ACCOUNT}@{temp_dir}")
+            [moved] = owned.objects()
+            moved.transfer(nil)
+            self.assertEqual(list(location.objects()), [target])
+
     def test_the_default_account_is_not_named(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             location = rawstor.Location(f"file://{temp_dir}")

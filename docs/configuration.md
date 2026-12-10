@@ -205,7 +205,7 @@ and optional object restrictions. Both MDS and OST authorize it directly:
 there is no client registration, permission database, or signing key on MDS.
 A client can use an OST directly while MDS is unavailable.
 
-Assign a non-nil UUID to the account in your control plane and use it in the
+Assign a UUID to the account in your control plane and use it in the
 client certificate issued by your CA. With the built-in CA, run:
 
 ```sh

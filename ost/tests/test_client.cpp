@@ -1713,8 +1713,9 @@ TEST(OstClientTest, an_object_records_its_owner) {
     }
 }
 
-// An object has an owner: ALLOCATE for the nil account is refused.
-TEST(OstClientTest, an_object_needs_an_owner) {
+// The nil UUID is an account like any other: ALLOCATE records it as the owner,
+// META reports it, and a LIST of that scope names the object.
+TEST(OstClientTest, an_object_is_owned_by_the_nil_account) {
     rawstor::ostserver::tests::TmpDir dir;
     int listen_fd = rawstor::ostserver::Server::bind_listen("127.0.0.1", 0);
     rawstor::ostserver::Server server(256, listen_fd, dir.uri().c_str());
@@ -1727,7 +1728,29 @@ TEST(OstClientTest, an_object_needs_an_owner) {
     RawstdUUID id;
     ASSERT_EQ(rawstd_uuid7_init(&id), 0);
     client.send_allocate_for(RawstdUUID{}, id, 4096, 1);
-    expect_response(queue, client, RAWSTOR_CMD_ALLOCATE, -EINVAL);
+    expect_response(queue, client, RAWSTOR_CMD_ALLOCATE, 0);
+
+    client.send_meta(id, 0);
+    ASSERT_TRUE(pump_until(queue, [&] {
+        return client.bytes_available() >=
+               sizeof(RawstorFrameResponse) + sizeof(RawstorFrameMetaPayload);
+    }));
+    RawstorFrameMetaPayload meta;
+    RawstorFrameResponse response = client.recv_response(&meta, sizeof(meta));
+    ASSERT_EQ(response.body.res, static_cast<int32_t>(sizeof(meta)));
+    const uint8_t zero[16] = {};
+    EXPECT_EQ(std::memcmp(meta.account_id, zero, sizeof(zero)), 0);
+
+    // The scope names the nil account: the object and the cursor row.
+    client.send_list(RawstdUUID{}, 0, {}, RAWSTOR_LIST_SCOPE_ACCOUNT);
+    ASSERT_TRUE(pump_until(queue, [&] {
+        return client.bytes_available() >= sizeof(RawstorFrameResponse);
+    }));
+    response = client.recv_response();
+    EXPECT_EQ(
+        response.body.res,
+        static_cast<int32_t>(2 * sizeof(RawstorFrameListEntry))
+    );
 }
 
 // LIST names the objects an account owns; without an account it names them all.
