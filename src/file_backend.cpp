@@ -204,7 +204,7 @@ rawstd::Task<int> Backend::_open_version(
 
 rawstd::Task<void> Backend::list_chunks(
     RawstdUUID id, unsigned int limit, std::vector<ChunkGroup>& chunks,
-    RawstdUUID& token, RawstdUUID account, RawstdUUID version_id,
+    RawstdUUID& token, std::optional<RawstdUUID> account, RawstdUUID version_id,
     std::string held_by
 ) {
     if (!rawstd_uuid_is_nil(&version_id)) {

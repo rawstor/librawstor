@@ -934,13 +934,13 @@ void ObjectStore::set_witness_owner(
 }
 
 std::vector<ChunkEntry> ObjectStore::list_chunks(
-    const RawstdUUID& account, RawstdUUID& token, unsigned int limit,
-    const std::string& held_by
+    const std::optional<RawstdUUID>& account, RawstdUUID& token,
+    unsigned int limit, const std::string& held_by
 ) {
     std::lock_guard<std::recursive_mutex> guard(_mutex);
     Transaction tx(*_db, db::TransactionMode::read);
-    /* The objects an account owns; no account lists them all. */
-    const bool all = rawstd_uuid_is_nil(&account);
+    /* The objects an account owns, the nil UUID being one; none lists all. */
+    const bool all = !account;
     /* The entries of the topology at the location, normally one. */
     std::vector<RawstdUUID> holders;
     if (!held_by.empty()) {
@@ -992,7 +992,8 @@ std::vector<ChunkEntry> ObjectStore::list_chunks(
     RawstdUUID after = token;
     stmt->bind_blob(position++, after.bytes, sizeof(after.bytes));
     stmt->bind_int64(position++, all ? 1 : 0);
-    stmt->bind_blob(position++, account.bytes, sizeof(account.bytes));
+    const RawstdUUID owner = account.value_or(RawstdUUID{});
+    stmt->bind_blob(position++, owner.bytes, sizeof(owner.bytes));
     std::vector<ChunkEntry> entries;
     RawstdUUID last{};
     unsigned int groups = 0;

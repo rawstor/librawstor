@@ -133,8 +133,8 @@ protected:
 
     rawstd::Task<void> _wire_list_chunks(
         RawstdUUID id, unsigned int limit, std::vector<ChunkGroup>& chunks,
-        RawstdUUID& token, RawstdUUID account = {}, RawstdUUID version_id = {},
-        std::string held_by = {}
+        RawstdUUID& token, std::optional<RawstdUUID> account = std::nullopt,
+        RawstdUUID version_id = {}, std::string held_by = {}
     );
 
     rawstd::Task<void> _wire_list_locations(

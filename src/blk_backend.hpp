@@ -147,11 +147,12 @@ protected:
     // The page of list_chunks() out of `found`, the groups after the resume
     // point in id order: up to `limit` of them, each with its owner read from
     // its own metadata, those of other accounts skipped before they count
-    // against the limit (docs/accounts.md). A backend without an account keeps
-    // every group, and a listing of one `id` is left as it is. `token` is the
-    // last id of a page that more groups follow, nil otherwise.
+    // against the limit (docs/accounts.md). Without an `account` every group is
+    // kept, as it is by a backend without an account, and a listing of one `id`
+    // is left as it is. `token` is the last id of a page that more groups
+    // follow, nil otherwise.
     rawstd::Task<void> _page_owned(
-        const RawstdUUID& id, const RawstdUUID& account,
+        const RawstdUUID& id, const std::optional<RawstdUUID>& account,
         std::vector<ChunkGroup> found, unsigned int limit,
         std::vector<ChunkGroup>& chunks, RawstdUUID& token
     );

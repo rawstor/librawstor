@@ -1654,6 +1654,20 @@ list_ids(RawIOQueue* queue, rawstor::ostserver::tests::Client& client) {
 
 } // namespace
 
+TEST(OstClientTest, list_with_an_unknown_scope_is_refused) {
+    rawstor::ostserver::tests::TmpDir dir;
+    int listen_fd = rawstor::ostserver::Server::bind_listen("127.0.0.1", 0);
+    rawstor::ostserver::Server server(256, listen_fd, dir.uri().c_str());
+
+    rawstor::ostserver::tests::Queue queue;
+    auto [raw_client, client_fd] = connect_client(server, queue);
+    ClientCleanup server_client(std::move(raw_client), queue);
+    rawstor::ostserver::tests::Client client(client_fd);
+
+    client.send_list(RawstdUUID{}, 0, {}, RAWSTOR_LIST_SCOPE_ACCOUNT + 1);
+    expect_response(queue, client, RAWSTOR_CMD_LIST, -EINVAL);
+}
+
 // An object records the account that owns it when it is created, and META
 // reports it.
 TEST(OstClientTest, an_object_records_its_owner) {
