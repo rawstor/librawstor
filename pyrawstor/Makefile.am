@@ -110,6 +110,7 @@ clean-local:
 	        rawstor \
 	        tests \
 	        MANIFEST.in \
+	        pyproject.toml \
 	        setup.py ; \
 	fi
 	-find . -name __pycache__ -exec rm -r {} \;
