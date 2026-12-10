@@ -255,7 +255,7 @@ For the physical SQLite tables and constraints, see the
 
 Mirroring (implemented) already stores a per-copy consistency tuple on every
 backend (`.spec` / LVM tags / ZFS user properties) and moves it over the wire
-as `RawstorFrameMetaPayload { size, epoch, sync_id, sync_id_history[4],
+as `RawstorFrameMetaPayload { size, epoch, sync_history[5],
 state, … }`. `chunk_meta` **extends** that record with placement identity instead
 of inventing a second one:
 
@@ -276,7 +276,7 @@ chunk_meta {
   member_role              // DATA = 1 | WITNESS = 2; witnesses hold metadata only
   created_at, project_id
   // per-slot consistency (exists today, per mirroring.md)
-  size, state, epoch, sync_id, sync_id_history[4], role,
+  size, state, epoch, sync_history[5], role,
   resync_owner, promised, accepted
   // planned migration: local reference, guards and quorum summary, no peers
   revision                 // UUID of the immutable MDS membership; not a write fence
@@ -327,7 +327,7 @@ versions[version_id] = {                   // version_id: UUID, client-generated
 
 witness[id, chunk_offset] = {
   state,                                 // CLEAN | DIRTY | LOST
-  sync_id, sync_id_history[4], epoch,
+  sync_history[5], epoch,
   role,                             // this witness's role at its epoch
   resync_owner, promised, accepted
 }
@@ -375,7 +375,7 @@ classDiagram
     class witness {
       <<metadata-only member>>
       state
-      sync_id, sync_id_history
+      sync_history
       epoch
     }
     class OST {
@@ -1045,8 +1045,8 @@ In multi-attach Stage 2, excluding a failed data member needs this register
 quorum before writes resume under the new epoch.
 
 A witness is a **metadata-only member** of a chunk's quorum: it
-stores the consistency tuple (`state`-like record, `sync_id`,
-`sync_id_history`, `epoch`) and holds no data. For N=2 data mirrors it
+stores the consistency tuple (`state`-like record, `sync_history`,
+`epoch`) and holds no data. For N=2 data mirrors it
 is the third vote that restores auto-start with one OST down. Implementation:
 any server speaking the witness subset (`ALLOCATE`/`META`/`SYNC_PREPARE`/`SYNC_ACCEPT`/`RELEASE`) — a plain OST, an
 OST doubling as partial MDS, or the MDS itself. The member appears in the
@@ -1081,6 +1081,13 @@ on survivors, and checks the majority. Ordinary data writes between barriers
 issue no witness operation. A failed update has the same effect for DATA and
 WITNESS: the member loses its vote until it rejoins. Writes below majority
 freeze. Missing members may be recreated only with a surviving majority.
+
+A decision reaches the witness only after every data member has answered it,
+and only if at least one accepted: the witness never holds a sync id that no
+data member holds. When the data members fail together while a decision is
+under way, the witness stays behind them and the next open takes the data
+members' sync set, rather than finding every data member older than the
+witness.
 
 Rejoin uses the same STALE → SYNCING → IN_SYNC transitions for both member
 types. DATA members receive a full data copy and concurrent client writes;

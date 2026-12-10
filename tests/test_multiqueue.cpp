@@ -307,8 +307,8 @@ TEST(MultiqueueTest, degraded_first_writes_share_one_sync_set) {
     RawstorObjectMeta b{};
     ASSERT_EQ(target_meta(queue, members.target(0), &a), 0);
     ASSERT_EQ(target_meta(queue, members.target(1), &b), 0);
-    EXPECT_EQ(a.config.sync_id, b.config.sync_id);
-    EXPECT_NE(a.config.sync_id, initial.config.sync_id);
+    EXPECT_EQ(a.config.sync_history[0], b.config.sync_history[0]);
+    EXPECT_NE(a.config.sync_history[0], initial.config.sync_history[0]);
     EXPECT_EQ(a.config.epoch, initial.config.epoch + 1);
     EXPECT_EQ(b.config.epoch, initial.config.epoch + 1);
 
@@ -389,7 +389,7 @@ TEST(MultiqueueTest, member_lost_by_one_writer_excluded_for_all) {
 
     RawstorObjectMeta before{};
     ASSERT_EQ(target_meta(queue, members.target(2), &before), 0);
-    ASSERT_NE(before.config.sync_id, 0u);
+    ASSERT_NE(before.config.sync_history[0], 0u);
 
     members.save(2);
     members.drop(2);
@@ -411,11 +411,11 @@ TEST(MultiqueueTest, member_lost_by_one_writer_excluded_for_all) {
     RawstorObjectMeta m1{};
     ASSERT_EQ(target_meta(queue, members.target(0), &m0), 0);
     ASSERT_EQ(target_meta(queue, members.target(1), &m1), 0);
-    EXPECT_EQ(m0.config.sync_id, m1.config.sync_id);
-    EXPECT_NE(m0.config.sync_id, before.config.sync_id);
+    EXPECT_EQ(m0.config.sync_history[0], m1.config.sync_history[0]);
+    EXPECT_NE(m0.config.sync_history[0], before.config.sync_history[0]);
     bool ancestor = false;
-    for (uint64_t h : m0.config.sync_id_history) {
-        ancestor = ancestor || h == before.config.sync_id;
+    for (uint64_t h : m0.config.sync_history) {
+        ancestor = ancestor || h == before.config.sync_history[0];
     }
     EXPECT_TRUE(ancestor);
 }
@@ -442,7 +442,7 @@ TEST(MultiqueueTest, degraded_open_recorded_by_adopting_writer) {
 
     RawstorObjectMeta before{};
     ASSERT_EQ(target_meta(queue, members.target(2), &before), 0);
-    ASSERT_NE(before.config.sync_id, 0u);
+    ASSERT_NE(before.config.sync_history[0], 0u);
 
     members.save(2);
     members.drop(2);
@@ -462,10 +462,10 @@ TEST(MultiqueueTest, degraded_open_recorded_by_adopting_writer) {
 
     RawstorObjectMeta m0{};
     ASSERT_EQ(target_meta(queue, members.target(0), &m0), 0);
-    EXPECT_NE(m0.config.sync_id, before.config.sync_id);
+    EXPECT_NE(m0.config.sync_history[0], before.config.sync_history[0]);
     bool ancestor = false;
-    for (uint64_t h : m0.config.sync_id_history) {
-        ancestor = ancestor || h == before.config.sync_id;
+    for (uint64_t h : m0.config.sync_history) {
+        ancestor = ancestor || h == before.config.sync_history[0];
     }
     EXPECT_TRUE(ancestor);
 }
@@ -488,13 +488,13 @@ void resync_while_queues_write(const char* object_id) {
         // Member 1 is one sync set behind member 0, holding other data.
         RawstorObjectConfig fresh{};
         fresh.epoch = 2;
-        fresh.sync_id = 0x1111111111111111ull;
-        fresh.sync_id_history[0] = 0x2222222222222222ull;
+        fresh.sync_history[0] = 0x1111111111111111ull;
+        fresh.sync_history[1] = 0x2222222222222222ull;
         ASSERT_EQ(target_set_config(queue, members.target(0), fresh), 0);
         ASSERT_EQ(target_set_config(queue, members.target(2), fresh), 0);
         RawstorObjectConfig stale{};
         stale.epoch = 1;
-        stale.sync_id = 0x2222222222222222ull;
+        stale.sync_history[0] = 0x2222222222222222ull;
         ASSERT_EQ(target_set_config(queue, members.target(1), stale), 0);
 
         for (size_t i = 0; i < 3; ++i) {
@@ -553,7 +553,7 @@ void resync_while_queues_write(const char* object_id) {
                         target_meta(queue, members.target(1), &b) == 0 &&
                         b.config.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC &&
                         b.config.epoch == a.config.epoch &&
-                        b.config.sync_id == a.config.sync_id) {
+                        b.config.sync_history[0] == a.config.sync_history[0]) {
                         synced = true;
                     }
                 }

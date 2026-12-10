@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A chunk member's record carries a reference to its MDS membership and a summary of its voter sets; incompatible: member records written by earlier versions are not readable, and `rawstor-ost`, `rawstor-mds` and their clients must be upgraded together.
 - `LIST` names its scope (all objects, or the objects of an account) instead of reading the nil account as "no filter", so the nil UUID can be an account; incompatible: `rawstor-ost`, `rawstor-mds` and their clients must be upgraded together.
 - `rawstor-mds` keeps an immutable membership record per chunk, named by a UUID revision, and returns it in `RESOLVE_OBJECT` and the new `RESOLVE_MEMBERSHIP`; incompatible: MDS databases created by earlier versions are not readable.
+- A chunk member's record keeps its sync ids as one `sync_history` of five entries, the current one first, replacing `sync_id` and `sync_id_history`, in the C and Python APIs, the OST protocol and the member records; incompatible: records written by earlier versions are not readable.
 
 ### Removed
 
@@ -24,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A mirrored object whose data members all die while a witness decides an exclusion opens again once they are back, instead of every data member being judged older than the witness.
 - CLI help and usage errors are reported before TLS initialization.
 - Closing a mirrored object whose members all died returns within one retry budget instead of minutes.
 - A chunk without writes in flight excludes a dead mirror member within one retry budget of the failure instead of one more.

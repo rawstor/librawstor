@@ -322,13 +322,16 @@ rawstd::Task<void> initialize_members(
     const RawstorObjectBallot initial_ballot{1, 1};
     RawstorObjectConfig config{};
     config.epoch = 1;
-    config.sync_id = sync_id;
-    if (config.sync_id == 0) {
+    config.sync_history[0] = sync_id;
+    if (config.sync_history[0] == 0) {
         RawstdUUID generation{};
         if (rawstd_uuid7_init(&generation) != 0) {
             RAWSTD_THROW_SYSTEM_ERROR(EIO);
         }
-        memcpy(&config.sync_id, generation.bytes + 8, sizeof(config.sync_id));
+        memcpy(
+            &config.sync_history[0], generation.bytes + 8,
+            sizeof(config.sync_history[0])
+        );
     }
     config.role = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
     // Persist one CLEAN generation on all members. A witness is last in

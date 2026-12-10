@@ -305,7 +305,7 @@ TEST(
 
     rawstor::tests::Configuration config{};
     config.config.epoch = 4;
-    config.config.sync_id = 0x44;
+    config.config.sync_history[0] = 0x44;
     config.roles.resize(1);
     config.roles[0] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
     run(*queue, rawstor::tests::force_config(*queue, f.target, 0, config));
@@ -313,7 +313,7 @@ TEST(
     RawstorObjectMeta meta = f.meta(*queue);
     EXPECT_EQ(meta.state, RAWSTOR_OBJECT_SYNC_STATE_DIRTY);
     EXPECT_EQ(meta.config.epoch, 4u);
-    EXPECT_EQ(meta.config.sync_id, 0x44u);
+    EXPECT_EQ(meta.config.sync_history[0], 0x44u);
 
     EXPECT_EQ(meta.config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
 
@@ -336,7 +336,7 @@ TEST(MemberStateTest, another_copys_resync_does_not_clear_lost) {
     config.config.resync_owner = 7;
     run(*queue, rawstor::tests::force_config(*queue, f.target, 0, config));
     ++config.config.epoch;
-    ++config.config.sync_id;
+    ++config.config.sync_history[0];
     config.config.resync_owner = 0;
     run(*queue, rawstor::tests::force_config(*queue, f.target, 0, config));
     EXPECT_EQ(f.meta(*queue).state, RAWSTOR_OBJECT_SYNC_STATE_LOST);
@@ -529,7 +529,7 @@ void expect_thread_shared_copy_state(MemberObject& f) {
             // Metadata-only access competes with both first DIRTY marks.
             rawstor::tests::Configuration config{};
             config.config.epoch = 4;
-            config.config.sync_id = 0x44;
+            config.config.sync_history[0] = 0x44;
             config.roles.resize(1);
             config.roles[0] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
             EXPECT_NO_THROW(
@@ -557,7 +557,7 @@ void expect_thread_shared_copy_state(MemberObject& f) {
             );
             if (step > 0) {
                 EXPECT_EQ(meta.config.epoch, 4u);
-                EXPECT_EQ(meta.config.sync_id, 0x44u);
+                EXPECT_EQ(meta.config.sync_history[0], 0x44u);
             }
         });
     }
@@ -864,8 +864,8 @@ TEST(ProtocolTest, metadata_round_trip_preserves_members_and_register) {
         input.state = RAWSTOR_OBJECT_SYNC_STATE_LOST;
         input.writers = 3;
         input.config.epoch = 23;
-        input.config.sync_id = 42;
-        input.config.sync_id_history[3] = 19;
+        input.config.sync_history[0] = 42;
+        input.config.sync_history[4] = 19;
         input.config.resync_owner = 11;
         input.config.role = RAWSTOR_OBJECT_MEMBER_HEALING;
         input.promised = {5, 7};
@@ -881,8 +881,8 @@ TEST(ProtocolTest, metadata_round_trip_preserves_members_and_register) {
         EXPECT_EQ(output.state, input.state);
         EXPECT_EQ(output.writers, input.writers);
         EXPECT_EQ(output.config.epoch, input.config.epoch);
-        EXPECT_EQ(output.config.sync_id, input.config.sync_id);
-        EXPECT_EQ(output.config.sync_id_history[3], 19u);
+        EXPECT_EQ(output.config.sync_history[0], input.config.sync_history[0]);
+        EXPECT_EQ(output.config.sync_history[4], 19u);
         EXPECT_EQ(output.config.resync_owner, 11u);
         EXPECT_EQ(output.config.role, RAWSTOR_OBJECT_MEMBER_HEALING);
         EXPECT_EQ(output.promised.counter, 5u);

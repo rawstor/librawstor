@@ -408,10 +408,9 @@ is internal client state. META returns the same per-copy configuration.
   0  |                                     uint64_t epoch                                    |
      |                                                                                       |
      +---------------------------------------------------------------------------------------+
-  8  |                                    uint64_t sync_id                                   |
+  8  |                               uint64_t sync_history[5]                                |
      |                                                                                       |
-     +---------------------------------------------------------------------------------------+
- 16  |                              uint64_t sync_id_history[4]                              |
+ 16  |                                                                                       |
      |                                                                                       |
  24  |                                                                                       |
      |                                                                                       |

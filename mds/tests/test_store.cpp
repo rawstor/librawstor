@@ -1457,9 +1457,9 @@ TEST_F(
     spec.chunk_size = chunk_size;
     RawstorObjectConfig config{};
     config.epoch = 7;
-    config.sync_id = 123;
+    config.sync_history[0] = 123;
     config.resync_owner = 456;
-    config.sync_id_history[0] = 42;
+    config.sync_history[1] = 42;
     config.role = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
     {
         ObjectStore& store = make_store();
@@ -1480,9 +1480,9 @@ TEST_F(
     EXPECT_EQ(meta.member_role, RAWSTOR_MEMBER_WITNESS);
     EXPECT_EQ(meta.spec.size, spec.size);
     EXPECT_EQ(meta.state, RAWSTOR_OBJECT_SYNC_STATE_CLEAN);
-    EXPECT_EQ(meta.config.sync_id, config.sync_id);
+    EXPECT_EQ(meta.config.sync_history[0], config.sync_history[0]);
     EXPECT_EQ(meta.config.resync_owner, config.resync_owner);
-    EXPECT_EQ(meta.config.sync_id_history[0], 42u);
+    EXPECT_EQ(meta.config.sync_history[1], 42u);
 
     EXPECT_EQ(meta.config.role, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
     store.remove_witness(id, chunk_size);
@@ -1595,7 +1595,7 @@ TEST_F(ObjectStoreTest, witness_votes_in_the_configuration_register) {
     spec.chunk_size = chunk_size;
     RawstorObjectConfig config{};
     config.epoch = 8;
-    config.sync_id = 9;
+    config.sync_history[0] = 9;
     config.role = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
     RawstorObjectBallot low{1, 5};
     RawstorObjectBallot high{4, 5};

@@ -223,8 +223,7 @@ void expect_flush_write_order(bool later_first) {
         .config =
             {
                 .epoch = 0,
-                .sync_id = 0,
-                .sync_id_history = {},
+                .sync_history = {0},
                 .resync_owner = 0,
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
                 .phase = RAWSTOR_OBJECT_PHASE_SETTLED,
@@ -409,8 +408,7 @@ TEST(ChunkTest, flush_flushes_the_write_it_waited_for) {
         .config =
             {
                 .epoch = 0,
-                .sync_id = 0,
-                .sync_id_history = {},
+                .sync_history = {0},
                 .resync_owner = 0,
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
                 .phase = RAWSTOR_OBJECT_PHASE_SETTLED,

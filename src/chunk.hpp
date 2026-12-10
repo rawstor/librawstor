@@ -312,8 +312,8 @@ private:
     // Metadata comparison at open (docs/mirroring.md, "Comparison rules"):
     // excludes SYNCING/stale members, picks the newest sync_id, refuses a
     // split brain -- demoting members as needed, and deriving the chunk's
-    // sync-set identity (MirrorControl's epoch/size/sync_id/
-    // sync_id_history) from whichever end up IN_SYNC. Called by the
+    // sync-set identity (MirrorControl's epoch/size/
+    // sync_history) from whichever end up IN_SYNC. Called by the
     // constructor below for the first open of a mirrors >= 2 chunk (mirrors
     // == 1 skips it -- see the constructor's own comment) -- a throw here
     // (quorum lost, split brain, no trusted member left) aborts
