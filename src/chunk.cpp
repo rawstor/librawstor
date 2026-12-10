@@ -616,7 +616,7 @@ namespace rawstor {
 // transitions additionally hold the asynchronous transition lock.
 class MirrorControl final {
 private:
-    mutable std::mutex _mutex;
+    std::mutex _mutex;
     rawthread::Lock _transition;
     const std::vector<rawstd::URI> _locations;
     size_t _users = 0;
@@ -709,10 +709,14 @@ public:
         std::lock_guard<std::mutex> guard(_voters_mutex);
         _voters = std::make_shared<const Voters>(voters.merged(*_voters));
     }
-    // The membership the chunk is at, as its newest decided value records it.
-    RawstorObjectConfig membership() const {
+    // Takes the voters from the members' records again, for the membership
+    // the chunk is at. The membership is read and the voters published with
+    // the mutex held, as an adoption does, so a refresh cannot put an older
+    // membership back over a newer one.
+    template <class Own>
+    void refresh_voters(size_t members, Own own) {
         std::lock_guard<std::mutex> guard(_mutex);
-        return _configuration.config;
+        set_voters(voters_of(members, _configuration.config, own));
     }
     rawstd::caspaxos::Proposer<MirrorConfig>& proposer() noexcept {
         return _proposer;
@@ -2230,10 +2234,9 @@ void Chunk::_own_membership(RawstorObjectConfig& request, size_t index) const {
 // chunk is at: a member back from an outage, or one a decision has just
 // written, may name itself a voter where it did not.
 void Chunk::_refresh_voters() {
-    const RawstorObjectConfig membership = _control->membership();
-    _control->set_voters(voters_of(_members.size(), membership, [&](size_t i) {
+    _control->refresh_voters(_members.size(), [&](size_t i) {
         return _members[i].reachable ? &_members[i].meta.config : nullptr;
-    }));
+    });
 }
 
 /*
