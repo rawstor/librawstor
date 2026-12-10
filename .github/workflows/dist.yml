@@ -126,7 +126,7 @@ jobs:
       run: |
         cd ${LIBRAWSTOR}
         gcovr --root . --cobertura ${GITHUB_WORKSPACE}/coverage-cpp.xml \
-            --exclude '.*/tests/.*' --exclude '.*/3rdparty/.*' \
+            --exclude '(.*/)?tests/.*' --exclude '(.*/)?3rdparty/.*' \
             --gcov-ignore-parse-errors=negative_hits.warn_once_per_file
     - name: coverage report (Python)
       if: matrix.without-liburing == ''
