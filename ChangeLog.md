@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Closing a mirrored object whose members all died returns within one retry budget instead of minutes.
 - A mirror member left behind further than the sync ID history reaches is resynced instead of the open being refused as a split brain.
 - Retrying an `mds://` resize after an ownership transfer gives the chunk copies the earlier attempt made the current owner instead of leaving the former one.
+- A write that reaches an OST connection while it is being replaced fails and is retried instead of never completing.
 
 ## [0.3.7] - 2026-11-27
 
