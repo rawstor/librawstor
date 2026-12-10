@@ -4138,9 +4138,30 @@ rawstd::DetachedTask Chunk::_lost_watch() {
         bool any = false;
         for (size_t k = 0; k < data.size(); ++k) {
             Member& member = _members[data[k]];
-            RawstorObjectMeta meta =
-                (co_await member.slot->meta(_id, _offset, RawstdUUID{}))
-                    .front();
+            RawstorObjectMeta meta;
+            std::exception_ptr failure;
+            bool unreachable = false;
+            try {
+                meta = (co_await member.slot->meta(_id, _offset, RawstdUUID{}))
+                           .front();
+            } catch (const std::system_error& e) {
+                failure = std::current_exception();
+                unreachable = !is_permanent_backend_error(e.code().value());
+            }
+            if (failure) {
+                // A member that cannot answer after its whole retry budget
+                // is out of reach like one that failed a write. While DIRTY
+                // it is excluded here, so a chunk no write is waiting on
+                // does not leave it to the first write that comes, which
+                // would spend a budget of its own.
+                if (unreachable && _control->dirty()) {
+                    try {
+                        co_await _degrade({data[k]});
+                    } catch (const std::system_error&) {
+                    }
+                }
+                std::rethrow_exception(failure);
+            }
             member.meta.state = meta.state;
             member.meta.writers = meta.writers;
             member.reconnects_seen = member.slot->reconnects();
