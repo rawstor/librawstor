@@ -730,7 +730,8 @@ ObjectStore::Access ObjectStore::authorize(
     if (peer->type() == rawtls::Type::admin) {
         switch (command) {
         case RAWSTOR_CMD_SET_OBJECT:
-        case RAWSTOR_CMD_RESOLVE:
+        case RAWSTOR_CMD_RESOLVE_OBJECT:
+        case RAWSTOR_CMD_RESOLVE_MEMBERSHIP:
         case RAWSTOR_CMD_LIST:
         case RAWSTOR_CMD_LIST_VERSIONS:
         case RAWSTOR_CMD_OBJ_CREATE:
@@ -777,7 +778,8 @@ ObjectStore::Access ObjectStore::authorize(
     }
     if (rawstd_uuid_is_nil(&object)) {
         switch (command) {
-        case RAWSTOR_CMD_RESOLVE:
+        case RAWSTOR_CMD_RESOLVE_OBJECT:
+        case RAWSTOR_CMD_RESOLVE_MEMBERSHIP:
         case RAWSTOR_CMD_LIST_VERSIONS:
         case RAWSTOR_CMD_OBJ_RESIZE:
         case RAWSTOR_CMD_OBJ_REMOVE:
@@ -819,7 +821,8 @@ ObjectStore::Access ObjectStore::authorize(
     case RAWSTOR_CMD_LIST:
         required = RAWSTOR_PERM_READ;
         break;
-    case RAWSTOR_CMD_RESOLVE:
+    case RAWSTOR_CMD_RESOLVE_OBJECT:
+    case RAWSTOR_CMD_RESOLVE_MEMBERSHIP:
         break;
     case RAWSTOR_CMD_LIST_VERSIONS:
         required = RAWSTOR_PERM_READ;
@@ -1610,6 +1613,60 @@ ObjectStore::_open_layout(const RawstdUUID& id, const RawstdUUID& version_id) {
         }
     }
 
+    return ret;
+}
+
+MembershipRecord ObjectStore::membership(
+    const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision
+) {
+    std::lock_guard<std::recursive_mutex> lock(_mutex);
+    Transaction tx(*_db, db::TransactionMode::read);
+    ObjectDescriptor descriptor = _descriptor(id);
+    if (offset % descriptor.chunk_size != 0 ||
+        offset >= descriptor.logical_size) {
+        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+    }
+
+    MembershipRecord ret{};
+    {
+        auto record = _db->prepare(
+            "SELECT phase, plan_id FROM chunks"
+            " WHERE object_id = ? AND offset = ? AND revision = ?;"
+        );
+        record->bind_blob(1, id.bytes, sizeof(id.bytes))
+            .bind_int64(2, offset)
+            .bind_blob(3, revision.bytes, sizeof(revision.bytes));
+        if (!record->step()) {
+            RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+        }
+        ret.membership.revision = revision;
+        ret.membership.phase =
+            static_cast<RawstorObjectMembershipPhase>(record->column_int64(0));
+        record->column_uuid(1, &ret.membership.plan_id);
+    }
+
+    auto select = _db->prepare(
+        "SELECT slot_index, ost_id, member_role, voter, prev_voter FROM slots"
+        " WHERE object_id = ? AND offset = ? AND revision = ?"
+        " ORDER BY slot_index;"
+    );
+    select->bind_blob(1, id.bytes, sizeof(id.bytes))
+        .bind_int64(2, offset)
+        .bind_blob(3, revision.bytes, sizeof(revision.bytes));
+    while (select->step()) {
+        PlacementSlot slot{};
+        slot.slot_index = static_cast<uint8_t>(select->column_int64(0));
+        select->column_uuid(1, &slot.ost_id);
+        ret.slots.push_back(slot);
+        ret.membership.slots.push_back(
+            MembershipSlot{
+                static_cast<RawstorMemberRole>(select->column_int64(2)),
+                select->column_int64(3) != 0,
+                select->column_int64(4) != 0,
+            }
+        );
+    }
+    tx.commit();
     return ret;
 }
 

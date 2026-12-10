@@ -15,11 +15,11 @@ document's own numbering (see [Implementation stages](#implementation-stages));
 | `plan_id`/`plan_gen` in the value; `RELEASE` bounded by the plan; a leftover never adopted | 1 | 🟡 | in the value; the bounded `RELEASE` and the leftover rules are not: [Idempotency](#idempotency) |
 | A one-member chunk keeps a register; epoch 0 refused once recorded | 1 | ✅ | [One copy](#a-one-copy-chunk); `src/target.cpp` (`initialize_members()`), `src/slot.cpp` (`Admission::admit()`) |
 | On slots a revision reference, plan guards, a quorum summary and the local role; a new membership needs a higher epoch | 1 | ✅ | `RawstorFrameConfig`, `meta_encode()`, `Slot::_sync_accept()`; [Membership and local slot records](#membership-and-local-slot-records) |
-| MDS-owned immutable membership records; `RESOLVE` returns the published one | 1 | ✅ | `mds/src/store.cpp` (`chunks`), `mds/src/client.cpp`; settled records only: create, grow and reconstruct publish them; [Immutable membership records in MDS](#immutable-membership-records-in-mds) |
+| MDS-owned immutable membership records; `RESOLVE_OBJECT` returns the published one, `RESOLVE_MEMBERSHIP` an exact one | 1 | ✅ | `mds/src/store.cpp` (`chunks`, `ObjectStore::membership()`), `mds/src/client.cpp`, `Backend::resolve_membership()` (`src/mds_backend.cpp`); settled records only: create, grow and reconstruct publish them; [Immutable membership records in MDS](#immutable-membership-records-in-mds) |
 | A chunk's register starts at its membership record | 1 | ✅ | `Target::create(memberships)`, `Target::initialize()`, `initialize_members()` (`src/target.cpp`); `Backend::create()` and `Backend::resize()` (`src/mds_backend.cpp`): epoch 1, the record's revision, the voter set and each slot's own `member` bit; a replacement for a missing copy is no voter until the membership says so |
 | Reconstruct completes or aborts an interrupted change through the register | 1 | ❌ | [Recovery](#reconstructing-after-loss-of-the-mds-database) |
 | Quorum over voters; joint decision for a change of voters | 1 | 🟡 | A `Chunk` counts the write quorum, the open, the register's prepare and accept over the voters its members' records name: a majority of `source`, and of `target` as well in a joint change; a non-voter never counts (`Voters`, `src/chunk.cpp`, `Proposer::set_quorum()`, `librawstd/include/rawstd/caspaxos.hpp`; `MirrorQuorumTest`). Not yet: a leaving member's replies in the old quorum, and the commit rule of [Completing a commit](#completing-a-commit) |
-| A running writer follows a member change (`-ESTALE`, refresh `RESOLVE`) | 1 | ❌ | [Following a change](#how-a-writer-follows-a-change) |
+| A running writer follows a member change (`-ESTALE`, refresh `RESOLVE_OBJECT`) | 1 | ❌ | [Following a change](#how-a-writer-follows-a-change) |
 | Placement of added slots next to kept ones | 2 | ❌ | [MDS side](#mds-side) |
 | MDS operation and plan records, ownership leases, `OBJ_OPERATION_*`, `OBJ_RECONFIGURE_*` | 2 | ❌ | [MDS side](#mds-side) |
 | Executor and CLI: `rawstor object migrate`, `rawstor object mirrors` | 3 | ❌ | [Executor](#executor) |
@@ -343,7 +343,7 @@ sequenceDiagram
 The published layout switches once, at finalize. Until then it lists `S`, afterwards
 `S'`; since the commit was accepted by majorities of both, an open that reads
 the members the layout lists reaches a member holding the newest value either way.
-`RESOLVE` returns [one list of slot addresses](#resolving-slots-during-a-change)
+`RESOLVE_OBJECT` returns [one list of slot addresses](#resolving-slots-during-a-change)
 for the requested membership revision, including its voter sets and transition
 layout when needed.
 
@@ -450,7 +450,7 @@ An attached writer such as `rawstor-vhost` keeps the MDS target and caches
 immutable membership records by object, chunk and revision. On `-ESTALE`
 it reads the register. A health-only epoch change preserves revision, so the
 writer can reconstruct local roles against its cached targets without
-MDS. A new revision requires `RESOLVE` for that exact membership, even if
+MDS. A new revision requires `RESOLVE_OBJECT` for that exact membership, even if
 slot addresses have not changed. The reply supplies the ordered
 targets, allocation kinds, current and previous voters and phase. Client
 sessions can be reused by target across index changes.
@@ -635,7 +635,7 @@ these primitives into the following operation protocol and production plans:
 - immutable membership records keyed by object, chunk and revision,
   containing ordered layouts and voter sets. Begin persists source,
   add, joint, settled and abort bindings before any corresponding register
-  accept. These records and the membership-aware `RESOLVE` are stage-1
+  accept. These records and the membership-aware `RESOLVE_OBJECT` are stage-1
   prerequisites; stage 2 adds production placement and operation ownership;
 - a placement function for added slots next to `place_chunk()` in
   `mds/src/placement.cpp`: the same hierarchical HRW, with the kept members'
@@ -644,12 +644,12 @@ these primitives into the following operation protocol and production plans:
   member on a location of the topology, one row per object, paged by id (the location
   URI in the body of the request, `-ENOENT` for a location the topology does not have). It is what a drain
   walks; the slots of an object on the entry are then read from its layout
-  (`RESOLVE`). The counts of slots and version members `rawstor location info`
+  (`RESOLVE_OBJECT`). The counts of slots and version members `rawstor location info`
   reports are a query of their own, with the drain status.
 
 ### Resolving slots during a change
 
-Ordinary `RESOLVE` returns the published membership revision and its record
+Ordinary `RESOLVE_OBJECT` returns the published membership revision and its record
 for bootstrap. Exact lookup uses object, chunk and revision
 (a revision the chunk does not have returns `-ESTALE`) and returns
 ordered targets, allocation kinds, current/previous voters and phase, with
@@ -970,7 +970,7 @@ know what they break, and test stands know what to rebuild.
 | Wire: `ALLOCATE` | Carries the `plan_id` for the local allocation | Old clients creating copies on new servers | Changed in place |
 | Wire: `RELEASE` | Carries a `plan_id` bound, nil meaning none | Existing callers send nil | Existing behavior for unbounded removal |
 | Wire: epoch 0 | Already refused by a member with a recorded epoch | Clients omitting epoch | Reconfiguration refuses slots without a register |
-| Wire: `RESOLVE` | Published membership bootstrap and exact lookup by object, chunk and revision; returns targets, voter sets and phase | Clients/MDS using different reply layouts | Land with durable membership records in stage 1 |
+| Wire: `RESOLVE_OBJECT` | Published membership bootstrap and exact lookup by object, chunk and revision; returns targets, voter sets and phase | Clients/MDS using different reply layouts | Land with durable membership records in stage 1 |
 | Wire: new opcodes | `OBJ_OPERATION_*`, `OBJ_RECONFIGURE_*` | Old servers answer `-ENOSYS` | Stage 2 orchestration |
 | Record on members | Revision reference, plan guards and the summary; retain local role, allocation kind, common register fields and ballots. The same `META_FORMAT_VERSION` 1 in the `file://` meta file, the LVM tag and the ZFS property alike, with the fields added | A record written before the change is unreadable, and an old binary cannot read a new one | None: there are no live installations, and test stands recreate their objects |
 | Record size | Fixed: a revision, a phase, a plan id, two set names of a revision each, four sizes and two bits; validate `META_MAX_SIZE` on every backend | No 16-slot mask or 15-member at-rest limit | Check transition sizes against client/MDS protocol limits |
@@ -994,7 +994,7 @@ and the objects of a test stand are replaced together.
   of an object is an operation on the object, allowed to its owner like resize.
   Migrating a disk and draining a location choose locations and are allowed to
   the provider administrator only; an account cannot name a location. Each versioned
-  `RESOLVE` uses the ordinary object authorization and returns slots only
+  `RESOLVE_OBJECT` uses the ordinary object authorization and returns slots only
   for the requested chunk of that object.
 - **Capacity.** Adding mirrors multiplies the space an object takes; copied
   versions take their full size on the new member ([Versions](#versions)), and
@@ -1066,7 +1066,7 @@ Each stage is tested at the layer it adds, through existing interfaces:
 0. **Preparation.** Test and document `weight 0`; the MDS query of slots and
    version members by location.
 1. **MDS membership and the slot summary.** Implement immutable MDS
-   membership records and exact `RESOLVE` by revision. Add the revision, plan
+   membership records and exact `RESOLVE_OBJECT` by revision. Add the revision, plan
    guards, the phase and the `source`/`target` summary to
    local slot records, without
    peer rosters. Update client configuration, voter-based and joint quorums,
