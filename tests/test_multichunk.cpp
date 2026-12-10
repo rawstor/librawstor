@@ -326,21 +326,21 @@ TEST(MultiChunkTest, meta_and_set_member_sync_state_at_nonzero_offset) {
 
     RawstorObjectConfig config = metas[0].config;
     config.epoch += 1;
-    config.sync_id = 0x1234;
+    config.sync_history[0] = 0x1234;
     run(*queue, rawstor::tests::force_config(
                     *queue, run(*queue, target.chunks(*queue)).at(1), 0, config
                 ));
 
     metas = run(*queue, run(*queue, target.chunks(*queue)).at(1).meta(*queue));
     ASSERT_EQ(metas.size(), 1u);
-    EXPECT_EQ(metas[0].config.sync_id, 0x1234u);
+    EXPECT_EQ(metas[0].config.sync_history[0], 0x1234u);
     EXPECT_EQ(metas[0].config.epoch, config.epoch);
 
     // Chunk 0 keeps its own state.
     metas =
         run(*queue, run(*queue, target.chunks(*queue)).front().meta(*queue));
     ASSERT_EQ(metas.size(), 1u);
-    EXPECT_NE(metas[0].config.sync_id, 0x1234u);
+    EXPECT_NE(metas[0].config.sync_history[0], 0x1234u);
 
     rawstor::Target missing({rawstd::URI(
         location, std::string(uuid_string) + "/" + hex_offset(3 * chunk_size)

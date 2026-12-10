@@ -146,8 +146,9 @@ enum RawstorObjectSyncStateValue {
     RAWSTOR_OBJECT_SYNC_STATE_LOST = 3,
 };
 
-/** Number of ancestor sync ids kept in RawstorObjectConfig. */
-#define RAWSTOR_OBJECT_SYNC_ID_HISTORY 4
+/** Number of sync ids kept in RawstorObjectConfig: the current one and its
+ *  ancestors. */
+#define RAWSTOR_OBJECT_SYNC_HISTORY 5
 
 /** Most members a chunk can have: the role count fits a byte. */
 #define RAWSTOR_OBJECT_MAX_WIDTH 255
@@ -219,13 +220,13 @@ struct RawstorObjectVoterSet {
 /**
  * @brief The chunk's configuration, the value of its register.
  *
- * The sync set (`epoch`, `sync_id` and its history), recovery ownership,
+ * The sync set (`epoch` and `sync_history`), recovery ownership,
  * this copy's own role and the membership the value refers to. Accepted
  * through the register (rawstor_target_sync_prepare(),
  * rawstor_target_sync_accept()) and returned in RawstorObjectMeta. A
- * sync_id of 0 marks a legacy copy that has never been part of an
- * established sync set; such copies are treated as CLEAN and identical
- * right after creation.
+ * current sync id (`sync_history[0]`) of 0 marks a legacy copy that has
+ * never been part of an established sync set; such copies are treated as
+ * CLEAN and identical right after creation.
  *
  * The membership fields (`revision` through `target`) name the MDS
  * membership record of the chunk and summarize its voter sets
@@ -236,10 +237,12 @@ struct RawstorObjectVoterSet {
  * @see RawstorObjectMeta
  */
 struct RawstorObjectConfig {
-    uint64_t epoch;   /**< Bumped on every mirror-set health change. */
-    uint64_t sync_id; /**< Id of the sync set this copy belongs to. */
-    /** Ancestor sync ids, newest first; 0 marks unused entries. */
-    uint64_t sync_id_history[RAWSTOR_OBJECT_SYNC_ID_HISTORY];
+    uint64_t epoch; /**< Bumped on every mirror-set health change. */
+    /**
+     * Ids of the sync sets, newest first: entry 0 is the sync set this copy
+     * belongs to, the others its ancestors. 0 marks unused entries.
+     */
+    uint64_t sync_history[RAWSTOR_OBJECT_SYNC_HISTORY];
     /** Writer and run owning the resync or heal, 0 when none. */
     uint64_t resync_owner;
     /** This copy's proposed or recorded RawstorObjectMemberRole. */

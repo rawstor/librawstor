@@ -1162,7 +1162,7 @@ TEST(OstClientTest, sync_register_promises_and_accepts) {
         sync_frame(RAWSTOR_CMD_SYNC_ACCEPT, id, 2, 7);
     accept.payload.next = {3, 7};
     accept.payload.config.epoch = 5;
-    accept.payload.config.sync_id = 0xabc;
+    accept.payload.config.sync_history[0] = 0xabc;
     accept.payload.config.role = RAWSTOR_OBJECT_MEMBER_SYNCING;
     // An invalid role must not change the register or the copy's epoch.
     RawstorFrameSyncPropose invalid_accept = accept;
@@ -1176,7 +1176,7 @@ TEST(OstClientTest, sync_register_promises_and_accepts) {
     reply = sync_round_trip(client, queue, accept);
     EXPECT_EQ(reply.ok, 1);
     EXPECT_EQ(reply.meta.config.epoch, 5u);
-    EXPECT_EQ(reply.meta.config.sync_id, 0xabcu);
+    EXPECT_EQ(reply.meta.config.sync_history[0], 0xabcu);
     EXPECT_EQ(reply.meta.accepted.counter, 2u);
     EXPECT_EQ(reply.meta.promised.counter, 3u);
 

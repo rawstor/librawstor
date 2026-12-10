@@ -172,7 +172,7 @@ protected:
     // a compact colon-separated string of hex fields, a ballot as
     // "counter.proposer" and a voter set of the membership summary as
     // "revision.data.witnesses.member", e.g. "version=1:state=1:
-    // epoch=1:sync_id=5:h0=0:h1=0:h2=0:h3=0:resync_owner=0:promised=0.0:
+    // epoch=1:h0=5:h1=0:h2=0:h3=0:h4=0:resync_owner=0:promised=0.0:
     // accepted=0.0:role=1:member_role=1:width=1:chunk_size=0:size=100000:
     // account=<uuid>:revision=<uuid>:phase=0:plan_id=<uuid>:plan_gen=0:
     // source=<uuid>.0.0.0:target=<uuid>.0.0.0" -- shared by every blk-backed

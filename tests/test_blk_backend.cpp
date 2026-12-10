@@ -429,11 +429,11 @@ TEST(BlkBackendTest, meta_encode_decode_round_trip) {
     state = RAWSTOR_OBJECT_SYNC_STATE_LOST;
     RawstorObjectConfig& c = config;
     c.epoch = 7;
-    c.sync_id = 0x1122334455667788ull;
-    c.sync_id_history[0] = 0xaabbccddeeff0011ull;
-    c.sync_id_history[1] = 1;
-    c.sync_id_history[2] = 2;
-    c.sync_id_history[3] = 3;
+    c.sync_history[0] = 0x1122334455667788ull;
+    c.sync_history[1] = 0xaabbccddeeff0011ull;
+    c.sync_history[2] = 1;
+    c.sync_history[3] = 2;
+    c.sync_history[4] = 3;
     c.resync_owner = 0x77;
 
     promised = {0x12, 0x34};
@@ -462,9 +462,8 @@ TEST(BlkBackendTest, meta_encode_decode_round_trip) {
     const RawstorObjectConfig& d = decoded_config;
     EXPECT_EQ(decoded_state, state);
     EXPECT_EQ(d.epoch, c.epoch);
-    EXPECT_EQ(d.sync_id, c.sync_id);
-    for (size_t i = 0; i < RAWSTOR_OBJECT_SYNC_ID_HISTORY; ++i) {
-        EXPECT_EQ(d.sync_id_history[i], c.sync_id_history[i]);
+    for (size_t i = 0; i < RAWSTOR_OBJECT_SYNC_HISTORY; ++i) {
+        EXPECT_EQ(d.sync_history[i], c.sync_history[i]);
     }
     EXPECT_EQ(d.resync_owner, 0x77u);
     EXPECT_EQ(decoded_promised.counter, 0x12u);
@@ -490,8 +489,7 @@ TEST(BlkBackendTest, meta_encode_fits_the_widest_record) {
     RawstorObjectConfig& c = config;
     c.role = RAWSTOR_OBJECT_MEMBER_HEALING;
     c.epoch = ~0ull;
-    c.sync_id = ~0ull;
-    for (uint64_t& h : c.sync_id_history) {
+    for (uint64_t& h : c.sync_history) {
         h = ~0ull;
     }
     c.resync_owner = ~0ull;
@@ -573,7 +571,7 @@ TEST(BlkBackendTest, meta_decode_rejects_invalid_width) {
         RawstorObjectBallot accepted{};
         rawstor::blk::Backend::ChunkIdentity identity;
         std::string encoded =
-            "version=1:state=1:epoch=0:sync_id=0:h0=0:h1=0:h2=0:h3=0:"
+            "version=1:state=1:epoch=0:h0=0:h1=0:h2=0:h3=0:h4=0:"
             "resync_owner=0:promised=0.0:accepted=0.0:roles=-:member_role=1:"
             "width=" +
             std::to_string(width) + ":chunk_size=0:size=1000";
@@ -621,7 +619,7 @@ TEST(BlkBackendTest, meta_decode_rejects_wrong_version) {
     rawstor::blk::Backend::ChunkIdentity identity;
     EXPECT_THROW(
         MetadataBackend::meta_decode(
-            "version=999:state=0:epoch=0:sync_id=0:h0=0:h1=0:h2=0:h3=0:"
+            "version=999:state=0:epoch=0:h0=0:h1=0:h2=0:h3=0:h4=0:"
             "resync_owner=0:promised=0.0:accepted=0.0:roles=-:member_role=1:"
             "width=1:chunk_size=0:size=0",
             &state, &config, &promised, &accepted, &identity

@@ -138,7 +138,7 @@ memory:
 All of it is lost with the process. That is deliberate: what a crashed
 `rawstor-ost` leaves behind is the record alone, and the record is enough
 (*Failure scenarios*). The record itself cannot live in memory: an
-acceptor must not forget its promises, `sync_id` and its history are how
+acceptor must not forget its promises, `sync_history` is how
 a copy is told stale across restarts, and `DIRTY`/`LOST` exist to outlive
 a crash.
 
@@ -165,7 +165,7 @@ Every copy's record keeps, next to its own `state`:
 | `promised` | Highest ballot this member promised |
 | `accepted` | Ballot under which the value below was accepted |
 | value: `epoch` | Configuration epoch; a role change requires a higher epoch |
-| value: `sync_id`, `sync_id_history[4]` | Sync-set identity and lineage; membership changes advance both the sync ID and epoch |
+| value: `sync_history[5]` | Sync-set identity and lineage; membership changes advance both the sync ID and epoch |
 | `role` | This member's role at its recorded epoch, persisted independently of other members' roles |
 | value: `resync_owner` | The resync or heal owner, 0 when none: the proposer running it (high 48 bits) and the number of the run (low 16 bits), which is new with every recovery run |
 
