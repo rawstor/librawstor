@@ -34,6 +34,53 @@ uint64_t compute_batch_hash(
     return h;
 }
 
+struct DecodedMetaBatch {
+    MetaBatchHeader hdr{};
+    const MetaRecord* recs = nullptr;
+    const CompactDenseRegion* dense = nullptr;
+    ObjMetaHeader obj_meta{};
+    const uint8_t* obj_meta_blob = nullptr;
+};
+
+bool decode_meta_batch(
+    const uint8_t* seg_data, uint32_t seg_bytes, uint32_t pos,
+    uint64_t expected_lsn, DecodedMetaBatch& out
+) {
+    std::memcpy(&out.hdr, seg_data + pos, sizeof(out.hdr));
+    if (out.hdr.magic != kMetaBatchMagic || out.hdr.lsn != expected_lsn ||
+        out.hdr.total_bytes < kBlockAlign ||
+        (out.hdr.total_bytes % kBlockAlign) != 0 ||
+        pos + out.hdr.total_bytes > seg_bytes) {
+        return false;
+    }
+
+    const uint8_t* payload = seg_data + pos + sizeof(MetaBatchHeader);
+    size_t payload_bytes = 0;
+    if (out.hdr.flags == kBatchFlagNormal) {
+        payload_bytes =
+            static_cast<size_t>(out.hdr.record_count) * sizeof(MetaRecord);
+        out.recs = reinterpret_cast<const MetaRecord*>(payload);
+    } else if (out.hdr.flags == kBatchFlagDenseRegion) {
+        payload_bytes = static_cast<size_t>(out.hdr.record_count) *
+                        sizeof(CompactDenseRegion);
+        out.dense = reinterpret_cast<const CompactDenseRegion*>(payload);
+    } else if (out.hdr.flags == kBatchFlagObjMeta) {
+        if (sizeof(MetaBatchHeader) + sizeof(ObjMetaHeader) >
+            out.hdr.total_bytes) {
+            return false;
+        }
+        std::memcpy(&out.obj_meta, payload, sizeof(out.obj_meta));
+        payload_bytes = sizeof(ObjMetaHeader) + out.obj_meta.blob_len;
+        out.obj_meta_blob = payload + sizeof(ObjMetaHeader);
+    } else {
+        return false;
+    }
+
+    return sizeof(MetaBatchHeader) + payload_bytes <= out.hdr.total_bytes &&
+           compute_batch_hash(out.hdr, payload, payload_bytes) ==
+               out.hdr.header_and_body_hash;
+}
+
 uint32_t align_up(uint32_t val, uint32_t align) {
     return ((val + align - 1) / align) * align;
 }
@@ -2785,89 +2832,40 @@ Store::parse_and_filter_meta_seg(const uint8_t* seg_data, uint64_t start_lsn) {
     bool closed = false;
 
     while (pos + kBlockAlign <= seg_bytes_) {
-        MetaBatchHeader hdr{};
-        std::memcpy(&hdr, seg_data + pos, sizeof(hdr));
-        if (hdr.magic != kMetaBatchMagic || hdr.lsn != expected_lsn ||
-            hdr.total_bytes < kBlockAlign ||
-            (hdr.total_bytes % kBlockAlign) != 0 ||
-            pos + hdr.total_bytes > seg_bytes_) {
+        DecodedMetaBatch batch;
+        if (!decode_meta_batch(
+                seg_data, seg_bytes_, pos, expected_lsn, batch
+            )) {
             out.corrupt = true;
             return out;
         }
 
-        if (hdr.flags == kBatchFlagNormal) {
-            size_t pbytes =
-                static_cast<size_t>(hdr.record_count) * sizeof(MetaRecord);
-            if (sizeof(MetaBatchHeader) + pbytes > hdr.total_bytes) {
-                out.corrupt = true;
-                return out;
-            }
-            const auto* recs_ptr = reinterpret_cast<const MetaRecord*>(
-                seg_data + pos + sizeof(hdr)
-            );
-            if (compute_batch_hash(hdr, recs_ptr, pbytes) !=
-                hdr.header_and_body_hash) {
-                out.corrupt = true;
-                return out;
-            }
+        if (batch.hdr.flags == kBatchFlagNormal) {
             bool linked = false;
-            for (uint32_t i = 0; i < hdr.record_count; ++i) {
-                if (static_cast<MetaOp>(recs_ptr[i].op) ==
+            for (uint32_t i = 0; i < batch.hdr.record_count; ++i) {
+                if (static_cast<MetaOp>(batch.recs[i].op) ==
                     MetaOp::LINK_NEXT_SEG) {
-                    if (i != 0 || hdr.record_count != 1) {
+                    if (i != 0 || batch.hdr.record_count != 1) {
                         out.corrupt = true;
                         return out;
                     }
                     linked = true;
                     break;
                 }
-                old_recs.push_back(recs_ptr[i]);
+                old_recs.push_back(batch.recs[i]);
             }
             if (linked)
                 closed = true;
-        } else if (hdr.flags == kBatchFlagDenseRegion) {
-            size_t pbytes = static_cast<size_t>(hdr.record_count) *
-                            sizeof(CompactDenseRegion);
-            if (sizeof(MetaBatchHeader) + pbytes > hdr.total_bytes) {
-                out.corrupt = true;
-                return out;
-            }
-            const auto* d_ptr = reinterpret_cast<const CompactDenseRegion*>(
-                seg_data + pos + sizeof(hdr)
+        } else if (batch.hdr.flags == kBatchFlagDenseRegion) {
+            old_dense.insert(
+                old_dense.end(), batch.dense,
+                batch.dense + batch.hdr.record_count
             );
-            if (compute_batch_hash(hdr, d_ptr, pbytes) !=
-                hdr.header_and_body_hash) {
-                out.corrupt = true;
-                return out;
-            }
-            for (uint32_t i = 0; i < hdr.record_count; ++i) {
-                old_dense.push_back(d_ptr[i]);
-            }
-        } else if (hdr.flags == kBatchFlagObjMeta) {
-            if (sizeof(MetaBatchHeader) + sizeof(ObjMetaHeader) >
-                hdr.total_bytes) {
-                out.corrupt = true;
-                return out;
-            }
-            ObjMetaHeader oh{};
-            std::memcpy(&oh, seg_data + pos + sizeof(hdr), sizeof(oh));
-            size_t pbytes = sizeof(ObjMetaHeader) + oh.blob_len;
-            if (sizeof(MetaBatchHeader) + pbytes > hdr.total_bytes) {
-                out.corrupt = true;
-                return out;
-            }
-            if (compute_batch_hash(hdr, seg_data + pos + sizeof(hdr), pbytes) !=
-                hdr.header_and_body_hash) {
-                out.corrupt = true;
-                return out;
-            }
-            old_obj_meta_ids.push_back(oh.obj_id);
         } else {
-            out.corrupt = true;
-            return out;
+            old_obj_meta_ids.push_back(batch.obj_meta.obj_id);
         }
 
-        pos += hdr.total_bytes;
+        pos += batch.hdr.total_bytes;
         expected_lsn++;
         if (closed)
             break;
@@ -3755,12 +3753,10 @@ bool Store::replay_meta_log(const Superblock& sb) {
         uint32_t next_seg = kInvalidSeg;
 
         while (pos + kBlockAlign <= seg_bytes_) {
-            MetaBatchHeader hdr{};
-            std::memcpy(&hdr, seg_buf.bytes() + pos, sizeof(hdr));
-            if (hdr.magic != kMetaBatchMagic || hdr.lsn != expected_lsn ||
-                hdr.total_bytes < kBlockAlign ||
-                (hdr.total_bytes % kBlockAlign) != 0 ||
-                pos + hdr.total_bytes > seg_bytes_) {
+            DecodedMetaBatch batch;
+            if (!decode_meta_batch(
+                    seg_buf.bytes(), seg_bytes_, pos, expected_lsn, batch
+                )) {
                 if (cur_seg == sb.meta_tail_seg && pos == 0 &&
                     sb.meta_tail_lsn > 1) {
                     return false; // Tail segment's first batch was fsynced
@@ -3770,81 +3766,37 @@ bool Store::replay_meta_log(const Superblock& sb) {
             }
 
             ParsedBatch pb;
-            pb.lsn = hdr.lsn;
-            pb.durable_lsn = hdr.durable_lsn;
+            pb.lsn = batch.hdr.lsn;
+            pb.durable_lsn = batch.hdr.durable_lsn;
             pb.seg_id = cur_seg;
-            pb.next_off = pos + hdr.total_bytes;
-            pb.flags = hdr.flags;
-
-            bool hash_ok = false;
-            if (hdr.flags == kBatchFlagNormal) {
-                size_t pbytes =
-                    static_cast<size_t>(hdr.record_count) * sizeof(MetaRecord);
-                if (sizeof(MetaBatchHeader) + pbytes <= hdr.total_bytes) {
-                    const auto* recs_ptr = reinterpret_cast<const MetaRecord*>(
-                        seg_buf.bytes() + pos + sizeof(hdr)
+            pb.next_off = pos + batch.hdr.total_bytes;
+            pb.flags = batch.hdr.flags;
+            if (batch.hdr.record_count > 0) {
+                if (pb.flags == kBatchFlagNormal) {
+                    pb.recs.assign(
+                        batch.recs, batch.recs + batch.hdr.record_count
                     );
-                    hash_ok =
-                        (compute_batch_hash(hdr, recs_ptr, pbytes) ==
-                         hdr.header_and_body_hash);
-                    if (hash_ok && hdr.record_count > 0) {
-                        pb.recs.assign(recs_ptr, recs_ptr + hdr.record_count);
-                        if (static_cast<MetaOp>(pb.recs[0].op) ==
-                            MetaOp::LINK_NEXT_SEG) {
-                            next_seg = static_cast<uint32_t>(pb.recs[0].aux0);
-                            pb.linked_next_seg = next_seg;
-                        }
+                    if (static_cast<MetaOp>(pb.recs[0].op) ==
+                        MetaOp::LINK_NEXT_SEG) {
+                        next_seg = static_cast<uint32_t>(pb.recs[0].aux0);
+                        pb.linked_next_seg = next_seg;
                     }
-                }
-            } else if (hdr.flags == kBatchFlagDenseRegion) {
-                size_t pbytes = static_cast<size_t>(hdr.record_count) *
-                                sizeof(CompactDenseRegion);
-                if (sizeof(MetaBatchHeader) + pbytes <= hdr.total_bytes) {
-                    const auto* d_ptr =
-                        reinterpret_cast<const CompactDenseRegion*>(
-                            seg_buf.bytes() + pos + sizeof(hdr)
-                        );
-                    hash_ok =
-                        (compute_batch_hash(hdr, d_ptr, pbytes) ==
-                         hdr.header_and_body_hash);
-                    if (hash_ok && hdr.record_count > 0) {
-                        pb.dense.assign(d_ptr, d_ptr + hdr.record_count);
-                    }
-                }
-            } else if (hdr.flags == kBatchFlagObjMeta) {
-                if (sizeof(MetaBatchHeader) + sizeof(ObjMetaHeader) <=
-                    hdr.total_bytes) {
-                    ObjMetaHeader oh{};
-                    std::memcpy(
-                        &oh, seg_buf.bytes() + pos + sizeof(hdr), sizeof(oh)
+                } else if (pb.flags == kBatchFlagDenseRegion) {
+                    pb.dense.assign(
+                        batch.dense, batch.dense + batch.hdr.record_count
                     );
-                    size_t pbytes = sizeof(ObjMetaHeader) + oh.blob_len;
-                    if (sizeof(MetaBatchHeader) + pbytes <= hdr.total_bytes) {
-                        hash_ok =
-                            (compute_batch_hash(
-                                 hdr, seg_buf.bytes() + pos + sizeof(hdr),
-                                 pbytes
-                             ) == hdr.header_and_body_hash);
-                        if (hash_ok) {
-                            pb.obj_meta.obj_id = oh.obj_id;
-                            const uint8_t* bptr = seg_buf.bytes() + pos +
-                                                  sizeof(hdr) + sizeof(oh);
-                            pb.obj_meta.blob.assign(bptr, bptr + oh.blob_len);
-                        }
-                    }
                 }
             }
-
-            if (!hash_ok) {
-                if (cur_seg == sb.meta_tail_seg && pos == 0 &&
-                    sb.meta_tail_lsn > 1) {
-                    return false;
-                }
-                break;
+            if (pb.flags == kBatchFlagObjMeta) {
+                pb.obj_meta.obj_id = batch.obj_meta.obj_id;
+                pb.obj_meta.blob.assign(
+                    batch.obj_meta_blob,
+                    batch.obj_meta_blob + batch.obj_meta.blob_len
+                );
             }
 
             batches.push_back(std::move(pb));
-            pos += hdr.total_bytes;
+            pos += batch.hdr.total_bytes;
             expected_lsn++;
             if (next_seg != kInvalidSeg)
                 break;
@@ -3855,11 +3807,7 @@ bool Store::replay_meta_log(const Superblock& sb) {
         cur_seg = next_seg;
     }
 
-    uint64_t proven_durable = 0;
-    for (const auto& b : batches) {
-        if (b.durable_lsn > proven_durable)
-            proven_durable = b.durable_lsn;
-    }
+    uint64_t proven_durable = batches.empty() ? 0 : batches.back().durable_lsn;
     uint32_t final_seg = sb.meta_tail_seg;
     uint32_t final_off = 0;
     uint64_t final_lsn = sb.meta_tail_lsn;

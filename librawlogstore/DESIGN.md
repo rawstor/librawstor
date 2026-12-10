@@ -122,7 +122,7 @@ flowchart LR
 ### Crash Recovery (`Store::open`)
 1. Read `Superblock #0` and `#1`; select the valid copy with the highest `sb_seqno` (returning `OpenStatus::Unformatted` only when all 8 KiB are zero, and `OpenStatus::Corrupt` / `IoError` / `UnsupportedVersion` on errors so existing stores are never wiped).
 2. Stream the active `META` segment chain starting from `meta_tail_seg` with `expected_lsn = meta_tail_lsn`, verifying `magic`, `lsn`, and `header_and_body_hash`. The first invalid or missing batch ends recovery; never scan past a gap or apply a later batch.
-3. Compute `proven_durable = max(batch.durable_lsn)` across the valid prefix. A later batch carries the LSN that had passed `FSYNC` before that batch was submitted.
+3. Take `proven_durable` from the last batch in the valid prefix (`durable_lsn` is nondecreasing). A later batch carries the LSN that had passed `FSYNC` before that batch was submitted.
 4. For all batches with `lsn <= proven_durable`, data is guaranteed to have survived an earlier `FSYNC` — apply without reading data blocks.
 5. For the remaining tail (`lsn > proven_durable`), read the referenced physical blocks from the Data Area and verify `XXH3_64bits(data) == rec.data_hash`. If any block in a batch did not reach disk (power loss / reorder / torn write), **that batch and everything after it is cleanly discarded**. Previously durable data remains intact thanks to RoW + quarantine up to `durable_lsn`.
 6. Rebuild `used_bitmap_` and O(1) `segments_` buckets in a single pass from the recovered in-RAM metadata.
