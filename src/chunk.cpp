@@ -1770,10 +1770,6 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     members.reserve(locations.size());
     reachable = 0;
     RawstorObjectSpec spec = agreed ? agreed->spec : RawstorObjectSpec{};
-    RawstdUUID owner{};
-    if (agreed) {
-        memcpy(owner.bytes, agreed->account_id, sizeof(owner.bytes));
-    }
     for (size_t i = 0; i < locations.size(); ++i) {
         members.push_back(
             Member{
@@ -1809,6 +1805,10 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
         }
         RAWSTD_THROW_SYSTEM_ERROR(all_missing ? ENOENT : ENOTCONN);
     }
+
+    // A member is reachable only with an agreed record, so there is one here.
+    RawstdUUID owner;
+    memcpy(owner.bytes, agreed->account_id, sizeof(owner.bytes));
 
     // Everything Chunk needs to exist is gathered -- deciding whether
     // it's actually trustworthy enough to open from (the single-member

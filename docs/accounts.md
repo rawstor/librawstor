@@ -32,11 +32,10 @@ Legend: ✅ implemented · 🟡 partial · ❌ not implemented yet.
   only by a [transfer](#transfer). The owner is a UUID. On creation without an
   explicit account, a TLS account client uses its certificate account. An admin
   or insecure client uses the **default account**
-  (`00000000-0000-0000-0000-000000000001`). In a `LIST` the nil UUID is an account like any other:
-  what lists **every object** is naming no account (`scope` `ALL` in the
-  [wire request](protocol.md#list--39-bytes-then-the-location)). Creating an
-  object for the nil UUID, or transferring one to it, is still refused with
-  `-EINVAL`.
+  (`00000000-0000-0000-0000-000000000001`). The nil UUID is an account like any other: it
+  can own objects, be named in a location, and be transferred to. What lists
+  **every object** is naming no account (`scope` `ALL` in the
+  [wire request](protocol.md#list--40-bytes-then-the-location)).
 - An object id is **globally unique**: the account is not part of an address,
   a path on disk or a database key. Creating an id that exists is `-EEXIST`
   whoever asks.
@@ -104,8 +103,7 @@ The account is read from the address where the user's request enters the
 library (`Location`, `Target`) and handed down as an argument: the owner of a
 `create`, the filter of a `list`. A backend has no account of its own, and the
 MDS and the OSTs record what they are given. A user information that is not a
-UUID is refused with `-EINVAL`; a `list` accepts the nil UUID, a target or
-a `create` does not yet.
+UUID is refused with `-EINVAL`.
 
 How the account of a location reaches the stored object, through the MDS and an
 OST:
@@ -136,7 +134,7 @@ names a store, and the account of a request is the one in that request.
 
 The account is data, not an address, so only the requests that set or filter it
 carry it: `RawstorFrameAllocatePayload` and `RawstorFrameObjCreatePayload`
-(the owner), `RawstorFrameListPayload` (the filter, nil = every object).
+(the owner), `RawstorFrameListPayload` (the scope of the listing and the account it names).
 `META`'s answer (`RawstorFrameMetaPayload`) reports the owner. Every other
 frame names an object by its id alone.
 
@@ -171,8 +169,8 @@ flowchart LR
 MDS stores the owner UUID with each object, version and witness and uses it
 to filter `LIST`. The control plane assigns the UUID and the CA issues client
 certificates for it. MDS authorizes account clients using the signed account
-UUID and permissions. An administrator may assign objects to a non-nil
-account UUID before its client certificates are issued.
+UUID and permissions. An administrator may assign objects to an account UUID
+before its client certificates are issued.
 
 To retire an account, stop issuing credentials for its UUID and revoke its
 certificates or let them expire. Objects keep their owners until an
@@ -190,8 +188,7 @@ column of the MDS, so a transfer writes all of them:
 
 - On an `mds://` target, the MDS updates the object and its versions first
   (`OBJ_TRANSFER`). The client then records the owner with every member of
-  every chunk, including witnesses. An unknown object returns `-ENOENT` and
-  a nil owner returns `-EINVAL`.
+  every chunk, including witnesses. An unknown object returns `-ENOENT`.
 - On any other target the client records it with every URI of the target
   (`SET_OWNER`; a `file://`, `lvm://` or `zfs://` member rewrites its
   record, and an `ost://` member asks its server to update it).
@@ -227,8 +224,8 @@ reporting success; until then
 owner). A `resize` meanwhile is not affected: the chunks it adds are created for
 the owner the MDS has, which `OBJ_RESIZE` reports, not for the owner some copy
 records. The old address still finds the object, as every address does, by its
-id. The default account can be a source or a destination, and the nil UUID is
-never a destination.
+id. The default account and the nil UUID can each be a source or a
+destination.
 
 ## Planned allocation namespace isolation
 

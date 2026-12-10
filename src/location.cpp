@@ -141,20 +141,21 @@ RawstdUUID default_account() {
 
 // The account an address names for an object owned by `owner`: none for the
 // default account, which an address without one stands for.
-RawstdUUID named_account(const RawstdUUID& owner) {
+std::optional<RawstdUUID> named_account(const RawstdUUID& owner) {
     RawstdUUID fallback = default_account();
-    if (rawstd_uuid_is_nil(&owner) || rawstd_uuid_cmp(&owner, &fallback) == 0) {
-        return RawstdUUID{};
+    if (rawstd_uuid_cmp(&owner, &fallback) == 0) {
+        return std::nullopt;
     }
     return owner;
 }
 
-// `uri` with `account` as its user information, none for the nil UUID.
-rawstd::URI with_account(const rawstd::URI& uri, const RawstdUUID& account) {
+// `uri` with `account` as its user information, none for no account.
+rawstd::URI
+with_account(const rawstd::URI& uri, const std::optional<RawstdUUID>& account) {
     std::string info;
-    if (!rawstd_uuid_is_nil(&account)) {
+    if (account) {
         RawstdUUIDString text;
-        rawstd_uuid_to_string(&account, &text);
+        rawstd_uuid_to_string(&*account, &text);
         info = text;
     }
     std::string ret = uri.scheme() + "://";

@@ -20,7 +20,8 @@ namespace {
 
 std::mutex mutex;
 std::unique_ptr<rawtls::Context> process_context;
-RawstdUUID client_account{};
+// The account of the process's own certificate, none if it is not an account's.
+std::optional<RawstdUUID> client_account;
 // The identity required of every MDS, empty to accept any MDS of the trust
 // domain.
 std::string mds_identity;
@@ -123,9 +124,10 @@ void initialize() {
     }
     std::lock_guard<std::mutex> lock(mutex);
     rawtls::SpiffeId own(rawtls::inspect(config.cert_file).identity);
-    client_account = {};
+    client_account.reset();
     if (own.type() == rawtls::Type::account) {
-        rawstd_uuid_from_string(&client_account, own.cert_id().c_str());
+        client_account.emplace();
+        rawstd_uuid_from_string(&*client_account, own.cert_id().c_str());
     }
     process_context = std::move(context);
     mds_identity = std::move(mds);
@@ -134,8 +136,8 @@ void initialize() {
 
 RawstdUUID default_owner() {
     std::lock_guard<std::mutex> lock(mutex);
-    if (!rawstd_uuid_is_nil(&client_account)) {
-        return client_account;
+    if (client_account) {
+        return *client_account;
     }
     RawstdUUID result{};
     rawstd_uuid_from_string(&result, RAWSTOR_DEFAULT_ACCOUNT);
@@ -146,7 +148,7 @@ void terminate() noexcept {
     std::lock_guard<std::mutex> lock(mutex);
     signal_context.store(nullptr);
     process_context.reset();
-    client_account = {};
+    client_account.reset();
     mds_identity.clear();
     ost_identities.clear();
     mds_hosts.clear();

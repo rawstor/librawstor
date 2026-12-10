@@ -6,6 +6,7 @@
 #include <rawstd/uri.hpp>
 #include <rawstd/uuid.h>
 
+#include <optional>
 #include <string>
 
 // Accounts (docs/accounts.md) as the tests need them: owners to create objects
@@ -29,13 +30,13 @@ inline RawstdUUID named_owner(const rawstd::URI& uri) {
     return id;
 }
 
-// `uri` with `account` as its user information, none for the nil UUID.
+// `uri` with `account` as its user information, none for no account.
 inline rawstd::URI
-with_account(const rawstd::URI& uri, const RawstdUUID& account) {
+with_account(const rawstd::URI& uri, const std::optional<RawstdUUID>& account) {
     std::string ret = uri.scheme() + "://";
-    if (!rawstd_uuid_is_nil(&account)) {
+    if (account) {
         RawstdUUIDString text;
-        rawstd_uuid_to_string(&account, &text);
+        rawstd_uuid_to_string(&*account, &text);
         ret += std::string(text) + "@";
     }
     ret += uri.host() + uri.path().str();

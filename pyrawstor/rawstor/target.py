@@ -209,7 +209,7 @@ class Target:
         """Make `account`, a UUID string, the owner of this object, with every
         copy of every chunk (and in the MDS, for an mds:// object). Raises
         OSError: ENOENT if an MDS does not know the account, EINVAL if it is
-        not a UUID or is the nil one. Repeating it after a failure finishes
+        not a UUID. Repeating it after a failure finishes
         the job (docs/accounts.md)."""
         librawstor.object_transfer(self._uri, account)
 
