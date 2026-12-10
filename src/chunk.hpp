@@ -1,6 +1,8 @@
 #ifndef RAWSTOR_CHUNK_HPP
 #define RAWSTOR_CHUNK_HPP
 
+#include "wire_membership.hpp"
+
 #include <rawstor/object.h>
 #include <rawstor/target.h>
 
@@ -102,6 +104,10 @@ private:
     // index in them: null for a chunk not opened through an mds:// target.
     std::shared_ptr<const MembershipSource> _source;
     size_t _source_index;
+    // The published settled membership over these members, as one record
+    // per member (empty when there is none): the set it names and whether
+    // that member is a voter of it.
+    std::vector<RawstorObjectConfig> _record_configs;
 
     // Opened RAWSTOR_READONLY (create()'s `flags`): nothing that would
     // write is ever done -- no DIRTY barrier, no read-repair, no reconnect
@@ -129,6 +135,19 @@ private:
     // Throws EIO, and pauses acknowledgements, unless the members this
     // Chunk writes to are the ones `v` names.
     rawstd::Task<void> _follow(const MirrorConfig& v);
+    // Whether `record` lists the members this Chunk writes to, in order
+    // and with their roles.
+    bool _same_members(const mds::WireChunkMembership& record) const;
+    // Reads the membership the MDS had published when the target was
+    // opened into _record_configs, when it is a settled one over these
+    // members.
+    void _load_record();
+    // The record of the member at `index` that counts for the membership
+    // `config` names: the published record when it names that very set
+    // (records are immutable, so it tells the voters whatever a copy
+    // holds), else the member's own, null when it is not reachable.
+    const RawstorObjectConfig*
+    _voter_config(size_t index, const RawstorObjectConfig& config) const;
     rawstd::Task<void> _decide(
         MirrorConfig& value, const std::vector<bool>& accepting,
         std::vector<size_t>& failed

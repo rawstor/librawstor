@@ -727,7 +727,9 @@ public:
     template <class Own>
     void refresh_voters(size_t members, Own own) {
         std::lock_guard<std::mutex> guard(_mutex);
-        set_voters(voters_of(members, _configuration.config, own));
+        set_voters(voters_of(members, _configuration.config, [&](size_t i) {
+            return own(i, _configuration.config);
+        }));
     }
     rawstd::caspaxos::Proposer<MirrorConfig>& proposer() noexcept {
         return _proposer;
@@ -2143,17 +2145,20 @@ rawstd::Task<void> Chunk::_decide(
             [&](const MirrorConfig& current) -> std::optional<MirrorConfig> {
                 // So is a membership this writer does not know: it changes
                 // only by a reconfiguration, never by a health decision.
+                const bool first =
+                    rawstor_object_uuid_nil(current.config.revision) &&
+                    !rawstor_object_uuid_nil(value.config.revision);
                 if ((current.config.epoch > c.epoch() &&
                      transport.observed_epoch > c.epoch()) ||
-                    !rawstor_object_same_membership(
-                        &current.config, &value.config, 0
-                    )) {
+                    (!first && !rawstor_object_same_membership(
+                                   &current.config, &value.config, 0
+                               ))) {
                     foreign = current;
                     return std::nullopt;
                 }
                 auto proposed = value;
                 if (proposed.config.epoch <= current.config.epoch &&
-                    proposed.roles != current.roles) {
+                    (proposed.roles != current.roles || first)) {
                     if (current.config.epoch == UINT64_MAX) {
                         RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
                     }
@@ -2205,7 +2210,7 @@ void Chunk::_adopt_locked(const MirrorConfig& v) {
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
     c.set_voters(voters_of(_members.size(), v.config, [&](size_t i) {
-        return _members[i].reachable ? &_members[i].meta.config : nullptr;
+        return _voter_config(i, v.config);
     }));
     std::vector<bool> usable(_members.size());
     for (size_t i = 0; i < _members.size(); ++i) {
@@ -2288,13 +2293,7 @@ rawstd::Task<void> Chunk::_follow(const MirrorConfig& v) {
                 co_await _source->resolve(_queue, _offset, revision);
             same =
                 rawstd_uuid_cmp(&record.membership.revision, &revision) == 0 &&
-                record.slots.size() == _members.size();
-            for (size_t i = 0; same && i < _members.size(); ++i) {
-                same = mds::slot_location(record.slots[i]).str() ==
-                           _members[i].location.str() &&
-                       (record.slots[i].member_role ==
-                        RAWSTOR_MEMBER_WITNESS) == _members[i].witness;
-            }
+                _same_members(record);
         } catch (const std::system_error& e) {
             rawstd_warning(
                 "Cannot resolve the chunk's membership: %s\n", e.what()
@@ -2310,6 +2309,67 @@ rawstd::Task<void> Chunk::_follow(const MirrorConfig& v) {
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
     c.set_unresolved(false);
+}
+
+bool Chunk::_same_members(const mds::WireChunkMembership& record) const {
+    if (record.slots.size() != _members.size()) {
+        return false;
+    }
+    try {
+        for (size_t i = 0; i < _members.size(); ++i) {
+            if (mds::slot_location(record.slots[i]).str() !=
+                    _members[i].location.str() ||
+                (record.slots[i].member_role == RAWSTOR_MEMBER_WITNESS) !=
+                    _members[i].witness) {
+                return false;
+            }
+        }
+    } catch (const std::system_error&) {
+        return false;
+    }
+    return true;
+}
+
+void Chunk::_load_record() {
+    _record_configs.clear();
+    const mds::WireChunkMembership* record =
+        _source ? _source->published(_source_index) : nullptr;
+    if (!record || rawstd_uuid_is_nil(&record->membership.revision) ||
+        record->membership.phase != RAWSTOR_OBJECT_PHASE_SETTLED ||
+        !_same_members(*record)) {
+        return;
+    }
+    RawstorObjectConfig base{};
+    memcpy(base.revision, &record->membership.revision, sizeof(base.revision));
+    base.phase = RAWSTOR_OBJECT_PHASE_SETTLED;
+    memcpy(base.source.revision, base.revision, sizeof(base.revision));
+    for (const mds::WireSlot& slot : record->slots) {
+        if (slot.voter) {
+            if (slot.member_role == RAWSTOR_MEMBER_WITNESS) {
+                ++base.source.witnesses;
+            } else {
+                ++base.source.data;
+            }
+        }
+    }
+    if (!rawstor_object_membership_valid(&base) ||
+        !membership_supported(base, _members.size())) {
+        return;
+    }
+    for (const mds::WireSlot& slot : record->slots) {
+        _record_configs.push_back(base);
+        _record_configs.back().source.member = slot.voter ? 1 : 0;
+    }
+}
+
+const RawstorObjectConfig*
+Chunk::_voter_config(size_t index, const RawstorObjectConfig& config) const {
+    if (index < _record_configs.size() &&
+        !rawstor_object_uuid_nil(config.revision) &&
+        same_set(_record_configs[index].source, config.source)) {
+        return &_record_configs[index];
+    }
+    return _members[index].reachable ? &_members[index].meta.config : nullptr;
 }
 
 bool Chunk::_below_write_quorum(const std::vector<bool>& votes) const {
@@ -2356,9 +2416,11 @@ void Chunk::_own_membership(RawstorObjectConfig& request, size_t index) const {
 // chunk is at: a member back from an outage, or one a decision has just
 // written, may name itself a voter where it did not.
 void Chunk::_refresh_voters() {
-    _control->refresh_voters(_members.size(), [&](size_t i) {
-        return _members[i].reachable ? &_members[i].meta.config : nullptr;
-    });
+    _control->refresh_voters(
+        _members.size(), [&](size_t i, const RawstorObjectConfig& config) {
+            return _voter_config(i, config);
+        }
+    );
 }
 
 /*
@@ -2522,6 +2584,7 @@ void Chunk::_reconcile_sync_set() {
         }
     }
 
+    _load_record();
     // The same configuration and membership eligibility apply to all roles.
     const RawstorObjectConfig* current = nullptr;
     const RawstorObjectBallot* current_ballot = nullptr;
@@ -2563,11 +2626,7 @@ void Chunk::_reconcile_sync_set() {
     _control->set_voters(
         current ? voters_of(
                       _members.size(), *current,
-                      [&](size_t i) {
-                          return _members[i].reachable
-                                     ? &_members[i].meta.config
-                                     : nullptr;
-                      }
+                      [&](size_t i) { return _voter_config(i, *current); }
                   )
                 : Voters(_members.size())
     );
@@ -2702,6 +2761,19 @@ void Chunk::_reconcile_sync_set() {
     if (current) {
         copy_membership(configuration.config, *current);
     }
+    if (!_record_configs.empty() &&
+        rawstor_object_uuid_nil(configuration.config.revision)) {
+        // No membership is recorded in the register yet: the first value
+        // decided carries the one the MDS published.
+        const RawstorObjectConfig& record = _record_configs.front();
+        memcpy(
+            configuration.config.revision, record.revision,
+            sizeof(record.revision)
+        );
+        configuration.config.phase = record.phase;
+        configuration.config.source = record.source;
+        configuration.config.source.member = 0;
+    }
     configuration.roles.resize(_members.size());
     for (size_t i = 0; i < state.size(); ++i) {
         configuration.roles[i] =
@@ -2712,6 +2784,13 @@ void Chunk::_reconcile_sync_set() {
                 : RAWSTOR_OBJECT_MEMBER_EXCLUDED;
     }
     c.initialize_locked(state, size, configuration, unrecorded_stale);
+    if (!_record_configs.empty()) {
+        c.set_voters(
+            voters_of(_members.size(), configuration.config, [&](size_t i) {
+                return _voter_config(i, configuration.config);
+            })
+        );
+    }
     for (const Member& member : _members) {
         c.proposer().observe(
             {member.meta.promised.counter, member.meta.promised.proposer}
