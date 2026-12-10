@@ -17,14 +17,8 @@ static void set_os_error(int error) {
     PyErr_SetFromErrno(PyExc_OSError);
 }
 
-/* `bytes` as a canonical UUID string; empty for the nil UUID, which is no
- * account. */
+/* `bytes` as a canonical UUID string. */
 static void uuid_to_string(const uint8_t bytes[16], char out[37]) {
-    static const uint8_t zero[16] = {0};
-    if (memcmp(bytes, zero, sizeof(zero)) == 0) {
-        out[0] = '\0';
-        return;
-    }
     snprintf(
         out, 37,
         "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",

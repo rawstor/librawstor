@@ -628,8 +628,8 @@ One row per (id, chunk offset); an id with several chunks spans consecutive
 rows. `type` says what the row addresses: `CHUNK` (1) is one chunk stored at
 `chunk_offset`; `OBJECT` (2) is a whole object addressed by id alone, with
 `chunk_offset` 0. The MDS answers one `OBJECT` row per `mds://` object and one
-`CHUNK` row per witness member. `account_id` is the owner of the object, all
-zero when it has none, whoever asked. `reserved` is all 0. The **last** row is
+`CHUNK` row per witness member. `account_id` is the owner of the object,
+whoever asked. `reserved` is all 0. The **last** row is
 always the resume cursor for the next page (a nil id once nothing is left),
 never a result. An empty payload means the far end is already exhausted.
 

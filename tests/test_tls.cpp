@@ -1,4 +1,5 @@
 #include "rawio_sync.hpp"
+#include "tls.hpp"
 #include "tls_process.hpp"
 #include "tmp_dir.hpp"
 
@@ -184,6 +185,30 @@ TEST(TlsTest, a_process_without_tls_settings_needs_insecure) {
     RawstorOpts opts = {};
     opts.insecure = 1;
     ASSERT_EQ(rawstor_initialize(&opts), 0);
+}
+
+// An account's client creates for its own account, the nil one included; any
+// other process, for the default account.
+TEST(TlsTest, a_client_creates_for_the_account_of_its_certificate) {
+    const std::string account = "018f4e2a-0000-7000-8000-0000000000cc";
+    const std::string nil = "00000000-0000-0000-0000-000000000000";
+    for (const std::string& id : {account, nil}) {
+        rawstor::tests::TlsProcess tls(
+            "spiffe://" + domain + "/account/" + id + "/client/vm1"
+        );
+        RawstdUUID expected;
+        ASSERT_EQ(rawstd_uuid_from_string(&expected, id.c_str()), 0);
+        RawstdUUID owner = rawstor::tls::default_owner();
+        EXPECT_EQ(rawstd_uuid_cmp(&owner, &expected), 0) << id;
+    }
+}
+
+TEST(TlsTest, a_provider_creates_for_the_default_account) {
+    rawstor::tests::TlsProcess tls(ost_uri(ost_id));
+    RawstdUUID expected;
+    ASSERT_EQ(rawstd_uuid_from_string(&expected, RAWSTOR_DEFAULT_ACCOUNT), 0);
+    RawstdUUID owner = rawstor::tls::default_owner();
+    EXPECT_EQ(rawstd_uuid_cmp(&owner, &expected), 0);
 }
 
 TEST(TlsTest, an_ost_certificate_does_not_grant_provider_permissions) {

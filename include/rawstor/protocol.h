@@ -191,7 +191,7 @@ extern "C" {
 /* 0x47 and 0x48 are reserved. */
 /*
  * OBJ_TRANSFER: makes the account in `version_id` the owner of the object `id`
- * (-ENOENT for an unknown object, -EINVAL for the nil account). It rides
+ * (-ENOENT for an unknown object). It rides
  * RawstorFrameObjOpPayload and carries an idempotency_key like every mutating
  * OBJ_* request. Its response is a
  * RawstorFrameObjTransferredPayload: the owner the object has when the MDS
@@ -365,7 +365,7 @@ struct RawstorFrameList {
  * addressed by id alone (an mds:// object, whose chunks are placed by its
  * map), with `chunk_offset` 0. `reserved` is all 0. The resume cursor row
  * has type 0 and is not interpreted as a result. `account_id` is the owner of
- * the object the row addresses, all 0 when it has none, whoever asked.
+ * the object the row addresses, whoever asked.
  */
 enum RawstorListEntryType {
     RAWSTOR_LIST_ENTRY_CHUNK = 1,
@@ -374,7 +374,7 @@ enum RawstorListEntryType {
 
 struct RawstorFrameListEntry {
     uint8_t id[16];
-    uint8_t account_id[16]; /* owner of the object; all 0 for none */
+    uint8_t account_id[16]; /* owner of the object */
     uint64_t chunk_offset;
     uint8_t type; /* enum RawstorListEntryType */
     uint8_t reserved[7];

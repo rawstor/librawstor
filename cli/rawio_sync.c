@@ -90,11 +90,8 @@ int rawstor_cli_op_owner(
     }
     struct RawstdUUID owner;
     memcpy(owner.bytes, meta.account_id, sizeof(owner.bytes));
-    account[0] = '\0';
-    if (!rawstd_uuid_is_nil(&owner)) {
-        RawstdUUIDString text;
-        rawstd_uuid_to_string(&owner, &text);
-        snprintf(account, account_size, "%s", text);
-    }
+    RawstdUUIDString text;
+    rawstd_uuid_to_string(&owner, &text);
+    snprintf(account, account_size, "%s", text);
     return 0;
 }

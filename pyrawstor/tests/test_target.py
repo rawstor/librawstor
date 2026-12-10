@@ -526,6 +526,11 @@ class TestTargetAccount(unittest.TestCase):
         plain = rawstor.Target(f"ost://10.0.0.1:7777/{self.OBJECT}")
         self.assertEqual(plain.account, rawstor.DEFAULT_ACCOUNT)
 
+    def test_the_nil_account_is_an_account(self):
+        nil = "00000000-0000-0000-0000-000000000000"
+        named = rawstor.Target(f"ost://{nil}@10.0.0.1:7777/{self.OBJECT}")
+        self.assertEqual(named.account, nil)
+
     def test_account_of_mirrors(self):
         mirrors = rawstor.Target(
             f"ost://{self.ACCOUNT}@10.0.0.1:7777/{self.OBJECT},"
