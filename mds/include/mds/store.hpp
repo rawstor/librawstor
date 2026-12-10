@@ -264,7 +264,8 @@ public:
 
     /*
      * One page of ids and all their offsets; token is nil on the last page.
-     * Only the objects `account` owns, or every object for a nil account.
+     * Only the objects `account` owns (the nil UUID is an account like any
+     * other), or every object without one.
      * A non-empty `held_by`, the location URI of an entry of the topology
      * (as a URI prints, without a password or a trailing '/'), limits the
      * page to the objects
@@ -273,8 +274,8 @@ public:
      * not a URI.
      */
     std::vector<ChunkEntry> list_chunks(
-        const RawstdUUID& account, RawstdUUID& token, unsigned int limit,
-        const std::string& held_by = {}
+        const std::optional<RawstdUUID>& account, RawstdUUID& token,
+        unsigned int limit, const std::string& held_by = {}
     );
 
     /*

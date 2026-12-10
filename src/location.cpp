@@ -20,6 +20,7 @@
 #include <map>
 #include <memory>
 #include <new>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -112,16 +113,15 @@ std::vector<rawstd::URI> build_create_uris(
 // Accounts (docs/accounts.md): the account of a location is the user
 // information of its URI, optional; the nil UUID stands for "no account".
 
-// The account `uri` names: the nil UUID without user information, EINVAL for
-// anything that is not a non-nil UUID.
-RawstdUUID account_of(const rawstd::URI& uri) {
+// The account `uri` names, none without user information, EINVAL for anything
+// that is not a UUID.
+std::optional<RawstdUUID> account_of(const rawstd::URI& uri) {
     const std::string& name = uri.username();
     if (name.empty()) {
-        return RawstdUUID{};
+        return std::nullopt;
     }
     RawstdUUID id;
-    if (rawstd_uuid_from_string(&id, name.c_str()) < 0 ||
-        rawstd_uuid_is_nil(&id)) {
+    if (rawstd_uuid_from_string(&id, name.c_str()) < 0) {
         // Not the whole URI: its user information may carry a password.
         rawstd_error(
             "%s://%s%s: account \"%s\" is not a UUID\n", uri.scheme().c_str(),

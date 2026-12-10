@@ -33,10 +33,11 @@ extern "C" {
 /*
  * Accounts (docs/accounts.md). An object has one account, its owner, recorded
  * when it is created (OBJ_CREATE, ALLOCATE) and reported by META; it is not
- * part of the object's address: an object id is unique on its own. LIST takes
- * an account as a filter. The nil UUID requests all objects visible to the
- * peer. On creation without an explicit account, the client uses the account
- * from its certificate or RAWSTOR_DEFAULT_ACCOUNT (<rawstor/location.h>).
+ * part of the object's address: an object id is unique on its own. LIST names
+ * the scope of the objects it lists (RawstorListScope). The nil UUID is an
+ * account like any other. On creation without an explicit account, the client
+ * uses the account from its certificate or RAWSTOR_DEFAULT_ACCOUNT
+ * (<rawstor/location.h>).
  */
 
 /*
@@ -293,8 +294,11 @@ struct RawstorFrameSetObject {
 } RAWSTOR_PACKED;
 
 /*
- * LIST's request: `account_id` limits the listing to the objects that account
- * owns (nil = every object); `held_by_len` bytes follow the payload: the
+ * LIST's request: `scope` says which objects are listed (RawstorListScope):
+ * RAWSTOR_LIST_SCOPE_ALL every object visible to the peer, with `account_id`
+ * ignored (a client sends it all 0), RAWSTOR_LIST_SCOPE_ACCOUNT the objects
+ * the account `account_id` names owns, the nil UUID included; any other scope
+ * is refused with -EINVAL. `held_by_len` bytes follow the payload: the
  * location URI of an entry of an MDS's topology, not null-terminated, and the
  * listing is limited to the objects that have a slot or a version member on it
  * (none follow, `held_by_len` 0, for no limit; an OST refuses a limit with
@@ -311,11 +315,17 @@ struct RawstorFrameSetObject {
  * (RawstorFrameList Entry's own doc comment below). A nil token_id means "from
  * the start", matching a nil RawstdUUID.
  */
+enum RawstorListScope {
+    RAWSTOR_LIST_SCOPE_ALL = 0,
+    RAWSTOR_LIST_SCOPE_ACCOUNT = 1,
+};
+
 struct RawstorFrameListPayload {
     uint8_t account_id[16];
     uint8_t token_id[16];
     uint32_t limit;
     uint16_t held_by_len;
+    uint8_t scope;
 } RAWSTOR_PACKED;
 
 struct RawstorFrameList {
@@ -1004,7 +1014,7 @@ RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameHead, 8);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameBasicPayload, 48);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameSetObjectPayload, 64);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameHandshakePayload, 8);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameListPayload, 38);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameListPayload, 39);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameListEntry, 48);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameVersionEntry, 16);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameListLocationsPayload, 20);

@@ -32,8 +32,11 @@ Legend: ✅ implemented · 🟡 partial · ❌ not implemented yet.
   only by a [transfer](#transfer). The owner is a UUID. On creation without an
   explicit account, a TLS account client uses its certificate account. An admin
   or insecure client uses the **default account**
-  (`00000000-0000-0000-0000-000000000001`). The nil UUID owns nothing: in a `LIST` it means **no filter**, and creating an object for
-  it, or transferring one to it, is refused with `-EINVAL`.
+  (`00000000-0000-0000-0000-000000000001`). In a `LIST` the nil UUID is an account like any other:
+  what lists **every object** is naming no account (`scope` `ALL` in the
+  [wire request](protocol.md#list--39-bytes-then-the-location)). Creating an
+  object for the nil UUID, or transferring one to it, is still refused with
+  `-EINVAL`.
 - An object id is **globally unique**: the account is not part of an address,
   a path on disk or a database key. Creating an id that exists is `-EEXIST`
   whoever asks.
@@ -101,7 +104,8 @@ The account is read from the address where the user's request enters the
 library (`Location`, `Target`) and handed down as an argument: the owner of a
 `create`, the filter of a `list`. A backend has no account of its own, and the
 MDS and the OSTs record what they are given. A user information that is not a
-non-nil UUID is refused with `-EINVAL`.
+UUID is refused with `-EINVAL`; a `list` accepts the nil UUID, a target or
+a `create` does not yet.
 
 How the account of a location reaches the stored object, through the MDS and an
 OST:

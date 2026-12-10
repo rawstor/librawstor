@@ -294,7 +294,8 @@ uint16_t Client::send_write_zeroes(
 }
 
 uint16_t Client::send_list(
-    const RawstdUUID& token, uint32_t limit, const std::string& held_by
+    const RawstdUUID& token, uint32_t limit, const std::string& held_by,
+    std::optional<uint8_t> scope
 ) {
     uint16_t cid = _next_cid++;
     RawstorFrameList frame = {
@@ -309,6 +310,12 @@ uint16_t Client::send_list(
             .token_id = {},
             .limit = limit,
             .held_by_len = static_cast<uint16_t>(held_by.size()),
+            .scope = scope.value_or(
+                static_cast<uint8_t>(
+                    rawstd_uuid_is_nil(&_account) ? RAWSTOR_LIST_SCOPE_ALL
+                                                  : RAWSTOR_LIST_SCOPE_ACCOUNT
+                )
+            ),
         },
     };
     std::memcpy(

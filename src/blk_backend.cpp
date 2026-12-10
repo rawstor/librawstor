@@ -277,7 +277,7 @@ rawstd::Task<void> Backend::_bind_object(
 }
 
 rawstd::Task<void> Backend::_page_owned(
-    const RawstdUUID& id, const RawstdUUID& account,
+    const RawstdUUID& id, const std::optional<RawstdUUID>& account,
     std::vector<ChunkGroup> found, unsigned int limit,
     std::vector<ChunkGroup>& chunks, RawstdUUID& token
 ) {
@@ -318,8 +318,7 @@ rawstd::Task<void> Backend::_page_owned(
             group.account.bytes, metas.front().account_id,
             sizeof(group.account.bytes)
         );
-        if (rawstd_uuid_is_nil(&account) ||
-            rawstd_uuid_cmp(&group.account, &account) == 0) {
+        if (!account || rawstd_uuid_cmp(&group.account, &*account) == 0) {
             chunks.push_back(std::move(group));
         }
     }

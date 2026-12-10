@@ -121,8 +121,9 @@ public:
     // group per object, offset 0) and the filtered form off its own
     // WireLayout.
     //
-    // A non-nil `account` (only with a nil `id`) lists the objects of that
-    // account alone (docs/accounts.md); nil lists them all.
+    // An `account` (only with a nil `id`) lists the objects of that account
+    // alone, the nil UUID being an account like any other (docs/accounts.md);
+    // none lists them all.
     //
     // A non-nil `version_id` (only with a non-nil `id`) lists the chunks
     // that version of `id` has instead of the live ones; ENOTSUP on a
@@ -135,8 +136,8 @@ public:
     // every other backend is ENOTSUP.
     virtual rawstd::Task<void> list_chunks(
         RawstdUUID id, unsigned int limit, std::vector<ChunkGroup>& chunks,
-        RawstdUUID& token, RawstdUUID account = {}, RawstdUUID version_id = {},
-        std::string held_by = {}
+        RawstdUUID& token, std::optional<RawstdUUID> account = std::nullopt,
+        RawstdUUID version_id = {}, std::string held_by = {}
     ) = 0;
 
     // Records `owner` as the owner of the copy `id`/`offset` in the copy's own

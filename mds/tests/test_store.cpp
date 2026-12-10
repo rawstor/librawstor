@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -940,14 +941,14 @@ TEST_F(ObjectStoreTest, list_objects_pages_by_id) {
     }
 
     RawstdUUID token{};
-    auto page = store.list_chunks(RawstdUUID{}, token, 2);
+    auto page = store.list_chunks(std::nullopt, token, 2);
     ASSERT_EQ(page.size(), 2u);
     EXPECT_FALSE(rawstd_uuid_is_nil(&token));
     EXPECT_EQ(rawstd_uuid_cmp(&page[0].id, &ids[0]), 0);
     EXPECT_EQ(rawstd_uuid_cmp(&page[1].id, &ids[1]), 0);
     EXPECT_EQ(page[0].type, RAWSTOR_LIST_ENTRY_OBJECT);
 
-    page = store.list_chunks(RawstdUUID{}, token, 2);
+    page = store.list_chunks(std::nullopt, token, 2);
     ASSERT_EQ(page.size(), 1u);
     EXPECT_TRUE(rawstd_uuid_is_nil(&token));
     EXPECT_EQ(rawstd_uuid_cmp(&page[0].id, &ids[2]), 0);
@@ -972,7 +973,7 @@ list_on(ObjectStore& store, const std::string& location, unsigned int limit) {
     std::vector<RawstdUUID> ret;
     RawstdUUID token{};
     do {
-        auto page = store.list_chunks(RawstdUUID{}, token, limit, location);
+        auto page = store.list_chunks(std::nullopt, token, limit, location);
         for (const auto& entry : page) {
             EXPECT_EQ(entry.type, RAWSTOR_LIST_ENTRY_OBJECT);
             EXPECT_EQ(entry.offset, 0u);
@@ -1066,7 +1067,7 @@ TEST_F(ObjectStoreTest, list_objects_on_an_unknown_location_is_enoent) {
     ObjectStore& store = make_store();
     RawstdUUID token{};
     try {
-        store.list_chunks(RawstdUUID{}, token, 0, "ost://nowhere:7777");
+        store.list_chunks(std::nullopt, token, 0, "ost://nowhere:7777");
         FAIL() << "expected ENOENT";
     } catch (const std::system_error& e) {
         EXPECT_EQ(e.code().value(), ENOENT);
@@ -1503,7 +1504,7 @@ TEST_F(
     store.create_witness(RawstdUUID{}, first, chunk_size, spec);
     store.create_witness(RawstdUUID{}, second, 0, spec);
     RawstdUUID token{};
-    auto entries = store.list_chunks(RawstdUUID{}, token, 1);
+    auto entries = store.list_chunks(std::nullopt, token, 1);
     ASSERT_EQ(entries.size(), 2u);
     EXPECT_EQ(rawstd_uuid_cmp(&entries[0].id, &first), 0);
     EXPECT_EQ(entries[0].offset, 0u);
@@ -1511,7 +1512,7 @@ TEST_F(
     EXPECT_EQ(entries[1].offset, chunk_size);
     EXPECT_EQ(entries[1].type, RAWSTOR_LIST_ENTRY_CHUNK);
     EXPECT_EQ(rawstd_uuid_cmp(&token, &first), 0);
-    entries = store.list_chunks(RawstdUUID{}, token, 1);
+    entries = store.list_chunks(std::nullopt, token, 1);
     ASSERT_EQ(entries.size(), 1u);
     EXPECT_EQ(rawstd_uuid_cmp(&entries[0].id, &second), 0);
     EXPECT_TRUE(rawstd_uuid_is_nil(&token));
@@ -1536,13 +1537,13 @@ TEST_F(ObjectStoreTest, list_chunks_merges_objects_and_native_members) {
     store.create_witness(RawstdUUID{}, witness, 0, spec);
     store.create_witness(RawstdUUID{}, witness, chunk_size, spec);
     RawstdUUID token{};
-    auto entries = store.list_chunks(RawstdUUID{}, token, 1);
+    auto entries = store.list_chunks(std::nullopt, token, 1);
     ASSERT_EQ(entries.size(), 1u);
     EXPECT_EQ(rawstd_uuid_cmp(&entries[0].id, &object), 0);
     EXPECT_EQ(entries[0].offset, 0u);
     EXPECT_EQ(entries[0].type, RAWSTOR_LIST_ENTRY_OBJECT);
     EXPECT_EQ(rawstd_uuid_cmp(&token, &object), 0);
-    entries = store.list_chunks(RawstdUUID{}, token, 1);
+    entries = store.list_chunks(std::nullopt, token, 1);
     ASSERT_EQ(entries.size(), 3u);
     EXPECT_EQ(rawstd_uuid_cmp(&entries[0].id, &witness), 0);
     EXPECT_EQ(entries[0].type, RAWSTOR_LIST_ENTRY_OBJECT);
@@ -1772,7 +1773,7 @@ TEST_F(ObjectStoreTest, listing_shows_the_objects_a_account_owns) {
 
     // An administrator names no account and sees every object.
     token = {};
-    auto all = store.list_chunks(RawstdUUID{}, token, 0);
+    auto all = store.list_chunks(std::nullopt, token, 0);
     ASSERT_EQ(all.size(), 3u);
 
     // Every entry names the owner of its object, whoever asked.
@@ -1787,6 +1788,13 @@ TEST_F(ObjectStoreTest, listing_shows_the_objects_a_account_owns) {
     // An account that owns nothing sees nothing.
     token = {};
     EXPECT_TRUE(store.list_chunks(make_id(), token, 0).empty());
+
+    // The nil UUID is an account like another: it lists what it owns, not
+    // every object.
+    token = {};
+    auto nil_owned = store.list_chunks(RawstdUUID{}, token, 0);
+    ASSERT_EQ(nil_owned.size(), 1u);
+    EXPECT_EQ(rawstd_uuid_cmp(&nil_owned[0].id, &in_none), 0);
 }
 
 TEST_F(ObjectStoreTest, an_object_is_transferred_to_another_account) {
