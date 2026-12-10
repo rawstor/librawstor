@@ -295,10 +295,13 @@ private:
     // new ones too while the change is joint.
     bool _below_write_quorum(const std::vector<bool>& votes) const;
 
-    // `request` as the copy `member` records it: the membership of the
+    // `request` as the copy at `index` records it: the membership of the
     // value with this copy's own `member` bits.
-    void
-    _own_membership(RawstorObjectConfig& request, const Member& member) const;
+    void _own_membership(RawstorObjectConfig& request, size_t index) const;
+
+    // Takes the voters from the members' records again, for the membership
+    // the chunk is at.
+    void _refresh_voters();
 
     // Whether the copies of `sync_id` are a majority at a higher epoch than
     // every other candidate (lineages that do not join up in the history).

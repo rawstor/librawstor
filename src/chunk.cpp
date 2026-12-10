@@ -60,6 +60,13 @@ bool has_witness(const RawstorObjectSpec& spec, size_t members) noexcept {
     return members == spec.width + 1;
 }
 
+bool same_set(
+    const RawstorObjectVoterSet& a, const RawstorObjectVoterSet& b
+) noexcept {
+    return memcmp(a.revision, b.revision, sizeof(a.revision)) == 0 &&
+           a.data == b.data && a.witnesses == b.witnesses;
+}
+
 /*
  * The members whose answers count towards a decision of a chunk, by the voter
  * sets of the membership its register records: a majority of the voters of
@@ -74,6 +81,9 @@ private:
     std::vector<bool> _target;
     size_t _source_size;
     size_t _target_size;
+    // The sets these are the voters of; empty for a plain target.
+    RawstorObjectVoterSet _source_set{};
+    RawstorObjectVoterSet _target_set{};
 
     static bool majority(
         const std::vector<bool>& voters, size_t size,
@@ -96,12 +106,48 @@ public:
     // `target_size` is 0 unless the change is joint.
     Voters(
         std::vector<bool> source, size_t source_size, std::vector<bool> target,
-        size_t target_size
+        size_t target_size, const RawstorObjectVoterSet& source_set,
+        const RawstorObjectVoterSet& target_set
     ) :
         _source(std::move(source)),
         _target(std::move(target)),
         _source_size(source_size),
-        _target_size(target_size) {}
+        _target_size(target_size),
+        _source_set(source_set),
+        _target_set(target_set) {
+        _source_set.member = 0;
+        _target_set.member = 0;
+    }
+
+    // Whether the member at `index` voted in the source (target) set `set`,
+    // as far as is known: false for another set. A member belongs to a named
+    // set or not for good, so what was learned of it stays.
+    bool source_voter(const RawstorObjectVoterSet& set, size_t index) const {
+        return same_set(_source_set, set) && index < _source.size() &&
+               _source[index];
+    }
+    bool target_voter(const RawstorObjectVoterSet& set, size_t index) const {
+        return same_set(_target_set, set) && index < _target.size() &&
+               _target[index];
+    }
+
+    // These voters, and the ones `earlier` knew of the same sets.
+    Voters merged(const Voters& earlier) const {
+        Voters ret = *this;
+        if (same_set(_source_set, earlier._source_set) &&
+            _source.size() == earlier._source.size()) {
+            for (size_t i = 0; i < _source.size(); ++i) {
+                ret._source[i] = _source[i] || earlier._source[i];
+            }
+        }
+        if (same_set(_target_set, earlier._target_set) &&
+            _target.size() == earlier._target.size()) {
+            for (size_t i = 0; i < _target.size(); ++i) {
+                ret._target[i] = _target[i] || earlier._target[i];
+            }
+        }
+        return ret;
+    }
 
     // Whether the members marked in `present`, by position, decide.
     bool decided(const std::vector<bool>& present) const noexcept {
@@ -109,13 +155,6 @@ public:
                (_target_size == 0 || majority(_target, _target_size, present));
     }
 };
-
-bool same_voter_set(
-    const RawstorObjectVoterSet& a, const RawstorObjectVoterSet& b
-) noexcept {
-    return memcmp(a.revision, b.revision, sizeof(a.revision)) == 0 &&
-           a.data == b.data && a.witnesses == b.witnesses;
-}
 
 // The voters of the membership `config` names, among `members` positions:
 // `own(i)` is the record of the member at i, null when it is not known. A
@@ -133,10 +172,9 @@ Voters voters_of(size_t members, const RawstorObjectConfig& config, Own own) {
         if (!c) {
             continue;
         }
-        source[i] =
-            c->source.member == 1 && same_voter_set(c->source, config.source);
+        source[i] = c->source.member == 1 && same_set(c->source, config.source);
         target[i] = joint && c->target.member == 1 &&
-                    same_voter_set(c->target, config.target);
+                    same_set(c->target, config.target);
     }
     return Voters(
         std::move(source),
@@ -144,7 +182,8 @@ Voters voters_of(size_t members, const RawstorObjectConfig& config, Own own) {
         std::move(target),
         joint
             ? static_cast<size_t>(config.target.data) + config.target.witnesses
-            : 0
+            : 0,
+        config.source, config.target
     );
 }
 
@@ -183,11 +222,10 @@ void copy_membership(
 
 // Whether this writer can count quorums for the membership `config` names in
 // a chunk of `members` slots: none at all (a plain target), or voter sets that
-// fit the slots, the copy that recorded it among them. `own` is false for a
-// value that is not one copy's record, whose `member` bits belong to whichever
-// copy it was read from.
+// fit the slots. A copy that is in neither set is not refused: it is never
+// counted.
 bool membership_supported(
-    const RawstorObjectConfig& config, size_t members, bool own = true
+    const RawstorObjectConfig& config, size_t members
 ) noexcept {
     if (rawstor_object_uuid_nil(config.revision)) {
         return true;
@@ -197,17 +235,9 @@ bool membership_supported(
             members) {
         return false;
     }
-    if (config.phase == RAWSTOR_OBJECT_PHASE_JOINT &&
-        static_cast<size_t>(config.target.data) + config.target.witnesses >
-            members) {
-        return false;
-    }
-    if (!own) {
-        return true;
-    }
-    return config.phase == RAWSTOR_OBJECT_PHASE_SETTLED
-               ? config.source.member == 1
-               : config.source.member == 1 || config.target.member == 1;
+    return config.phase != RAWSTOR_OBJECT_PHASE_JOINT ||
+           static_cast<size_t>(config.target.data) + config.target.witnesses <=
+               members;
 }
 
 bool member_matches_config(
@@ -586,7 +616,7 @@ namespace rawstor {
 // transitions additionally hold the asynchronous transition lock.
 class MirrorControl final {
 private:
-    std::mutex _mutex;
+    mutable std::mutex _mutex;
     rawthread::Lock _transition;
     const std::vector<rawstd::URI> _locations;
     size_t _users = 0;
@@ -675,10 +705,14 @@ public:
         std::lock_guard<std::mutex> guard(_voters_mutex);
         return _voters;
     }
-    void set_voters(Voters voters) {
-        auto next = std::make_shared<const Voters>(std::move(voters));
+    void set_voters(const Voters& voters) {
         std::lock_guard<std::mutex> guard(_voters_mutex);
-        _voters = std::move(next);
+        _voters = std::make_shared<const Voters>(voters.merged(*_voters));
+    }
+    // The membership the chunk is at, as its newest decided value records it.
+    RawstorObjectConfig membership() const {
+        std::lock_guard<std::mutex> guard(_mutex);
+        return _configuration.config;
     }
     rawstd::caspaxos::Proposer<MirrorConfig>& proposer() noexcept {
         return _proposer;
@@ -1986,7 +2020,7 @@ struct Chunk::RegisterTransport {
         try {
             auto request = value.config;
             request.role = value.roles[index];
-            chunk._own_membership(request, member);
+            chunk._own_membership(request, index);
             ok = co_await member.slot->sync_accept(
                 chunk._id, chunk._offset, static_cast<uint8_t>(index),
                 RawstorObjectBallot{ballot.counter, ballot.proposer},
@@ -2097,7 +2131,7 @@ rawstd::Task<void> Chunk::_decide(
  */
 void Chunk::_adopt_locked(const MirrorConfig& v) {
     MirrorControl& c = *_control;
-    if (!membership_supported(v.config, _members.size(), false)) {
+    if (!membership_supported(v.config, _members.size())) {
         rawstd_error("Unsupported chunk membership\n");
         c.freeze_locked();
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
@@ -2169,24 +2203,37 @@ std::vector<bool> Chunk::_in_sync_members() const {
 // The membership `request` names, as the copy `member` records it: the copy
 // keeps its own `member` bits when it already holds those sets, and a value
 // that makes every member a voter of a settled membership makes this one.
-void Chunk::_own_membership(
-    RawstorObjectConfig& request, const Member& member
-) const {
+void Chunk::_own_membership(RawstorObjectConfig& request, size_t index) const {
     if (rawstor_object_uuid_nil(request.revision)) {
         return;
     }
-    const RawstorObjectConfig& held = member.meta.config;
+    const RawstorObjectConfig& held = _members[index].meta.config;
+    const auto voters = _control->voters();
     const bool everyone =
         request.phase == RAWSTOR_OBJECT_PHASE_SETTLED &&
         static_cast<size_t>(request.source.data) + request.source.witnesses ==
             _members.size();
     request.source.member =
-        everyone
+        everyone || voters->source_voter(request.source, index) ||
+                (same_set(held.source, request.source) &&
+                 held.source.member == 1)
             ? 1
-            : (same_voter_set(held.source, request.source) ? held.source.member
-                                                           : 0);
-    request.target.member =
-        same_voter_set(held.target, request.target) ? held.target.member : 0;
+            : 0;
+    request.target.member = voters->target_voter(request.target, index) ||
+                                    (same_set(held.target, request.target) &&
+                                     held.target.member == 1)
+                                ? 1
+                                : 0;
+}
+
+// Takes the voters from the members' own records again, for the membership the
+// chunk is at: a member back from an outage, or one a decision has just
+// written, may name itself a voter where it did not.
+void Chunk::_refresh_voters() {
+    const RawstorObjectConfig membership = _control->membership();
+    _control->set_voters(voters_of(_members.size(), membership, [&](size_t i) {
+        return _members[i].reachable ? &_members[i].meta.config : nullptr;
+    }));
 }
 
 /*
@@ -3483,6 +3530,7 @@ rawstd::Task<void> Chunk::_resync_attach(uint64_t generation, size_t idx) {
         member.read_trusted = true;
         member.reachable = true;
         member.probe_announced = false;
+        _refresh_voters();
     }
 
     std::lock_guard<std::mutex> lock(_control->mutex());
@@ -4543,6 +4591,7 @@ rawstd::DetachedTask Chunk::_probe_tick() {
     _members[idx].read_trusted = true;
     _members[idx].reachable = true;
     _members[idx].probe_announced = false;
+    _refresh_voters();
     _resync_maybe_start();
 }
 
