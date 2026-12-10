@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <compare>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -114,6 +115,13 @@ struct Reply {
 // a value already containing their change and must have no side effects.
 template <typename V>
 class Proposer final {
+public:
+    // Whether the acceptors marked in the vector, by index, are enough to
+    // decide: a prepare and an accept each need them. It must grow only with
+    // the marked set, and two sets it accepts must share an acceptor, or two
+    // values can be decided. The default is a majority of all the acceptors.
+    using Quorum = std::function<bool(const std::vector<bool>&)>;
+
 private:
     struct Result {
         std::optional<Reply<V>> reply;
@@ -121,12 +129,15 @@ private:
     };
     struct Round {
         size_t ok = 0;
+        // The acceptors that answered ok, by index.
+        std::vector<bool> acked;
         bool refused = false;
         std::optional<Acceptor<V>> latest;
     };
 
     const uint64_t _id;
     const size_t _members;
+    Quorum _quorum;
     uint64_t _counter = 0;
     std::optional<Ballot> _next;
     std::optional<Ballot> _decided;
@@ -156,7 +167,9 @@ private:
             co_await task;
         }
         Round round;
-        for (const auto& result : results) {
+        round.acked.assign(_members, false);
+        for (size_t i = 0; i < _members; ++i) {
+            const Result& result = results[i];
             if (result.error) {
                 try {
                     std::rethrow_exception(result.error);
@@ -179,12 +192,17 @@ private:
                 continue;
             }
             ++round.ok;
+            round.acked[i] = true;
             if (!round.latest ||
                 round.latest->accepted() < reply.state.accepted()) {
                 round.latest = reply.state;
             }
         }
         co_return round;
+    }
+
+    bool _has_quorum(const Round& round) const {
+        return _quorum ? _quorum(round.acked) : round.ok > _members / 2;
     }
 
 public:
@@ -197,6 +215,9 @@ public:
     }
     Proposer(const Proposer&) = delete;
     Proposer& operator=(const Proposer&) = delete;
+
+    // Replaces the quorum of the next rounds; an empty one is the default.
+    void set_quorum(Quorum quorum) { _quorum = std::move(quorum); }
 
     // The ballot of the last decision of this proposer, which an acceptor
     // that missed it can still accept the decided value under.
@@ -241,7 +262,7 @@ public:
                 Round prepared = co_await _round([&](size_t index) {
                     return transport.prepare(index, ballot);
                 });
-                if (prepared.ok <= _members / 2) {
+                if (!_has_quorum(prepared)) {
                     if (prepared.refused) {
                         continue;
                     }
@@ -268,7 +289,7 @@ public:
             Round accepted = co_await _round([&](size_t index) {
                 return transport.accept(index, ballot, value, next);
             });
-            if (accepted.ok > _members / 2) {
+            if (_has_quorum(accepted)) {
                 _value = value;
                 _decided = ballot;
                 if (!accepted.refused) {
