@@ -2206,7 +2206,9 @@ std::vector<bool> Chunk::_in_sync_members() const {
 
 // The membership `request` names, as the copy `member` records it: the copy
 // keeps its own `member` bits when it already holds those sets, and a value
-// that makes every member a voter of a settled membership makes this one.
+// that makes every member a voter of a settled membership makes this one. A
+// replacement that holds nothing is no voter until the membership says so:
+// its bit is not told by the other copies.
 void Chunk::_own_membership(RawstorObjectConfig& request, size_t index) const {
     if (rawstor_object_uuid_nil(request.revision)) {
         return;

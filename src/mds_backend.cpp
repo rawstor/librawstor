@@ -276,6 +276,73 @@ RawstorObjectSpec object_spec(const WireLayout& layout) {
 // chunk groups itself, by each URI's own offset path segment, so nothing
 // here needs to mark where one chunk's own group ends and the next
 // begins.
+/*
+ * The membership the register of each chunk in [first, end) of `layout` is
+ * created with (docs/migration.md, "Membership and local slot records"): the
+ * reference to its published record and the summary of its voter set, which
+ * that record names by its own revision, with each member's own bit. A new
+ * chunk's record is settled; any other is EPROTO.
+ */
+std::vector<std::vector<RawstorObjectConfig>>
+chunk_memberships(const WireLayout& layout, uint64_t first, uint64_t end) {
+    std::vector<std::vector<RawstorObjectConfig>> ret;
+    for (uint64_t i = first; i < end; ++i) {
+        const WireMembership& m = layout.memberships[i];
+        const std::vector<WireSlot>& slots = layout.chunks[i];
+        if (rawstd_uuid_is_nil(&m.revision) ||
+            m.phase != RAWSTOR_OBJECT_PHASE_SETTLED) {
+            RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+        }
+        RawstorObjectVoterSet voters{};
+        memcpy(voters.revision, m.revision.bytes, sizeof(voters.revision));
+        for (const WireSlot& slot : slots) {
+            if (!slot.voter) {
+                continue;
+            }
+            uint8_t& count = slot.member_role == RAWSTOR_MEMBER_WITNESS
+                                 ? voters.witnesses
+                                 : voters.data;
+            if (count == UINT8_MAX) {
+                RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+            }
+            ++count;
+        }
+        std::vector<RawstorObjectConfig> members(slots.size());
+        for (size_t j = 0; j < slots.size(); ++j) {
+            RawstorObjectConfig& c = members[j];
+            memcpy(c.revision, m.revision.bytes, sizeof(c.revision));
+            c.phase = m.phase;
+            memcpy(c.plan_id, m.plan_id.bytes, sizeof(c.plan_id));
+            c.source = voters;
+            c.source.member = slots[j].voter ? 1 : 0;
+            if (!rawstor_object_membership_valid(&c)) {
+                RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+            }
+        }
+        ret.push_back(std::move(members));
+    }
+    return ret;
+}
+
+/*
+ * The generation the registers of the chunks a resize adds start with: the
+ * same for every retry of that resize, so a repeated first value is the same
+ * value. A resize without an idempotency key is not retried; its generation
+ * is fresh.
+ */
+uint64_t resize_generation(const RawstdUUID& idempotency_key) {
+    RawstdUUID source = idempotency_key;
+    uint64_t generation = 0;
+    while (generation == 0) {
+        if (rawstd_uuid_is_nil(&source) && rawstd_uuid7_init(&source) != 0) {
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        }
+        memcpy(&generation, source.bytes + 8, sizeof(generation));
+        source = RawstdUUID{};
+    }
+    return generation;
+}
+
 std::vector<rawstd::URI>
 build_target_uris(const WireLayout& layout, const RawstdUUID& version_id) {
     std::vector<rawstd::URI> uris;
@@ -679,7 +746,10 @@ rawstd::Task<void> Backend::create(
         // to create before a later one's own failure -- only the object
         // layout registration itself is left for this call to roll back.
         co_await Target(build_target_uris(layout, RawstdUUID{}))
-            .create(_queue, object_spec(layout), owner);
+            .create(
+                _queue, object_spec(layout), owner,
+                chunk_memberships(layout, 0, layout.chunks.size())
+            );
     } catch (...) {
         error = std::current_exception();
     }
@@ -796,7 +866,8 @@ rawstd::Task<void> Backend::resize(
     RawstdUUID owner = resized.owner;
 
     // The chunks this resize added. A grow that ran meanwhile added the ones
-    // after them, and it materializes and repairs those itself.
+    // after them, and it materializes, repairs and initializes those
+    // itself.
     const uint64_t added_end =
         std::min<uint64_t>(after.chunks.size(), new_size / before.chunk_size);
 
@@ -835,6 +906,23 @@ rawstd::Task<void> Backend::resize(
                 std::rethrow_exception(error);
             }
         }
+    }
+
+    // The new chunks' registers start at their membership records. A retry
+    // of this resize writes the same first value (the generation comes from
+    // its idempotency key), and a register a writer has meanwhile started is
+    // left to it. Only this resize's chunks are initialized, so no chunk has
+    // two initializers with different generations.
+    if (resized.old_nchunks < added_end) {
+        std::vector<rawstd::URI> uris;
+        for (uint64_t i = resized.old_nchunks; i < added_end; ++i) {
+            std::vector<rawstd::URI> chunk = chunk_targets(after, i);
+            uris.insert(uris.end(), chunk.begin(), chunk.end());
+        }
+        co_await Target(uris).initialize(
+            _queue, chunk_memberships(after, resized.old_nchunks, added_end),
+            resize_generation(idempotency_key)
+        );
     }
 
     // A transfer meanwhile writes the members of the chunks it finds in the
