@@ -8,7 +8,7 @@ numbers its stages separately.
 
 | Feature | Stage | Status | Where |
 |---|---|---|---|
-| Per-copy metadata (`state`, `epoch`, `sync_id`, history) on `file://` | 1 | ✅ | `src/file_backend.cpp` |
+| Per-copy metadata (`state`, `epoch`, `sync_history`) on `file://` | 1 | ✅ | `src/file_backend.cpp` |
 | Per-copy metadata on `lvm://` / `zfs://` (LVM tags, ZFS user properties) | 1 | ✅ | `src/lvm_backend.cpp`, `src/zfs_backend.cpp` |
 | `META`, `LEAVE`, `FLUSH` opcodes | 1 | ✅ | `include/rawstor/protocol.h`, `ost/src/client.cpp` |
 | Metadata transitions fsynced before the ack | 1 | ✅ | `src/chunk.cpp` |
@@ -68,14 +68,13 @@ Each backend stores, next to the chunk's data, a metadata record (an extension o
 | `size` | uint64 | Logical chunk size (as today) |
 | `state` | enum | `CLEAN` \| `DIRTY` \| `LOST`: the copy's own, kept by the copy (*DIRTY, CLEAN and LOST*) |
 | `epoch` | uint64 | Monotonic counter; bumped on every change of mirror-set health/membership |
-| `sync_id` | uint64 | Random id of the current sync set; regenerated only when the set's membership changes (see *When `sync_id` changes*) |
-| `sync_id_history[4]` | uint64[] | Previous `sync_id`s (ancestry), DRBD-generation-UUID style |
+| `sync_history[5]` | uint64[] | Sync ids, newest first, DRBD-generation-UUID style: entry 0 is the `sync_id` of the current sync set, a random id regenerated only when the set's membership changes (see *When `sync_id` changes*); the others are its ancestors |
 | `role` | RawstorObjectMemberRole | This copy's role at its recorded epoch, in-sync \| syncing \| healing \| excluded \| unknown |
 | `resync_owner` | uint64 | Writer and run owning the resync or heal, zero when idle |
 | `promised`, `accepted` | ballot | Durable promises and accepted configuration ballot |
 
 `STALE` is not stored — it is derived by comparing copies. The epoch,
-`sync_id`, its history and `resync_owner` are the shared
+`sync_history` and `resync_owner` are the shared
 configuration fields recorded by the copy. `role` is local to that
 copy. Metadata and register requests contain `config.role`.
 The client's internal `MirrorConfig`, defined in `src/chunk.cpp`,
@@ -381,7 +380,7 @@ Key invariant: **every acknowledged write exists on a set of copies that interse
 - **Runtime (chunk already open):** continue while more than N/2 members remain IN_SYNC; at or below N/2, writes freeze with EIO. Two data copies without a witness therefore require both copies throughout the writable session.
 - **What counts toward a quorum.** Opening counts reachable, existing members, including nonempty stale ones: every acknowledged write set was a majority, so any reachable majority intersects it. The history comparison identifies the newest generation and requires an authoritative data source. Unreachable members and blank records do not count. Runtime writes count only IN_SYNC members with the recorded configuration; stale or syncing members cannot vote until their rejoin completes.
 - **`sync_id_history` stays as defense in depth**: it catches consequences of a wrong manual force-open, an OST restored from backup, or bugs.
-- **Limit of the epoch rule.** When the histories do not join up (a member fell behind more than `RAWSTOR_OBJECT_SYNC_ID_HISTORY` sync sets), the comparison trusts the epoch: a majority sharing one `sync_id` at a strictly higher epoch than every other copy wins. Epochs of one lineage are ordered, but nothing on disk ties two lineages together, so restoring several members from backups can make a majority of an older timeline outrank a newer fork, which is then resynced over. Restoring members from backups is an operator action outside the automatic paths; restore at most a minority of the members, or all of them from the same point.
+- **Limit of the epoch rule.** When the histories do not join up (a member fell behind more than `RAWSTOR_OBJECT_SYNC_HISTORY - 1` sync sets), the comparison trusts the epoch: a majority sharing one `sync_id` at a strictly higher epoch than every other copy wins. Epochs of one lineage are ordered, but nothing on disk ties two lineages together, so restoring several members from backups can make a majority of an older timeline outrank a newer fork, which is then resynced over. Restoring members from backups is an operator action outside the automatic paths; restore at most a minority of the members, or all of them from the same point.
 - **Witness members.** An explicitly declared metadata-only member can
   participate in the same synchronous membership barriers and quorum,
   only for an even number of data copies. With N data copies and one witness,

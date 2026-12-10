@@ -760,17 +760,17 @@ TEST(FileLifecycleTest, meta_accepted_config) {
     EXPECT_EQ(meta.state, RAWSTOR_OBJECT_SYNC_STATE_CLEAN);
     // A one-member target has a register like any other.
     EXPECT_EQ(meta.config.epoch, 1u);
-    EXPECT_NE(meta.config.sync_id, 0u);
+    EXPECT_NE(meta.config.sync_history[0], 0u);
 
     EXPECT_EQ(meta.config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
-    for (size_t i = 0; i < RAWSTOR_OBJECT_SYNC_ID_HISTORY; ++i) {
-        EXPECT_EQ(meta.config.sync_id_history[i], 0u);
+    for (size_t i = 1; i < RAWSTOR_OBJECT_SYNC_HISTORY; ++i) {
+        EXPECT_EQ(meta.config.sync_history[i], 0u);
     }
 
     RawstorObjectConfig next{};
     next.epoch = 3;
-    next.sync_id = 0x1122334455667788ull;
-    next.sync_id_history[0] = 0xaabbccddeeff0011ull;
+    next.sync_history[0] = 0x1122334455667788ull;
+    next.sync_history[1] = 0xaabbccddeeff0011ull;
     res = target_set_config(*queue, target, next);
     EXPECT_EQ(res, 0);
 
@@ -780,9 +780,9 @@ TEST(FileLifecycleTest, meta_accepted_config) {
     // The copy keeps its own state: accepting a configuration leaves it.
     EXPECT_EQ(meta.state, RAWSTOR_OBJECT_SYNC_STATE_CLEAN);
     EXPECT_EQ(meta.config.epoch, 3u);
-    EXPECT_EQ(meta.config.sync_id, 0x1122334455667788ull);
-    EXPECT_EQ(meta.config.sync_id_history[0], 0xaabbccddeeff0011ull);
-    EXPECT_EQ(meta.config.sync_id_history[1], 0u);
+    EXPECT_EQ(meta.config.sync_history[0], 0x1122334455667788ull);
+    EXPECT_EQ(meta.config.sync_history[1], 0xaabbccddeeff0011ull);
+    EXPECT_EQ(meta.config.sync_history[2], 0u);
 
     res = target_remove(*queue, target);
     EXPECT_EQ(res, 0);
@@ -807,8 +807,8 @@ TEST(OstLifecycleTest, create_spec_remove) {
         .config =
             {
                 .epoch = 7,
-                .sync_id = 0x1122334455667788ull,
-                .sync_id_history = {0xaabbccddeeff0011ull, 0, 0, 0},
+                .sync_history =
+                    {0x1122334455667788ull, 0xaabbccddeeff0011ull, 0, 0, 0},
                 .resync_owner = 0,
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
                 .phase = RAWSTOR_OBJECT_PHASE_SETTLED,
@@ -883,15 +883,15 @@ TEST(OstLifecycleTest, create_spec_remove) {
         EXPECT_EQ(meta.spec.size, 1ull << 20);
         EXPECT_EQ(meta.spec.chunk_size, 1ull << 20);
         EXPECT_EQ(meta.config.epoch, 7u);
-        EXPECT_EQ(meta.config.sync_id, 0x1122334455667788ull);
-        EXPECT_EQ(meta.config.sync_id_history[0], 0xaabbccddeeff0011ull);
+        EXPECT_EQ(meta.config.sync_history[0], 0x1122334455667788ull);
+        EXPECT_EQ(meta.config.sync_history[1], 0xaabbccddeeff0011ull);
         EXPECT_EQ(meta.state, RAWSTOR_OBJECT_SYNC_STATE_DIRTY);
     }
 
     {
         RawstorObjectConfig sync_state{};
         sync_state.epoch = 8;
-        sync_state.sync_id = 0x99ull;
+        sync_state.sync_history[0] = 0x99ull;
         ssize_t res = target_set_config(*queue, target, sync_state);
         EXPECT_EQ(res, 0);
     }
@@ -925,8 +925,7 @@ TEST(OstLifecycleTest, meta_of_bound_version_carries_version_id) {
         .config =
             {
                 .epoch = 7,
-                .sync_id = 0x11ull,
-                .sync_id_history = {},
+                .sync_history = {0x11ull},
                 .resync_owner = 0,
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
                 .phase = RAWSTOR_OBJECT_PHASE_SETTLED,
@@ -1074,8 +1073,7 @@ TEST(OstLifecycleTest, create_at_default_spec_remove) {
         .config =
             {
                 .epoch = 0,
-                .sync_id = 0,
-                .sync_id_history = {},
+                .sync_history = {0},
                 .resync_owner = 0,
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
                 .phase = RAWSTOR_OBJECT_PHASE_SETTLED,
@@ -1163,8 +1161,7 @@ TEST(OstLifecycleTest, create_at_spec_remove) {
         .config =
             {
                 .epoch = 0,
-                .sync_id = 0,
-                .sync_id_history = {},
+                .sync_history = {0},
                 .resync_owner = 0,
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
                 .phase = RAWSTOR_OBJECT_PHASE_SETTLED,

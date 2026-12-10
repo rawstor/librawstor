@@ -521,12 +521,11 @@ struct RawstorFrameVoterSet {
  * and the membership the value refers to (docs/migration.md, "Membership and
  * local slot records"): a fixed-size reference and summary, never the
  * addresses of other copies.
- * sync_id_history length must match RAWSTOR_OBJECT_SYNC_ID_HISTORY.
+ * sync_history length must match RAWSTOR_OBJECT_SYNC_HISTORY.
  */
 struct RawstorFrameConfig {
     uint64_t epoch;
-    uint64_t sync_id;
-    uint64_t sync_id_history[4];
+    uint64_t sync_history[5];
     uint64_t resync_owner;
     uint8_t role;
     uint8_t phase; /* enum RawstorObjectMembershipPhase */
@@ -887,10 +886,7 @@ static inline int rawstor_frame_config_encode(
 ) {
     memset(out, 0, sizeof(*out));
     out->epoch = in->epoch;
-    out->sync_id = in->sync_id;
-    memcpy(
-        out->sync_id_history, in->sync_id_history, sizeof(out->sync_id_history)
-    );
+    memcpy(out->sync_history, in->sync_history, sizeof(out->sync_history));
     out->resync_owner = in->resync_owner;
     if ((unsigned int)in->role > RAWSTOR_OBJECT_MEMBER_HEALING ||
         !rawstor_object_membership_valid(in)) {
@@ -911,10 +907,7 @@ static inline int rawstor_frame_config_decode(
 ) {
     memset(out, 0, sizeof(*out));
     out->epoch = in->epoch;
-    out->sync_id = in->sync_id;
-    memcpy(
-        out->sync_id_history, in->sync_id_history, sizeof(out->sync_id_history)
-    );
+    memcpy(out->sync_history, in->sync_history, sizeof(out->sync_history));
     out->resync_owner = in->resync_owner;
     if ((unsigned int)in->role > RAWSTOR_OBJECT_MEMBER_HEALING ||
         in->phase > RAWSTOR_OBJECT_PHASE_JOINT) {

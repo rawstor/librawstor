@@ -94,7 +94,7 @@ TEST(RegisterTest, file_member_promises_and_accepts) {
 
     RawstorObjectConfig config{};
     config.epoch = 9;
-    config.sync_id = 0x99;
+    config.sync_history[0] = 0x99;
     config.resync_owner = 1;
     config.role = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
     accepted =
@@ -107,7 +107,7 @@ TEST(RegisterTest, file_member_promises_and_accepts) {
         run(*queue, run(*queue, target.chunks(*queue)).front().meta(*queue))
             .front();
     EXPECT_EQ(meta.config.epoch, 9u);
-    EXPECT_EQ(meta.config.sync_id, 0x99u);
+    EXPECT_EQ(meta.config.sync_history[0], 0x99u);
     EXPECT_EQ(meta.config.resync_owner, 1u);
     EXPECT_EQ(meta.accepted.counter, 4u);
     EXPECT_EQ(meta.promised.counter, 5u);
@@ -185,11 +185,11 @@ TEST(RegisterTest, file_member_takes_a_new_membership_with_a_higher_epoch) {
 
     RawstorObjectConfig health = managed;
     ++health.epoch;
-    health.sync_id_history[0] = health.sync_id;
-    health.sync_id = 0x42;
+    health.sync_history[1] = health.sync_history[0];
+    health.sync_history[0] = 0x42;
     EXPECT_TRUE(accept(health));
     recorded = record().config;
-    EXPECT_EQ(recorded.sync_id, 0x42u);
+    EXPECT_EQ(recorded.sync_history[0], 0x42u);
     EXPECT_TRUE(rawstor_object_same_membership(&recorded, &managed, 1));
 
     RawstorObjectConfig malformed = health;
@@ -304,8 +304,8 @@ TEST(RegisterTest, ost_member_request_and_reply) {
 
     RawstorObjectConfig config{};
     config.epoch = 3;
-    config.sync_id = 0x33;
-    config.sync_id_history[0] = 0x22;
+    config.sync_history[0] = 0x33;
+    config.sync_history[1] = 0x22;
     config.resync_owner = 0x77;
     config.role = RAWSTOR_OBJECT_MEMBER_SYNCING;
     rawstor::tests::set_uuid(config.revision, 12);
@@ -326,7 +326,7 @@ TEST(RegisterTest, ost_member_request_and_reply) {
     EXPECT_EQ(seen.payload.ballot.counter, 5u);
     EXPECT_EQ(seen.payload.next.counter, 6u);
     EXPECT_EQ(seen.payload.config.epoch, 3u);
-    EXPECT_EQ(seen.payload.config.sync_id_history[0], 0x22u);
+    EXPECT_EQ(seen.payload.config.sync_history[1], 0x22u);
     EXPECT_EQ(seen.payload.config.resync_owner, 0x77u);
     EXPECT_EQ(seen.payload.config.role, RAWSTOR_OBJECT_MEMBER_SYNCING);
     uint8_t revision[16];
@@ -432,7 +432,7 @@ TEST(RegisterTest, c_api_reports_acceptance_refusal_and_errors_in_result) {
     RawstorObjectBallot next{5, 1};
     RawstorObjectConfig config{};
     config.epoch = 9;
-    config.sync_id = 42;
+    config.sync_history[0] = 42;
     ASSERT_EQ(
         rawstor_target_sync_accept(
             queue.get(), uri.c_str(), 0, &ballot, &next, &config, &meta, cb,
@@ -442,7 +442,7 @@ TEST(RegisterTest, c_api_reports_acceptance_refusal_and_errors_in_result) {
     );
     EXPECT_EQ(wait(), 1);
     EXPECT_EQ(meta.config.epoch, 9u);
-    EXPECT_EQ(meta.config.sync_id, 42u);
+    EXPECT_EQ(meta.config.sync_history[0], 42u);
     EXPECT_EQ(meta.accepted.counter, 4u);
     ASSERT_EQ(
         rawstor_target_sync_accept(
@@ -453,7 +453,7 @@ TEST(RegisterTest, c_api_reports_acceptance_refusal_and_errors_in_result) {
     );
     EXPECT_EQ(wait(), 0);
     EXPECT_EQ(meta.promised.counter, 5u);
-    EXPECT_EQ(meta.config.sync_id, 42u);
+    EXPECT_EQ(meta.config.sync_history[0], 42u);
 
     std::string missing = dir.uri() + "/" + id_string(new_id());
     ASSERT_EQ(

@@ -857,7 +857,7 @@ TEST(ObjectMetaTest, meta_on_object_target_is_real) {
     EXPECT_EQ(meta.spec.size, spec.size);
     EXPECT_EQ(meta.state, RAWSTOR_OBJECT_SYNC_STATE_CLEAN);
     EXPECT_EQ(meta.config.epoch, 1u);
-    EXPECT_NE(meta.config.sync_id, 0u);
+    EXPECT_NE(meta.config.sync_history[0], 0u);
 
     EXPECT_EQ(target_remove(*queue, target), 0);
 }
@@ -902,7 +902,7 @@ TEST(ObjectMetaTest, set_member_sync_state_updates_only_requested_chunk) {
 
     RawstorObjectConfig sync_state{};
     sync_state.epoch = 5;
-    sync_state.sync_id = 0x1122334455667788ull;
+    sync_state.sync_history[0] = 0x1122334455667788ull;
     EXPECT_EQ(
         target_set_member_sync_state(
             *queue, target, spec.chunk_size, 0, sync_state
@@ -913,13 +913,13 @@ TEST(ObjectMetaTest, set_member_sync_state_updates_only_requested_chunk) {
     RawstorObjectMeta meta{};
     ASSERT_EQ(target_meta(*queue, target, spec.chunk_size, &meta, 1), 1);
     EXPECT_EQ(meta.config.epoch, 5u);
-    EXPECT_EQ(meta.config.sync_id, 0x1122334455667788ull);
+    EXPECT_EQ(meta.config.sync_history[0], 0x1122334455667788ull);
     EXPECT_EQ(meta.state, RAWSTOR_OBJECT_SYNC_STATE_CLEAN);
 
     RawstorObjectMeta first{};
     ASSERT_EQ(target_meta(*queue, target, 0, &first, 1), 1);
     EXPECT_EQ(first.config.epoch, 1u);
-    EXPECT_NE(first.config.sync_id, sync_state.sync_id);
+    EXPECT_NE(first.config.sync_history[0], sync_state.sync_history[0]);
     EXPECT_EQ(first.state, RAWSTOR_OBJECT_SYNC_STATE_CLEAN);
     EXPECT_EQ(
         target_set_member_sync_state(*queue, target, spec.size, 0, sync_state),

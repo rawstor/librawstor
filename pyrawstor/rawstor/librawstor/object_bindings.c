@@ -308,8 +308,7 @@ PyTypeObject* PyLocationInfoType = NULL;
 // LocationInfo below which are output-only.
 typedef struct {
     PyObject_HEAD unsigned long long epoch;
-    unsigned long long sync_id;
-    unsigned long long sync_id_history[RAWSTOR_OBJECT_SYNC_ID_HISTORY];
+    unsigned long long sync_history[RAWSTOR_OBJECT_SYNC_HISTORY];
     unsigned char role;
 } PyObjectConfig;
 
@@ -327,29 +326,28 @@ static PyObject* PyObjectConfig_new(
     PyObjectConfig* self = (PyObjectConfig*)alloc_func(type, 0);
     if (self != NULL) {
         self->epoch = 0;
-        self->sync_id = 0;
-        for (int i = 0; i < RAWSTOR_OBJECT_SYNC_ID_HISTORY; i++) {
-            self->sync_id_history[i] = 0;
+        for (int i = 0; i < RAWSTOR_OBJECT_SYNC_HISTORY; i++) {
+            self->sync_history[i] = 0;
         }
         self->role = RAWSTOR_OBJECT_MEMBER_UNKNOWN;
     }
     return (PyObject*)self;
 }
 
-// Shared by _init and the sync_id_history setter: `value` must be a
-// sequence of exactly RAWSTOR_OBJECT_SYNC_ID_HISTORY integers. Written via
+// Shared by _init and the sync_history setter: `value` must be a
+// sequence of exactly RAWSTOR_OBJECT_SYNC_HISTORY integers. Written via
 // PySequence_Size()/_GetItem() rather than PySequence_Fast()/
 // _Fast_GET_ITEM() -- this module builds against the Limited API, which
 // doesn't expose the _Fast family's macro-only accessors.
-static int parse_sync_id_history(PyObject* value, unsigned long long* out) {
+static int parse_sync_history(PyObject* value, unsigned long long* out) {
     Py_ssize_t n = PySequence_Size(value);
     if (n < 0) {
         return -1;
     }
-    if (n != RAWSTOR_OBJECT_SYNC_ID_HISTORY) {
+    if (n != RAWSTOR_OBJECT_SYNC_HISTORY) {
         PyErr_Format(
-            PyExc_ValueError, "sync_id_history must have exactly %d elements",
-            RAWSTOR_OBJECT_SYNC_ID_HISTORY
+            PyExc_ValueError, "sync_history must have exactly %d elements",
+            RAWSTOR_OBJECT_SYNC_HISTORY
         );
         return -1;
     }
@@ -385,15 +383,11 @@ static int parse_role(PyObject* value, unsigned char* out) {
 static int
 PyObjectConfig_init(PyObjectConfig* self, PyObject* args, PyObject* kwargs) {
     unsigned long long epoch = 0;
-    unsigned long long sync_id = 0;
-    PyObject* sync_id_history_obj = NULL;
+    PyObject* sync_history_obj = NULL;
     PyObject* role_obj = NULL;
-    static char* kwlist[] = {
-        "epoch", "sync_id", "sync_id_history", "role", NULL
-    };
+    static char* kwlist[] = {"epoch", "sync_history", "role", NULL};
     if (!PyArg_ParseTupleAndKeywords(
-            args, kwargs, "|KKOO", kwlist, &epoch, &sync_id,
-            &sync_id_history_obj, &role_obj
+            args, kwargs, "|KOO", kwlist, &epoch, &sync_history_obj, &role_obj
         )) {
         return -1;
     }
@@ -403,17 +397,16 @@ PyObjectConfig_init(PyObjectConfig* self, PyObject* args, PyObject* kwargs) {
         return -1;
     }
 
-    unsigned long long history[RAWSTOR_OBJECT_SYNC_ID_HISTORY] = {0};
-    if (sync_id_history_obj != NULL) {
-        if (parse_sync_id_history(sync_id_history_obj, history) < 0) {
+    unsigned long long history[RAWSTOR_OBJECT_SYNC_HISTORY] = {0};
+    if (sync_history_obj != NULL) {
+        if (parse_sync_history(sync_history_obj, history) < 0) {
             return -1;
         }
     }
 
     self->epoch = epoch;
-    self->sync_id = sync_id;
-    for (int i = 0; i < RAWSTOR_OBJECT_SYNC_ID_HISTORY; i++) {
-        self->sync_id_history[i] = history[i];
+    for (int i = 0; i < RAWSTOR_OBJECT_SYNC_HISTORY; i++) {
+        self->sync_history[i] = history[i];
     }
     self->role = role;
     return 0;
@@ -422,7 +415,7 @@ PyObjectConfig_init(PyObjectConfig* self, PyObject* args, PyObject* kwargs) {
 static PyObject* PyObjectConfig_repr(PyObjectConfig* self) {
     return PyUnicode_FromFormat(
         "ObjectConfig(epoch=%llu, sync_id=%llu, role=%d)", self->epoch,
-        self->sync_id, (int)self->role
+        self->sync_history[0], (int)self->role
     );
 }
 
@@ -446,35 +439,15 @@ static int PyObjectConfig_set_epoch(
     return 0;
 }
 
-static PyObject*
-PyObjectConfig_get_sync_id(PyObjectConfig* self, void* Py_UNUSED(closure)) {
-    return PyLong_FromUnsignedLongLong(self->sync_id);
-}
-
-static int PyObjectConfig_set_sync_id(
-    PyObjectConfig* self, PyObject* value, void* Py_UNUSED(closure)
-) {
-    if (value == NULL) {
-        PyErr_SetString(PyExc_TypeError, "Cannot delete sync_id attribute");
-        return -1;
-    }
-    unsigned long long v = PyLong_AsUnsignedLongLong(value);
-    if (PyErr_Occurred()) {
-        return -1;
-    }
-    self->sync_id = v;
-    return 0;
-}
-
-static PyObject* PyObjectConfig_get_sync_id_history(
+static PyObject* PyObjectConfig_get_sync_history(
     PyObjectConfig* self, void* Py_UNUSED(closure)
 ) {
-    PyObject* tuple = PyTuple_New(RAWSTOR_OBJECT_SYNC_ID_HISTORY);
+    PyObject* tuple = PyTuple_New(RAWSTOR_OBJECT_SYNC_HISTORY);
     if (tuple == NULL) {
         return NULL;
     }
-    for (int i = 0; i < RAWSTOR_OBJECT_SYNC_ID_HISTORY; i++) {
-        PyObject* v = PyLong_FromUnsignedLongLong(self->sync_id_history[i]);
+    for (int i = 0; i < RAWSTOR_OBJECT_SYNC_HISTORY; i++) {
+        PyObject* v = PyLong_FromUnsignedLongLong(self->sync_history[i]);
         if (v == NULL) {
             Py_DECREF(tuple);
             return NULL;
@@ -484,21 +457,21 @@ static PyObject* PyObjectConfig_get_sync_id_history(
     return tuple;
 }
 
-static int PyObjectConfig_set_sync_id_history(
+static int PyObjectConfig_set_sync_history(
     PyObjectConfig* self, PyObject* value, void* Py_UNUSED(closure)
 ) {
     if (value == NULL) {
         PyErr_SetString(
-            PyExc_TypeError, "Cannot delete sync_id_history attribute"
+            PyExc_TypeError, "Cannot delete sync_history attribute"
         );
         return -1;
     }
-    unsigned long long history[RAWSTOR_OBJECT_SYNC_ID_HISTORY];
-    if (parse_sync_id_history(value, history) < 0) {
+    unsigned long long history[RAWSTOR_OBJECT_SYNC_HISTORY];
+    if (parse_sync_history(value, history) < 0) {
         return -1;
     }
-    for (int i = 0; i < RAWSTOR_OBJECT_SYNC_ID_HISTORY; i++) {
-        self->sync_id_history[i] = history[i];
+    for (int i = 0; i < RAWSTOR_OBJECT_SYNC_HISTORY; i++) {
+        self->sync_history[i] = history[i];
     }
     return 0;
 }
@@ -521,10 +494,8 @@ static int PyObjectConfig_set_role(
 static PyGetSetDef PyObjectConfig_getset[] = {
     {"epoch", (getter)PyObjectConfig_get_epoch,
      (setter)PyObjectConfig_set_epoch, NULL, NULL},
-    {"sync_id", (getter)PyObjectConfig_get_sync_id,
-     (setter)PyObjectConfig_set_sync_id, NULL, NULL},
-    {"sync_id_history", (getter)PyObjectConfig_get_sync_id_history,
-     (setter)PyObjectConfig_set_sync_id_history, NULL, NULL},
+    {"sync_history", (getter)PyObjectConfig_get_sync_history,
+     (setter)PyObjectConfig_set_sync_history, NULL, NULL},
     {"role", (getter)PyObjectConfig_get_role, (setter)PyObjectConfig_set_role,
      NULL, NULL},
     {NULL, NULL, NULL, NULL, NULL}
@@ -566,8 +537,7 @@ typedef struct {
     int role;
     unsigned int writers;
     unsigned long long epoch;
-    unsigned long long sync_id;
-    unsigned long long sync_id_history[RAWSTOR_OBJECT_SYNC_ID_HISTORY];
+    unsigned long long sync_history[RAWSTOR_OBJECT_SYNC_HISTORY];
     /* The owner as a UUID string, empty for none. */
     char account[37];
 } PyObjectMeta;
@@ -586,7 +556,7 @@ static PyObject* PyObjectMeta_repr(PyObjectMeta* self) {
         "epoch=%llu, sync_id=%llu)",
         self->size, self->width, self->chunk_size, self->stripe_width,
         self->failure_domain, self->member_role, self->state, self->role,
-        self->writers, self->epoch, self->sync_id
+        self->writers, self->epoch, self->sync_history[0]
     );
 }
 
@@ -649,18 +619,13 @@ PyObjectMeta_get_epoch(PyObjectMeta* self, void* Py_UNUSED(closure)) {
 }
 
 static PyObject*
-PyObjectMeta_get_sync_id(PyObjectMeta* self, void* Py_UNUSED(closure)) {
-    return PyLong_FromUnsignedLongLong(self->sync_id);
-}
-
-static PyObject*
-PyObjectMeta_get_sync_id_history(PyObjectMeta* self, void* Py_UNUSED(closure)) {
-    PyObject* tuple = PyTuple_New(RAWSTOR_OBJECT_SYNC_ID_HISTORY);
+PyObjectMeta_get_sync_history(PyObjectMeta* self, void* Py_UNUSED(closure)) {
+    PyObject* tuple = PyTuple_New(RAWSTOR_OBJECT_SYNC_HISTORY);
     if (tuple == NULL) {
         return NULL;
     }
-    for (int i = 0; i < RAWSTOR_OBJECT_SYNC_ID_HISTORY; i++) {
-        PyObject* v = PyLong_FromUnsignedLongLong(self->sync_id_history[i]);
+    for (int i = 0; i < RAWSTOR_OBJECT_SYNC_HISTORY; i++) {
+        PyObject* v = PyLong_FromUnsignedLongLong(self->sync_history[i]);
         if (v == NULL) {
             Py_DECREF(tuple);
             return NULL;
@@ -685,9 +650,7 @@ static PyGetSetDef PyObjectMeta_getset[] = {
     {"role", (getter)PyObjectMeta_get_role, NULL, NULL, NULL},
     {"writers", (getter)PyObjectMeta_get_writers, NULL, NULL, NULL},
     {"epoch", (getter)PyObjectMeta_get_epoch, NULL, NULL, NULL},
-    {"sync_id", (getter)PyObjectMeta_get_sync_id, NULL, NULL, NULL},
-    {"sync_id_history", (getter)PyObjectMeta_get_sync_id_history, NULL, NULL,
-     NULL},
+    {"sync_history", (getter)PyObjectMeta_get_sync_history, NULL, NULL, NULL},
     {NULL, NULL, NULL, NULL, NULL}
 };
 
@@ -1128,9 +1091,8 @@ static PyObject* build_mirror_meta(const struct RawstorObjectMeta* meta) {
     py_meta->role = meta->config.role;
     py_meta->writers = meta->writers;
     py_meta->epoch = meta->config.epoch;
-    py_meta->sync_id = meta->config.sync_id;
-    for (int i = 0; i < RAWSTOR_OBJECT_SYNC_ID_HISTORY; i++) {
-        py_meta->sync_id_history[i] = meta->config.sync_id_history[i];
+    for (int i = 0; i < RAWSTOR_OBJECT_SYNC_HISTORY; i++) {
+        py_meta->sync_history[i] = meta->config.sync_history[i];
     }
     return (PyObject*)py_meta;
 }
@@ -1232,9 +1194,8 @@ py_rawstor_object_sync_accept(PyObject* Py_UNUSED(self), PyObject* args) {
     struct RawstorObjectConfig config;
     memset(&config, 0, sizeof(config));
     config.epoch = py_config->epoch;
-    config.sync_id = py_config->sync_id;
-    for (int i = 0; i < RAWSTOR_OBJECT_SYNC_ID_HISTORY; i++) {
-        config.sync_id_history[i] = py_config->sync_id_history[i];
+    for (int i = 0; i < RAWSTOR_OBJECT_SYNC_HISTORY; i++) {
+        config.sync_history[i] = py_config->sync_history[i];
     }
     config.role = (enum RawstorObjectMemberRole)py_config->role;
 

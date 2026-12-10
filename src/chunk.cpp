@@ -197,12 +197,11 @@ bool same_spec(
 bool member_has_config(
     const RawstorObjectMeta& member, const RawstorObjectConfig& config
 ) noexcept {
-    return member.config.sync_id == config.sync_id &&
-           member.config.epoch == config.epoch &&
+    return member.config.epoch == config.epoch &&
            member.config.resync_owner == config.resync_owner &&
            memcmp(
-               member.config.sync_id_history, config.sync_id_history,
-               sizeof(config.sync_id_history)
+               member.config.sync_history, config.sync_history,
+               sizeof(config.sync_history)
            ) == 0 &&
            rawstor_object_same_membership(&member.config, &config, 0);
 }
@@ -259,11 +258,10 @@ bool member_matches_config(
 bool member_behind_in_sync(
     const RawstorObjectMeta& member, const RawstorObjectConfig& config
 ) noexcept {
-    return config.sync_id != 0 && member.config.sync_id == config.sync_id &&
-           member.config.epoch < config.epoch &&
+    return config.sync_history[0] != 0 && member.config.epoch < config.epoch &&
            memcmp(
-               member.config.sync_id_history, config.sync_id_history,
-               sizeof(config.sync_id_history)
+               member.config.sync_history, config.sync_history,
+               sizeof(config.sync_history)
            ) == 0 &&
            member.config.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC;
 }
@@ -371,13 +369,24 @@ uint64_t random_sync_id() {
     return dist(rng);
 }
 
+// Whether `sync_id` is an ancestor of the config's current sync set.
 bool in_history(const RawstorObjectConfig& config, uint64_t sync_id) {
-    for (size_t i = 0; i < RAWSTOR_OBJECT_SYNC_ID_HISTORY; ++i) {
-        if (config.sync_id_history[i] == sync_id) {
+    for (size_t i = 1; i < RAWSTOR_OBJECT_SYNC_HISTORY; ++i) {
+        if (config.sync_history[i] == sync_id) {
             return true;
         }
     }
     return false;
+}
+
+// Starts a new sync set: its fresh id becomes entry 0 and the former ones age
+// by one place, the oldest falling off.
+void begin_sync_set(RawstorObjectConfig& config) {
+    memmove(
+        &config.sync_history[1], &config.sync_history[0],
+        (RAWSTOR_OBJECT_SYNC_HISTORY - 1) * sizeof(uint64_t)
+    );
+    config.sync_history[0] = random_sync_id();
 }
 
 // Online resync copy granularity (docs/mirroring.md).
@@ -868,7 +877,8 @@ public:
         }
     }
     bool needs_new_identity_locked() const noexcept {
-        if (_configuration.config.sync_id == 0 || _unrecorded_stale > 0) {
+        if (_configuration.config.sync_history[0] == 0 ||
+            _unrecorded_stale > 0) {
             return true;
         }
         for (size_t i = 0; i < _states.size(); ++i) {
@@ -898,25 +908,15 @@ public:
         MirrorConfig configuration{};
         _fill_roles(configuration);
         configuration.config.epoch = _configuration.config.epoch;
-        configuration.config.sync_id = _configuration.config.sync_id;
         memcpy(
-            configuration.config.sync_id_history,
-            _configuration.config.sync_id_history,
-            sizeof(configuration.config.sync_id_history)
+            configuration.config.sync_history,
+            _configuration.config.sync_history,
+            sizeof(configuration.config.sync_history)
         );
         copy_membership(configuration.config, _configuration.config);
         if (bump) {
             ++configuration.config.epoch;
-            configuration.config.sync_id = random_sync_id();
-            if (_configuration.config.sync_id != 0) {
-                configuration.config.sync_id_history[0] =
-                    _configuration.config.sync_id;
-                memcpy(
-                    &configuration.config.sync_id_history[1],
-                    _configuration.config.sync_id_history,
-                    (RAWSTOR_OBJECT_SYNC_ID_HISTORY - 1) * sizeof(uint64_t)
-                );
-            }
+            begin_sync_set(configuration.config);
         }
         if (joining && _resync &&
             _resync->member() < configuration.roles.size()) {
@@ -1923,11 +1923,22 @@ bool Chunk::_any_leaving() const noexcept {
 // members decides, and an excluded member keeps the record it has, which is
 // how a later open knows it for stale. A member whose request fails is
 // recorded in `failed` and is unreachable from then on.
+//
+// With `data_first`, the accept requests of one round go to the witness only
+// after every data member answered, and not at all when none accepted: a
+// witness never holds a configuration no data member holds, so a failure of
+// all the data members in the middle of a round leaves the witness behind
+// them, never ahead.
 struct Chunk::RegisterTransport {
     Chunk& chunk;
     std::vector<bool> accepting;
     std::vector<bool> failed;
     uint64_t observed_epoch = 0;
+    bool data_first = false;
+    // The data members' answers to the accept round of `round_ballot`.
+    rawstd::Barrier data_answered = rawstd::Barrier();
+    size_t data_accepted = 0;
+    rawstd::caspaxos::Ballot round_ballot{};
 
     rawstd::Task<rawstd::caspaxos::Reply<MirrorConfig>>
     prepare(size_t index, rawstd::caspaxos::Ballot ballot) {
@@ -2007,6 +2018,37 @@ struct Chunk::RegisterTransport {
         size_t index, rawstd::caspaxos::Ballot ballot,
         const MirrorConfig& value, rawstd::caspaxos::Ballot next
     ) {
+        if (!data_first) {
+            co_return co_await accept_member(index, ballot, value, next);
+        }
+        if (!(round_ballot == ballot)) {
+            round_ballot = ballot;
+            data_answered = rawstd::Barrier();
+            data_accepted = 0;
+        }
+        if (chunk._members[index].witness) {
+            co_await data_answered.at_least(
+                static_cast<unsigned int>(chunk._members.size() - 1)
+            );
+            if (data_accepted == 0) {
+                RAWSTD_THROW_SYSTEM_ERROR(ENOTCONN);
+            }
+            co_return co_await accept_member(index, ballot, value, next);
+        }
+        struct Answered {
+            rawstd::Barrier& barrier;
+            ~Answered() { barrier.advance(); }
+        } answered{data_answered};
+        auto reply = co_await accept_member(index, ballot, value, next);
+        data_accepted += reply.ok;
+        co_return reply;
+    }
+
+private:
+    rawstd::Task<rawstd::caspaxos::Reply<MirrorConfig>> accept_member(
+        size_t index, rawstd::caspaxos::Ballot ballot,
+        const MirrorConfig& value, rawstd::caspaxos::Ballot next
+    ) {
         Member& member = chunk._members[index];
         // A member the value excludes keeps its record, whoever else takes
         // part.
@@ -2043,7 +2085,6 @@ struct Chunk::RegisterTransport {
         co_return reply(ok, meta);
     }
 
-private:
     static rawstd::caspaxos::Reply<MirrorConfig>
     reply(bool ok, const RawstorObjectMeta& meta) {
         return {
@@ -2071,6 +2112,7 @@ rawstd::Task<void> Chunk::_decide(
     RegisterTransport transport{
         *this, accepting, std::vector<bool>(_members.size(), false)
     };
+    transport.data_first = true;
     // A configuration decided by another writer is taken over, not
     // overwritten with this process' view of the chunk.
     std::optional<MirrorConfig> foreign;
@@ -2258,11 +2300,11 @@ bool Chunk::_leads_by_majority(
     uint64_t others = 0;
     for (size_t i = 0; i < _members.size(); ++i) {
         if (state[i] != MemberState::IN_SYNC ||
-            _members[i].meta.config.sync_id == 0) {
+            _members[i].meta.config.sync_history[0] == 0) {
             continue;
         }
         const uint64_t epoch = _members[i].meta.config.epoch;
-        if (_members[i].meta.config.sync_id == sync_id) {
+        if (_members[i].meta.config.sync_history[0] == sync_id) {
             votes[i] = true;
             lowest = std::min(lowest, epoch);
         } else {
@@ -2309,7 +2351,7 @@ void Chunk::_reconcile_sync_set() {
 
     std::vector<uint64_t> ids;
     for (size_t i = 0; i < _members.size(); ++i) {
-        uint64_t sync_id = _members[i].meta.config.sync_id;
+        uint64_t sync_id = _members[i].meta.config.sync_history[0];
         if (state[i] != MemberState::IN_SYNC || sync_id == 0) {
             continue;
         }
@@ -2330,7 +2372,7 @@ void Chunk::_reconcile_sync_set() {
                 }
                 bool found = false;
                 for (const Member& m : _members) {
-                    if (m.meta.config.sync_id == x &&
+                    if (m.meta.config.sync_history[0] == x &&
                         in_history(m.meta.config, y)) {
                         found = true;
                         break;
@@ -2368,7 +2410,7 @@ void Chunk::_reconcile_sync_set() {
 
         for (size_t i = 0; i < _members.size(); ++i) {
             if (state[i] == MemberState::IN_SYNC &&
-                _members[i].meta.config.sync_id != newest) {
+                _members[i].meta.config.sync_history[0] != newest) {
                 rawstd_warning(
                     "Stale mirror member excluded from the set: %s\n",
                     _member_str(_members[i]).c_str()
@@ -2380,8 +2422,7 @@ void Chunk::_reconcile_sync_set() {
 
     uint64_t epoch = 0;
     uint64_t size = 0;
-    uint64_t sync_id = 0;
-    const uint64_t* sync_id_history = nullptr;
+    const uint64_t* sync_history = nullptr;
     for (size_t i = 0; i < _members.size(); ++i) {
         const Member& m = _members[i];
         if (state[i] != MemberState::IN_SYNC) {
@@ -2398,9 +2439,8 @@ void Chunk::_reconcile_sync_set() {
         if (size == 0 || m.meta.spec.size < size) {
             size = m.meta.spec.size;
         }
-        if (sync_id_history == nullptr) {
-            sync_id = m.meta.config.sync_id;
-            sync_id_history = m.meta.config.sync_id_history;
+        if (sync_history == nullptr) {
+            sync_history = m.meta.config.sync_history;
         }
     }
 
@@ -2423,9 +2463,14 @@ void Chunk::_reconcile_sync_set() {
         }
     }
     if (current) {
-        sync_id = current->sync_id;
-        sync_id_history = current->sync_id_history;
+        sync_history = current->sync_history;
     }
+    // No member in the set: the sync set stays blank.
+    const uint64_t blank_history[RAWSTOR_OBJECT_SYNC_HISTORY] = {};
+    if (sync_history == nullptr) {
+        sync_history = blank_history;
+    }
+    const uint64_t sync_id = sync_history[0];
     // A membership this writer cannot count quorums for is not served,
     // except to a forced read-only open, which needs no quorum.
     for (const Member& m : _members) {
@@ -2484,8 +2529,8 @@ void Chunk::_reconcile_sync_set() {
         const Member& member = _members[i];
         const RawstorObjectConfig& own = member.meta.config;
         if (!member.reachable || member.recreated ||
-            (newest != 0 && own.sync_id == 0) ||
-            (current && own.sync_id == current->sync_id &&
+            (newest != 0 && own.sync_history[0] == 0) ||
+            (current && own.sync_history[0] == current->sync_history[0] &&
              !member_has_config(member.meta, *current) &&
              !behind_in_sync(member.meta))) {
             continue;
@@ -2516,7 +2561,8 @@ void Chunk::_reconcile_sync_set() {
             continue;
         }
         bool syncing = m.meta.config.role == RAWSTOR_OBJECT_MEMBER_SYNCING;
-        if (!m.reachable || (m.meta.config.sync_id == sync_id && !syncing)) {
+        if (!m.reachable ||
+            (m.meta.config.sync_history[0] == sync_id && !syncing)) {
             ++unrecorded_stale;
         }
     }
@@ -2570,10 +2616,9 @@ void Chunk::_reconcile_sync_set() {
     std::lock_guard<std::mutex> guard(c.mutex());
     MirrorConfig configuration{};
     configuration.config.epoch = epoch;
-    configuration.config.sync_id = sync_id;
     memcpy(
-        configuration.config.sync_id_history, sync_id_history,
-        sizeof(configuration.config.sync_id_history)
+        configuration.config.sync_history, sync_history,
+        sizeof(configuration.config.sync_history)
     );
     configuration.config.resync_owner = current ? current->resync_owner : 0;
     if (current) {
@@ -2860,13 +2905,7 @@ rawstd::Task<void> Chunk::_record(bool bump, size_t joining, bool* joined) {
             }
         }
         ++configuration.config.epoch;
-        memmove(
-            &configuration.config.sync_id_history[1],
-            configuration.config.sync_id_history,
-            (RAWSTOR_OBJECT_SYNC_ID_HISTORY - 1) * sizeof(uint64_t)
-        );
-        configuration.config.sync_id_history[0] = configuration.config.sync_id;
-        configuration.config.sync_id = random_sync_id();
+        begin_sync_set(configuration.config);
         bump = true;
     }
 
