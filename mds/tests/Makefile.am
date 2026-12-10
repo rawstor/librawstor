@@ -4,6 +4,7 @@ noinst_PROGRAMS = test_all
 AM_CXXFLAGS = $(GENERIC_CXXFLAGS) \
               $(SQLITE3_CFLAGS) \
               $(ASAN_CFLAGS) \
+              $(COVERAGE_CFLAGS) \
               $(GTEST_CFLAGS) \
               -I$(top_srcdir)/librawtls/include \
               -I$(top_srcdir)/mds/include \
@@ -12,7 +13,7 @@ AM_CXXFLAGS = $(GENERIC_CXXFLAGS) \
               -I$(top_srcdir)/librawio/include \
               -I$(top_srcdir)/src
 
-AM_LDFLAGS = $(ASAN_LDFLAGS) \
+AM_LDFLAGS = $(ASAN_LDFLAGS) $(COVERAGE_LDFLAGS) \
              $(GTEST_LIBS)
 
 

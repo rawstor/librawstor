@@ -4,11 +4,12 @@ bin_PROGRAMS = rawstor-vhost
 
 AM_CXXFLAGS = $(GENERIC_CXXFLAGS) \
               $(ASAN_CFLAGS) \
+              $(COVERAGE_CFLAGS) \
               -I$(top_srcdir)/vhost/include \
               -I$(top_srcdir)/librawstd/include \
               -I$(top_srcdir)/include
 
-AM_LDFLAGS = $(ASAN_LDFLAGS)
+AM_LDFLAGS = $(ASAN_LDFLAGS) $(COVERAGE_LDFLAGS)
 
 
 libvhost_la_SOURCES = $(top_srcdir)/vhost/include/vhost/user_protocol.h \

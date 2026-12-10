@@ -6,6 +6,7 @@ noinst_LTLIBRARIES = libmdsstore.la libmds.la
 AM_CXXFLAGS = $(GENERIC_CXXFLAGS) \
               $(SQLITE3_CFLAGS) \
               $(ASAN_CFLAGS) \
+              $(COVERAGE_CFLAGS) \
               -I$(top_srcdir)/mds/include \
               -I$(top_srcdir)/librawstd/include \
               -I$(top_srcdir)/librawio/include \
@@ -14,7 +15,7 @@ AM_CXXFLAGS = $(GENERIC_CXXFLAGS) \
               -I$(top_srcdir)/include \
               -I$(top_srcdir)/src
 
-AM_LDFLAGS = $(ASAN_LDFLAGS)
+AM_LDFLAGS = $(ASAN_LDFLAGS) $(COVERAGE_LDFLAGS)
 
 
 libmdsstore_la_SOURCES = database.cpp \

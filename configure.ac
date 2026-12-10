@@ -82,6 +82,19 @@ AS_IF([test "x$enable_asan" = "xyes"], [
 ])
 
 
+AC_ARG_ENABLE([coverage], [AS_HELP_STRING([--enable-coverage],
+    [Build with gcov code coverage instrumentation])],
+    [enable_coverage=$enableval],
+    [enable_coverage="no"])
+AS_IF([test "x$enable_coverage" = "xyes"], [
+    AC_SUBST([COVERAGE_CFLAGS], ["--coverage -O0 -g"])
+    AC_SUBST([COVERAGE_LDFLAGS], ["--coverage"])
+], [
+    AC_SUBST([COVERAGE_CFLAGS], [""])
+    AC_SUBST([COVERAGE_LDFLAGS], [""])
+])
+
+
 AC_ARG_ENABLE([telemetry], [AS_HELP_STRING([--disable-telemetry],
     [do not collect and report I/O latency/queue-depth statistics])],
     [enable_telemetry=$enableval],

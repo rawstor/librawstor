@@ -3,17 +3,19 @@ noinst_LTLIBRARIES = librawio.la
 
 AM_CFLAGS = $(GENERIC_CFLAGS) \
             $(ASAN_CFLAGS) \
+            $(COVERAGE_CFLAGS) \
             -I$(top_srcdir)/librawio/include \
             -I$(top_srcdir)/librawstd/include \
             -I$(top_srcdir)/include
 
 AM_CXXFLAGS = $(GENERIC_CXXFLAGS) \
               $(ASAN_CFLAGS) \
+              $(COVERAGE_CFLAGS) \
               -I$(top_srcdir)/librawio/include \
               -I$(top_srcdir)/librawstd/include \
               -I$(top_srcdir)/include
 
-AM_LDFLAGS = $(ASAN_LDFLAGS)
+AM_LDFLAGS = $(ASAN_LDFLAGS) $(COVERAGE_LDFLAGS)
 
 
 librawio_la_SOURCES = $(top_srcdir)/librawio/include/rawio/awaitable.hpp \

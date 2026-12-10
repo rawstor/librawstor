@@ -4,6 +4,7 @@ lib_LTLIBRARIES = librawstor.la
 AM_CFLAGS = $(GENERIC_CFLAGS) \
             $(LIBXXHASH_CFLAGS) \
             $(ASAN_CFLAGS) \
+            $(COVERAGE_CFLAGS) \
             -I$(top_srcdir)/librawstd/include \
             -I$(top_srcdir)/librawio/include \
             -I$(top_srcdir)/librawthread/include \
@@ -13,6 +14,7 @@ AM_CXXFLAGS = $(GENERIC_CXXFLAGS) \
               $(LIBXXHASH_CFLAGS) \
               $(OPENSSL_CFLAGS) \
               $(ASAN_CFLAGS) \
+              $(COVERAGE_CFLAGS) \
               -I$(top_srcdir)/librawstd/include \
               -I$(top_srcdir)/librawio/include \
               -I$(top_srcdir)/librawthread/include \
@@ -20,7 +22,7 @@ AM_CXXFLAGS = $(GENERIC_CXXFLAGS) \
               -I$(top_srcdir)/include \
               -I$(top_srcdir)/src/3rdparty
 
-AM_LDFLAGS = $(ASAN_LDFLAGS)
+AM_LDFLAGS = $(ASAN_LDFLAGS) $(COVERAGE_LDFLAGS)
 
 
 librawstor_base_ladir = $(includedir)

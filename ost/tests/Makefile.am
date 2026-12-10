@@ -3,6 +3,7 @@ noinst_PROGRAMS = test_all
 
 AM_CXXFLAGS = $(GENERIC_CXXFLAGS) \
               $(ASAN_CFLAGS) \
+              $(COVERAGE_CFLAGS) \
               $(GTEST_CFLAGS) \
               -I$(top_srcdir)/librawstd/include \
               -I$(top_srcdir)/librawio/include \
@@ -12,7 +13,7 @@ AM_CXXFLAGS = $(GENERIC_CXXFLAGS) \
               -I$(top_srcdir)/ost/include \
               -I$(top_srcdir)/src
 
-AM_LDFLAGS = $(ASAN_LDFLAGS) \
+AM_LDFLAGS = $(ASAN_LDFLAGS) $(COVERAGE_LDFLAGS) \
              $(GTEST_LIBS)
 
 
