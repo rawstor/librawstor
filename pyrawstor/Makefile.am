@@ -29,7 +29,6 @@ SOURCES = \
     rawstor/target.py \
     config.py \
     MANIFEST.in \
-    pyproject.toml \
     setup.py
 
 if ENABLE_TESTS
@@ -46,7 +45,6 @@ $(builddir)/sources-stamp:
 	    cp -fR --no-preserve=mode \
 	        $(srcdir)/rawstor \
 	        $(srcdir)/MANIFEST.in \
-	        $(srcdir)/pyproject.toml \
 	        $(srcdir)/setup.py \
 	        .; \
 	    if [ "x$(ENABLE_TESTS)" = "xyes" ]; then \
@@ -110,7 +108,6 @@ clean-local:
 	        rawstor \
 	        tests \
 	        MANIFEST.in \
-	        pyproject.toml \
 	        setup.py ; \
 	fi
 	-find . -name __pycache__ -exec rm -r {} \;
