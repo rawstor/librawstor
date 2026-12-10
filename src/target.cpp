@@ -1351,9 +1351,10 @@ Target::Target(const std::vector<rawstd::URI>& uris) : Target(uris, nullptr) {
 
 Target::Target(
     const std::vector<rawstd::URI>& uris,
-    std::shared_ptr<const MembershipSource> source
+    std::shared_ptr<const MembershipSource> source, size_t source_base
 ) :
-    _source(std::move(source)) {
+    _source(std::move(source)),
+    _source_base(source_base) {
     validate_not_empty(uris);
 
     // The whole target's own identity (Target's own class doc comment,
@@ -1838,8 +1839,9 @@ Target::_offsets(rawio::Queue& queue) const {
 rawstd::Task<std::vector<Target>> Target::chunks(rawio::Queue& queue) const {
     if (!is_opaque(_uris)) {
         std::vector<Target> targets;
+        size_t index = 0;
         for (const auto& group : chunk_uris_by_offset(_uris)) {
-            targets.emplace_back(group);
+            targets.emplace_back(group, _source, _source_base + index++);
         }
         co_return targets;
     }
@@ -2171,7 +2173,7 @@ Target::open(rawio::Queue& queue, int flags) const {
     RawstdUUID last_version_id = extract_version_id(chunks.back().front());
     std::unique_ptr<Chunk> last = co_await Chunk::create(
         queue, chunk_locations.back(), last_id, last_offset, flags,
-        last_version_id, _source, chunks.size() - 1
+        last_version_id, _source, _source_base + chunks.size() - 1
     );
 
     uint64_t chunk_size = last->spec().chunk_size;

@@ -141,6 +141,8 @@ private:
     // Where the membership of the members above comes from: set for the
     // members an mds:// target was resolved to, null for any other.
     std::shared_ptr<const MembershipSource> _source;
+    // The index in the source of the first chunk this target names.
+    size_t _source_base = 0;
     rawstd::Task<std::vector<uint64_t>> _offsets(rawio::Queue& queue) const;
     // Every chunk addressed by its members' own URIs: an mds:// chunk is
     // resolved through the placement layout to its backends' URIs.
@@ -184,7 +186,7 @@ public:
     // every Chunk).
     Target(
         const std::vector<rawstd::URI>& uris,
-        std::shared_ptr<const MembershipSource> source
+        std::shared_ptr<const MembershipSource> source, size_t source_base = 0
     );
 
     // Every URI this target's own string names, in order.

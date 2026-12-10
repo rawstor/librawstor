@@ -2813,6 +2813,17 @@ rawstd::Task<void> Chunk::_with_dirty() {
         co_await _meta_gate.settle();
     }
 
+    if (_control->unresolved()) {
+        // Reads the register again before the pause rejects the write: a
+        // membership that can be followed now ends it.
+        co_await _lock();
+        try {
+            co_await _adopt();
+        } catch (const std::system_error&) {
+        }
+        _unlock();
+    }
+
     if (_control->frozen()) {
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
@@ -3367,16 +3378,6 @@ rawstd::Task<size_t> Chunk::_fan_out_write(
     std::function<rawstd::Task<size_t>(Slot&)> issue
 ) {
     for (size_t attempt = 0; attempt < 16; ++attempt) {
-        if (_control->unresolved()) {
-            // Reads the register again: a membership that can be
-            // followed now ends the pause.
-            co_await _lock();
-            try {
-                co_await _adopt();
-            } catch (const std::system_error&) {
-            }
-            _unlock();
-        }
         bool stale = false;
         size_t result =
             co_await _fan_out_write_once(offset, size, issue, stale);
