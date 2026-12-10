@@ -31,11 +31,18 @@ struct WireSlot {
     bool prev_voter = false;
 };
 
-/* A chunk's membership record, as RESOLVE names it (a nil revision: none). */
+/* A chunk's membership record, as RESOLVE_OBJECT names it (a nil revision:
+ * none). */
 struct WireMembership {
     RawstdUUID revision{};
     RawstorObjectMembershipPhase phase = RAWSTOR_OBJECT_PHASE_SETTLED;
     RawstdUUID plan_id{};
+};
+
+/* One chunk's membership record with its slots, by exact revision. */
+struct WireChunkMembership {
+    WireMembership membership;
+    std::vector<WireSlot> slots;
 };
 
 struct WireLayout {
@@ -88,7 +95,7 @@ private:
     );
 
     rawstd::Task<WireLayout>
-    _resolve(const RawstdUUID& id, const RawstdUUID& version_id);
+    _resolve_object(const RawstdUUID& id, const RawstdUUID& version_id);
 
     rawstd::Task<WireResized> _obj_resize(
         const RawstdUUID& idempotency_key, const RawstdUUID& id,
@@ -155,6 +162,16 @@ public:
         RawstdUUID& token, std::optional<RawstdUUID> account = std::nullopt,
         RawstdUUID version_id = {}, std::string held_by = {}
     ) override;
+
+    // The membership record of the live chunk at `offset` of `id` by its exact
+    // `revision` (docs/migration.md, "Resolving slots during a change"): its
+    // ordered slots with their roles, addresses and current and previous
+    // voters, and its phase. ESTALE for a revision the chunk does not have
+    // (retired or never published), ENOENT for an unknown object or chunk,
+    // EPROTO for an answer that is another record.
+    rawstd::Task<WireChunkMembership> resolve_membership(
+        const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision
+    );
 
     // Makes `owner` the owner of the whole object: the MDS first, then every
     // member's own record, one at a time, and again until the MDS still has the

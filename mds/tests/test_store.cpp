@@ -34,6 +34,7 @@ namespace {
 
 using rawstor::mdsserver::ChunkMembership;
 using rawstor::mdsserver::Level;
+using rawstor::mdsserver::MembershipRecord;
 using rawstor::mdsserver::MembershipSlot;
 using rawstor::mdsserver::ObjectDescriptor;
 using rawstor::mdsserver::ObjectLayout;
@@ -1930,10 +1931,12 @@ TEST_F(
             EXPECT_EQ(e.code().value(), expected);
         }
     };
-    error(EACCES, [&] { store.authorize(&peer, RAWSTOR_CMD_RESOLVE, object); });
+    error(EACCES, [&] {
+        store.authorize(&peer, RAWSTOR_CMD_RESOLVE_OBJECT, object);
+    });
     peer.permissions({RAWSTOR_ROLE_READER, {}});
     EXPECT_EQ(
-        store.authorize(&peer, RAWSTOR_CMD_RESOLVE, object).permissions,
+        store.authorize(&peer, RAWSTOR_CMD_RESOLVE_OBJECT, object).permissions,
         RAWSTOR_PERM_READ
     );
     error(EACCES, [&] {
@@ -1971,11 +1974,13 @@ TEST_F(
         store.authorize(&peer, RAWSTOR_CMD_OBJ_REMOVE, object);
     });
     EXPECT_EQ(
-        store.authorize(&peer, RAWSTOR_CMD_RESOLVE, object).permissions,
+        store.authorize(&peer, RAWSTOR_CMD_RESOLVE_OBJECT, object).permissions,
         RAWSTOR_PERM_READ
     );
     store.transfer(make_id(), object, other);
-    error(ENOENT, [&] { store.authorize(&peer, RAWSTOR_CMD_RESOLVE, object); });
+    error(ENOENT, [&] {
+        store.authorize(&peer, RAWSTOR_CMD_RESOLVE_OBJECT, object);
+    });
     peer.permissions({});
     error(EACCES, [&] { store.authorize(&peer, RAWSTOR_CMD_LIST); });
 }
@@ -2003,7 +2008,8 @@ TEST_F(
         std::system_error
     );
     EXPECT_THROW(
-        store.authorize(&peer, RAWSTOR_CMD_RESOLVE, object), std::system_error
+        store.authorize(&peer, RAWSTOR_CMD_RESOLVE_OBJECT, object),
+        std::system_error
     );
     peer.permissions({});
     EXPECT_THROW(
@@ -2085,10 +2091,12 @@ TEST_F(
     peer.permissions({RAWSTOR_ROLE_NONE, {{object_text, 3}}});
     EXPECT_NO_THROW(store.authorize(&peer, RAWSTOR_CMD_SET_OBJECT));
     EXPECT_EQ(
-        store.authorize(&peer, RAWSTOR_CMD_RESOLVE, object).permissions, 3u
+        store.authorize(&peer, RAWSTOR_CMD_RESOLVE_OBJECT, object).permissions,
+        3u
     );
     EXPECT_THROW(
-        store.authorize(&peer, RAWSTOR_CMD_RESOLVE, other), std::system_error
+        store.authorize(&peer, RAWSTOR_CMD_RESOLVE_OBJECT, other),
+        std::system_error
     );
     EXPECT_THROW(
         store.authorize(&peer, RAWSTOR_CMD_OBJ_REMOVE, object),
@@ -2238,8 +2246,63 @@ TEST_F(ObjectStoreTest, resize_records_the_added_chunks_only) {
     );
 }
 
+// A record is found by its exact revision; a revision the chunk does not have
+// is stale, an unknown object or chunk is not found.
+TEST_F(ObjectStoreTest, a_membership_is_found_by_its_exact_revision) {
+    ObjectStore& store = make_store();
+    RawstdUUID id = make_id();
+    store.create(
+        RawstdUUID{}, RawstdUUID{}, id, 2 * chunk_size, chunk_size,
+        make_policy(2)
+    );
+    ObjectLayout layout = store.open(id, RawstdUUID{});
+    const RawstdUUID revision = layout.memberships[1].revision;
+
+    MembershipRecord record = store.membership(id, chunk_size, revision);
+    EXPECT_EQ(rawstd_uuid_cmp(&record.membership.revision, &revision), 0);
+    EXPECT_EQ(record.membership.phase, RAWSTOR_OBJECT_PHASE_SETTLED);
+    ASSERT_EQ(record.slots.size(), layout.chunks[1].size());
+    ASSERT_EQ(record.membership.slots.size(), layout.chunks[1].size());
+    for (size_t j = 0; j < record.slots.size(); ++j) {
+        EXPECT_EQ(
+            rawstd_uuid_cmp(
+                &record.slots[j].ost_id, &layout.chunks[1][j].ost_id
+            ),
+            0
+        );
+        EXPECT_EQ(
+            record.membership.slots[j].member_role,
+            layout.memberships[1].slots[j].member_role
+        );
+    }
+
+    // A revision nothing has.
+    EXPECT_EQ(
+        errno_of([&] { store.membership(id, chunk_size, make_id()); }), ESTALE
+    );
+    // The revision of the other chunk is not this chunk's.
+    EXPECT_EQ(
+        errno_of([&] {
+            store.membership(id, chunk_size, layout.memberships[0].revision);
+        }),
+        ESTALE
+    );
+    EXPECT_EQ(
+        errno_of([&] { store.membership(id, 2 * chunk_size, revision); }),
+        ENOENT
+    );
+    EXPECT_EQ(
+        errno_of([&] { store.membership(id, chunk_size / 2, revision); }),
+        ENOENT
+    );
+    EXPECT_EQ(
+        errno_of([&] { store.membership(make_id(), 0, revision); }), ENOENT
+    );
+}
+
 // Reconstruct replaces the database's records: every chunk it rebuilds gets a
-// settled record of a new revision whose voters are the copies it found.
+// settled record of a new revision whose voters are the copies it found, and
+// the revisions of the replaced database are unknown.
 TEST_F(ObjectStoreTest, reconstruct_publishes_new_revisions) {
     ObjectStore& store = make_store();
     RawstdUUID id = make_id();
@@ -2268,4 +2331,5 @@ TEST_F(ObjectStoreTest, reconstruct_publishes_new_revisions) {
         EXPECT_TRUE(slot.voter);
         EXPECT_EQ(slot.member_role, RAWSTOR_MEMBER_DATA);
     }
+    EXPECT_EQ(errno_of([&] { store.membership(id, 0, before); }), ESTALE);
 }

@@ -118,9 +118,9 @@ void encode_chunk(
     }
 }
 
-// Serializes an ObjectLayout into an RESOLVE response payload: descriptor,
-// then one RawstorFrameObjChunkEntry + its width RawstorFrameObjChunkSlot
-// records per chunk (docs/mds.md, "Wire protocol").
+// Serializes an ObjectLayout into a RESOLVE_OBJECT response payload:
+// descriptor, then one RawstorFrameObjChunkEntry + its width
+// RawstorFrameObjChunkSlot records per chunk (docs/mds.md, "Wire protocol").
 std::vector<unsigned char>
 encode_object_layout(const Topology& topology, const ObjectLayout& layout) {
     RawstorFrameObjDescriptorPayload descriptor{};
@@ -573,7 +573,34 @@ rawstd::Task<void> Client::_dispatch(
         }
         break;
     }
-    case RAWSTOR_CMD_RESOLVE: {
+    case RAWSTOR_CMD_RESOLVE_MEMBERSHIP: {
+        RawstorFrameResolveMembershipPayload payload;
+        co_await recv_all(stream, &payload, sizeof(payload));
+        int32_t res = 0;
+        std::vector<unsigned char> data;
+        try {
+            RawstdUUID id = uuid_of(payload.id);
+            auto access =
+                store.authorize(client->_transport->peer(), head.cmd, id, {});
+            rawstor::mdsserver::MembershipRecord record =
+                store.membership(id, payload.offset, uuid_of(payload.revision));
+            encode_chunk(
+                *store.topology(), record.slots, record.membership, data
+            );
+        } catch (const std::system_error& e) {
+            res = -e.code().value();
+        }
+        if (res < 0) {
+            co_await client->_send_response(head.cmd, head.cid, res);
+        } else {
+            co_await client->_send_response(
+                head.cmd, head.cid, static_cast<int32_t>(data.size()),
+                data.data(), data.size()
+            );
+        }
+        break;
+    }
+    case RAWSTOR_CMD_RESOLVE_OBJECT: {
         RawstorFrameBasicPayload payload;
         co_await recv_all(stream, &payload, sizeof(payload));
         int32_t res = 0;
