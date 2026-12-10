@@ -299,11 +299,6 @@ private:
     // value with this copy's own `member` bits.
     void _own_membership(RawstorObjectConfig& request, size_t index) const;
 
-    bool _unnamed_voter(
-        const RawstorObjectConfig& request,
-        RawstorObjectVoterSet RawstorObjectConfig::* field, size_t index
-    ) const noexcept;
-
     // Takes the voters from the members' records again, for the membership
     // the chunk is at.
     void _refresh_voters();
