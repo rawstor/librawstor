@@ -229,10 +229,29 @@ public:
     create(rawio::Queue& queue, const RawstorObjectSpec& sp) const;
 
     // The same, for `owner`, the account the object belongs to, rather than
-    // the one the URIs of this target stand for (docs/accounts.md).
+    // the one the URIs of this target stand for (docs/accounts.md), and with
+    // the membership each chunk's register is created with: one entry per
+    // chunk, in offset order, of one configuration per member, of which only
+    // the membership fields (revision, phase, plan guards and the
+    // source/target summary) are taken. Empty for none. EINVAL if the counts
+    // do not match. Taken by value: a task keeps them across its suspensions.
     rawstd::Task<void> create(
         rawio::Queue& queue, const RawstorObjectSpec& sp,
-        const RawstdUUID& owner
+        const RawstdUUID& owner,
+        std::vector<std::vector<RawstorObjectConfig>> memberships = {}
+    ) const;
+
+    // Records the first value of the register of every chunk of `this`,
+    // already created, with `memberships` as for create() and the
+    // generation `generation` (nonzero), on the members whose register
+    // no proposer has started yet; a repeat with the same arguments writes
+    // the same value. For chunks created outside create(), whose members
+    // may meanwhile be opened by a writer: the register that writer started
+    // is left as it is.
+    rawstd::Task<void> initialize(
+        rawio::Queue& queue,
+        const std::vector<std::vector<RawstorObjectConfig>>& memberships,
+        uint64_t generation
     ) const;
 
     // Creates a native CoW version of the live object as the version
