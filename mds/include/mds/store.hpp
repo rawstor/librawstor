@@ -197,7 +197,8 @@ public:
     struct Access {
         std::unique_lock<std::recursive_mutex> lock;
         uint32_t permissions;
-        RawstdUUID account;
+        // The account an account's client is, none for any other peer.
+        std::optional<RawstdUUID> account;
     };
     // Holds ownership state stable through the synchronous operation.
     Access authorize(

@@ -772,7 +772,8 @@ ObjectStore::Access ObjectStore::authorize(
     if (peer->type() != rawtls::Type::account) {
         RAWSTD_THROW_SYSTEM_ERROR(EACCES);
     }
-    rawstd_uuid_from_string(&result.account, peer->cert_id().c_str());
+    result.account.emplace();
+    rawstd_uuid_from_string(&*result.account, peer->cert_id().c_str());
     result.permissions = peer->permissions().mask(
         rawstd_uuid_is_nil(&object) ? nullptr : object.bytes
     );
@@ -783,7 +784,7 @@ ObjectStore::Access ObjectStore::authorize(
             result.permissions |= entry.second;
         }
     }
-    if (account && rawstd_uuid_cmp(&*account, &result.account)) {
+    if (account && rawstd_uuid_cmp(&*account, &*result.account)) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
     }
     if (rawstd_uuid_is_nil(&object)) {
@@ -822,7 +823,7 @@ ObjectStore::Access ObjectStore::authorize(
             }
         }
         if (!new_object &&
-            (!owner || rawstd_uuid_cmp(&*owner, &result.account))) {
+            (!owner || rawstd_uuid_cmp(&*owner, &*result.account))) {
             RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
         }
     }
@@ -871,14 +872,15 @@ ObjectStore::Access ObjectStore::authorize_witness(
         }
         return result;
     }
-    rawstd_uuid_from_string(&result.account, peer->cert_id().c_str());
+    result.account.emplace();
+    rawstd_uuid_from_string(&*result.account, peer->cert_id().c_str());
     result.permissions = peer->permissions().mask(object.bytes);
     uint32_t required = rawtls::member_permission(command);
     if (!required || (result.permissions & required) != required) {
         RAWSTD_THROW_SYSTEM_ERROR(EACCES);
     }
     if (command == RAWSTOR_CMD_ALLOCATE &&
-        rawstd_uuid_cmp(&account, &result.account)) {
+        rawstd_uuid_cmp(&account, &*result.account)) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
     }
     RawstorObjectMeta meta{};
@@ -891,7 +893,7 @@ ObjectStore::Access ObjectStore::authorize_witness(
         throw;
     }
     if (memcmp(
-            meta.account_id, result.account.bytes, sizeof(meta.account_id)
+            meta.account_id, result.account->bytes, sizeof(meta.account_id)
         )) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
     }

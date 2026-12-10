@@ -654,7 +654,7 @@ rawstd::Task<void> Client::_dispatch(
             // An account's client lists its own account whatever it asked
             // for; anyone else lists the scope it asked for.
             std::optional<RawstdUUID> account;
-            if (!rawstd_uuid_is_nil(&access.account)) {
+            if (access.account) {
                 account = access.account;
             } else if (scoped) {
                 account = uuid_of(payload.account_id);

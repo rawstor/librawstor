@@ -16,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Chunk members persist and exchange only their own role, with epoch-based membership recovery and a HEALING role that preserves the write quorum during repair.
 - A chunk member's record carries a reference to its MDS membership and a summary of its voter sets; incompatible: member records written by earlier versions are not readable, and `rawstor-ost`, `rawstor-mds` and their clients must be upgraded together.
 - `LIST` names its scope (all objects, or the objects of an account) instead of reading the nil account as "no filter", so the nil UUID can be an account; incompatible: `rawstor-ost`, `rawstor-mds` and their clients must be upgraded together.
-- The nil UUID is an account like any other: objects can be created for it and transferred to it, and the CLI and Python bindings report it instead of an empty account.
+- The nil UUID is an account like any other: objects can be created for it and transferred to it, it may be the account of a client certificate, and the CLI and Python bindings report it instead of an empty account.
 - `rawstor-mds` keeps an immutable membership record per chunk, named by a UUID revision, and returns it in `RESOLVE_OBJECT` and the new `RESOLVE_MEMBERSHIP`; incompatible: MDS databases created by earlier versions are not readable.
 - A chunk member's record keeps its sync ids as one `sync_history` of five entries, the current one first, replacing `sync_id` and `sync_id_history`, in the C and Python APIs, the OST protocol and the member records; incompatible: records written by earlier versions are not readable.
 

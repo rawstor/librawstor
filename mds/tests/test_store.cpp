@@ -2105,6 +2105,50 @@ TEST_F(
     );
 }
 
+// A client of the nil account is an account's client like any other: it is
+// refused the objects and the accounts of others, and it never passes for a
+// peer that names no account.
+TEST_F(ObjectStoreTest, a_client_of_the_nil_account_is_an_account_client) {
+    ObjectStore& store = make_store();
+    RawstdUUID mine{}, other = make_id();
+    RawstdUUID own_object = make_id(), foreign = make_id();
+    store.create(
+        mine, make_id(), own_object, chunk_size, chunk_size, make_policy(1)
+    );
+    store.create(
+        other, make_id(), foreign, chunk_size, chunk_size, make_policy(1)
+    );
+    rawtls::SpiffeId peer(
+        "spiffe://cluster.example/account/"
+        "00000000-0000-0000-0000-000000000000/client/user"
+    );
+    peer.permissions({RAWSTOR_ROLE_MANAGER, {}});
+
+    auto access = store.authorize(&peer, RAWSTOR_CMD_LIST);
+    ASSERT_TRUE(access.account.has_value());
+    EXPECT_TRUE(rawstd_uuid_is_nil(&*access.account));
+
+    EXPECT_NO_THROW(store.authorize(&peer, RAWSTOR_CMD_OBJ_REMOVE, own_object));
+    EXPECT_EQ(
+        errno_of([&] {
+            store.authorize(&peer, RAWSTOR_CMD_OBJ_REMOVE, foreign);
+        }),
+        ENOENT
+    );
+    EXPECT_EQ(
+        errno_of([&] {
+            store.authorize(&peer, RAWSTOR_CMD_OBJ_CREATE, make_id(), other);
+        }),
+        ENOENT
+    );
+    EXPECT_NO_THROW(
+        store.authorize(&peer, RAWSTOR_CMD_OBJ_CREATE, make_id(), RawstdUUID{})
+    );
+    // A peer that is not an account's names none.
+    rawtls::SpiffeId admin("spiffe://cluster.example/admin/ops");
+    EXPECT_FALSE(store.authorize(&admin, RAWSTOR_CMD_LIST).account.has_value());
+}
+
 TEST_F(
     ObjectStoreTest,
     none_can_resolve_only_granted_objects_without_listing_account
