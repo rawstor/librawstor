@@ -95,7 +95,7 @@ flowchart LR
     end
 
     guest -- "virtio-blk, no rawstor protocol" --> vhost
-    vhost -- "mTLS: RESOLVE" --> mds
+    vhost -- "mTLS: RESOLVE_OBJECT" --> mds
     vhost -- "mTLS: SET_OBJECT, IO" --> ost
     cp -- "accounts and ownership (admin API)" --> mds
     cp -- "registers attachment" --> ca
@@ -153,7 +153,7 @@ A client never accepts "any certificate from the trusted CA" as the server.
 Every connection has an **expected server identity** that comes from trusted
 configuration, not from the peer: for an MDS, the identity configured next to
 its address; for an OST, `spiffe://<trust_domain>/ost/<ost_id>` where `ost_id` is
-the one the MDS returns in `RESOLVE` (the topology's OST UUID). A handshake
+the one the MDS returns in `RESOLVE_OBJECT` (the topology's OST UUID). A handshake
 whose peer SAN differs fails. The one exception is the witness an MDS hosts
 on its own port: the topology lists it as an `ost://` location whose UUID
 matches the MDS certificate ID, and the server there is the MDS, so a client that was configured with
@@ -359,7 +359,7 @@ MDS commands:
 |---|---|---|---|---|
 | `HANDSHAKE` | any | any | any | any |
 | `SET_OBJECT` (binds nothing on an MDS) | any nonzero default or object permissions | yes | — | yes |
-| `RESOLVE` | any nonzero permissions on the object | — | — | yes |
+| `RESOLVE_OBJECT`, `RESOLVE_MEMBERSHIP` | any nonzero permissions on the object | — | — | yes |
 | `LIST_VERSIONS` | `reader` | — | — | yes |
 | `LIST` | default role grants `read`; answers only the certificate account | — | — | yes: any account or all |
 | `OBJ_CREATE`, `OBJ_RESIZE`, `OBJ_REMOVE`, `OBJ_COMMIT_VERSION`, `OBJ_REMOVE_VERSION` | `manager` | — | — | yes |
@@ -689,7 +689,7 @@ is still a member.
 In this order:
 
 1. **Stop advertising it.** The OST is marked `quarantined` in the topology: it
-   receives no new placement and `RESOLVE` no longer returns it. (Today the MDS refuses to drop an OST that still holds
+   receives no new placement and `RESOLVE_OBJECT` no longer returns it. (Today the MDS refuses to drop an OST that still holds
    chunks, so a state between "in use" and "removed" is needed.)
 2. **Stop trusting its identity.** The CA stops issuing and renewing its
    certificate: delete the SPIRE entry, or do not renew; where the CA
@@ -714,7 +714,7 @@ In this order:
 
 | Step | Effective after |
 |---|---|
-| `RESOLVE` stops returning it | at once, for clients that resolve |
+| `RESOLVE_OBJECT` stops returning it | at once, for clients that resolve |
 | Epoch fence | the next write that reaches a healthy member |
 | Certificate expiry | new TLS handshakes refuse the expired OST certificate; a CRL can shorten this interval |
 

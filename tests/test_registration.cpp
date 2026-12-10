@@ -4,6 +4,8 @@
 #include "rawio_sync.hpp"
 #include "tmp_dir.hpp"
 
+#include "mds_backend.hpp"
+
 #include <mds/server.hpp>
 #include <mds/store.hpp>
 
@@ -208,4 +210,75 @@ TEST(RegistrationTest, a_change_of_members_is_sampled) {
     ost.registrar().members_changed();
 
     EXPECT_TRUE(eventually([&] { return mds.store().info().used > before; }));
+}
+
+// The client resolves one chunk's membership record by its exact revision:
+// its slots with their roles, voters and addresses; a revision the chunk does
+// not have is stale.
+TEST(RegistrationTest, a_membership_is_resolved_by_its_revision) {
+    Mds mds(8952, fast_opts());
+    rawstor::OstRegistration registration;
+    registration.id = id_of(ost_id);
+    registration.location = "ost://127.0.0.1:1";
+    registration.weight = 1;
+    registration.domain = "host1";
+    mds.store().register_ost(registration);
+
+    RawstdUUID id = id_of("018f4e2a-0000-7000-8000-0000000000b1");
+    const uint64_t chunk_size = 1ull << 20;
+    mds.store().create(
+        RawstdUUID{}, RawstdUUID{}, id, 2 * chunk_size, chunk_size,
+        rawstor::mdsserver::PlacementPolicy{
+            1, rawstor::mdsserver::Level::OST, 1, 0
+        }
+    );
+    auto layout = mds.store().open(id, RawstdUUID{});
+    ASSERT_EQ(layout.memberships.size(), 2u);
+
+    auto queue = rawio::Queue::create(64);
+    auto run = [&](auto task) {
+        while (!task.done()) {
+            queue->wait_timeout(1000);
+        }
+        return task.get();
+    };
+    auto backend = run(
+        rawstor::Backend::create(*queue, rawstd::URI("mds://127.0.0.1:8952"))
+    );
+    auto mds_backend =
+        std::dynamic_pointer_cast<rawstor::mds::Backend>(backend);
+    ASSERT_NE(mds_backend, nullptr);
+
+    const std::string location = "ost://127.0.0.1:1";
+    auto record = run(mds_backend->resolve_membership(
+        id, chunk_size, layout.memberships[1].revision
+    ));
+    EXPECT_EQ(
+        rawstd_uuid_cmp(
+            &record.membership.revision, &layout.memberships[1].revision
+        ),
+        0
+    );
+    EXPECT_EQ(record.membership.phase, RAWSTOR_OBJECT_PHASE_SETTLED);
+    EXPECT_TRUE(rawstd_uuid_is_nil(&record.membership.plan_id));
+    ASSERT_EQ(record.slots.size(), 1u);
+    EXPECT_EQ(rawstd_uuid_cmp(&record.slots[0].ost_id, &registration.id), 0);
+    EXPECT_EQ(record.slots[0].member_role, RAWSTOR_MEMBER_DATA);
+    EXPECT_TRUE(record.slots[0].voter);
+    EXPECT_FALSE(record.slots[0].prev_voter);
+    EXPECT_EQ(record.slots[0].location, location);
+
+    auto code = [&](const RawstdUUID& object, uint64_t offset,
+                    const RawstdUUID& revision) {
+        try {
+            run(mds_backend->resolve_membership(object, offset, revision));
+        } catch (const std::system_error& e) {
+            return e.code().value();
+        }
+        return 0;
+    };
+    // The revision of the other chunk is not this chunk's.
+    EXPECT_EQ(code(id, chunk_size, layout.memberships[0].revision), ESTALE);
+    // Nor is there a chunk past the end of the object.
+    EXPECT_EQ(code(id, 2 * chunk_size, layout.memberships[1].revision), ENOENT);
 }
