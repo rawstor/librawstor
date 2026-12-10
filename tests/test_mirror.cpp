@@ -3310,6 +3310,11 @@ TEST(MirrorResyncTest, vanished_writer_all_other_copies_healed) {
             healed &= target_meta(queue, members.target(k), &m) == 0 &&
                       m.state != RAWSTOR_OBJECT_SYNC_STATE_LOST;
         }
+        // The copies start DIRTY rather than LOST, so a non-LOST state alone
+        // is true before the heal has even begun; wait for the data too.
+        healed = healed &&
+                 read_file(members.dat(0)) == read_file(members.dat(1)) &&
+                 read_file(members.dat(0)) == read_file(members.dat(2));
     }
     ASSERT_TRUE(healed);
     object_close_clean(queue, object);
