@@ -381,6 +381,7 @@ public:
                     account ? RAWSTOR_LIST_SCOPE_ACCOUNT
                             : RAWSTOR_LIST_SCOPE_ALL
                 ),
+                .reserved = 0,
             },
         };
         if (account) {

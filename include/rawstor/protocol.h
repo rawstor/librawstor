@@ -298,12 +298,12 @@ struct RawstorFrameSetObject {
  * RAWSTOR_LIST_SCOPE_ALL every object visible to the peer, with `account_id`
  * ignored (a client sends it all 0), RAWSTOR_LIST_SCOPE_ACCOUNT the objects
  * the account `account_id` names owns, the nil UUID included; any other scope
- * is refused with -EINVAL. `held_by_len` bytes follow the payload: the
- * location URI of an entry of an MDS's topology, not null-terminated, and the
- * listing is limited to the objects that have a slot or a version member on it
- * (none follow, `held_by_len` 0, for no limit; an OST refuses a limit with
- * -EINVAL, a location the topology does not have is -ENOENT); `token_id`
- * resumes strictly after the id it names
+ * is refused with -EINVAL. `reserved` is all 0. `held_by_len` bytes follow the
+ * payload: the location URI of an entry of an MDS's topology, not
+ * null-terminated, and the listing is limited to the objects that have a slot
+ * or a version member on it (none follow, `held_by_len` 0, for no limit; an OST
+ * refuses a limit with -EINVAL, a location the topology does not have is
+ * -ENOENT); `token_id` resumes strictly after the id it names
  * -- every offset a listed id has is always reported together in the same page
  * (rawstor::Backend::list_chunks()'s own contract, src/backend.hpp: one page
  * entry is an id plus every offset it has, never split across pages), so
@@ -326,6 +326,7 @@ struct RawstorFrameListPayload {
     uint32_t limit;
     uint16_t held_by_len;
     uint8_t scope;
+    uint8_t reserved;
 } RAWSTOR_PACKED;
 
 struct RawstorFrameList {
@@ -1014,7 +1015,7 @@ RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameHead, 8);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameBasicPayload, 48);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameSetObjectPayload, 64);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameHandshakePayload, 8);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameListPayload, 39);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameListPayload, 40);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameListEntry, 48);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameVersionEntry, 16);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameListLocationsPayload, 20);

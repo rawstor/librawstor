@@ -318,13 +318,13 @@ stamped or `RESYNC` request with `-EOPNOTSUPP`.
      +-------------------------------------------+----------+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~+
 ```
 
-### List — 39 bytes, then the location
+### List — 40 bytes, then the location
 
 `limit` ids per page, starting after `token_id` (nil = from the start). `scope`
 says which objects are listed ([Accounts](accounts.md)): 0 (`ALL`) every object
 the peer can see, `account_id` ignored (send it all 0); 1 (`ACCOUNT`) the
 objects that account owns, the nil UUID being an account like any other. Any
-other `scope` is refused with `-EINVAL`. `held_by_len` bytes follow the 39: a location URI of
+other `scope` is refused with `-EINVAL`. `reserved` is all 0. `held_by_len` bytes follow the 40: a location URI of
 the topology of an MDS, not null-terminated, such as `ost://host:port` (the
 password of its user information, if any, is not part of it), which limits the
 listing to the objects that have a slot or a version member on that location;
@@ -347,8 +347,8 @@ with `-EINVAL`.
  24  |                                                                                       |
      |                                                                                       |
      +-------------------------------------------+---------------------+----------+----------+
- 32  |              uint32_t limit               |uint16_t held_by_len |  scope   | location |
-     |                                           |                     |          |   ...    |
+ 32  |              uint32_t limit               |uint16_t held_by_len |  scope   | reserved |
+     |                                           |                     |          |          |
      +-------------------------------------------+---------------------+----------+----------+
 ```
 

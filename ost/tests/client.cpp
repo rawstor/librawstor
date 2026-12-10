@@ -316,6 +316,7 @@ uint16_t Client::send_list(
                                                   : RAWSTOR_LIST_SCOPE_ACCOUNT
                 )
             ),
+            .reserved = 0,
         },
     };
     std::memcpy(
