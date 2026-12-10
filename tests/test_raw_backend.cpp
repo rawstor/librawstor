@@ -137,8 +137,8 @@ TEST(RawBackendTest, LifecycleReadWriteSnapshotsAndReopen) {
         run_task(*q, b->close());
     }
 
-    // Evict cached in-process handle to force real cold reopen from disk!
-    rawstor::raw::Backend::evict_cached_store(store_path);
+    // The registry holds weak handles, so the last close makes the next open
+    // recover from disk.
 
     {
         auto b = run_task(*q, rawstor::Backend::create(*q, uri));
@@ -517,8 +517,6 @@ TEST(RawBackendTest, UriParams64kAuAndReopen) {
         run_task(*q, b->close());
     }
 
-    rawstor::raw::Backend::evict_cached_store(img_path);
-
     {
         // Reopen without query params: reads 64 KiB AU format from superblock!
         auto b = run_task(
@@ -565,7 +563,6 @@ TEST(RawBackendTest, CorruptStoreNotWipedOnOpen) {
         );
         run_task(*q, b->close());
     }
-    rawstor::raw::Backend::evict_cached_store(img_path);
 
     // Corrupt a byte in the active superblock (slot 1 at offset 4096; slot 0 is
     // all zeros)
@@ -589,7 +586,6 @@ TEST(RawBackendTest, CorruptStoreNotWipedOnOpen) {
     ::fsync(fd);
     ::close(fd);
 
-    rawstor::raw::Backend::evict_cached_store(img_path);
     {
         auto b =
             run_task(*q, rawstor::Backend::create(*q, rawstd::URI(uri_str)));
@@ -598,6 +594,40 @@ TEST(RawBackendTest, CorruptStoreNotWipedOnOpen) {
         EXPECT_EQ(rbuf, wbuf);
         run_task(*q, b->close());
     }
+}
+
+TEST(RawBackendTest, RejectsObjectSizeBeyondPbaAddressSpace) {
+    rawstor::tests::TmpDir dir;
+    std::string img_path = (dir.path() / "oversized_object.img").string();
+    auto q = rawio::Queue::create(64);
+    RawstdUUID owner = make_uuid(91);
+    RawstdUUID obj_id = make_uuid(92);
+    RawstdUUID idem = make_uuid(93);
+
+    auto backend = run_task(
+        *q, rawstor::Backend::create(*q, rawstd::URI("raw://" + img_path))
+    );
+    RawstorObjectSpec spec{};
+    spec.size = (static_cast<uint64_t>(UINT32_MAX) + 2) * 4096;
+    spec.chunk_size = spec.size;
+    spec.width = 1;
+
+    try {
+        run_task(
+            *q,
+            backend->create(idem, obj_id, 0, spec, RAWSTOR_MEMBER_DATA, owner)
+        );
+        FAIL() << "oversized create succeeded";
+    } catch (const std::system_error& e) {
+        EXPECT_EQ(e.code().value(), EFBIG);
+    }
+
+    spec.size = 64 * 1024;
+    spec.chunk_size = spec.size;
+    run_task(
+        *q, backend->create(idem, obj_id, 0, spec, RAWSTOR_MEMBER_DATA, owner)
+    );
+    run_task(*q, backend->close());
 }
 
 TEST(RawBackendTest, WitnessIsMetadataOnly) {

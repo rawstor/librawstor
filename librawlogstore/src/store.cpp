@@ -69,35 +69,47 @@ bool decode_meta_batch(
     if (out.hdr.magic != kMetaBatchMagic || out.hdr.lsn != expected_lsn ||
         out.hdr.total_bytes < kBlockAlign ||
         (out.hdr.total_bytes % kBlockAlign) != 0 ||
-        pos + out.hdr.total_bytes > seg_bytes) {
+        out.hdr.total_bytes > seg_bytes - pos) {
         return false;
     }
 
-    const uint8_t* payload = seg_data + pos + sizeof(MetaBatchHeader);
+    const size_t payload_offset = pos + sizeof(MetaBatchHeader);
+    const uint8_t* payload = seg_data + payload_offset;
+    const size_t payload_capacity =
+        out.hdr.total_bytes - sizeof(MetaBatchHeader);
     size_t payload_bytes = 0;
     if (out.hdr.flags == kBatchFlagNormal) {
+        if (out.hdr.record_count > payload_capacity / sizeof(MetaRecord)) {
+            return false;
+        }
         payload_bytes =
             static_cast<size_t>(out.hdr.record_count) * sizeof(MetaRecord);
         out.recs = reinterpret_cast<const MetaRecord*>(payload);
     } else if (out.hdr.flags == kBatchFlagDenseRegion) {
+        if (out.hdr.record_count >
+            payload_capacity / sizeof(CompactDenseRegion)) {
+            return false;
+        }
         payload_bytes = static_cast<size_t>(out.hdr.record_count) *
                         sizeof(CompactDenseRegion);
         out.dense = reinterpret_cast<const CompactDenseRegion*>(payload);
     } else if (out.hdr.flags == kBatchFlagObjMeta) {
-        if (sizeof(MetaBatchHeader) + sizeof(ObjMetaHeader) >
-            out.hdr.total_bytes) {
+        if (payload_capacity < sizeof(ObjMetaHeader)) {
             return false;
         }
         std::memcpy(&out.obj_meta, payload, sizeof(out.obj_meta));
+        if (out.obj_meta.blob_len > payload_capacity - sizeof(ObjMetaHeader)) {
+            return false;
+        }
         payload_bytes = sizeof(ObjMetaHeader) + out.obj_meta.blob_len;
-        out.obj_meta_blob = payload + sizeof(ObjMetaHeader);
+        const size_t blob_offset = payload_offset + sizeof(ObjMetaHeader);
+        out.obj_meta_blob = seg_data + blob_offset;
     } else {
         return false;
     }
 
-    return sizeof(MetaBatchHeader) + payload_bytes <= out.hdr.total_bytes &&
-           compute_batch_hash(out.hdr, payload, payload_bytes) ==
-               out.hdr.header_and_body_hash;
+    return compute_batch_hash(out.hdr, payload, payload_bytes) ==
+           out.hdr.header_and_body_hash;
 }
 
 uint32_t align_up(uint32_t val, uint32_t align) {
@@ -623,6 +635,40 @@ bool Store::create_object(uint32_t obj_id, uint32_t size_aus) {
 bool Store::delete_object(uint32_t obj_id) {
     wait_if_compact_quiesced();
     {
+        WriteGuard lk(mu_);
+        auto it = objects_.find(obj_id);
+        if (it == objects_.end())
+            return false;
+
+        auto& obj = it->second;
+        obj.live.for_each_live([&](uint32_t, uint32_t pba, uint16_t len,
+                                   uint16_t) {
+            quarantine_run(pba, len, active_staging_);
+        });
+        obj.history.for_each([&](uint32_t, uint32_t pba, uint16_t, uint16_t) {
+            quarantine_run(pba, 1, active_staging_);
+        });
+        objects_.erase(it);
+
+        MetaRecord rec{};
+        rec.op = static_cast<uint8_t>(MetaOp::OBJ_DELETE);
+        rec.obj_id = obj_id;
+        auto& stg = staging_[active_staging_];
+        // Drop any pending OBJ_META for this deleted object in the same staging
+        // batch so replay cannot emit stale metadata after OBJ_DELETE.
+        stg.obj_metas.erase(
+            std::remove_if(
+                stg.obj_metas.begin(), stg.obj_metas.end(),
+                [obj_id](const PendingObjMeta& om) {
+                    return om.obj_id == obj_id;
+                }
+            ),
+            stg.obj_metas.end()
+        );
+        stg.meta.push_back(rec);
+        record_staged_seq_locked(stg);
+    }
+    {
         std::lock_guard<std::mutex> slk(sub_au_mu_);
         for (auto it = sub_au_cache_.begin(); it != sub_au_cache_.end();) {
             if (static_cast<uint32_t>(it->first >> 32) == obj_id) {
@@ -634,35 +680,6 @@ bool Store::delete_object(uint32_t obj_id) {
             }
         }
     }
-    WriteGuard lk(mu_);
-    auto it = objects_.find(obj_id);
-    if (it == objects_.end())
-        return false;
-
-    auto& obj = it->second;
-    obj.live.for_each_live([&](uint32_t, uint32_t pba, uint16_t len, uint16_t) {
-        quarantine_run(pba, len, active_staging_);
-    });
-    obj.history.for_each([&](uint32_t, uint32_t pba, uint16_t, uint16_t) {
-        quarantine_run(pba, 1, active_staging_);
-    });
-    objects_.erase(it);
-
-    MetaRecord rec{};
-    rec.op = static_cast<uint8_t>(MetaOp::OBJ_DELETE);
-    rec.obj_id = obj_id;
-    auto& stg = staging_[active_staging_];
-    // Drop any pending OBJ_META for this deleted object in the same staging
-    // batch so replay cannot emit stale metadata after OBJ_DELETE.
-    stg.obj_metas.erase(
-        std::remove_if(
-            stg.obj_metas.begin(), stg.obj_metas.end(),
-            [obj_id](const PendingObjMeta& om) { return om.obj_id == obj_id; }
-        ),
-        stg.obj_metas.end()
-    );
-    stg.meta.push_back(rec);
-    record_staged_seq_locked(stg);
     return true;
 }
 
@@ -789,6 +806,17 @@ bool Store::discard(uint32_t obj_id, uint32_t lba_au, uint16_t len_aus) {
 bool Store::write(
     uint32_t obj_id, uint32_t lba_au, const void* buf, uint16_t len_aus
 ) {
+    return write(
+        obj_id, lba_au, buf, len_aus, /*allow_sync_flush=*/true, nullptr
+    );
+}
+
+bool Store::write(
+    uint32_t obj_id, uint32_t lba_au, const void* buf, uint16_t len_aus,
+    bool allow_sync_flush, bool* needs_io
+) {
+    if (needs_io)
+        *needs_io = false;
     if (len_aus == 0)
         return false;
     const auto* bytes = static_cast<const uint8_t*>(buf);
@@ -816,6 +844,11 @@ bool Store::write(
                 stg.slot_cursor.fetch_add(len_aus, std::memory_order_acq_rel);
             if (base_slot + len_aus > kStagingSlots) {
                 stg.writers_in_flight.fetch_sub(1, std::memory_order_acq_rel);
+                if (!allow_sync_flush) {
+                    if (needs_io)
+                        *needs_io = true;
+                    return false;
+                }
                 if (!submit_pending_io(/*do_fsync=*/false, 0))
                     return false;
                 continue;
@@ -946,6 +979,11 @@ bool Store::write(
             if (ok)
                 return true;
             if (need_quarantine_flush) {
+                if (!allow_sync_flush) {
+                    if (needs_io)
+                        *needs_io = true;
+                    return false;
+                }
                 if (!submit_pending_io(
                         /*do_fsync=*/true,
                         staged_seq_.load(std::memory_order_acquire)
@@ -1111,11 +1149,115 @@ bool Store::flush_sub_au_cache() {
     return true;
 }
 
+rawstd::Task<bool> Store::flush_sub_au_cache_async(AsyncIoQueue* q) {
+    if (sub_au_active_.load(std::memory_order_acquire) == 0)
+        co_return true;
+
+    std::vector<uint64_t> keys;
+    {
+        std::lock_guard<std::mutex> lk(sub_au_mu_);
+        if (sub_au_cache_.empty())
+            co_return true;
+        keys.reserve(sub_au_cache_.size());
+        for (const auto& kv : sub_au_cache_) {
+            keys.push_back(kv.first);
+        }
+    }
+
+    uint32_t slices_per_au = cfg_.au_size / kBlockAlign;
+    AlignedBuffer base_buf(cfg_.au_size, kBlockAlign);
+
+    for (uint64_t key : keys) {
+        uint32_t obj_id = static_cast<uint32_t>(key >> 32);
+        uint32_t lba_au = static_cast<uint32_t>(key & 0xFFFFFFFFu);
+        bool flushed_for_retry = false;
+
+        for (;;) {
+            std::unique_lock<std::mutex> rlk(
+                rmw_locks_[rmw_stripe(obj_id, lba_au)]
+            );
+            SubAuEntry snapshot;
+            {
+                std::lock_guard<std::mutex> lk(sub_au_mu_);
+                auto it = sub_au_cache_.find(key);
+                if (it == sub_au_cache_.end())
+                    break;
+                snapshot = it->second;
+            }
+
+            if (snapshot.dirty_count != slices_per_au) {
+                AsyncOpAwaitable op;
+                read_async(q, obj_id, lba_au, base_buf.ptr, 1, [&op](bool ok) {
+                    op.complete(ok ? 0 : -EIO);
+                });
+                if (co_await op != 0)
+                    co_return false;
+                for (uint32_t s = 0; s < slices_per_au; ++s) {
+                    if (snapshot.test(s)) {
+                        std::memcpy(
+                            base_buf.bytes() +
+                                static_cast<size_t>(s) * kBlockAlign,
+                            snapshot.data.data() +
+                                static_cast<size_t>(s) * kBlockAlign,
+                            kBlockAlign
+                        );
+                    }
+                }
+            }
+
+            const void* data = snapshot.dirty_count == slices_per_au
+                                   ? snapshot.data.data()
+                                   : base_buf.ptr;
+            bool needs_io = false;
+            bool ok = write(
+                obj_id, lba_au, data, 1, /*allow_sync_flush=*/false, &needs_io
+            );
+            if (ok) {
+                std::lock_guard<std::mutex> lk(sub_au_mu_);
+                auto it = sub_au_cache_.find(key);
+                if (it != sub_au_cache_.end()) {
+                    sub_au_cache_bytes_ -= it->second.data.size();
+                    sub_au_cache_.erase(it);
+                    sub_au_active_.fetch_sub(1, std::memory_order_release);
+                }
+                break;
+            }
+            if (!needs_io || flushed_for_retry)
+                co_return false;
+
+            flushed_for_retry = true;
+            rlk.unlock();
+            uint64_t dummy_seq = flushed_seq_.load(std::memory_order_acquire);
+            if (!co_await flush_wave(
+                    q, /*do_fsync=*/true, dummy_seq,
+                    /*allow_auto_compact=*/false
+                )) {
+                co_return false;
+            }
+        }
+    }
+    co_return true;
+}
+
 bool Store::write_bytes(
     uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len
 ) {
-    if (len == 0 || (byte_off % kBlockAlign) != 0 || (len % kBlockAlign) != 0)
+    if (len == 0 || (byte_off % kBlockAlign) != 0 || (len % kBlockAlign) != 0 ||
+        len > UINT64_MAX - byte_off) {
         return false;
+    }
+    {
+        ReadGuard lk(mu_);
+        auto it = objects_.find(obj_id);
+        if (it == objects_.end()) {
+            return false;
+        }
+        const uint64_t object_bytes =
+            static_cast<uint64_t>(it->second.live.size_aus()) * cfg_.au_size;
+        if (byte_off > object_bytes || len > object_bytes - byte_off) {
+            return false;
+        }
+    }
 
     const auto* bytes = static_cast<const uint8_t*>(buf);
 
@@ -1223,6 +1365,12 @@ bool Store::write_bytes(
             );
             std::vector<uint8_t> ready_full_au;
             {
+                ReadGuard olk(mu_);
+                auto obj = objects_.find(obj_id);
+                if (obj == objects_.end() ||
+                    lba_au >= obj->second.live.size_aus()) {
+                    return false;
+                }
                 std::lock_guard<std::mutex> lk(sub_au_mu_);
                 auto& entry = sub_au_cache_[key];
                 if (entry.data.empty()) {
@@ -2033,29 +2181,32 @@ void Store::release_flush_lane(
     if (leader_cb)
         ready.push_back(std::move(leader_cb));
     AsyncFlushWaiter next_leader{};
+    AsyncIoQueue* next_q = nullptr;
     bool start_next = false;
+    bool run_sync_next = false;
 
     {
         std::lock_guard<std::mutex> lk(flush_lane_mu_);
         std::vector<AsyncFlushWaiter> still_waiting;
         for (auto& w : async_flush_waiters_) {
-            if (!last_ok || w.want_seq <= done_seq) {
+            if (!last_ok ||
+                (w.want_seq <= done_seq &&
+                 sub_au_active_.load(std::memory_order_acquire) == 0)) {
                 ready.push_back(std::move(w.cb));
             } else {
                 still_waiting.push_back(std::move(w));
             }
         }
         async_flush_waiters_.clear();
-        if (!still_waiting.empty() && active_flush_q_ != nullptr) {
+        if (!still_waiting.empty()) {
             next_leader = std::move(still_waiting.front());
             for (size_t i = 1; i < still_waiting.size(); ++i) {
                 async_flush_waiters_.push_back(std::move(still_waiting[i]));
             }
-            active_flush_q_ = next_leader.q;
+            next_q = active_flush_q_;
             active_flush_thread_ = std::this_thread::get_id();
-            start_next = true;
-            // Notify sync waiters that might piggyback on the updated
-            // flushed_seq_
+            start_next = next_q != nullptr;
+            run_sync_next = next_q == nullptr;
             flush_lane_cv_.notify_all();
         } else {
             flush_in_progress_ = false;
@@ -2070,7 +2221,29 @@ void Store::release_flush_lane(
             fn(last_ok);
     }
     if (start_next) {
-        start_async_flush_wave(next_leader.q, std::move(next_leader.cb));
+        start_async_flush_wave(next_q, std::move(next_leader.cb));
+    } else if (run_sync_next) {
+        bool ok = last_ok;
+        uint64_t next_done_seq = done_seq;
+        try {
+            SyncAsyncQueueAdapter q(dev_);
+            auto drain_task = flush_sub_au_cache_async(&q);
+            if (!drain_task.done())
+                std::terminate();
+            ok = drain_task.get();
+            if (ok) {
+                auto task = flush_wave(
+                    &q, /*do_fsync=*/true, next_done_seq,
+                    /*allow_auto_compact=*/true
+                );
+                if (!task.done())
+                    std::terminate();
+                ok = task.get();
+            }
+        } catch (...) {
+            ok = false;
+        }
+        release_flush_lane(ok, next_done_seq, std::move(next_leader.cb));
     }
 }
 
@@ -2237,8 +2410,9 @@ rawstd::Task<bool> Store::flush_wave(
             ObjMetaHeader oh{om.obj_id, static_cast<uint32_t>(om.blob.size())};
             std::memcpy(payload.data(), &oh, sizeof(oh));
             if (!om.blob.empty()) {
+                const size_t blob_offset = sizeof(oh);
                 std::memcpy(
-                    payload.data() + sizeof(oh), om.blob.data(), om.blob.size()
+                    payload.data() + blob_offset, om.blob.data(), om.blob.size()
                 );
             }
             if (!enqueue_meta_batch(
@@ -2308,12 +2482,8 @@ void Store::flush_async(AsyncIoQueue* q, std::function<void(bool ok)> cb) {
         cb(false);
         return;
     }
-    if (!flush_sub_au_cache()) {
-        cb(false);
-        return;
-    }
     uint64_t want_seq = staged_seq_.load(std::memory_order_acquire);
-    if (want_seq > 0 &&
+    if (sub_au_active_.load(std::memory_order_acquire) == 0 && want_seq > 0 &&
         flushed_seq_.load(std::memory_order_acquire) >= want_seq) {
         cb(true);
         return;
@@ -2321,28 +2491,12 @@ void Store::flush_async(AsyncIoQueue* q, std::function<void(bool ok)> cb) {
 
     bool already_flushed = false;
     {
-        std::unique_lock<std::mutex> lk(flush_lane_mu_);
-        // Never enqueue onto a different thread's AsyncIoQueue or a sync flush
-        // lane; wait until either our seq is flushed, the lane is free, or our
-        // own event loop owns it.
-        auto same_loop = [&]() {
-            return active_flush_q_ != nullptr &&
-                   (active_flush_q_->loop_key() == q->loop_key() ||
-                    active_flush_thread_ == std::this_thread::get_id());
-        };
-        flush_lane_cv_.wait(lk, [&] {
-            if (want_seq > 0 &&
-                flushed_seq_.load(std::memory_order_acquire) >= want_seq) {
-                return true;
-            }
-            return !flush_in_progress_ || same_loop();
-        });
-        if (want_seq > 0 &&
+        std::lock_guard<std::mutex> lk(flush_lane_mu_);
+        if (sub_au_active_.load(std::memory_order_acquire) == 0 &&
+            want_seq > 0 &&
             flushed_seq_.load(std::memory_order_acquire) >= want_seq) {
             already_flushed = true;
         } else if (flush_in_progress_) {
-            // Same event loop owns the lane: non-blocking group-commit
-            // piggyback!
             async_flush_waiters_.push_back({want_seq, q, std::move(cb)});
             return;
         } else {
@@ -2405,7 +2559,8 @@ bool Store::enqueue_meta_batch(
         lhdr.header_and_body_hash =
             compute_batch_hash(lhdr, &lrec, sizeof(lrec));
         std::memcpy(lbuf.bytes(), &lhdr, sizeof(lhdr));
-        std::memcpy(lbuf.bytes() + sizeof(lhdr), &lrec, sizeof(lrec));
+        const size_t record_offset = sizeof(lhdr);
+        std::memcpy(lbuf.bytes() + record_offset, &lrec, sizeof(lrec));
         reqs.push_back(
             {IoRequest::Op::WRITE, seg_to_disk_offset(cur_seg) + meta_head_off_,
              kBlockAlign, lbuf.ptr}
@@ -2443,7 +2598,8 @@ bool Store::enqueue_meta_batch(
     hdr.header_and_body_hash = compute_batch_hash(hdr, payload, payload_bytes);
     std::memcpy(mbuf->bytes(), &hdr, sizeof(hdr));
     if (payload_bytes > 0 && payload) {
-        std::memcpy(mbuf->bytes() + sizeof(hdr), payload, payload_bytes);
+        const size_t payload_offset = sizeof(hdr);
+        std::memcpy(mbuf->bytes() + payload_offset, payload, payload_bytes);
     }
     reqs.push_back(
         {IoRequest::Op::WRITE, seg_to_disk_offset(cur_seg) + meta_head_off_,
@@ -2459,9 +2615,12 @@ Store::run_async_flush_wave(AsyncIoQueue* q, std::function<void(bool)> cb) {
     uint64_t done_seq = flushed_seq_.load(std::memory_order_acquire);
     bool ok = false;
     try {
-        ok = co_await flush_wave(
-            q, /*do_fsync=*/true, done_seq, /*allow_auto_compact=*/true
-        );
+        ok = co_await flush_sub_au_cache_async(q);
+        if (ok) {
+            ok = co_await flush_wave(
+                q, /*do_fsync=*/true, done_seq, /*allow_auto_compact=*/true
+            );
+        }
     } catch (...) {
         ok = false;
     }
@@ -2950,8 +3109,9 @@ rawstd::Task<bool> Store::compact_oldest_meta_seg(
         std::vector<uint8_t> payload(sizeof(ObjMetaHeader) + om.blob.size());
         ObjMetaHeader oh{om.obj_id, static_cast<uint32_t>(om.blob.size())};
         std::memcpy(payload.data(), &oh, sizeof(oh));
+        const size_t blob_offset = sizeof(oh);
         std::memcpy(
-            payload.data() + sizeof(oh), om.blob.data(), om.blob.size()
+            payload.data() + blob_offset, om.blob.data(), om.blob.size()
         );
         if (!enqueue_meta_batch(
                 kBatchFlagObjMeta, payload.data(),

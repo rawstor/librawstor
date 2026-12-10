@@ -1096,13 +1096,19 @@ void test_async_flush_compaction_and_mixed_sync() {
         for (int iter = 0; iter < 220; ++iter) {
             last_blk = make_pattern(4096, 1, 88000 + iter);
             assert(store->write(1, iter % 16, last_blk.data(), 1));
-            bool done = false;
+            std::atomic<bool> done{false};
             store->flush_async(&adapter, [&](bool ok) {
                 assert(ok);
-                done = true;
+                done.store(true, std::memory_order_release);
             });
-            while (!done) {
-                rq->wait();
+            while (!done.load(std::memory_order_acquire)) {
+                try {
+                    rq->wait_timeout(1);
+                } catch (const std::system_error& e) {
+                    if (e.code().value() != ETIME) {
+                        throw;
+                    }
+                }
             }
         }
 
@@ -1172,6 +1178,7 @@ public:
     void pread(
         uint64_t offset, void* buf, size_t len, std::function<void(int err)> cb
     ) override {
+        reads_submitted++;
         pending_.push_back([this, offset, buf, len,
                             cb = std::move(cb)]() mutable {
             bool ok = dev_->pread_exact(offset, buf, len);
@@ -1225,6 +1232,7 @@ public:
 
     std::function<void()> on_first_pwrite;
     std::function<void()> on_next_fsync;
+    size_t reads_submitted = 0;
 
 private:
     BlockDevice* dev_;
@@ -2165,6 +2173,162 @@ void test_compaction_preserves_split_pending_transaction() {
     std::cout << "[PASS] test_compaction_preserves_split_pending_transaction\n";
 }
 
+void test_sub_au_rejects_invalid_ranges() {
+    MemBlockDevice dev(64ULL << 20);
+    StoreFormatConfig cfg;
+    cfg.au_size = 64 * 1024;
+    cfg.seg_aus = 64;
+    cfg.total_bytes = 64ULL << 20;
+
+    auto store = Store::format(&dev, cfg);
+    assert(store != nullptr);
+    auto data = make_pattern(4096, 1, 1201);
+
+    assert(!store->write_bytes(99, 0, data.data(), data.size()));
+    assert(store->create_object(1, 2));
+    assert(
+        !store->write_bytes(1, 2ULL * cfg.au_size, data.data(), data.size())
+    );
+    assert(!store->write_bytes(1, UINT64_MAX - 4095, data.data(), data.size()));
+    assert(store->write_bytes(1, 0, data.data(), data.size()));
+    assert(store->flush());
+
+    std::cout << "[PASS] test_sub_au_rejects_invalid_ranges\n";
+}
+
+void test_async_sub_au_flush_uses_queue() {
+    MemBlockDevice dev(64ULL << 20);
+    StoreFormatConfig cfg;
+    cfg.au_size = 64 * 1024;
+    cfg.seg_aus = 64;
+    cfg.total_bytes = 64ULL << 20;
+
+    auto store = Store::format(&dev, cfg);
+    assert(store != nullptr);
+    assert(store->create_object(1, 4));
+    auto base = make_pattern(cfg.au_size, 1, 1301);
+    assert(store->write_bytes(1, 0, base.data(), base.size()));
+    assert(store->flush());
+
+    auto slice = make_pattern(4096, 1, 1302);
+    assert(store->write_bytes(1, 8192, slice.data(), slice.size()));
+    DeferredMemAsyncQueue queue(&dev);
+    bool done = false;
+    store->flush_async(&queue, [&](bool ok) {
+        assert(ok);
+        done = true;
+    });
+    assert(!done);
+    assert(queue.reads_submitted == 1);
+    queue.submit_and_poll(1);
+    assert(done);
+    store.reset();
+
+    auto reopened = Store::open(&dev);
+    assert(reopened != nullptr);
+    std::vector<uint8_t> got(4096);
+    assert(reopened->read_bytes(1, 8192, got.data(), got.size()));
+    assert(got == slice);
+
+    std::cout << "[PASS] test_async_sub_au_flush_uses_queue\n";
+}
+
+void test_async_flush_cross_loop_does_not_block() {
+    MemBlockDevice dev(16ULL << 20);
+    StoreFormatConfig cfg;
+    cfg.au_size = 4096;
+    cfg.seg_aus = 128;
+    cfg.total_bytes = 16ULL << 20;
+
+    auto store = Store::format(&dev, cfg);
+    assert(store != nullptr);
+    assert(store->create_object(1, 8));
+    assert(store->flush());
+
+    auto first = make_pattern(4096, 1, 1401);
+    auto second = make_pattern(4096, 1, 1402);
+    assert(store->write(1, 0, first.data(), 1));
+    DeferredMemAsyncQueue first_queue(&dev);
+    std::atomic<bool> first_done{false};
+    store->flush_async(&first_queue, [&](bool ok) {
+        assert(ok);
+        first_done.store(true, std::memory_order_release);
+    });
+
+    assert(store->write(1, 1, second.data(), 1));
+    DeferredMemAsyncQueue second_queue(&dev);
+    std::atomic<bool> second_returned{false};
+    std::atomic<bool> second_done{false};
+    std::thread waiter([&] {
+        store->flush_async(&second_queue, [&](bool ok) {
+            assert(ok);
+            second_done.store(true, std::memory_order_release);
+        });
+        second_returned.store(true, std::memory_order_release);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    bool returned_before_poll = second_returned.load(std::memory_order_acquire);
+
+    first_queue.submit_and_poll(1);
+    waiter.join();
+    if (!second_done.load(std::memory_order_acquire)) {
+        second_queue.submit_and_poll(1);
+    }
+    assert(returned_before_poll);
+    assert(first_done.load(std::memory_order_acquire));
+    assert(second_done.load(std::memory_order_acquire));
+    store.reset();
+
+    auto reopened = Store::open(&dev);
+    assert(reopened != nullptr);
+    std::vector<uint8_t> got(4096);
+    assert(reopened->read(1, 0, got.data(), 1) && got == first);
+    assert(reopened->read(1, 1, got.data(), 1) && got == second);
+
+    std::cout << "[PASS] test_async_flush_cross_loop_does_not_block\n";
+}
+
+void test_meta_batch_overflow_rejected() {
+    MemBlockDevice dev(16ULL << 20);
+    StoreFormatConfig cfg;
+    cfg.au_size = 4096;
+    cfg.seg_aus = 128;
+    cfg.total_bytes = 16ULL << 20;
+
+    auto store = Store::format(&dev, cfg);
+    assert(store != nullptr);
+    assert(store->create_object(1, 8));
+    auto data = make_pattern(4096, 1, 1501);
+    assert(store->write(1, 0, data.data(), 1));
+    assert(store->flush());
+    assert(store->write(1, 1, data.data(), 1));
+    assert(store->flush());
+
+    const uint64_t second_batch = 8192 + kBlockAlign;
+    const uint32_t bad_count = UINT32_MAX;
+    const uint32_t bad_bytes = 0xFFFFF000u;
+    assert(dev.pwrite_exact(
+        second_batch + offsetof(MetaBatchHeader, record_count), &bad_count,
+        sizeof(bad_count)
+    ));
+    assert(dev.pwrite_exact(
+        second_batch + offsetof(MetaBatchHeader, total_bytes), &bad_bytes,
+        sizeof(bad_bytes)
+    ));
+    store.reset();
+
+    OpenStatus status = OpenStatus::Ok;
+    auto reopened = Store::open(&dev, &status);
+    assert(reopened != nullptr);
+    assert(status == OpenStatus::Ok);
+    std::vector<uint8_t> got(4096);
+    std::vector<uint8_t> zeros(4096, 0);
+    assert(reopened->read(1, 0, got.data(), 1) && got == data);
+    assert(reopened->read(1, 1, got.data(), 1) && got == zeros);
+
+    std::cout << "[PASS] test_meta_batch_overflow_rejected\n";
+}
+
 } // namespace
 
 int main() {
@@ -2200,6 +2364,10 @@ int main() {
     test_large_metadata_batches_split();
     test_compaction_rejects_corrupt_segment();
     test_compaction_preserves_split_pending_transaction();
-    std::cout << "ALL 32 TESTS PASSED!\n";
+    test_sub_au_rejects_invalid_ranges();
+    test_async_sub_au_flush_uses_queue();
+    test_async_flush_cross_loop_does_not_block();
+    test_meta_batch_overflow_rejected();
+    std::cout << "ALL 36 TESTS PASSED!\n";
     return 0;
 }

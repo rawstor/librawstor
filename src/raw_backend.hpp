@@ -158,10 +158,6 @@ public:
     ) override;
 
     rawstd::Task<void> flush(uint64_t epoch) override;
-
-    // Drops any cached process-wide StoreHandle for `path` (useful in tests to
-    // force reopen).
-    static void evict_cached_store(const std::string& path);
 };
 
 } // namespace raw

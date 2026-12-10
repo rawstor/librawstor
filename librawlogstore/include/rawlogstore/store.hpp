@@ -190,7 +190,9 @@ public:
     bool flush();
 
     // Non-blocking async flush onto caller's AsyncIoQueue (with automatic
-    // group-commit piggybacking)
+    // group-commit piggybacking). A piggybacked callback can run on the current
+    // flush leader's thread, so queue-bound continuations must marshal
+    // themselves back onto their own event loop.
     void flush_async(AsyncIoQueue* q, std::function<void(bool ok)> cb);
 
     // Explicit incremental meta-log compaction (also triggered automatically on
@@ -665,7 +667,12 @@ private:
         StagingBuffer& flushing, std::vector<IoRequest>& reqs
     ) const;
     Superblock make_superblock(const MetaSegEntry& tail);
+    bool write(
+        uint32_t obj_id, uint32_t lba_au, const void* buf, uint16_t len_aus,
+        bool allow_sync_flush, bool* needs_io
+    );
     bool flush_sub_au_cache();
+    rawstd::Task<bool> flush_sub_au_cache_async(AsyncIoQueue* q);
     bool submit_pending_io(bool do_fsync, uint64_t want_seq = 0);
     rawstd::Task<bool> flush_wave(
         AsyncIoQueue* q, bool do_fsync, uint64_t& done_seq,

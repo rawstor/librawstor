@@ -2,6 +2,7 @@
 
 #include "3rdparty/nlohmann/json.hpp"
 #include "blk_backend.hpp"
+#include "opts.h"
 
 #include <rawlogstore/block_device.hpp>
 #include <rawlogstore/rawio_adapter.hpp>
@@ -10,6 +11,8 @@
 #include <rawstd/gpp.hpp>
 #include <rawstd/logging.h>
 #include <rawstd/uuid.h>
+
+#include <rawthread/wake.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -334,11 +337,6 @@ RawstorObjectMeta decode_to_object_meta(const std::string& meta_str) {
 
 } // namespace
 
-void Backend::evict_cached_store(const std::string& path) {
-    std::lock_guard<std::mutex> lk(g_registry_mu);
-    g_registry.erase(path);
-}
-
 Backend::Backend(Private p, rawio::Queue& queue, const rawstd::URI& location) :
     rawstor::Backend(p, queue, location) {
     if (location.scheme() != "raw") {
@@ -368,10 +366,14 @@ rawstd::Task<void> Backend::_connect() {
 }
 
 rawstd::Task<void> Backend::_flush_async() {
-    BoolCallbackAwaitable aw{[this](std::function<void(bool)> cb) {
-        _handle->store->flush_async(_io_adapter.get(), std::move(cb));
-    }};
-    if (!(co_await aw)) {
+    auto wake = std::make_shared<rawthread::Wake>();
+    auto ok = std::make_shared<std::atomic<bool>>(false);
+    _handle->store->flush_async(_io_adapter.get(), [wake, ok](bool result) {
+        ok->store(result, std::memory_order_release);
+        wake->signal();
+    });
+    co_await wake->wait(_queue);
+    if (!ok->load(std::memory_order_acquire)) {
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
     co_return;
@@ -482,6 +484,11 @@ rawstd::Task<void> Backend::list_chunks(
     if (!held_by.empty()) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
     }
+    if (limit == 0) {
+        limit = rawstor_opts_list_limit();
+    } else {
+        limit = std::min(limit, rawstor_opts_list_limit());
+    }
     chunks.clear();
 
     std::lock_guard<std::mutex> lk(_handle->catalog_mu);
@@ -523,12 +530,6 @@ rawstd::Task<void> Backend::list_chunks(
         }
     }
 
-    if (!rawstd_uuid_is_nil(&id)) {
-        chunks = std::move(all);
-        token = RawstdUUID{};
-        co_return;
-    }
-
     size_t start = 0;
     if (!rawstd_uuid_is_nil(&token)) {
         while (start < all.size() &&
@@ -537,8 +538,7 @@ rawstd::Task<void> Backend::list_chunks(
         }
     }
 
-    unsigned int cap =
-        (limit == 0) ? static_cast<unsigned int>(all.size()) : limit;
+    unsigned int cap = limit;
     RawstdUUID next_token{};
     for (size_t i = start; i < all.size(); ++i) {
         if (chunks.size() >= cap) {
@@ -566,10 +566,14 @@ rawstd::Task<void> Backend::create(
     }
 
     uint32_t au_size = _handle->store->config().au_size;
-    uint32_t size_aus =
-        member_role == RAWSTOR_MEMBER_WITNESS
-            ? 1
-            : static_cast<uint32_t>((chunk_bytes + au_size - 1) / au_size);
+    const uint64_t size_aus =
+        chunk_bytes / au_size + (chunk_bytes % au_size != 0 ? 1 : 0);
+    if (member_role != RAWSTOR_MEMBER_WITNESS && size_aus > UINT32_MAX) {
+        RAWSTD_THROW_SYSTEM_ERROR(EFBIG);
+    }
+    uint32_t stored_size_aus = member_role == RAWSTOR_MEMBER_WITNESS
+                                   ? 1
+                                   : static_cast<uint32_t>(size_aus);
 
     ChunkKey key{id, offset};
     uint32_t obj_id = 0;
@@ -587,7 +591,7 @@ rawstd::Task<void> Backend::create(
         }
 
         obj_id = _handle->next_obj_id++;
-        if (!_handle->store->create_object(obj_id, size_aus)) {
+        if (!_handle->store->create_object(obj_id, stored_size_aus)) {
             RAWSTD_THROW_SYSTEM_ERROR(EIO);
         }
 
