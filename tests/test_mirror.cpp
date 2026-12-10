@@ -3308,10 +3308,13 @@ TEST(MirrorResyncTest, vanished_writer_all_other_copies_healed) {
         for (size_t k = 0; k < 3; ++k) {
             RawstorObjectMeta m{};
             healed &= target_meta(queue, members.target(k), &m) == 0 &&
-                      m.state != RAWSTOR_OBJECT_SYNC_STATE_LOST;
+                      m.state != RAWSTOR_OBJECT_SYNC_STATE_LOST &&
+                      m.config.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC;
         }
         // The copies start DIRTY rather than LOST, so a non-LOST state alone
-        // is true before the heal has even begun; wait for the data too.
+        // is true before the heal has even begun; wait for the data too. The
+        // data can converge before the heal's final metadata update, which
+        // the IN_SYNC role above marks.
         healed = healed &&
                  read_file(members.dat(0)) == read_file(members.dat(1)) &&
                  read_file(members.dat(0)) == read_file(members.dat(2));
