@@ -276,6 +276,8 @@ private:
     // state transitions under its mutex.
     MemberState _state(size_t idx) const noexcept;
     size_t _in_sync_count() const noexcept;
+    // The in-sync members, by position.
+    std::vector<bool> _in_sync_members() const;
     bool _any_leaving() const noexcept;
 
     // The transition lock: serializes control transitions (open, the
@@ -288,8 +290,18 @@ private:
     // `m`'s own chunk, as a target URI (location/id/offset), for logs.
     std::string _member_str(const Member& m) const;
 
-    // Every voting member participates in the same strict majority.
-    bool _below_write_quorum(size_t votes) const noexcept;
+    // Whether the members marked in `votes`, by position, are no quorum of the
+    // voters of the chunk's membership: a majority of the voters, and of the
+    // new ones too while the change is joint.
+    bool _below_write_quorum(const std::vector<bool>& votes) const;
+
+    // `request` as the copy at `index` records it: the membership of the
+    // value with this copy's own `member` bits.
+    void _own_membership(RawstorObjectConfig& request, size_t index) const;
+
+    // Takes the voters from the members' records again, for the membership
+    // the chunk is at.
+    void _refresh_voters();
 
     // Whether the copies of `sync_id` are a majority at a higher epoch than
     // every other candidate (lineages that do not join up in the history).
