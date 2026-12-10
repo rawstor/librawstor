@@ -2204,9 +2204,35 @@ std::vector<bool> Chunk::_in_sync_members() const {
     return ret;
 }
 
+// Whether the copy at `index`, which no record names a voter of `set` for, is
+// one all the same: the copies that hold `set` account for `voters` of the
+// `size` voters it has, and the voters still missing are as many as the copies
+// that hold some other set (a blank replacement), so each of those is one.
+bool Chunk::_unnamed_voter(
+    const RawstorObjectConfig& request,
+    RawstorObjectVoterSet RawstorObjectConfig::* field, size_t index
+) const noexcept {
+    const RawstorObjectVoterSet& set = request.*field;
+    const size_t size = static_cast<size_t>(set.data) + set.witnesses;
+    size_t named = 0;
+    size_t blank = 0;
+    for (const Member& m : _members) {
+        const RawstorObjectVoterSet& held = m.meta.config.*field;
+        if (!same_set(held, set)) {
+            ++blank;
+        } else if (held.member == 1) {
+            ++named;
+        }
+    }
+    const RawstorObjectVoterSet& own = _members[index].meta.config.*field;
+    return !same_set(own, set) && size > named && size - named == blank;
+}
+
 // The membership `request` names, as the copy `member` records it: the copy
 // keeps its own `member` bits when it already holds those sets, and a value
-// that makes every member a voter of a settled membership makes this one.
+// that makes every member a voter of a settled membership makes this one. A
+// replacement that holds nothing is a voter when the others leave no one else
+// to be (_unnamed_voter()).
 void Chunk::_own_membership(RawstorObjectConfig& request, size_t index) const {
     if (rawstor_object_uuid_nil(request.revision)) {
         return;
@@ -2220,14 +2246,18 @@ void Chunk::_own_membership(RawstorObjectConfig& request, size_t index) const {
     request.source.member =
         everyone || voters->source_voter(request.source, index) ||
                 (same_set(held.source, request.source) &&
-                 held.source.member == 1)
+                 held.source.member == 1) ||
+                _unnamed_voter(request, &RawstorObjectConfig::source, index)
             ? 1
             : 0;
-    request.target.member = voters->target_voter(request.target, index) ||
-                                    (same_set(held.target, request.target) &&
-                                     held.target.member == 1)
-                                ? 1
-                                : 0;
+    request.target.member =
+        voters->target_voter(request.target, index) ||
+                (same_set(held.target, request.target) &&
+                 held.target.member == 1) ||
+                (request.phase == RAWSTOR_OBJECT_PHASE_JOINT &&
+                 _unnamed_voter(request, &RawstorObjectConfig::target, index))
+            ? 1
+            : 0;
 }
 
 // Takes the voters from the members' own records again, for the membership the

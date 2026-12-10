@@ -3488,6 +3488,62 @@ TEST(MirrorQuorumTest, missing_copy_recreated_and_resynced) {
     EXPECT_EQ(object_close(queue, member), 0);
 }
 
+namespace {
+// Four members under a settled membership of three voters, the first three;
+// the copy of member `lost` is gone. After the open recreates it and it
+// rejoins, returns the `member` bit it records.
+int recreated_member_bit(const char* uuid, size_t lost) {
+    Queue queue(16);
+    Members members(4, uuid);
+    RawstorObjectSpec spec{
+        .size = 1ull << 20,
+        .width = 4,
+        .chunk_size = 0,
+        .stripe_width = 0,
+        .failure_domain = 0,
+    };
+    if (target_create(queue, members.target_all(), spec) != 0) {
+        return -1;
+    }
+    set_voted_members(
+        queue, members, RAWSTOR_OBJECT_PHASE_SETTLED,
+        rawstor::tests::voter_set(7, 3, 0, 0), {true, true, true, false},
+        RawstorObjectVoterSet{}, {false, false, false, false}
+    );
+    members.drop_copy(lost);
+
+    RawstorObject* object = nullptr;
+    if (target_open(queue, members.target_all(), &object) != 0) {
+        return -1;
+    }
+    const size_t other = lost == 0 ? 1 : 0;
+    const bool synced = wait_member_config_synced(
+        queue, members.target(other), members.target(lost), 2
+    );
+    object_close_clean(queue, object);
+    RawstorObjectMeta meta{};
+    if (!synced || target_meta(queue, members.target(lost), &meta) != 0) {
+        return -1;
+    }
+    return meta.config.source.member;
+}
+} // namespace
+
+// The replacement of a copy the record names as a voter is one again: the
+// copies that remain leave exactly that voter missing.
+TEST(MirrorQuorumTest, a_recreated_voter_is_a_voter) {
+    EXPECT_EQ(
+        recreated_member_bit("00000000-0000-7000-8000-0000000000c4", 1), 1
+    );
+}
+
+// The replacement of a copy that was no voter is not one.
+TEST(MirrorQuorumTest, a_recreated_non_voter_is_not_a_voter) {
+    EXPECT_EQ(
+        recreated_member_bit("00000000-0000-7000-8000-0000000000c5", 3), 0
+    );
+}
+
 // A recreated blank copy never counts toward the quorum: with one copy
 // missing and another unreachable, the lone survivor is not a majority,
 // so nothing is recreated and the open fails -- the unreachable copy may
