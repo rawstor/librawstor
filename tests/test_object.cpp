@@ -18,6 +18,7 @@
 #include "slot.hpp"
 #include "stderr_capture.hpp"
 #include "target.hpp"
+#include "tmp_dir.hpp"
 #include "wire_backend.hpp"
 
 #include <rawio/queue.hpp>
@@ -1268,10 +1269,11 @@ TEST(ObjectResizeTest, retried_after_lost_reply_materializes_new_chunks) {
 // default, the same real-backend-error shape as
 // create_version_on_plain_target_returns_enotsup above.
 TEST(ObjectResizeTest, non_mds_target_returns_enotsup) {
+    rawstor::tests::TmpDir dir;
     std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(4);
-    std::string target = file_target(
-        "test_object_resize_enotsup", "018f4e2a-3000-7000-8000-000000000009"
-    );
+    rawstd::URI location(dir.uri());
+    std::string target =
+        rawstd::URI(location, "018f4e2a-3000-7000-8000-000000000009").str();
 
     RawstorObjectSpec spec = one_chunk_spec();
     ASSERT_EQ(target_create(*queue, target, spec), 0);
