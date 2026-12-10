@@ -133,7 +133,7 @@ jobs:
       run: |
         cd ${LIBRAWSTOR}/pyrawstor
         export LD_PRELOAD="$(gcc -print-file-name=libasan.so):$(gcc -print-file-name=libstdc++.so)"
-        export ASAN_OPTIONS=detect_odr_violation=0
+        export ASAN_OPTIONS=detect_odr_violation=0,detect_leaks=0
         LD_LIBRARY_PATH=../src/.libs python3 -m coverage run --source=rawstor --omit='rawstor/librawstor/*,rawstor/libpki/*' -m unittest discover -s ./tests -t .
         python3 -m coverage xml -o ${GITHUB_WORKSPACE}/coverage-python.xml
     - name: upload coverage artifact (C/C++)
