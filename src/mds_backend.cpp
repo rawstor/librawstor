@@ -46,6 +46,63 @@ RawstdUUID uuid_from_bytes(const uint8_t bytes[16]) {
     return id;
 }
 
+// Reads `size` bytes of `data` at `off`: a truncated or malformed response
+// is EPROTO, never an overread.
+void take_bytes(
+    const std::vector<unsigned char>& data, size_t& off, void* out, size_t size
+) {
+    if (size > data.size() - off) {
+        RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+    }
+    memcpy(out, data.data() + off, size);
+    off += size;
+}
+
+// One chunk's entry and its slots, as RESOLVE and RESOLVE_MEMBERSHIP lay
+// them out (RawstorFrameObjChunkEntry, then its width RawstorFrameObjChunkSlot
+// records, each followed by its location).
+void decode_chunk(
+    const std::vector<unsigned char>& data, size_t& off,
+    WireMembership& membership, std::vector<WireSlot>& slots
+) {
+    RawstorFrameObjChunkEntry entry;
+    take_bytes(data, off, &entry, sizeof(entry));
+    // A chunk is always opened at the object's own version, so there is
+    // no per-chunk version_id.
+    if (entry.phase > RAWSTOR_OBJECT_PHASE_JOINT) {
+        RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+    }
+    memcpy(membership.revision.bytes, entry.revision, sizeof(entry.revision));
+    membership.phase = static_cast<RawstorObjectMembershipPhase>(entry.phase);
+    memcpy(membership.plan_id.bytes, entry.plan_id, sizeof(entry.plan_id));
+
+    slots.resize(entry.width);
+    for (uint8_t s = 0; s < entry.width; ++s) {
+        RawstorFrameObjChunkSlot wire_slot;
+        take_bytes(data, off, &wire_slot, sizeof(wire_slot));
+
+        slots[s].slot_index = wire_slot.slot_index;
+        slots[s].ost_id = uuid_from_bytes(wire_slot.ost_id);
+        if (wire_slot.member_role != RAWSTOR_MEMBER_DATA &&
+            wire_slot.member_role != RAWSTOR_MEMBER_WITNESS) {
+            RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+        }
+        slots[s].member_role =
+            static_cast<RawstorMemberRole>(wire_slot.member_role);
+        slots[s].voter = wire_slot.flags & RAWSTOR_OBJ_SLOT_VOTER;
+        slots[s].prev_voter = wire_slot.flags & RAWSTOR_OBJ_SLOT_PREV_VOTER;
+        slots[s].location.resize(wire_slot.location_len);
+        take_bytes(data, off, slots[s].location.data(), wire_slot.location_len);
+        // The MDS names the OST at this address: a TLS connection to it
+        // must be to that OST.
+        if (!slots[s].location.empty()) {
+            rawstor::tls::expect_ost(
+                rawstd::URI(slots[s].location).host(), slots[s].ost_id
+            );
+        }
+    }
+}
+
 // Deserializes an RESOLVE response payload (descriptor + per-chunk
 // entries + slots -- docs/mds.md, "Wire protocol"; the exact inverse of
 // mds/client.cpp's encode_object_layout()) into a WireLayout.
@@ -53,18 +110,8 @@ WireLayout decode_object_layout(const std::vector<unsigned char>& data) {
     WireLayout layout;
     size_t off = 0;
 
-    // Every read below is bounds-checked against the payload: a truncated
-    // or malformed response is EPROTO, never an overread.
-    auto take = [&data, &off](void* out, size_t size) {
-        if (size > data.size() - off) {
-            RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
-        }
-        memcpy(out, data.data() + off, size);
-        off += size;
-    };
-
     RawstorFrameObjDescriptorPayload descriptor;
-    take(&descriptor, sizeof(descriptor));
+    take_bytes(data, off, &descriptor, sizeof(descriptor));
 
     layout.id = uuid_from_bytes(descriptor.id);
     layout.logical_size = descriptor.logical_size;
@@ -87,47 +134,7 @@ WireLayout decode_object_layout(const std::vector<unsigned char>& data) {
     layout.memberships.resize(descriptor.nchunks);
 
     for (uint32_t i = 0; i < descriptor.nchunks; ++i) {
-        RawstorFrameObjChunkEntry entry;
-        take(&entry, sizeof(entry));
-        // A chunk is always opened at the object's own version, so there is
-        // no per-chunk version_id.
-        if (entry.phase > RAWSTOR_OBJECT_PHASE_JOINT) {
-            RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
-        }
-        WireMembership& membership = layout.memberships[i];
-        memcpy(
-            membership.revision.bytes, entry.revision, sizeof(entry.revision)
-        );
-        membership.phase =
-            static_cast<RawstorObjectMembershipPhase>(entry.phase);
-        memcpy(membership.plan_id.bytes, entry.plan_id, sizeof(entry.plan_id));
-
-        std::vector<WireSlot>& slots = layout.chunks[i];
-        slots.resize(entry.width);
-        for (uint8_t s = 0; s < entry.width; ++s) {
-            RawstorFrameObjChunkSlot wire_slot;
-            take(&wire_slot, sizeof(wire_slot));
-
-            slots[s].slot_index = wire_slot.slot_index;
-            slots[s].ost_id = uuid_from_bytes(wire_slot.ost_id);
-            if (wire_slot.member_role != RAWSTOR_MEMBER_DATA &&
-                wire_slot.member_role != RAWSTOR_MEMBER_WITNESS) {
-                RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
-            }
-            slots[s].member_role =
-                static_cast<RawstorMemberRole>(wire_slot.member_role);
-            slots[s].voter = wire_slot.flags & RAWSTOR_OBJ_SLOT_VOTER;
-            slots[s].prev_voter = wire_slot.flags & RAWSTOR_OBJ_SLOT_PREV_VOTER;
-            slots[s].location.resize(wire_slot.location_len);
-            take(slots[s].location.data(), wire_slot.location_len);
-            // The MDS names the OST at this address: a TLS connection to it
-            // must be to that OST.
-            if (!slots[s].location.empty()) {
-                rawstor::tls::expect_ost(
-                    rawstd::URI(slots[s].location).host(), slots[s].ost_id
-                );
-            }
-        }
+        decode_chunk(data, off, layout.memberships[i], layout.chunks[i]);
     }
 
     return layout;
@@ -415,6 +422,35 @@ Backend::_resolve(const RawstdUUID& id, const RawstdUUID& version_id) {
         &request, sizeof(request), RAWSTOR_CMD_RESOLVE, SIZE_MAX
     );
     co_return decode_object_layout(data);
+}
+
+rawstd::Task<WireChunkMembership> Backend::resolve_membership(
+    const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision
+) {
+    RawstorFrameResolveMembership request{
+        .head =
+            {
+                .magic = RAWSTOR_MAGIC,
+                .cmd = RAWSTOR_CMD_RESOLVE_MEMBERSHIP,
+                .cid = 0,
+            },
+        .payload = {.id = {}, .offset = offset, .revision = {}},
+    };
+    uuid_to_bytes(id, request.payload.id);
+    uuid_to_bytes(revision, request.payload.revision);
+
+    std::vector<unsigned char> data = co_await exchange(
+        &request, sizeof(request), RAWSTOR_CMD_RESOLVE_MEMBERSHIP, SIZE_MAX
+    );
+    WireChunkMembership ret;
+    size_t off = 0;
+    decode_chunk(data, off, ret.membership, ret.slots);
+    // One entry, exactly the revision asked for.
+    if (off != data.size() ||
+        rawstd_uuid_cmp(&ret.membership.revision, &revision) != 0) {
+        RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+    }
+    co_return ret;
 }
 
 rawstd::Task<WireResized> Backend::_obj_resize(

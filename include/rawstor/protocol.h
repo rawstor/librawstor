@@ -210,6 +210,15 @@ extern "C" {
  * -ENOSYS.
  */
 #define RAWSTOR_CMD_OST_REGISTER 0x4a
+/*
+ * RESOLVE_MEMBERSHIP: one chunk's membership record by its exact revision
+ * (docs/migration.md, "Resolving slots during a change"): rides
+ * RawstorFrameResolveMembership, and its response payload is the chunk's
+ * RawstorFrameObjChunkEntry followed by its RawstorFrameObjChunkSlot records,
+ * as in RESOLVE. -ESTALE for a revision the chunk does not have, -ENOENT
+ * for an unknown object or chunk. An OST answers -ENOSYS.
+ */
+#define RAWSTOR_CMD_RESOLVE_MEMBERSHIP 0x4b
 
 typedef uint16_t RawstorCommandType;
 
@@ -805,6 +814,21 @@ struct RawstorFrameObjChunkSlot {
 #define RAWSTOR_OBJ_SLOT_PREV_VOTER (1u << 1)
 
 /*
+ * RESOLVE_MEMBERSHIP request: the chunk (`id` and the chunk's `offset`) and
+ * the membership record by its revision.
+ */
+struct RawstorFrameResolveMembershipPayload {
+    uint8_t id[16];
+    uint64_t offset;
+    uint8_t revision[16];
+} RAWSTOR_PACKED;
+
+struct RawstorFrameResolveMembership {
+    struct RawstorFrameHead head;
+    struct RawstorFrameResolveMembershipPayload payload;
+} RAWSTOR_PACKED;
+
+/*
  * OBJ_COMMIT_VERSION request: the payload is followed by nmembers member
  * records -- the chunk copies that actually hold the version (the
  * IN-SYNC set at creation; a degraded object's version has less
@@ -1040,6 +1064,7 @@ RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjTransferredPayload, 16);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjDescriptorPayload, 56);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjChunkEntry, 34);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjChunkSlot, 21);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameResolveMembershipPayload, 40);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjCommitVersionPayload, 52);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjVersionMemberPayload, 24);
 

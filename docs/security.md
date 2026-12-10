@@ -359,7 +359,7 @@ MDS commands:
 |---|---|---|---|---|
 | `HANDSHAKE` | any | any | any | any |
 | `SET_OBJECT` (binds nothing on an MDS) | any nonzero default or object permissions | yes | — | yes |
-| `RESOLVE` | any nonzero permissions on the object | — | — | yes |
+| `RESOLVE`, `RESOLVE_MEMBERSHIP` | any nonzero permissions on the object | — | — | yes |
 | `LIST_VERSIONS` | `reader` | — | — | yes |
 | `LIST` | default role grants `read`; answers only the certificate account | — | — | yes: any account or all |
 | `OBJ_CREATE`, `OBJ_RESIZE`, `OBJ_REMOVE`, `OBJ_COMMIT_VERSION`, `OBJ_REMOVE_VERSION` | `manager` | — | — | yes |

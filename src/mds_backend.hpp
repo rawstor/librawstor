@@ -38,6 +38,12 @@ struct WireMembership {
     RawstdUUID plan_id{};
 };
 
+/* One chunk's membership record with its slots, by exact revision. */
+struct WireChunkMembership {
+    WireMembership membership;
+    std::vector<WireSlot> slots;
+};
+
 struct WireLayout {
     RawstdUUID id;
     uint64_t logical_size;
@@ -155,6 +161,16 @@ public:
         RawstdUUID& token, std::optional<RawstdUUID> account = std::nullopt,
         RawstdUUID version_id = {}, std::string held_by = {}
     ) override;
+
+    // The membership record of the live chunk at `offset` of `id` by its exact
+    // `revision` (docs/migration.md, "Resolving slots during a change"): its
+    // ordered slots with their roles, addresses and current and previous
+    // voters, and its phase. ESTALE for a revision the chunk does not have
+    // (retired or never published), ENOENT for an unknown object or chunk,
+    // EPROTO for an answer that is another record.
+    rawstd::Task<WireChunkMembership> resolve_membership(
+        const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision
+    );
 
     // Makes `owner` the owner of the whole object: the MDS first, then every
     // member's own record, one at a time, and again until the MDS still has the
