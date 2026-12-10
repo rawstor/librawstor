@@ -679,6 +679,7 @@ rawstd::Task<void> Backend::create(
         auto it = _handle->chunks.find(key);
         if (it != _handle->chunks.end() && it->second.obj_id == obj_id) {
             it->second.create_durable = true;
+            it->second.create_wake.reset();
         }
     }
     create_wake->signal();
