@@ -528,14 +528,17 @@ namespace wire {
 
 rawstd::Task<size_t>
 Backend::_send(const void* buf, size_t size, unsigned int flags) {
-    if (_transport == nullptr) {
+    // Nothing is sent on a backend that is closing or whose receive pump has
+    // stopped: no response would be read, and a send on the closed
+    // descriptor of the former may never complete.
+    if (_transport == nullptr || fd() == -1 || !_receiving) {
         return no_connection();
     }
     return _transport->send(buf, size, flags);
 }
 
 rawstd::Task<size_t> Backend::_sendmsg(const msghdr* msg, unsigned int flags) {
-    if (_transport == nullptr) {
+    if (_transport == nullptr || fd() == -1 || !_receiving) {
         return no_connection();
     }
     return _transport->sendmsg(msg, flags);
