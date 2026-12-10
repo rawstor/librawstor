@@ -112,7 +112,7 @@ struct alignas(8) MetaBatchHeader {
     uint32_t record_count;
     uint32_t total_bytes; // total 4 KiB-aligned size of this batch (header +
                           // payload + padding)
-    uint32_t flags;       // kBatchFlagNormal or kBatchFlagDenseRegion
+    uint32_t flags;       // kBatchFlag* payload type
     uint32_t reserved;
     uint64_t header_and_body_hash; // XXH3_64bits over header (with this field =
                                    // 0) + payload

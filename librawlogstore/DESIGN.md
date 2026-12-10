@@ -107,7 +107,7 @@ flowchart LR
 | Operation | Data Area Writes | Meta-Log Writes | `FSYNC` Barriers | Notes |
 |---|---|---|---|---|
 | **`write()` (no flush)** | **0** (buffered in RAM `staging_`, up to 4 MiB) | **0** (in RAM `stg.meta`) | **0** | Repeated 4K writes to the same `lba` in the same generation coalesce **in-place in RAM** (0 allocs, 0 disk writes). Overflowing the 4 MiB staging buffer submits data+meta without `FSYNC`. |
-| **`flush()`** | All dirty slots from `flushing` (coalesced contiguous runs) | 1 `MetaBatch` (~40 B/record, submitted in parallel with data in the **same** `io_uring_submit`) | **1** (or **0** with group-commit piggybacking) | After `FSYNC`, `durable_lsn` advances and quarantined blocks are freed. |
+| **`flush()`** | All dirty slots from `flushing` (coalesced contiguous runs) | Data/metadata batches | **1** (or **0** with group-commit piggybacking) | The `FSYNC` makes the wave durable. Then `durable_lsn` advances and quarantined blocks are freed. |
 | **`prepare(tx_id)`** | Written to new RoW `pba` (via `staging_`) | 1 `PREPARE` (40 B) | **0** (until `flush`) | Old `lba` is **not overwritten** and stays readable until `commit`. |
 | **`commit(tx_id)` / `abort(tx_id)`** | **0** | 1 `COMMIT` / `ABORT` (40 B) | **0** (until `flush`) | On `abort`, staged `pba` extents are quarantined. |
 | **`create_snapshot()`** | **0** | 1 `SNAP_CREATE` (40 B) | **0** (until `flush`) | O(1), increments `obj.cur_gen`. |
@@ -116,15 +116,15 @@ flowchart LR
 
 ### Write Amplification (WA)
 - **Data WA = 1.00x** (no double data write to WAL, no GC data copying).
-- **Meta WA:** on random 4K, `40 B / 4096 B ≈ 1.0%` (+ ~1-2% amortized from meta-log compaction). On 64K, `< 0.1%`.
-- **Total WA ≈ 1.02-1.03x** (compared to 2-4x for classic LFS with GC and 2x for WAL stores with data journaling).
+- **Meta WA:** on random 4K, `40 B / 4096 B ≈ 1.0%` per record, plus ~1-2% amortized from meta-log compaction.
+- **Total WA** is workload- and flush-frequency-dependent; RoW avoids the 2x data journaling multiplier of WAL stores.
 
-### 1-Barrier Crash Recovery (`Store::open`)
+### Crash Recovery (`Store::open`)
 1. Read `Superblock #0` and `#1`; select the valid copy with the highest `sb_seqno` (returning `OpenStatus::Unformatted` only when all 8 KiB are zero, and `OpenStatus::Corrupt` / `IoError` / `UnsupportedVersion` on errors so existing stores are never wiped).
-2. Stream the active `META` segment chain starting from `meta_tail_seg` with `expected_lsn = meta_tail_lsn`, verifying `magic`, `lsn`, and `header_and_body_hash` (and detecting mid-log header/payload corruption).
-3. Compute `proven_durable = max(batch.durable_lsn)` across all valid batches.
+2. Stream the active `META` segment chain starting from `meta_tail_seg` with `expected_lsn = meta_tail_lsn`, verifying `magic`, `lsn`, and `header_and_body_hash`. The first invalid or missing batch ends recovery; never scan past a gap or apply a later batch.
+3. Compute `proven_durable = max(batch.durable_lsn)` across the valid prefix. A later batch carries the LSN that had passed `FSYNC` before that batch was submitted.
 4. For all batches with `lsn <= proven_durable`, data is guaranteed to have survived an earlier `FSYNC` — apply without reading data blocks.
-5. For the tail (`lsn > proven_durable`, typically 0-2 batches), read the referenced physical blocks from the Data Area and verify `XXH3_64bits(data) == rec.data_hash`. If any block in a batch did not reach disk (power loss / reorder / torn write), **that batch and everything after it is cleanly discarded**. Previously durable data remains intact thanks to RoW + quarantine up to `durable_lsn`.
+5. For the remaining tail (`lsn > proven_durable`), read the referenced physical blocks from the Data Area and verify `XXH3_64bits(data) == rec.data_hash`. If any block in a batch did not reach disk (power loss / reorder / torn write), **that batch and everything after it is cleanly discarded**. Previously durable data remains intact thanks to RoW + quarantine up to `durable_lsn`.
 6. Rebuild `used_bitmap_` and O(1) `segments_` buckets in a single pass from the recovered in-RAM metadata.
 
 ---
