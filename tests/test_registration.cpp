@@ -5,6 +5,7 @@
 #include "tmp_dir.hpp"
 
 #include "mds_backend.hpp"
+#include "membership_source.hpp"
 
 #include <mds/server.hpp>
 #include <mds/store.hpp>
@@ -281,4 +282,60 @@ TEST(RegistrationTest, a_membership_is_resolved_by_its_revision) {
     EXPECT_EQ(code(id, chunk_size, layout.memberships[0].revision), ESTALE);
     // Nor is there a chunk past the end of the object.
     EXPECT_EQ(code(id, 2 * chunk_size, layout.memberships[1].revision), ENOENT);
+}
+
+// A membership source asks the MDS it was made for by itself: it connects,
+// resolves the record of a revision and lets go, and an answer of the MDS
+// (a revision the chunk does not have) reaches the caller as it is.
+TEST(RegistrationTest, a_membership_source_resolves_through_its_mds) {
+    Mds mds(8953, fast_opts());
+    rawstor::OstRegistration registration;
+    registration.id = id_of(ost_id);
+    registration.location = "ost://127.0.0.1:1";
+    registration.weight = 1;
+    registration.domain = "host1";
+    mds.store().register_ost(registration);
+
+    RawstdUUID id = id_of("018f4e2a-0000-7000-8000-0000000000b2");
+    const uint64_t chunk_size = 1ull << 20;
+    mds.store().create(
+        RawstdUUID{}, RawstdUUID{}, id, chunk_size, chunk_size,
+        rawstor::mdsserver::PlacementPolicy{
+            1, rawstor::mdsserver::Level::OST, 1, 0
+        }
+    );
+    auto layout = mds.store().open(id, RawstdUUID{});
+    ASSERT_EQ(layout.memberships.size(), 1u);
+
+    auto queue = rawio::Queue::create(64);
+    auto run = [&](auto task) {
+        while (!task.done()) {
+            queue->wait_timeout(1000);
+        }
+        return task.get();
+    };
+    rawstor::MembershipSource source(
+        rawstd::URI("mds://127.0.0.1:8953"), id, {}
+    );
+    EXPECT_EQ(source.published(0), nullptr);
+
+    auto record =
+        run(source.resolve(*queue, 0, layout.memberships[0].revision));
+    EXPECT_EQ(
+        rawstd_uuid_cmp(
+            &record.membership.revision, &layout.memberships[0].revision
+        ),
+        0
+    );
+    ASSERT_EQ(record.slots.size(), 1u);
+    EXPECT_EQ(record.slots[0].location, "ost://127.0.0.1:1");
+
+    RawstdUUID other = id_of("018f4e2a-0000-7000-8000-0000000000b3");
+    int error = 0;
+    try {
+        run(source.resolve(*queue, 0, other));
+    } catch (const std::system_error& e) {
+        error = e.code().value();
+    }
+    EXPECT_EQ(error, ESTALE);
 }

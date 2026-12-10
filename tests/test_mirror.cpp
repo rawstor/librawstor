@@ -803,8 +803,9 @@ TEST(MirrorQuorumTest, single_copy_of_a_wider_membership_is_not_opened) {
 }
 
 // A writer that finds, on a refused write, a membership another writer
-// decided and that it cannot count quorums for does not take it over: its
-// writes fail rather than be acknowledged by its own members alone.
+// decided and that it has no way to resolve (it was not opened through an
+// MDS) does not take it over: its writes fail rather than be acknowledged
+// by its own members alone.
 TEST(MirrorQuorumTest, write_does_not_take_over_a_membership_it_cannot_count) {
     Queue queue(16);
     Members members(2, "00000000-0000-7000-8000-0000000000b6");
@@ -837,8 +838,7 @@ TEST(MirrorQuorumTest, write_does_not_take_over_a_membership_it_cannot_count) {
     std::string second = "second";
     object_write(queue, object, second.data(), second.size(), 16, EIO);
     std::string log = capture.take();
-    EXPECT_NE(log.find("Unsupported chunk membership"), std::string::npos)
-        << log;
+    EXPECT_NE(log.find("cannot be followed"), std::string::npos) << log;
     for (size_t i = 0; i < 2; ++i) {
         EXPECT_NE(read_file(members.dat(i)).substr(16, second.size()), second)
             << i;

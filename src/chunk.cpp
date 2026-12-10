@@ -634,6 +634,7 @@ private:
     bool _valid = false;
     std::atomic<bool> _dirty{false};
     std::atomic<bool> _frozen{false};
+    std::atomic<bool> _unresolved{false};
     std::vector<std::unique_ptr<rawstd::Fsm<MemberState>>> _states;
     uint64_t _size = 0;
     MirrorConfig _configuration{};
@@ -799,7 +800,22 @@ public:
         return _dirty.load(std::memory_order_acquire);
     }
     bool frozen() const noexcept {
-        return _frozen.load(std::memory_order_acquire);
+        return _frozen.load(std::memory_order_acquire) ||
+               _unresolved.load(std::memory_order_acquire);
+    }
+    // Set while the membership the register holds is not one this
+    // writer can follow; the quorum's own recovery does not end it.
+    void set_unresolved(bool unresolved) noexcept {
+        _unresolved.store(unresolved, std::memory_order_release);
+    }
+    bool unresolved() const noexcept {
+        return _unresolved.load(std::memory_order_acquire);
+    }
+    RawstdUUID revision() {
+        std::lock_guard<std::mutex> lock(_mutex);
+        RawstdUUID ret;
+        memcpy(&ret, _configuration.config.revision, sizeof(ret));
+        return ret;
     }
     MemberState state(size_t member) const noexcept {
         return _states[member]->state();
@@ -1123,7 +1139,7 @@ public:
             begin_exclusion_locked(member);
         } else {
             _states[member]->set(MemberState::IN_SYNC);
-            if (frozen() && !_below_quorum()) {
+            if (_frozen.load(std::memory_order_acquire) && !_below_quorum()) {
                 rawstd_info(
                     "Mirror write quorum restored: unfreezing writes\n"
                 );
@@ -2158,6 +2174,7 @@ rawstd::Task<void> Chunk::_decide(
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
     if (foreign) {
+        co_await _follow(*foreign);
         {
             std::lock_guard<std::mutex> guard(c.mutex());
             _adopt_locked(*foreign);
@@ -2233,10 +2250,66 @@ rawstd::Task<void> Chunk::_adopt() {
         c.freeze_locked();
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
+    if (decided.config.epoch > c.epoch_locked()) {
+        co_await _follow(decided);
+    }
     std::lock_guard<std::mutex> guard(c.mutex());
     if (decided.config.epoch > c.epoch_locked()) {
         _adopt_locked(decided);
     }
+}
+
+/*
+ * Checks that this writer's members are the ones the membership `v` names,
+ * before the writer takes `v` over: a membership with the same members
+ * (only the voters and the phase differ) is followed by the voters the
+ * members' own records give; one the MDS cannot show, or one that names
+ * other members, is not -- the writer would acknowledge writes to a set
+ * that is not the chunk's. It stops acknowledging, as for a lost quorum
+ * (EIO), until a later read of the register shows a membership it can
+ * follow.
+ */
+rawstd::Task<void> Chunk::_follow(const MirrorConfig& v) {
+    MirrorControl& c = *_control;
+    RawstdUUID revision;
+    memcpy(&revision, v.config.revision, sizeof(revision));
+    if (rawstd_uuid_is_nil(&revision)) {
+        co_return;
+    }
+    const RawstdUUID known = c.revision();
+    if (rawstd_uuid_cmp(&revision, &known) == 0) {
+        co_return;
+    }
+
+    bool same = false;
+    if (_source) {
+        try {
+            mds::WireChunkMembership record =
+                co_await _source->resolve(_queue, _offset, revision);
+            same =
+                rawstd_uuid_cmp(&record.membership.revision, &revision) == 0 &&
+                record.slots.size() == _members.size();
+            for (size_t i = 0; same && i < _members.size(); ++i) {
+                same = mds::slot_location(record.slots[i]).str() ==
+                           _members[i].location.str() &&
+                       (record.slots[i].member_role ==
+                        RAWSTOR_MEMBER_WITNESS) == _members[i].witness;
+            }
+        } catch (const std::system_error& e) {
+            rawstd_warning(
+                "Cannot resolve the chunk's membership: %s\n", e.what()
+            );
+        }
+    }
+    if (!same) {
+        rawstd_error(
+            "The chunk's membership changed and cannot be followed: "
+            "writes are not acknowledged\n"
+        );
+        c.set_unresolved(true);
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
+    c.set_unresolved(false);
 }
 
 bool Chunk::_below_write_quorum(const std::vector<bool>& votes) const {
@@ -3215,6 +3288,16 @@ rawstd::Task<size_t> Chunk::_fan_out_write(
     std::function<rawstd::Task<size_t>(Slot&)> issue
 ) {
     for (size_t attempt = 0; attempt < 16; ++attempt) {
+        if (_control->unresolved()) {
+            // Reads the register again: a membership that can be
+            // followed now ends the pause.
+            co_await _lock();
+            try {
+                co_await _adopt();
+            } catch (const std::system_error&) {
+            }
+            _unlock();
+        }
         bool stale = false;
         size_t result =
             co_await _fan_out_write_once(offset, size, issue, stale);

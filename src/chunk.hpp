@@ -126,6 +126,9 @@ private:
     // no sign of life for the lease.
     rawstd::DetachedTask _resync_watch();
     rawstd::Task<void> _adopt();
+    // Throws EIO, and pauses acknowledgements, unless the members this
+    // Chunk writes to are the ones `v` names.
+    rawstd::Task<void> _follow(const MirrorConfig& v);
     rawstd::Task<void> _decide(
         MirrorConfig& value, const std::vector<bool>& accepting,
         std::vector<size_t>& failed

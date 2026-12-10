@@ -166,17 +166,6 @@ RawstorFrameObjPolicy policy_of(const RawstorObjectSpec& sp) {
 // appended yet. Chunk::create()/resolve_meta() (like Target's own direct
 // Slot lookups) take bare locations and the identity (id/offset) as
 // separate parameters instead of a single identity-bearing URI.
-rawstd::URI slot_location(const WireSlot& slot) {
-    if (slot.location.empty()) {
-        rawstd_error("Chunk slot without a resolved OST location\n");
-        RAWSTD_THROW_SYSTEM_ERROR(EIO);
-    }
-    rawstd::URI location(slot.location);
-    if (location.scheme() == "mds") {
-        return rawstd::URI("ost" + location.str().substr(3));
-    }
-    return location;
-}
 
 // One chunk slot's own target URI: "<uuid>/<offset>[/<version_id>]"
 // (Target's own doc comment) -- `uuid` is the whole object's own id,
