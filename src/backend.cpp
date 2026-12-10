@@ -72,8 +72,13 @@ Backend::create(rawio::Queue& queue, const rawstd::URI& location) {
     co_return backend;
 }
 
-rawstd::Task<std::vector<rawstd::URI>>
+rawstd::Task<ResolvedTargets>
 Backend::resolve_targets(const RawstdUUID&, const RawstdUUID&) {
+    RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
+}
+
+rawstd::Task<mds::WireChunkMembership>
+Backend::resolve_membership(const RawstdUUID&, uint64_t, const RawstdUUID&) {
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
 }
 

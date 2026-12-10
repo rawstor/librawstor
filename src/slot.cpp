@@ -2005,7 +2005,7 @@ rawstd::Task<std::vector<RawstorObjectMeta>> Slot::meta(
     }
 }
 
-rawstd::Task<std::vector<rawstd::URI>>
+rawstd::Task<ResolvedTargets>
 Slot::resolve_targets(const RawstdUUID& id, const RawstdUUID& version_id) {
     const char* func_name = __FUNCTION__;
     rawstd::TraceEvent trace_event =
@@ -2013,8 +2013,29 @@ Slot::resolve_targets(const RawstdUUID& id, const RawstdUUID& version_id) {
     rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
 
     try {
-        std::vector<rawstd::URI> result = co_await _with_retry(
+        ResolvedTargets result = co_await _with_retry(
             func_name, trace_event, &Backend::resolve_targets, id, version_id
+        );
+        _finish(t_call);
+        co_return result;
+    } catch (...) {
+        _finish(t_call);
+        throw;
+    }
+}
+
+rawstd::Task<mds::WireChunkMembership> Slot::resolve_membership(
+    const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision
+) {
+    const char* func_name = __FUNCTION__;
+    rawstd::TraceEvent trace_event =
+        RAWSTD_TRACE_EVENT('c', "%s()\n", func_name);
+    rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
+
+    try {
+        mds::WireChunkMembership result = co_await _with_retry(
+            func_name, trace_event, &Backend::resolve_membership, id, offset,
+            revision
         );
         _finish(t_call);
         co_return result;

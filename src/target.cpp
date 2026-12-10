@@ -774,13 +774,13 @@ remove_many(rawio::Queue& queue, const std::vector<rawstd::URI>& targets) {
 
 // One location's worth of Target::_expand() -- same one-off shape as
 // meta_one() above, for Slot::resolve_targets().
-rawstd::Task<std::vector<rawstd::URI>> targets_one(
+rawstd::Task<rawstor::ResolvedTargets> targets_one(
     rawio::Queue& queue, rawstd::URI location, RawstdUUID id,
     RawstdUUID version_id
 ) {
     std::unique_ptr<rawstor::Slot> slot =
         co_await rawstor::Slot::create(queue, location);
-    std::vector<rawstd::URI> ret;
+    rawstor::ResolvedTargets ret;
     std::exception_ptr error;
     try {
         ret = co_await slot->resolve_targets(id, version_id);
@@ -1346,7 +1346,14 @@ TargetPath parse_target_path(const std::string& path) {
 // plain, non-mds:// target's URIs all carry no offset segment at all --
 // extract_offset()'s own default of 0 for all of them puts every one of
 // them in the same single bucket, the ordinary single-chunk case.
-Target::Target(const std::vector<rawstd::URI>& uris) {
+Target::Target(const std::vector<rawstd::URI>& uris) : Target(uris, nullptr) {
+}
+
+Target::Target(
+    const std::vector<rawstd::URI>& uris,
+    std::shared_ptr<const MembershipSource> source
+) :
+    _source(std::move(source)) {
     validate_not_empty(uris);
 
     // The whole target's own identity (Target's own class doc comment,
@@ -1880,10 +1887,15 @@ Target::_physical_chunks(rawio::Queue& queue) const {
 }
 
 rawstd::Task<Target> Target::_expand(rawio::Queue& queue) const {
-    std::vector<rawstd::URI> members = co_await targets_one(
-        queue, strip_path(_uris.front()), object_id(), _version_id
+    rawstd::URI mds = strip_path(_uris.front());
+    ResolvedTargets resolved =
+        co_await targets_one(queue, mds, object_id(), _version_id);
+    co_return Target(
+        resolved.targets,
+        std::make_shared<const MembershipSource>(
+            std::move(mds), object_id(), std::move(resolved.chunks)
+        )
     );
-    co_return Target(members);
 }
 
 rawstd::Task<std::vector<Target>> Target::slots(rawio::Queue& queue) const {
@@ -2159,7 +2171,7 @@ Target::open(rawio::Queue& queue, int flags) const {
     RawstdUUID last_version_id = extract_version_id(chunks.back().front());
     std::unique_ptr<Chunk> last = co_await Chunk::create(
         queue, chunk_locations.back(), last_id, last_offset, flags,
-        last_version_id
+        last_version_id, _source, chunks.size() - 1
     );
 
     uint64_t chunk_size = last->spec().chunk_size;
@@ -2222,7 +2234,7 @@ Target::open(rawio::Queue& queue, int flags) const {
 
     co_return std::unique_ptr<Object>(new MultiChunkObject(
         queue, last_id, last_version_id, size, chunk_size, flags,
-        std::move(chunk_locations), std::move(last)
+        std::move(chunk_locations), std::move(last), _source
     ));
 }
 

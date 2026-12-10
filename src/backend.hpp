@@ -10,6 +10,7 @@
 #include <rawstd/uuid.h>
 
 #include "ost_registration.hpp"
+#include "wire_membership.hpp"
 
 #include <rawstor/location.h>
 #include <rawstor/object.h>
@@ -19,6 +20,14 @@
 #include <vector>
 
 namespace rawstor {
+
+// What a placement authority answers for an object: the URIs of its
+// members, and the published membership record of each chunk, in chunk
+// order, as of the same moment.
+struct ResolvedTargets {
+    std::vector<rawstd::URI> targets;
+    std::vector<mds::WireChunkMembership> chunks;
+};
 
 // One list_chunks() entry: an id and every offset this one backend holds
 // for it (sorted ascending) -- one entry per id, not one per (id,
@@ -233,8 +242,16 @@ public:
     // caller can open the object's members directly instead of going
     // through this backend. Only a placement authority (mds::Backend) has
     // one to give; default: ENOTSUP.
-    virtual rawstd::Task<std::vector<rawstd::URI>>
+    virtual rawstd::Task<ResolvedTargets>
     resolve_targets(const RawstdUUID& id, const RawstdUUID& version_id = {});
+
+    // The membership record of the live chunk at `offset` of `id` by its
+    // exact `revision`: its ordered slots with their voters, and its
+    // phase. ESTALE for a revision the chunk does not have. Only a
+    // placement authority has records to give; default: ENOTSUP.
+    virtual rawstd::Task<mds::WireChunkMembership> resolve_membership(
+        const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision
+    );
 
     // The two requests of the chunk's configuration register
     // (docs/multiattach.md, "The register"), applied to this copy's record

@@ -4,6 +4,7 @@
 #include "config.h"
 #include "file_backend.hpp"
 #include "location.hpp"
+#include "membership_source.hpp"
 #include "opts.h"
 #include "ost_backend.hpp"
 #include "rate_pacer.hpp"
@@ -1216,7 +1217,8 @@ void Chunk::_unlock() noexcept {
 Chunk::Chunk(
     Private, rawio::Queue& queue, const RawstdUUID& id, uint64_t offset,
     bool readonly, bool force, RawstorObjectSpec spec, const RawstdUUID& owner,
-    std::vector<Member> members, std::shared_ptr<MirrorControl> control
+    std::vector<Member> members, std::shared_ptr<MirrorControl> control,
+    std::shared_ptr<const MembershipSource> source, size_t source_index
 ) :
     _queue(queue),
     _id(id),
@@ -1224,6 +1226,8 @@ Chunk::Chunk(
     _spec(spec),
     _owner(owner),
     _members(std::move(members)),
+    _source(std::move(source)),
+    _source_index(source_index),
     _readonly(readonly),
     _skip_quorum(readonly && force),
     _control(std::move(control)),
@@ -1535,7 +1539,8 @@ namespace rawstor {
 rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     rawio::Queue& queue, const std::vector<rawstd::URI>& locations,
     const RawstdUUID& id, uint64_t offset, int flags,
-    const RawstdUUID& version_id
+    const RawstdUUID& version_id,
+    std::shared_ptr<const MembershipSource> source, size_t source_index
 ) {
     if ((flags & ~(RAWSTOR_READONLY | RAWSTOR_FORCE)) != 0 ||
         (!rawstd_uuid_is_nil(&version_id) && (flags & RAWSTOR_READONLY) == 0)) {
@@ -1817,7 +1822,7 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     std::unique_ptr<Chunk> chunk = std::make_unique<Chunk>(
         Private(), queue, id, offset, (flags & RAWSTOR_READONLY) != 0,
         (flags & RAWSTOR_FORCE) != 0, std::move(spec), owner,
-        std::move(members), control
+        std::move(members), control, std::move(source), source_index
     );
     open_guard.opened = true;
 

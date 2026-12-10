@@ -26,6 +26,7 @@ namespace rawstor {
 class RatePacer;
 class Slot;
 class MirrorConfig;
+class MembershipSource;
 
 // IN_SYNC - the member carries every acknowledged write; serves I/O.
 // LEAVING - the member is being excluded, but its exclusion is not
@@ -96,6 +97,11 @@ private:
     // recreated later belongs to it too.
     RawstdUUID _owner;
     std::vector<Member> _members;
+
+    // Where this chunk's membership records come from, and the chunk's
+    // index in them: null for a chunk not opened through an mds:// target.
+    std::shared_ptr<const MembershipSource> _source;
+    size_t _source_index;
 
     // Opened RAWSTOR_READONLY (create()'s `flags`): nothing that would
     // write is ever done -- no DIRTY barrier, no read-repair, no reconnect
@@ -534,14 +540,17 @@ public:
     static rawstd::Task<std::unique_ptr<Chunk>> create(
         rawio::Queue& queue, const std::vector<rawstd::URI>& locations,
         const RawstdUUID& id, uint64_t offset, int flags,
-        const RawstdUUID& version_id
+        const RawstdUUID& version_id,
+        std::shared_ptr<const MembershipSource> source = nullptr,
+        size_t source_index = 0
     );
 
     Chunk(
         Private, rawio::Queue& queue, const RawstdUUID& id, uint64_t offset,
         bool readonly, bool force, RawstorObjectSpec spec,
         const RawstdUUID& owner, std::vector<Member> members,
-        std::shared_ptr<MirrorControl> control
+        std::shared_ptr<MirrorControl> control,
+        std::shared_ptr<const MembershipSource> source, size_t source_index
     );
     Chunk(const Chunk&) = delete;
     Chunk(Chunk&&) = delete;

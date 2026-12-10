@@ -32,6 +32,8 @@ namespace rawstor {
 
 class Target;
 
+class MembershipSource;
+
 // Forward-declared rather than #include "chunk.hpp": Object only ever
 // names Chunk by pointer here (ChunkEntry::chunk, _chunk()'s return
 // type), never needs its complete definition in this header, and
@@ -224,6 +226,9 @@ private:
     // the base Object's own `_version_id`) -- the same ones Target::open()
     // opened the eagerly opened last chunk with.
     int _flags;
+    // Where the chunks' membership records come from, for the Chunks it
+    // opens; null for a target that does not come from an MDS.
+    std::shared_ptr<const MembershipSource> _source;
     std::vector<ChunkEntry> _chunks;
 
     // Object is only ever built by Target::open() (a friend), which has
@@ -241,7 +246,8 @@ private:
         rawio::Queue& queue, const RawstdUUID& id, const RawstdUUID& version_id,
         uint64_t size, uint64_t chunk_size, int flags,
         std::vector<std::vector<rawstd::URI>> chunk_locations,
-        std::unique_ptr<Chunk> last_chunk
+        std::unique_ptr<Chunk> last_chunk,
+        std::shared_ptr<const MembershipSource> source
     );
 
     // Returns the chunk's already-open (or freshly opened) Chunk. A

@@ -2,6 +2,7 @@
 #define RAWSTOR_MDS_BACKEND_HPP
 
 #include "wire_backend.hpp"
+#include "wire_membership.hpp"
 
 #include <rawio/queue.hpp>
 
@@ -21,29 +22,6 @@
 
 namespace rawstor {
 namespace mds {
-
-struct WireSlot {
-    uint8_t slot_index;
-    RawstdUUID ost_id;
-    std::string location; /* location URI; empty = unresolved */
-    RawstorMemberRole member_role = RAWSTOR_MEMBER_DATA;
-    bool voter = false;
-    bool prev_voter = false;
-};
-
-/* A chunk's membership record, as RESOLVE_OBJECT names it (a nil revision:
- * none). */
-struct WireMembership {
-    RawstdUUID revision{};
-    RawstorObjectMembershipPhase phase = RAWSTOR_OBJECT_PHASE_SETTLED;
-    RawstdUUID plan_id{};
-};
-
-/* One chunk's membership record with its slots, by exact revision. */
-struct WireChunkMembership {
-    WireMembership membership;
-    std::vector<WireSlot> slots;
-};
 
 struct WireLayout {
     RawstdUUID id;
@@ -171,7 +149,7 @@ public:
     // EPROTO for an answer that is another record.
     rawstd::Task<WireChunkMembership> resolve_membership(
         const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision
-    );
+    ) override;
 
     // Makes `owner` the owner of the whole object: the MDS first, then every
     // member's own record, one at a time, and again until the MDS still has the
@@ -295,7 +273,7 @@ public:
     // not nil) as the multi-chunk target string of its real members: every
     // chunk's own member URIs, each one "<ost>/<id>/<offset>[/<version_id>]"
     // (chunk_slot_target() in mds_backend.cpp).
-    rawstd::Task<std::vector<rawstd::URI>> resolve_targets(
+    rawstd::Task<ResolvedTargets> resolve_targets(
         const RawstdUUID& id, const RawstdUUID& version_id = {}
     ) override;
 
