@@ -4,6 +4,8 @@
 #include "block_device.hpp"
 #include "types.hpp"
 
+#include <rawstd/coro.hpp>
+
 #include <array>
 #include <atomic>
 #include <condition_variable>
@@ -665,8 +667,9 @@ private:
     Superblock make_superblock(const MetaSegEntry& tail);
     bool flush_sub_au_cache();
     bool submit_pending_io(bool do_fsync, uint64_t want_seq = 0);
-    bool submit_pending_io_under_flush_lane(
-        bool do_fsync, uint64_t& done_seq, bool allow_auto_compact
+    rawstd::Task<bool> flush_wave(
+        AsyncIoQueue* q, bool do_fsync, uint64_t& done_seq,
+        bool allow_auto_compact
     );
     inline void wait_if_compact_quiesced() {
         if (__builtin_expect(
@@ -676,33 +679,25 @@ private:
         wait_compact_quiesce_slow();
     }
     void wait_compact_quiesce_slow();
-    bool append_meta_batch_under_flush_mu(
-        uint32_t flags, const void* payload, uint32_t payload_bytes,
-        uint32_t record_count, std::vector<IoRequest>& extra_reqs,
-        uint64_t& out_batch_lsn, bool do_submit_now
-    );
-    bool enqueue_meta_batch_async(
+    bool enqueue_meta_batch(
         uint32_t flags, const void* payload, uint32_t payload_bytes,
         uint32_t record_count, std::vector<AlignedBuffer>& owned_bufs,
         std::vector<IoRequest>& reqs, uint64_t& out_batch_lsn
     );
     FilteredMetaSeg
     parse_and_filter_meta_seg(const uint8_t* seg_data, uint64_t start_lsn);
-    bool compact_oldest_meta_seg_under_flush_mu(
-        bool force_quiesce = false, bool* out_skipped_dirty = nullptr
-    );
     struct AsyncQuiesceGuard {
         explicit AsyncQuiesceGuard(Store* s) : store(s) {}
         Store* store;
         ~AsyncQuiesceGuard();
     };
-    void compact_oldest_meta_seg_async(
-        AsyncIoQueue* q, std::function<void(bool)> done_cb,
-        std::shared_ptr<AsyncQuiesceGuard> quiesce_guard = nullptr
+    rawstd::Task<bool> compact_oldest_meta_seg(
+        AsyncIoQueue* q, bool force_quiesce = false,
+        bool* out_skipped_dirty = nullptr
     );
     bool should_auto_compact() const;
     bool should_force_compact_quiesce() const;
-    bool write_superblock(const MetaSegEntry* override_tail = nullptr);
+    bool write_superblock();
     bool lookup_staged_slot(uint32_t pba, uint8_t* dst) const;
 
     // Recovery helpers
@@ -730,7 +725,7 @@ private:
     std::atomic<uint64_t> staged_seq_{0};
     std::atomic<uint64_t> flushed_seq_{0};
 
-    // Superblock & dynamic linked META-segment chain (owned by flush_io_mu_)
+    // Superblock & dynamic linked META-segment chain (owned by the flush lane)
     uint64_t sb_seqno_ = 0;
     std::deque<MetaSegEntry>
         meta_chain_;             // front = meta_tail_seg, back = meta_head_seg
@@ -817,13 +812,12 @@ private:
         bool last_ok, uint64_t done_seq,
         std::function<void(bool)> leader_cb = {}
     );
-    void start_async_flush_wave(
-        AsyncIoQueue* q, std::function<void(bool)> cb,
-        bool allow_auto_compact = true, bool release_lane = true
-    );
+    rawstd::DetachedTask
+    run_async_flush_wave(AsyncIoQueue* q, std::function<void(bool)> cb);
+    void start_async_flush_wave(AsyncIoQueue* q, std::function<void(bool)> cb);
 
-    // Reusable aligned buffer for meta batch writes (owned by flush_io_mu_)
     AlignedBuffer meta_io_buf_;
+    bool meta_io_buf_in_reqs_ = false;
 
     // Telemetry
     StoreStats stats_;

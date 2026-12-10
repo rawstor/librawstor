@@ -5,7 +5,8 @@ AM_CXXFLAGS = $(GENERIC_CXXFLAGS) \
               $(ASAN_CFLAGS) \
               $(LIBXXHASH_CFLAGS) \
               -I$(top_srcdir)/librawlogstore/include \
-              -I$(top_srcdir)/librawio/include
+              -I$(top_srcdir)/librawio/include \
+              -I$(top_srcdir)/librawstd/include
 
 AM_LDFLAGS = $(ASAN_LDFLAGS)
 

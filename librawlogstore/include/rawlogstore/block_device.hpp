@@ -11,6 +11,14 @@
 
 namespace rawlog {
 
+struct IoRequest {
+    enum class Op : uint8_t { READ, WRITE };
+    Op op = Op::READ;
+    uint64_t offset = 0;
+    uint32_t length = 0;
+    void* buf = nullptr;
+};
+
 // Non-blocking async I/O queue interface mirroring librawstor's rawio::Queue
 // (allows OST worker threads to pass their own io_uring event loop directly
 // into Store).
@@ -24,20 +32,15 @@ public:
         uint64_t offset, const void* buf, size_t len,
         std::function<void(int err)> cb
     ) = 0;
+    virtual void submit_batch(
+        const std::vector<IoRequest>& reqs, std::function<void(int err)> cb
+    );
     virtual void fsync(std::function<void(int err)> cb) = 0;
     virtual size_t submit_and_poll(size_t min_complete = 0) = 0;
     // Identifies the underlying event loop so multiple adapters on the same
     // loop (e.g. multiple Backend handles on one OST worker's rawio::Queue)
     // share the flush lane.
     virtual const void* loop_key() const { return this; }
-};
-
-struct IoRequest {
-    enum class Op : uint8_t { READ, WRITE };
-    Op op = Op::READ;
-    uint64_t offset = 0;
-    uint32_t length = 0;
-    void* buf = nullptr;
 };
 
 class BlockDevice {
@@ -183,6 +186,12 @@ public:
         std::function<void(int err)> cb
     ) override {
         bool ok = dev_->pwrite_exact(offset, buf, len);
+        cb(ok ? 0 : -EIO);
+    }
+    void submit_batch(
+        const std::vector<IoRequest>& reqs, std::function<void(int err)> cb
+    ) override {
+        bool ok = dev_->submit_batch(reqs);
         cb(ok ? 0 : -EIO);
     }
     void fsync(std::function<void(int err)> cb) override {

@@ -383,6 +383,66 @@ FaultInjectDevice::simulate_clean_power_loss() const {
     return std::make_unique<FaultInjectDevice>(durable_);
 }
 
+void AsyncIoQueue::submit_batch(
+    const std::vector<IoRequest>& reqs, std::function<void(int err)> cb
+) {
+    if (reqs.empty()) {
+        cb(0);
+        return;
+    }
+
+    struct BatchState {
+        explicit BatchState(size_t n, std::function<void(int)> done) :
+            remaining(n),
+            cb(std::move(done)) {}
+
+        std::atomic<size_t> remaining;
+        std::atomic<bool> failed{false};
+        std::mutex mu;
+        bool submitting = true;
+        bool deferred = false;
+        std::function<void(int)> cb;
+    };
+
+    auto state = std::make_shared<BatchState>(reqs.size(), std::move(cb));
+    for (const auto& r : reqs) {
+        auto complete = [state](int err) {
+            if (err != 0)
+                state->failed.store(true, std::memory_order_relaxed);
+            if (state->remaining.fetch_sub(1, std::memory_order_acq_rel) != 1)
+                return;
+
+            bool call_cb = false;
+            {
+                std::lock_guard<std::mutex> lk(state->mu);
+                if (state->submitting) {
+                    state->deferred = true;
+                } else {
+                    call_cb = true;
+                }
+            }
+            if (call_cb)
+                state->cb(
+                    state->failed.load(std::memory_order_relaxed) ? -EIO : 0
+                );
+        };
+        if (r.op == IoRequest::Op::READ) {
+            pread(r.offset, r.buf, r.length, complete);
+        } else {
+            pwrite(r.offset, r.buf, r.length, complete);
+        }
+    }
+
+    bool call_cb = false;
+    {
+        std::lock_guard<std::mutex> lk(state->mu);
+        state->submitting = false;
+        call_cb = state->deferred;
+    }
+    if (call_cb)
+        state->cb(state->failed.load(std::memory_order_relaxed) ? -EIO : 0);
+}
+
 // ---------------- IoUringAsyncQueue ----------------
 
 IoUringAsyncQueue::IoUringAsyncQueue(int fd, uint32_t queue_depth) : fd_(fd) {

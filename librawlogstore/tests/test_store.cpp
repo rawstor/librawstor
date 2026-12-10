@@ -1092,7 +1092,7 @@ void test_async_flush_compaction_and_mixed_sync() {
         std::vector<uint8_t> last_blk;
         // Each flush writes at least 1 4 KiB meta batch; 256 KiB seg holds ~63
         // batches -> 220 async flushes cross > 3 META segments and trigger
-        // compact_oldest_meta_seg_async!
+        // incremental compaction.
         for (int iter = 0; iter < 220; ++iter) {
             last_blk = make_pattern(4096, 1, 88000 + iter);
             assert(store->write(1, iter % 16, last_blk.data(), 1));
