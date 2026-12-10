@@ -93,11 +93,17 @@ void decode_chunk(
         slots[s].prev_voter = wire_slot.flags & RAWSTOR_OBJ_SLOT_PREV_VOTER;
         slots[s].location.resize(wire_slot.location_len);
         take_bytes(data, off, slots[s].location.data(), wire_slot.location_len);
-        // The MDS names the OST at this address: a TLS connection to it
-        // must be to that OST.
-        if (!slots[s].location.empty()) {
+    }
+}
+
+// The MDS names the OST at each address: a TLS connection to it must be to
+// that OST. Published only once the whole reply has been accepted, since the
+// table is process-wide.
+void expect_osts(const std::vector<WireSlot>& slots) {
+    for (const WireSlot& slot : slots) {
+        if (!slot.location.empty()) {
             rawstor::tls::expect_ost(
-                rawstd::URI(slots[s].location).host(), slots[s].ost_id
+                rawstd::URI(slot.location).host(), slot.ost_id
             );
         }
     }
@@ -135,6 +141,9 @@ WireLayout decode_object_layout(const std::vector<unsigned char>& data) {
 
     for (uint32_t i = 0; i < descriptor.nchunks; ++i) {
         decode_chunk(data, off, layout.memberships[i], layout.chunks[i]);
+    }
+    for (const std::vector<WireSlot>& slots : layout.chunks) {
+        expect_osts(slots);
     }
 
     return layout;
@@ -450,6 +459,7 @@ rawstd::Task<WireChunkMembership> Backend::resolve_membership(
         rawstd_uuid_cmp(&ret.membership.revision, &revision) != 0) {
         RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
     }
+    expect_osts(ret.slots);
     co_return ret;
 }
 
