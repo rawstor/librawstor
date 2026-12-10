@@ -730,7 +730,7 @@ ObjectStore::Access ObjectStore::authorize(
     if (peer->type() == rawtls::Type::admin) {
         switch (command) {
         case RAWSTOR_CMD_SET_OBJECT:
-        case RAWSTOR_CMD_RESOLVE:
+        case RAWSTOR_CMD_RESOLVE_OBJECT:
         case RAWSTOR_CMD_RESOLVE_MEMBERSHIP:
         case RAWSTOR_CMD_LIST:
         case RAWSTOR_CMD_LIST_VERSIONS:
@@ -778,7 +778,7 @@ ObjectStore::Access ObjectStore::authorize(
     }
     if (rawstd_uuid_is_nil(&object)) {
         switch (command) {
-        case RAWSTOR_CMD_RESOLVE:
+        case RAWSTOR_CMD_RESOLVE_OBJECT:
         case RAWSTOR_CMD_RESOLVE_MEMBERSHIP:
         case RAWSTOR_CMD_LIST_VERSIONS:
         case RAWSTOR_CMD_OBJ_RESIZE:
@@ -821,7 +821,7 @@ ObjectStore::Access ObjectStore::authorize(
     case RAWSTOR_CMD_LIST:
         required = RAWSTOR_PERM_READ;
         break;
-    case RAWSTOR_CMD_RESOLVE:
+    case RAWSTOR_CMD_RESOLVE_OBJECT:
     case RAWSTOR_CMD_RESOLVE_MEMBERSHIP:
         break;
     case RAWSTOR_CMD_LIST_VERSIONS:

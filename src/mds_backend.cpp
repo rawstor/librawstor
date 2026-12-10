@@ -58,7 +58,7 @@ void take_bytes(
     off += size;
 }
 
-// One chunk's entry and its slots, as RESOLVE and RESOLVE_MEMBERSHIP lay
+// One chunk's entry and its slots, as RESOLVE_OBJECT and RESOLVE_MEMBERSHIP lay
 // them out (RawstorFrameObjChunkEntry, then its width RawstorFrameObjChunkSlot
 // records, each followed by its location).
 void decode_chunk(
@@ -109,7 +109,7 @@ void expect_osts(const std::vector<WireSlot>& slots) {
     }
 }
 
-// Deserializes an RESOLVE response payload (descriptor + per-chunk
+// Deserializes a RESOLVE_OBJECT response payload (descriptor + per-chunk
 // entries + slots -- docs/mds.md, "Wire protocol"; the exact inverse of
 // mds/client.cpp's encode_object_layout()) into a WireLayout.
 WireLayout decode_object_layout(const std::vector<unsigned char>& data) {
@@ -414,12 +414,12 @@ rawstd::Task<uint64_t> Backend::_obj_create(
 }
 
 rawstd::Task<WireLayout>
-Backend::_resolve(const RawstdUUID& id, const RawstdUUID& version_id) {
+Backend::_resolve_object(const RawstdUUID& id, const RawstdUUID& version_id) {
     RawstorFrameBasic request{
         .head =
             {
                 .magic = RAWSTOR_MAGIC,
-                .cmd = RAWSTOR_CMD_RESOLVE,
+                .cmd = RAWSTOR_CMD_RESOLVE_OBJECT,
                 .cid = 0,
             },
         .payload = {.object_id = {}, .offset = 0, .version_id = {}, .val = 0},
@@ -428,7 +428,7 @@ Backend::_resolve(const RawstdUUID& id, const RawstdUUID& version_id) {
     uuid_to_bytes(version_id, request.payload.version_id);
 
     std::vector<unsigned char> data = co_await exchange(
-        &request, sizeof(request), RAWSTOR_CMD_RESOLVE, SIZE_MAX
+        &request, sizeof(request), RAWSTOR_CMD_RESOLVE_OBJECT, SIZE_MAX
     );
     co_return decode_object_layout(data);
 }
@@ -672,7 +672,7 @@ rawstd::Task<void> Backend::list_chunks(
 
     WireLayout layout;
     try {
-        layout = co_await _resolve(id, version_id);
+        layout = co_await _resolve_object(id, version_id);
     } catch (const std::system_error& e) {
         if (e.code().value() != ENOENT) {
             throw;
@@ -779,7 +779,7 @@ rawstd::Task<void> Backend::create(
     );
 
     /* Materialize every chunk object on its OSTs. */
-    WireLayout layout = co_await _resolve(id, RawstdUUID{});
+    WireLayout layout = co_await _resolve_object(id, RawstdUUID{});
 
     // co_await isn't allowed inside a catch block, so the failure is only
     // recorded here; rolling back happens just below, outside the
@@ -886,7 +886,7 @@ rawstd::Task<void> Backend::resize(
     }
 
     /* For the chunk_size to validate new_size against. */
-    WireLayout before = co_await _resolve(id, RawstdUUID{});
+    WireLayout before = co_await _resolve_object(id, RawstdUUID{});
 
     // Growth only ever adds whole chunks (create()'s own invariant: every
     // chunk is exactly chunk_size), and an object without a chunk_size
@@ -906,7 +906,7 @@ rawstd::Task<void> Backend::resize(
         co_await _obj_resize(idempotency_key, id, new_size);
 
     /* Re-fetch: the layout now has whatever new chunks the MDS reserved. */
-    WireLayout after = co_await _resolve(id, RawstdUUID{});
+    WireLayout after = co_await _resolve_object(id, RawstdUUID{});
 
     /* The new chunks belong to the object's own owner, as the MDS has it. */
     RawstdUUID owner = resized.owner;
@@ -1101,7 +1101,7 @@ rawstd::Task<void> Backend::set_owner(
     // A transfer storm can go on, but not forever.
     const unsigned int max_rounds = 16;
     for (unsigned int round = 0; round < max_rounds; ++round) {
-        WireLayout layout = co_await _resolve(id, RawstdUUID{});
+        WireLayout layout = co_await _resolve_object(id, RawstdUUID{});
         co_await _set_members_owner(layout, 0, layout.chunks.size(), written);
 
         RawstdUUID current = co_await _obj_transfer(idempotency_key, id, owner);
@@ -1126,7 +1126,7 @@ rawstd::Task<void> Backend::create_version(
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
 
-    WireLayout layout = co_await _resolve(id, RawstdUUID{});
+    WireLayout layout = co_await _resolve_object(id, RawstdUUID{});
 
     /*
      * The write barrier (docs/mds.md, "Versions"): every DATA member of
@@ -1305,7 +1305,7 @@ rawstd::Task<void> Backend::_remove_version(
      * members it recorded -- a member that no longer resolves (location
      * changed, OST replaced) is left for the reconstruct scan.
      */
-    WireLayout layout = co_await _resolve(id, RawstdUUID{});
+    WireLayout layout = co_await _resolve_object(id, RawstdUUID{});
 
     std::exception_ptr error;
     for (const mds::WireVersionMember& m : members) {
@@ -1358,7 +1358,7 @@ rawstd::Task<void> Backend::_remove_version(
 rawstd::Task<std::vector<RawstorObjectMeta>> Backend::meta(
     const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id
 ) {
-    WireLayout layout = co_await _resolve(id, version_id);
+    WireLayout layout = co_await _resolve_object(id, version_id);
     uint64_t index = chunk_index_at(layout, offset);
     std::vector<RawstorObjectMeta> ret = co_await resolve_meta(
         _queue, chunk_locations(layout, index), id, offset, version_id
@@ -1404,7 +1404,7 @@ Backend::set_object(const RawstdUUID&, const RawstdUUID&, uint64_t, int) {
 
 rawstd::Task<std::vector<rawstd::URI>>
 Backend::resolve_targets(const RawstdUUID& id, const RawstdUUID& version_id) {
-    WireLayout layout = co_await _resolve(id, version_id);
+    WireLayout layout = co_await _resolve_object(id, version_id);
     co_return build_target_uris(layout, version_id);
 }
 

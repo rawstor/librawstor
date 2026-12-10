@@ -1931,10 +1931,12 @@ TEST_F(
             EXPECT_EQ(e.code().value(), expected);
         }
     };
-    error(EACCES, [&] { store.authorize(&peer, RAWSTOR_CMD_RESOLVE, object); });
+    error(EACCES, [&] {
+        store.authorize(&peer, RAWSTOR_CMD_RESOLVE_OBJECT, object);
+    });
     peer.permissions({RAWSTOR_ROLE_READER, {}});
     EXPECT_EQ(
-        store.authorize(&peer, RAWSTOR_CMD_RESOLVE, object).permissions,
+        store.authorize(&peer, RAWSTOR_CMD_RESOLVE_OBJECT, object).permissions,
         RAWSTOR_PERM_READ
     );
     error(EACCES, [&] {
@@ -1972,11 +1974,13 @@ TEST_F(
         store.authorize(&peer, RAWSTOR_CMD_OBJ_REMOVE, object);
     });
     EXPECT_EQ(
-        store.authorize(&peer, RAWSTOR_CMD_RESOLVE, object).permissions,
+        store.authorize(&peer, RAWSTOR_CMD_RESOLVE_OBJECT, object).permissions,
         RAWSTOR_PERM_READ
     );
     store.transfer(make_id(), object, other);
-    error(ENOENT, [&] { store.authorize(&peer, RAWSTOR_CMD_RESOLVE, object); });
+    error(ENOENT, [&] {
+        store.authorize(&peer, RAWSTOR_CMD_RESOLVE_OBJECT, object);
+    });
     peer.permissions({});
     error(EACCES, [&] { store.authorize(&peer, RAWSTOR_CMD_LIST); });
 }
@@ -2004,7 +2008,8 @@ TEST_F(
         std::system_error
     );
     EXPECT_THROW(
-        store.authorize(&peer, RAWSTOR_CMD_RESOLVE, object), std::system_error
+        store.authorize(&peer, RAWSTOR_CMD_RESOLVE_OBJECT, object),
+        std::system_error
     );
     peer.permissions({});
     EXPECT_THROW(
@@ -2086,10 +2091,12 @@ TEST_F(
     peer.permissions({RAWSTOR_ROLE_NONE, {{object_text, 3}}});
     EXPECT_NO_THROW(store.authorize(&peer, RAWSTOR_CMD_SET_OBJECT));
     EXPECT_EQ(
-        store.authorize(&peer, RAWSTOR_CMD_RESOLVE, object).permissions, 3u
+        store.authorize(&peer, RAWSTOR_CMD_RESOLVE_OBJECT, object).permissions,
+        3u
     );
     EXPECT_THROW(
-        store.authorize(&peer, RAWSTOR_CMD_RESOLVE, other), std::system_error
+        store.authorize(&peer, RAWSTOR_CMD_RESOLVE_OBJECT, other),
+        std::system_error
     );
     EXPECT_THROW(
         store.authorize(&peer, RAWSTOR_CMD_OBJ_REMOVE, object),

@@ -10,7 +10,7 @@ numbers its stages separately.
 |---|---|---|---|
 | `rawstor-mds` server, `-w/--workers` threads | 1 | ✅ | `mds/src/main.cpp`, `mds/src/server.cpp` |
 | SQLite store (WAL, `synchronous=FULL`) | 1 | ✅ | `mds/src/store.cpp`, `mds/src/sqlite_database.cpp` |
-| `OBJ_CREATE` / `RESOLVE` / `OBJ_RESIZE` / `OBJ_REMOVE` | 1 | ✅ | `mds/src/client.cpp`, `src/mds_backend.cpp` |
+| `OBJ_CREATE` / `RESOLVE_OBJECT` / `OBJ_RESIZE` / `OBJ_REMOVE` | 1 | ✅ | `mds/src/client.cpp`, `src/mds_backend.cpp` |
 | Immutable membership records per chunk, `RESOLVE_MEMBERSHIP` | 1 | ✅ | `mds/src/store.cpp`, `mds/src/client.cpp`; [Migration](migration.md#immutable-membership-records-in-mds) |
 | Explicit chunk layout, client-side routing by chunk | 1 | ✅ | `src/mds_backend.cpp`, `src/object.cpp` |
 | Weighted HRW placement, `failure_domain`, `stripe_width` | 1 | ✅ | `mds/src/placement.cpp` |
@@ -79,7 +79,7 @@ flowchart TB
 
     OSTs -. "OST_REGISTER every heartbeat:<br/>location, domain, weight, sample" .-> Topo
     Topo --- MDS
-    Client -- "control: OBJ_CREATE / RESOLVE / OBJ_RESIZE /<br/>OBJ_REMOVE / OBJ_*_VERSION*" --> MDS
+    Client -- "control: OBJ_CREATE / RESOLVE_OBJECT / OBJ_RESIZE /<br/>OBJ_REMOVE / OBJ_*_VERSION*" --> MDS
     MDS -- "chunk layout: slots + OST locations" --> Client
     Client == "data: READ / WRITE / ... to each chunk's OSTs<br/>(MDS not involved)" ==> OSTs
     MDS -. "reconstruct: LIST + META" .-> OSTs
@@ -220,7 +220,7 @@ struct RawstorFrameBasicPayload {
 ```
 
 Every chunk-level command (SET_OBJECT, RELEASE, CREATE_VERSION, META, …) and
-RESOLVE rides this payload; `version_id` nil means "live" -- RELEASE
+RESOLVE_OBJECT rides this payload; `version_id` nil means "live" -- RELEASE
 removes the live version this way, and with a non-nil `version_id` the
 same command removes that one version. Commands that never bind a version
 leave it nil. OBJ_RESIZE, OBJ_REMOVE and OBJ_REMOVE_VERSION ride
@@ -473,7 +473,7 @@ sequenceDiagram
     C->>M: OBJ_RESIZE(id, idempotency_key, new_size)
     M->>M: idempotency_key already applied: replay
     M-->>C: the recorded revision, old_nchunks
-    C->>M: RESOLVE(id)
+    C->>M: RESOLVE_OBJECT(id)
     M-->>C: layout with the new chunks
     C->>O: create chunks old_nchunks.. (EEXIST = already there)
 ```
@@ -487,7 +487,7 @@ reserved ranges per role:
 ```
 0x00, 0x07  session:     SET_OBJECT, HANDSHAKE         // every role
 0x01..  data:            READ, WRITE, DISCARD, ALLOCATE, RELEASE, FLUSH
-0x40..  object (MDS):    OBJ_CREATE, RESOLVE, OBJ_RESIZE, OBJ_REMOVE,
+0x40..  object (MDS):    OBJ_CREATE, RESOLVE_OBJECT, OBJ_RESIZE, OBJ_REMOVE,
                          OBJ_COMMIT_VERSION, OBJ_REMOVE_VERSION,
                          OBJ_TRANSFER, OST_REGISTER, RESOLVE_MEMBERSHIP
 ```
@@ -518,7 +518,7 @@ Role matrix:
 Consequence: **a witness needs no new server.** A metadata-only
 member on a plain `rawstor-ost` already speaks the witness subset.
 
-Example `CMD_RESOLVE`:
+Example `CMD_RESOLVE_OBJECT`:
 ```
 req  body: { id[16], version_id[16] }                      // nil = live
 resp: { res, len, hash }; body:
@@ -659,7 +659,7 @@ sequenceDiagram
     participant M as rawstor-mds
     participant A as OST a
     participant B as OST b
-    C->>M: RESOLVE(id)
+    C->>M: RESOLVE_OBJECT(id)
     M-->>C: descriptor + chunk layout (slots, locations)
     Note over C: layout cached, MDS is off the I/O path from here
     par one connection per OST and object
@@ -707,7 +707,7 @@ summary, not peer IDs, addresses, lists or voter masks. Their own registration
 IDs identify the endpoints in a reconstruct scan. Revision is neither a quorum
 certificate nor a substitute for epoch fencing.
 
-Ordinary `RESOLVE` returns the published membership for bootstrap; exact
+Ordinary `RESOLVE_OBJECT` returns the published membership for bootstrap; exact
 lookup uses object, chunk and revision; a revision the chunk does not have
 returns `-ESTALE`. A client seeing an uncached revision
 obtains its record before using it. Cached membership supports I/O without
@@ -853,7 +853,7 @@ The plan closes this with a state on the version, so that a version is only
 visible once the orchestrator has verified its barrier:
 
 - **`PENDING` / `VALID`.** `OBJ_COMMIT_VERSION` registers the version as
-  `PENDING`: `rawstor version list`, `SET_OBJECT` of its `version_id` and `RESOLVE`
+  `PENDING`: `rawstor version list`, `SET_OBJECT` of its `version_id` and `RESOLVE_OBJECT`
   do not see it. After every member answered `THAW` successfully the
   orchestrator sends `OBJ_CONFIRM_VERSION` (idempotent, like the other
   mutations) and the version becomes `VALID`. A `THAW` that failed or answered
@@ -927,7 +927,7 @@ visible once the orchestrator has verified its barrier:
   (`mds://host:port/<id>/<version_id>` for the whole logical object,
   `mds://host:port/<id>/0/<version_id>` for its first logical chunk, or
   `ost://…/<uuid>/0/<version_id>` for a physical chunk member), `version_id` a UUID
-  string; the wire carries it in SET_OBJECT's/RESOLVE's own
+  string; the wire carries it in SET_OBJECT's/RESOLVE_OBJECT's own
   `version_id[16]` field (`RawstorFrameBasicPayload`), and META answers
   about that version's own copy the same way. A version opens read-only
   only, and **never takes part in the mirror's live state machine**: no
@@ -1254,7 +1254,7 @@ database](migration.md#reconstructing-after-loss-of-the-mds-database).
   Existing chunks keep their placement — the layout is explicit — so only a
   post-disaster resize places new chunks under the reset policy.
 - **Degraded chunks reconstruct degraded:** a chunk with some copies lost
-  keeps its surviving slots and `RESOLVE` serves them (the mirror layer
+  keeps its surviving slots and `RESOLVE_OBJECT` serves them (the mirror layer
   owns the redundancy question). A chunk with **no** surviving copy fails
   the whole reconstruct loudly — the MDS must not pretend the object is
   whole, and it cannot invent data.

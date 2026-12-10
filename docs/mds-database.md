@@ -28,7 +28,7 @@ same object, offset and revision: each with its `member_role` (`1` DATA,
 `2` WITNESS) and whether it counts in the record's voter set (`voter`) and,
 during a joint change, in the previous one (`prev_voter`). A revision is a
 UUID the MDS draws. One record per chunk is `published`:
-the one `RESOLVE` returns.
+the one `RESOLVE_OBJECT` returns.
 
 ```mermaid
 classDiagram

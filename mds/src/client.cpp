@@ -118,9 +118,9 @@ void encode_chunk(
     }
 }
 
-// Serializes an ObjectLayout into an RESOLVE response payload: descriptor,
-// then one RawstorFrameObjChunkEntry + its width RawstorFrameObjChunkSlot
-// records per chunk (docs/mds.md, "Wire protocol").
+// Serializes an ObjectLayout into a RESOLVE_OBJECT response payload:
+// descriptor, then one RawstorFrameObjChunkEntry + its width
+// RawstorFrameObjChunkSlot records per chunk (docs/mds.md, "Wire protocol").
 std::vector<unsigned char>
 encode_object_layout(const Topology& topology, const ObjectLayout& layout) {
     RawstorFrameObjDescriptorPayload descriptor{};
@@ -600,7 +600,7 @@ rawstd::Task<void> Client::_dispatch(
         }
         break;
     }
-    case RAWSTOR_CMD_RESOLVE: {
+    case RAWSTOR_CMD_RESOLVE_OBJECT: {
         RawstorFrameBasicPayload payload;
         co_await recv_all(stream, &payload, sizeof(payload));
         int32_t res = 0;

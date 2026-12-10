@@ -31,7 +31,8 @@ struct WireSlot {
     bool prev_voter = false;
 };
 
-/* A chunk's membership record, as RESOLVE names it (a nil revision: none). */
+/* A chunk's membership record, as RESOLVE_OBJECT names it (a nil revision:
+ * none). */
 struct WireMembership {
     RawstdUUID revision{};
     RawstorObjectMembershipPhase phase = RAWSTOR_OBJECT_PHASE_SETTLED;
@@ -94,7 +95,7 @@ private:
     );
 
     rawstd::Task<WireLayout>
-    _resolve(const RawstdUUID& id, const RawstdUUID& version_id);
+    _resolve_object(const RawstdUUID& id, const RawstdUUID& version_id);
 
     rawstd::Task<WireResized> _obj_resize(
         const RawstdUUID& idempotency_key, const RawstdUUID& id,

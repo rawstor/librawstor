@@ -29,7 +29,7 @@ Legend: ✅ implemented · 🟡 partial · ❌ not implemented yet.
 | Write barrier: `FREEZE` `THAW` | ✅ | OST `ost/src/freeze_gate.cpp`, `ost/src/client.cpp` + `src/wire_backend.cpp` |
 | `LIST`, `LOCATION_INFO` | ✅ | OST and MDS servers, both clients |
 | `LIST_LOCATIONS`: the locations of an MDS topology | ✅ | MDS server, `src/wire_backend.cpp`; an OST answers `-ENOSYS` |
-| Object: `OBJ_CREATE` `RESOLVE` `RESOLVE_MEMBERSHIP` `OBJ_RESIZE` `OBJ_REMOVE` | ✅ | MDS server + `src/mds_backend.cpp` |
+| Object: `OBJ_CREATE` `RESOLVE_OBJECT` `RESOLVE_MEMBERSHIP` `OBJ_RESIZE` `OBJ_REMOVE` | ✅ | MDS server + `src/mds_backend.cpp` |
 | Object versions: `OBJ_COMMIT_VERSION` `OBJ_REMOVE_VERSION` | ✅ | MDS server + `src/mds_backend.cpp` |
 | `idempotency_key` on mutating `OBJ_*` | ✅ | `mds/src/store.cpp` (`applied_mutations`) |
 | `-ENOSYS` for commands outside a server's role | ✅ | `ost/src/client.cpp`, `mds/src/client.cpp` |
@@ -130,7 +130,7 @@ role), `0x01..0x1f` data (OST), `0x20..0x3f` metadata shared by OST and MDS,
 | `0x20` | Reserved | — | — | — |
 | `0x21` | `LIST_LOCATIONS` | MDS | ListLocations | Location rows |
 | `0x40` | `OBJ_CREATE` | MDS | ObjCreate | ObjCreated |
-| `0x41` | `RESOLVE` | MDS | Basic (`version_id`, nil = live) | ObjDescriptor + chunks |
+| `0x41` | `RESOLVE_OBJECT` | MDS | Basic (`version_id`, nil = live) | ObjDescriptor + chunks |
 | `0x42` | `OBJ_RESIZE` | MDS | ObjOp (`val` = new size) | ObjResized |
 | `0x43` | `OBJ_REMOVE` | MDS | ObjOp | ObjDescriptor + chunks (the removed layout) |
 | `0x45` | `OBJ_COMMIT_VERSION` | MDS | ObjCommitVersion + members | ObjVersionCommitted |
@@ -188,9 +188,9 @@ follows right after.
 
 Shared by every command that only names an object: `RELEASE`,
 `CREATE_VERSION`, `META`, `LOCATION_INFO`, `FLUSH`, `FREEZE`, `THAW` and the
-MDS's `RESOLVE`. `offset` is the chunk offset of the object `object_id` names
+MDS's `RESOLVE_OBJECT`. `offset` is the chunk offset of the object `object_id` names
 (0 for a plain object); `version_id` binds a version for `RELEASE`,
-`CREATE_VERSION`, `META` and `RESOLVE` (nil = live), and is the holder's token
+`CREATE_VERSION`, `META` and `RESOLVE_OBJECT` (nil = live), and is the holder's token
 for `FREEZE`/`THAW`; `val` is command-specific: `FLUSH` carries the writer's
 epoch in it, as IO does, `FREEZE` the lease in milliseconds.
 
@@ -920,7 +920,7 @@ from, so a retried resize still knows which chunks it has to create, and the
 
 ### ObjDescriptor — 56 bytes, then the chunk layout
 
-`RESOLVE`'s reply (and `OBJ_REMOVE`'s: the layout the object had): the
+`RESOLVE_OBJECT`'s reply (and `OBJ_REMOVE`'s: the layout the object had): the
 descriptor, then `nchunks` chunk entries of 34 bytes, each followed by its
 `width` slots. A slot is 21 bytes followed by `location_len` bytes of its OST's
 location URI (e.g. `ost://host:7777`, not null-terminated); `location_len` is 0
@@ -1167,7 +1167,7 @@ address was listed.
 ## Authorization
 
 MDS and OST read the access policy from the authenticated leaf certificate.
-No authorization payload is added to `RESOLVE` or `OBJ_REMOVE` layouts; their
+No authorization payload is added to `RESOLVE_OBJECT` or `OBJ_REMOVE` layouts; their
 chunk slots contain the member identity and location. Both services check
 certificate expiry for new account commands, the closed command table in
 [Security](security.md#roles-and-permissions-per-command), object restrictions and

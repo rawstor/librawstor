@@ -79,7 +79,7 @@ extern "C" {
 /*
  * Removes an object/chunk -- or, if `version_id` is non-nil, one previously
  * created version of it instead (nil-means-live, same convention as
- * SET_OBJECT/RESOLVE) -- rides RawstorFrameBasicPayload.
+ * SET_OBJECT/RESOLVE_OBJECT) -- rides RawstorFrameBasicPayload.
  */
 #define RAWSTOR_CMD_RELEASE 0x05
 #define RAWSTOR_CMD_LIST 0x06
@@ -166,7 +166,7 @@ extern "C" {
 
 /*
  * Object (MDS) commands -- docs/mds.md, "Wire protocol": create/resolve/
- * resize/remove a whole, possibly multi-chunk mds:// object. RESOLVE
+ * resize/remove a whole, possibly multi-chunk mds:// object. RESOLVE_OBJECT
  * rides RawstorFrameBasicPayload (object_id = id, version_id = the bound
  * version, nil = live). The mutating ones carry an idempotency_key, the
  * client's idempotency key (docs/mds.md, "Idempotent mutations"): OBJ_RESIZE
@@ -174,7 +174,7 @@ extern "C" {
  * OBJ_CREATE its own payload.
  */
 #define RAWSTOR_CMD_OBJ_CREATE 0x40
-#define RAWSTOR_CMD_RESOLVE 0x41
+#define RAWSTOR_CMD_RESOLVE_OBJECT 0x41
 #define RAWSTOR_CMD_OBJ_RESIZE 0x42
 #define RAWSTOR_CMD_OBJ_REMOVE 0x43
 /*
@@ -215,7 +215,7 @@ extern "C" {
  * (docs/migration.md, "Resolving slots during a change"): rides
  * RawstorFrameResolveMembership, and its response payload is the chunk's
  * RawstorFrameObjChunkEntry followed by its RawstorFrameObjChunkSlot records,
- * as in RESOLVE. -ESTALE for a revision the chunk does not have, -ENOENT
+ * as in RESOLVE_OBJECT. -ESTALE for a revision the chunk does not have, -ENOENT
  * for an unknown object or chunk. An OST answers -ENOSYS.
  */
 #define RAWSTOR_CMD_RESOLVE_MEMBERSHIP 0x4b
@@ -257,13 +257,13 @@ struct RawstorFrameHandshake {
  * non-chunked object) for META; unused (0) for LOCATION_INFO/FLUSH.
  * `version_id` binds to a previously created version instead of the
  * live one, for the handful of commands that use it (RELEASE,
- * CREATE_VERSION, META, RESOLVE -- each command's own doc comment above
+ * CREATE_VERSION, META, RESOLVE_OBJECT -- each command's own doc comment above
  * says which; nil means "the live version" where that's a meaningful state for
- * the command, RELEASE/META/RESOLVE, while CREATE_VERSION always
+ * the command, RELEASE/META/RESOLVE_OBJECT, while CREATE_VERSION always
  * carries a real, non-nil version); left nil (unused) by every other
  * command. `val` is command-specific (e.g. the writer's configuration
  * epoch for FLUSH, as RawstorFrameIOPayload::epoch); unused (0) for RELEASE/
- * CREATE_VERSION/META/RESOLVE. `version_id` and
+ * CREATE_VERSION/META/RESOLVE_OBJECT. `version_id` and
  * `val` are never both meaningful on the same command, but living in one
  * struct means every command that carries
  * object_id/offset shares one wire shape and one C++-side request path
@@ -657,7 +657,7 @@ struct RawstorFrameSyncReplyPayload {
 
 /*
  * Object (MDS) wire structs -- docs/mds.md, "Wire protocol" /
- * "MDS data model": a whole, possibly multi-chunk mds:// object. RESOLVE
+ * "MDS data model": a whole, possibly multi-chunk mds:// object. RESOLVE_OBJECT
  * rides RawstorFrameBasicPayload (object_id = id, version_id = the bound
  * version, nil = live); OBJ_RESIZE, OBJ_REMOVE and OBJ_REMOVE_VERSION ride
  * RawstorFrameObjOpPayload below; OBJ_CREATE and OBJ_COMMIT_VERSION have
@@ -756,7 +756,7 @@ struct RawstorFrameObjTransferredPayload {
 } RAWSTOR_PACKED;
 
 /*
- * RESOLVE (and OBJ_REMOVE: the layout the object had, for the client's
+ * RESOLVE_OBJECT (and OBJ_REMOVE: the layout the object had, for the client's
  * fan-out destroy of its chunks) response payload: the descriptor
  * followed by nchunks chunk entries, each entry followed by its width slots
  * (RawstorFrameObjChunkEntry, then that many RawstorFrameObjChunkSlot
