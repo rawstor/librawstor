@@ -567,6 +567,13 @@ rawstd::DetachedTask Client::_recv_pump(std::weak_ptr<Client> weak, int fd) {
                 if (client == nullptr) {
                     co_return;
                 }
+                if (list_payload.scope != RAWSTOR_LIST_SCOPE_ALL &&
+                    list_payload.scope != RAWSTOR_LIST_SCOPE_ACCOUNT) {
+                    co_await client->_send_response(
+                        head.cmd, head.cid, -EINVAL, 0
+                    );
+                    break;
+                }
                 if (int error = co_await client->_authorize(
                         head.cmd, nullptr, 0, nullptr, 0
                     )) {
@@ -578,23 +585,22 @@ rawstd::DetachedTask Client::_recv_pump(std::weak_ptr<Client> weak, int fd) {
                 if (client->_transport->peer() &&
                     client->_transport->peer()->type() ==
                         rawtls::Type::account) {
-                    RawstdUUID account{}, requested{};
+                    RawstdUUID account{};
                     rawstd_uuid_from_string(
                         &account, client->_transport->peer()->cert_id().c_str()
                     );
-                    memcpy(
-                        requested.bytes, list_payload.account_id,
-                        sizeof(requested.bytes)
-                    );
-                    if (!rawstd_uuid_is_nil(&requested) &&
+                    if (list_payload.scope == RAWSTOR_LIST_SCOPE_ACCOUNT &&
                         client->_authorization.owner(
-                            *client->_transport, requested.bytes
+                            *client->_transport, list_payload.account_id
                         )) {
                         co_await client->_send_response(
                             head.cmd, head.cid, -ENOENT, 0
                         );
                         break;
                     }
+                    // An account's client lists its own account, whatever it
+                    // asked for.
+                    list_payload.scope = RAWSTOR_LIST_SCOPE_ACCOUNT;
                     memcpy(
                         list_payload.account_id, account.bytes,
                         sizeof(account.bytes)
@@ -996,8 +1002,11 @@ rawstd::DetachedTask Client::_list(
 
     RawstdUUID token{};
     memcpy(token.bytes, payload.token_id, sizeof(token.bytes));
-    RawstdUUID account;
-    memcpy(account.bytes, payload.account_id, sizeof(account.bytes));
+    std::optional<RawstdUUID> account;
+    if (payload.scope == RAWSTOR_LIST_SCOPE_ACCOUNT) {
+        account.emplace();
+        memcpy(account->bytes, payload.account_id, sizeof(account->bytes));
+    }
     std::vector<rawstor::ChunkGroup> groups;
     std::vector<unsigned char> data;
     int result = 0;

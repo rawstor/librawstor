@@ -58,7 +58,7 @@ rawstd::Task<void> Backend::close() {
 
 rawstd::Task<void> Backend::list_chunks(
     RawstdUUID id, unsigned int limit, std::vector<ChunkGroup>& chunks,
-    RawstdUUID& token, RawstdUUID account, RawstdUUID version_id,
+    RawstdUUID& token, std::optional<RawstdUUID> account, RawstdUUID version_id,
     std::string held_by
 ) {
     return _wire_list_chunks(
