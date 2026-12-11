@@ -191,7 +191,8 @@ rawstd::URI slot_location(const WireSlot& slot) {
 // its presence is what marks this URI as one chunk of a larger object
 // rather than a standalone one. `version_id` is what Target::version_id()
 // reads back, omitted when nil (live). Its `rev` query parameter is the
-// membership revision the chunk has published, omitted when nil. Throws
+// membership revision the chunk has published, omitted when nil or when that
+// membership is not a settled one. Throws
 // if the MDS could not resolve the OST: refuse loudly instead of
 // silently opening under-protected.
 rawstd::URI chunk_slot_target(
@@ -257,7 +258,10 @@ std::vector<rawstd::URI> chunk_targets(
     for (const WireSlot& slot : layout.chunks[index]) {
         ret.push_back(chunk_slot_target(
             layout.id, index, slot, layout.chunk_size, version_id,
-            with_revision ? layout.memberships[index].revision : RawstdUUID{}
+            with_revision && layout.memberships[index].phase ==
+                                 RAWSTOR_OBJECT_PHASE_SETTLED
+                ? layout.memberships[index].revision
+                : RawstdUUID{}
         ));
     }
     return ret;

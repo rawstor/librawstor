@@ -998,9 +998,9 @@ TEST(ObjectResizeTest, every_chunk_starts_at_its_membership_record) {
     EXPECT_EQ(target_remove(*queue, target), 0);
 }
 
-// A writable open of a chunk whose published membership the MDS cannot show
-// fails instead of deciding its register over every member.
-TEST(ObjectResizeTest, open_fails_when_the_published_membership_is_unknown) {
+// The revision a member URI names is taken as the chunk's settled
+// membership as it stands: opening does not ask the MDS about it.
+TEST(ObjectResizeTest, open_does_not_ask_the_mds_about_a_named_revision) {
     rawstor::tests::ObjectEnv env(8982, 8983);
     std::string target =
         object_target(env, "018f4e2a-3000-7000-8000-0000000000c2");
@@ -1019,15 +1019,18 @@ TEST(ObjectResizeTest, open_fails_when_the_published_membership_is_unknown) {
         rawstd_uuid_from_string(&id, "018f4e2a-3000-7000-8000-0000000000c2"), 0
     );
     auto backend = run(*queue, rawstor::Backend::create(*queue, mds));
-    std::vector<rawstd::URI> members;
-    for (const rawstd::URI& uri : run(*queue, backend->resolve_targets(id))) {
-        members.push_back(
-            uri.with_param("rev", "018f4e2a-3000-7000-8000-0000000000ff")
-        );
-    }
+    std::vector<rawstd::URI> members =
+        run(*queue, backend->resolve_targets(id));
     run(*queue, backend->close());
-    rawstor::Target stale(members, mds);
-    EXPECT_THROW(run(*queue, stale.open(*queue, 0)), std::system_error);
+
+    // A revision the MDS never published.
+    for (rawstd::URI& uri : members) {
+        uri = uri.with_param("rev", "018f4e2a-3000-7000-8000-0000000000ff");
+    }
+    rawstor::Target named_target(members, mds);
+    std::unique_ptr<rawstor::Object> object =
+        run(*queue, named_target.open(*queue, 0));
+    run(*queue, object->close());
 
     EXPECT_EQ(target_remove(*queue, target), 0);
 }

@@ -102,9 +102,8 @@ private:
     // target.
     std::optional<rawstd::URI> _mds;
     // The settled membership the MDS had published for the chunk when it
-    // was opened, if it lists these members, as one record per member
-    // (empty when there is none): the set it names and whether that
-    // member is a voter of it.
+    // was opened, as one record per member (empty when there is none): the
+    // set it names and whether that member is a voter of it.
     std::vector<RawstorObjectConfig> _record_configs;
 
     // Opened RAWSTOR_READONLY (create()'s `flags`): nothing that would

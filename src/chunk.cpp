@@ -1833,32 +1833,24 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     RawstdUUID owner;
     memcpy(owner.bytes, agreed->account_id, sizeof(owner.bytes));
 
-    // The membership the MDS published for the chunk, when it is a settled
-    // one over these members: the voters of a register that holds none
-    // come from it.
+    // A published revision names a settled membership over exactly these
+    // members, every one of them a voter: the voters of a register that holds
+    // none come from it.
     std::vector<RawstorObjectConfig> record;
     if (mds && !rawstd_uuid_is_nil(&published)) {
-        try {
-            record = co_await _resolve_voters(
-                queue, *mds, id, offset, published, locations
-            );
-        } catch (const std::system_error& e) {
-            // A record over other members is no record of these; a lookup
-            // that failed says nothing about them, and a register that
-            // holds no membership would be decided over every member.
-            if (e.code() != std::errc::invalid_argument) {
-                throw;
-            }
-            rawstd_warning(
-                "The chunk's published membership names other members: %s\n",
-                e.what()
-            );
-        }
-        if (!record.empty() &&
-            (record.front().phase != RAWSTOR_OBJECT_PHASE_SETTLED ||
-             !rawstor_object_membership_valid(&record.front()) ||
-             !membership_supported(record.front(), locations.size()))) {
-            record.clear();
+        RawstorObjectConfig config{};
+        memcpy(config.revision, &published, sizeof(config.revision));
+        config.phase = RAWSTOR_OBJECT_PHASE_SETTLED;
+        memcpy(
+            config.source.revision, &published, sizeof(config.source.revision)
+        );
+        config.source.data = static_cast<uint8_t>(data_members);
+        config.source.witnesses =
+            static_cast<uint8_t>(locations.size() - data_members);
+        config.source.member = 1;
+        if (rawstor_object_membership_valid(&config) &&
+            membership_supported(config, locations.size())) {
+            record.assign(locations.size(), config);
         }
     }
 

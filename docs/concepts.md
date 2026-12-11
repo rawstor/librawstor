@@ -228,10 +228,11 @@ Where:
 - `<version_uuid>` is the identifier of a version of that object (also UUID v7), optional.
 
 The member URIs the library resolves an `mds://` target to carry
-`?rev=<revision_uuid>`: the membership revision the MDS had published for
-the chunk at that moment. A writer opened through them asks the MDS for the
-record of that revision, and of any other it meets later, to know whether
-the members it writes to are still the chunk's. The URIs `slots` lists are
+`?rev=<revision_uuid>`: the revision of the settled membership the MDS had
+published for the chunk at that moment, over exactly these members. A writer
+opened through them takes that membership as its own, and asks the MDS for the
+record of any other revision it meets later, to know whether the members it
+writes to are still the chunk's. The URIs `slots` lists are
 the members' own addresses and carry none; a chunk addressed by its members
 alone has no revision to ask about.
 
