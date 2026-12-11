@@ -150,6 +150,10 @@ After editing `configure.ac` or any `Makefile.am`, regenerate with
   tests. If an internal detail cannot be checked without changing the
   production design for tests, omit that check or test the responsible
   component directly. Avoid timing-dependent probes of implementation details.
+Deterministic race tests may use internal scheduling hooks in a separately
+instrumented library built with `RAWLOG_TESTING`. Hooks must compile to no-ops
+in production and benchmark binaries; do not add runtime callbacks or public
+test interfaces to those binaries.
 
 ```
 make test

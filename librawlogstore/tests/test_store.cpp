@@ -3,6 +3,8 @@
 #include <rawlogstore/rawio_adapter.hpp>
 #include <rawlogstore/store.hpp>
 
+#include "test_hooks.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <cassert>
@@ -1791,22 +1793,26 @@ void test_sub_au_drain_race_and_error_retry_and_quarantine() {
     // Now drain_thr is mid-RMW on the ONLY cached AU!
     // Launch a full-AU write on LBA 0: it must serialize behind drain_thr,
     // never slip past and get overwritten by drain_thr's stale merged image!
-    std::atomic<bool> full_write_started{false};
+    std::atomic<bool> full_write_at_rmw_lock{false};
     std::atomic<bool> full_write_done{false};
+    test_hooks::set_before_rmw_lock_hook([&](uint32_t obj_id, uint32_t lba_au) {
+        assert(obj_id == 1);
+        assert(lba_au == 0);
+        full_write_at_rmw_lock.store(true, std::memory_order_release);
+    });
     std::thread full_thr([&] {
-        full_write_started.store(true, std::memory_order_release);
         assert(store->write_bytes(1, 0, newer_full_au.data(), kAuSize));
         full_write_done.store(true, std::memory_order_release);
     });
-    while (!full_write_started.load(std::memory_order_acquire)) {
+    while (!full_write_at_rmw_lock.load(std::memory_order_acquire)) {
         std::this_thread::yield();
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
     assert(!full_write_done.load(std::memory_order_acquire));
 
     dev.release_pread.store(true, std::memory_order_release);
     drain_thr.join();
     full_thr.join();
+    test_hooks::set_before_rmw_lock_hook({});
     assert(store->flush());
 
     std::vector<uint8_t> got_au(kAuSize);
