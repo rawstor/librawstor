@@ -267,6 +267,99 @@ TEST(URITest, child) {
     EXPECT_EQ(child_without_slash.str(), "http://user@example.com:80/foo");
 }
 
+TEST(URITest, query) {
+    rawstd::URI uri(
+        "ost://user:pw@example.com:7777/foo/bar?revision=abc&flag&x=1"
+    );
+
+    EXPECT_EQ(
+        uri.str(), "ost://user@example.com:7777/foo/bar?revision=abc&flag&x=1"
+    );
+    EXPECT_EQ(uri.authority(), "user:pw@example.com:7777");
+    EXPECT_EQ(uri.path().str(), "/foo/bar");
+    EXPECT_EQ(uri.path().filename(), "bar");
+    EXPECT_EQ(uri.query().str(), "revision=abc&flag&x=1");
+    ASSERT_EQ(uri.query().params().size(), 3u);
+    EXPECT_EQ(uri.query().find("revision"), "abc");
+    EXPECT_EQ(uri.query().find("flag"), "");
+    EXPECT_EQ(uri.query().find("x"), "1");
+    EXPECT_EQ(uri.query().find("missing"), std::nullopt);
+}
+
+TEST(URITest, query_without_a_path) {
+    rawstd::URI uri("ost://example.com:7777?revision=abc");
+
+    EXPECT_EQ(uri.hostname(), "example.com");
+    EXPECT_EQ(uri.port(), 7777u);
+    EXPECT_EQ(uri.path().str(), "");
+    EXPECT_EQ(uri.query().find("revision"), "abc");
+}
+
+TEST(URITest, no_query) {
+    rawstd::URI uri("ost://example.com:7777/foo");
+
+    EXPECT_TRUE(uri.query().empty());
+    EXPECT_EQ(uri.query().str(), "");
+    EXPECT_EQ(uri.query().find("revision"), std::nullopt);
+}
+
+TEST(URITest, query_leaves_out_empty_pairs) {
+    rawstd::URI uri("file:///tmp/dir?&a=1&&b=");
+
+    ASSERT_EQ(uri.query().params().size(), 2u);
+    EXPECT_EQ(uri.query().find("a"), "1");
+    EXPECT_EQ(uri.query().find("b"), "");
+}
+
+TEST(URITest, canonical_keeps_the_query) {
+    EXPECT_EQ(
+        rawstd::URI("ost://host:7777/?revision=abc").canonical(),
+        "ost://host:7777?revision=abc"
+    );
+    EXPECT_EQ(
+        rawstd::URI("file:///tmp/dir/?a=b").canonical(), "file:///tmp/dir?a=b"
+    );
+    EXPECT_EQ(
+        rawstd::URI("ost://host:7777?a=b").canonical(), "ost://host:7777?a=b"
+    );
+}
+
+TEST(URITest, parent_drops_the_query) {
+    rawstd::URI uri("ost://host:7777/foo/bar?a=b");
+
+    EXPECT_EQ(uri.parent().str(), "ost://host:7777/foo");
+}
+
+TEST(URITest, child_keeps_the_query_of_its_parent) {
+    rawstd::URI parent("ost://host:7777/foo?a=b");
+
+    EXPECT_EQ(rawstd::URI(parent, "bar").str(), "ost://host:7777/foo/bar?a=b");
+    EXPECT_EQ(
+        rawstd::URI(parent, "bar?c=d").str(), "ost://host:7777/foo/bar?c=d"
+    );
+    EXPECT_EQ(
+        rawstd::URI(rawstd::URI("ost://host:7777?a=b"), "bar").str(),
+        "ost://host:7777/bar?a=b"
+    );
+}
+
+TEST(URITest, with_param) {
+    rawstd::URI uri("ost://user:pw@host:7777/foo");
+
+    rawstd::URI one = uri.with_param("revision", "abc");
+    EXPECT_EQ(one.str(), "ost://user@host:7777/foo?revision=abc");
+    EXPECT_EQ(one.password(), "pw");
+    EXPECT_EQ(one.path().str(), "/foo");
+    EXPECT_EQ(one.query().find("revision"), "abc");
+
+    rawstd::URI two = one.with_param("x", "1").with_param("revision", "def");
+    EXPECT_EQ(two.str(), "ost://user@host:7777/foo?x=1&revision=def");
+    EXPECT_EQ(two.password(), "pw");
+
+    // The original is left as it was.
+    EXPECT_TRUE(uri.query().empty());
+}
+
 TEST(URITest, basics) {
     {
         std::vector<rawstd::URI> uris = rawstd::URI::uriv("a,b,c");
