@@ -233,13 +233,10 @@ public:
     // whose layout this backend keeps: every chunk's member URIs, so the
     // caller can open the object's members directly instead of going
     // through this backend. Only a placement authority (mds::Backend) has
-    // one to give; default: ENOTSUP. `revisions` receives the membership
-    // revision each chunk has published, in chunk order, as of the same
-    // moment.
-    virtual rawstd::Task<std::vector<rawstd::URI>> resolve_targets(
-        const RawstdUUID& id, const RawstdUUID& version_id,
-        std::vector<RawstdUUID>& revisions
-    );
+    // one to give; default: ENOTSUP. Each URI names, as its `rev` query
+    // parameter, the membership revision its chunk has published.
+    virtual rawstd::Task<std::vector<rawstd::URI>>
+    resolve_targets(const RawstdUUID& id, const RawstdUUID& version_id = {});
 
     // The membership of the live chunk at `offset` of `id` by its exact
     // `revision`, as the record each of `members` (the chunk's own

@@ -277,6 +277,18 @@ TEST(RegistrationTest, a_membership_is_resolved_by_its_revision) {
         }
         return 0;
     };
+    // The members of an object are named with the revision each chunk has
+    // published, as the `rev` of their URIs.
+    auto targets = run(mds_backend->resolve_targets(id));
+    ASSERT_EQ(targets.size(), 2u);
+    for (size_t i = 0; i < targets.size(); ++i) {
+        SCOPED_TRACE(i);
+        RawstdUUIDString revision;
+        rawstd_uuid_to_string(&layout.memberships[i].revision, &revision);
+        EXPECT_EQ(targets[i].query().find("rev"), std::string(revision));
+        EXPECT_EQ(targets[i].query().params().size(), 1u);
+    }
+
     // The revision of the other chunk is not this chunk's.
     EXPECT_EQ(code(id, chunk_size, layout.memberships[0].revision), ESTALE);
     // Nor is there a chunk past the end of the object.

@@ -2005,10 +2005,8 @@ rawstd::Task<std::vector<RawstorObjectMeta>> Slot::meta(
     }
 }
 
-rawstd::Task<std::vector<rawstd::URI>> Slot::resolve_targets(
-    const RawstdUUID& id, const RawstdUUID& version_id,
-    std::vector<RawstdUUID>& revisions
-) {
+rawstd::Task<std::vector<rawstd::URI>>
+Slot::resolve_targets(const RawstdUUID& id, const RawstdUUID& version_id) {
     const char* func_name = __FUNCTION__;
     rawstd::TraceEvent trace_event =
         RAWSTD_TRACE_EVENT('c', "%s()\n", func_name);
@@ -2016,8 +2014,7 @@ rawstd::Task<std::vector<rawstd::URI>> Slot::resolve_targets(
 
     try {
         std::vector<rawstd::URI> result = co_await _with_retry(
-            func_name, trace_event, &Backend::resolve_targets, id, version_id,
-            revisions
+            func_name, trace_event, &Backend::resolve_targets, id, version_id
         );
         _finish(t_call);
         co_return result;

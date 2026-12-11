@@ -100,6 +100,9 @@ public:
     // encoded. The fragment stays.
     URI with_param(const std::string& name, const std::string& value) const;
 
+    // This URI without its query; the fragment stays.
+    URI without_query() const;
+
     bool operator<(const URI& other) const noexcept {
         return _uri < other._uri;
     }

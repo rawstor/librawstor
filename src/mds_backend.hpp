@@ -303,8 +303,7 @@ public:
     // chunk's own member URIs, each one "<ost>/<id>/<offset>[/<version_id>]"
     // (chunk_slot_target() in mds_backend.cpp).
     rawstd::Task<std::vector<rawstd::URI>> resolve_targets(
-        const RawstdUUID& id, const RawstdUUID& version_id,
-        std::vector<RawstdUUID>& revisions
+        const RawstdUUID& id, const RawstdUUID& version_id = {}
     ) override;
 
     rawstd::Task<void> close() override;

@@ -190,12 +190,14 @@ rawstd::URI slot_location(const WireSlot& slot) {
 // offset segment, which parse_target_path() only ever sees omitted):
 // its presence is what marks this URI as one chunk of a larger object
 // rather than a standalone one. `version_id` is what Target::version_id()
-// reads back, omitted when nil (live). Throws if the MDS could not
-// resolve the OST: refuse loudly instead of silently opening
-// under-protected.
+// reads back, omitted when nil (live). Its `rev` query parameter is the
+// membership revision the chunk has published, omitted when nil. Throws
+// if the MDS could not resolve the OST: refuse loudly instead of
+// silently opening under-protected.
 rawstd::URI chunk_slot_target(
     const RawstdUUID& id, uint64_t index, const WireSlot& slot,
-    uint64_t chunk_size, const RawstdUUID& version_id = {}
+    uint64_t chunk_size, const RawstdUUID& version_id = {},
+    const RawstdUUID& revision = {}
 ) {
     RawstdUUIDString uuid_string;
     rawstd_uuid_to_string(&id, &uuid_string);
@@ -208,7 +210,13 @@ rawstd::URI chunk_slot_target(
         rawstd_uuid_to_string(&version_id, &version_string);
         oss << "/" << version_string;
     }
-    return rawstd::URI(oss.str());
+    rawstd::URI ret(oss.str());
+    if (rawstd_uuid_is_nil(&revision)) {
+        return ret;
+    }
+    RawstdUUIDString revision_string;
+    rawstd_uuid_to_string(&revision, &revision_string);
+    return ret.with_param("rev", revision_string);
 }
 
 // Every real member's own bare location of the chunk at `index` -- for
@@ -241,13 +249,15 @@ uint64_t chunk_index_at(const WireLayout& layout, uint64_t offset) {
 }
 
 std::vector<rawstd::URI> chunk_targets(
-    const WireLayout& layout, uint64_t index, const RawstdUUID& version_id = {}
+    const WireLayout& layout, uint64_t index, const RawstdUUID& version_id = {},
+    bool with_revision = false
 ) {
     std::vector<rawstd::URI> ret;
     ret.reserve(layout.chunks[index].size());
     for (const WireSlot& slot : layout.chunks[index]) {
         ret.push_back(chunk_slot_target(
-            layout.id, index, slot, layout.chunk_size, version_id
+            layout.id, index, slot, layout.chunk_size, version_id,
+            with_revision ? layout.memberships[index].revision : RawstdUUID{}
         ));
     }
     return ret;
@@ -363,7 +373,8 @@ std::vector<rawstd::URI>
 build_target_uris(const WireLayout& layout, const RawstdUUID& version_id) {
     std::vector<rawstd::URI> uris;
     for (uint64_t i = 0; i < layout.chunks.size(); ++i) {
-        std::vector<rawstd::URI> chunk = chunk_targets(layout, i, version_id);
+        std::vector<rawstd::URI> chunk =
+            chunk_targets(layout, i, version_id, true);
         uris.insert(uris.end(), chunk.begin(), chunk.end());
     }
     return uris;
@@ -1394,15 +1405,9 @@ Backend::set_object(const RawstdUUID&, const RawstdUUID&, uint64_t, int) {
     co_return;
 }
 
-rawstd::Task<std::vector<rawstd::URI>> Backend::resolve_targets(
-    const RawstdUUID& id, const RawstdUUID& version_id,
-    std::vector<RawstdUUID>& revisions
-) {
+rawstd::Task<std::vector<rawstd::URI>>
+Backend::resolve_targets(const RawstdUUID& id, const RawstdUUID& version_id) {
     WireLayout layout = co_await _resolve_object(id, version_id);
-    revisions.clear();
-    for (const WireMembership& membership : layout.memberships) {
-        revisions.push_back(membership.revision);
-    }
     co_return build_target_uris(layout, version_id);
 }
 
