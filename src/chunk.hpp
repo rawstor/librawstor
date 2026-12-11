@@ -28,7 +28,6 @@ namespace rawstor {
 class RatePacer;
 class Slot;
 class MirrorConfig;
-class MembershipSource;
 
 // IN_SYNC - the member carries every acknowledged write; serves I/O.
 // LEAVING - the member is being excluded, but its exclusion is not
@@ -100,10 +99,13 @@ private:
     RawstdUUID _owner;
     std::vector<Member> _members;
 
-    // Where this chunk's membership records come from, and the chunk's
-    // index in them: null for a chunk not opened through an mds:// target.
-    std::shared_ptr<const MembershipSource> _source;
-    size_t _source_index;
+    // The MDS the chunk was opened through, to ask for the record of a
+    // membership revision; none for a chunk not opened through an mds://
+    // target.
+    std::optional<rawstd::URI> _mds;
+    // The record of the membership the MDS had published for the chunk
+    // when it was opened, when it is a settled one.
+    std::optional<mds::WireChunkMembership> _published;
     // The published settled membership over these members, as one record
     // per member (empty when there is none): the set it names and whether
     // that member is a voter of it.
@@ -135,6 +137,14 @@ private:
     // Throws EIO, and pauses acknowledgements, unless the members this
     // Chunk writes to are the ones `v` names.
     rawstd::Task<void> _follow(const MirrorConfig& v);
+    // The record of the chunk's membership `revision`, asked of `mds`
+    // through a connection of its own that lasts for the call. Throws
+    // what the MDS answers (ESTALE for a revision the chunk does not
+    // have) or a connection error.
+    static rawstd::Task<mds::WireChunkMembership> _resolve_membership(
+        rawio::Queue& queue, const rawstd::URI& mds, const RawstdUUID& id,
+        uint64_t offset, const RawstdUUID& revision
+    );
     // Whether `record` lists the members this Chunk writes to, in order
     // and with their roles.
     bool _same_members(const mds::WireChunkMembership& record) const;
@@ -563,16 +573,16 @@ public:
         rawio::Queue& queue, const std::vector<rawstd::URI>& locations,
         const RawstdUUID& id, uint64_t offset, int flags,
         const RawstdUUID& version_id,
-        std::shared_ptr<const MembershipSource> source = nullptr,
-        size_t source_index = 0
+        std::optional<rawstd::URI> mds = std::nullopt,
+        const mds::WireMembership& published = {}
     );
 
     Chunk(
         Private, rawio::Queue& queue, const RawstdUUID& id, uint64_t offset,
         bool readonly, bool force, RawstorObjectSpec spec,
         const RawstdUUID& owner, std::vector<Member> members,
-        std::shared_ptr<MirrorControl> control,
-        std::shared_ptr<const MembershipSource> source, size_t source_index
+        std::shared_ptr<MirrorControl> control, std::optional<rawstd::URI> mds,
+        std::optional<mds::WireChunkMembership> published
     );
     Chunk(const Chunk&) = delete;
     Chunk(Chunk&&) = delete;

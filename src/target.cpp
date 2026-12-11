@@ -1346,15 +1346,16 @@ TargetPath parse_target_path(const std::string& path) {
 // plain, non-mds:// target's URIs all carry no offset segment at all --
 // extract_offset()'s own default of 0 for all of them puts every one of
 // them in the same single bucket, the ordinary single-chunk case.
-Target::Target(const std::vector<rawstd::URI>& uris) : Target(uris, nullptr) {
+Target::Target(const std::vector<rawstd::URI>& uris) :
+    Target(uris, std::nullopt, {}) {
 }
 
 Target::Target(
-    const std::vector<rawstd::URI>& uris,
-    std::shared_ptr<const MembershipSource> source, size_t source_base
+    const std::vector<rawstd::URI>& uris, std::optional<rawstd::URI> mds,
+    std::vector<mds::WireMembership> published
 ) :
-    _source(std::move(source)),
-    _source_base(source_base) {
+    _mds(std::move(mds)),
+    _published(std::move(published)) {
     validate_not_empty(uris);
 
     // The whole target's own identity (Target's own class doc comment,
@@ -1841,7 +1842,13 @@ rawstd::Task<std::vector<Target>> Target::chunks(rawio::Queue& queue) const {
         std::vector<Target> targets;
         size_t index = 0;
         for (const auto& group : chunk_uris_by_offset(_uris)) {
-            targets.emplace_back(group, _source, _source_base + index++);
+            targets.emplace_back(
+                group, _mds,
+                index < _published.size()
+                    ? std::vector<mds::WireMembership>{_published[index]}
+                    : std::vector<mds::WireMembership>{}
+            );
+            ++index;
         }
         co_return targets;
     }
@@ -1893,10 +1900,7 @@ rawstd::Task<Target> Target::_expand(rawio::Queue& queue) const {
     ResolvedTargets resolved =
         co_await targets_one(queue, mds, object_id(), _version_id);
     co_return Target(
-        resolved.targets,
-        std::make_shared<const MembershipSource>(
-            std::move(mds), object_id(), std::move(resolved.chunks)
-        )
+        resolved.targets, std::move(mds), std::move(resolved.memberships)
     );
 }
 
@@ -2173,7 +2177,9 @@ Target::open(rawio::Queue& queue, int flags) const {
     RawstdUUID last_version_id = extract_version_id(chunks.back().front());
     std::unique_ptr<Chunk> last = co_await Chunk::create(
         queue, chunk_locations.back(), last_id, last_offset, flags,
-        last_version_id, _source, _source_base + chunks.size() - 1
+        last_version_id, _mds,
+        chunks.size() <= _published.size() ? _published[chunks.size() - 1]
+                                           : mds::WireMembership{}
     );
 
     uint64_t chunk_size = last->spec().chunk_size;
@@ -2236,7 +2242,7 @@ Target::open(rawio::Queue& queue, int flags) const {
 
     co_return std::unique_ptr<Object>(new MultiChunkObject(
         queue, last_id, last_version_id, size, chunk_size, flags,
-        std::move(chunk_locations), std::move(last), _source
+        std::move(chunk_locations), std::move(last), _mds, _published
     ));
 }
 

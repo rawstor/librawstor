@@ -1388,11 +1388,7 @@ Backend::resolve_targets(const RawstdUUID& id, const RawstdUUID& version_id) {
     WireLayout layout = co_await _resolve_object(id, version_id);
     ResolvedTargets ret;
     ret.targets = build_target_uris(layout, version_id);
-    ret.chunks.resize(layout.chunks.size());
-    for (size_t i = 0; i < layout.chunks.size(); ++i) {
-        ret.chunks[i].membership = layout.memberships[i];
-        ret.chunks[i].slots = layout.chunks[i];
-    }
+    ret.memberships = layout.memberships;
     co_return ret;
 }
 

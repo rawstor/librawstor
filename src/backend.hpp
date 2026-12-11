@@ -22,11 +22,11 @@
 namespace rawstor {
 
 // What a placement authority answers for an object: the URIs of its
-// members, and the published membership record of each chunk, in chunk
-// order, as of the same moment.
+// members, and the membership each chunk has published, in chunk order,
+// as of the same moment.
 struct ResolvedTargets {
     std::vector<rawstd::URI> targets;
-    std::vector<mds::WireChunkMembership> chunks;
+    std::vector<mds::WireMembership> memberships;
 };
 
 // One list_chunks() entry: an id and every offset this one backend holds

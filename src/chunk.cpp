@@ -4,7 +4,6 @@
 #include "config.h"
 #include "file_backend.hpp"
 #include "location.hpp"
-#include "membership_source.hpp"
 #include "opts.h"
 #include "ost_backend.hpp"
 #include "rate_pacer.hpp"
@@ -1236,7 +1235,8 @@ Chunk::Chunk(
     Private, rawio::Queue& queue, const RawstdUUID& id, uint64_t offset,
     bool readonly, bool force, RawstorObjectSpec spec, const RawstdUUID& owner,
     std::vector<Member> members, std::shared_ptr<MirrorControl> control,
-    std::shared_ptr<const MembershipSource> source, size_t source_index
+    std::optional<rawstd::URI> mds,
+    std::optional<mds::WireChunkMembership> published
 ) :
     _queue(queue),
     _id(id),
@@ -1244,8 +1244,8 @@ Chunk::Chunk(
     _spec(spec),
     _owner(owner),
     _members(std::move(members)),
-    _source(std::move(source)),
-    _source_index(source_index),
+    _mds(std::move(mds)),
+    _published(std::move(published)),
     _readonly(readonly),
     _skip_quorum(readonly && force),
     _control(std::move(control)),
@@ -1557,8 +1557,8 @@ namespace rawstor {
 rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     rawio::Queue& queue, const std::vector<rawstd::URI>& locations,
     const RawstdUUID& id, uint64_t offset, int flags,
-    const RawstdUUID& version_id,
-    std::shared_ptr<const MembershipSource> source, size_t source_index
+    const RawstdUUID& version_id, std::optional<rawstd::URI> mds,
+    const mds::WireMembership& published
 ) {
     if ((flags & ~(RAWSTOR_READONLY | RAWSTOR_FORCE)) != 0 ||
         (!rawstd_uuid_is_nil(&version_id) && (flags & RAWSTOR_READONLY) == 0)) {
@@ -1833,6 +1833,22 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     RawstdUUID owner;
     memcpy(owner.bytes, agreed->account_id, sizeof(owner.bytes));
 
+    // The membership the MDS published for the chunk, as a record: the
+    // voters of a register that holds none come from it.
+    std::optional<mds::WireChunkMembership> record;
+    if (mds && !rawstd_uuid_is_nil(&published.revision) &&
+        published.phase == RAWSTOR_OBJECT_PHASE_SETTLED) {
+        try {
+            record = co_await _resolve_membership(
+                queue, *mds, id, offset, published.revision
+            );
+        } catch (const std::system_error& e) {
+            rawstd_warning(
+                "Cannot resolve the chunk's membership: %s\n", e.what()
+            );
+        }
+    }
+
     // Everything Chunk needs to exist is gathered -- deciding whether
     // it's actually trustworthy enough to open from (the single-member
     // shortcut, or _reconcile_sync_set()'s own quorum/split-brain/no-
@@ -1840,7 +1856,7 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     std::unique_ptr<Chunk> chunk = std::make_unique<Chunk>(
         Private(), queue, id, offset, (flags & RAWSTOR_READONLY) != 0,
         (flags & RAWSTOR_FORCE) != 0, std::move(spec), owner,
-        std::move(members), control, std::move(source), source_index
+        std::move(members), control, std::move(mds), std::move(record)
     );
     open_guard.opened = true;
 
@@ -2287,10 +2303,11 @@ rawstd::Task<void> Chunk::_follow(const MirrorConfig& v) {
     }
 
     bool same = false;
-    if (_source) {
+    if (_mds) {
         try {
-            mds::WireChunkMembership record =
-                co_await _source->resolve(_queue, _offset, revision);
+            mds::WireChunkMembership record = co_await _resolve_membership(
+                _queue, *_mds, _id, _offset, revision
+            );
             same =
                 rawstd_uuid_cmp(&record.membership.revision, &revision) == 0 &&
                 _same_members(record);
@@ -2309,6 +2326,25 @@ rawstd::Task<void> Chunk::_follow(const MirrorConfig& v) {
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
     c.set_unresolved(false);
+}
+
+rawstd::Task<mds::WireChunkMembership> Chunk::_resolve_membership(
+    rawio::Queue& queue, const rawstd::URI& mds, const RawstdUUID& id,
+    uint64_t offset, const RawstdUUID& revision
+) {
+    std::unique_ptr<Slot> slot = co_await Slot::create(queue, mds);
+    mds::WireChunkMembership ret;
+    std::exception_ptr error;
+    try {
+        ret = co_await slot->resolve_membership(id, offset, revision);
+    } catch (...) {
+        error = std::current_exception();
+    }
+    co_await slot->close();
+    if (error) {
+        std::rethrow_exception(error);
+    }
+    co_return ret;
 }
 
 bool Chunk::_same_members(const mds::WireChunkMembership& record) const {
@@ -2333,7 +2369,7 @@ bool Chunk::_same_members(const mds::WireChunkMembership& record) const {
 void Chunk::_load_record() {
     _record_configs.clear();
     const mds::WireChunkMembership* record =
-        _source ? _source->published(_source_index) : nullptr;
+        _published ? &*_published : nullptr;
     if (!record || rawstd_uuid_is_nil(&record->membership.revision) ||
         record->membership.phase != RAWSTOR_OBJECT_PHASE_SETTLED ||
         !_same_members(*record)) {

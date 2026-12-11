@@ -4,7 +4,6 @@
 #include <optional>
 
 #include "backend.hpp"
-#include "membership_source.hpp"
 
 #include <rawstor/target.h>
 
@@ -138,11 +137,11 @@ private:
     // (chunk_uris_by_offset()/chunk_uris_at_offset() in target.cpp derive
     // it on demand instead).
     std::vector<rawstd::URI> _uris;
-    // Where the membership of the members above comes from: set for the
-    // members an mds:// target was resolved to, null for any other.
-    std::shared_ptr<const MembershipSource> _source;
-    // The index in the source of the first chunk this target names.
-    size_t _source_base = 0;
+    // The MDS the members above were resolved through and the membership
+    // it had published for each of their chunks, in chunk order: none for
+    // any other target.
+    std::optional<rawstd::URI> _mds;
+    std::vector<mds::WireMembership> _published;
     rawstd::Task<std::vector<uint64_t>> _offsets(rawio::Queue& queue) const;
     // Every chunk addressed by its members' own URIs: an mds:// chunk is
     // resolved through the placement layout to its backends' URIs.
@@ -182,11 +181,11 @@ public:
     explicit Target(const std::vector<rawstd::URI>& uris);
 
     // A target of the members an mds:// target was resolved to, which
-    // remembers where their membership comes from (open() hands it to
-    // every Chunk).
+    // remembers the MDS and the membership each chunk had published
+    // (open() hands them to every Chunk).
     Target(
-        const std::vector<rawstd::URI>& uris,
-        std::shared_ptr<const MembershipSource> source, size_t source_base = 0
+        const std::vector<rawstd::URI>& uris, std::optional<rawstd::URI> mds,
+        std::vector<mds::WireMembership> published
     );
 
     // Every URI this target's own string names, in order.
