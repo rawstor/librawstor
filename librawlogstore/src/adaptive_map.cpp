@@ -76,12 +76,61 @@ AdaptiveMap::AdaptiveMap(uint32_t size_aus) {
     resize_aus(size_aus);
 }
 
+AdaptiveMap::Region* AdaptiveMap::find_region(uint32_t reg_idx) {
+    auto it = pages_.find(reg_idx / kRegionsPerPage);
+    if (it == pages_.end())
+        return nullptr;
+    return &it->second[reg_idx % kRegionsPerPage];
+}
+
+const AdaptiveMap::Region* AdaptiveMap::find_region(uint32_t reg_idx) const {
+    auto it = pages_.find(reg_idx / kRegionsPerPage);
+    if (it == pages_.end())
+        return nullptr;
+    return &it->second[reg_idx % kRegionsPerPage];
+}
+
+AdaptiveMap::Region& AdaptiveMap::get_or_create_region(uint32_t reg_idx) {
+    return pages_[reg_idx / kRegionsPerPage][reg_idx % kRegionsPerPage];
+}
+
+void AdaptiveMap::erase_region_if_empty(uint32_t reg_idx) {
+    auto it = pages_.find(reg_idx / kRegionsPerPage);
+    if (it == pages_.end())
+        return;
+    auto& reg = it->second[reg_idx % kRegionsPerPage];
+    if (reg.is_dense() || !reg.extents.empty())
+        return;
+    reg = Region{};
+    bool page_empty = std::all_of(
+        it->second.begin(), it->second.end(), [](const Region& page_reg) {
+            return !page_reg.is_dense() && page_reg.extents.empty();
+        }
+    );
+    if (page_empty)
+        pages_.erase(it);
+}
+
 void AdaptiveMap::resize_aus(uint32_t new_size_aus) {
     if (new_size_aus < size_aus_) {
         uint32_t num_regions = static_cast<uint32_t>(
             (static_cast<uint64_t>(new_size_aus) + kRegionAus - 1) / kRegionAus
         );
-        regions_.erase(regions_.lower_bound(num_regions), regions_.end());
+        uint32_t num_pages =
+            (num_regions + kRegionsPerPage - 1) / kRegionsPerPage;
+        for (auto it = pages_.begin(); it != pages_.end();) {
+            if (it->first >= num_pages) {
+                it = pages_.erase(it);
+                continue;
+            }
+            uint32_t used_in_last_page = num_regions % kRegionsPerPage;
+            if (it->first + 1 == num_pages && used_in_last_page != 0) {
+                for (uint32_t i = used_in_last_page; i < kRegionsPerPage; ++i) {
+                    it->second[i] = Region{};
+                }
+            }
+            ++it;
+        }
     }
     size_aus_ = new_size_aus;
 }
@@ -91,23 +140,22 @@ MapLookup AdaptiveMap::lookup(uint32_t lba_au) const {
         return {};
     uint32_t reg_idx = lba_au / kRegionAus;
     uint16_t in_reg = static_cast<uint16_t>(lba_au % kRegionAus);
-    auto rit = regions_.find(reg_idx);
-    if (rit == regions_.end())
+    const Region* reg = find_region(reg_idx);
+    if (reg == nullptr)
         return {};
-    const auto& reg = rit->second;
 
-    if (reg.is_dense()) {
-        uint32_t p = reg.dense->pba[in_reg];
+    if (reg->is_dense()) {
+        uint32_t p = reg->dense->pba[in_reg];
         if (p == kInvalidPba)
             return {};
-        return {p, reg.dense->get_gen(in_reg)};
+        return {p, reg->dense->get_gen(in_reg)};
     }
 
     auto it = std::upper_bound(
-        reg.extents.begin(), reg.extents.end(), in_reg,
+        reg->extents.begin(), reg->extents.end(), in_reg,
         [](uint16_t off, const Extent& e) { return off < e.off; }
     );
-    if (it == reg.extents.begin())
+    if (it == reg->extents.begin())
         return {};
     --it;
     if (in_reg >= it->off && in_reg < it->off + it->len) {
@@ -134,7 +182,7 @@ void AdaptiveMap::set_range(
         if (cur_lba + rem > size_aus_) {
             resize_aus(cur_lba + rem);
         }
-        auto& reg = regions_[reg_idx];
+        auto& reg = get_or_create_region(reg_idx);
 
         if (reg.is_dense()) {
             uint16_t i = in_reg;
@@ -265,13 +313,13 @@ void AdaptiveMap::clear_range(
             static_cast<uint16_t>(std::min<uint32_t>(rem, kRegionAus - in_reg));
         uint16_t end_reg = static_cast<uint16_t>(in_reg + take);
 
-        auto rit = regions_.find(reg_idx);
-        if (rit == regions_.end()) {
+        Region* reg_ptr = find_region(reg_idx);
+        if (reg_ptr == nullptr) {
             cur_lba += take;
             rem -= take;
             continue;
         }
-        auto& reg = rit->second;
+        auto& reg = *reg_ptr;
 
         if (reg.is_dense()) {
             uint16_t i = in_reg;
@@ -352,59 +400,64 @@ void AdaptiveMap::clear_range(
             reg.extents = std::move(next);
         }
 
-        if (!reg.is_dense() && reg.extents.empty())
-            regions_.erase(rit);
+        erase_region_if_empty(reg_idx);
         cur_lba += take;
         rem -= take;
     }
 }
 
 void AdaptiveMap::for_each_live(const LiveRangeCb& cb) const {
-    for (const auto& [r, reg] : regions_) {
-        uint32_t base = r * kRegionAus;
-        if (reg.is_dense()) {
-            uint16_t i = 0;
-            while (i < kRegionAus) {
-                uint32_t p = reg.dense->pba[i];
-                if (p == kInvalidPba) {
-                    ++i;
-                    continue;
-                }
-                uint16_t g = reg.dense->get_gen(i);
-                uint16_t run = 1;
-                while (i + run < kRegionAus) {
-                    uint32_t np = reg.dense->pba[i + run];
-                    uint16_t ng =
-                        reg.dense->get_gen(static_cast<uint16_t>(i + run));
-                    if (np == p + run && ng == g) {
-                        ++run;
-                    } else {
-                        break;
+    for (const auto& [page_idx, page] : pages_) {
+        for (uint32_t in_page = 0; in_page < kRegionsPerPage; ++in_page) {
+            const auto& reg = page[in_page];
+            if (!reg.is_dense() && reg.extents.empty())
+                continue;
+            uint32_t reg_idx = page_idx * kRegionsPerPage + in_page;
+            uint32_t base = reg_idx * kRegionAus;
+            if (reg.is_dense()) {
+                uint16_t i = 0;
+                while (i < kRegionAus) {
+                    uint32_t p = reg.dense->pba[i];
+                    if (p == kInvalidPba) {
+                        ++i;
+                        continue;
                     }
+                    uint16_t g = reg.dense->get_gen(i);
+                    uint16_t run = 1;
+                    while (i + run < kRegionAus) {
+                        uint32_t np = reg.dense->pba[i + run];
+                        uint16_t ng =
+                            reg.dense->get_gen(static_cast<uint16_t>(i + run));
+                        if (np == p + run && ng == g) {
+                            ++run;
+                        } else {
+                            break;
+                        }
+                    }
+                    cb(base + i, p, run, g);
+                    i = static_cast<uint16_t>(i + run);
                 }
-                cb(base + i, p, run, g);
-                i = static_cast<uint16_t>(i + run);
-            }
-        } else {
-            for (const auto& e : reg.extents) {
-                cb(base + e.off, e.pba, e.len, e.birth_gen);
+            } else {
+                for (const auto& e : reg.extents) {
+                    cb(base + e.off, e.pba, e.len, e.birth_gen);
+                }
             }
         }
     }
 }
 
 bool AdaptiveMap::is_dense_region(uint32_t reg_idx) const {
-    auto it = regions_.find(reg_idx);
-    return it != regions_.end() && it->second.is_dense();
+    const Region* reg = find_region(reg_idx);
+    return reg != nullptr && reg->is_dense();
 }
 
 bool AdaptiveMap::export_dense_region(
     uint32_t obj_id, uint32_t reg_idx, CompactDenseRegion& out
 ) const {
-    auto it = regions_.find(reg_idx);
-    if (it == regions_.end() || !it->second.is_dense())
+    const Region* reg = find_region(reg_idx);
+    if (reg == nullptr || !reg->is_dense())
         return false;
-    const auto& d = *it->second.dense;
+    const auto& d = *reg->dense;
     out.obj_id = obj_id;
     out.reg_idx = reg_idx;
     bool has_nonzero = (d.base_gen != 0) || (d.delta_gen != nullptr) ||
@@ -427,7 +480,7 @@ void AdaptiveMap::import_dense_region(const CompactDenseRegion& in) {
     if (need_aus > size_aus_) {
         resize_aus(need_aus);
     }
-    auto& reg = regions_[in.reg_idx];
+    auto& reg = get_or_create_region(in.reg_idx);
     if (!reg.dense) {
         reg.extents.clear();
         reg.extents.shrink_to_fit();
@@ -458,14 +511,16 @@ void AdaptiveMap::import_dense_region(const CompactDenseRegion& in) {
 }
 
 void AdaptiveMap::collapse_birth_gen(uint16_t uniform_gen) {
-    for (auto& [_, reg] : regions_) {
-        if (reg.is_dense()) {
-            reg.dense->delta_gen.reset();
-            reg.dense->wide_gen.reset();
-            reg.dense->base_gen = uniform_gen;
-        } else {
-            for (auto& e : reg.extents) {
-                e.birth_gen = uniform_gen;
+    for (auto& [_, page] : pages_) {
+        for (auto& reg : page) {
+            if (reg.is_dense()) {
+                reg.dense->delta_gen.reset();
+                reg.dense->wide_gen.reset();
+                reg.dense->base_gen = uniform_gen;
+            } else {
+                for (auto& e : reg.extents) {
+                    e.birth_gen = uniform_gen;
+                }
             }
         }
     }
@@ -474,19 +529,23 @@ void AdaptiveMap::collapse_birth_gen(uint16_t uniform_gen) {
 AdaptiveMapStats AdaptiveMap::stats() const {
     AdaptiveMapStats s;
     s.ram_bytes = sizeof(AdaptiveMap);
-    for (const auto& [_, reg] : regions_) {
-        s.ram_bytes += sizeof(uint32_t) + sizeof(Region);
-        if (reg.is_dense()) {
-            ++s.dense_regions;
-            s.ram_bytes += sizeof(DenseLeaf);
-            if (reg.dense->wide_gen) {
-                s.ram_bytes += sizeof(uint16_t) * kRegionAus;
-            } else if (reg.dense->delta_gen) {
-                s.ram_bytes += sizeof(uint8_t) * kRegionAus;
+    for (const auto& [_, page] : pages_) {
+        s.ram_bytes += sizeof(uint32_t) + sizeof(RegionPage);
+        for (const auto& reg : page) {
+            if (!reg.is_dense() && reg.extents.empty())
+                continue;
+            if (reg.is_dense()) {
+                ++s.dense_regions;
+                s.ram_bytes += sizeof(DenseLeaf);
+                if (reg.dense->wide_gen) {
+                    s.ram_bytes += sizeof(uint16_t) * kRegionAus;
+                } else if (reg.dense->delta_gen) {
+                    s.ram_bytes += sizeof(uint8_t) * kRegionAus;
+                }
+            } else {
+                ++s.extent_regions;
+                s.ram_bytes += reg.extents.capacity() * sizeof(Extent);
             }
-        } else {
-            ++s.extent_regions;
-            s.ram_bytes += reg.extents.capacity() * sizeof(Extent);
         }
     }
     return s;

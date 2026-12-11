@@ -2,10 +2,11 @@
 
 #include "types.hpp"
 
+#include <array>
 #include <cstdint>
 #include <functional>
-#include <map>
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 namespace rawlog {
@@ -22,10 +23,10 @@ struct AdaptiveMapStats {
 };
 
 // Adaptive per-chunk logical-to-physical map:
-// Splits logical space into 256-AU regions (1 MiB at 4 KiB AU), allocated only
-// when a region gains a mapping. Each region starts as a sorted extent vector
-// and promotes to a flat
-// uint32_t[256] dense leaf once fragmented beyond kDenseThreshold.
+// Splits logical space into 256-AU regions (1 MiB at 4 KiB AU). Region
+// descriptors are allocated on demand in 64-region pages. Each region starts as
+// a sorted extent vector and promotes to a flat uint32_t[256] dense leaf once
+// fragmented beyond kDenseThreshold.
 // birth_gen[256] (uint16_t, 512 B) in dense leaves is allocated lazily only
 // when birth_gen > 0.
 class AdaptiveMap {
@@ -105,8 +106,16 @@ private:
         void promote_to_dense();
     };
 
+    static constexpr uint32_t kRegionsPerPage = 64;
+    using RegionPage = std::array<Region, kRegionsPerPage>;
+
     uint32_t size_aus_ = 0;
-    std::map<uint32_t, Region> regions_;
+    std::unordered_map<uint32_t, RegionPage> pages_;
+
+    Region* find_region(uint32_t reg_idx);
+    const Region* find_region(uint32_t reg_idx) const;
+    Region& get_or_create_region(uint32_t reg_idx);
+    void erase_region_if_empty(uint32_t reg_idx);
 };
 
 } // namespace rawlog
