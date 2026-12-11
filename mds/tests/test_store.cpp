@@ -3039,3 +3039,190 @@ TEST_F(ReconfigurationTest, a_plan_that_has_its_lease_is_not_taken_over) {
         errno_of([&] { store.reconfigure_renew(plan.plan_id, 2); }), ESTALE
     );
 }
+
+// Finalizing publishes the settled record; settling retires the others.
+TEST_F(ReconfigurationTest, a_plan_that_commits_publishes_its_settled_record) {
+    ObjectStore& store = make_hosts_store(4);
+    RawstdUUID id = make_object(store, 1);
+    const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
+    store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationKind::migrate, 0, a)
+    );
+    Reconfiguration plan =
+        store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+    const uint64_t revision = store.open(id, RawstdUUID{}).descriptor.revision;
+    const RawstdUUID b = store.membership(id, 0, plan.settled).slots[0].ost_id;
+
+    // Nothing is released while the plan is in flight.
+    EXPECT_TRUE(store.reconfiguration_releases(plan.plan_id).empty());
+
+    RawstdUUID key = make_id();
+    EXPECT_EQ(
+        store.reconfigure_finalize(key, plan.plan_id, 1).state,
+        ReconfigurationState::finalized
+    );
+    const ObjectLayout layout = store.open(id, RawstdUUID{});
+    EXPECT_GT(layout.descriptor.revision, revision);
+    EXPECT_TRUE(same(layout.memberships[0].revision, plan.settled));
+    EXPECT_TRUE(same(layout.chunks[0][0].ost_id, b));
+    // The records a writer on the joint membership follows are still there.
+    EXPECT_EQ(
+        store.membership(id, 0, plan.joint).membership.phase,
+        RAWSTOR_OBJECT_PHASE_JOINT
+    );
+
+    // A lost reply, and a repeat, answer the same.
+    EXPECT_EQ(
+        store.reconfigure_finalize(key, plan.plan_id, 1).state,
+        ReconfigurationState::finalized
+    );
+    EXPECT_EQ(
+        store.reconfigure_finalize(make_id(), plan.plan_id, 1).state,
+        ReconfigurationState::finalized
+    );
+    EXPECT_EQ(
+        errno_of([&] {
+            store.reconfigure_finalize(make_id(), plan.plan_id, 2);
+        }),
+        ESTALE
+    );
+    // The commit is decided: the plan cannot be aborted any more, and the
+    // chunk is not free for another plan.
+    EXPECT_EQ(
+        errno_of([&] { store.reconfigure_abort(make_id(), plan.plan_id, 1); }),
+        EINVAL
+    );
+    EXPECT_TRUE(store.reconfiguration(id, 0));
+
+    EXPECT_EQ(
+        store.reconfigure_settle(make_id(), plan.plan_id, 1).state,
+        ReconfigurationState::settled
+    );
+    EXPECT_EQ(
+        store.reconfigure_settle(make_id(), plan.plan_id, 1).state,
+        ReconfigurationState::settled
+    );
+    EXPECT_FALSE(store.reconfiguration(id, 0));
+    for (const RawstdUUID& retired :
+         {plan.source, plan.add, plan.joint, plan.abort}) {
+        EXPECT_EQ(errno_of([&] { store.membership(id, 0, retired); }), ESTALE);
+    }
+    EXPECT_TRUE(
+        same(store.open(id, RawstdUUID{}).memberships[0].revision, plan.settled)
+    );
+
+    // The copy that left is what is released, until it is.
+    std::vector<RawstdUUID> releases =
+        store.reconfiguration_releases(plan.plan_id);
+    ASSERT_EQ(releases.size(), 1u);
+    EXPECT_TRUE(same(releases[0], a));
+    store.reconfiguration_released(plan.plan_id, a);
+    EXPECT_TRUE(store.reconfiguration_releases(plan.plan_id).empty());
+
+    // The chunk has no plan any more: the operation, still running, finds
+    // nothing left on the OST it moves from.
+    EXPECT_EQ(
+        errno_of([&] {
+            store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+        }),
+        ENODATA
+    );
+}
+
+// An abort puts the chunk back on its members, and what was added is what is
+// released.
+TEST_F(ReconfigurationTest, a_plan_that_aborts_keeps_the_members_it_had) {
+    ObjectStore& store = make_hosts_store(4);
+    RawstdUUID id = make_object(store, 1);
+    const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
+    store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationKind::migrate, 0, a)
+    );
+    Reconfiguration plan =
+        store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+    const RawstdUUID b = store.membership(id, 0, plan.settled).slots[0].ost_id;
+
+    EXPECT_EQ(
+        errno_of([&] { store.reconfigure_settle(make_id(), plan.plan_id, 1); }),
+        EINVAL
+    );
+    EXPECT_EQ(
+        errno_of([&] { store.reconfigure_abort(make_id(), plan.plan_id, 2); }),
+        ESTALE
+    );
+    RawstdUUID key = make_id();
+    EXPECT_EQ(
+        store.reconfigure_abort(key, plan.plan_id, 1).state,
+        ReconfigurationState::aborted
+    );
+    EXPECT_EQ(
+        store.reconfigure_abort(key, plan.plan_id, 1).state,
+        ReconfigurationState::aborted
+    );
+    EXPECT_EQ(
+        errno_of([&] {
+            store.reconfigure_finalize(make_id(), plan.plan_id, 1);
+        }),
+        EINVAL
+    );
+    EXPECT_FALSE(store.reconfiguration(id, 0));
+
+    const ObjectLayout layout = store.open(id, RawstdUUID{});
+    EXPECT_TRUE(same(layout.memberships[0].revision, plan.abort));
+    EXPECT_TRUE(same(layout.chunks[0][0].ost_id, a));
+    for (const RawstdUUID& retired :
+         {plan.source, plan.add, plan.joint, plan.settled}) {
+        EXPECT_EQ(errno_of([&] { store.membership(id, 0, retired); }), ESTALE);
+    }
+
+    std::vector<RawstdUUID> releases =
+        store.reconfiguration_releases(plan.plan_id);
+    ASSERT_EQ(releases.size(), 1u);
+    EXPECT_TRUE(same(releases[0], b));
+}
+
+// While a chunk is being changed the object is not resized, versioned or
+// removed.
+TEST_F(ReconfigurationTest, a_plan_in_flight_keeps_the_object_as_it_is) {
+    ObjectStore& store = make_hosts_store(4);
+    RawstdUUID id = make_object(store, 1);
+    store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationKind::mirrors, 2)
+    );
+    Reconfiguration plan =
+        store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+    EXPECT_EQ(
+        errno_of([&] { store.resize(RawstdUUID{}, id, 2 * chunk_size); }), EBUSY
+    );
+    EXPECT_EQ(
+        errno_of([&] {
+            store.commit_version(RawstdUUID{}, id, make_id(), {});
+        }),
+        EBUSY
+    );
+    EXPECT_EQ(errno_of([&] { store.remove(RawstdUUID{}, id); }), EBUSY);
+
+    store.reconfigure_abort(make_id(), plan.plan_id, 1);
+    store.resize(RawstdUUID{}, id, 2 * chunk_size);
+    store.remove(RawstdUUID{}, id);
+}
+
+// What a plan keeps for its change does not count as the chunk's members.
+TEST_F(
+    ReconfigurationTest, the_records_of_a_plan_are_not_members_of_the_object
+) {
+    ObjectStore& store = make_hosts_store(4);
+    RawstdUUID id = make_object(store, 1);
+    const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
+    store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationKind::migrate, 0, a)
+    );
+    Reconfiguration plan =
+        store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+    const RawstdUUID b = store.membership(id, 0, plan.settled).slots[0].ost_id;
+    EXPECT_EQ(store.members_on(a).size(), 1u);
+    EXPECT_TRUE(store.members_on(b).empty());
+    store.reconfigure_finalize(make_id(), plan.plan_id, 1);
+    EXPECT_EQ(store.members_on(b).size(), 1u);
+    EXPECT_TRUE(store.members_on(a).empty());
+}

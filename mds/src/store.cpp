@@ -158,13 +158,14 @@ constexpr const char* SCHEMA =
     " ON reconfigurations(object_id, offset) WHERE state IN (1, 2);"
     /*
      * The members a plan takes away from the chunk (`added` = 0) and the ones
-     * it puts in (`added` = 1): what its end releases.
+     * it puts in (`added` = 1): what its end releases, `released` once done.
      */
     "CREATE TABLE IF NOT EXISTS plan_changes ("
     "  plan_id BLOB NOT NULL"
     "    REFERENCES reconfigurations(plan_id) ON DELETE CASCADE,"
     "  ost_id BLOB NOT NULL,"
     "  added INTEGER NOT NULL,"
+    "  released INTEGER NOT NULL DEFAULT 0,"
     "  PRIMARY KEY (plan_id, ost_id)"
     ") WITHOUT ROWID;"
     "CREATE TABLE IF NOT EXISTS removed_owners ("
@@ -277,6 +278,9 @@ enum class MutationType : unsigned {
     operation_abort = 10,
     reconfigure_begin = 11,
     reconfigure_claim = 12,
+    reconfigure_finalize = 13,
+    reconfigure_settle = 14,
+    reconfigure_abort = 15,
 };
 
 // How long a record is kept: far beyond any client's retry window.
@@ -486,13 +490,26 @@ rawstor::mdsserver::TopologyOST read_ost(Statement& row) {
     return ost;
 }
 
+/*
+ * The rows of `slots s` that are in a layout: a version's, or those of the
+ * record a live chunk has published. The records a plan keeps for its change
+ * are not, until it publishes one.
+ */
+const char* const in_layout =
+    "(s.revision = zeroblob(16) OR EXISTS (SELECT 1 FROM chunks c"
+    " WHERE c.object_id = s.object_id AND c.offset = s.offset"
+    " AND c.revision = s.revision AND c.published))";
+
 std::unique_ptr<Statement>
 select_members_on(Database& db, const RawstdUUID& ost) {
-    auto select = db.prepare(
-        "SELECT DISTINCT s.object_id, s.offset FROM slots s"
-        " JOIN objects o ON o.id = s.object_id"
-        " WHERE s.ost_id = ? AND o.origin_id IS NULL;"
-    );
+    auto select =
+        db.prepare((std::string(
+                        "SELECT DISTINCT s.object_id, s.offset FROM slots s"
+                        " JOIN objects o ON o.id = s.object_id"
+                        " WHERE s.ost_id = ? AND o.origin_id IS NULL AND "
+                    ) +
+                    in_layout + ";")
+                       .c_str());
     select->bind_blob(1, ost.bytes, sizeof(ost.bytes));
     return select;
 }
@@ -1276,6 +1293,76 @@ published_revision(Database& db, const RawstdUUID& object, uint64_t offset) {
     return ret;
 }
 
+bool plan_in_flight(Database& db, const RawstdUUID& object) {
+    auto select = db.prepare(
+        "SELECT 1 FROM reconfigurations WHERE object_id = ?"
+        " AND state IN (1, 2) LIMIT 1;"
+    );
+    select->bind_blob(1, object.bytes, sizeof(object.bytes));
+    return select->step();
+}
+
+/* Drops the membership records of the chunk with these revisions. */
+void retire(
+    Database& db, const RawstdUUID& object, uint64_t offset,
+    const std::vector<RawstdUUID>& revisions
+) {
+    auto drop_record = db.prepare(
+        "DELETE FROM chunks WHERE object_id = ? AND offset = ?"
+        " AND revision = ? AND NOT published;"
+    );
+    auto drop_slots = db.prepare(
+        "DELETE FROM slots WHERE object_id = ? AND offset = ?"
+        " AND revision = ?;"
+    );
+    for (const RawstdUUID& revision : revisions) {
+        for (Statement* drop : {drop_record.get(), drop_slots.get()}) {
+            drop->reset();
+            drop->bind_blob(1, object.bytes, sizeof(object.bytes))
+                .bind_int64(2, offset)
+                .bind_blob(3, revision.bytes, sizeof(revision.bytes))
+                .step();
+        }
+    }
+}
+
+/*
+ * Makes the record with this revision the one the chunk publishes, and moves
+ * the object's revision on so that cached layouts are refreshed.
+ */
+void publish(
+    Database& db, const RawstdUUID& object, uint64_t offset,
+    const RawstdUUID& revision
+) {
+    auto unpublish = db.prepare(
+        "UPDATE chunks SET published = 0 WHERE object_id = ? AND offset = ?;"
+    );
+    unpublish->bind_blob(1, object.bytes, sizeof(object.bytes))
+        .bind_int64(2, offset)
+        .step();
+    auto set = db.prepare(
+        "UPDATE chunks SET published = 1"
+        " WHERE object_id = ? AND offset = ? AND revision = ?;"
+    );
+    set->bind_blob(1, object.bytes, sizeof(object.bytes))
+        .bind_int64(2, offset)
+        .bind_blob(3, revision.bytes, sizeof(revision.bytes))
+        .step();
+    auto bump =
+        db.prepare("UPDATE objects SET revision = revision + 1 WHERE id = ?;");
+    bump->bind_blob(1, object.bytes, sizeof(object.bytes)).step();
+}
+
+void set_plan_state(
+    Database& db, const RawstdUUID& plan_id, ReconfigurationState state
+) {
+    auto update =
+        db.prepare("UPDATE reconfigurations SET state = ? WHERE plan_id = ?;");
+    update->bind_int64(1, static_cast<uint64_t>(state))
+        .bind_blob(2, plan_id.bytes, sizeof(plan_id.bytes))
+        .step();
+}
+
 } // namespace
 
 Reconfiguration ObjectStore::reconfigure_begin(
@@ -1673,6 +1760,156 @@ ObjectStore::reconfigure_renew(const RawstdUUID& plan_id, uint64_t generation) {
     return operation ? operation->state : OperationState::done;
 }
 
+Reconfiguration ObjectStore::reconfigure_finalize(
+    const RawstdUUID& idempotency_key, const RawstdUUID& plan_id,
+    uint64_t generation
+) {
+    std::lock_guard<std::recursive_mutex> guard(_mutex);
+    Transaction tx(*_db);
+    std::optional<Reconfiguration> plan = load_plan(*_db, plan_id);
+    if (!plan) {
+        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+    }
+    if (replay_mutation(
+            *_db, idempotency_key, MutationType::reconfigure_finalize, plan_id
+        )) {
+        return *plan;
+    }
+    if (plan->generation != generation) {
+        RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+    }
+    if (plan->state == ReconfigurationState::aborted) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    if (plan->state == ReconfigurationState::begun) {
+        publish(*_db, plan->object, plan->offset, plan->settled);
+        set_plan_state(*_db, plan_id, ReconfigurationState::finalized);
+        plan->state = ReconfigurationState::finalized;
+    }
+    record_mutation(
+        *_db, idempotency_key, MutationType::reconfigure_finalize, plan_id, {}
+    );
+    tx.commit();
+    return *plan;
+}
+
+Reconfiguration ObjectStore::reconfigure_settle(
+    const RawstdUUID& idempotency_key, const RawstdUUID& plan_id,
+    uint64_t generation
+) {
+    std::lock_guard<std::recursive_mutex> guard(_mutex);
+    Transaction tx(*_db);
+    std::optional<Reconfiguration> plan = load_plan(*_db, plan_id);
+    if (!plan) {
+        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+    }
+    if (replay_mutation(
+            *_db, idempotency_key, MutationType::reconfigure_settle, plan_id
+        )) {
+        return *plan;
+    }
+    if (plan->generation != generation) {
+        RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+    }
+    if (plan->state == ReconfigurationState::begun ||
+        plan->state == ReconfigurationState::aborted) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    if (plan->state == ReconfigurationState::finalized) {
+        retire(
+            *_db, plan->object, plan->offset,
+            {plan->source, plan->add, plan->joint, plan->abort}
+        );
+        set_plan_state(*_db, plan_id, ReconfigurationState::settled);
+        plan->state = ReconfigurationState::settled;
+    }
+    record_mutation(
+        *_db, idempotency_key, MutationType::reconfigure_settle, plan_id, {}
+    );
+    tx.commit();
+    return *plan;
+}
+
+Reconfiguration ObjectStore::reconfigure_abort(
+    const RawstdUUID& idempotency_key, const RawstdUUID& plan_id,
+    uint64_t generation
+) {
+    std::lock_guard<std::recursive_mutex> guard(_mutex);
+    Transaction tx(*_db);
+    std::optional<Reconfiguration> plan = load_plan(*_db, plan_id);
+    if (!plan) {
+        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+    }
+    if (replay_mutation(
+            *_db, idempotency_key, MutationType::reconfigure_abort, plan_id
+        )) {
+        return *plan;
+    }
+    if (plan->generation != generation) {
+        RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+    }
+    if (plan->state == ReconfigurationState::finalized ||
+        plan->state == ReconfigurationState::settled) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    if (plan->state == ReconfigurationState::begun) {
+        publish(*_db, plan->object, plan->offset, plan->abort);
+        retire(
+            *_db, plan->object, plan->offset,
+            {plan->source, plan->add, plan->joint, plan->settled}
+        );
+        set_plan_state(*_db, plan_id, ReconfigurationState::aborted);
+        plan->state = ReconfigurationState::aborted;
+    }
+    record_mutation(
+        *_db, idempotency_key, MutationType::reconfigure_abort, plan_id, {}
+    );
+    tx.commit();
+    return *plan;
+}
+
+std::vector<RawstdUUID>
+ObjectStore::reconfiguration_releases(const RawstdUUID& plan_id) {
+    std::lock_guard<std::recursive_mutex> guard(_mutex);
+    std::optional<Reconfiguration> plan = load_plan(*_db, plan_id);
+    if (!plan) {
+        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+    }
+    std::vector<RawstdUUID> ret;
+    if (plan->state != ReconfigurationState::settled &&
+        plan->state != ReconfigurationState::aborted) {
+        return ret;
+    }
+    auto select = _db->prepare(
+        "SELECT ost_id FROM plan_changes"
+        " WHERE plan_id = ? AND added = ? AND NOT released"
+        " ORDER BY ost_id;"
+    );
+    select->bind_blob(1, plan_id.bytes, sizeof(plan_id.bytes))
+        .bind_int64(2, plan->state == ReconfigurationState::aborted ? 1 : 0);
+    while (select->step()) {
+        RawstdUUID ost;
+        select->column_uuid(0, &ost);
+        ret.push_back(ost);
+    }
+    return ret;
+}
+
+void ObjectStore::reconfiguration_released(
+    const RawstdUUID& plan_id, const RawstdUUID& ost
+) {
+    std::lock_guard<std::recursive_mutex> guard(_mutex);
+    Transaction tx(*_db);
+    auto update = _db->prepare(
+        "UPDATE plan_changes SET released = 1"
+        " WHERE plan_id = ? AND ost_id = ?;"
+    );
+    update->bind_blob(1, plan_id.bytes, sizeof(plan_id.bytes))
+        .bind_blob(2, ost.bytes, sizeof(ost.bytes))
+        .step();
+    tx.commit();
+}
+
 std::optional<Reconfiguration>
 ObjectStore::reconfiguration(const RawstdUUID& object, uint64_t offset) {
     std::lock_guard<std::recursive_mutex> guard(_mutex);
@@ -1744,8 +1981,8 @@ std::vector<ChunkEntry> ObjectStore::list_chunks(
         "WHERE origin_id IS NULL AND (?=0 OR id IN ("
         "SELECT COALESCE(o.origin_id,o.id) FROM slots s "
         "JOIN objects o ON o.id = s.object_id WHERE s.ost_id IN (" +
-        in +
-        ")))) "
+        in + ") AND " + in_layout +
+        "))) "
         "SELECT id,chunk_offset,type,account_id FROM entries WHERE id>? AND "
         "(?=1 OR account_id=?) "
         "ORDER BY id,type DESC,chunk_offset";
@@ -2050,8 +2287,12 @@ void ObjectStore::_sweep(Clock::time_point now, bool force) {
         return;
     }
     auto find_gone = [&]() {
-        auto held =
-            _db->prepare("SELECT 1 FROM slots WHERE ost_id = ? LIMIT 1;");
+        auto held = _db->prepare((std::string(
+                                      "SELECT 1 FROM slots s WHERE s.ost_id = ?"
+                                      " AND "
+                                  ) +
+                                  in_layout + " LIMIT 1;")
+                                     .c_str());
         std::vector<RawstdUUID> gone;
         const Topology topology = _load_topology();
         for (const TopologyOST& ost : topology.osts()) {
@@ -2456,6 +2697,10 @@ ResizeResult ObjectStore::resize(
         return ret;
     }
 
+    if (plan_in_flight(*_db, id)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
+    }
+
     ObjectDescriptor descriptor = _descriptor(id);
 
     validate_geometry(new_size, descriptor.chunk_size);
@@ -2665,6 +2910,10 @@ ObjectStore::remove(const RawstdUUID& idempotency_key, const RawstdUUID& id) {
         return decode_layout(*recorded);
     }
 
+    if (plan_in_flight(*_db, id)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
+    }
+
     {
         /* An object with versions must not silently disappear. */
         auto busy =
@@ -2732,6 +2981,10 @@ uint64_t ObjectStore::commit_version(
             *_db, idempotency_key, MutationType::commit_version, id
         )) {
         return ResultReader(*recorded).get<uint64_t>();
+    }
+
+    if (plan_in_flight(*_db, id)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
     }
 
     ObjectDescriptor descriptor = _descriptor(id);

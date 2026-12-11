@@ -554,6 +554,51 @@ public:
     OperationState
     reconfigure_renew(const RawstdUUID& plan_id, uint64_t generation);
 
+    /*
+     * Publishes the settled record of the plan as the chunk's membership and
+     * advances the object's revision: the change is decided, and opens now
+     * get its members. Repeating it, or after the settle, answers the same;
+     * ESTALE for another generation, EINVAL for a plan that was aborted.
+     */
+    Reconfiguration reconfigure_finalize(
+        const RawstdUUID& idempotency_key, const RawstdUUID& plan_id,
+        uint64_t generation
+    );
+
+    /*
+     * Records that the settled membership is decided over the new members and
+     * retires the records of the plan and the one the chunk started from: a
+     * request for one of them is ESTALE from then on. EINVAL for a plan that
+     * is not finalized yet or was aborted.
+     */
+    Reconfiguration reconfigure_settle(
+        const RawstdUUID& idempotency_key, const RawstdUUID& plan_id,
+        uint64_t generation
+    );
+
+    /*
+     * Drops the plan whose abort the register decided: the record that
+     * decision names becomes the chunk's membership, and the others of the
+     * plan are retired. EINVAL for a plan that is finalized, whose commit the
+     * register may have decided.
+     */
+    Reconfiguration reconfigure_abort(
+        const RawstdUUID& idempotency_key, const RawstdUUID& plan_id,
+        uint64_t generation
+    );
+
+    /*
+     * The OSTs whose copy of the chunk an ended plan leaves behind, to be
+     * released: the members that left a settled plan, the ones added by an
+     * aborted one. None for a plan still in flight. ENOENT for an unknown
+     * plan.
+     */
+    std::vector<RawstdUUID> reconfiguration_releases(const RawstdUUID& plan_id);
+
+    /* Records that the copy on `ost` was released; a repeat does nothing. */
+    void
+    reconfiguration_released(const RawstdUUID& plan_id, const RawstdUUID& ost);
+
     /* The chunk's plan in flight, none when it has none. */
     std::optional<Reconfiguration>
     reconfiguration(const RawstdUUID& object, uint64_t offset);
