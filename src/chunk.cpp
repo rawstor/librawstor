@@ -1843,8 +1843,15 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
                 queue, *mds, id, offset, published, locations
             );
         } catch (const std::system_error& e) {
+            // A record over other members is no record of these; a lookup
+            // that failed says nothing about them, and a register that
+            // holds no membership would be decided over every member.
+            if (e.code() != std::errc::invalid_argument) {
+                throw;
+            }
             rawstd_warning(
-                "Cannot resolve the chunk's membership: %s\n", e.what()
+                "The chunk's published membership names other members: %s\n",
+                e.what()
             );
         }
         if (!record.empty() &&

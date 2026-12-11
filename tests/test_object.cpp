@@ -998,6 +998,40 @@ TEST(ObjectResizeTest, every_chunk_starts_at_its_membership_record) {
     EXPECT_EQ(target_remove(*queue, target), 0);
 }
 
+// A writable open of a chunk whose published membership the MDS cannot show
+// fails instead of deciding its register over every member.
+TEST(ObjectResizeTest, open_fails_when_the_published_membership_is_unknown) {
+    rawstor::tests::ObjectEnv env(8982, 8983);
+    std::string target =
+        object_target(env, "018f4e2a-3000-7000-8000-0000000000c2");
+
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(4);
+
+    RawstorObjectSpec spec{};
+    spec.size = 512ull << 10;
+    spec.width = 1;
+    spec.chunk_size = 512ull << 10;
+    ASSERT_EQ(target_create(*queue, target, spec), 0);
+
+    rawstd::URI mds = rawstd::URI(target).parent();
+    RawstdUUID id;
+    ASSERT_EQ(
+        rawstd_uuid_from_string(&id, "018f4e2a-3000-7000-8000-0000000000c2"), 0
+    );
+    auto backend = run(*queue, rawstor::Backend::create(*queue, mds));
+    std::vector<rawstd::URI> members;
+    for (const rawstd::URI& uri : run(*queue, backend->resolve_targets(id))) {
+        members.push_back(
+            uri.with_param("rev", "018f4e2a-3000-7000-8000-0000000000ff")
+        );
+    }
+    run(*queue, backend->close());
+    rawstor::Target stale(members, mds);
+    EXPECT_THROW(run(*queue, stale.open(*queue, 0)), std::system_error);
+
+    EXPECT_EQ(target_remove(*queue, target), 0);
+}
+
 // The chunks a grow adds belong to the owner of the object, whichever address
 // the grow is asked through (docs/accounts.md).
 TEST(ObjectResizeTest, new_chunks_belong_to_the_owner_of_the_object) {
