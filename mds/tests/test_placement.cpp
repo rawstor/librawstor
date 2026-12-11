@@ -636,3 +636,49 @@ TEST(PlacementTest, kept_members_that_do_not_fit_the_chunk_are_refused) {
         std::system_error
     );
 }
+
+// A kept member on a location of weight 0 (one being drained) still occupies
+// its domain: the witness and the missing data slot are placed in the two
+// free ones.
+TEST(PlacementTest, a_kept_member_of_weight_zero_does_not_refuse_a_witness) {
+    Topology topology;
+    topology.add(make_ost("00000000-0000-7000-8000-000000000001", 0, "host1"));
+    topology.add(
+        make_ost("00000000-0000-7000-8000-000000000002", 100, "host2")
+    );
+    topology.add(
+        make_ost("00000000-0000-7000-8000-000000000003", 100, "host3")
+    );
+    RawstdUUID kept{};
+    ASSERT_EQ(
+        rawstd_uuid_from_string(&kept, "00000000-0000-7000-8000-000000000001"),
+        0
+    );
+    PlacementPolicy policy{2, Level::Server, STRIPE_ALL, 0};
+    const auto placed =
+        place_chunk(topology, make_id(), 0, policy, {{0, kept}});
+    ASSERT_EQ(placed.size(), 2u);
+    EXPECT_EQ(placed[0].slot_index, 1u);
+    EXPECT_EQ(placed[1].slot_index, 2u);
+    EXPECT_NE(rawstd_uuid_cmp(&placed[0].ost_id, &placed[1].ost_id), 0);
+}
+
+// A partial stripe keeps the chunks of an object in K domains, the kept
+// members' included: with two of them kept, the placed slots of every chunk
+// come from the K - 2 left.
+TEST(PlacementTest, placed_slots_stay_in_the_pool_of_a_partial_stripe) {
+    Topology topology;
+    const auto ids = add_hosts(topology, 9);
+    PlacementPolicy policy{3, Level::Server, 4, 0};
+    auto id = make_id();
+    std::set<std::string> used;
+    for (uint64_t index = 0; index < 60; ++index) {
+        const auto placed = place_chunk(
+            topology, id, index, policy, {{0, ids[0]}, {1, ids[1]}}
+        );
+        ASSERT_EQ(placed.size(), 1u);
+        used.insert(str(placed[0].ost_id));
+    }
+    EXPECT_LE(used.size(), 2u);
+    EXPECT_GE(used.size(), 1u);
+}

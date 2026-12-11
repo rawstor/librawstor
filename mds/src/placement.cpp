@@ -218,16 +218,19 @@ backend_of(const rawstor::mdsserver::Topology& topology, const RawstdUUID& id) {
     RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
 }
 
-// A witness must leave enough distinct DATA domains for the whole chunk.
+// A witness must leave enough distinct DATA domains, outside those the chunk
+// already occupies, for the `needed` data slots still to place.
 rawstor::mdsserver::Topology witness_candidates(
     const rawstor::mdsserver::Topology& topology,
-    const rawstor::mdsserver::PlacementPolicy& policy
+    const rawstor::mdsserver::PlacementPolicy& policy,
+    const std::set<std::string>& occupied, size_t needed
 ) {
     const auto data = select_role(topology, rawstor::mdsserver::Role::Data);
     std::set<std::string> data_domains;
     for (const auto& backend : data.osts()) {
-        if (backend.weight != 0) {
-            data_domains.insert(backend.domain(policy.failure_domain));
+        const auto domain = backend.domain(policy.failure_domain);
+        if (backend.weight != 0 && !occupied.contains(domain)) {
+            data_domains.insert(domain);
         }
     }
     rawstor::mdsserver::Topology result;
@@ -235,7 +238,8 @@ rawstor::mdsserver::Topology witness_candidates(
         const auto domain = backend.domain(policy.failure_domain);
         if (backend.weight != 0 &&
             backend.supports(rawstor::mdsserver::Role::Witness) &&
-            data_domains.size() - data_domains.count(domain) >= policy.width) {
+            !occupied.contains(domain) &&
+            data_domains.size() - data_domains.count(domain) >= needed) {
             result.add(backend);
         }
     }
@@ -303,7 +307,46 @@ std::vector<PlacementSlot> place_chunk(
 
     auto data = select_role(topology, Role::Data);
     if (!even) {
-        return numbered(place(vacant(data), id, index, member_policy));
+        if (policy.stripe_width == STRIPE_ALL || policy.stripe_width == 1 ||
+            occupied.empty()) {
+            return numbered(place(vacant(data), id, index, member_policy));
+        }
+        // The pool of K domains holds the kept members too: only what is
+        // left of it is taken, by the object alone, and the slots are then
+        // spread within the pool by the chunk.
+        const Topology vacant_data = vacant(data);
+        std::set<std::string> free_domains;
+        for (const auto& backend : vacant_data.osts()) {
+            if (backend.weight != 0) {
+                free_domains.insert(backend.domain(policy.failure_domain));
+            }
+        }
+        const auto fresh = std::min<uint64_t>(
+            std::max<uint64_t>(
+                policy.stripe_width > occupied.size()
+                    ? policy.stripe_width - occupied.size()
+                    : 0,
+                missing.size()
+            ),
+            free_domains.size()
+        );
+        auto pinned = policy;
+        pinned.stripe_width = 1;
+        pinned.width = static_cast<unsigned>(fresh);
+        std::set<std::string> pool = occupied;
+        for (const auto& seed : place(vacant_data, id, 0, pinned)) {
+            pool.insert(
+                backend_of(topology, seed.ost_id).domain(policy.failure_domain)
+            );
+        }
+        Topology pooled;
+        for (const auto& backend : vacant_data.osts()) {
+            if (pool.contains(backend.domain(policy.failure_domain))) {
+                pooled.add(backend);
+            }
+        }
+        member_policy.stripe_width = STRIPE_ALL;
+        return numbered(place(pooled, id, index, member_policy));
     }
     Topology eligible = topology;
     if (policy.stripe_width != STRIPE_ALL) {
@@ -319,8 +362,10 @@ std::vector<PlacementSlot> place_chunk(
             witness_policy.width = 1;
             const auto witness =
                 place(
-                    vacant(witness_candidates(topology, policy)), id, 0,
-                    witness_policy
+                    witness_candidates(
+                        topology, policy, occupied, missing.size()
+                    ),
+                    id, 0, witness_policy
                 )
                     .front();
             witness_domain = backend_of(topology, witness.ost_id)
@@ -380,11 +425,12 @@ std::vector<PlacementSlot> place_chunk(
     } else {
         auto witness_policy = member_policy;
         witness_policy.width = 1;
-        witness = place(
-                      vacant(witness_candidates(eligible, policy)), id, index,
-                      witness_policy
-        )
-                      .front();
+        witness =
+            place(
+                witness_candidates(eligible, policy, occupied, missing.size()),
+                id, index, witness_policy
+            )
+                .front();
         witness_domain =
             backend_of(eligible, witness->ost_id).domain(policy.failure_domain);
     }
