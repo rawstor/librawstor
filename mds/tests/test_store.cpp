@@ -42,7 +42,10 @@ using rawstor::mdsserver::ObjectStore;
 using rawstor::mdsserver::Operation;
 using rawstor::mdsserver::OperationKind;
 using rawstor::mdsserver::OperationState;
+using rawstor::mdsserver::Opts;
 using rawstor::mdsserver::PlacementPolicy;
+using rawstor::mdsserver::Reconfiguration;
+using rawstor::mdsserver::ReconfigurationState;
 using rawstor::mdsserver::ResizeResult;
 using rawstor::mdsserver::ScanRecord;
 using rawstor::mdsserver::STRIPE_ALL;
@@ -2576,4 +2579,463 @@ TEST_F(ObjectStoreTest, an_operation_goes_with_its_object) {
     store.operation_start(RawstdUUID{}, mirrors_of(id, 2));
     store.remove(RawstdUUID{}, id);
     EXPECT_FALSE(store.operation(id));
+}
+
+namespace {
+
+Topology make_hosts(unsigned count) {
+    Topology topology;
+    for (unsigned i = 1; i <= count; ++i) {
+        char id[40];
+        snprintf(id, sizeof(id), "00000000-0000-7000-8000-%012u", i);
+        topology.add(make_ost(id, ("host" + std::to_string(i)).c_str()));
+    }
+    return topology;
+}
+
+// An OST of make_hosts(count) other than `ost`.
+RawstdUUID other_than(unsigned count, const RawstdUUID& ost) {
+    const Topology topology = make_hosts(count);
+    for (const TopologyOST& entry : topology.osts()) {
+        if (rawstd_uuid_cmp(&entry.id, &ost) != 0) {
+            return entry.id;
+        }
+    }
+    return {};
+}
+
+Operation operation_on(
+    const RawstdUUID& object, OperationKind kind, unsigned width = 0,
+    const RawstdUUID& from = {}, const RawstdUUID& to = {}
+) {
+    Operation ask;
+    ask.id = make_id();
+    ask.object = object;
+    ask.kind = kind;
+    ask.width = width;
+    ask.from = from;
+    ask.to = to;
+    return ask;
+}
+
+class ReconfigurationTest : public ObjectStoreTest {
+protected:
+    ObjectStore& make_hosts_store(unsigned count, const Opts& opts = Opts()) {
+        _store = std::make_unique<ObjectStore>(dir.db_uri(), opts);
+        register_all(*_store, make_hosts(count));
+        return *_store;
+    }
+
+    // A one-chunk object of `width` mirrors.
+    RawstdUUID
+    make_object(ObjectStore& store, unsigned width, unsigned chunks = 1) {
+        RawstdUUID id = make_id();
+        store.create(
+            RawstdUUID{}, RawstdUUID{}, id, chunks * chunk_size, chunk_size,
+            make_policy(width)
+        );
+        return id;
+    }
+
+    static std::vector<RawstdUUID> osts_of(const MembershipRecord& record) {
+        std::vector<RawstdUUID> ret;
+        for (const auto& slot : record.slots) {
+            ret.push_back(slot.ost_id);
+        }
+        return ret;
+    }
+
+    static bool same(const RawstdUUID& a, const RawstdUUID& b) {
+        return rawstd_uuid_cmp(&a, &b) == 0;
+    }
+};
+
+} // namespace
+
+// Moving the one copy of a chunk to another OST: the plan holds the four
+// records of the change, in the order of the register decisions.
+TEST_F(ReconfigurationTest, migrating_the_one_copy_records_the_change) {
+    ObjectStore& store = make_hosts_store(4);
+    RawstdUUID id = make_object(store, 1);
+    const ObjectLayout layout = store.open(id, RawstdUUID{});
+    const RawstdUUID a = layout.chunks[0][0].ost_id;
+    store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationKind::migrate, 0, a)
+    );
+
+    RawstdUUID owner = make_id();
+    Reconfiguration plan = store.reconfigure_begin(RawstdUUID{}, id, 0, owner);
+    EXPECT_EQ(plan.state, ReconfigurationState::begun);
+    EXPECT_EQ(plan.generation, 1u);
+    EXPECT_TRUE(same(plan.owner, owner));
+    EXPECT_TRUE(same(plan.source, layout.memberships[0].revision));
+
+    MembershipRecord add = store.membership(id, 0, plan.add);
+    EXPECT_EQ(add.membership.phase, RAWSTOR_OBJECT_PHASE_ADD);
+    EXPECT_TRUE(same(add.membership.plan_id, plan.plan_id));
+    ASSERT_EQ(add.slots.size(), 2u);
+    const RawstdUUID b = add.slots[1].ost_id;
+    EXPECT_TRUE(same(add.slots[0].ost_id, a));
+    EXPECT_FALSE(same(b, a));
+    EXPECT_TRUE(add.membership.slots[0].voter);
+    EXPECT_FALSE(add.membership.slots[1].voter);
+
+    MembershipRecord joint = store.membership(id, 0, plan.joint);
+    EXPECT_EQ(joint.membership.phase, RAWSTOR_OBJECT_PHASE_JOINT);
+    ASSERT_EQ(joint.slots.size(), 2u);
+    EXPECT_FALSE(joint.membership.slots[0].voter);
+    EXPECT_TRUE(joint.membership.slots[0].prev_voter);
+    EXPECT_TRUE(joint.membership.slots[1].voter);
+    EXPECT_FALSE(joint.membership.slots[1].prev_voter);
+
+    MembershipRecord settled = store.membership(id, 0, plan.settled);
+    EXPECT_EQ(settled.membership.phase, RAWSTOR_OBJECT_PHASE_SETTLED);
+    ASSERT_EQ(settled.slots.size(), 1u);
+    EXPECT_TRUE(same(settled.slots[0].ost_id, b));
+    EXPECT_TRUE(settled.membership.slots[0].voter);
+
+    MembershipRecord abort = store.membership(id, 0, plan.abort);
+    EXPECT_EQ(abort.membership.phase, RAWSTOR_OBJECT_PHASE_SETTLED);
+    ASSERT_EQ(abort.slots.size(), 1u);
+    EXPECT_TRUE(same(abort.slots[0].ost_id, a));
+
+    // Nothing of it is published: ordinary opens see the chunk as it was.
+    const ObjectLayout after = store.open(id, RawstdUUID{});
+    EXPECT_TRUE(same(after.memberships[0].revision, plan.source));
+    EXPECT_TRUE(same(after.chunks[0][0].ost_id, a));
+
+    // The chunk's plan is this one.
+    std::optional<Reconfiguration> found = store.reconfiguration(id, 0);
+    ASSERT_TRUE(found);
+    EXPECT_TRUE(same(found->plan_id, plan.plan_id));
+}
+
+// A chunk has one plan: asking again gets it back, not a second placement.
+TEST_F(ReconfigurationTest, a_chunk_with_a_plan_answers_with_it) {
+    ObjectStore& store = make_hosts_store(4);
+    RawstdUUID id = make_object(store, 1);
+    const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
+    store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationKind::migrate, 0, a)
+    );
+    RawstdUUID key = make_id();
+    Reconfiguration first = store.reconfigure_begin(key, id, 0, make_id());
+    Reconfiguration replay = store.reconfigure_begin(key, id, 0, make_id());
+    Reconfiguration other =
+        store.reconfigure_begin(make_id(), id, 0, make_id());
+    EXPECT_TRUE(same(replay.plan_id, first.plan_id));
+    EXPECT_TRUE(same(other.plan_id, first.plan_id));
+    EXPECT_TRUE(same(other.owner, first.owner));
+}
+
+TEST_F(ReconfigurationTest, a_destination_the_operation_names_is_taken) {
+    ObjectStore& store = make_hosts_store(4);
+    RawstdUUID id = make_object(store, 1);
+    const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
+    const RawstdUUID to = other_than(4, a);
+    store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationKind::migrate, 0, a, to)
+    );
+    Reconfiguration plan =
+        store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+    MembershipRecord settled = store.membership(id, 0, plan.settled);
+    ASSERT_EQ(settled.slots.size(), 1u);
+    EXPECT_TRUE(same(settled.slots[0].ost_id, to));
+}
+
+// A destination that is one of the chunk's own members cannot be taken.
+TEST_F(ReconfigurationTest, a_destination_the_chunk_cannot_take_is_refused) {
+    ObjectStore& store = make_hosts_store(4);
+    RawstdUUID id = make_object(store, 2);
+    const MembershipRecord source = store.membership(
+        id, 0, store.open(id, RawstdUUID{}).memberships[0].revision
+    );
+    ASSERT_EQ(source.slots.size(), 3u);
+    store.operation_start(
+        RawstdUUID{}, operation_on(
+                          id, OperationKind::migrate, 0, source.slots[0].ost_id,
+                          source.slots[1].ost_id
+                      )
+    );
+    EXPECT_EQ(
+        errno_of([&] {
+            store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+        }),
+        EINVAL
+    );
+    EXPECT_FALSE(store.reconfiguration(id, 0));
+}
+
+// 1 -> 2 mirrors adds a copy and a witness; the kept one keeps its slot.
+TEST_F(
+    ReconfigurationTest, growing_to_an_even_width_adds_a_copy_and_a_witness
+) {
+    ObjectStore& store = make_hosts_store(4);
+    RawstdUUID id = make_object(store, 1);
+    const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
+    store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationKind::mirrors, 2)
+    );
+    Reconfiguration plan =
+        store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+
+    MembershipRecord settled = store.membership(id, 0, plan.settled);
+    ASSERT_EQ(settled.slots.size(), 3u);
+    EXPECT_TRUE(same(settled.slots[0].ost_id, a));
+    EXPECT_EQ(settled.membership.slots[0].member_role, RAWSTOR_MEMBER_DATA);
+    EXPECT_EQ(settled.membership.slots[1].member_role, RAWSTOR_MEMBER_DATA);
+    EXPECT_EQ(settled.membership.slots[2].member_role, RAWSTOR_MEMBER_WITNESS);
+
+    // The add record names the new members as non-voters, the old voter
+    // still the only one.
+    MembershipRecord add = store.membership(id, 0, plan.add);
+    ASSERT_EQ(add.slots.size(), 3u);
+    EXPECT_TRUE(add.membership.slots[0].voter);
+    EXPECT_FALSE(add.membership.slots[1].voter);
+    EXPECT_FALSE(add.membership.slots[2].voter);
+
+    // Three distinct OSTs.
+    std::vector<RawstdUUID> osts = osts_of(settled);
+    EXPECT_FALSE(same(osts[0], osts[1]));
+    EXPECT_FALSE(same(osts[0], osts[2]));
+    EXPECT_FALSE(same(osts[1], osts[2]));
+}
+
+// 2 -> 3 mirrors: the witness is replaced by a copy, and an OST that holds a
+// member that leaves is not placed on.
+TEST_F(ReconfigurationTest, growing_to_an_odd_width_replaces_the_witness) {
+    ObjectStore& store = make_hosts_store(4);
+    RawstdUUID id = make_object(store, 2);
+    const MembershipRecord source = store.membership(
+        id, 0, store.open(id, RawstdUUID{}).memberships[0].revision
+    );
+    ASSERT_EQ(source.slots.size(), 3u);
+    store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationKind::mirrors, 3)
+    );
+    Reconfiguration plan =
+        store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+
+    MembershipRecord settled = store.membership(id, 0, plan.settled);
+    ASSERT_EQ(settled.slots.size(), 3u);
+    for (size_t i = 0; i < 3; ++i) {
+        EXPECT_EQ(settled.membership.slots[i].member_role, RAWSTOR_MEMBER_DATA);
+    }
+    EXPECT_TRUE(same(settled.slots[0].ost_id, source.slots[0].ost_id));
+    EXPECT_TRUE(same(settled.slots[1].ost_id, source.slots[1].ost_id));
+    EXPECT_FALSE(same(settled.slots[2].ost_id, source.slots[2].ost_id));
+
+    // The joint record keeps the witness as a voter of the old set only.
+    MembershipRecord joint = store.membership(id, 0, plan.joint);
+    ASSERT_EQ(joint.slots.size(), 4u);
+    EXPECT_EQ(joint.membership.slots[3].member_role, RAWSTOR_MEMBER_WITNESS);
+    EXPECT_FALSE(joint.membership.slots[3].voter);
+    EXPECT_TRUE(joint.membership.slots[3].prev_voter);
+}
+
+// 2 -> 1 mirrors: the witness and the last placed copy leave; nothing is
+// added.
+TEST_F(ReconfigurationTest, shrinking_takes_away_the_witness_and_a_copy) {
+    ObjectStore& store = make_hosts_store(4);
+    RawstdUUID id = make_object(store, 2);
+    const MembershipRecord source = store.membership(
+        id, 0, store.open(id, RawstdUUID{}).memberships[0].revision
+    );
+    store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationKind::mirrors, 1)
+    );
+    Reconfiguration plan =
+        store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+
+    MembershipRecord settled = store.membership(id, 0, plan.settled);
+    ASSERT_EQ(settled.slots.size(), 1u);
+    EXPECT_TRUE(same(settled.slots[0].ost_id, source.slots[0].ost_id));
+
+    MembershipRecord joint = store.membership(id, 0, plan.joint);
+    ASSERT_EQ(joint.slots.size(), 3u);
+    EXPECT_TRUE(joint.membership.slots[0].voter);
+    EXPECT_TRUE(joint.membership.slots[0].prev_voter);
+    EXPECT_FALSE(joint.membership.slots[1].voter);
+    EXPECT_TRUE(joint.membership.slots[1].prev_voter);
+    EXPECT_FALSE(joint.membership.slots[2].voter);
+}
+
+// 3 -> 2 mirrors: a copy leaves and a witness takes its place, away from the
+// OST that held it.
+TEST_F(ReconfigurationTest, shrinking_to_an_even_width_adds_a_witness) {
+    ObjectStore& store = make_hosts_store(4);
+    RawstdUUID id = make_object(store, 3);
+    const MembershipRecord source = store.membership(
+        id, 0, store.open(id, RawstdUUID{}).memberships[0].revision
+    );
+    ASSERT_EQ(source.slots.size(), 3u);
+    store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationKind::mirrors, 2)
+    );
+    Reconfiguration plan =
+        store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+    MembershipRecord settled = store.membership(id, 0, plan.settled);
+    ASSERT_EQ(settled.slots.size(), 3u);
+    EXPECT_EQ(settled.membership.slots[2].member_role, RAWSTOR_MEMBER_WITNESS);
+    // The copy that left is the last one; the witness is on the OST no
+    // member holds.
+    EXPECT_TRUE(same(settled.slots[0].ost_id, source.slots[0].ost_id));
+    EXPECT_TRUE(same(settled.slots[1].ost_id, source.slots[1].ost_id));
+    for (const auto& slot : source.slots) {
+        EXPECT_FALSE(same(settled.slots[2].ost_id, slot.ost_id));
+    }
+}
+
+TEST_F(ReconfigurationTest, a_chunk_with_nothing_to_change_is_not_begun) {
+    ObjectStore& store = make_hosts_store(4);
+    RawstdUUID id = make_object(store, 2);
+    auto begin = [&] {
+        return errno_of([&] {
+            store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+        });
+    };
+    // No operation, a different one, an object that is not there.
+    EXPECT_EQ(begin(), ENOENT);
+    store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationKind::mirrors, 2)
+    );
+    EXPECT_EQ(begin(), ENODATA);
+    EXPECT_EQ(
+        errno_of([&] {
+            store.reconfigure_begin(RawstdUUID{}, make_id(), 0, make_id());
+        }),
+        ENOENT
+    );
+    EXPECT_EQ(
+        errno_of([&] {
+            store.reconfigure_begin(RawstdUUID{}, id, chunk_size, make_id());
+        }),
+        ENOENT
+    );
+
+    // A migrate off an entry the chunk has no slot on.
+    store.operation_abort(RawstdUUID{}, id);
+    EXPECT_EQ(begin(), ECANCELED);
+}
+
+TEST_F(
+    ReconfigurationTest,
+    a_migrate_off_an_entry_the_chunk_is_not_on_changes_nothing
+) {
+    ObjectStore& store = make_hosts_store(4);
+    RawstdUUID id = make_object(store, 1);
+    const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
+    const RawstdUUID other = other_than(4, a);
+    store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationKind::migrate, 0, other)
+    );
+    EXPECT_EQ(
+        errno_of([&] {
+            store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+        }),
+        ENODATA
+    );
+    EXPECT_FALSE(store.reconfiguration(id, 0));
+}
+
+// No OST left to place the change on: nothing is recorded.
+TEST_F(ReconfigurationTest, an_unsatisfiable_placement_records_nothing) {
+    ObjectStore& store = make_hosts_store(2);
+    RawstdUUID id = make_object(store, 1);
+    store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationKind::mirrors, 2)
+    );
+    EXPECT_EQ(
+        errno_of([&] {
+            store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+        }),
+        EINVAL
+    );
+    EXPECT_FALSE(store.reconfiguration(id, 0));
+}
+
+TEST_F(ReconfigurationTest, the_chunks_of_an_object_have_plans_of_their_own) {
+    ObjectStore& store = make_hosts_store(4);
+    RawstdUUID id = make_object(store, 1, 2);
+    store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationKind::mirrors, 2)
+    );
+    Reconfiguration first =
+        store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+    EXPECT_FALSE(store.reconfiguration(id, chunk_size));
+    Reconfiguration second =
+        store.reconfigure_begin(RawstdUUID{}, id, chunk_size, make_id());
+    EXPECT_FALSE(same(first.plan_id, second.plan_id));
+    EXPECT_EQ(second.offset, chunk_size);
+    EXPECT_TRUE(same(store.reconfiguration(id, 0)->plan_id, first.plan_id));
+}
+
+// A lease that holds keeps the plan with its owner; one that ran out lets
+// another take it over, with the next generation.
+TEST_F(ReconfigurationTest, a_plan_is_taken_over_once_its_lease_ran_out) {
+    Opts opts;
+    opts.plan_lease = 0;
+    ObjectStore& store = make_hosts_store(4, opts);
+    RawstdUUID id = make_object(store, 1);
+    store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationKind::mirrors, 2)
+    );
+    RawstdUUID first_owner = make_id();
+    Reconfiguration plan =
+        store.reconfigure_begin(RawstdUUID{}, id, 0, first_owner);
+
+    // The owner claiming again is its own, at its own generation.
+    Reconfiguration same_owner =
+        store.reconfigure_claim(RawstdUUID{}, plan.plan_id, first_owner);
+    EXPECT_EQ(same_owner.generation, 1u);
+
+    RawstdUUID second_owner = make_id();
+    RawstdUUID key = make_id();
+    Reconfiguration taken =
+        store.reconfigure_claim(key, plan.plan_id, second_owner);
+    EXPECT_EQ(taken.generation, 2u);
+    EXPECT_TRUE(same(taken.owner, second_owner));
+    // A lost reply is answered again, not applied again.
+    EXPECT_EQ(
+        store.reconfigure_claim(key, plan.plan_id, second_owner).generation, 2u
+    );
+    EXPECT_TRUE(same(store.reconfiguration(id, 0)->owner, second_owner));
+
+    // The owner that lost it is refused.
+    EXPECT_EQ(
+        errno_of([&] { store.reconfigure_renew(plan.plan_id, 1); }), ESTALE
+    );
+    EXPECT_EQ(
+        store.reconfigure_renew(plan.plan_id, 2), OperationState::running
+    );
+    EXPECT_EQ(errno_of([&] { store.reconfigure_renew(make_id(), 1); }), ENOENT);
+}
+
+TEST_F(ReconfigurationTest, a_plan_that_has_its_lease_is_not_taken_over) {
+    Opts opts;
+    opts.plan_lease = 3600 * 1000;
+    ObjectStore& store = make_hosts_store(4, opts);
+    RawstdUUID id = make_object(store, 1);
+    store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationKind::mirrors, 2)
+    );
+    RawstdUUID owner = make_id();
+    Reconfiguration plan = store.reconfigure_begin(RawstdUUID{}, id, 0, owner);
+    EXPECT_EQ(
+        errno_of([&] {
+            store.reconfigure_claim(RawstdUUID{}, plan.plan_id, make_id());
+        }),
+        EBUSY
+    );
+    EXPECT_EQ(
+        store.reconfigure_renew(plan.plan_id, 1), OperationState::running
+    );
+    store.operation_abort(RawstdUUID{}, id);
+    // The renewal tells the executor the operation is being aborted.
+    EXPECT_EQ(
+        store.reconfigure_renew(plan.plan_id, 1), OperationState::aborting
+    );
+    EXPECT_EQ(
+        errno_of([&] { store.reconfigure_renew(plan.plan_id, 2); }), ESTALE
+    );
 }

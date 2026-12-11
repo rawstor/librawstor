@@ -131,6 +131,36 @@ struct Operation {
     OperationState state = OperationState::running;
 };
 
+enum class ReconfigurationState : unsigned {
+    begun = 1,
+    finalized = 2,
+    settled = 3,
+    aborted = 4,
+};
+
+/*
+ * The plan that changes the members of one chunk (docs/migration.md, "The
+ * change as register decisions"): the executor that owns it and the
+ * generation of that ownership, where it stands, and the revisions of the
+ * membership records the MDS persisted for it: the settled one the chunk
+ * started from, the add, joint and settled ones of the change, and the one an
+ * abort decides. `membership()` resolves each of them.
+ */
+struct Reconfiguration {
+    RawstdUUID plan_id{};
+    RawstdUUID object{};
+    uint64_t offset = 0;
+    RawstdUUID operation{};
+    RawstdUUID owner{};
+    uint64_t generation = 0;
+    ReconfigurationState state = ReconfigurationState::begun;
+    RawstdUUID source{};
+    RawstdUUID add{};
+    RawstdUUID joint{};
+    RawstdUUID settled{};
+    RawstdUUID abort{};
+};
+
 /* One live member the layout places on an OST: a chunk of an object. */
 struct Member {
     RawstdUUID id;
@@ -212,6 +242,9 @@ private:
     _descriptor(const RawstdUUID& id, const RawstdUUID& version_id = {});
     ObjectLayout
     _open_layout(const RawstdUUID& id, const RawstdUUID& version_id);
+    // The caller holds _mutex and a transaction.
+    MembershipRecord
+    _record(const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision);
     // The caller holds _mutex, and a transaction when it stores.
     RawstorObjectMeta _load_witness(const RawstdUUID& id, uint64_t offset);
     void _store_witness(
@@ -484,6 +517,46 @@ public:
 
     /* The object's operation, none when it has had none. */
     std::optional<Operation> operation(const RawstdUUID& object);
+
+    /*
+     * Begins the plan that carries out the object's operation on the chunk
+     * at `offset`, for the executor `owner`: what changes follows from the
+     * operation and the chunk's published, settled membership, and the added
+     * slots are placed like those of a new chunk, around the members that
+     * stay. Persists the plan with the add, joint, settled and abort
+     * membership records before it replies. A chunk that has a plan in
+     * flight answers with it, placing nothing again. ENOENT for an unknown
+     * object, chunk or operation, ECANCELED unless the operation is running,
+     * ENODATA when the chunk has nothing to change, EINVAL for a destination
+     * the chunk cannot take, and EINVAL for a placement that is unsatisfiable.
+     */
+    Reconfiguration reconfigure_begin(
+        const RawstdUUID& idempotency_key, const RawstdUUID& object,
+        uint64_t offset, const RawstdUUID& owner
+    );
+
+    /*
+     * Makes `owner` the owner of the plan: the one it is already, without
+     * changing the generation, or another one once the plan's lease ran out,
+     * with the next generation; EBUSY while it holds. ENOENT for an unknown
+     * plan, ESTALE for one that is over.
+     */
+    Reconfiguration reconfigure_claim(
+        const RawstdUUID& idempotency_key, const RawstdUUID& plan_id,
+        const RawstdUUID& owner
+    );
+
+    /*
+     * Extends the lease of the plan for its owner of `generation`, and
+     * returns the state of its operation, which is how an executor learns of
+     * an abort. ESTALE for another generation or a plan that is over.
+     */
+    OperationState
+    reconfigure_renew(const RawstdUUID& plan_id, uint64_t generation);
+
+    /* The chunk's plan in flight, none when it has none. */
+    std::optional<Reconfiguration>
+    reconfiguration(const RawstdUUID& object, uint64_t offset);
 
     /*
      * Rebuilds the whole layout from a scan of every OST in the topology

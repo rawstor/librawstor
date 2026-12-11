@@ -130,6 +130,43 @@ constexpr const char* SCHEMA =
     "  width INTEGER NOT NULL,"
     "  state INTEGER NOT NULL"
     ") WITHOUT ROWID;"
+    /*
+     * The plan that changes the members of one chunk (docs/migration.md,
+     * "MDS side"). `state` is a ReconfigurationState and `lease_until` the
+     * time its owner's lease ends, in milliseconds since the epoch. The
+     * membership records of the plan are rows of `chunks` and `slots` that
+     * are not published, under the revisions named here. The in-flight plans
+     * are at most one per chunk.
+     */
+    "CREATE TABLE IF NOT EXISTS reconfigurations ("
+    "  plan_id BLOB PRIMARY KEY,"
+    "  object_id BLOB NOT NULL"
+    "    REFERENCES objects(id) ON DELETE CASCADE,"
+    "  offset INTEGER NOT NULL,"
+    "  operation_id BLOB NOT NULL,"
+    "  owner BLOB NOT NULL,"
+    "  generation INTEGER NOT NULL,"
+    "  lease_until INTEGER NOT NULL,"
+    "  state INTEGER NOT NULL,"
+    "  source_revision BLOB NOT NULL,"
+    "  add_revision BLOB NOT NULL,"
+    "  joint_revision BLOB NOT NULL,"
+    "  settled_revision BLOB NOT NULL,"
+    "  abort_revision BLOB NOT NULL"
+    ") WITHOUT ROWID;"
+    "CREATE UNIQUE INDEX IF NOT EXISTS reconfigurations_in_flight"
+    " ON reconfigurations(object_id, offset) WHERE state IN (1, 2);"
+    /*
+     * The members a plan takes away from the chunk (`added` = 0) and the ones
+     * it puts in (`added` = 1): what its end releases.
+     */
+    "CREATE TABLE IF NOT EXISTS plan_changes ("
+    "  plan_id BLOB NOT NULL"
+    "    REFERENCES reconfigurations(plan_id) ON DELETE CASCADE,"
+    "  ost_id BLOB NOT NULL,"
+    "  added INTEGER NOT NULL,"
+    "  PRIMARY KEY (plan_id, ost_id)"
+    ") WITHOUT ROWID;"
     "CREATE TABLE IF NOT EXISTS removed_owners ("
     " idempotency_key BLOB PRIMARY KEY REFERENCES "
     "applied_mutations(idempotency_key) ON DELETE CASCADE,"
@@ -238,6 +275,8 @@ enum class MutationType : unsigned {
     transfer = 8,
     operation_start = 9,
     operation_abort = 10,
+    reconfigure_begin = 11,
+    reconfigure_claim = 12,
 };
 
 // How long a record is kept: far beyond any client's retry window.
@@ -1090,6 +1129,559 @@ std::optional<Operation> ObjectStore::operation(const RawstdUUID& object) {
     return ret;
 }
 
+namespace {
+
+uint64_t now_ms() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()
+        )
+            .count()
+    );
+}
+
+RawstdUUID draw_uuid() {
+    RawstdUUID ret{};
+    if (rawstd_uuid7_init(&ret) != 0) {
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
+    return ret;
+}
+
+/*
+ * One member of a chunk while a plan is made: where it is in the settled
+ * membership the chunk starts from (`source`) and in the one it ends at
+ * (`target`), and its slot in that one.
+ */
+struct Entry {
+    RawstdUUID ost;
+    RawstorMemberRole role;
+    bool source;
+    bool target;
+    uint8_t final_index;
+};
+
+/*
+ * Records a membership of the chunk, not published: the slots in `entries`
+ * in the order given, each with the votes `voter` and `prev_voter` tell.
+ */
+void insert_record(
+    Database& db, const RawstdUUID& id, uint64_t offset,
+    const RawstdUUID& revision, RawstorObjectMembershipPhase phase,
+    const RawstdUUID& plan_id, const std::vector<const Entry*>& entries,
+    const std::function<bool(const Entry&)>& voter,
+    const std::function<bool(const Entry&)>& prev_voter
+) {
+    auto record = db.prepare(
+        "INSERT INTO chunks"
+        " (object_id, offset, revision, phase, plan_id, published)"
+        " VALUES (?, ?, ?, ?, ?, 0);"
+    );
+    record->bind_blob(1, id.bytes, sizeof(id.bytes))
+        .bind_int64(2, offset)
+        .bind_blob(3, revision.bytes, sizeof(revision.bytes))
+        .bind_int64(4, phase)
+        .bind_blob(5, plan_id.bytes, sizeof(plan_id.bytes))
+        .step();
+
+    auto insert = db.prepare(
+        "INSERT INTO slots"
+        " (object_id, offset, revision, slot_index, ost_id, member_role,"
+        " voter, prev_voter)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?);"
+    );
+    for (size_t i = 0; i < entries.size(); ++i) {
+        insert->reset();
+        insert->bind_blob(1, id.bytes, sizeof(id.bytes))
+            .bind_int64(2, offset)
+            .bind_blob(3, revision.bytes, sizeof(revision.bytes))
+            .bind_int64(4, i)
+            .bind_blob(5, entries[i]->ost.bytes, sizeof(entries[i]->ost.bytes))
+            .bind_int64(6, entries[i]->role)
+            .bind_int64(7, voter(*entries[i]) ? 1 : 0)
+            .bind_int64(8, prev_voter(*entries[i]) ? 1 : 0)
+            .step();
+    }
+}
+
+const char* const plan_columns =
+    "SELECT plan_id, object_id, offset, operation_id, owner, generation,"
+    " state, source_revision, add_revision, joint_revision, settled_revision,"
+    " abort_revision, lease_until FROM reconfigurations";
+
+Reconfiguration read_plan(Statement& select, uint64_t* lease_until = nullptr) {
+    Reconfiguration ret;
+    select.column_uuid(0, &ret.plan_id);
+    select.column_uuid(1, &ret.object);
+    ret.offset = select.column_int64(2);
+    select.column_uuid(3, &ret.operation);
+    select.column_uuid(4, &ret.owner);
+    ret.generation = select.column_int64(5);
+    ret.state = static_cast<ReconfigurationState>(select.column_int64(6));
+    select.column_uuid(7, &ret.source);
+    select.column_uuid(8, &ret.add);
+    select.column_uuid(9, &ret.joint);
+    select.column_uuid(10, &ret.settled);
+    select.column_uuid(11, &ret.abort);
+    if (lease_until != nullptr) {
+        *lease_until = select.column_int64(12);
+    }
+    return ret;
+}
+
+std::optional<Reconfiguration> load_plan(
+    Database& db, const RawstdUUID& plan_id, uint64_t* lease_until = nullptr
+) {
+    auto select =
+        db.prepare((std::string(plan_columns) + " WHERE plan_id = ?;").c_str());
+    select->bind_blob(1, plan_id.bytes, sizeof(plan_id.bytes));
+    if (!select->step()) {
+        return std::nullopt;
+    }
+    return read_plan(*select, lease_until);
+}
+
+std::optional<Reconfiguration>
+load_chunk_plan(Database& db, const RawstdUUID& object, uint64_t offset) {
+    auto select =
+        db.prepare((std::string(plan_columns) +
+                    " WHERE object_id = ? AND offset = ? AND state IN (1, 2);")
+                       .c_str());
+    select->bind_blob(1, object.bytes, sizeof(object.bytes))
+        .bind_int64(2, offset);
+    if (!select->step()) {
+        return std::nullopt;
+    }
+    return read_plan(*select);
+}
+
+bool in_flight(const Reconfiguration& plan) {
+    return plan.state == ReconfigurationState::begun ||
+           plan.state == ReconfigurationState::finalized;
+}
+
+RawstdUUID
+published_revision(Database& db, const RawstdUUID& object, uint64_t offset) {
+    auto select = db.prepare(
+        "SELECT revision FROM chunks"
+        " WHERE object_id = ? AND offset = ? AND published;"
+    );
+    select->bind_blob(1, object.bytes, sizeof(object.bytes))
+        .bind_int64(2, offset);
+    if (!select->step()) {
+        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+    }
+    RawstdUUID ret;
+    select->column_uuid(0, &ret);
+    return ret;
+}
+
+} // namespace
+
+Reconfiguration ObjectStore::reconfigure_begin(
+    const RawstdUUID& idempotency_key, const RawstdUUID& object,
+    uint64_t offset, const RawstdUUID& owner
+) {
+    std::lock_guard<std::recursive_mutex> guard(_mutex);
+    Transaction tx(*_db);
+    if (replay_mutation(
+            *_db, idempotency_key, MutationType::reconfigure_begin, object
+        )) {
+        // Not placed again: the plan is the one the chunk has now.
+        std::optional<Reconfiguration> current =
+            load_chunk_plan(*_db, object, offset);
+        if (!current) {
+            RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+        }
+        return *current;
+    }
+
+    const ObjectDescriptor descriptor = _descriptor(object);
+    if (offset % descriptor.chunk_size != 0 ||
+        offset >= descriptor.logical_size) {
+        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+    }
+    const std::optional<Operation> operation = load_operation(*_db, object);
+    if (!operation) {
+        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+    }
+    if (operation->state != OperationState::running) {
+        RAWSTD_THROW_SYSTEM_ERROR(ECANCELED);
+    }
+    if (std::optional<Reconfiguration> current =
+            load_chunk_plan(*_db, object, offset)) {
+        record_mutation(
+            *_db, idempotency_key, MutationType::reconfigure_begin, object, {}
+        );
+        tx.commit();
+        return *current;
+    }
+
+    const RawstdUUID published = published_revision(*_db, object, offset);
+    const MembershipRecord source = _record(object, offset, published);
+    if (source.membership.phase != RAWSTOR_OBJECT_PHASE_SETTLED) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+
+    // The members of the chunk, DATA first, and who leaves.
+    std::vector<Entry> members;
+    unsigned data_width = 0;
+    for (size_t i = 0; i < source.slots.size(); ++i) {
+        const RawstorMemberRole role = source.membership.slots[i].member_role;
+        members.push_back(Entry{source.slots[i].ost_id, role, true, true, 0});
+        data_width += role == RAWSTOR_MEMBER_DATA ? 1 : 0;
+    }
+    const bool has_witness = data_width != members.size();
+
+    unsigned width = data_width;
+    std::vector<bool> leaving(members.size(), false);
+    if (operation->kind == OperationKind::mirrors) {
+        width = operation->width;
+        if (width == data_width) {
+            RAWSTD_THROW_SYSTEM_ERROR(ENODATA);
+        }
+        // The witness follows the parity of the width.
+        if (has_witness && width % 2 != 0) {
+            for (size_t i = 0; i < members.size(); ++i) {
+                leaving[i] = members[i].role == RAWSTOR_MEMBER_WITNESS;
+            }
+        }
+        // Members of weight 0 go first, then the fullest, the last placed
+        // before the first.
+        std::vector<size_t> order;
+        for (size_t i = 0; i < data_width; ++i) {
+            order.push_back(i);
+        }
+        if (data_width > width) {
+            const Topology topology = _load_topology();
+            std::map<std::string, std::pair<bool, double>> rank;
+            for (size_t i : order) {
+                auto select =
+                    _db->prepare("SELECT used, total FROM osts WHERE id = ?;");
+                select->bind_blob(
+                    1, members[i].ost.bytes, sizeof(members[i].ost.bytes)
+                );
+                double fullness = 0;
+                if (select->step() && select->column_int64(1) != 0) {
+                    fullness = static_cast<double>(select->column_int64(0)) /
+                               static_cast<double>(select->column_int64(1));
+                }
+                bool closed = false;
+                for (const TopologyOST& ost : topology.osts()) {
+                    if (rawstd_uuid_cmp(&ost.id, &members[i].ost) == 0) {
+                        closed = ost.weight == 0;
+                    }
+                }
+                rank[key_of(members[i].ost)] = {closed, fullness};
+            }
+            std::stable_sort(
+                order.begin(), order.end(), [&](size_t a, size_t b) {
+                    const auto& ra = rank[key_of(members[a].ost)];
+                    const auto& rb = rank[key_of(members[b].ost)];
+                    if (ra.first != rb.first) {
+                        return ra.first;
+                    }
+                    if (ra.second != rb.second) {
+                        return ra.second > rb.second;
+                    }
+                    return a > b;
+                }
+            );
+            for (size_t n = 0; n < data_width - width; ++n) {
+                leaving[order[n]] = true;
+            }
+        }
+    } else {
+        for (size_t i = 0; i < members.size(); ++i) {
+            leaving[i] =
+                rawstd_uuid_cmp(&members[i].ost, &operation->from) == 0;
+        }
+    }
+    if (std::find(leaving.begin(), leaving.end(), true) == leaving.end() &&
+        operation->kind != OperationKind::mirrors) {
+        RAWSTD_THROW_SYSTEM_ERROR(ENODATA);
+    }
+
+    // The members that stay, in the slots of the chunk they end as.
+    std::vector<PlacementSlot> kept;
+    unsigned kept_data = 0;
+    for (size_t i = 0; i < members.size(); ++i) {
+        members[i].target = !leaving[i];
+        if (leaving[i]) {
+            continue;
+        }
+        members[i].final_index = static_cast<uint8_t>(
+            members[i].role == RAWSTOR_MEMBER_DATA ? kept_data++ : width
+        );
+        kept.push_back(PlacementSlot{members[i].final_index, members[i].ost});
+    }
+    if (kept_data > width) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+
+    // The slots that are added: the destination the operation names, or the
+    // placement of a new chunk around the members that stay. An OST is placed
+    // on only if it is available, and not one that holds a member that
+    // leaves: its copy is released only when the plan ends.
+    PlacementPolicy policy = descriptor.policy;
+    policy.width = width;
+    const Topology loaded = _load_topology();
+    const Clock::time_point now = Clock::now();
+    std::vector<RawstdUUID> pool_ids;
+    for (const TopologyOST& ost : loaded.osts()) {
+        bool leaves = false;
+        bool stays = false;
+        for (size_t i = 0; i < members.size(); ++i) {
+            if (rawstd_uuid_cmp(&members[i].ost, &ost.id) == 0) {
+                leaves = leaving[i];
+                stays = !leaving[i];
+            }
+        }
+        if (!leaves && (stays || _alive(ost.id, now))) {
+            pool_ids.push_back(ost.id);
+        }
+    }
+    const Topology pool = loaded.select(pool_ids);
+    std::vector<PlacementSlot> added;
+    if (operation->kind == OperationKind::migrate &&
+        !rawstd_uuid_is_nil(&operation->to)) {
+        const TopologyOST* to = nullptr;
+        for (const TopologyOST& ost : pool.osts()) {
+            if (rawstd_uuid_cmp(&ost.id, &operation->to) == 0) {
+                to = &ost;
+            }
+        }
+        size_t gone = 0;
+        for (size_t i = 0; i < members.size(); ++i) {
+            if (leaving[i]) {
+                gone = i;
+            }
+        }
+        const Role role = members[gone].role == RAWSTOR_MEMBER_DATA
+                              ? Role::Data
+                              : Role::Witness;
+        if (to == nullptr || to->weight == 0 || !to->supports(role) ||
+            !_alive(to->id, now)) {
+            RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+        }
+        for (const PlacementSlot& slot : kept) {
+            for (const TopologyOST& ost : pool.osts()) {
+                if (rawstd_uuid_cmp(&ost.id, &slot.ost_id) == 0 &&
+                    ost.domain(policy.failure_domain) ==
+                        to->domain(policy.failure_domain)) {
+                    RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+                }
+            }
+        }
+        added.push_back(
+            PlacementSlot{
+                static_cast<uint8_t>(role == Role::Data ? kept_data : width),
+                to->id
+            }
+        );
+    } else {
+        added = place_chunk(
+            pool, object, offset / descriptor.chunk_size, policy, kept
+        );
+    }
+    if (added.empty() &&
+        std::find(leaving.begin(), leaving.end(), true) == leaving.end()) {
+        RAWSTD_THROW_SYSTEM_ERROR(ENODATA);
+    }
+    for (const PlacementSlot& slot : added) {
+        members.push_back(
+            Entry{
+                slot.ost_id,
+                slot.slot_index < width ? RAWSTOR_MEMBER_DATA
+                                        : RAWSTOR_MEMBER_WITNESS,
+                false, true, slot.slot_index
+            }
+        );
+    }
+
+    // The add and joint records list every member, DATA first; the settled
+    // one the members that stay and the added, in their slots.
+    std::vector<const Entry*> all;
+    std::vector<const Entry*> final_members;
+    std::vector<const Entry*> before;
+    for (RawstorMemberRole role :
+         {RAWSTOR_MEMBER_DATA, RAWSTOR_MEMBER_WITNESS}) {
+        for (const Entry& member : members) {
+            if (member.role == role) {
+                all.push_back(&member);
+                if (member.target) {
+                    final_members.push_back(&member);
+                }
+                if (member.source) {
+                    before.push_back(&member);
+                }
+            }
+        }
+    }
+    std::sort(
+        final_members.begin(), final_members.end(),
+        [](const Entry* a, const Entry* b) {
+            return a->final_index < b->final_index;
+        }
+    );
+
+    Reconfiguration plan;
+    plan.plan_id = draw_uuid();
+    plan.object = object;
+    plan.offset = offset;
+    plan.operation = operation->id;
+    plan.owner = owner;
+    plan.generation = 1;
+    plan.state = ReconfigurationState::begun;
+    plan.source = published;
+    plan.add = draw_uuid();
+    plan.joint = draw_uuid();
+    plan.settled = draw_uuid();
+    plan.abort = draw_uuid();
+
+    auto source_voter = [](const Entry& e) { return e.source; };
+    auto target_voter = [](const Entry& e) { return e.target; };
+    auto always = [](const Entry&) { return true; };
+    auto never = [](const Entry&) { return false; };
+    insert_record(
+        *_db, object, offset, plan.add, RAWSTOR_OBJECT_PHASE_ADD, plan.plan_id,
+        all, source_voter, never
+    );
+    insert_record(
+        *_db, object, offset, plan.joint, RAWSTOR_OBJECT_PHASE_JOINT,
+        plan.plan_id, all, target_voter, source_voter
+    );
+    insert_record(
+        *_db, object, offset, plan.settled, RAWSTOR_OBJECT_PHASE_SETTLED,
+        plan.plan_id, final_members, always, never
+    );
+    insert_record(
+        *_db, object, offset, plan.abort, RAWSTOR_OBJECT_PHASE_SETTLED,
+        plan.plan_id, before, always, never
+    );
+
+    {
+        auto insert = _db->prepare(
+            "INSERT INTO reconfigurations (plan_id, object_id, offset,"
+            " operation_id, owner, generation, lease_until, state,"
+            " source_revision, add_revision, joint_revision,"
+            " settled_revision, abort_revision)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"
+        );
+        insert->bind_blob(1, plan.plan_id.bytes, sizeof(plan.plan_id.bytes))
+            .bind_blob(2, object.bytes, sizeof(object.bytes))
+            .bind_int64(3, offset)
+            .bind_blob(4, plan.operation.bytes, sizeof(plan.operation.bytes))
+            .bind_blob(5, owner.bytes, sizeof(owner.bytes))
+            .bind_int64(6, plan.generation)
+            .bind_int64(7, now_ms() + _opts.plan_lease)
+            .bind_int64(8, static_cast<uint64_t>(plan.state))
+            .bind_blob(9, plan.source.bytes, sizeof(plan.source.bytes))
+            .bind_blob(10, plan.add.bytes, sizeof(plan.add.bytes))
+            .bind_blob(11, plan.joint.bytes, sizeof(plan.joint.bytes))
+            .bind_blob(12, plan.settled.bytes, sizeof(plan.settled.bytes))
+            .bind_blob(13, plan.abort.bytes, sizeof(plan.abort.bytes))
+            .step();
+    }
+    {
+        auto insert = _db->prepare(
+            "INSERT INTO plan_changes (plan_id, ost_id, added)"
+            " VALUES (?, ?, ?);"
+        );
+        for (const Entry& member : members) {
+            if (member.source == member.target) {
+                continue;
+            }
+            insert->reset();
+            insert->bind_blob(1, plan.plan_id.bytes, sizeof(plan.plan_id.bytes))
+                .bind_blob(2, member.ost.bytes, sizeof(member.ost.bytes))
+                .bind_int64(3, member.target ? 1 : 0)
+                .step();
+        }
+    }
+
+    record_mutation(
+        *_db, idempotency_key, MutationType::reconfigure_begin, object, {}
+    );
+    tx.commit();
+    return plan;
+}
+
+Reconfiguration ObjectStore::reconfigure_claim(
+    const RawstdUUID& idempotency_key, const RawstdUUID& plan_id,
+    const RawstdUUID& owner
+) {
+    std::lock_guard<std::recursive_mutex> guard(_mutex);
+    Transaction tx(*_db);
+    uint64_t lease_until = 0;
+    std::optional<Reconfiguration> plan =
+        load_plan(*_db, plan_id, &lease_until);
+    if (!plan) {
+        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+    }
+    if (replay_mutation(
+            *_db, idempotency_key, MutationType::reconfigure_claim, plan_id
+        )) {
+        return *plan;
+    }
+    if (!in_flight(*plan)) {
+        RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+    }
+    const uint64_t now = now_ms();
+    if (rawstd_uuid_cmp(&plan->owner, &owner) != 0) {
+        if (lease_until > now) {
+            RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
+        }
+        plan->owner = owner;
+        ++plan->generation;
+    }
+    auto update = _db->prepare(
+        "UPDATE reconfigurations SET owner = ?, generation = ?,"
+        " lease_until = ? WHERE plan_id = ?;"
+    );
+    update->bind_blob(1, plan->owner.bytes, sizeof(plan->owner.bytes))
+        .bind_int64(2, plan->generation)
+        .bind_int64(3, now + _opts.plan_lease)
+        .bind_blob(4, plan_id.bytes, sizeof(plan_id.bytes))
+        .step();
+    record_mutation(
+        *_db, idempotency_key, MutationType::reconfigure_claim, plan_id, {}
+    );
+    tx.commit();
+    return *plan;
+}
+
+OperationState
+ObjectStore::reconfigure_renew(const RawstdUUID& plan_id, uint64_t generation) {
+    std::lock_guard<std::recursive_mutex> guard(_mutex);
+    Transaction tx(*_db);
+    std::optional<Reconfiguration> plan = load_plan(*_db, plan_id);
+    if (!plan) {
+        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+    }
+    if (!in_flight(*plan) || plan->generation != generation) {
+        RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+    }
+    auto update = _db->prepare(
+        "UPDATE reconfigurations SET lease_until = ? WHERE plan_id = ?;"
+    );
+    update->bind_int64(1, now_ms() + _opts.plan_lease)
+        .bind_blob(2, plan_id.bytes, sizeof(plan_id.bytes))
+        .step();
+    std::optional<Operation> operation = load_operation(*_db, plan->object);
+    tx.commit();
+    return operation ? operation->state : OperationState::done;
+}
+
+std::optional<Reconfiguration>
+ObjectStore::reconfiguration(const RawstdUUID& object, uint64_t offset) {
+    std::lock_guard<std::recursive_mutex> guard(_mutex);
+    Transaction tx(*_db, db::TransactionMode::read);
+    std::optional<Reconfiguration> ret = load_chunk_plan(*_db, object, offset);
+    tx.commit();
+    return ret;
+}
+
 void ObjectStore::set_witness_owner(
     const RawstdUUID& id, uint64_t offset, const RawstdUUID& account
 ) {
@@ -1798,7 +2390,14 @@ MembershipRecord ObjectStore::membership(
         offset >= descriptor.logical_size) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
     }
+    MembershipRecord ret = _record(id, offset, revision);
+    tx.commit();
+    return ret;
+}
 
+MembershipRecord ObjectStore::_record(
+    const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision
+) {
     MembershipRecord ret{};
     {
         auto record = _db->prepare(
@@ -1838,7 +2437,6 @@ MembershipRecord ObjectStore::membership(
             }
         );
     }
-    tx.commit();
     return ret;
 }
 
