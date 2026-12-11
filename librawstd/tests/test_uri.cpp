@@ -417,6 +417,25 @@ TEST(URITest, fragment) {
     EXPECT_EQ(rawstd::URI("ost://example.com/foo").fragment(), "");
 }
 
+TEST(URITest, without_query) {
+    EXPECT_EQ(
+        rawstd::URI("ost://user:pw@host:7777/foo?a=b#frag")
+            .without_query()
+            .str(),
+        "ost://user@host:7777/foo#frag"
+    );
+    EXPECT_EQ(
+        rawstd::URI("ost://user:pw@host:7777/foo?a=b")
+            .without_query()
+            .password(),
+        "pw"
+    );
+    EXPECT_EQ(
+        rawstd::URI("ost://host:7777/foo").without_query().str(),
+        "ost://host:7777/foo"
+    );
+}
+
 TEST(URITest, with_param_keeps_the_fragment) {
     EXPECT_EQ(
         rawstd::URI("ost://host:7777/foo?a=b#frag").with_param("c", "d").str(),

@@ -13,6 +13,7 @@
 
 #include <rawstor/location.h>
 #include <rawstor/object.h>
+#include <rawstor/target.h>
 
 #include <memory>
 #include <string>
@@ -232,9 +233,24 @@ public:
     // whose layout this backend keeps: every chunk's member URIs, so the
     // caller can open the object's members directly instead of going
     // through this backend. Only a placement authority (mds::Backend) has
-    // one to give; default: ENOTSUP.
+    // one to give; default: ENOTSUP. Each URI names, as its `rev` query
+    // parameter, the membership revision its chunk has published.
     virtual rawstd::Task<std::vector<rawstd::URI>>
     resolve_targets(const RawstdUUID& id, const RawstdUUID& version_id = {});
+
+    // The membership of the live chunk at `offset` of `id` by its exact
+    // `revision`, as the record each of `members` (the chunk's own
+    // locations, in order) holds of it: one RawstorObjectConfig per
+    // member, naming the revision, the phase and the plan. Of a settled
+    // membership each also names the voters (`source`, `member` set when
+    // that member is one); another phase leaves the voter sets empty.
+    // ESTALE for a revision the chunk does not have, EINVAL when the
+    // record lists other members. Only a placement authority has records
+    // to give; default: ENOTSUP.
+    virtual rawstd::Task<std::vector<RawstorObjectConfig>> resolve_voters(
+        const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision,
+        const std::vector<rawstd::URI>& members
+    );
 
     // The two requests of the chunk's configuration register
     // (docs/multiattach.md, "The register"), applied to this copy's record
