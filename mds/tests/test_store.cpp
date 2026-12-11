@@ -39,6 +39,9 @@ using rawstor::mdsserver::MembershipSlot;
 using rawstor::mdsserver::ObjectDescriptor;
 using rawstor::mdsserver::ObjectLayout;
 using rawstor::mdsserver::ObjectStore;
+using rawstor::mdsserver::Operation;
+using rawstor::mdsserver::OperationKind;
+using rawstor::mdsserver::OperationState;
 using rawstor::mdsserver::PlacementPolicy;
 using rawstor::mdsserver::ResizeResult;
 using rawstor::mdsserver::ScanRecord;
@@ -2411,4 +2414,166 @@ TEST_F(ObjectStoreTest, reconstruct_publishes_new_revisions) {
         EXPECT_EQ(slot.member_role, RAWSTOR_MEMBER_DATA);
     }
     EXPECT_EQ(errno_of([&] { store.membership(id, 0, before); }), ESTALE);
+}
+
+namespace {
+
+Operation mirrors_of(const RawstdUUID& object, unsigned width) {
+    Operation ask;
+    ask.id = make_id();
+    ask.object = object;
+    ask.kind = OperationKind::mirrors;
+    ask.width = width;
+    return ask;
+}
+
+Operation migrate_of(
+    const RawstdUUID& object, const char* from, const char* to = nullptr
+) {
+    Operation ask;
+    ask.id = make_id();
+    ask.object = object;
+    ask.kind = OperationKind::migrate;
+    if (rawstd_uuid_from_string(&ask.from, from) < 0) {
+        RAWSTD_THROW_ERRNO();
+    }
+    if (to != nullptr && rawstd_uuid_from_string(&ask.to, to) < 0) {
+        RAWSTD_THROW_ERRNO();
+    }
+    return ask;
+}
+
+const char* const ost1 = "00000000-0000-7000-8000-000000000001";
+const char* const ost2 = "00000000-0000-7000-8000-000000000002";
+
+} // namespace
+
+TEST_F(ObjectStoreTest, an_object_has_no_operation_until_one_starts) {
+    ObjectStore& store = make_store();
+    RawstdUUID id = make_id();
+    store.create(
+        RawstdUUID{}, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
+    );
+    EXPECT_FALSE(store.operation(id));
+
+    Operation ask = mirrors_of(id, 2);
+    Operation started = store.operation_start(RawstdUUID{}, ask);
+    EXPECT_EQ(started.state, OperationState::running);
+    EXPECT_EQ(rawstd_uuid_cmp(&started.id, &ask.id), 0);
+    EXPECT_EQ(started.kind, OperationKind::mirrors);
+    EXPECT_EQ(started.width, 2u);
+
+    std::optional<Operation> stored = store.operation(id);
+    ASSERT_TRUE(stored);
+    EXPECT_EQ(rawstd_uuid_cmp(&stored->id, &ask.id), 0);
+    EXPECT_EQ(stored->state, OperationState::running);
+}
+
+// The same ask joins the running operation, whoever drew its id; another one
+// is refused until that is aborted and has finished.
+TEST_F(ObjectStoreTest, an_operation_is_joined_by_the_same_ask_only) {
+    ObjectStore& store = make_store();
+    RawstdUUID id = make_id();
+    store.create(
+        RawstdUUID{}, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
+    );
+    Operation first = store.operation_start(RawstdUUID{}, mirrors_of(id, 2));
+
+    Operation joined = store.operation_start(RawstdUUID{}, mirrors_of(id, 2));
+    EXPECT_EQ(rawstd_uuid_cmp(&joined.id, &first.id), 0);
+
+    EXPECT_EQ(
+        errno_of([&] {
+            store.operation_start(RawstdUUID{}, mirrors_of(id, 3));
+        }),
+        EBUSY
+    );
+    EXPECT_EQ(
+        errno_of([&] {
+            store.operation_start(RawstdUUID{}, migrate_of(id, ost1));
+        }),
+        EBUSY
+    );
+
+    // Still the first one, also while it is being aborted.
+    EXPECT_EQ(
+        store.operation_abort(RawstdUUID{}, id).state, OperationState::aborting
+    );
+    EXPECT_EQ(
+        errno_of([&] {
+            store.operation_start(RawstdUUID{}, mirrors_of(id, 3));
+        }),
+        EBUSY
+    );
+    EXPECT_EQ(store.operation(id)->state, OperationState::aborting);
+}
+
+TEST_F(ObjectStoreTest, an_operation_start_is_idempotent_by_its_key) {
+    ObjectStore& store = make_store();
+    RawstdUUID id = make_id();
+    store.create(
+        RawstdUUID{}, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
+    );
+    RawstdUUID key = make_id();
+    Operation first = store.operation_start(key, mirrors_of(id, 2));
+    Operation repeat = store.operation_start(key, mirrors_of(id, 2));
+    EXPECT_EQ(rawstd_uuid_cmp(&first.id, &repeat.id), 0);
+
+    // The key of one call is not the key of another.
+    EXPECT_EQ(errno_of([&] { store.operation_abort(key, id); }), EINVAL);
+    RawstdUUID abort_key = make_id();
+    EXPECT_EQ(
+        store.operation_abort(abort_key, id).state, OperationState::aborting
+    );
+    EXPECT_EQ(
+        store.operation_abort(abort_key, id).state, OperationState::aborting
+    );
+}
+
+TEST_F(ObjectStoreTest, an_operation_ask_has_to_fit_its_kind) {
+    ObjectStore& store = make_store();
+    RawstdUUID id = make_id();
+    store.create(
+        RawstdUUID{}, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
+    );
+    auto code = [&](const Operation& ask) {
+        return errno_of([&] { store.operation_start(RawstdUUID{}, ask); });
+    };
+    EXPECT_EQ(code(mirrors_of(id, 0)), EINVAL);
+    EXPECT_EQ(code(mirrors_of(id, 256)), EINVAL);
+    Operation drain = migrate_of(id, ost1);
+    drain.kind = OperationKind::drain;
+    drain.to = migrate_of(id, ost2).from;
+    EXPECT_EQ(code(drain), EINVAL);
+    Operation nothing = migrate_of(id, ost1);
+    nothing.from = RawstdUUID{};
+    EXPECT_EQ(code(nothing), EINVAL);
+    EXPECT_EQ(code(migrate_of(id, ost1, ost1)), EINVAL);
+    Operation wide = migrate_of(id, ost1);
+    wide.width = 2;
+    EXPECT_EQ(code(wide), EINVAL);
+    // An entry the topology does not have, an object it does not have.
+    EXPECT_EQ(
+        code(migrate_of(id, "00000000-0000-7000-8000-0000000000ff")), ENOENT
+    );
+    EXPECT_EQ(code(mirrors_of(make_id(), 2)), ENOENT);
+    EXPECT_FALSE(store.operation(id));
+    EXPECT_EQ(
+        errno_of([&] { store.operation_abort(RawstdUUID{}, id); }), ENOENT
+    );
+
+    // A well-formed migrate and a drain are taken.
+    EXPECT_EQ(code(migrate_of(id, ost1, ost2)), 0);
+}
+
+// The operation goes with its object.
+TEST_F(ObjectStoreTest, an_operation_goes_with_its_object) {
+    ObjectStore& store = make_store();
+    RawstdUUID id = make_id();
+    store.create(
+        RawstdUUID{}, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
+    );
+    store.operation_start(RawstdUUID{}, mirrors_of(id, 2));
+    store.remove(RawstdUUID{}, id);
+    EXPECT_FALSE(store.operation(id));
 }

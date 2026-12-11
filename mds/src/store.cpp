@@ -115,6 +115,21 @@ constexpr const char* SCHEMA =
     "  result BLOB NOT NULL,"
     "  created_at INTEGER NOT NULL"
     ") WITHOUT ROWID;"
+    /*
+     * The operation of an object (docs/migration.md, "MDS side"), at most
+     * one: `kind`, `from_ost`, `to_ost` and `width` are what it asks for,
+     * `state` an OperationState.
+     */
+    "CREATE TABLE IF NOT EXISTS operations ("
+    "  object_id BLOB PRIMARY KEY"
+    "    REFERENCES objects(id) ON DELETE CASCADE,"
+    "  operation_id BLOB NOT NULL,"
+    "  kind INTEGER NOT NULL,"
+    "  from_ost BLOB NOT NULL,"
+    "  to_ost BLOB NOT NULL,"
+    "  width INTEGER NOT NULL,"
+    "  state INTEGER NOT NULL"
+    ") WITHOUT ROWID;"
     "CREATE TABLE IF NOT EXISTS removed_owners ("
     " idempotency_key BLOB PRIMARY KEY REFERENCES "
     "applied_mutations(idempotency_key) ON DELETE CASCADE,"
@@ -221,6 +236,8 @@ enum class MutationType : unsigned {
     commit_version = 4,
     remove_version = 5,
     transfer = 8,
+    operation_start = 9,
+    operation_abort = 10,
 };
 
 // How long a record is kept: far beyond any client's retry window.
@@ -925,6 +942,152 @@ RawstdUUID ObjectStore::transfer(
     record_mutation(*_db, idempotency_key, MutationType::transfer, id, {});
     tx.commit();
     return account;
+}
+
+namespace {
+
+std::optional<Operation>
+load_operation(Database& db, const RawstdUUID& object) {
+    auto select = db.prepare(
+        "SELECT operation_id, kind, from_ost, to_ost, width, state"
+        " FROM operations WHERE object_id = ?;"
+    );
+    select->bind_blob(1, object.bytes, sizeof(object.bytes));
+    if (!select->step()) {
+        return std::nullopt;
+    }
+    Operation ret;
+    select->column_uuid(0, &ret.id);
+    ret.object = object;
+    ret.kind = static_cast<OperationKind>(select->column_int64(1));
+    select->column_uuid(2, &ret.from);
+    select->column_uuid(3, &ret.to);
+    ret.width = static_cast<unsigned>(select->column_int64(4));
+    ret.state = static_cast<OperationState>(select->column_int64(5));
+    return ret;
+}
+
+bool in_topology(Database& db, const RawstdUUID& ost) {
+    auto select = db.prepare("SELECT 1 FROM osts WHERE id = ?;");
+    select->bind_blob(1, ost.bytes, sizeof(ost.bytes));
+    return select->step();
+}
+
+bool same_ask(const Operation& a, const Operation& b) {
+    return a.kind == b.kind && rawstd_uuid_cmp(&a.from, &b.from) == 0 &&
+           rawstd_uuid_cmp(&a.to, &b.to) == 0 && a.width == b.width;
+}
+
+/* Whether `ask` fits its kind: the fields a kind does not use are nil or 0. */
+bool well_formed(const Operation& ask) {
+    const bool from = !rawstd_uuid_is_nil(&ask.from);
+    const bool to = !rawstd_uuid_is_nil(&ask.to);
+    switch (ask.kind) {
+    case OperationKind::migrate:
+        return from && ask.width == 0 &&
+               !(to && rawstd_uuid_cmp(&ask.from, &ask.to) == 0);
+    case OperationKind::mirrors:
+        return !from && !to && ask.width >= 1 && ask.width <= UINT8_MAX;
+    case OperationKind::drain:
+        return from && !to && ask.width == 0;
+    }
+    return false;
+}
+
+} // namespace
+
+Operation ObjectStore::operation_start(
+    const RawstdUUID& idempotency_key, const Operation& ask
+) {
+    std::lock_guard<std::recursive_mutex> guard(_mutex);
+    Transaction tx(*_db);
+    if (replay_mutation(
+            *_db, idempotency_key, MutationType::operation_start, ask.object
+        )) {
+        // Not applied again: the operation is what the object has now.
+        std::optional<Operation> current = load_operation(*_db, ask.object);
+        if (!current) {
+            RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+        }
+        return *current;
+    }
+    if (!well_formed(ask)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    _descriptor(ask.object);
+    for (const RawstdUUID* ost : {&ask.from, &ask.to}) {
+        if (!rawstd_uuid_is_nil(ost) && !in_topology(*_db, *ost)) {
+            RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+        }
+    }
+
+    Operation ret = ask;
+    ret.state = OperationState::running;
+    if (std::optional<Operation> current = load_operation(*_db, ask.object);
+        current && current->state != OperationState::done) {
+        if (!same_ask(*current, ask)) {
+            rawstd_error("The object has another operation\n");
+            RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
+        }
+        ret = *current;
+    } else {
+        auto insert = _db->prepare(
+            "INSERT OR REPLACE INTO operations"
+            " (object_id, operation_id, kind, from_ost, to_ost, width, state)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?);"
+        );
+        insert->bind_blob(1, ask.object.bytes, sizeof(ask.object.bytes))
+            .bind_blob(2, ask.id.bytes, sizeof(ask.id.bytes))
+            .bind_int64(3, static_cast<uint64_t>(ask.kind))
+            .bind_blob(4, ask.from.bytes, sizeof(ask.from.bytes))
+            .bind_blob(5, ask.to.bytes, sizeof(ask.to.bytes))
+            .bind_int64(6, ask.width)
+            .bind_int64(7, static_cast<uint64_t>(ret.state))
+            .step();
+    }
+    record_mutation(
+        *_db, idempotency_key, MutationType::operation_start, ask.object, {}
+    );
+    tx.commit();
+    return ret;
+}
+
+Operation ObjectStore::operation_abort(
+    const RawstdUUID& idempotency_key, const RawstdUUID& object
+) {
+    std::lock_guard<std::recursive_mutex> guard(_mutex);
+    Transaction tx(*_db);
+    std::optional<Operation> current = load_operation(*_db, object);
+    if (!current) {
+        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+    }
+    if (replay_mutation(
+            *_db, idempotency_key, MutationType::operation_abort, object
+        )) {
+        return *current;
+    }
+    if (current->state == OperationState::running) {
+        current->state = OperationState::aborting;
+        auto update = _db->prepare(
+            "UPDATE operations SET state = ? WHERE object_id = ?;"
+        );
+        update->bind_int64(1, static_cast<uint64_t>(current->state))
+            .bind_blob(2, object.bytes, sizeof(object.bytes))
+            .step();
+    }
+    record_mutation(
+        *_db, idempotency_key, MutationType::operation_abort, object, {}
+    );
+    tx.commit();
+    return *current;
+}
+
+std::optional<Operation> ObjectStore::operation(const RawstdUUID& object) {
+    std::lock_guard<std::recursive_mutex> guard(_mutex);
+    Transaction tx(*_db, db::TransactionMode::read);
+    std::optional<Operation> ret = load_operation(*_db, object);
+    tx.commit();
+    return ret;
 }
 
 void ObjectStore::set_witness_owner(

@@ -106,6 +106,31 @@ struct ResizeResult {
     RawstdUUID account;
 };
 
+/*
+ * What an object's operation asks for (docs/migration.md, "MDS side"):
+ * `migrate` replaces the slots on the entry `from` by ones on `to`, placed
+ * when `to` is nil; `mirrors` makes every chunk `width` DATA copies wide;
+ * `drain` migrates every slot off the entry `from`. Unused fields are nil
+ * or 0.
+ */
+enum class OperationKind : unsigned { migrate = 1, mirrors = 2, drain = 3 };
+
+enum class OperationState : unsigned { running = 1, aborting = 2, done = 3 };
+
+/*
+ * The one operation an object has at a time: the id its caller drew, what it
+ * asks for and where it stands.
+ */
+struct Operation {
+    RawstdUUID id{};
+    RawstdUUID object{};
+    OperationKind kind = OperationKind::migrate;
+    RawstdUUID from{};
+    RawstdUUID to{};
+    unsigned width = 0;
+    OperationState state = OperationState::running;
+};
+
 /* One live member the layout places on an OST: a chunk of an object. */
 struct Member {
     RawstdUUID id;
@@ -436,6 +461,29 @@ public:
         const RawstdUUID& idempotency_key, const RawstdUUID& id,
         const RawstdUUID& version_id
     );
+
+    /*
+     * Starts `ask` (its `state` is ignored) as the operation of the object
+     * `ask.object`, or returns the one the object has when it asks for the
+     * same, whoever drew its id. Another operation that is running or being
+     * aborted is EBUSY; a finished one is replaced. ENOENT for an unknown
+     * object or an entry the topology does not have, EINVAL for an ask that
+     * does not fit its kind.
+     */
+    Operation
+    operation_start(const RawstdUUID& idempotency_key, const Operation& ask);
+
+    /*
+     * Marks the object's operation as being aborted, which its executors
+     * learn of; one that is finished stays so. ENOENT when the object has
+     * none.
+     */
+    Operation operation_abort(
+        const RawstdUUID& idempotency_key, const RawstdUUID& object
+    );
+
+    /* The object's operation, none when it has had none. */
+    std::optional<Operation> operation(const RawstdUUID& object);
 
     /*
      * Rebuilds the whole layout from a scan of every OST in the topology
