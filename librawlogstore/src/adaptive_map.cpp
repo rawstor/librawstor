@@ -131,6 +131,25 @@ void AdaptiveMap::resize_aus(uint32_t new_size_aus) {
             }
             ++it;
         }
+        if (new_size_aus > 0 && new_size_aus % kRegionAus != 0) {
+            uint32_t limit = new_size_aus % kRegionAus;
+            Region* reg = find_region(num_regions - 1);
+            if (reg != nullptr && reg->is_dense()) {
+                for (uint32_t i = limit; i < kRegionAus; ++i)
+                    reg->dense->pba[i] = kInvalidPba;
+            } else if (reg != nullptr) {
+                for (auto& extent : reg->extents) {
+                    if (extent.off < limit && extent.off + extent.len > limit) {
+                        extent.len = limit - extent.off;
+                    }
+                }
+                std::erase_if(reg->extents, [&](const Extent& extent) {
+                    return extent.off >= limit;
+                });
+            }
+            if (reg != nullptr)
+                erase_region_if_empty(num_regions - 1);
+        }
     }
     size_aus_ = new_size_aus;
 }

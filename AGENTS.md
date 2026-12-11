@@ -162,8 +162,9 @@ make test
 runs `librawstd`, `librawio`, `librawthread`, `vhost`, and the top-level `tests/` suites
 (and `pyrawstor` if built with Python 3 support), via each subdirectory's
 own `make test` target. Test binaries use GoogleTest and are built as
-`test_all` in each `tests/` directory; run a single test with
-`./tests/test_all --gtest_filter=SuiteName.TestName`.
+`test_all` in each `tests/` directory; run a single GoogleTest case with
+`./tests/test_all --gtest_filter=SuiteName.TestName`. The custom librawlogstore
+runner ignores arguments; run its full suite with `./librawlogstore/tests/test_all`.
 
 CI (`.github/workflows/dist.yml`) additionally runs a `linter` job
 (`.github/tools/commit-messages.sh`: no commit may mention Claude in its

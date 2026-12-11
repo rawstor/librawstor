@@ -44,7 +44,9 @@ namespace {
 class TestTempDir {
 public:
     TestTempDir() {
-        std::string pattern = "/dev/shm/rawlogstore-test-XXXXXX";
+        const char* tmpdir = std::getenv("TMPDIR");
+        std::string pattern = std::string(tmpdir != nullptr ? tmpdir : "/tmp") +
+                              "/rawlogstore-test-XXXXXX";
         std::vector<char> path(pattern.begin(), pattern.end());
         path.push_back('\0');
         char* dir = ::mkdtemp(path.data());
@@ -105,6 +107,18 @@ bool wait_for_rmw_contention(
         std::this_thread::yield();
     }
     return contended.load(std::memory_order_acquire);
+}
+
+bool wait_for_first_read_checkpoint(
+    const std::atomic<bool>& in_pread, const std::atomic<bool>& done
+) {
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!in_pread.load(std::memory_order_acquire) &&
+           !done.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    return in_pread.load(std::memory_order_acquire);
 }
 
 void test_basic_rw_and_adaptive_map() {
@@ -513,6 +527,10 @@ void test_crash_reorder_torn_write_fuzzer() {
         // Every 8 iterations, simulate sudden power loss with an ordered
         // random subset of surviving sectors and torn writes!
         if ((iter % 8) == 7) {
+            AlignedBuffer sb_copy(kBlockAlign, kBlockAlign);
+            assert(dev->pread_exact(0, sb_copy.ptr, kBlockAlign));
+            assert(dev->pwrite_exact(0, sb_copy.ptr, kBlockAlign));
+            assert(dev->pending_write_count() > 0);
             // Test 1: clean power loss (no unflushed writes survived) -> MUST
             // match durable_model exactly!
             {
@@ -648,8 +666,38 @@ void test_empty_flush_reuses_only_encoded_proof() {
         assert(store->write(1, i, data.data(), 1));
     assert(store->flush());
     assert(store->stats().quarantined_aus != 0);
+    assert(store->compact_meta_log());
+    assert(store->stats().quarantined_aus == 0);
 
     std::cout << "[PASS] test_empty_flush_reuses_only_encoded_proof\n";
+}
+
+void test_segment_crossing_extent_accounting() {
+    MemBlockDevice dev(32ULL << 20);
+    StoreFormatConfig cfg;
+    cfg.au_size = 4096;
+    cfg.seg_aus = 64;
+    cfg.total_bytes = dev.size();
+    auto store = Store::format(&dev, cfg);
+    assert(store != nullptr);
+    assert(store->create_object(1, 256));
+    auto data = make_pattern(4096, 80, 510);
+    assert(store->write(1, 0, data.data(), 80));
+    assert(store->flush());
+    store.reset();
+    store = Store::open(&dev);
+    assert(store != nullptr);
+    assert(store->compact_meta_log());
+    std::vector<uint8_t> got(data.size());
+    assert(store->read(1, 0, got.data(), 80));
+    assert(got == data);
+    assert(store->discard(1, 0, 80));
+    assert(store->flush());
+    std::fill(got.begin(), got.end(), 0xFF);
+    assert(store->read(1, 0, got.data(), 80));
+    assert(got == std::vector<uint8_t>(data.size(), 0));
+
+    std::cout << "[PASS] test_segment_crossing_extent_accounting\n";
 }
 
 void test_concurrent_readers_and_writers_iouring() {
@@ -1416,13 +1464,13 @@ void test_async_flush_compaction_and_mixed_sync() {
         for (int iter = 0; iter < 220; ++iter) {
             last_blk = make_pattern(4096, 1, 88000 + iter);
             assert(store->write(1, iter % 16, last_blk.data(), 1));
-            std::atomic<bool> done{false};
-            store->flush_async(&adapter, [&](bool ok) {
+            auto done = std::make_shared<std::atomic<bool>>(false);
+            store->flush_async(&adapter, [done](bool ok) {
                 assert(ok);
-                done.store(true, std::memory_order_release);
+                done->store(true, std::memory_order_release);
             });
             wait_for_async(
-                [&] { return done.load(std::memory_order_acquire); },
+                [done] { return done->load(std::memory_order_acquire); },
                 [&] { rq->wait_timeout(1); }
             );
         }
@@ -1452,6 +1500,8 @@ public:
     bool pread_exact(uint64_t offset, void* buf, size_t len) override {
         if (fail_reads)
             return false;
+        if (fail_data_reads && len == kBlockAlign)
+            return false;
         maybe_pause();
         return inner_.pread_exact(offset, buf, len);
     }
@@ -1479,12 +1529,15 @@ public:
     }
 
     bool fail_reads = false;
+    bool fail_data_reads = false;
     bool fail_next_pwrite = false;
     bool fail_next_submit = false;
     bool fail_next_flush = false;
     std::atomic<bool> pause_next_pread{false};
     std::atomic<bool> in_pread{false};
     std::atomic<bool> release_pread{false};
+
+    MemBlockDevice snapshot() const { return inner_; }
 
 private:
     void maybe_pause() {
@@ -1886,6 +1939,46 @@ void test_no_lsn_gap_after_io_error() {
     std::cout << "[PASS] test_no_lsn_gap_after_io_error\n";
 }
 
+void test_recovery_data_read_error_preserves_log() {
+    FailInjectMemDevice dev(16ULL << 20);
+    StoreFormatConfig cfg;
+    cfg.au_size = 4096;
+    cfg.seg_aus = 64;
+    cfg.total_bytes = dev.size();
+    auto store = Store::format(&dev, cfg);
+    assert(store != nullptr);
+    assert(store->create_object(1, 8));
+    auto old_data = make_pattern(4096, 1, 1650);
+    auto new_data = make_pattern(4096, 1, 1651);
+    assert(store->write(1, 0, old_data.data(), 1));
+    assert(store->flush());
+    assert(store->write(1, 0, new_data.data(), 1));
+    assert(store->flush());
+    store.reset();
+    MemBlockDevice before = dev.snapshot();
+
+    dev.fail_data_reads = true;
+    OpenStatus status = OpenStatus::Ok;
+    auto recovered = Store::open(&dev, &status);
+    assert(recovered == nullptr);
+    assert(status == OpenStatus::IoError);
+    dev.fail_data_reads = false;
+    MemBlockDevice after = dev.snapshot();
+    std::vector<uint8_t> before_bytes(dev.size());
+    std::vector<uint8_t> after_bytes(dev.size());
+    assert(before.pread_exact(0, before_bytes.data(), before_bytes.size()));
+    assert(after.pread_exact(0, after_bytes.data(), after_bytes.size()));
+    assert(after_bytes == before_bytes);
+
+    recovered = Store::open(&dev, &status);
+    assert(recovered != nullptr && status == OpenStatus::Ok);
+    std::vector<uint8_t> got(4096);
+    assert(recovered->read(1, 0, got.data(), 1));
+    assert(got == new_data);
+
+    std::cout << "[PASS] test_recovery_data_read_error_preserves_log\n";
+}
+
 void test_sub_au_512k_no_corruption() {
     constexpr uint32_t kAuSize = 512 * 1024; // 128 x 4 KiB slices (> 64!)
     const uint64_t dev_bytes = 256ULL << 20;
@@ -2147,9 +2240,17 @@ void test_sub_au_drain_race_and_error_retry_and_quarantine() {
     dev.release_pread.store(false, std::memory_order_release);
     dev.pause_pread.store(true, std::memory_order_release);
 
-    std::thread drain_thr([&] { assert(store->flush()); });
-    while (!dev.in_pread.load(std::memory_order_acquire)) {
-        std::this_thread::yield();
+    std::atomic<bool> drain_done{false};
+    std::thread drain_thr([&] {
+        assert(store->flush());
+        drain_done.store(true, std::memory_order_release);
+    });
+    bool drain_checkpoint =
+        wait_for_first_read_checkpoint(dev.in_pread, drain_done);
+    if (!drain_checkpoint) {
+        dev.release_pread.store(true, std::memory_order_release);
+        drain_thr.join();
+        assert(drain_checkpoint);
     }
 
     // Now drain_thr is mid-RMW on the ONLY cached AU!
@@ -2164,14 +2265,15 @@ void test_sub_au_drain_race_and_error_retry_and_quarantine() {
         assert(store->write_bytes(1, 0, newer_full_au.data(), kAuSize));
         full_write_done.store(true, std::memory_order_release);
     });
-    wait_for_rmw_contention(full_write_contending, full_write_done);
+    bool full_write_contended =
+        wait_for_rmw_contention(full_write_contending, full_write_done);
     bool full_write_completed_early =
         full_write_done.load(std::memory_order_acquire);
     dev.release_pread.store(true, std::memory_order_release);
     drain_thr.join();
     full_thr.join();
     test_hooks::set_rmw_lock_contended_hook({});
-    assert(full_write_contending.load(std::memory_order_acquire));
+    assert(full_write_contended);
     assert(!full_write_completed_early);
     assert(store->flush());
 
@@ -2887,11 +2989,17 @@ void test_unaligned_write_rmw_is_serialized() {
         std::atomic<bool> second_done{false};
         uint8_t first = 0xA1;
         uint8_t second = 0xB2;
+        std::atomic<bool> first_done{false};
         std::thread first_writer([&] {
             assert(store->write_bytes(1, 1, &first, 1));
+            first_done.store(true, std::memory_order_release);
         });
-        while (!dev.in_pread.load(std::memory_order_acquire)) {
-            std::this_thread::yield();
+        bool first_checkpoint =
+            wait_for_first_read_checkpoint(dev.in_pread, first_done);
+        if (!first_checkpoint) {
+            dev.release_pread.store(true, std::memory_order_release);
+            first_writer.join();
+            assert(first_checkpoint);
         }
         test_hooks::set_rmw_lock_contended_hook([&] {
             second_contended.store(true, std::memory_order_release);
@@ -2900,14 +3008,15 @@ void test_unaligned_write_rmw_is_serialized() {
             assert(store->write_bytes(1, 2, &second, 1));
             second_done.store(true, std::memory_order_release);
         });
-        wait_for_rmw_contention(second_contended, second_done);
+        bool second_was_contended =
+            wait_for_rmw_contention(second_contended, second_done);
         bool second_completed_early =
             second_done.load(std::memory_order_acquire);
         dev.release_pread.store(true, std::memory_order_release);
         first_writer.join();
         second_writer.join();
         test_hooks::set_rmw_lock_contended_hook({});
-        assert(second_contended.load(std::memory_order_acquire));
+        assert(second_was_contended);
         assert(!second_completed_early);
 
         std::vector<uint8_t> got(au_size, 0);
@@ -2918,11 +3027,17 @@ void test_unaligned_write_rmw_is_serialized() {
         auto aligned = make_pattern(au_size, 1, 1600);
         dev.release_pread.store(false, std::memory_order_release);
         dev.pause_next_pread.store(true, std::memory_order_release);
+        std::atomic<bool> rmw_done{false};
         std::thread rmw_writer([&] {
             assert(store->write_bytes(1, 1, &first, 1));
+            rmw_done.store(true, std::memory_order_release);
         });
-        while (!dev.in_pread.load(std::memory_order_acquire)) {
-            std::this_thread::yield();
+        bool rmw_checkpoint =
+            wait_for_first_read_checkpoint(dev.in_pread, rmw_done);
+        if (!rmw_checkpoint) {
+            dev.release_pread.store(true, std::memory_order_release);
+            rmw_writer.join();
+            assert(rmw_checkpoint);
         }
         std::atomic<bool> aligned_contended{false};
         std::atomic<bool> aligned_done{false};
@@ -2933,14 +3048,15 @@ void test_unaligned_write_rmw_is_serialized() {
             assert(store->write_bytes(1, 0, aligned.data(), aligned.size()));
             aligned_done.store(true, std::memory_order_release);
         });
-        wait_for_rmw_contention(aligned_contended, aligned_done);
+        bool aligned_was_contended =
+            wait_for_rmw_contention(aligned_contended, aligned_done);
         bool aligned_completed_early =
             aligned_done.load(std::memory_order_acquire);
         dev.release_pread.store(true, std::memory_order_release);
         rmw_writer.join();
         aligned_writer.join();
         test_hooks::set_rmw_lock_contended_hook({});
-        assert(aligned_contended.load(std::memory_order_acquire));
+        assert(aligned_was_contended);
         assert(!aligned_completed_early);
         assert(store->read_bytes(1, 0, got.data(), got.size()));
         assert(got == aligned);
@@ -3128,6 +3244,7 @@ int main() {
     test_crash_reorder_torn_write_fuzzer();
     test_group_commit_reused_pba_crash_recovery();
     test_empty_flush_reuses_only_encoded_proof();
+    test_segment_crossing_extent_accounting();
     test_concurrent_readers_and_writers_iouring();
     test_dynamic_meta_segments_and_dense_compaction();
     test_discard_trim_and_snapshot_preservation();
@@ -3145,6 +3262,7 @@ int main() {
     test_same_worker_sync_flush_and_multi_adapter_no_deadlock();
     test_large_write_bytes_65537_aus_and_prepare();
     test_no_lsn_gap_after_io_error();
+    test_recovery_data_read_error_preserves_log();
     test_sub_au_512k_no_corruption();
     test_exclusive_device_flock();
     test_obj_meta_preserved_after_create_compacted();
@@ -3165,6 +3283,6 @@ int main() {
     test_unaligned_write_rmw_is_serialized();
     test_async_byte_io_and_submit_without_fsync();
     test_invalid_batch_does_not_leave_stale_sqe();
-    std::cout << "ALL 44 TESTS PASSED!\n";
+    std::cout << "ALL 46 TESTS PASSED!\n";
     return 0;
 }

@@ -417,19 +417,27 @@ int main(int argc, char** argv) {
         );
     }
 
-    // Suite B: io_uring on /dev/shm (tmpfs RAM-backed file)
+    // Suite B: io_uring on a unique temporary-directory file
     {
-        const std::string path = "/dev/shm/rawlogstore_bench.img";
-        ::unlink(path.c_str());
+        const char* tmpdir = std::getenv("TMPDIR");
+        std::string pattern = std::string(tmpdir != nullptr ? tmpdir : "/tmp") +
+                              "/rawlogstore-bench-XXXXXX";
+        std::vector<char> dir_buf(pattern.begin(), pattern.end());
+        dir_buf.push_back('\0');
+        char* dir = ::mkdtemp(dir_buf.data());
+        assert(dir != nullptr);
+        const std::string path = std::string(dir) + "/store.img";
         {
             IoUringDevice uring_dev(path, dev_bytes, /*direct_io=*/true, 256);
             std::string mode =
                 uring_dev.direct_io() ? "O_DIRECT" : "buffered tmpfs";
             run_suite(
-                "IoUringDevice (/dev/shm, " + mode + ")", &uring_dev, dev_bytes
+                "IoUringDevice (temporary file, " + mode + ")", &uring_dev,
+                dev_bytes
             );
         }
         ::unlink(path.c_str());
+        ::rmdir(dir);
     }
 
     return 0;

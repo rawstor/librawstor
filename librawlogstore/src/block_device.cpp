@@ -31,6 +31,12 @@ private:
 };
 
 int open_path_no_symlinks(const std::string& path, int flags, mode_t mode) {
+#ifdef O_PATH
+    constexpr int parent_flags = O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+#else
+    constexpr int parent_flags =
+        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+#endif
     if (path.empty()) {
         errno = ENOENT;
         return -1;
@@ -39,7 +45,7 @@ int open_path_no_symlinks(const std::string& path, int flags, mode_t mode) {
     int dir_fd = AT_FDCWD;
     size_t pos = 0;
     if (path.front() == '/') {
-        dir_fd = ::open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        dir_fd = ::open("/", parent_flags);
         if (dir_fd < 0)
             return -1;
         pos = 1;
@@ -57,10 +63,7 @@ int open_path_no_symlinks(const std::string& path, int flags, mode_t mode) {
         std::string component = path.substr(pos, end - pos);
         int fd =
             last ? ::openat(dir_fd, component.c_str(), flags | O_CLOEXEC, mode)
-                 : ::openat(
-                       dir_fd, component.c_str(),
-                       O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
-                   );
+                 : ::openat(dir_fd, component.c_str(), parent_flags);
         if (fd < 0)
             break;
         if (dir_fd != AT_FDCWD)

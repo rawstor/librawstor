@@ -767,7 +767,9 @@ private:
     // Recovery helpers
     bool
     replay_meta_log(const Superblock& sb, std::vector<uint8_t>& referenced_aus);
-    bool verify_batch_data_hashes(const std::vector<MetaRecord>& recs);
+    enum class DataVerifyStatus : uint8_t { Ok, Mismatch, IoError };
+    DataVerifyStatus
+    verify_batch_data_hashes(const std::vector<MetaRecord>& recs);
     void apply_replay_record(
         const MetaRecord& rec,
         std::unordered_map<uint32_t, std::vector<uint8_t>>& deferred_obj_metas
@@ -801,6 +803,7 @@ private:
     uint64_t durable_lsn_ = 0;
     uint64_t recovery_suffix_off_ = 0;
     bool recovery_barrier_needed_ = true;
+    bool replay_io_error_ = false;
     // Maximum durable_lsn carried by a metadata batch that is durable itself.
     uint64_t reusable_lsn_ = 0;
 

@@ -142,13 +142,18 @@ struct StoreHandle {
                     str_to_uuid(item["idem"].get<std::string>());
             }
             if (item.contains("versions")) {
+                auto alive_snaps = store->list_snapshots(obj_id);
                 for (const auto& v : item["versions"]) {
                     VersionEntry ve;
                     ve.version_id =
                         str_to_uuid(v["version_id"].get<std::string>());
                     ve.snap_gen = v["snap_gen"].get<uint64_t>();
                     ve.meta_str = v["meta"].get<std::string>();
-                    ce.versions.push_back(std::move(ve));
+                    if (std::find(
+                            alive_snaps.begin(), alive_snaps.end(), ve.snap_gen
+                        ) != alive_snaps.end()) {
+                        ce.versions.push_back(std::move(ve));
+                    }
                 }
             }
             chunks.emplace(key, std::move(ce));
@@ -201,19 +206,25 @@ uint64_t parse_size_str(const std::string& val) {
     size_t idx = 0;
     uint64_t num = std::stoull(val, &idx);
     if (idx < val.size()) {
+        if (idx + 1 != val.size())
+            RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
         char suf = static_cast<char>(
             std::tolower(static_cast<unsigned char>(val[idx]))
         );
+        unsigned int shift = 0;
         if (suf == 'k')
-            num <<= 10;
+            shift = 10;
         else if (suf == 'm')
-            num <<= 20;
+            shift = 20;
         else if (suf == 'g')
-            num <<= 30;
+            shift = 30;
         else if (suf == 't')
-            num <<= 40;
+            shift = 40;
         else
             RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+        if (num > (UINT64_MAX >> shift))
+            RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+        num <<= shift;
     }
     return num;
 }
@@ -716,6 +727,7 @@ rawstd::Task<void> Backend::create(
 
 rawstd::Task<void>
 Backend::remove(const RawstdUUID&, const RawstdUUID& id, uint64_t offset) {
+    uint32_t obj_id = 0;
     {
         std::lock_guard<std::mutex> lk(_handle->catalog_mu);
         auto it = _handle->chunks.find(ChunkKey{id, offset});
@@ -725,11 +737,16 @@ Backend::remove(const RawstdUUID&, const RawstdUUID& id, uint64_t offset) {
         if (!it->second.versions.empty()) {
             RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
         }
-        uint32_t obj_id = it->second.obj_id;
-        if (!_handle->store->delete_object(obj_id)) {
-            RAWSTD_THROW_SYSTEM_ERROR(EIO);
-        }
-        _handle->chunks.erase(it);
+        obj_id = it->second.obj_id;
+    }
+    if (!_handle->store->delete_object(obj_id)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
+    {
+        std::lock_guard<std::mutex> lk(_handle->catalog_mu);
+        auto it = _handle->chunks.find(ChunkKey{id, offset});
+        if (it != _handle->chunks.end() && it->second.obj_id == obj_id)
+            _handle->chunks.erase(it);
     }
     co_await _flush_async();
     co_return;
@@ -742,6 +759,8 @@ rawstd::Task<void> Backend::create_version(
     if (rawstd_uuid_is_nil(&version_id)) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
+    uint32_t obj_id = 0;
+    bool create = false;
     {
         std::lock_guard<std::mutex> lk(_handle->catalog_mu);
         auto it = _handle->chunks.find(ChunkKey{id, offset});
@@ -754,11 +773,26 @@ rawstd::Task<void> Backend::create_version(
                 return rawstd_uuid_cmp(&ve.version_id, &version_id) == 0;
             }
         );
-        if (vit == it->second.versions.end()) {
-            uint64_t snap_gen = 0;
-            if (!_handle->store->create_snapshot(it->second.obj_id, snap_gen)) {
-                RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        create = vit == it->second.versions.end();
+        obj_id = it->second.obj_id;
+    }
+    uint64_t snap_gen = 0;
+    if (create && !_handle->store->create_snapshot(obj_id, snap_gen)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
+    if (create) {
+        std::lock_guard<std::mutex> lk(_handle->catalog_mu);
+        auto it = _handle->chunks.find(ChunkKey{id, offset});
+        if (it == _handle->chunks.end() || it->second.obj_id != obj_id) {
+            RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+        }
+        auto vit = std::find_if(
+            it->second.versions.begin(), it->second.versions.end(),
+            [&](const VersionEntry& ve) {
+                return rawstd_uuid_cmp(&ve.version_id, &version_id) == 0;
             }
+        );
+        if (vit == it->second.versions.end()) {
             it->second.versions.push_back(
                 {version_id, snap_gen, it->second.meta_str}
             );
@@ -776,6 +810,8 @@ rawstd::Task<void> Backend::remove_version(
     if (rawstd_uuid_is_nil(&version_id)) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
+    uint32_t obj_id = 0;
+    uint64_t snap_gen = 0;
     {
         std::lock_guard<std::mutex> lk(_handle->catalog_mu);
         auto it = _handle->chunks.find(ChunkKey{id, offset});
@@ -790,13 +826,28 @@ rawstd::Task<void> Backend::remove_version(
         if (vit == vers.end()) {
             RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
         }
-        if (!_handle->store->delete_snapshot(
-                it->second.obj_id, vit->snap_gen
-            )) {
-            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        obj_id = it->second.obj_id;
+        snap_gen = vit->snap_gen;
+    }
+    if (!_handle->store->delete_snapshot(obj_id, snap_gen)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
+    {
+        std::lock_guard<std::mutex> lk(_handle->catalog_mu);
+        auto it = _handle->chunks.find(ChunkKey{id, offset});
+        if (it != _handle->chunks.end() && it->second.obj_id == obj_id) {
+            auto& vers = it->second.versions;
+            auto vit = std::find_if(
+                vers.begin(), vers.end(), [&](const VersionEntry& ve) {
+                    return rawstd_uuid_cmp(&ve.version_id, &version_id) == 0 &&
+                           ve.snap_gen == snap_gen;
+                }
+            );
+            if (vit != vers.end()) {
+                vers.erase(vit);
+                _handle->stage_chunk_meta_locked(it->first, it->second);
+            }
         }
-        vers.erase(vit);
-        _handle->stage_chunk_meta_locked(it->first, it->second);
     }
     co_await _flush_async();
     co_return;
@@ -1104,9 +1155,29 @@ rawstd::Task<size_t> Backend::write_zeroes(
         co_return size;
     }
 
-    // Partial-AU zeroing fallback
-    std::vector<uint8_t> zeros(size, 0);
-    co_return co_await pwrite(zeros.data(), size, offset, sync, epoch);
+    // Zero partial edge AUs and discard the aligned middle without allocating
+    // a buffer proportional to the request.
+    uint64_t end = offset + size;
+    uint64_t head_end = ((offset + au_size - 1) / au_size) * au_size;
+    head_end = std::min(head_end, end);
+    uint64_t tail_start = (end / au_size) * au_size;
+    tail_start = std::max(tail_start, head_end);
+    size_t max_partial =
+        static_cast<size_t>(std::max(head_end - offset, end - tail_start));
+    std::vector<uint8_t> zeros(max_partial, 0);
+    if (head_end > offset) {
+        size_t len = static_cast<size_t>(head_end - offset);
+        co_await pwrite(zeros.data(), len, offset, false, epoch);
+    }
+    if (tail_start > head_end)
+        co_await discard(tail_start - head_end, head_end, epoch);
+    if (end > tail_start) {
+        size_t len = static_cast<size_t>(end - tail_start);
+        co_await pwrite(zeros.data(), len, tail_start, false, epoch);
+    }
+    if (sync)
+        co_await _flush_async();
+    co_return size;
 }
 
 rawstd::Task<size_t> Backend::resync_write_zeroes(

@@ -123,9 +123,9 @@ public:
 
     size_t pending_write_count() const { return pending_.size(); }
 
-    // Creates a post-crash disk image by applying a random subset of unflushed
-    // 4 KiB blocks in arbitrary order (simulating NVMe cache reordering & torn
-    // multi-block writes).
+    // Creates a post-crash disk image by applying an ordered random subset of
+    // unflushed 4 KiB blocks, simulating partial writeback and torn multi-block
+    // writes.
     std::unique_ptr<FaultInjectDevice>
     simulate_power_loss(std::mt19937_64& rng) const;
 

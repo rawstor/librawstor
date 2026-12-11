@@ -608,9 +608,9 @@ Queue::~Queue() {
 
 void Queue::_dispatch() {
     std::exception_ptr pending;
-    ++_dispatch_generation;
 
     if (!_has_pending_completions()) {
+        ++_dispatch_generation;
         _pending_completions.clear();
         _pending_completion_pos = 0;
         _pending_completions.reserve(io_uring_cq_ready(&_ring));

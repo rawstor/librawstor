@@ -20,8 +20,8 @@ private:
     io_uring _ring;
 
     /*
-     * Bumped once per _dispatch() call (one saved or newly reaped completion
-     * batch).
+     * Bumped only when _dispatch() collects a newly reaped completion batch.
+     * Nested dispatch of saved CQEs keeps the generation stable.
      * IORING_POLL_ADD_MULTI can post more than one completion for a
      * single registration within the very same reap batch -- eventfd_write()
      * wakes the poll waitqueue on every write, so N writes coalesced

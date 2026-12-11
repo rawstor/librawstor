@@ -15,7 +15,8 @@ rawstd::Task<void> await_first_and_pump(
     const size_t* second_result, bool* nested_saw_second
 ) {
     *result = co_await queue->read(fd, buf, 5);
-    queue->wait();
+    if (*second_result != 5)
+        queue->wait();
     *nested_saw_second = *second_result == 5;
 }
 
