@@ -459,23 +459,23 @@ rawstd::Task<void> Backend::_write_meta(
             it->second.meta_str, &old_state, &old_cfg, &old_prom, &old_acc,
             &identity
         );
-        if (expected_state && old_state != *expected_state) {
-            co_return;
-        }
-        if (owner) {
-            identity.account = *owner;
-        }
-        const auto& new_config = (owner || expected_state) ? old_cfg : config;
-        const auto& new_promised =
-            (owner || expected_state) ? old_prom : promised;
-        const auto& new_accepted =
-            (owner || expected_state) ? old_acc : accepted;
+        if (!expected_state || old_state == *expected_state) {
+            if (owner) {
+                identity.account = *owner;
+            }
+            const auto& new_config =
+                (owner || expected_state) ? old_cfg : config;
+            const auto& new_promised =
+                (owner || expected_state) ? old_prom : promised;
+            const auto& new_accepted =
+                (owner || expected_state) ? old_acc : accepted;
 
-        it->second.meta_str = rawstor::blk::Backend::meta_encode(
-            expected_state ? state : old_state, new_config, new_promised,
-            new_accepted, identity
-        );
-        _handle->stage_chunk_meta_locked(it->first, it->second);
+            it->second.meta_str = rawstor::blk::Backend::meta_encode(
+                expected_state ? state : old_state, new_config, new_promised,
+                new_accepted, identity
+            );
+            _handle->stage_chunk_meta_locked(it->first, it->second);
+        }
     }
     co_await _flush_async();
     co_return;

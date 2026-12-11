@@ -277,8 +277,13 @@ std::unique_ptr<Store> Store::open(BlockDevice* dev, OpenStatus* out_status) {
     if (!store->replay_meta_log(best, referenced_aus))
         return set_status(OpenStatus::Corrupt);
     store->rebuild_allocator_from_ram(&referenced_aus);
-    if (!store->write_recovery_barrier())
-        return set_status(OpenStatus::IoError);
+    if (store->recovery_barrier_needed_) {
+        if (!store->write_recovery_barrier())
+            return set_status(OpenStatus::IoError);
+    } else {
+        store->durable_lsn_ = store->next_lsn_ - 1;
+        store->reusable_lsn_ = store->durable_lsn_ - 1;
+    }
     store->rebuild_allocator_from_ram();
     if (out_status)
         *out_status = OpenStatus::Ok;
@@ -1366,8 +1371,11 @@ bool Store::write_bytes(
 
 bool Store::write_bytes_impl(
     uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len,
-    bool allow_sync_flush, bool* needs_io, bool* needs_fsync, bool* needs_drain
+    bool allow_sync_flush, bool* needs_io, bool* needs_fsync, bool* needs_drain,
+    size_t* completed_bytes
 ) {
+    if (completed_bytes)
+        *completed_bytes = 0;
     if (needs_io)
         *needs_io = false;
     if (needs_fsync)
@@ -1409,40 +1417,31 @@ bool Store::write_bytes_impl(
         while (rem_aus > 0) {
             uint16_t chunk =
                 static_cast<uint16_t>(std::min<uint64_t>(rem_aus, 65000));
-            if (sub_au_active_.load(std::memory_order_acquire) > 0) {
-                // Serialize each AU with any concurrent sub-AU cache drain
-                for (uint16_t i = 0; i < chunk; ++i) {
-                    uint32_t lba = cur_lba + i;
-                    std::lock_guard<RmwMutex> rlk(
-                        rmw_locks_[rmw_stripe(obj_id, lba)]
-                    );
-                    if (!write(
-                            obj_id, lba,
-                            bytes + pos + static_cast<size_t>(i) * cfg_.au_size,
-                            1, allow_sync_flush, needs_io, needs_fsync
-                        )) {
-                        return false;
-                    }
-                    {
-                        std::lock_guard<std::mutex> lk(sub_au_mu_);
-                        auto it = sub_au_cache_.find(
-                            (static_cast<uint64_t>(obj_id) << 32) | lba
-                        );
-                        if (it != sub_au_cache_.end()) {
-                            sub_au_cache_bytes_ -= it->second.data.size();
-                            sub_au_cache_.erase(it);
-                            sub_au_active_.fetch_sub(
-                                1, std::memory_order_release
-                            );
-                        }
-                    }
-                }
-            } else {
+            for (uint16_t i = 0; i < chunk; ++i) {
+                uint32_t lba = cur_lba + i;
+                std::lock_guard<RmwMutex> rlk(
+                    rmw_locks_[rmw_stripe(obj_id, lba)]
+                );
                 if (!write(
-                        obj_id, cur_lba, bytes + pos, chunk, allow_sync_flush,
-                        needs_io, needs_fsync
-                    ))
+                        obj_id, lba,
+                        bytes + pos + static_cast<size_t>(i) * cfg_.au_size, 1,
+                        allow_sync_flush, needs_io, needs_fsync
+                    )) {
                     return false;
+                }
+                std::lock_guard<std::mutex> lk(sub_au_mu_);
+                auto it = sub_au_cache_.find(
+                    (static_cast<uint64_t>(obj_id) << 32) | lba
+                );
+                if (it != sub_au_cache_.end()) {
+                    sub_au_cache_bytes_ -= it->second.data.size();
+                    sub_au_cache_.erase(it);
+                    sub_au_active_.fetch_sub(1, std::memory_order_release);
+                }
+                if (completed_bytes) {
+                    *completed_bytes =
+                        pos + static_cast<size_t>(i + 1) * cfg_.au_size;
+                }
             }
             cur_lba += chunk;
             rem_aus -= chunk;
@@ -1554,6 +1553,8 @@ bool Store::write_bytes_impl(
             }
         }
         pos += take;
+        if (completed_bytes)
+            *completed_bytes = pos;
     }
     return true;
 }
@@ -1569,9 +1570,10 @@ void Store::write_bytes_async(
     bool needs_io = false;
     bool needs_fsync = false;
     bool needs_drain = false;
+    size_t completed_bytes = 0;
     if (write_bytes_impl(
             obj_id, byte_off, buf, len, /*allow_sync_flush=*/false, &needs_io,
-            &needs_fsync, &needs_drain
+            &needs_fsync, &needs_drain, &completed_bytes
         )) {
         cb(true);
         return;
@@ -1580,34 +1582,45 @@ void Store::write_bytes_async(
         cb(false);
         return;
     }
-    (void)run_async_write_bytes(q, obj_id, byte_off, buf, len, std::move(cb));
+    (void)run_async_write_bytes(
+        q, obj_id, byte_off, buf, len, completed_bytes, std::move(cb)
+    );
     rawstd::DetachedTask::rethrow_if_pending();
 }
 
 rawstd::DetachedTask Store::run_async_write_bytes(
     AsyncIoQueue* q, uint32_t obj_id, uint64_t byte_off, const void* buf,
-    size_t len, std::function<void(bool ok)> cb
+    size_t len, size_t completed_bytes, std::function<void(bool ok)> cb
 ) {
     bool ok = false;
     try {
+        const auto* bytes = static_cast<const uint8_t*>(buf);
+        size_t pos = completed_bytes;
         for (;;) {
             bool needs_io = false;
             bool needs_fsync = false;
             bool needs_drain = false;
+            size_t completed = 0;
             if (write_bytes_impl(
-                    obj_id, byte_off, buf, len, /*allow_sync_flush=*/false,
-                    &needs_io, &needs_fsync, &needs_drain
+                    obj_id, byte_off + pos, bytes + pos, len - pos,
+                    /*allow_sync_flush=*/false, &needs_io, &needs_fsync,
+                    &needs_drain, &completed
                 )) {
                 ok = true;
                 break;
             }
+            pos += completed;
             if (!needs_io) {
                 break;
             }
             AsyncOpAwaitable op;
-            submit_async(q, needs_fsync, needs_drain, 0, [&op](bool result) {
-                op.complete(result ? 0 : -EIO);
-            });
+            auto completion =
+                q->make_completion([&op](int err) { op.complete(err); });
+            submit_async(
+                q, needs_fsync, needs_drain, 0, [completion](bool result) {
+                    completion->complete(result ? 0 : -EIO);
+                }
+            );
             if (co_await op != 0) {
                 break;
             }
@@ -1758,9 +1771,10 @@ rawstd::DetachedTask Store::run_async_read_bytes(
             );
 
             AsyncOpAwaitable op;
-            read_async(q, obj_id, lba_au, tmp.ptr, 1, [&op](bool result) {
-                op.complete(result ? 0 : -EIO);
-            });
+            read_async(
+                q, obj_id, lba_au, tmp.ptr, 1,
+                [&op](bool result) { op.complete(result ? 0 : -EIO); }, snap_gen
+            );
             if (co_await op != 0) {
                 ok = false;
                 break;
@@ -2645,6 +2659,7 @@ rawstd::Task<bool> Store::flush_wave(
                     cur.obj_metas.empty() &&
                     cur.writers_in_flight.load(std::memory_order_acquire) ==
                         0) {
+                    cur.clear();
                     nothing_to_write = true;
                     prev_lsn_if_empty = next_lsn_ - 1;
                     needs_quarantine_barrier =
@@ -2691,7 +2706,7 @@ rawstd::Task<bool> Store::flush_wave(
                 WriteGuard lk(mu_);
                 stats_.flushes_total++;
                 if (needs_quarantine_barrier)
-                    reusable_lsn_ = std::max(reusable_lsn_, prev_lsn_if_empty);
+                    reusable_lsn_ = std::max(reusable_lsn_, durable_lsn_);
                 durable_lsn_ = barrier_lsn;
                 uint64_t prev_flushed =
                     flushed_seq_.load(std::memory_order_relaxed);
@@ -3036,6 +3051,9 @@ bool Store::write_recovery_barrier() {
     }
 
     const uint64_t recovered_lsn = next_lsn_ - 1;
+    if (!dev_->flush())
+        return false;
+    durable_lsn_ = recovered_lsn;
     std::vector<AlignedBuffer> owned_bufs;
     std::vector<IoRequest> reqs;
     uint64_t barrier_lsn = 0;
@@ -3044,6 +3062,13 @@ bool Store::write_recovery_barrier() {
             kBatchFlagNormal, nullptr, 0, 0, owned_bufs, reqs, barrier_lsn
         )) {
         return false;
+    }
+    if (recovery_suffix_off_ != 0) {
+        owned_bufs.emplace_back(kBlockAlign, kBlockAlign);
+        reqs.push_back(
+            {IoRequest::Op::WRITE, recovery_suffix_off_, kBlockAlign,
+             owned_bufs.back().ptr}
+        );
     }
     if (!dev_->submit_batch(reqs) || !dev_->flush())
         return false;
@@ -3744,6 +3769,8 @@ bool Store::replay_meta_log(
     const Superblock& sb, std::vector<uint8_t>& referenced_aus
 ) {
     referenced_aus.assign(total_data_aus_, 0);
+    recovery_suffix_off_ = 0;
+    recovery_barrier_needed_ = true;
     if (sb.meta_tail_seg >= total_segments_)
         return false;
 
@@ -3751,6 +3778,7 @@ bool Store::replay_meta_log(
         uint64_t lsn;
         uint64_t durable_lsn;
         uint32_t seg_id;
+        uint32_t batch_off;
         uint32_t next_off;
         uint32_t flags;
         uint32_t linked_next_seg = kInvalidSeg;
@@ -3799,6 +3827,7 @@ bool Store::replay_meta_log(
             pb.lsn = batch.hdr.lsn;
             pb.durable_lsn = batch.hdr.durable_lsn;
             pb.seg_id = cur_seg;
+            pb.batch_off = pos;
             pb.next_off = pos + batch.hdr.total_bytes;
             pb.flags = batch.hdr.flags;
             if (batch.hdr.record_count > 0) {
@@ -3863,9 +3892,16 @@ bool Store::replay_meta_log(
         }
     };
 
-    for (const auto& b : batches) {
+    size_t accepted_batches = 0;
+    for (size_t batch_idx = 0; batch_idx < batches.size(); ++batch_idx) {
+        const auto& b = batches[batch_idx];
         if (b.lsn > proven_durable && b.flags == kBatchFlagNormal) {
             if (!verify_batch_data_hashes(b.recs)) {
+                if (batch_idx + 1 < batches.size()) {
+                    const auto& suffix = batches[batch_idx + 1];
+                    recovery_suffix_off_ =
+                        seg_to_disk_offset(suffix.seg_id) + suffix.batch_off;
+                }
                 break;
             }
         }
@@ -3912,6 +3948,15 @@ bool Store::replay_meta_log(
             final_off = b.next_off;
         }
         final_lsn = b.lsn + 1;
+        ++accepted_batches;
+    }
+
+    if (accepted_batches == batches.size() && !batches.empty()) {
+        const auto& last = batches.back();
+        if (last.flags == kBatchFlagNormal && last.recs.empty() &&
+            last.durable_lsn + 1 == last.lsn) {
+            recovery_barrier_needed_ = false;
+        }
     }
 
     // Trim meta_chain_ to only segments up through final_seg (discard any

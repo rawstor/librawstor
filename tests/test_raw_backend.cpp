@@ -404,6 +404,26 @@ TEST(RawBackendTest, OstServerOverRawBackend) {
             }
         }
     });
+    struct ServerCleanup {
+        std::thread& thread;
+        int wake_w;
+        int wake_r;
+        int listen_fd;
+        bool active = true;
+
+        ~ServerCleanup() {
+            if (!active)
+                return;
+            char byte = 1;
+            while (::write(wake_w, &byte, 1) < 0 && errno == EINTR) {
+            }
+            if (thread.joinable())
+                thread.join();
+            ::close(wake_w);
+            ::close(wake_r);
+            ::close(listen_fd);
+        }
+    } server_cleanup{server_th, wake_w, wake_r, listen_fd};
     ready_fut.get();
 
     const std::string uuid = "12345678-1234-1234-1234-123456789abc";
@@ -474,6 +494,7 @@ TEST(RawBackendTest, OstServerOverRawBackend) {
     ::close(wake_w);
     ::close(wake_r);
     ::close(listen_fd);
+    server_cleanup.active = false;
 }
 
 TEST(RawBackendTest, UriParams64kAuAndReopen) {

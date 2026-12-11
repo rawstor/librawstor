@@ -22,9 +22,17 @@ struct IoRequest {
 // Non-blocking async I/O queue interface mirroring librawstor's rawio::Queue
 // (allows OST worker threads to pass their own io_uring event loop directly
 // into Store).
+class AsyncCompletion {
+public:
+    virtual ~AsyncCompletion() = default;
+    virtual void complete(int err) = 0;
+};
+
 class AsyncIoQueue {
 public:
     virtual ~AsyncIoQueue() = default;
+    virtual std::shared_ptr<AsyncCompletion>
+    make_completion(std::function<void(int err)> cb);
     virtual void pread(
         uint64_t offset, void* buf, size_t len, std::function<void(int err)> cb
     ) = 0;
@@ -100,8 +108,8 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-// Crash / power-loss simulator with arbitrary write reordering and torn 4 KiB
-// writes
+// Crash / power-loss simulator with an ordered random subset of surviving
+// writes and torn 4 KiB sectors
 class FaultInjectDevice final : public BlockDevice {
 public:
     explicit FaultInjectDevice(uint64_t size_bytes);

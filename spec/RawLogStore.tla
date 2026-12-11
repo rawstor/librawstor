@@ -27,7 +27,7 @@ LBAs == 0 .. LbaCount - 1
 PBAs == 0 .. PbaCount - 1
 NoPBA == PbaCount
 NoPending == MaxOps + 1
-UnassignedLsn == MaxOps + MaxCompactions + 2
+UnassignedLsn == MaxLsn + 1
 
 ZeroModel == [lba \in LBAs |-> 0]
 EmptyLive == [lba \in LBAs |-> NoPBA]

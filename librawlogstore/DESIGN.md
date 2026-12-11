@@ -15,11 +15,12 @@ Source layout:
 The underlying raw block device or regular file consists of **2 regions**: a ping-pong Superblock pair and a unified pool of fixed-size segments (`seg_aus * au_size`) from which both `DATA` and `META` segments are dynamically allocated.
 
 ```text
-Offset 0          4 KiB             8 KiB (data_offset)                                         total_bytes
-+-----------------+-----------------+-----------------------------------------------------------+
-| Superblock #0   | Superblock #1   | Unified Segment Pool [0 .. N-1] (seg_aus * au_size each)  |
-| (4 KiB, even)   | (4 KiB, odd)    | [META] -> [DATA] -> [DATA] -> [META] -> [FREE] -> ...     |
-+-----------------+-----------------+-----------------------------------------------------------+
+Offset 0          4 KiB             8 KiB          align_up(8192, au_size) = data_offset       total_bytes
++-----------------+-----------------+--------------+---------------------------------------------+
+| Superblock #0   | Superblock #1   | AU alignment | Unified Segment Pool [0 .. N-1]            |
+| (4 KiB, even)   | (4 KiB, odd)    | padding      | (seg_aus * au_size each)                    |
++-----------------+-----------------+--------------+---------------------------------------------+
+                                     0 B at 4 KiB AU  [META] -> [DATA] -> [DATA] -> [META] -> ...
   ping-pong via sb_seqno & 1          META segments are linked via LINK_NEXT_SEG;
   updated when meta_tail_seg moves    grow/shrink dynamically from the shared pool (2 FREE reserved)
 ```
@@ -35,7 +36,7 @@ struct alignas(8) Superblock {
     uint32_t seg_aus;          // AUs per segment (e.g. 1024 -> 4 MiB at 4K AU)
     uint32_t total_segments;   // total segments in the unified pool
     uint64_t total_bytes;
-    uint64_t data_offset;      // start of segment 0 (8192, aligned to au_size)
+    uint64_t data_offset;      // start of segment 0: align_up(8192, au_size)
     uint64_t sb_seqno;         // monotonic sequence number (selects active copy)
     uint32_t meta_tail_seg;    // ID of the oldest active META segment
     uint32_t reserved0;
@@ -95,7 +96,7 @@ struct alignas(8) CompactDenseRegion {
 
 ```mermaid
 flowchart LR
-    W["write() / prepare()"] -->|"lock-free XXH3"| S["active StagingBuffer (4 MiB)"]
+    W["write() / prepare()"] -->|"lock-free XXH3"| S["active StagingBuffer (1024 * au_size; 4 MiB at 4 KiB AU)"]
     S -->|"buffer full"| SUB0["submit_batch(data + MetaBatch)\nno FSYNC"]
     F["flush()"] -->|"piggyback: flushed_seq >= want_seq?"| RET["instant return (0 I/O)"]
     F -->|"else swap staging 0/1"| SUB1["1 io_uring submit:\ndata runs + 1 MetaBatch"]
@@ -108,7 +109,7 @@ flowchart LR
 
 | Operation | Data Area Writes | Meta-Log Writes | `FSYNC` Barriers | Notes |
 |---|---|---|---|---|
-| **`write()` (no flush)** | **0** (buffered in RAM `staging_`, up to 4 MiB) | **0** (in RAM `stg.meta`) | **0** | Repeated 4K writes to the same `lba` in the same generation coalesce **in-place in RAM** (0 allocs, 0 disk writes). Overflowing the 4 MiB staging buffer submits data+meta without `FSYNC`. |
+| **`write()` (no flush)** | **0** (buffered in RAM `staging_`, up to 1024 AUs; 4 MiB at 4 KiB AU) | **0** (in RAM `stg.meta`) | **0** | Repeated 4K writes to the same `lba` in the same generation coalesce **in-place in RAM** (0 allocs, 0 disk writes). Overflowing the staging buffer submits data+meta without `FSYNC`. |
 | **`flush()`** | All dirty slots from `flushing` (coalesced contiguous runs) | Data/metadata batches; an empty barrier batch if a flush that takes the lane must release quarantine | **1** (or **0** with group-commit piggybacking) | The `FSYNC` makes the wave durable. Quarantined blocks are freed only when a durable batch carries a sufficient `durable_lsn` proof; a piggybacked flush does not force reclamation. |
 | **`prepare(tx_id)`** | Written to new RoW `pba` (via `staging_`) | 1 `PREPARE` (40 B) | **0** (until `flush`) | Old `lba` is **not overwritten** and stays readable until `commit`. |
 | **`commit(tx_id)` / `abort(tx_id)`** | **0** | 1 `COMMIT` / `ABORT` (40 B) | **0** (until `flush`) | On `abort`, staged `pba` extents are quarantined. |
@@ -129,7 +130,7 @@ flowchart LR
 3. Take `proven_durable` from the last batch in the valid prefix (`durable_lsn` is nondecreasing). A later batch carries the LSN that had passed `FSYNC` before that batch was submitted.
 4. For all batches with `lsn <= proven_durable`, data is guaranteed to have survived an earlier `FSYNC` — apply without reading data blocks.
 5. For the remaining tail (`lsn > proven_durable`), read the referenced physical blocks from the Data Area and verify `XXH3_64bits(data) == rec.data_hash`. If any block in a batch did not reach disk (power loss / reorder / torn write), **that batch and everything after it is cleanly discarded**. Previously durable data remains intact thanks to RoW + quarantine up to `reusable_lsn`.
-6. Rebuild the allocator while retaining every PBA referenced by the accepted journal prefix, including overwritten versions. Append a zero-record recovery barrier carrying the recovered tail as `durable_lsn`, then `FSYNC`. This may allocate META space, but cannot overwrite any block still needed by the recovered log.
+6. Rebuild the allocator while retaining every PBA referenced by the accepted journal prefix, including overwritten versions. Flush the device so all accepted data is persistent, then append a zero-record recovery barrier carrying the recovered tail as `durable_lsn` and `FSYNC` again. This orders the proof after the data. The barrier may allocate META space, but cannot overwrite any block still needed by the recovered log. If data-hash verification rejected a parsed batch, invalidate the first block of its parsed successor in the same durable submission so a later open cannot accept that suffix after the barrier. An open whose valid tail already carries the full recovered proof leaves the journal unchanged instead of appending another barrier.
 7. After the barrier is durable, rebuild `used_bitmap_` and O(1) `segments_` buckets from live objects, snapshots and pending transactions. Subsequent crashes retain the barrier and can use its proof without verifying already durable predecessors again.
 
 The durability guarantee covers process crashes and power loss on a device that honors `FSYNC` and preserves previously written metadata. Recovery deliberately uses **point-in-time WAL semantics**: the first invalid or missing batch is treated as the logical end of the journal, and `open()` succeeds with the valid prefix even if a later batch had already been acknowledged by `flush()`. The format does not distinguish an unfinished crash tail from corruption of an older batch and never scans for a valid suffix. There is one exception: an invalid first batch of a compacted tail (`meta_tail_lsn > 1`) makes `open()` fail with `OpenStatus::Corrupt`, because that batch was required to be durable before the superblock could select the tail.
@@ -146,11 +147,13 @@ Formulas per OST disk (`seg_aus = 1024`, i.e. 4 MiB segments at 4K AU and 64 MiB
 |---|---|---|---|---|---|
 | **`used_bitmap_`** | `1 bit / AU` | 32 MiB | 128 MiB | 512 MiB | 32 MiB |
 | **`segments_` (O(1) buckets)** | `16 B / segment` | 4 MiB | 16 MiB | 64 MiB | 4 MiB |
-| **`staging_[2]` + hash tables** | fixed `2 * (4 MiB + 48 KiB)` | 8.1 MiB | 8.1 MiB | 8.1 MiB | 128 MiB *(at 1024 slots)* |
+| **`staging_[2]` + hash tables** | `2 * (1024 * au_size + 48 KiB)` | 8.1 MiB | 8.1 MiB | 8.1 MiB | 128 MiB *(at 1024 slots)* |
 | **`AdaptiveMap` (seq / large extents)** | ~70-200 KiB / GiB | **~70-200 MiB** | **~0.3-0.8 GiB** | **~1.1-3.2 GiB** | **~70-200 MiB** |
 | **`AdaptiveMap` (worst-case 100% rand 4K, no snaps)** | `1 KiB / 1 MiB` (`uint32_t[256]`) | **1.00 GiB** | **4.00 GiB** | **16.0 GiB** | **1.00 GiB** |
 | **`AdaptiveMap` (worst-case + live snaps, `delta_gen` 8-bit)** | `1.25 KiB / 1 MiB` *(collapses to `1.00` when snaps deleted)* | **1.25 GiB** | **5.00 GiB** | **20.0 GiB** | **1.25 GiB** |
 | **Total RAM (typical / worst-case no snaps)** | — | **0.2-1.05 GiB** | **0.6-4.15 GiB** | **2.0-16.6 GiB** | **0.3-1.17 GiB** |
+
+**Recovery-only allocations:** replay uses a one-segment read buffer but retains decoded batches across the META chain. Its `referenced_aus` array also uses **1 byte per data AU** (about 4 GiB for a 16 TiB store with 4 KiB AUs), in addition to the steady-state structures above.
 
 **Snapshot delta (`HistoryPool` + `deadlists`):** grows **only** proportionally to overwritten blocks retained by live snapshots (~20-28 B/AU via the flat slab `HistoryPool`, ~5-7 MiB RAM per 1 GiB of overwritten delta).
 
@@ -158,7 +161,7 @@ Formulas per OST disk (`seg_aus = 1024`, i.e. 4 MiB segments at 4K AU and 64 MiB
 
 ## 4. Architectural Items Status
 
-- **Done — Dynamic META segments:** Replaced fixed meta-log ring with dynamic `META` segments from the unified pool (`LINK_NEXT_SEG`, 2 reserved `FREE` segments) + incremental compaction of 1 oldest segment + `CompactDenseRegion` (1552 B per 256 AUs) + streaming 1-segment replay on mount.
+- **Done — Dynamic META segments:** Replaced fixed meta-log ring with dynamic `META` segments from the unified pool (`LINK_NEXT_SEG`, 2 reserved `FREE` segments) + incremental compaction of 1 oldest segment + `CompactDenseRegion` (1552 B per 256 AUs) + replay with a one-segment read buffer (decoded batches and the recovery reference array remain in RAM as described above).
 - **Enforced — 32-bit PBA limit:** `uint32_t pba` caps a single device at 16 TiB with 4 KiB AU; `format()` and `open()` reject configurations whose AU index space overflows (30-60 TiB QLC drives will need a 40-bit PBA or `au_size >= 8-16 KiB`).
 - **Done — Compact snapshot history & dense-leaf RAM:** Moved `history` to flat slab `HistoryPool` (zero per-entry `malloc`, `snap_delete` ~1.0 ms), compressed `DenseLeaf` generations to `base_gen + uint8_t delta_gen[256]` (1.25 GiB/TiB with live snapshots, collapsing to 1.00 GiB/TiB via `collapse_birth_gen()` once the last snapshot is deleted), and added dense-to-extent demotion on full-region overwrites (`kDenseThreshold = 64`). Region descriptors are allocated on demand in 64-region pages, so sparse object size does not determine map RAM usage.
 - **Open — Threaded-mode fragmentation:** Large sequential overwrites in Threaded mode can fragment across free holes; an optional idle defragmenter can be added later if needed.

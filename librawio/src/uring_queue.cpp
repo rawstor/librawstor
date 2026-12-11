@@ -591,7 +591,14 @@ Queue::~Queue() {
 }
 
 void Queue::_dispatch() {
-    unsigned int nr = 0;
+    struct PendingCompletion {
+        Completion* completion;
+        int result;
+        unsigned int flags;
+    };
+
+    std::vector<PendingCompletion> completions;
+    completions.reserve(io_uring_cq_ready(&_ring));
     std::exception_ptr pending;
 
     ++_dispatch_generation;
@@ -599,20 +606,22 @@ void Queue::_dispatch() {
     unsigned int head;
     io_uring_cqe* cqe;
     io_uring_for_each_cqe(&_ring, head, cqe) {
-        rawstd_trace("cqe->res = %d\n", cqe->res);
-
-        ++nr;
-
-        std::unique_ptr<Completion> c(
-            static_cast<Completion*>(io_uring_cqe_get_data(cqe))
+        completions.push_back(
+            {static_cast<Completion*>(io_uring_cqe_get_data(cqe)), cqe->res,
+             cqe->flags}
         );
+    }
+    if (!completions.empty())
+        io_uring_cq_advance(&_ring, completions.size());
 
+    for (auto& item : completions) {
+        std::unique_ptr<Completion> c(item.completion);
         RAWSTD_TRACE_EVENT_MESSAGE(
-            c->trace_event, "result = %d, flags = %u\n", cqe->res, cqe->flags
+            c->trace_event, "result = %d, flags = %u\n", item.result, item.flags
         );
 
         try {
-            c->complete(cqe->res, cqe->flags);
+            c->complete(item.result, item.flags);
             // complete() may have resumed a rawstd::DetachedTask that
             // threw -- see DetachedTask's own doc comment for why
             // that can't be delivered by rethrowing directly out of
@@ -625,22 +634,15 @@ void Queue::_dispatch() {
             // A callback throwing must not abandon the rest of this
             // completion batch: every other cqe still in it owns a
             // heap-allocated Completion (or, for a multishot op, needs its
-            // ownership released below) that would otherwise leak and
-            // never reach io_uring_cq_advance. Run the whole batch and
+            // ownership released below). Run the whole batch and
             // re-raise the first exception once it is fully drained.
             if (!pending) {
                 pending = std::current_exception();
             }
         }
 
-        if (cqe->flags & IORING_CQE_F_MORE) {
+        if (item.flags & IORING_CQE_F_MORE)
             c.release();
-        }
-    }
-
-    if (nr) {
-        // TODO: use __io_uring_buf_ring_cq_advance here
-        io_uring_cq_advance(&_ring, nr);
     }
 
     if (pending) {

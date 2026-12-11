@@ -8,10 +8,15 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <map>
+#include <mutex>
 #include <random>
+#include <stdexcept>
+#include <system_error>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -19,6 +24,45 @@
 using namespace rawlog;
 
 namespace {
+
+[[noreturn]] void
+test_assertion_failed(const char* expression, const char* file, int line) {
+    std::cerr << file << ':' << line << ": check failed: " << expression
+              << '\n';
+    std::abort();
+}
+
+} // namespace
+
+#undef assert
+#define assert(expression)                                                     \
+    ((expression) ? static_cast<void>(0)                                       \
+                  : test_assertion_failed(#expression, __FILE__, __LINE__))
+
+namespace {
+
+class TestTempDir {
+public:
+    TestTempDir() {
+        std::string pattern = "/dev/shm/rawlogstore-test-XXXXXX";
+        std::vector<char> path(pattern.begin(), pattern.end());
+        path.push_back('\0');
+        char* dir = ::mkdtemp(path.data());
+        if (dir == nullptr) {
+            throw std::system_error(
+                errno, std::generic_category(), "mkdtemp failed"
+            );
+        }
+        dir_ = dir;
+    }
+
+    ~TestTempDir() { ::rmdir(dir_.c_str()); }
+
+    std::string file(const char* name) const { return dir_ + '/' + name; }
+
+private:
+    std::string dir_;
+};
 
 std::vector<uint8_t>
 make_pattern(uint32_t au_size, uint16_t len_aus, uint64_t seed) {
@@ -32,6 +76,33 @@ make_pattern(uint32_t au_size, uint16_t len_aus, uint64_t seed) {
         std::memcpy(buf.data() + i, &v, std::min<size_t>(8, buf.size() - i));
     }
     return buf;
+}
+
+template <typename Done, typename Step>
+void wait_for_async(Done done, Step step) {
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!done()) {
+        if (std::chrono::steady_clock::now() >= deadline)
+            throw std::runtime_error("async test completion deadline exceeded");
+        try {
+            step();
+        } catch (const std::system_error& e) {
+            if (e.code().value() != ETIME)
+                throw;
+        }
+    }
+}
+
+bool wait_for_rmw_contention(
+    const std::atomic<bool>& contended, const std::atomic<bool>& done
+) {
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!contended.load(std::memory_order_acquire) &&
+           !done.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    return contended.load(std::memory_order_acquire);
 }
 
 void test_basic_rw_and_adaptive_map() {
@@ -179,6 +250,50 @@ void test_snapshots_birth_death_and_delete() {
     std::cout << "[PASS] test_snapshots_birth_death_and_delete\n";
 }
 
+void test_rejected_write_does_not_exhaust_staging() {
+    MemBlockDevice dev(16ULL << 20);
+    StoreFormatConfig cfg;
+    cfg.au_size = 4096;
+    cfg.seg_aus = 64;
+    cfg.total_bytes = dev.size();
+    auto store = Store::format(&dev, cfg);
+    assert(store != nullptr);
+    assert(store->create_object(1, 1));
+    std::vector<uint8_t> data(1024 * 4096, 0x6A);
+    assert(!store->write(99, 0, data.data(), 1024));
+    assert(store->write(1, 0, data.data(), 1));
+
+    std::cout << "[PASS] test_rejected_write_does_not_exhaust_staging\n";
+}
+
+void test_repeated_open_does_not_grow_journal() {
+    MemBlockDevice dev(16ULL << 20);
+    StoreFormatConfig cfg;
+    cfg.au_size = 4096;
+    cfg.seg_aus = 64;
+    cfg.total_bytes = dev.size();
+    auto store = Store::format(&dev, cfg);
+    assert(store != nullptr);
+    assert(store->create_object(1, 8));
+    assert(store->flush());
+    store.reset();
+    store = Store::open(&dev);
+    assert(store != nullptr);
+    store.reset();
+
+    std::vector<uint8_t> before(cfg.seg_aus * cfg.au_size);
+    std::vector<uint8_t> after(before.size());
+    assert(dev.pread_exact(8192, before.data(), before.size()));
+    for (int i = 0; i < 10; ++i) {
+        auto reopened = Store::open(&dev);
+        assert(reopened != nullptr);
+    }
+    assert(dev.pread_exact(8192, after.data(), after.size()));
+    assert(after == before);
+
+    std::cout << "[PASS] test_repeated_open_does_not_grow_journal\n";
+}
+
 void test_prepare_commit_abort_ec_semantics() {
     MemBlockDevice dev(32ULL << 20);
     StoreFormatConfig cfg;
@@ -294,9 +409,9 @@ void test_threaded_logging_no_gc_endurance() {
 }
 
 void test_crash_reorder_torn_write_fuzzer() {
-    // Simulates sudden power loss with arbitrary write reordering and torn 4
-    // KiB sectors across writes, flushes, snapshots, prepare/commit/abort,
-    // threaded logging, and compaction!
+    // Simulates sudden power loss with an ordered random subset of surviving
+    // writes and torn 4 KiB sectors across flushes, snapshots,
+    // prepare/commit/abort, threaded logging, and compaction!
     StoreFormatConfig cfg;
     cfg.au_size = 4096;
     cfg.seg_aus = 128;
@@ -322,6 +437,7 @@ void test_crash_reorder_torn_write_fuzzer() {
     Model durable_model;
     durable_model.live.assign(obj_aus, std::vector<uint8_t>(4096, 0));
     Model live_model = durable_model;
+    std::map<uint32_t, std::vector<std::vector<uint8_t>>> values_since_flush;
 
     std::mt19937_64 rng(0xC0FFEE1234ULL);
     uint64_t next_tx = 1;
@@ -341,6 +457,7 @@ void test_crash_reorder_torn_write_fuzzer() {
                 live_model.live[lba + k].assign(
                     data.begin() + k * 4096, data.begin() + (k + 1) * 4096
                 );
+                values_since_flush[lba + k].push_back(live_model.live[lba + k]);
             }
         } else if (action < 70) {
             // Prepare TX (single AU)
@@ -356,6 +473,9 @@ void test_crash_reorder_torn_write_fuzzer() {
             if (rng() % 2 == 0) {
                 assert(store->commit(tx_id));
                 live_model.live[it->second.first] = it->second.second;
+                values_since_flush[it->second.first].push_back(
+                    it->second.second
+                );
             } else {
                 assert(store->abort(tx_id));
             }
@@ -379,15 +499,17 @@ void test_crash_reorder_torn_write_fuzzer() {
                     live_model.live[lba + k].begin(),
                     live_model.live[lba + k].end(), 0
                 );
+                values_since_flush[lba + k].push_back(live_model.live[lba + k]);
             }
         } else {
             // Flush!
             assert(store->flush());
             durable_model = live_model;
+            values_since_flush.clear();
         }
 
-        // Every 8 iterations, simulate sudden power loss with arbitrary
-        // reorder/torn writes!
+        // Every 8 iterations, simulate sudden power loss with an ordered
+        // random subset of surviving sectors and torn writes!
         if ((iter % 8) == 7) {
             // Test 1: clean power loss (no unflushed writes survived) -> MUST
             // match durable_model exactly!
@@ -408,9 +530,9 @@ void test_crash_reorder_torn_write_fuzzer() {
                     }
                 }
             }
-            // Test 2: dirty power loss (random subset/reorder/torn 4K writes)
-            // -> Must recover cleanly, never corrupt durable blocks, and every
-            // block must be valid!
+            // Test 2: dirty power loss (ordered random sector subset and torn
+            // 4K writes) -> recover a permitted WAL prefix without corrupting
+            // durable blocks.
             {
                 auto crashed_dev = dev->simulate_power_loss(rng);
                 auto rec = Store::open(crashed_dev.get());
@@ -426,14 +548,20 @@ void test_crash_reorder_torn_write_fuzzer() {
                         }
                     }
                 }
-                // Any LBA not touched since last flush MUST still equal
-                // durable_model!
+                // Every recovered LBA must come from the durable state or a
+                // value in the accepted post-flush WAL prefix.
                 for (uint32_t lba = 0; lba < obj_aus; ++lba) {
-                    if (live_model.live[lba] == durable_model.live[lba]) {
-                        std::vector<uint8_t> got(4096);
-                        assert(rec->read(1, lba, got.data(), 1));
-                        assert(got == durable_model.live[lba]);
+                    std::vector<uint8_t> got(4096);
+                    assert(rec->read(1, lba, got.data(), 1));
+                    bool valid = got == durable_model.live[lba];
+                    auto values = values_since_flush.find(lba);
+                    if (values != values_since_flush.end()) {
+                        valid = valid || std::find(
+                                             values->second.begin(),
+                                             values->second.end(), got
+                                         ) != values->second.end();
                     }
+                    assert(valid);
                 }
                 // Must be able to continue writing & flushing on the recovered
                 // store!
@@ -501,8 +629,30 @@ void test_group_commit_reused_pba_crash_recovery() {
     std::cout << "[PASS] test_group_commit_reused_pba_crash_recovery\n";
 }
 
+void test_empty_flush_reuses_only_encoded_proof() {
+    MemBlockDevice dev(32ULL << 20);
+    StoreFormatConfig cfg;
+    cfg.au_size = 4096;
+    cfg.seg_aus = 64;
+    cfg.total_bytes = dev.size();
+    auto store = Store::format(&dev, cfg);
+    assert(store != nullptr);
+    assert(store->create_object(1, 2048));
+    auto data = make_pattern(4096, 1, 500);
+    for (uint32_t i = 0; i < 1025; ++i)
+        assert(store->write(1, i, data.data(), 1));
+    assert(store->flush());
+    for (uint32_t i = 0; i < 1024; ++i)
+        assert(store->write(1, i, data.data(), 1));
+    assert(store->flush());
+    assert(store->stats().quarantined_aus != 0);
+
+    std::cout << "[PASS] test_empty_flush_reuses_only_encoded_proof\n";
+}
+
 void test_concurrent_readers_and_writers_iouring() {
-    const std::string path = "/dev/shm/rawlogstore_mt_test.img";
+    TestTempDir temp_dir;
+    const std::string path = temp_dir.file("store.img");
     ::unlink(path.c_str());
 
     {
@@ -531,6 +681,8 @@ void test_concurrent_readers_and_writers_iouring() {
         assert(store->flush());
 
         std::atomic<bool> stop{false};
+        std::atomic<bool> writing{true};
+        std::atomic<bool> reader_verified_while_writing{false};
         std::atomic<uint64_t> reads_done{0};
 
         // 4 concurrent reader threads doing read_batch(16) and checking NO
@@ -562,6 +714,11 @@ void test_concurrent_readers_and_writers_iouring() {
                         }
                     }
                     reads_done.fetch_add(16, std::memory_order_relaxed);
+                    if (writing.load(std::memory_order_acquire)) {
+                        reader_verified_while_writing.store(
+                            true, std::memory_order_release
+                        );
+                    }
                 }
             });
         }
@@ -570,7 +727,13 @@ void test_concurrent_readers_and_writers_iouring() {
         // Threaded mode + quarantine drain)
         std::mt19937_64 wrng(777);
         AlignedBuffer wblk(4096, 4096);
-        for (uint32_t step = 2; step <= 4001; ++step) {
+        auto write_deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        for (uint32_t step = 2;
+             (step <= 4001 ||
+              !reader_verified_while_writing.load(std::memory_order_acquire)) &&
+             std::chrono::steady_clock::now() < write_deadline;
+             ++step) {
             uint32_t lba = static_cast<uint32_t>(wrng() % obj_aus);
             auto* u = reinterpret_cast<uint32_t*>(wblk.ptr);
             for (size_t i = 0; i < 1024; i += 2) {
@@ -582,11 +745,14 @@ void test_concurrent_readers_and_writers_iouring() {
                 assert(store->flush());
         }
         assert(store->flush());
-
+        bool verified_while_writing =
+            reader_verified_while_writing.load(std::memory_order_acquire);
+        writing.store(false, std::memory_order_release);
         stop.store(true, std::memory_order_relaxed);
         for (auto& th : readers)
             th.join();
         assert(reads_done.load() > 0);
+        assert(verified_while_writing);
         std::cout << "[PASS] test_concurrent_readers_and_writers_iouring "
                      "(reads_verified="
                   << reads_done.load() << ")\n";
@@ -844,7 +1010,8 @@ void test_ec_swap_write_and_xor_apply() {
 }
 
 void test_async_read_iouring_event_loop() {
-    const std::string path = "/dev/shm/rawlogstore_async_test.img";
+    TestTempDir temp_dir;
+    const std::string path = temp_dir.file("store.img");
     ::unlink(path.c_str());
 
     {
@@ -876,9 +1043,9 @@ void test_async_read_iouring_event_loop() {
                 }
             );
         }
-        while (completed < 64) {
-            q.submit_and_poll(1);
-        }
+        wait_for_async(
+            [&] { return completed >= 64; }, [&] { q.submit_and_poll(1); }
+        );
         for (uint32_t i = 0; i < 64; ++i) {
             assert(
                 std::memcmp(
@@ -1092,7 +1259,8 @@ void test_mid_log_corruption_truncates_suffix() {
 }
 
 void test_rawio_queue_adapter_integration() {
-    const std::string path = "/dev/shm/rawlogstore_rawio_adapter_test.img";
+    TestTempDir temp_dir;
+    const std::string path = temp_dir.file("store.img");
     ::unlink(path.c_str());
 
     {
@@ -1125,9 +1293,9 @@ void test_rawio_queue_adapter_integration() {
                 }
             );
         }
-        while (completed < 32) {
-            rq->wait();
-        }
+        wait_for_async(
+            [&] { return completed >= 32; }, [&] { rq->wait_timeout(1); }
+        );
         for (uint32_t i = 0; i < 32; ++i) {
             assert(
                 std::memcmp(
@@ -1149,9 +1317,25 @@ void test_rawio_queue_adapter_integration() {
             assert(ok);
             flushes_done++;
         });
-        while (flushes_done < 2) {
-            rq->wait();
-        }
+        wait_for_async(
+            [&] { return flushes_done >= 2; }, [&] { rq->wait_timeout(1); }
+        );
+
+        bool completion_done = false;
+        int completion_err = 0;
+        auto owner_thread = std::this_thread::get_id();
+        auto completion = adapter.make_completion([&](int err) {
+            assert(std::this_thread::get_id() == owner_thread);
+            completion_err = err;
+            completion_done = true;
+        });
+        std::thread signaler([completion] { completion->complete(-123); });
+        signaler.join();
+        wait_for_async(
+            [&] { return completion_done; }, [&] { rq->wait_timeout(1); }
+        );
+        assert(completion_err == -123);
+
         store.reset();
         auto reopened = Store::open(&dev);
         assert(reopened != nullptr);
@@ -1163,7 +1347,8 @@ void test_rawio_queue_adapter_integration() {
 }
 
 void test_async_flush_compaction_and_mixed_sync() {
-    const std::string path = "/dev/shm/rawlogstore_async_compact_test.img";
+    TestTempDir temp_dir;
+    const std::string path = temp_dir.file("store.img");
     ::unlink(path.c_str());
 
     {
@@ -1184,12 +1369,43 @@ void test_async_flush_compaction_and_mixed_sync() {
         // Spawn a thread that periodically calls sync flush() concurrently with
         // flush_async()
         std::atomic<bool> stop_sync{false};
+        std::atomic<bool> sync_done{false};
         std::thread sync_th([&] {
             while (!stop_sync.load(std::memory_order_relaxed)) {
                 assert(store->flush());
                 std::this_thread::yield();
             }
+            sync_done.store(true, std::memory_order_release);
         });
+        struct SyncCleanup {
+            rawio::Queue* queue;
+            std::atomic<bool>& stop;
+            std::atomic<bool>& done;
+            std::thread& thread;
+            bool active = true;
+
+            ~SyncCleanup() {
+                if (!active)
+                    return;
+                stop.store(true, std::memory_order_relaxed);
+                auto deadline =
+                    std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                while (!done.load(std::memory_order_acquire) &&
+                       std::chrono::steady_clock::now() < deadline) {
+                    try {
+                        queue->wait_timeout(1);
+                    } catch (...) {
+                    }
+                }
+                if (!done.load(std::memory_order_acquire)) {
+                    std::cerr
+                        << "sync flush worker cleanup deadline exceeded\n";
+                    std::abort();
+                }
+                if (thread.joinable())
+                    thread.join();
+            }
+        } sync_cleanup{rq.get(), stop_sync, sync_done, sync_th};
 
         std::vector<uint8_t> last_blk;
         // Each flush writes at least 1 4 KiB meta batch; 256 KiB seg holds ~63
@@ -1203,19 +1419,15 @@ void test_async_flush_compaction_and_mixed_sync() {
                 assert(ok);
                 done.store(true, std::memory_order_release);
             });
-            while (!done.load(std::memory_order_acquire)) {
-                try {
-                    rq->wait_timeout(1);
-                } catch (const std::system_error& e) {
-                    if (e.code().value() != ETIME) {
-                        throw;
-                    }
-                }
-            }
+            wait_for_async(
+                [&] { return done.load(std::memory_order_acquire); },
+                [&] { rq->wait_timeout(1); }
+            );
         }
 
         stop_sync.store(true, std::memory_order_relaxed);
         sync_th.join();
+        sync_cleanup.active = false;
 
         auto st = store->stats();
         assert(st.meta_compactions > 0);
@@ -1293,12 +1505,31 @@ class DeferredMemAsyncQueue final : public AsyncIoQueue {
 public:
     explicit DeferredMemAsyncQueue(BlockDevice* dev) : dev_(dev) {}
 
+    struct QueuedCompletion final : AsyncCompletion {
+        QueuedCompletion(
+            DeferredMemAsyncQueue* queue, std::function<void(int)> cb
+        ) :
+            queue(queue),
+            cb(std::move(cb)) {}
+
+        DeferredMemAsyncQueue* queue;
+        std::function<void(int)> cb;
+
+        void complete(int err) override {
+            queue->enqueue([callback = cb, err]() mutable { callback(err); });
+        }
+    };
+
+    std::shared_ptr<AsyncCompletion>
+    make_completion(std::function<void(int)> cb) override {
+        return std::make_shared<QueuedCompletion>(this, std::move(cb));
+    }
+
     void pread(
         uint64_t offset, void* buf, size_t len, std::function<void(int err)> cb
     ) override {
         reads_submitted++;
-        pending_.push_back([this, offset, buf, len,
-                            cb = std::move(cb)]() mutable {
+        enqueue([this, offset, buf, len, cb = std::move(cb)]() mutable {
             bool ok = dev_->pread_exact(offset, buf, len);
             if (cb)
                 cb(ok ? 0 : -EIO);
@@ -1314,8 +1545,7 @@ public:
             on_first_pwrite = nullptr;
             hook();
         }
-        pending_.push_back([this, offset, buf, len,
-                            cb = std::move(cb)]() mutable {
+        enqueue([this, offset, buf, len, cb = std::move(cb)]() mutable {
             bool ok = dev_->pwrite_exact(offset, buf, len);
             if (cb)
                 cb(ok ? 0 : -EIO);
@@ -1324,7 +1554,7 @@ public:
 
     void fsync(std::function<void(int err)> cb) override {
         ++fsyncs_submitted;
-        pending_.push_back([this, cb = std::move(cb)]() mutable {
+        enqueue([this, cb = std::move(cb)]() mutable {
             if (on_next_fsync) {
                 auto hook = std::move(on_next_fsync);
                 on_next_fsync = nullptr;
@@ -1338,13 +1568,21 @@ public:
 
     size_t submit_and_poll(size_t /*min_complete*/) override {
         size_t ran = 0;
-        while (!pending_.empty()) {
-            auto q = std::move(pending_);
-            pending_.clear();
+        for (;;) {
+            std::vector<std::function<void()>> q;
+            {
+                std::lock_guard<std::mutex> lk(pending_mu_);
+                if (pending_.empty())
+                    break;
+                q = std::move(pending_);
+                pending_.clear();
+            }
             for (auto& fn : q) {
                 fn();
                 ++ran;
             }
+            if (!drain_all)
+                break;
         }
         return ran;
     }
@@ -1353,9 +1591,16 @@ public:
     std::function<void()> on_next_fsync;
     size_t reads_submitted = 0;
     size_t fsyncs_submitted = 0;
+    bool drain_all = true;
 
 private:
+    void enqueue(std::function<void()> fn) {
+        std::lock_guard<std::mutex> lk(pending_mu_);
+        pending_.push_back(std::move(fn));
+    }
+
     BlockDevice* dev_;
+    std::mutex pending_mu_;
     std::vector<std::function<void()>> pending_;
 };
 
@@ -1479,7 +1724,8 @@ void test_async_compaction_drains_dirty_staging() {
 }
 
 void test_same_worker_sync_flush_and_multi_adapter_no_deadlock() {
-    const std::string path = "/dev/shm/rawlogstore_same_worker_test.img";
+    TestTempDir temp_dir;
+    const std::string path = temp_dir.file("store.img");
     ::unlink(path.c_str());
 
     {
@@ -1514,9 +1760,7 @@ void test_same_worker_sync_flush_and_multi_adapter_no_deadlock() {
             assert(ok);
             done++;
         });
-        while (done < 2) {
-            rq->wait();
-        }
+        wait_for_async([&] { return done >= 2; }, [&] { rq->wait_timeout(1); });
 
         // 2. Sync store->flush() called on the SAME thread while flush_async is
         // in-flight
@@ -1531,9 +1775,9 @@ void test_same_worker_sync_flush_and_multi_adapter_no_deadlock() {
         });
         assert(store->write(1, 3, b4.data(), 1));
         assert(store->flush());
-        while (!async_done) {
-            rq->wait();
-        }
+        wait_for_async(
+            [&] { return async_done; }, [&] { rq->wait_timeout(1); }
+        );
 
         store.reset();
         auto reopened = Store::open(&dev);
@@ -1697,7 +1941,8 @@ void test_sub_au_512k_no_corruption() {
 }
 
 void test_exclusive_device_flock() {
-    const std::string path = "/dev/shm/rawlogstore_flock_test.img";
+    TestTempDir temp_dir;
+    const std::string path = temp_dir.file("store.img");
     ::unlink(path.c_str());
 
     {
@@ -1718,6 +1963,29 @@ void test_exclusive_device_flock() {
         IoUringDevice dev3(path, 8ULL << 20, /*direct_io=*/true, 64);
         assert(dev3.size() == (8ULL << 20));
     }
+
+    const std::string target = path + ".target";
+    const std::string link = path + ".link";
+    ::unlink(target.c_str());
+    ::unlink(link.c_str());
+    int target_fd = ::open(target.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+    assert(target_fd >= 0);
+    assert(::ftruncate(target_fd, 4096) == 0);
+    assert(::close(target_fd) == 0);
+    assert(::symlink(target.c_str(), link.c_str()) == 0);
+    bool symlink_threw = false;
+    try {
+        IoUringDevice dev(link, 8ULL << 20, /*direct_io=*/true, 64);
+        (void)dev;
+    } catch (const std::runtime_error&) {
+        symlink_threw = true;
+    }
+    assert(symlink_threw);
+    struct stat target_stat{};
+    assert(::stat(target.c_str(), &target_stat) == 0);
+    assert(target_stat.st_size == 4096);
+    ::unlink(link.c_str());
+    ::unlink(target.c_str());
 
     ::unlink(path.c_str());
     std::cout << "[PASS] test_exclusive_device_flock\n";
@@ -1879,15 +2147,15 @@ void test_sub_au_drain_race_and_error_retry_and_quarantine() {
         assert(store->write_bytes(1, 0, newer_full_au.data(), kAuSize));
         full_write_done.store(true, std::memory_order_release);
     });
-    while (!full_write_contending.load(std::memory_order_acquire)) {
-        std::this_thread::yield();
-    }
-    assert(!full_write_done.load(std::memory_order_acquire));
-
+    wait_for_rmw_contention(full_write_contending, full_write_done);
+    bool full_write_completed_early =
+        full_write_done.load(std::memory_order_acquire);
     dev.release_pread.store(true, std::memory_order_release);
     drain_thr.join();
     full_thr.join();
     test_hooks::set_rmw_lock_contended_hook({});
+    assert(full_write_contending.load(std::memory_order_acquire));
+    assert(!full_write_completed_early);
     assert(store->flush());
 
     std::vector<uint8_t> got_au(kAuSize);
@@ -2124,7 +2392,7 @@ void test_meta_gap_truncates_suffix() {
     assert(store->flush());
     store.reset();
 
-    uint64_t last_put_payload_off = 0;
+    uint64_t last_put_data_off = 0;
     for (uint32_t pos = 0; pos + kBlockAlign <= cfg.seg_aus * cfg.au_size;) {
         MetaBatchHeader hdr{};
         assert(dev.pread_exact(8192 + pos, &hdr, sizeof(hdr)));
@@ -2136,22 +2404,21 @@ void test_meta_gap_truncates_suffix() {
                 8192 + pos + sizeof(hdr), recs.data(),
                 hdr.record_count * sizeof(MetaRecord)
             ));
-            if (std::any_of(
-                    recs.begin(), recs.end(), [](const MetaRecord& rec) {
-                        return static_cast<MetaOp>(rec.op) == MetaOp::PUT &&
-                               rec.obj_id == 1;
-                    }
-                )) {
-                last_put_payload_off = 8192 + pos + sizeof(hdr);
+            for (const auto& rec : recs) {
+                if (static_cast<MetaOp>(rec.op) == MetaOp::PUT &&
+                    rec.obj_id == 1) {
+                    last_put_data_off =
+                        8192 + static_cast<uint64_t>(rec.pba_au) * cfg.au_size;
+                }
             }
         }
         pos += hdr.total_bytes;
     }
-    assert(last_put_payload_off != 0);
+    assert(last_put_data_off != 0);
     uint8_t byte = 0;
-    assert(dev.pread_exact(last_put_payload_off, &byte, 1));
+    assert(dev.pread_exact(last_put_data_off, &byte, 1));
     byte ^= 0xFF;
-    assert(dev.pwrite_exact(last_put_payload_off, &byte, 1));
+    assert(dev.pwrite_exact(last_put_data_off, &byte, 1));
 
     OpenStatus status = OpenStatus::Ok;
     auto reopened = Store::open(&dev, &status);
@@ -2160,6 +2427,13 @@ void test_meta_gap_truncates_suffix() {
     assert(reopened->read(1, 0, got.data(), 1) && got == old_data);
     std::vector<uint8_t> got_meta;
     assert(reopened->get_object_meta(1, got_meta));
+    assert(got_meta.empty());
+    reopened.reset();
+    auto reopened_twice = Store::open(&dev, &status);
+    assert(reopened_twice != nullptr && status == OpenStatus::Ok);
+    assert(reopened_twice->read(1, 0, got.data(), 1) && got == old_data);
+    got_meta.clear();
+    assert(reopened_twice->get_object_meta(1, got_meta));
     assert(got_meta.empty());
     std::cout << "[PASS] test_meta_gap_truncates_suffix\n";
 }
@@ -2446,7 +2720,12 @@ void test_async_flush_cross_loop_does_not_block() {
         });
         second_returned.store(true, std::memory_order_release);
     });
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    auto return_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!second_returned.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < return_deadline) {
+        std::this_thread::yield();
+    }
     bool returned_before_poll = second_returned.load(std::memory_order_acquire);
 
     first_queue.submit_and_poll(1);
@@ -2468,6 +2747,62 @@ void test_async_flush_cross_loop_does_not_block() {
     std::cout << "[PASS] test_async_flush_cross_loop_does_not_block\n";
 }
 
+void test_async_byte_write_cross_loop_resume() {
+    MemBlockDevice dev(32ULL << 20);
+    StoreFormatConfig cfg;
+    cfg.au_size = 4096;
+    cfg.seg_aus = 128;
+    cfg.total_bytes = dev.size();
+
+    auto store = Store::format(&dev, cfg);
+    assert(store != nullptr);
+    assert(store->create_object(1, 2048));
+    auto block = make_pattern(4096, 1, 1450);
+    assert(store->write(1, 0, block.data(), 1));
+    DeferredMemAsyncQueue first_queue(&dev);
+    bool first_done = false;
+    store->flush_async(&first_queue, [&](bool ok) {
+        assert(ok);
+        first_done = true;
+    });
+    for (uint32_t i = 1; i <= 1024; ++i)
+        assert(store->write(1, i, block.data(), 1));
+
+    DeferredMemAsyncQueue second_queue(&dev);
+    std::atomic<bool> submitted{false};
+    std::atomic<bool> poll_second{false};
+    std::atomic<bool> done{false};
+    std::thread::id worker_id;
+    std::thread::id callback_id;
+    std::thread worker([&] {
+        worker_id = std::this_thread::get_id();
+        store->write_bytes_async(
+            &second_queue, 1, 1025ULL * 4096, block.data(), 4096, [&](bool ok) {
+                assert(ok);
+                callback_id = std::this_thread::get_id();
+                done.store(true, std::memory_order_release);
+            }
+        );
+        submitted.store(true, std::memory_order_release);
+        while (!poll_second.load(std::memory_order_acquire))
+            std::this_thread::yield();
+        while (!done.load(std::memory_order_acquire))
+            second_queue.submit_and_poll(1);
+    });
+    while (!submitted.load(std::memory_order_acquire))
+        std::this_thread::yield();
+    assert(!done.load(std::memory_order_acquire));
+    first_queue.submit_and_poll(1);
+    assert(first_done);
+    assert(!done.load(std::memory_order_acquire));
+    poll_second.store(true, std::memory_order_release);
+    worker.join();
+    assert(done.load(std::memory_order_acquire));
+    assert(callback_id == worker_id);
+
+    std::cout << "[PASS] test_async_byte_write_cross_loop_resume\n";
+}
+
 void test_meta_batch_overflow_rejected() {
     MemBlockDevice dev(16ULL << 20);
     StoreFormatConfig cfg;
@@ -2487,24 +2822,31 @@ void test_meta_batch_overflow_rejected() {
     const uint64_t second_batch = 8192 + kBlockAlign;
     const uint32_t bad_count = UINT32_MAX;
     const uint32_t bad_bytes = 0xFFFFF000u;
-    assert(dev.pwrite_exact(
-        second_batch + offsetof(MetaBatchHeader, record_count), &bad_count,
-        sizeof(bad_count)
-    ));
+    store.reset();
+    MemBlockDevice pristine = dev;
+    auto expect_rejected = [&] {
+        OpenStatus status = OpenStatus::Ok;
+        auto reopened = Store::open(&dev, &status);
+        assert(reopened != nullptr);
+        assert(status == OpenStatus::Ok);
+        std::vector<uint8_t> got(4096);
+        std::vector<uint8_t> zeros(4096, 0);
+        assert(reopened->read(1, 0, got.data(), 1) && got == data);
+        assert(reopened->read(1, 1, got.data(), 1) && got == zeros);
+    };
+
     assert(dev.pwrite_exact(
         second_batch + offsetof(MetaBatchHeader, total_bytes), &bad_bytes,
         sizeof(bad_bytes)
     ));
-    store.reset();
+    expect_rejected();
 
-    OpenStatus status = OpenStatus::Ok;
-    auto reopened = Store::open(&dev, &status);
-    assert(reopened != nullptr);
-    assert(status == OpenStatus::Ok);
-    std::vector<uint8_t> got(4096);
-    std::vector<uint8_t> zeros(4096, 0);
-    assert(reopened->read(1, 0, got.data(), 1) && got == data);
-    assert(reopened->read(1, 1, got.data(), 1) && got == zeros);
+    dev = pristine;
+    assert(dev.pwrite_exact(
+        second_batch + offsetof(MetaBatchHeader, record_count), &bad_count,
+        sizeof(bad_count)
+    ));
+    expect_rejected();
 
     std::cout << "[PASS] test_meta_batch_overflow_rejected\n";
 }
@@ -2541,18 +2883,50 @@ void test_unaligned_write_rmw_is_serialized() {
             assert(store->write_bytes(1, 2, &second, 1));
             second_done.store(true, std::memory_order_release);
         });
-        while (!second_contended.load(std::memory_order_acquire)) {
-            std::this_thread::yield();
-        }
-        assert(!second_done.load(std::memory_order_acquire));
+        wait_for_rmw_contention(second_contended, second_done);
+        bool second_completed_early =
+            second_done.load(std::memory_order_acquire);
         dev.release_pread.store(true, std::memory_order_release);
         first_writer.join();
         second_writer.join();
         test_hooks::set_rmw_lock_contended_hook({});
+        assert(second_contended.load(std::memory_order_acquire));
+        assert(!second_completed_early);
 
         std::vector<uint8_t> got(au_size, 0);
         assert(store->read_bytes(1, 0, got.data(), got.size()));
         assert(got[1] == first && got[2] == second);
+        assert(store->flush());
+
+        auto aligned = make_pattern(au_size, 1, 1600);
+        dev.release_pread.store(false, std::memory_order_release);
+        dev.pause_next_pread.store(true, std::memory_order_release);
+        std::thread rmw_writer([&] {
+            assert(store->write_bytes(1, 1, &first, 1));
+        });
+        while (!dev.in_pread.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        std::atomic<bool> aligned_contended{false};
+        std::atomic<bool> aligned_done{false};
+        test_hooks::set_rmw_lock_contended_hook([&] {
+            aligned_contended.store(true, std::memory_order_release);
+        });
+        std::thread aligned_writer([&] {
+            assert(store->write_bytes(1, 0, aligned.data(), aligned.size()));
+            aligned_done.store(true, std::memory_order_release);
+        });
+        wait_for_rmw_contention(aligned_contended, aligned_done);
+        bool aligned_completed_early =
+            aligned_done.load(std::memory_order_acquire);
+        dev.release_pread.store(true, std::memory_order_release);
+        rmw_writer.join();
+        aligned_writer.join();
+        test_hooks::set_rmw_lock_contended_hook({});
+        assert(aligned_contended.load(std::memory_order_acquire));
+        assert(!aligned_completed_early);
+        assert(store->read_bytes(1, 0, got.data(), got.size()));
+        assert(got == aligned);
         assert(store->flush());
     }
     std::cout << "[PASS] test_unaligned_write_rmw_is_serialized\n";
@@ -2571,6 +2945,9 @@ void test_async_byte_io_and_submit_without_fsync() {
     auto base = make_pattern(cfg.au_size, 1, 1601);
     auto slice = make_pattern(4096, 1, 1602);
     assert(store->write_bytes(1, 0, base.data(), base.size()));
+    assert(store->flush());
+    uint64_t snap_gen = 0;
+    assert(store->create_snapshot(1, snap_gen));
     assert(store->flush());
     DeferredMemAsyncQueue queue(&dev);
     bool write_done = false;
@@ -2593,6 +2970,23 @@ void test_async_byte_io_and_submit_without_fsync() {
     assert(std::memcmp(got.data(), base.data(), 8192) == 0);
     assert(std::memcmp(got.data() + 8192, slice.data(), 4096) == 0);
     assert(std::memcmp(got.data() + 12288, base.data() + 12288, 4096) == 0);
+
+    std::vector<uint8_t> snapshot_got(16384, 0);
+    bool snapshot_read_done = false;
+    store->read_bytes_async(
+        &queue, 1, 0, snapshot_got.data(), snapshot_got.size(),
+        [&](bool ok) {
+            assert(ok);
+            snapshot_read_done = true;
+        },
+        snap_gen
+    );
+    assert(!snapshot_read_done);
+    queue.submit_and_poll(1);
+    assert(snapshot_read_done);
+    assert(
+        std::memcmp(snapshot_got.data(), base.data(), snapshot_got.size()) == 0
+    );
 
     MemBlockDevice small_dev(32ULL << 20);
     StoreFormatConfig small_cfg;
@@ -2642,11 +3036,42 @@ void test_async_byte_io_and_submit_without_fsync() {
     }
     assert(flush_done);
     assert(write_queue.fsyncs_submitted == 1);
+
+    MemBlockDevice large_dev(192ULL << 20);
+    StoreFormatConfig large_cfg;
+    large_cfg.au_size = 65536;
+    large_cfg.seg_aus = 64;
+    large_cfg.total_bytes = large_dev.size();
+    auto large_store = Store::format(&large_dev, large_cfg);
+    assert(large_store != nullptr);
+    assert(large_store->create_object(1, 1032));
+    std::vector<uint8_t> large_write(1030ULL * 65536, 0x5C);
+    DeferredMemAsyncQueue large_queue(&large_dev);
+    large_queue.drain_all = false;
+    bool large_done = false;
+    large_store->write_bytes_async(
+        &large_queue, 1, 4096, large_write.data(), large_write.size(),
+        [&](bool ok) {
+            assert(ok);
+            large_done = true;
+        }
+    );
+    for (int i = 0; i < 8 && !large_done; ++i)
+        large_queue.submit_and_poll(1);
+    assert(large_done);
+    std::vector<uint8_t> large_got(4096);
+    assert(large_store->read_bytes(1, 4096, large_got.data(), 4096));
+    assert(large_got == std::vector<uint8_t>(4096, 0x5C));
+    assert(large_store->read_bytes(
+        1, 4096 + large_write.size() - 4096, large_got.data(), 4096
+    ));
+    assert(large_got == std::vector<uint8_t>(4096, 0x5C));
     std::cout << "[PASS] test_async_byte_io_and_submit_without_fsync\n";
 }
 
 void test_invalid_batch_does_not_leave_stale_sqe() {
-    const std::string path = "/dev/shm/rawlogstore_invalid_batch_test.img";
+    TestTempDir temp_dir;
+    const std::string path = temp_dir.file("store.img");
     ::unlink(path.c_str());
     {
         IoUringDevice dev(path, 16ULL << 20, true, 16);
@@ -2679,10 +3104,13 @@ void test_invalid_batch_does_not_leave_stale_sqe() {
 int main() {
     test_basic_rw_and_adaptive_map();
     test_snapshots_birth_death_and_delete();
+    test_rejected_write_does_not_exhaust_staging();
+    test_repeated_open_does_not_grow_journal();
     test_prepare_commit_abort_ec_semantics();
     test_threaded_logging_no_gc_endurance();
     test_crash_reorder_torn_write_fuzzer();
     test_group_commit_reused_pba_crash_recovery();
+    test_empty_flush_reuses_only_encoded_proof();
     test_concurrent_readers_and_writers_iouring();
     test_dynamic_meta_segments_and_dense_compaction();
     test_discard_trim_and_snapshot_preservation();
@@ -2715,10 +3143,11 @@ int main() {
     test_sub_au_rejects_invalid_ranges();
     test_async_sub_au_flush_uses_queue();
     test_async_flush_cross_loop_does_not_block();
+    test_async_byte_write_cross_loop_resume();
     test_meta_batch_overflow_rejected();
     test_unaligned_write_rmw_is_serialized();
     test_async_byte_io_and_submit_without_fsync();
     test_invalid_batch_does_not_leave_stale_sqe();
-    std::cout << "ALL 40 TESTS PASSED!\n";
+    std::cout << "ALL 44 TESTS PASSED!\n";
     return 0;
 }

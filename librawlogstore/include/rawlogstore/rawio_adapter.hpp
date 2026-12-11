@@ -4,9 +4,14 @@
 #include <rawio/queue.hpp>
 #include <rawlogstore/block_device.hpp>
 
+#include <rawstd/pipe.hpp>
+
+#include <atomic>
 #include <cerrno>
 #include <coroutine>
+#include <poll.h>
 #include <system_error>
+#include <unistd.h>
 #include <utility>
 
 namespace rawlog {
@@ -17,6 +22,9 @@ namespace rawlog {
 class RawioQueueAdapter final : public AsyncIoQueue {
 public:
     RawioQueueAdapter(rawio::Queue* queue, int fd) : queue_(queue), fd_(fd) {}
+
+    std::shared_ptr<AsyncCompletion>
+    make_completion(std::function<void(int err)> cb) override;
 
     void pread(
         uint64_t offset, void* buf, size_t len, std::function<void(int err)> cb
@@ -60,6 +68,66 @@ private:
         };
     };
 
+    class PipeCompletion final : public AsyncCompletion {
+    public:
+        explicit PipeCompletion(std::function<void(int)> cb) :
+            pipe_(rawstd::Pipe::Mode::NonBlocking),
+            cb_(std::move(cb)) {}
+
+        int read_fd() const { return pipe_.read_fd(); }
+
+        void complete(int err) override {
+            bool expected = false;
+            if (!completed_.compare_exchange_strong(
+                    expected, true, std::memory_order_acq_rel
+                )) {
+                return;
+            }
+            err_.store(err, std::memory_order_release);
+            char c = 0;
+            while (::write(pipe_.write_fd(), &c, 1) == -1) {
+                if (errno == EAGAIN)
+                    return;
+                if (errno != EINTR) {
+                    throw std::system_error(
+                        errno, std::generic_category(),
+                        "RawioQueueAdapter: completion wakeup failed"
+                    );
+                }
+            }
+        }
+
+        void finish() { cb_(err_.load(std::memory_order_acquire)); }
+
+        void finish_error(int err) {
+            bool expected = false;
+            if (completed_.compare_exchange_strong(
+                    expected, true, std::memory_order_acq_rel
+                )) {
+                cb_(err);
+            }
+        }
+
+    private:
+        rawstd::Pipe pipe_;
+        std::function<void(int)> cb_;
+        std::atomic<bool> completed_{false};
+        std::atomic<int> err_{0};
+    };
+
+    static DetachedCoro run_completion(
+        rawio::Queue* queue, std::shared_ptr<PipeCompletion> completion
+    ) {
+        try {
+            co_await queue->poll(completion->read_fd(), POLLIN);
+        } catch (const std::system_error& e) {
+            int code = e.code().value();
+            completion->finish_error(code > 0 ? -code : -EIO);
+            co_return;
+        }
+        completion->finish();
+    }
+
     static DetachedCoro run_io(
         rawio::Awaitable<size_t> aw, size_t expected_len,
         std::function<void(int)> cb
@@ -93,5 +161,12 @@ private:
     rawio::Queue* queue_;
     int fd_;
 };
+
+inline std::shared_ptr<AsyncCompletion>
+RawioQueueAdapter::make_completion(std::function<void(int)> cb) {
+    auto completion = std::make_shared<PipeCompletion>(std::move(cb));
+    run_completion(queue_, completion);
+    return completion;
+}
 
 } // namespace rawlog

@@ -6,6 +6,7 @@
 #include <cassert>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iomanip>
 #include <iostream>
@@ -16,6 +17,22 @@
 
 using namespace rawlog;
 using Clock = std::chrono::steady_clock;
+
+namespace {
+
+[[noreturn]] void
+bench_assertion_failed(const char* expression, const char* file, int line) {
+    std::cerr << file << ':' << line << ": check failed: " << expression
+              << '\n';
+    std::abort();
+}
+
+} // namespace
+
+#undef assert
+#define assert(expression)                                                     \
+    ((expression) ? static_cast<void>(0)                                       \
+                  : bench_assertion_failed(#expression, __FILE__, __LINE__))
 
 namespace {
 

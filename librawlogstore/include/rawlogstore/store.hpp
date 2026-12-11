@@ -709,14 +709,14 @@ private:
     bool write_bytes_impl(
         uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len,
         bool allow_sync_flush, bool* needs_io, bool* needs_fsync,
-        bool* needs_drain
+        bool* needs_drain, size_t* completed_bytes = nullptr
     );
     bool write_unaligned_bytes(
         uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len
     );
     rawstd::DetachedTask run_async_write_bytes(
         AsyncIoQueue* q, uint32_t obj_id, uint64_t byte_off, const void* buf,
-        size_t len, std::function<void(bool ok)> cb
+        size_t len, size_t completed_bytes, std::function<void(bool ok)> cb
     );
     rawstd::DetachedTask run_async_read_bytes(
         AsyncIoQueue* q, uint32_t obj_id, uint64_t byte_off, void* buf,
@@ -799,6 +799,8 @@ private:
     uint32_t meta_head_off_ = 0; // byte offset inside meta_chain_.back()
     uint64_t next_lsn_ = 1;
     uint64_t durable_lsn_ = 0;
+    uint64_t recovery_suffix_off_ = 0;
+    bool recovery_barrier_needed_ = true;
     // Maximum durable_lsn carried by a metadata batch that is durable itself.
     uint64_t reusable_lsn_ = 0;
 

@@ -14,8 +14,27 @@
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
+#include <utility>
 
 namespace rawlog {
+
+namespace {
+class InlineAsyncCompletion final : public AsyncCompletion {
+public:
+    explicit InlineAsyncCompletion(std::function<void(int)> cb) :
+        cb_(std::move(cb)) {}
+
+    void complete(int err) override { cb_(err); }
+
+private:
+    std::function<void(int)> cb_;
+};
+} // namespace
+
+std::shared_ptr<AsyncCompletion>
+AsyncIoQueue::make_completion(std::function<void(int)> cb) {
+    return std::make_shared<InlineAsyncCompletion>(std::move(cb));
+}
 
 // ---------------- AlignedBuffer ----------------
 
@@ -129,12 +148,12 @@ IoUringDevice::IoUringDevice(
     impl_(std::make_unique<Impl>()) {
     static std::atomic<uint64_t> next_id{1};
     instance_id_ = next_id.fetch_add(1, std::memory_order_relaxed);
-    int flags = O_RDWR | O_CREAT | (direct_io ? O_DIRECT : 0);
+    int flags = O_RDWR | O_CREAT | O_NOFOLLOW | (direct_io ? O_DIRECT : 0);
     fd_ = ::open(path.c_str(), flags, 0600);
     if (fd_ < 0 && direct_io && (errno == EINVAL || errno == EOPNOTSUPP)) {
         // Fallback for filesystems like tmpfs that reject O_DIRECT
         direct_io_ = false;
-        fd_ = ::open(path.c_str(), O_RDWR | O_CREAT, 0600);
+        fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
     }
     if (fd_ < 0) {
         throw std::runtime_error(
@@ -384,9 +403,8 @@ bool FaultInjectDevice::flush() {
 std::unique_ptr<FaultInjectDevice>
 FaultInjectDevice::simulate_power_loss(std::mt19937_64& rng) const {
     std::vector<uint8_t> crashed = durable_;
-    // Break every pending write into 4 KiB atomic sectors and apply a random
-    // subset in order of occurrence (or shuffled across distinct sectors),
-    // simulating NVMe write-cache reordering and torn multi-block writes.
+    // Break every pending write into 4 KiB atomic sectors and apply an ordered
+    // random subset, simulating partial writeback and torn multi-block writes.
     struct SectorWrite {
         uint64_t offset;
         const uint8_t* ptr;
