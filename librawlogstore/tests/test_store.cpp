@@ -143,6 +143,7 @@ void test_snapshots_birth_death_and_delete() {
     auto live_before = store->stats().live_aus;
     assert(store->delete_snapshot(1, s1));
     assert(store->flush());
+    assert(store->flush());
     auto live_after = store->stats().live_aus;
     assert(live_after == live_before - 1);
 
@@ -164,6 +165,7 @@ void test_snapshots_birth_death_and_delete() {
     // Delete s0: both v0_a and v0_b must be freed!
     auto live_before2 = reopened->stats().live_aus;
     assert(reopened->delete_snapshot(1, s0));
+    assert(reopened->flush());
     assert(reopened->flush());
     assert(reopened->stats().live_aus == live_before2 - 2);
     assert(reopened->stats().history_entries == 0);
@@ -444,6 +446,55 @@ void test_crash_reorder_torn_write_fuzzer() {
               << " power-loss simulations)\n";
 }
 
+void test_group_commit_reused_pba_crash_recovery() {
+    constexpr uint32_t segments = 23;
+    constexpr uint32_t seg_aus = 64;
+    StoreFormatConfig cfg;
+    cfg.au_size = 4096;
+    cfg.seg_aus = seg_aus;
+    cfg.total_bytes = 8192 + segments * seg_aus * 4096;
+
+    FaultInjectDevice dev(cfg.total_bytes);
+    auto store = Store::format(&dev, cfg);
+    assert(store != nullptr);
+    assert(store->create_object(1, segments * seg_aus));
+
+    std::vector<uint8_t> block(4096);
+    auto write_byte = [&](uint32_t lba, uint8_t value) {
+        std::fill(block.begin(), block.end(), value);
+        return store->write(1, lba, block.data(), 1);
+    };
+
+    for (uint32_t lba = 0; lba < 1024; ++lba)
+        assert(write_byte(lba, 1));
+    for (uint32_t lba = 0; lba < 256; ++lba)
+        assert(write_byte(lba, 2));
+    assert(store->flush());
+
+    assert(write_byte(256, 3));
+    for (uint32_t i = 0; i < 1023; ++i)
+        assert(write_byte(256, 4));
+    assert(write_byte(257, 6));
+    assert(dev.pending_write_count() > 0);
+    const std::vector<uint8_t> expected(4096, 2);
+    for (uint64_t seed = 0; seed < 100; ++seed) {
+        std::mt19937_64 rng(seed);
+        auto crashed_dev = dev.simulate_power_loss(rng);
+        auto recovered = Store::open(crashed_dev.get());
+        assert(recovered != nullptr);
+        for (uint32_t lba = 0; lba < 256; ++lba) {
+            std::vector<uint8_t> got(4096);
+            assert(recovered->read(1, lba, got.data(), 1));
+            assert(got == expected);
+        }
+        std::vector<uint8_t> got(4096);
+        assert(recovered->read(1, 300, got.data(), 1));
+        assert(got == std::vector<uint8_t>(4096, 1));
+    }
+
+    std::cout << "[PASS] test_group_commit_reused_pba_crash_recovery\n";
+}
+
 void test_concurrent_readers_and_writers_iouring() {
     const std::string path = "/dev/shm/rawlogstore_mt_test.img";
     ::unlink(path.c_str());
@@ -680,6 +731,7 @@ void test_discard_trim_and_snapshot_preservation() {
     // Delete snapshot s0 -> all 80 discarded blocks must be reclaimed!
     auto live_before = rec->stats().live_aus;
     assert(rec->delete_snapshot(1, s0));
+    assert(rec->flush());
     assert(rec->flush());
     assert(rec->stats().live_aus == live_before - 80);
     assert(rec->stats().history_entries == 0);
@@ -985,6 +1037,7 @@ void test_mid_log_corruption_truncates_suffix() {
     assert(store->write(1, 1, b2.data(), 1));
     assert(store->flush()); // PUT at LSN 4
     store.reset();
+    MemBlockDevice pristine = dev;
 
     auto expect_truncated = [&]() {
         OpenStatus st = OpenStatus::Ok;
@@ -1007,8 +1060,8 @@ void test_mid_log_corruption_truncates_suffix() {
     assert(dev.pwrite_exact(b1_byte_off, &bad_byte, 1));
     expect_truncated();
 
-    // Restore the payload byte, then corrupt the LSN 2 header magic.
-    assert(dev.pwrite_exact(b1_byte_off, &orig_byte, 1));
+    // Start the next independent corruption case from the same durable image.
+    dev = pristine;
     uint64_t b1_hdr_off = 8192 + 4096;
     uint8_t orig_magic_byte = 0;
     assert(dev.pread_exact(b1_hdr_off, &orig_magic_byte, 1));
@@ -1016,8 +1069,8 @@ void test_mid_log_corruption_truncates_suffix() {
     assert(dev.pwrite_exact(b1_hdr_off, &bad_magic_byte, 1));
     expect_truncated();
 
-    // Restore header byte -> Store::open() succeeds and sees both b1 and b2!
-    assert(dev.pwrite_exact(b1_hdr_off, &orig_magic_byte, 1));
+    // The pristine image recovers both writes and the object metadata.
+    dev = pristine;
     OpenStatus st = OpenStatus::Ok;
     auto ok_open = Store::open(&dev, &st);
     assert(ok_open != nullptr && st == OpenStatus::Ok);
@@ -2622,6 +2675,7 @@ int main() {
     test_prepare_commit_abort_ec_semantics();
     test_threaded_logging_no_gc_endurance();
     test_crash_reorder_torn_write_fuzzer();
+    test_group_commit_reused_pba_crash_recovery();
     test_concurrent_readers_and_writers_iouring();
     test_dynamic_meta_segments_and_dense_compaction();
     test_discard_trim_and_snapshot_preservation();
@@ -2658,6 +2712,6 @@ int main() {
     test_unaligned_write_rmw_is_serialized();
     test_async_byte_io_and_submit_without_fsync();
     test_invalid_batch_does_not_leave_stale_sqe();
-    std::cout << "ALL 39 TESTS PASSED!\n";
+    std::cout << "ALL 40 TESTS PASSED!\n";
     return 0;
 }

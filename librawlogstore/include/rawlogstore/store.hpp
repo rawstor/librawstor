@@ -757,17 +757,22 @@ private:
     );
     bool should_auto_compact() const;
     bool should_force_compact_quiesce() const;
+    bool has_pending_quarantine() const;
     bool write_superblock();
+    bool write_recovery_barrier();
     bool lookup_staged_slot(uint32_t pba, uint8_t* dst) const;
 
     // Recovery helpers
-    bool replay_meta_log(const Superblock& sb);
+    bool
+    replay_meta_log(const Superblock& sb, std::vector<uint8_t>& referenced_aus);
     bool verify_batch_data_hashes(const std::vector<MetaRecord>& recs);
     void apply_replay_record(
         const MetaRecord& rec,
         std::unordered_map<uint32_t, std::vector<uint8_t>>& deferred_obj_metas
     );
-    void rebuild_allocator_from_ram();
+    void rebuild_allocator_from_ram(
+        const std::vector<uint8_t>* retained_aus = nullptr
+    );
 
     BlockDevice* dev_ = nullptr;
     StoreFormatConfig cfg_;
@@ -792,6 +797,8 @@ private:
     uint32_t meta_head_off_ = 0; // byte offset inside meta_chain_.back()
     uint64_t next_lsn_ = 1;
     uint64_t durable_lsn_ = 0;
+    // Maximum durable_lsn carried by a metadata batch that is durable itself.
+    uint64_t reusable_lsn_ = 0;
 
     // O(1) Bucketed Segment Allocator state (rebuilt from meta-log on mount)
     std::vector<uint64_t> used_bitmap_;

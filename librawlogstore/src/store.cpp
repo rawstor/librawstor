@@ -273,8 +273,12 @@ std::unique_ptr<Store> Store::open(BlockDevice* dev, OpenStatus* out_status) {
     auto store = std::make_unique<Store>(dev, cfg);
     store->sb_seqno_ = best.sb_seqno;
 
-    if (!store->replay_meta_log(best))
+    std::vector<uint8_t> referenced_aus;
+    if (!store->replay_meta_log(best, referenced_aus))
         return set_status(OpenStatus::Corrupt);
+    store->rebuild_allocator_from_ram(&referenced_aus);
+    if (!store->write_recovery_barrier())
+        return set_status(OpenStatus::IoError);
     store->rebuild_allocator_from_ram();
     if (out_status)
         *out_status = OpenStatus::Ok;
@@ -435,7 +439,7 @@ void Store::assign_quarantine_lsn(uint8_t staging_idx, uint64_t batch_lsn) {
 
 void Store::drain_quarantine(bool wait_for_readers) {
     if (quarantine_.empty() ||
-        quarantine_.front().free_after_lsn > durable_lsn_)
+        quarantine_.front().free_after_lsn > reusable_lsn_)
         return;
 
     if (active_disk_readers_.load(std::memory_order_acquire) > 0) {
@@ -451,7 +455,7 @@ void Store::drain_quarantine(bool wait_for_readers) {
     }
 
     while (!quarantine_.empty() &&
-           quarantine_.front().free_after_lsn <= durable_lsn_) {
+           quarantine_.front().free_after_lsn <= reusable_lsn_) {
         const auto& q = quarantine_.front();
         clear_used_bits(q.pba, q.len);
         quarantined_aus_ -= q.len;
@@ -2430,11 +2434,17 @@ bool Store::should_force_compact_quiesce() const {
     return free_seg_count_ == 0 && meta_chain_.size() >= 2;
 }
 
+bool Store::has_pending_quarantine() const {
+    ReadGuard lk(mu_);
+    return !quarantine_.empty();
+}
+
 bool Store::acquire_sync_flush_lane(bool piggyback, uint64_t want_seq) {
     std::unique_lock<std::mutex> lk(flush_lane_mu_);
     for (;;) {
         if (piggyback && want_seq > 0 &&
-            flushed_seq_.load(std::memory_order_acquire) >= want_seq) {
+            flushed_seq_.load(std::memory_order_acquire) >= want_seq &&
+            !has_pending_quarantine()) {
             return false; // Already flushed by another wave (sync or async)
         }
         if (!flush_in_progress_) {
@@ -2456,7 +2466,8 @@ bool Store::acquire_sync_flush_lane(bool piggyback, uint64_t want_seq) {
         }
         flush_lane_cv_.wait(lk, [&] {
             if (piggyback && want_seq > 0 &&
-                flushed_seq_.load(std::memory_order_acquire) >= want_seq) {
+                flushed_seq_.load(std::memory_order_acquire) >= want_seq &&
+                !has_pending_quarantine()) {
                 return true;
             }
             return !flush_in_progress_;
@@ -2481,7 +2492,8 @@ void Store::release_flush_lane(
         std::vector<AsyncFlushWaiter> still_waiting;
         for (auto& w : async_flush_waiters_) {
             bool seq_done =
-                !w.do_fsync || (did_fsync && w.want_seq <= done_seq);
+                !w.do_fsync || (did_fsync && w.want_seq <= done_seq &&
+                                !has_pending_quarantine());
             bool drain_done =
                 !w.drain_sub_au ||
                 sub_au_active_.load(std::memory_order_acquire) == 0;
@@ -2573,7 +2585,8 @@ void Store::collect_staging_data_reqs(
 
 bool Store::submit_pending_io(bool do_fsync, uint64_t want_seq) {
     if (do_fsync && want_seq > 0 &&
-        flushed_seq_.load(std::memory_order_acquire) >= want_seq) {
+        flushed_seq_.load(std::memory_order_acquire) >= want_seq &&
+        !has_pending_quarantine()) {
         return true;
     }
 
@@ -2609,6 +2622,7 @@ rawstd::Task<bool> Store::flush_wave(
         bool nothing_to_write = false;
         uint64_t prev_lsn_if_empty = 0;
         uint64_t batch_seq = 0;
+        bool needs_quarantine_barrier = false;
 
         {
             WriteGuard lk(mu_);
@@ -2620,11 +2634,13 @@ rawstd::Task<bool> Store::flush_wave(
                 auto& cur = staging_[active_staging_];
                 if (cur.meta.empty() && cur.used == 0 &&
                     cur.obj_metas.empty() &&
-                    cur.slot_cursor.load(std::memory_order_acquire) == 0 &&
                     cur.writers_in_flight.load(std::memory_order_acquire) ==
                         0) {
                     nothing_to_write = true;
                     prev_lsn_if_empty = next_lsn_ - 1;
+                    needs_quarantine_barrier =
+                        !quarantine_.empty() &&
+                        quarantine_.front().free_after_lsn > reusable_lsn_;
                 } else {
                     flushing_idx = active_staging_;
                     active_staging_ ^= 1;
@@ -2637,13 +2653,37 @@ rawstd::Task<bool> Store::flush_wave(
 
         if (nothing_to_write) {
             if (do_fsync) {
+                uint64_t barrier_lsn = prev_lsn_if_empty;
+                MetaLogCheckpoint cp = save_meta_log_checkpoint();
+                std::vector<IoRequest> reqs;
+                std::vector<AlignedBuffer> owned_meta_bufs;
+                meta_io_buf_in_reqs_ = false;
+                if (needs_quarantine_barrier) {
+                    if (!enqueue_meta_batch(
+                            kBatchFlagNormal, nullptr, 0, 0, owned_meta_bufs,
+                            reqs, barrier_lsn
+                        )) {
+                        rollback_meta_log_checkpoint(cp);
+                        co_return false;
+                    }
+                    AsyncOpAwaitable op;
+                    q->submit_batch(reqs, [&op](int err) { op.complete(err); });
+                    if (co_await op != 0) {
+                        rollback_meta_log_checkpoint(cp);
+                        co_return false;
+                    }
+                }
                 AsyncOpAwaitable op;
                 q->fsync([&op](int err) { op.complete(err); });
-                if (co_await op != 0)
+                if (co_await op != 0) {
+                    rollback_meta_log_checkpoint(cp);
                     co_return false;
+                }
                 WriteGuard lk(mu_);
                 stats_.flushes_total++;
-                durable_lsn_ = prev_lsn_if_empty;
+                if (needs_quarantine_barrier)
+                    reusable_lsn_ = std::max(reusable_lsn_, prev_lsn_if_empty);
+                durable_lsn_ = barrier_lsn;
                 uint64_t prev_flushed =
                     flushed_seq_.load(std::memory_order_relaxed);
                 if (batch_seq > prev_flushed) {
@@ -2682,6 +2722,7 @@ rawstd::Task<bool> Store::flush_wave(
         };
 
         uint64_t batch_lsn = (next_lsn_ > 1) ? (next_lsn_ - 1) : 0;
+        bool wrote_meta_batch = false;
         if (!flushing.meta.empty() || !reqs.empty()) {
             const uint32_t max_records =
                 max_normal_records_per_batch(seg_bytes_);
@@ -2699,6 +2740,7 @@ rawstd::Task<bool> Store::flush_wave(
                     )) {
                     co_return fail_and_retain();
                 }
+                wrote_meta_batch = true;
                 off += count;
             } while (off < flushing.meta.size());
             assign_quarantine_lsn(flushing_idx, batch_lsn);
@@ -2723,6 +2765,7 @@ rawstd::Task<bool> Store::flush_wave(
                 )) {
                 co_return fail_and_retain();
             }
+            wrote_meta_batch = true;
         }
 
         {
@@ -2745,6 +2788,8 @@ rawstd::Task<bool> Store::flush_wave(
             stats_.meta_batches++;
             if (do_fsync) {
                 stats_.flushes_total++;
+                if (wrote_meta_batch)
+                    reusable_lsn_ = std::max(reusable_lsn_, durable_lsn_);
                 durable_lsn_ = batch_lsn;
                 uint64_t prev_flushed =
                     flushed_seq_.load(std::memory_order_relaxed);
@@ -2784,7 +2829,8 @@ void Store::flush_async(AsyncIoQueue* q, std::function<void(bool ok)> cb) {
     }
     uint64_t want_seq = staged_seq_.load(std::memory_order_acquire);
     if (sub_au_active_.load(std::memory_order_acquire) == 0 && want_seq > 0 &&
-        flushed_seq_.load(std::memory_order_acquire) >= want_seq) {
+        flushed_seq_.load(std::memory_order_acquire) >= want_seq &&
+        !has_pending_quarantine()) {
         cb(true);
         return;
     }
@@ -2803,7 +2849,8 @@ void Store::submit_async(
         if (do_fsync && drain_sub_au &&
             sub_au_active_.load(std::memory_order_acquire) == 0 &&
             want_seq > 0 &&
-            flushed_seq_.load(std::memory_order_acquire) >= want_seq) {
+            flushed_seq_.load(std::memory_order_acquire) >= want_seq &&
+            !has_pending_quarantine()) {
             already_flushed = true;
         } else if (flush_in_progress_) {
             async_flush_waiters_.push_back(
@@ -2973,6 +3020,30 @@ bool Store::write_superblock() {
     std::memcpy(blk.ptr, &sb, sizeof(sb));
     uint64_t slot_off = (sb.sb_seqno & 1) ? kBlockAlign : 0;
     return dev_->pwrite_exact(slot_off, blk.ptr, kBlockAlign);
+}
+
+bool Store::write_recovery_barrier() {
+    if (next_lsn_ == 1) {
+        reusable_lsn_ = 0;
+        return true;
+    }
+
+    const uint64_t recovered_lsn = next_lsn_ - 1;
+    std::vector<AlignedBuffer> owned_bufs;
+    std::vector<IoRequest> reqs;
+    uint64_t barrier_lsn = 0;
+    meta_io_buf_in_reqs_ = false;
+    if (!enqueue_meta_batch(
+            kBatchFlagNormal, nullptr, 0, 0, owned_bufs, reqs, barrier_lsn
+        )) {
+        return false;
+    }
+    if (!dev_->submit_batch(reqs) || !dev_->flush())
+        return false;
+
+    durable_lsn_ = barrier_lsn;
+    reusable_lsn_ = recovered_lsn;
+    return true;
 }
 
 bool Store::compact_meta_log() {
@@ -3475,6 +3546,9 @@ rawstd::Task<bool> Store::compact_oldest_meta_seg(
             co_return false;
     }
 
+    if (!reqs.empty())
+        reusable_lsn_ = std::max(reusable_lsn_, last_lsn);
+
     meta_chain_.pop_front();
     assert(
         !meta_chain_.empty() && meta_chain_.front().seg_id == next_entry.seg_id
@@ -3659,7 +3733,10 @@ void Store::apply_replay_record(
     }
 }
 
-bool Store::replay_meta_log(const Superblock& sb) {
+bool Store::replay_meta_log(
+    const Superblock& sb, std::vector<uint8_t>& referenced_aus
+) {
+    referenced_aus.assign(total_data_aus_, 0);
     if (sb.meta_tail_seg >= total_segments_)
         return false;
 
@@ -3759,6 +3836,25 @@ bool Store::replay_meta_log(const Superblock& sb) {
     uint64_t final_lsn = sb.meta_tail_lsn;
 
     std::unordered_map<uint32_t, std::vector<uint8_t>> deferred_obj_metas;
+    auto retain_range = [&](uint32_t pba, uint16_t len) {
+        if (static_cast<uint64_t>(pba) + len > total_data_aus_)
+            return false;
+        for (uint32_t i = 0; i < len; ++i)
+            referenced_aus[pba + i] = 1;
+        return true;
+    };
+    auto retain_record = [&](const MetaRecord& rec) {
+        switch (static_cast<MetaOp>(rec.op)) {
+        case MetaOp::PUT:
+        case MetaOp::PREPARE:
+        case MetaOp::COMPACT_LIVE:
+            return retain_range(rec.pba_au, rec.len_aus);
+        case MetaOp::COMPACT_HIST:
+            return retain_range(rec.pba_au, 1);
+        default:
+            return true;
+        }
+    };
 
     for (const auto& b : batches) {
         if (b.lsn > proven_durable && b.flags == kBatchFlagNormal) {
@@ -3768,10 +3864,16 @@ bool Store::replay_meta_log(const Superblock& sb) {
         }
         if (b.flags == kBatchFlagNormal) {
             for (const auto& rec : b.recs) {
+                if (!retain_record(rec))
+                    return false;
                 apply_replay_record(rec, deferred_obj_metas);
             }
         } else if (b.flags == kBatchFlagDenseRegion) {
             for (const auto& dr : b.dense) {
+                for (uint32_t pba : dr.pba) {
+                    if (pba != kInvalidPba && !retain_range(pba, 1))
+                        return false;
+                }
                 auto it = objects_.find(dr.obj_id);
                 if (it == objects_.end()) {
                     ObjectState obj;
@@ -3836,7 +3938,9 @@ bool Store::replay_meta_log(const Superblock& sb) {
     return true;
 }
 
-void Store::rebuild_allocator_from_ram() {
+void Store::rebuild_allocator_from_ram(
+    const std::vector<uint8_t>* retained_aus
+) {
     std::fill(used_bitmap_.begin(), used_bitmap_.end(), 0ULL);
     for (auto& s : segments_) {
         s.live_aus = 0;
@@ -3880,6 +3984,12 @@ void Store::rebuild_allocator_from_ram() {
     for (const auto& [tx_id, exts] : pending_txs_) {
         for (const auto& e : exts) {
             mark_live(e.pba_au, e.len_aus);
+        }
+    }
+    if (retained_aus != nullptr) {
+        for (uint32_t pba = 0; pba < total_data_aus_; ++pba) {
+            if ((*retained_aus)[pba] != 0)
+                mark_live(pba, 1);
         }
     }
 

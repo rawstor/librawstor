@@ -100,7 +100,7 @@ flowchart LR
     F["flush()"] -->|"piggyback: flushed_seq >= want_seq?"| RET["instant return (0 I/O)"]
     F -->|"else swap staging 0/1"| SUB1["1 io_uring submit:\ndata runs + 1 MetaBatch"]
     SUB1 --> FSYNC["1x IORING_FSYNC_DATASYNC"]
-    FSYNC --> Q["drain quarantine_\n(clear bits in used_bitmap_)"]
+    FSYNC --> Q["drain quarantine_ only through\na durable journal proof"]
     Q -->|"meta_chain > target"| COMP["Incremental Meta-Log Compaction\n+ Superblock ping-pong"]
 ```
 
@@ -109,12 +109,14 @@ flowchart LR
 | Operation | Data Area Writes | Meta-Log Writes | `FSYNC` Barriers | Notes |
 |---|---|---|---|---|
 | **`write()` (no flush)** | **0** (buffered in RAM `staging_`, up to 4 MiB) | **0** (in RAM `stg.meta`) | **0** | Repeated 4K writes to the same `lba` in the same generation coalesce **in-place in RAM** (0 allocs, 0 disk writes). Overflowing the 4 MiB staging buffer submits data+meta without `FSYNC`. |
-| **`flush()`** | All dirty slots from `flushing` (coalesced contiguous runs) | Data/metadata batches | **1** (or **0** with group-commit piggybacking) | The `FSYNC` makes the wave durable. Then `durable_lsn` advances and quarantined blocks are freed. |
+| **`flush()`** | All dirty slots from `flushing` (coalesced contiguous runs) | Data/metadata batches; an empty barrier batch if an otherwise empty flush must release quarantine | **1** (or **0** with group-commit piggybacking) | The `FSYNC` makes the wave durable. Quarantined blocks are freed only when a durable batch carries a sufficient `durable_lsn` proof. |
 | **`prepare(tx_id)`** | Written to new RoW `pba` (via `staging_`) | 1 `PREPARE` (40 B) | **0** (until `flush`) | Old `lba` is **not overwritten** and stays readable until `commit`. |
 | **`commit(tx_id)` / `abort(tx_id)`** | **0** | 1 `COMMIT` / `ABORT` (40 B) | **0** (until `flush`) | On `abort`, staged `pba` extents are quarantined. |
 | **`create_snapshot()`** | **0** | 1 `SNAP_CREATE` (40 B) | **0** (until `flush`) | O(1), increments `obj.cur_gen`. |
 | **`delete_snapshot()`** | **0** | 1 `SNAP_DELETE` (40 B) | **0** (until `flush`) | Walks only `deadlists[snap_gen]`: blocks with `birth > g_prev` are quarantined; others move to `deadlists[g_prev]`. |
 | **Meta-Log Compaction** | **0** (data blocks never move) | Compact dump of surviving metadata from oldest segment + `FSYNC`, then ping-pong `Superblock` + `FSYNC` | **2** (infrequent, incremental 1 seg at a time) | Triggered automatically inside `flush()` / `flush_async()`. |
+
+`durable_lsn` tracks data durability, while `reusable_lsn` is the greatest `durable_lsn` value carried by a batch that has itself passed `FSYNC`. Only `reusable_lsn` releases quarantine: a later crash may lose every newer non-durable batch and make its predecessor's header the recovery proof. An otherwise empty flush with pending quarantine appends a zero-record barrier batch before `FSYNC`, ensuring that space reclamation remains live without adding a second barrier to ordinary write flushes.
 
 ### Write Amplification (WA)
 - **Data WA = 1.00x** (no double data write to WAL, no GC data copying).
@@ -126,8 +128,9 @@ flowchart LR
 2. Stream the active `META` segment chain starting from `meta_tail_seg` with `expected_lsn = meta_tail_lsn`, verifying `magic`, `lsn`, and `header_and_body_hash`. The first invalid or missing batch ends recovery; never scan past a gap or apply a later batch.
 3. Take `proven_durable` from the last batch in the valid prefix (`durable_lsn` is nondecreasing). A later batch carries the LSN that had passed `FSYNC` before that batch was submitted.
 4. For all batches with `lsn <= proven_durable`, data is guaranteed to have survived an earlier `FSYNC` — apply without reading data blocks.
-5. For the remaining tail (`lsn > proven_durable`), read the referenced physical blocks from the Data Area and verify `XXH3_64bits(data) == rec.data_hash`. If any block in a batch did not reach disk (power loss / reorder / torn write), **that batch and everything after it is cleanly discarded**. Previously durable data remains intact thanks to RoW + quarantine up to `durable_lsn`.
-6. Rebuild `used_bitmap_` and O(1) `segments_` buckets in a single pass from the recovered in-RAM metadata.
+5. For the remaining tail (`lsn > proven_durable`), read the referenced physical blocks from the Data Area and verify `XXH3_64bits(data) == rec.data_hash`. If any block in a batch did not reach disk (power loss / reorder / torn write), **that batch and everything after it is cleanly discarded**. Previously durable data remains intact thanks to RoW + quarantine up to `reusable_lsn`.
+6. Rebuild the allocator while retaining every PBA referenced by the accepted journal prefix, including overwritten versions. Append a zero-record recovery barrier carrying the recovered tail as `durable_lsn`, then `FSYNC`. This may allocate META space, but cannot overwrite any block still needed by the recovered log.
+7. After the barrier is durable, rebuild `used_bitmap_` and O(1) `segments_` buckets from live objects, snapshots and pending transactions. Subsequent crashes retain the barrier and can use its proof without verifying already durable predecessors again.
 
 The durability guarantee covers process crashes and power loss on a device that honors `FSYNC` and preserves previously written metadata. Recovery deliberately uses **point-in-time WAL semantics**: the first invalid or missing batch is treated as the logical end of the journal, and `open()` succeeds with the valid prefix even if a later batch had already been acknowledged by `flush()`. The format does not distinguish an unfinished crash tail from corruption of an older batch and never scans for a valid suffix. There is one exception: an invalid first batch of a compacted tail (`meta_tail_lsn > 1`) makes `open()` fail with `OpenStatus::Corrupt`, because that batch was required to be durable before the superblock could select the tail.
 

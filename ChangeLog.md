@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `raw://` recovery preserves flushed writes when a later crash reuses their old physical blocks without retaining the latest metadata.
 - CLI help and usage errors are reported before TLS initialization.
 - Closing a mirrored object whose members all died returns within one retry budget instead of minutes.
 - A mirror member left behind further than the sync ID history reaches is resynced instead of the open being refused as a split brain.
