@@ -64,7 +64,7 @@ MemBlockDevice::MemBlockDevice(uint64_t size_bytes) : data_(size_bytes, 0) {
 }
 
 bool MemBlockDevice::pread_exact(uint64_t offset, void* buf, size_t len) {
-    if (offset + len > data_.size())
+    if (offset > data_.size() || len > data_.size() - offset)
         return false;
     std::memcpy(buf, data_.data() + offset, len);
     return true;
@@ -73,7 +73,7 @@ bool MemBlockDevice::pread_exact(uint64_t offset, void* buf, size_t len) {
 bool MemBlockDevice::pwrite_exact(
     uint64_t offset, const void* buf, size_t len
 ) {
-    if (offset + len > data_.size())
+    if (offset > data_.size() || len > data_.size() - offset)
         return false;
     std::memcpy(data_.data() + offset, buf, len);
     return true;
@@ -184,7 +184,8 @@ IoUringDevice::ThreadRing* IoUringDevice::get_thread_ring() {
     // mutex
     thread_local uint64_t cached_id = 0;
     thread_local ThreadRing* cached_ring = nullptr;
-    if (cached_id == instance_id_ && cached_ring != nullptr) {
+    if (cached_id == instance_id_ && cached_ring != nullptr &&
+        cached_ring->initialized) {
         return cached_ring;
     }
 
@@ -193,21 +194,35 @@ IoUringDevice::ThreadRing* IoUringDevice::get_thread_ring() {
     auto& ptr = impl_->rings[tid];
     if (!ptr) {
         ptr = std::make_unique<ThreadRing>(queue_depth_);
+    } else if (!ptr->initialized && !reset_thread_ring(ptr.get())) {
+        throw std::runtime_error("IoUringDevice: failed to reinitialize ring");
     }
     cached_id = instance_id_;
     cached_ring = ptr.get();
     return cached_ring;
 }
 
+bool IoUringDevice::reset_thread_ring(ThreadRing* ring) {
+    if (ring->initialized) {
+        io_uring_queue_exit(&ring->ring);
+        ring->initialized = false;
+    }
+    if (io_uring_queue_init(queue_depth_, &ring->ring, 0) < 0) {
+        return false;
+    }
+    ring->initialized = true;
+    return true;
+}
+
 bool IoUringDevice::pread_exact(uint64_t offset, void* buf, size_t len) {
-    if (offset + len > size_bytes_)
+    if (offset > size_bytes_ || len > size_bytes_ - offset || len > UINT32_MAX)
         return false;
     IoRequest req{IoRequest::Op::READ, offset, static_cast<uint32_t>(len), buf};
     return submit_batch({req});
 }
 
 bool IoUringDevice::pwrite_exact(uint64_t offset, const void* buf, size_t len) {
-    if (offset + len > size_bytes_)
+    if (offset > size_bytes_ || len > size_bytes_ - offset || len > UINT32_MAX)
         return false;
     IoRequest req{
         IoRequest::Op::WRITE, offset, static_cast<uint32_t>(len),
@@ -217,9 +232,15 @@ bool IoUringDevice::pwrite_exact(uint64_t offset, const void* buf, size_t len) {
 }
 
 bool IoUringDevice::submit_batch(const std::vector<IoRequest>& reqs) {
+    for (const auto& req : reqs) {
+        if (req.offset > size_bytes_ || req.length > size_bytes_ - req.offset) {
+            return false;
+        }
+    }
     if (reqs.empty())
         return true;
-    auto* r = &get_thread_ring()->ring;
+    auto* thread_ring = get_thread_ring();
+    auto* r = &thread_ring->ring;
 
     size_t idx = 0;
     while (idx < reqs.size()) {
@@ -229,8 +250,6 @@ bool IoUringDevice::submit_batch(const std::vector<IoRequest>& reqs) {
             if (!sqe)
                 break;
             const auto& req = reqs[idx];
-            if (req.offset + req.length > size_bytes_)
-                return false;
             if (req.op == IoRequest::Op::READ) {
                 io_uring_prep_read(sqe, fd_, req.buf, req.length, req.offset);
             } else {
@@ -242,9 +261,14 @@ bool IoUringDevice::submit_batch(const std::vector<IoRequest>& reqs) {
         }
         if (submitted == 0)
             return false;
-        int ret = io_uring_submit_and_wait(r, static_cast<unsigned>(submitted));
-        if (ret < 0)
+        int ret = 0;
+        do {
+            ret = io_uring_submit_and_wait(r, static_cast<unsigned>(submitted));
+        } while (ret == -EINTR);
+        if (ret < 0) {
+            (void)reset_thread_ring(thread_ring);
             return false;
+        }
 
         bool batch_ok = true;
         for (size_t i = 0; i < submitted; ++i) {
@@ -254,8 +278,8 @@ bool IoUringDevice::submit_batch(const std::vector<IoRequest>& reqs) {
                 w = io_uring_wait_cqe(r, &cqe);
             } while (w == -EINTR);
             if (w < 0 || !cqe) {
-                batch_ok = false;
-                break;
+                (void)reset_thread_ring(thread_ring);
+                return false;
             }
             int res = cqe->res;
             uint64_t expected = cqe->user_data;
@@ -272,17 +296,29 @@ bool IoUringDevice::submit_batch(const std::vector<IoRequest>& reqs) {
 }
 
 bool IoUringDevice::flush() {
-    auto* r = &get_thread_ring()->ring;
+    auto* thread_ring = get_thread_ring();
+    auto* r = &thread_ring->ring;
     struct io_uring_sqe* sqe = io_uring_get_sqe(r);
     if (!sqe)
         return false;
     io_uring_prep_fsync(sqe, fd_, IORING_FSYNC_DATASYNC);
-    int ret = io_uring_submit_and_wait(r, 1);
-    if (ret < 0)
+    int ret = 0;
+    do {
+        ret = io_uring_submit_and_wait(r, 1);
+    } while (ret == -EINTR);
+    if (ret < 0) {
+        (void)reset_thread_ring(thread_ring);
         return false;
+    }
     struct io_uring_cqe* cqe = nullptr;
-    if (io_uring_wait_cqe(r, &cqe) < 0 || !cqe)
+    int w = 0;
+    do {
+        w = io_uring_wait_cqe(r, &cqe);
+    } while (w == -EINTR);
+    if (w < 0 || !cqe) {
+        (void)reset_thread_ring(thread_ring);
         return false;
+    }
     int res = cqe->res;
     io_uring_cqe_seen(r, cqe);
     return res == 0;
@@ -301,7 +337,7 @@ FaultInjectDevice::FaultInjectDevice(std::vector<uint8_t> initial_durable) :
 }
 
 bool FaultInjectDevice::pread_exact(uint64_t offset, void* buf, size_t len) {
-    if (offset + len > visible_.size())
+    if (offset > visible_.size() || len > visible_.size() - offset)
         return false;
     std::memcpy(buf, visible_.data() + offset, len);
     return true;
@@ -310,7 +346,7 @@ bool FaultInjectDevice::pread_exact(uint64_t offset, void* buf, size_t len) {
 bool FaultInjectDevice::pwrite_exact(
     uint64_t offset, const void* buf, size_t len
 ) {
-    if (offset + len > visible_.size())
+    if (offset > visible_.size() || len > visible_.size() - offset)
         return false;
     std::memcpy(visible_.data() + offset, buf, len);
     PendingWrite pw;
@@ -441,101 +477,6 @@ void AsyncIoQueue::submit_batch(
     }
     if (call_cb)
         state->cb(state->failed.load(std::memory_order_relaxed) ? -EIO : 0);
-}
-
-// ---------------- IoUringAsyncQueue ----------------
-
-IoUringAsyncQueue::IoUringAsyncQueue(int fd, uint32_t queue_depth) : fd_(fd) {
-    auto* r = new ::io_uring{};
-    if (io_uring_queue_init(queue_depth, r, 0) < 0) {
-        delete r;
-        throw std::runtime_error(
-            "IoUringAsyncQueue: io_uring_queue_init failed"
-        );
-    }
-    ring_ = r;
-}
-
-IoUringAsyncQueue::~IoUringAsyncQueue() {
-    if (ring_) {
-        auto* r = static_cast<::io_uring*>(ring_);
-        io_uring_queue_exit(r);
-        delete r;
-        ring_ = nullptr;
-    }
-}
-
-void IoUringAsyncQueue::pread(
-    uint64_t offset, void* buf, size_t len, std::function<void(int err)> cb
-) {
-    auto* r = static_cast<::io_uring*>(ring_);
-    struct io_uring_sqe* sqe = io_uring_get_sqe(r);
-    while (!sqe) {
-        submit_and_poll(1);
-        sqe = io_uring_get_sqe(r);
-    }
-    auto* op = new PendingOp{std::move(cb), len, false};
-    io_uring_prep_read(sqe, fd_, buf, static_cast<unsigned>(len), offset);
-    io_uring_sqe_set_data(sqe, op);
-}
-
-void IoUringAsyncQueue::pwrite(
-    uint64_t offset, const void* buf, size_t len,
-    std::function<void(int err)> cb
-) {
-    auto* r = static_cast<::io_uring*>(ring_);
-    struct io_uring_sqe* sqe = io_uring_get_sqe(r);
-    while (!sqe) {
-        submit_and_poll(1);
-        sqe = io_uring_get_sqe(r);
-    }
-    auto* op = new PendingOp{std::move(cb), len, false};
-    io_uring_prep_write(sqe, fd_, buf, static_cast<unsigned>(len), offset);
-    io_uring_sqe_set_data(sqe, op);
-}
-
-void IoUringAsyncQueue::fsync(std::function<void(int err)> cb) {
-    auto* r = static_cast<::io_uring*>(ring_);
-    struct io_uring_sqe* sqe = io_uring_get_sqe(r);
-    while (!sqe) {
-        submit_and_poll(1);
-        sqe = io_uring_get_sqe(r);
-    }
-    auto* op = new PendingOp{std::move(cb), 0, true};
-    io_uring_prep_fsync(sqe, fd_, IORING_FSYNC_DATASYNC);
-    io_uring_sqe_set_data(sqe, op);
-}
-
-size_t IoUringAsyncQueue::submit_and_poll(size_t min_complete) {
-    auto* r = static_cast<::io_uring*>(ring_);
-    if (min_complete > 0) {
-        io_uring_submit_and_wait(r, static_cast<unsigned>(min_complete));
-    } else {
-        io_uring_submit(r);
-    }
-
-    size_t completed = 0;
-    struct io_uring_cqe* cqe = nullptr;
-    while (io_uring_peek_cqe(r, &cqe) == 0 && cqe != nullptr) {
-        auto* op = static_cast<PendingOp*>(io_uring_cqe_get_data(cqe));
-        int res = cqe->res;
-        io_uring_cqe_seen(r, cqe);
-        if (op) {
-            int err = 0;
-            if (res < 0) {
-                err = res;
-            } else if (!op->is_fsync &&
-                       static_cast<size_t>(res) != op->expected_bytes) {
-                err = -EIO;
-            }
-            auto cb = std::move(op->cb);
-            delete op;
-            if (cb)
-                cb(err);
-        }
-        ++completed;
-    }
-    return completed;
 }
 
 } // namespace rawlog

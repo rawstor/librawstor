@@ -37,10 +37,6 @@ public:
     );
     virtual void fsync(std::function<void(int err)> cb) = 0;
     virtual size_t submit_and_poll(size_t min_complete = 0) = 0;
-    // Identifies the underlying event loop so multiple adapters on the same
-    // loop (e.g. multiple Backend handles on one OST worker's rawio::Queue)
-    // share the flush lane.
-    virtual const void* loop_key() const { return this; }
 };
 
 class BlockDevice {
@@ -93,6 +89,7 @@ public:
 private:
     struct ThreadRing;
     ThreadRing* get_thread_ring();
+    bool reset_thread_ring(ThreadRing* ring);
 
     int fd_ = -1;
     uint64_t size_bytes_ = 0;
@@ -138,36 +135,6 @@ private:
     std::vector<uint8_t>
         visible_; // durable_ + all pending_ (what live OS reads see)
     std::vector<PendingWrite> pending_;
-};
-
-// Standalone non-blocking io_uring AsyncIoQueue (1-to-1 mirror of rawio::Queue
-// for OST integration)
-class IoUringAsyncQueue final : public AsyncIoQueue {
-public:
-    IoUringAsyncQueue(int fd, uint32_t queue_depth = 256);
-    ~IoUringAsyncQueue() override;
-
-    IoUringAsyncQueue(const IoUringAsyncQueue&) = delete;
-    IoUringAsyncQueue& operator=(const IoUringAsyncQueue&) = delete;
-
-    void pread(
-        uint64_t offset, void* buf, size_t len, std::function<void(int err)> cb
-    ) override;
-    void pwrite(
-        uint64_t offset, const void* buf, size_t len,
-        std::function<void(int err)> cb
-    ) override;
-    void fsync(std::function<void(int err)> cb) override;
-    size_t submit_and_poll(size_t min_complete = 0) override;
-
-private:
-    struct PendingOp {
-        std::function<void(int)> cb;
-        size_t expected_bytes = 0;
-        bool is_fsync = false;
-    };
-    int fd_ = -1;
-    void* ring_ = nullptr;
 };
 
 // Adapter wrapping any synchronous BlockDevice (e.g. MemBlockDevice /

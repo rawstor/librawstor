@@ -43,6 +43,9 @@ private:
         uint32_t obj_id, uint32_t lba_au, void* aligned_buf, uint32_t len_aus,
         uint64_t snap_gen
     );
+    rawstd::Task<void> _read_bytes_async(
+        uint64_t offset, void* buf, size_t len, uint64_t snap_gen
+    );
 
     rawstd::Task<void> _write_meta(
         const RawstdUUID& id, uint64_t offset,

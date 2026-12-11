@@ -805,9 +805,8 @@ void test_async_read_iouring_event_loop() {
         }
         assert(store->flush());
 
-        // Caller-owned non-blocking io_uring queue (mirrors rawstor-ost
-        // rawio::Queue)
-        IoUringAsyncQueue q(dev.fd(), 128);
+        auto queue = rawio::Queue::create(128);
+        RawioQueueAdapter q(queue.get(), dev.fd());
         AlignedBuffer out_buf(64 * 4096, 4096);
         int completed = 0;
         for (uint32_t i = 0; i < 64; ++i) {
@@ -1179,6 +1178,7 @@ public:
     bool pread_exact(uint64_t offset, void* buf, size_t len) override {
         if (fail_reads)
             return false;
+        maybe_pause();
         return inner_.pread_exact(offset, buf, len);
     }
     bool pwrite_exact(uint64_t offset, const void* buf, size_t len) override {
@@ -1193,6 +1193,7 @@ public:
             fail_next_submit = false;
             return false;
         }
+        maybe_pause();
         return inner_.submit_batch(reqs);
     }
     bool flush() override {
@@ -1207,8 +1208,22 @@ public:
     bool fail_next_pwrite = false;
     bool fail_next_submit = false;
     bool fail_next_flush = false;
+    std::atomic<bool> pause_next_pread{false};
+    std::atomic<bool> in_pread{false};
+    std::atomic<bool> release_pread{false};
 
 private:
+    void maybe_pause() {
+        if (!pause_next_pread.exchange(false, std::memory_order_acq_rel)) {
+            return;
+        }
+        in_pread.store(true, std::memory_order_release);
+        while (!release_pread.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        in_pread.store(false, std::memory_order_release);
+    }
+
     MemBlockDevice inner_;
 };
 
@@ -1248,6 +1263,7 @@ public:
     }
 
     void fsync(std::function<void(int err)> cb) override {
+        ++fsyncs_submitted;
         pending_.push_back([this, cb = std::move(cb)]() mutable {
             if (on_next_fsync) {
                 auto hook = std::move(on_next_fsync);
@@ -1276,6 +1292,7 @@ public:
     std::function<void()> on_first_pwrite;
     std::function<void()> on_next_fsync;
     size_t reads_submitted = 0;
+    size_t fsyncs_submitted = 0;
 
 private:
     BlockDevice* dev_;
@@ -2285,6 +2302,16 @@ void test_sub_au_rejects_invalid_ranges() {
     assert(!store->write_bytes(1, UINT64_MAX - 4095, data.data(), data.size()));
     assert(store->write_bytes(1, 0, data.data(), data.size()));
     assert(store->flush());
+    std::vector<uint8_t> got(4096);
+    assert(!store->read_bytes(1, 2ULL * cfg.au_size, got.data(), got.size()));
+    assert(!store->read_bytes(
+        1, (1ULL << 32) * cfg.au_size, got.data(), got.size()
+    ));
+    uint64_t snap_gen = 0;
+    assert(store->create_snapshot(1, snap_gen));
+    assert(!store->delete_snapshot(1, 0x10000));
+    assert(store->list_snapshots(1) == std::vector<uint64_t>{snap_gen});
+    assert(store->delete_snapshot(1, snap_gen));
 
     std::cout << "[PASS] test_sub_au_rejects_invalid_ranges\n";
 }
@@ -2422,6 +2449,171 @@ void test_meta_batch_overflow_rejected() {
     std::cout << "[PASS] test_meta_batch_overflow_rejected\n";
 }
 
+void test_unaligned_write_rmw_is_serialized() {
+    for (uint32_t au_size : {4096u, 65536u}) {
+        FailInjectMemDevice dev(32ULL << 20);
+        StoreFormatConfig cfg;
+        cfg.au_size = au_size;
+        cfg.seg_aus = 64;
+        cfg.total_bytes = dev.size();
+        auto store = Store::format(&dev, cfg);
+        assert(store != nullptr);
+        assert(store->create_object(1, 1));
+        auto base = make_pattern(au_size, 1, 1599);
+        assert(store->write(1, 0, base.data(), 1));
+        assert(store->flush());
+
+        dev.pause_next_pread.store(true, std::memory_order_release);
+        std::atomic<bool> second_contended{false};
+        std::atomic<bool> second_done{false};
+        uint8_t first = 0xA1;
+        uint8_t second = 0xB2;
+        std::thread first_writer([&] {
+            assert(store->write_bytes(1, 1, &first, 1));
+        });
+        while (!dev.in_pread.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        test_hooks::set_rmw_lock_contended_hook([&] {
+            second_contended.store(true, std::memory_order_release);
+        });
+        std::thread second_writer([&] {
+            assert(store->write_bytes(1, 2, &second, 1));
+            second_done.store(true, std::memory_order_release);
+        });
+        while (!second_contended.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        assert(!second_done.load(std::memory_order_acquire));
+        dev.release_pread.store(true, std::memory_order_release);
+        first_writer.join();
+        second_writer.join();
+        test_hooks::set_rmw_lock_contended_hook({});
+
+        std::vector<uint8_t> got(au_size, 0);
+        assert(store->read_bytes(1, 0, got.data(), got.size()));
+        assert(got[1] == first && got[2] == second);
+        assert(store->flush());
+    }
+    std::cout << "[PASS] test_unaligned_write_rmw_is_serialized\n";
+}
+
+void test_async_byte_io_and_submit_without_fsync() {
+    MemBlockDevice dev(64ULL << 20);
+    StoreFormatConfig cfg;
+    cfg.au_size = 65536;
+    cfg.seg_aus = 64;
+    cfg.total_bytes = dev.size();
+    auto store = Store::format(&dev, cfg);
+    assert(store != nullptr);
+    assert(store->create_object(1, 4));
+
+    auto base = make_pattern(cfg.au_size, 1, 1601);
+    auto slice = make_pattern(4096, 1, 1602);
+    assert(store->write_bytes(1, 0, base.data(), base.size()));
+    assert(store->flush());
+    DeferredMemAsyncQueue queue(&dev);
+    bool write_done = false;
+    store->write_bytes_async(&queue, 1, 8192, slice.data(), 4096, [&](bool ok) {
+        assert(ok);
+        write_done = true;
+    });
+    assert(write_done);
+
+    std::vector<uint8_t> got(16384, 0);
+    bool read_done = false;
+    store->read_bytes_async(&queue, 1, 0, got.data(), got.size(), [&](bool ok) {
+        assert(ok);
+        read_done = true;
+    });
+    assert(!read_done);
+    queue.submit_and_poll(1);
+    assert(read_done);
+    assert(queue.reads_submitted == 1);
+    assert(std::memcmp(got.data(), base.data(), 8192) == 0);
+    assert(std::memcmp(got.data() + 8192, slice.data(), 4096) == 0);
+    assert(std::memcmp(got.data() + 12288, base.data() + 12288, 4096) == 0);
+
+    MemBlockDevice small_dev(32ULL << 20);
+    StoreFormatConfig small_cfg;
+    small_cfg.total_bytes = small_dev.size();
+    small_cfg.seg_aus = 128;
+    auto small_store = Store::format(&small_dev, small_cfg);
+    assert(small_store != nullptr);
+    assert(small_store->create_object(1, 4096));
+    DeferredMemAsyncQueue write_queue(&small_dev);
+    auto block = make_pattern(4096, 1, 1603);
+    for (uint32_t i = 0; i <= 1024; ++i) {
+        bool done = false;
+        small_store->write_bytes_async(
+            &write_queue, 1, static_cast<uint64_t>(i) * 4096, block.data(),
+            4096, [&](bool ok) {
+                assert(ok);
+                done = true;
+            }
+        );
+        if (i == 1024) {
+            assert(!done);
+        }
+        write_queue.submit_and_poll(1);
+        assert(done);
+    }
+    assert(write_queue.fsyncs_submitted == 0);
+
+    bool flush_done = false;
+    for (uint32_t i = 1025; i <= 2048; ++i) {
+        bool done = false;
+        small_store->write_bytes_async(
+            &write_queue, 1, static_cast<uint64_t>(i) * 4096, block.data(),
+            4096, [&](bool ok) {
+                assert(ok);
+                done = true;
+            }
+        );
+        if (i == 2048) {
+            assert(!done);
+            small_store->flush_async(&write_queue, [&](bool ok) {
+                assert(ok);
+                flush_done = true;
+            });
+        }
+        write_queue.submit_and_poll(1);
+        assert(done);
+    }
+    assert(flush_done);
+    assert(write_queue.fsyncs_submitted == 1);
+    std::cout << "[PASS] test_async_byte_io_and_submit_without_fsync\n";
+}
+
+void test_invalid_batch_does_not_leave_stale_sqe() {
+    const std::string path = "/dev/shm/rawlogstore_invalid_batch_test.img";
+    ::unlink(path.c_str());
+    {
+        IoUringDevice dev(path, 16ULL << 20, true, 16);
+        AlignedBuffer first(4096, 4096);
+        AlignedBuffer second(4096, 4096);
+        AlignedBuffer got(8192, 4096);
+        std::memset(first.ptr, 0x11, 4096);
+        std::memset(second.ptr, 0x22, 4096);
+        std::vector<IoRequest> invalid{
+            {IoRequest::Op::WRITE, 8192, 4096, first.ptr},
+            {IoRequest::Op::WRITE, dev.size(), 4096, first.ptr},
+        };
+        assert(!dev.submit_batch(invalid));
+        std::vector<IoRequest> valid{
+            {IoRequest::Op::WRITE, 4096, 4096, second.ptr},
+        };
+        assert(dev.submit_batch(valid));
+        assert(dev.flush());
+        assert(dev.pread_exact(4096, got.ptr, 8192));
+        std::vector<uint8_t> zeros(4096, 0);
+        assert(std::memcmp(got.ptr, second.ptr, 4096) == 0);
+        assert(std::memcmp(got.bytes() + 4096, zeros.data(), 4096) == 0);
+    }
+    ::unlink(path.c_str());
+    std::cout << "[PASS] test_invalid_batch_does_not_leave_stale_sqe\n";
+}
+
 } // namespace
 
 int main() {
@@ -2463,6 +2655,9 @@ int main() {
     test_async_sub_au_flush_uses_queue();
     test_async_flush_cross_loop_does_not_block();
     test_meta_batch_overflow_rejected();
-    std::cout << "ALL 36 TESTS PASSED!\n";
+    test_unaligned_write_rmw_is_serialized();
+    test_async_byte_io_and_submit_without_fsync();
+    test_invalid_batch_does_not_leave_stale_sqe();
+    std::cout << "ALL 39 TESTS PASSED!\n";
     return 0;
 }

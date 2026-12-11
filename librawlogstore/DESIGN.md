@@ -104,7 +104,7 @@ flowchart LR
     Q -->|"meta_chain > target"| COMP["Incremental Meta-Log Compaction\n+ Superblock ping-pong"]
 ```
 
-`flush()` and `flush_async()` drive the same coroutine-based flush and compaction state machines. The synchronous API uses an inline `AsyncIoQueue` adapter over `BlockDevice`; the asynchronous API uses the caller's queue. Both preserve the same staging, retry, group-commit, and barrier semantics.
+`flush()` and `flush_async()` drive the same coroutine-based flush and compaction state machines. The synchronous API uses an inline `AsyncIoQueue` adapter over `BlockDevice`; the asynchronous API uses the caller's queue. Both preserve the same staging, retry, group-commit, and barrier semantics. The `raw://` backend also uses the caller's queue for 4 KiB-aligned reads and writes on every AU size. Byte-unaligned RMW keeps its synchronous disk read under the per-AU serialization lock to avoid a separate AU-versioning protocol.
 
 | Operation | Data Area Writes | Meta-Log Writes | `FSYNC` Barriers | Notes |
 |---|---|---|---|---|
@@ -153,25 +153,7 @@ Formulas per OST disk (`seg_aus = 1024`, i.e. 4 MiB segments at 4K AU and 64 MiB
 
 ---
 
-## 4. Prototype Benchmark Summary *(software-path, 512 MiB store, 256 MiB object, 4 KiB AU, 4 MiB segments)*
-
-After >600k writes, the dynamic meta-log stays bounded at **2 `META` segments (8 MiB)** on disk (~10 incremental compactions).
-
-| Workload | `MemBlockDevice` (pure RAM) | `IoUringDevice` (`/dev/shm`, `O_DIRECT`) |
-|---|---|---|
-| Rand 4K write (1T, NO flush) | 876.5k IOPS | 339.5k IOPS |
-| Rand 4K write (1T, flush/64, Threaded+compact) | **902.5k IOPS** (p50 28.0 us / p99 34.9 us) | **313.8k IOPS** (p50 126 us / p99 153 us) |
-| Rand 4K write + active snap (1T) | 742.9k IOPS (`snap_delete`: 1.5 ms) | 287.9k IOPS (`snap_delete`: 1.0 ms) |
-| Rand 4K `prepare+commit` (1T, flush/64) | 775.2k IOPS | 282.5k IOPS |
-| Rand 4K `read_batch` (1T / 4T / 8T, QD=64) | 1.84M / 6.28M / **11.50M IOPS** | 461k / 1.87M / **3.62M IOPS** |
-| Rand 4K write (4T / 8T, NO flush) | 472.2k / 447.9k IOPS | 266.8k / 287.8k IOPS |
-| Rand 4K write (4T / 8T, flush/64) | 385.9k / 301.1k IOPS | 225.3k / 177.4k IOPS |
-| Mixed `6R(QD16) + 2W(flush/64)` | R=2.95M, W=227.4k IOPS | R=1.61M, W=162.4k IOPS |
-| Cold mount / streaming meta-log replay | **18.9 ms** | **14.5 ms** |
-
----
-
-## 5. Architectural Items Status
+## 4. Architectural Items Status
 
 - **Done — Dynamic META segments:** Replaced fixed meta-log ring with dynamic `META` segments from the unified pool (`LINK_NEXT_SEG`, 2 reserved `FREE` segments) + incremental compaction of 1 oldest segment + `CompactDenseRegion` (1552 B per 256 AUs) + streaming 1-segment replay on mount.
 - **Enforced — 32-bit PBA limit:** `uint32_t pba` caps a single device at 16 TiB with 4 KiB AU; `format()` and `open()` reject configurations whose AU index space overflows (30-60 TiB QLC drives will need a 40-bit PBA or `au_size >= 8-16 KiB`).

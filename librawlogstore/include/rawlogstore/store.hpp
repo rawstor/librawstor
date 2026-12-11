@@ -150,13 +150,23 @@ public:
     bool
     write(uint32_t obj_id, uint32_t lba_au, const void* buf, uint16_t len_aus);
 
-    // Byte-addressed write/read supporting sub-AU (e.g. 4 KiB on 64 KiB HDD)
-    // deferred coalescing
+    // Byte-addressed write with atomic read-modify-write for unaligned ranges
+    // and deferred sub-AU coalescing (e.g. 4 KiB on 64 KiB HDD).
     bool write_bytes(
         uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len
     );
+    // Byte-addressed read from 4 KiB-aligned ranges.
     bool read_bytes(
         uint32_t obj_id, uint64_t byte_off, void* buf, size_t len,
+        uint64_t snap_gen = kGenInfinity
+    );
+    void write_bytes_async(
+        AsyncIoQueue* q, uint32_t obj_id, uint64_t byte_off, const void* buf,
+        size_t len, std::function<void(bool ok)> cb
+    );
+    void read_bytes_async(
+        AsyncIoQueue* q, uint32_t obj_id, uint64_t byte_off, void* buf,
+        size_t len, std::function<void(bool ok)> cb,
         uint64_t snap_gen = kGenInfinity
     );
 
@@ -694,8 +704,26 @@ private:
     Superblock make_superblock(const MetaSegEntry& tail);
     bool write(
         uint32_t obj_id, uint32_t lba_au, const void* buf, uint16_t len_aus,
-        bool allow_sync_flush, bool* needs_io
+        bool allow_sync_flush, bool* needs_io, bool* needs_fsync = nullptr
     );
+    bool write_bytes_impl(
+        uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len,
+        bool allow_sync_flush, bool* needs_io, bool* needs_fsync,
+        bool* needs_drain
+    );
+    bool write_unaligned_bytes(
+        uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len
+    );
+    rawstd::DetachedTask run_async_write_bytes(
+        AsyncIoQueue* q, uint32_t obj_id, uint64_t byte_off, const void* buf,
+        size_t len, std::function<void(bool ok)> cb
+    );
+    rawstd::DetachedTask run_async_read_bytes(
+        AsyncIoQueue* q, uint32_t obj_id, uint64_t byte_off, void* buf,
+        size_t len, std::function<void(bool ok)> cb, uint64_t snap_gen
+    );
+    void
+    apply_sub_au_overlay(uint32_t obj_id, uint32_t lba_au, void* buf) const;
     bool flush_sub_au_cache();
     rawstd::Task<bool> flush_sub_au_cache_async(AsyncIoQueue* q);
     bool submit_pending_io(bool do_fsync, uint64_t want_seq = 0);
@@ -817,6 +845,8 @@ private:
     struct AsyncFlushWaiter {
         uint64_t want_seq = 0;
         AsyncIoQueue* q = nullptr;
+        bool do_fsync = true;
+        bool drain_sub_au = true;
         std::function<void(bool)> cb;
     };
     std::mutex flush_lane_mu_;
@@ -837,17 +867,29 @@ private:
         Store* s;
         bool& ok_ref;
         uint64_t& seq_ref;
-        ~LaneReleaseGuard() { s->release_flush_lane(ok_ref, seq_ref); }
+        bool did_fsync;
+        ~LaneReleaseGuard() {
+            s->release_flush_lane(ok_ref, seq_ref, {}, did_fsync);
+        }
     };
 
     bool acquire_sync_flush_lane(bool piggyback, uint64_t want_seq);
     void release_flush_lane(
         bool last_ok, uint64_t done_seq,
-        std::function<void(bool)> leader_cb = {}
+        std::function<void(bool)> leader_cb = {}, bool did_fsync = true
     );
-    rawstd::DetachedTask
-    run_async_flush_wave(AsyncIoQueue* q, std::function<void(bool)> cb);
-    void start_async_flush_wave(AsyncIoQueue* q, std::function<void(bool)> cb);
+    rawstd::DetachedTask run_async_flush_wave(
+        AsyncIoQueue* q, bool do_fsync, bool drain_sub_au,
+        std::function<void(bool)> cb
+    );
+    void submit_async(
+        AsyncIoQueue* q, bool do_fsync, bool drain_sub_au, uint64_t want_seq,
+        std::function<void(bool)> cb
+    );
+    void start_async_flush_wave(
+        AsyncIoQueue* q, bool do_fsync, bool drain_sub_au,
+        std::function<void(bool)> cb
+    );
 
     AlignedBuffer meta_io_buf_;
     bool meta_io_buf_in_reqs_ = false;

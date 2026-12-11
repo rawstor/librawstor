@@ -813,10 +813,12 @@ bool Store::write(
 
 bool Store::write(
     uint32_t obj_id, uint32_t lba_au, const void* buf, uint16_t len_aus,
-    bool allow_sync_flush, bool* needs_io
+    bool allow_sync_flush, bool* needs_io, bool* needs_fsync
 ) {
     if (needs_io)
         *needs_io = false;
+    if (needs_fsync)
+        *needs_fsync = false;
     if (len_aus == 0)
         return false;
     const auto* bytes = static_cast<const uint8_t*>(buf);
@@ -982,6 +984,8 @@ bool Store::write(
                 if (!allow_sync_flush) {
                     if (needs_io)
                         *needs_io = true;
+                    if (needs_fsync)
+                        *needs_fsync = true;
                     return false;
                 }
                 if (!submit_pending_io(
@@ -1013,6 +1017,13 @@ bool Store::write(
         if (free_aus_ < reserved_aus + len_aus) {
             if (!quarantine_.empty()) {
                 stats_.quarantine_flushes++;
+                if (!allow_sync_flush) {
+                    if (needs_io)
+                        *needs_io = true;
+                    if (needs_fsync)
+                        *needs_fsync = true;
+                    return false;
+                }
                 lk.unlock();
                 if (!submit_pending_io(
                         /*do_fsync=*/true,
@@ -1249,11 +1260,108 @@ rawstd::Task<bool> Store::flush_sub_au_cache_async(AsyncIoQueue* q) {
     co_return true;
 }
 
+bool Store::write_unaligned_bytes(
+    uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len
+) {
+    const auto* bytes = static_cast<const uint8_t*>(buf);
+    size_t pos = 0;
+    while (pos < len) {
+        uint64_t cur_off = byte_off + pos;
+        uint64_t sector_off = (cur_off / kBlockAlign) * kBlockAlign;
+        uint32_t in_sector = static_cast<uint32_t>(cur_off - sector_off);
+        uint32_t take = static_cast<uint32_t>(
+            std::min<size_t>(len - pos, kBlockAlign - in_sector)
+        );
+        if (in_sector == 0 && take == kBlockAlign) {
+            if (!write_bytes(obj_id, sector_off, bytes + pos, take)) {
+                return false;
+            }
+            pos += take;
+            continue;
+        }
+
+        uint32_t lba_au = static_cast<uint32_t>(sector_off / cfg_.au_size);
+        uint64_t key = (static_cast<uint64_t>(obj_id) << 32) | lba_au;
+        for (;;) {
+            bool need_drain = false;
+            {
+                std::lock_guard<RmwMutex> rlk(
+                    rmw_locks_[rmw_stripe(obj_id, lba_au)]
+                );
+                AlignedBuffer sector(kBlockAlign, kBlockAlign);
+                if (!read_bytes(obj_id, sector_off, sector.ptr, kBlockAlign)) {
+                    return false;
+                }
+                std::memcpy(sector.bytes() + in_sector, bytes + pos, take);
+
+                if (cfg_.au_size == kBlockAlign) {
+                    if (!write(obj_id, lba_au, sector.ptr, 1)) {
+                        return false;
+                    }
+                } else {
+                    std::lock_guard<std::mutex> lk(sub_au_mu_);
+                    auto it = sub_au_cache_.find(key);
+                    if (it == sub_au_cache_.end() &&
+                        sub_au_cache_bytes_ + cfg_.au_size >
+                            kMaxSubAuCacheBytes) {
+                        need_drain = true;
+                    } else {
+                        if (it == sub_au_cache_.end()) {
+                            it = sub_au_cache_.emplace(key, SubAuEntry{}).first;
+                            it->second.init(
+                                cfg_.au_size, cfg_.au_size / kBlockAlign
+                            );
+                            sub_au_cache_bytes_ += it->second.data.size();
+                            sub_au_active_.fetch_add(
+                                1, std::memory_order_release
+                            );
+                        }
+                        it->second.generation = ++next_sub_au_generation_;
+                        std::memcpy(
+                            it->second.data.data() +
+                                (sector_off % cfg_.au_size),
+                            sector.ptr, kBlockAlign
+                        );
+                        it->second.set(
+                            static_cast<uint32_t>(
+                                (sector_off % cfg_.au_size) / kBlockAlign
+                            )
+                        );
+                    }
+                }
+            }
+            if (!need_drain) {
+                break;
+            }
+            if (!flush_sub_au_cache()) {
+                return false;
+            }
+        }
+        pos += take;
+    }
+    return true;
+}
+
 bool Store::write_bytes(
     uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len
 ) {
-    if (len == 0 || (byte_off % kBlockAlign) != 0 || (len % kBlockAlign) != 0 ||
-        len > UINT64_MAX - byte_off) {
+    return write_bytes_impl(
+        obj_id, byte_off, buf, len, /*allow_sync_flush=*/true, nullptr, nullptr,
+        nullptr
+    );
+}
+
+bool Store::write_bytes_impl(
+    uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len,
+    bool allow_sync_flush, bool* needs_io, bool* needs_fsync, bool* needs_drain
+) {
+    if (needs_io)
+        *needs_io = false;
+    if (needs_fsync)
+        *needs_fsync = false;
+    if (needs_drain)
+        *needs_drain = false;
+    if (len == 0 || len > UINT64_MAX - byte_off) {
         return false;
     }
     {
@@ -1267,6 +1375,10 @@ bool Store::write_bytes(
         if (byte_off > object_bytes || len > object_bytes - byte_off) {
             return false;
         }
+    }
+
+    if ((byte_off % kBlockAlign) != 0 || (len % kBlockAlign) != 0) {
+        return write_unaligned_bytes(obj_id, byte_off, buf, len);
     }
 
     const auto* bytes = static_cast<const uint8_t*>(buf);
@@ -1294,7 +1406,7 @@ bool Store::write_bytes(
                     if (!write(
                             obj_id, lba,
                             bytes + pos + static_cast<size_t>(i) * cfg_.au_size,
-                            1
+                            1, allow_sync_flush, needs_io, needs_fsync
                         )) {
                         return false;
                     }
@@ -1313,7 +1425,10 @@ bool Store::write_bytes(
                     }
                 }
             } else {
-                if (!write(obj_id, cur_lba, bytes + pos, chunk))
+                if (!write(
+                        obj_id, cur_lba, bytes + pos, chunk, allow_sync_flush,
+                        needs_io, needs_fsync
+                    ))
                     return false;
             }
             cur_lba += chunk;
@@ -1340,7 +1455,10 @@ bool Store::write_bytes(
             std::lock_guard<RmwMutex> rlk(
                 rmw_locks_[rmw_stripe(obj_id, lba_au)]
             );
-            if (!write(obj_id, lba_au, bytes + pos, 1))
+            if (!write(
+                    obj_id, lba_au, bytes + pos, 1, allow_sync_flush, needs_io,
+                    needs_fsync
+                ))
                 return false;
             {
                 std::lock_guard<std::mutex> lk(sub_au_mu_);
@@ -1366,6 +1484,13 @@ bool Store::write_bytes(
                 }
             }
             if (need_drain) {
+                if (!allow_sync_flush) {
+                    if (needs_io)
+                        *needs_io = true;
+                    if (needs_drain)
+                        *needs_drain = true;
+                    return false;
+                }
                 if (!flush_sub_au_cache())
                     return false;
             }
@@ -1401,7 +1526,10 @@ bool Store::write_bytes(
             }
             if (!ready_full_au.empty()) {
                 // Entire AU coalesced in RAM -> write directly with ZERO RMW!
-                if (!write(obj_id, lba_au, ready_full_au.data(), 1))
+                if (!write(
+                        obj_id, lba_au, ready_full_au.data(), 1,
+                        allow_sync_flush, needs_io, needs_fsync
+                    ))
                     return false;
                 std::lock_guard<std::mutex> lk(sub_au_mu_);
                 auto it = sub_au_cache_.find(key);
@@ -1417,23 +1545,85 @@ bool Store::write_bytes(
     return true;
 }
 
+void Store::write_bytes_async(
+    AsyncIoQueue* q, uint32_t obj_id, uint64_t byte_off, const void* buf,
+    size_t len, std::function<void(bool ok)> cb
+) {
+    if (!q || (byte_off % kBlockAlign) != 0 || (len % kBlockAlign) != 0) {
+        cb(false);
+        return;
+    }
+    bool needs_io = false;
+    bool needs_fsync = false;
+    bool needs_drain = false;
+    if (write_bytes_impl(
+            obj_id, byte_off, buf, len, /*allow_sync_flush=*/false, &needs_io,
+            &needs_fsync, &needs_drain
+        )) {
+        cb(true);
+        return;
+    }
+    if (!needs_io) {
+        cb(false);
+        return;
+    }
+    (void)run_async_write_bytes(q, obj_id, byte_off, buf, len, std::move(cb));
+    rawstd::DetachedTask::rethrow_if_pending();
+}
+
+rawstd::DetachedTask Store::run_async_write_bytes(
+    AsyncIoQueue* q, uint32_t obj_id, uint64_t byte_off, const void* buf,
+    size_t len, std::function<void(bool ok)> cb
+) {
+    bool ok = false;
+    try {
+        for (;;) {
+            bool needs_io = false;
+            bool needs_fsync = false;
+            bool needs_drain = false;
+            if (write_bytes_impl(
+                    obj_id, byte_off, buf, len, /*allow_sync_flush=*/false,
+                    &needs_io, &needs_fsync, &needs_drain
+                )) {
+                ok = true;
+                break;
+            }
+            if (!needs_io) {
+                break;
+            }
+            AsyncOpAwaitable op;
+            submit_async(q, needs_fsync, needs_drain, 0, [&op](bool result) {
+                op.complete(result ? 0 : -EIO);
+            });
+            if (co_await op != 0) {
+                break;
+            }
+        }
+    } catch (...) {
+        ok = false;
+    }
+    cb(ok);
+    co_return;
+}
+
 bool Store::read_bytes(
     uint32_t obj_id, uint64_t byte_off, void* buf, size_t len, uint64_t snap_gen
 ) {
-    if (len == 0 || (byte_off % kBlockAlign) != 0 || (len % kBlockAlign) != 0)
+    if (len == 0 || (byte_off % kBlockAlign) != 0 || (len % kBlockAlign) != 0 ||
+        len > UINT64_MAX - byte_off)
         return false;
 
     auto* out = static_cast<uint8_t*>(buf);
 
     if ((byte_off % cfg_.au_size) == 0 && (len % cfg_.au_size) == 0) {
+        uint64_t start_au = byte_off / cfg_.au_size;
+        uint64_t rem_aus = len / cfg_.au_size;
+        if (start_au + rem_aus > UINT32_MAX)
+            return false;
+
         bool has_overlay = (snap_gen == kGenInfinity) &&
                            (sub_au_active_.load(std::memory_order_acquire) > 0);
         if (!has_overlay) {
-            uint64_t start_au = byte_off / cfg_.au_size;
-            uint64_t rem_aus = len / cfg_.au_size;
-            if (start_au + rem_aus > UINT32_MAX)
-                return false;
-
             uint32_t cur_lba = static_cast<uint32_t>(start_au);
             size_t pos = 0;
             while (rem_aus > 0) {
@@ -1446,6 +1636,19 @@ bool Store::read_bytes(
                 pos += static_cast<size_t>(chunk) * cfg_.au_size;
             }
             return true;
+        }
+    }
+
+    if ((byte_off % cfg_.au_size) != 0 || (len % cfg_.au_size) != 0) {
+        ReadGuard lk(mu_);
+        auto it = objects_.find(obj_id);
+        if (it == objects_.end()) {
+            return false;
+        }
+        uint64_t object_bytes =
+            static_cast<uint64_t>(it->second.live.size_aus()) * cfg_.au_size;
+        if (byte_off > object_bytes || len > object_bytes - byte_off) {
+            return false;
         }
     }
 
@@ -1463,29 +1666,103 @@ bool Store::read_bytes(
             return false;
 
         if (snap_gen == kGenInfinity) {
-            std::lock_guard<std::mutex> lk(sub_au_mu_);
-            auto it = sub_au_cache_.find(
-                (static_cast<uint64_t>(obj_id) << 32) | lba_au
-            );
-            if (it != sub_au_cache_.end()) {
-                uint32_t slices_per_au = cfg_.au_size / kBlockAlign;
-                for (uint32_t s = 0; s < slices_per_au; ++s) {
-                    if (it->second.test(s)) {
-                        std::memcpy(
-                            tmp.bytes() + static_cast<size_t>(s) * kBlockAlign,
-                            it->second.data.data() +
-                                static_cast<size_t>(s) * kBlockAlign,
-                            kBlockAlign
-                        );
-                    }
-                }
-            }
+            apply_sub_au_overlay(obj_id, lba_au, tmp.ptr);
         }
 
         std::memcpy(out + pos, tmp.bytes() + in_au, take);
         pos += take;
     }
     return true;
+}
+
+void Store::apply_sub_au_overlay(
+    uint32_t obj_id, uint32_t lba_au, void* buf
+) const {
+    std::lock_guard<std::mutex> lk(sub_au_mu_);
+    auto it =
+        sub_au_cache_.find((static_cast<uint64_t>(obj_id) << 32) | lba_au);
+    if (it == sub_au_cache_.end()) {
+        return;
+    }
+    auto* out = static_cast<uint8_t*>(buf);
+    uint32_t slices_per_au = cfg_.au_size / kBlockAlign;
+    for (uint32_t s = 0; s < slices_per_au; ++s) {
+        if (it->second.test(s)) {
+            std::memcpy(
+                out + static_cast<size_t>(s) * kBlockAlign,
+                it->second.data.data() + static_cast<size_t>(s) * kBlockAlign,
+                kBlockAlign
+            );
+        }
+    }
+}
+
+void Store::read_bytes_async(
+    AsyncIoQueue* q, uint32_t obj_id, uint64_t byte_off, void* buf, size_t len,
+    std::function<void(bool ok)> cb, uint64_t snap_gen
+) {
+    if (!q || len == 0 || (byte_off % kBlockAlign) != 0 ||
+        (len % kBlockAlign) != 0 || len > UINT64_MAX - byte_off) {
+        cb(false);
+        return;
+    }
+    {
+        ReadGuard lk(mu_);
+        auto it = objects_.find(obj_id);
+        if (it == objects_.end()) {
+            cb(false);
+            return;
+        }
+        uint64_t object_bytes =
+            static_cast<uint64_t>(it->second.live.size_aus()) * cfg_.au_size;
+        if (byte_off > object_bytes || len > object_bytes - byte_off) {
+            cb(false);
+            return;
+        }
+    }
+    (void)run_async_read_bytes(
+        q, obj_id, byte_off, buf, len, std::move(cb), snap_gen
+    );
+    rawstd::DetachedTask::rethrow_if_pending();
+}
+
+rawstd::DetachedTask Store::run_async_read_bytes(
+    AsyncIoQueue* q, uint32_t obj_id, uint64_t byte_off, void* buf, size_t len,
+    std::function<void(bool ok)> cb, uint64_t snap_gen
+) {
+    bool ok = true;
+    try {
+        auto* out = static_cast<uint8_t*>(buf);
+        AlignedBuffer tmp(cfg_.au_size, kBlockAlign);
+        size_t pos = 0;
+        while (pos < len) {
+            uint64_t cur_off = byte_off + pos;
+            uint64_t au_off = (cur_off / cfg_.au_size) * cfg_.au_size;
+            uint32_t lba_au = static_cast<uint32_t>(au_off / cfg_.au_size);
+            uint32_t in_au = static_cast<uint32_t>(cur_off - au_off);
+            uint32_t take = static_cast<uint32_t>(
+                std::min<size_t>(len - pos, cfg_.au_size - in_au)
+            );
+
+            AsyncOpAwaitable op;
+            read_async(q, obj_id, lba_au, tmp.ptr, 1, [&op](bool result) {
+                op.complete(result ? 0 : -EIO);
+            });
+            if (co_await op != 0) {
+                ok = false;
+                break;
+            }
+            if (snap_gen == kGenInfinity) {
+                apply_sub_au_overlay(obj_id, lba_au, tmp.ptr);
+            }
+            std::memcpy(out + pos, tmp.bytes() + in_au, take);
+            pos += take;
+        }
+    } catch (...) {
+        ok = false;
+    }
+    cb(ok);
+    co_return;
 }
 
 bool Store::lookup_staged_slot(uint32_t pba, uint8_t* dst) const {
@@ -2069,6 +2346,8 @@ bool Store::create_snapshot(uint32_t obj_id, uint64_t& out_snap_gen) {
 }
 
 bool Store::delete_snapshot(uint32_t obj_id, uint64_t snap_gen) {
+    if (snap_gen > 0xFFFEu)
+        return false;
     wait_if_compact_quiesced();
     WriteGuard lk(mu_);
     auto it = objects_.find(obj_id);
@@ -2186,7 +2465,8 @@ bool Store::acquire_sync_flush_lane(bool piggyback, uint64_t want_seq) {
 }
 
 void Store::release_flush_lane(
-    bool last_ok, uint64_t done_seq, std::function<void(bool)> leader_cb
+    bool last_ok, uint64_t done_seq, std::function<void(bool)> leader_cb,
+    bool did_fsync
 ) {
     std::vector<std::function<void(bool)>> ready;
     if (leader_cb)
@@ -2200,9 +2480,12 @@ void Store::release_flush_lane(
         std::lock_guard<std::mutex> lk(flush_lane_mu_);
         std::vector<AsyncFlushWaiter> still_waiting;
         for (auto& w : async_flush_waiters_) {
-            if (!last_ok ||
-                (w.want_seq <= done_seq &&
-                 sub_au_active_.load(std::memory_order_acquire) == 0)) {
+            bool seq_done =
+                !w.do_fsync || (did_fsync && w.want_seq <= done_seq);
+            bool drain_done =
+                !w.drain_sub_au ||
+                sub_au_active_.load(std::memory_order_acquire) == 0;
+            if (!last_ok || (seq_done && drain_done)) {
                 ready.push_back(std::move(w.cb));
             } else {
                 still_waiting.push_back(std::move(w));
@@ -2232,19 +2515,24 @@ void Store::release_flush_lane(
             fn(last_ok);
     }
     if (start_next) {
-        start_async_flush_wave(next_q, std::move(next_leader.cb));
+        start_async_flush_wave(
+            next_q, next_leader.do_fsync, next_leader.drain_sub_au,
+            std::move(next_leader.cb)
+        );
     } else if (run_sync_next) {
         bool ok = last_ok;
         uint64_t next_done_seq = done_seq;
         try {
             SyncAsyncQueueAdapter q(dev_);
-            auto drain_task = flush_sub_au_cache_async(&q);
-            if (!drain_task.done())
-                std::terminate();
-            ok = drain_task.get();
+            if (next_leader.drain_sub_au) {
+                auto drain_task = flush_sub_au_cache_async(&q);
+                if (!drain_task.done())
+                    std::terminate();
+                ok = drain_task.get();
+            }
             if (ok) {
                 auto task = flush_wave(
-                    &q, /*do_fsync=*/true, next_done_seq,
+                    &q, next_leader.do_fsync, next_done_seq,
                     /*allow_auto_compact=*/true
                 );
                 if (!task.done())
@@ -2254,7 +2542,9 @@ void Store::release_flush_lane(
         } catch (...) {
             ok = false;
         }
-        release_flush_lane(ok, next_done_seq, std::move(next_leader.cb));
+        release_flush_lane(
+            ok, next_done_seq, std::move(next_leader.cb), next_leader.do_fsync
+        );
     }
 }
 
@@ -2293,7 +2583,7 @@ bool Store::submit_pending_io(bool do_fsync, uint64_t want_seq) {
 
     bool ok = false;
     uint64_t done_seq = flushed_seq_.load(std::memory_order_acquire);
-    LaneReleaseGuard lane_guard{this, ok, done_seq};
+    LaneReleaseGuard lane_guard{this, ok, done_seq, do_fsync};
     SyncAsyncQueueAdapter q(dev_);
     auto task = flush_wave(&q, do_fsync, done_seq, /*allow_auto_compact=*/true);
     if (!task.done())
@@ -2498,16 +2788,27 @@ void Store::flush_async(AsyncIoQueue* q, std::function<void(bool ok)> cb) {
         cb(true);
         return;
     }
+    submit_async(
+        q, /*do_fsync=*/true, /*drain_sub_au=*/true, want_seq, std::move(cb)
+    );
+}
 
+void Store::submit_async(
+    AsyncIoQueue* q, bool do_fsync, bool drain_sub_au, uint64_t want_seq,
+    std::function<void(bool)> cb
+) {
     bool already_flushed = false;
     {
         std::lock_guard<std::mutex> lk(flush_lane_mu_);
-        if (sub_au_active_.load(std::memory_order_acquire) == 0 &&
+        if (do_fsync && drain_sub_au &&
+            sub_au_active_.load(std::memory_order_acquire) == 0 &&
             want_seq > 0 &&
             flushed_seq_.load(std::memory_order_acquire) >= want_seq) {
             already_flushed = true;
         } else if (flush_in_progress_) {
-            async_flush_waiters_.push_back({want_seq, q, std::move(cb)});
+            async_flush_waiters_.push_back(
+                {want_seq, q, do_fsync, drain_sub_au, std::move(cb)}
+            );
             return;
         } else {
             flush_in_progress_ = true;
@@ -2519,8 +2820,7 @@ void Store::flush_async(AsyncIoQueue* q, std::function<void(bool ok)> cb) {
         cb(true);
         return;
     }
-
-    start_async_flush_wave(q, std::move(cb));
+    start_async_flush_wave(q, do_fsync, drain_sub_au, std::move(cb));
 }
 
 bool Store::enqueue_meta_batch(
@@ -2620,27 +2920,33 @@ bool Store::enqueue_meta_batch(
     return true;
 }
 
-rawstd::DetachedTask
-Store::run_async_flush_wave(AsyncIoQueue* q, std::function<void(bool)> cb) {
+rawstd::DetachedTask Store::run_async_flush_wave(
+    AsyncIoQueue* q, bool do_fsync, bool drain_sub_au,
+    std::function<void(bool)> cb
+) {
     uint64_t done_seq = flushed_seq_.load(std::memory_order_acquire);
     bool ok = false;
     try {
-        ok = co_await flush_sub_au_cache_async(q);
+        ok = true;
+        if (drain_sub_au) {
+            ok = co_await flush_sub_au_cache_async(q);
+        }
         if (ok) {
             ok = co_await flush_wave(
-                q, /*do_fsync=*/true, done_seq, /*allow_auto_compact=*/true
+                q, do_fsync, done_seq, /*allow_auto_compact=*/true
             );
         }
     } catch (...) {
         ok = false;
     }
-    release_flush_lane(ok, done_seq, std::move(cb));
+    release_flush_lane(ok, done_seq, std::move(cb), do_fsync);
 }
 
 void Store::start_async_flush_wave(
-    AsyncIoQueue* q, std::function<void(bool)> cb
+    AsyncIoQueue* q, bool do_fsync, bool drain_sub_au,
+    std::function<void(bool)> cb
 ) {
-    (void)run_async_flush_wave(q, std::move(cb));
+    (void)run_async_flush_wave(q, do_fsync, drain_sub_au, std::move(cb));
     rawstd::DetachedTask::rethrow_if_pending();
 }
 
@@ -2673,7 +2979,7 @@ bool Store::compact_meta_log() {
     (void)acquire_sync_flush_lane(/*piggyback=*/false, 0);
     bool ok = false;
     uint64_t done_seq = flushed_seq_.load(std::memory_order_acquire);
-    LaneReleaseGuard lane_guard{this, ok, done_seq};
+    LaneReleaseGuard lane_guard{this, ok, done_seq, true};
     SyncAsyncQueueAdapter q(dev_);
 
     try {

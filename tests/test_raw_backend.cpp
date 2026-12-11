@@ -24,6 +24,7 @@
 #include <system_error>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -670,3 +671,63 @@ TEST(RawBackendTest, WitnessIsMetadataOnly) {
 }
 
 } // namespace
+
+TEST(RawBackendTest, PendingCreateIsNotVisibleToOtherOperations) {
+    rawstor::tests::TmpDir dir;
+    std::string path = (dir.path() / "pending_create.img").string();
+    rawstd::URI uri("raw://" + path + "?size=32M");
+    auto q1 = rawio::Queue::create(64);
+    auto q2 = rawio::Queue::create(64);
+    RawstdUUID id = make_uuid(101);
+    RawstdUUID owner = make_uuid(102);
+    RawstdUUID idem = make_uuid(103);
+    RawstorObjectSpec spec{};
+    spec.size = 4096;
+    spec.chunk_size = 4096;
+    spec.width = 1;
+
+    auto first = run_task(*q1, rawstor::Backend::create(*q1, uri));
+    auto pending = first->create(idem, id, 0, spec, RAWSTOR_MEMBER_DATA, owner);
+    ASSERT_FALSE(pending.done());
+    auto second = run_task(*q2, rawstor::Backend::create(*q2, uri));
+    EXPECT_THROW(
+        run_task(*q2, second->set_object(RawstdUUID{}, id, 0, 0)),
+        std::system_error
+    );
+
+    run_task(*q1, std::move(pending));
+    run_task(*q2, second->set_object(RawstdUUID{}, id, 0, 0));
+    run_task(*q2, second->close());
+    run_task(*q1, first->close());
+}
+
+TEST(RawBackendTest, DuplicateVersionWaitsForPendingFlush) {
+    rawstor::tests::TmpDir dir;
+    std::string path = (dir.path() / "pending_version.img").string();
+    rawstd::URI uri("raw://" + path + "?size=32M");
+    auto q1 = rawio::Queue::create(64);
+    auto q2 = rawio::Queue::create(64);
+    RawstdUUID id = make_uuid(111);
+    RawstdUUID owner = make_uuid(112);
+    RawstdUUID idem = make_uuid(113);
+    RawstdUUID version = make_uuid(114);
+    RawstorObjectSpec spec{};
+    spec.size = 4096;
+    spec.chunk_size = 4096;
+    spec.width = 1;
+
+    auto first = run_task(*q1, rawstor::Backend::create(*q1, uri));
+    run_task(*q1, first->create(idem, id, 0, spec, RAWSTOR_MEMBER_DATA, owner));
+    auto second = run_task(*q2, rawstor::Backend::create(*q2, uri));
+
+    auto first_version = first->create_version(idem, id, 0, version);
+    ASSERT_FALSE(first_version.done());
+    auto second_version = second->create_version(idem, id, 0, version);
+    EXPECT_FALSE(second_version.done());
+
+    run_task(*q1, std::move(first_version));
+    run_task(*q2, std::move(second_version));
+    EXPECT_EQ(run_task(*q2, second->list_versions(id, 0)).size(), 1u);
+    run_task(*q2, second->close());
+    run_task(*q1, first->close());
+}
