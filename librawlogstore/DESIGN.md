@@ -129,6 +129,10 @@ flowchart LR
 5. For the remaining tail (`lsn > proven_durable`), read the referenced physical blocks from the Data Area and verify `XXH3_64bits(data) == rec.data_hash`. If any block in a batch did not reach disk (power loss / reorder / torn write), **that batch and everything after it is cleanly discarded**. Previously durable data remains intact thanks to RoW + quarantine up to `durable_lsn`.
 6. Rebuild `used_bitmap_` and O(1) `segments_` buckets in a single pass from the recovered in-RAM metadata.
 
+The durability guarantee covers process crashes and power loss on a device that honors `FSYNC` and preserves previously written metadata. Recovery deliberately uses **point-in-time WAL semantics**: the first invalid or missing batch is treated as the logical end of the journal, and `open()` succeeds with the valid prefix even if a later batch had already been acknowledged by `flush()`. The format does not distinguish an unfinished crash tail from corruption of an older batch and never scans for a valid suffix.
+
+Consequently, if storage corrupts an already durable batch (or fails to honor `FSYNC`), that batch and every later acknowledged batch are discarded. This is outside the durability guarantee and requires restoration from a replica or external backup rather than an automatic `OpenStatus::Corrupt`. After such a recovery, the valid prefix becomes the new consistency point and later writes may overwrite the discarded suffix. `proven_durable` controls data-hash verification only within the valid prefix; it is not a persisted global watermark for every batch that may have passed `FSYNC`.
+
 ---
 
 ## 3. RAM Budget
