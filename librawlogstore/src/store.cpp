@@ -430,10 +430,15 @@ void Store::quarantine_run(
 
 void Store::assign_quarantine_lsn(uint8_t staging_idx, uint64_t batch_lsn) {
     WriteGuard lk(mu_);
-    for (auto& q : quarantine_) {
-        if (q.staging_idx == staging_idx && q.free_after_lsn == UINT64_MAX) {
+    for (size_t i = quarantine_lsn_scan_begin_; i < quarantine_.size(); ++i) {
+        auto& q = quarantine_[i];
+        if (q.staging_idx == staging_idx && q.free_after_lsn == UINT64_MAX)
             q.free_after_lsn = batch_lsn;
-        }
+    }
+    while (quarantine_lsn_scan_begin_ < quarantine_.size() &&
+           quarantine_[quarantine_lsn_scan_begin_].free_after_lsn !=
+               UINT64_MAX) {
+        ++quarantine_lsn_scan_begin_;
     }
 }
 
@@ -460,6 +465,8 @@ void Store::drain_quarantine(bool wait_for_readers) {
         clear_used_bits(q.pba, q.len);
         quarantined_aus_ -= q.len;
         quarantine_.pop_front();
+        if (quarantine_lsn_scan_begin_ > 0)
+            --quarantine_lsn_scan_begin_;
     }
 }
 
@@ -994,7 +1001,8 @@ bool Store::write(
                 }
                 if (!submit_pending_io(
                         /*do_fsync=*/true,
-                        staged_seq_.load(std::memory_order_acquire)
+                        staged_seq_.load(std::memory_order_acquire),
+                        /*reclaim_quarantine=*/true
                     ))
                     return false;
                 WriteGuard lk2(mu_);
@@ -1031,7 +1039,8 @@ bool Store::write(
                 lk.unlock();
                 if (!submit_pending_io(
                         /*do_fsync=*/true,
-                        staged_seq_.load(std::memory_order_acquire)
+                        staged_seq_.load(std::memory_order_acquire),
+                        /*reclaim_quarantine=*/true
                     ))
                     return false;
                 WriteGuard lk2(mu_);
@@ -2177,7 +2186,8 @@ bool Store::prepare(
                 lk.unlock();
                 if (!submit_pending_io(
                         /*do_fsync=*/true,
-                        staged_seq_.load(std::memory_order_acquire)
+                        staged_seq_.load(std::memory_order_acquire),
+                        /*reclaim_quarantine=*/true
                     ))
                     return false;
                 WriteGuard lk2(mu_);
@@ -2443,8 +2453,7 @@ bool Store::acquire_sync_flush_lane(bool piggyback, uint64_t want_seq) {
     std::unique_lock<std::mutex> lk(flush_lane_mu_);
     for (;;) {
         if (piggyback && want_seq > 0 &&
-            flushed_seq_.load(std::memory_order_acquire) >= want_seq &&
-            !has_pending_quarantine()) {
+            flushed_seq_.load(std::memory_order_acquire) >= want_seq) {
             return false; // Already flushed by another wave (sync or async)
         }
         if (!flush_in_progress_) {
@@ -2466,8 +2475,7 @@ bool Store::acquire_sync_flush_lane(bool piggyback, uint64_t want_seq) {
         }
         flush_lane_cv_.wait(lk, [&] {
             if (piggyback && want_seq > 0 &&
-                flushed_seq_.load(std::memory_order_acquire) >= want_seq &&
-                !has_pending_quarantine()) {
+                flushed_seq_.load(std::memory_order_acquire) >= want_seq) {
                 return true;
             }
             return !flush_in_progress_;
@@ -2492,8 +2500,7 @@ void Store::release_flush_lane(
         std::vector<AsyncFlushWaiter> still_waiting;
         for (auto& w : async_flush_waiters_) {
             bool seq_done =
-                !w.do_fsync || (did_fsync && w.want_seq <= done_seq &&
-                                !has_pending_quarantine());
+                !w.do_fsync || (did_fsync && w.want_seq <= done_seq);
             bool drain_done =
                 !w.drain_sub_au ||
                 sub_au_active_.load(std::memory_order_acquire) == 0;
@@ -2583,14 +2590,16 @@ void Store::collect_staging_data_reqs(
     }
 }
 
-bool Store::submit_pending_io(bool do_fsync, uint64_t want_seq) {
+bool Store::submit_pending_io(
+    bool do_fsync, uint64_t want_seq, bool reclaim_quarantine
+) {
     if (do_fsync && want_seq > 0 &&
         flushed_seq_.load(std::memory_order_acquire) >= want_seq &&
-        !has_pending_quarantine()) {
+        (!reclaim_quarantine || !has_pending_quarantine())) {
         return true;
     }
 
-    if (!acquire_sync_flush_lane(do_fsync, want_seq)) {
+    if (!acquire_sync_flush_lane(do_fsync && !reclaim_quarantine, want_seq)) {
         return true;
     }
 
@@ -2829,8 +2838,7 @@ void Store::flush_async(AsyncIoQueue* q, std::function<void(bool ok)> cb) {
     }
     uint64_t want_seq = staged_seq_.load(std::memory_order_acquire);
     if (sub_au_active_.load(std::memory_order_acquire) == 0 && want_seq > 0 &&
-        flushed_seq_.load(std::memory_order_acquire) >= want_seq &&
-        !has_pending_quarantine()) {
+        flushed_seq_.load(std::memory_order_acquire) >= want_seq) {
         cb(true);
         return;
     }
@@ -2849,8 +2857,7 @@ void Store::submit_async(
         if (do_fsync && drain_sub_au &&
             sub_au_active_.load(std::memory_order_acquire) == 0 &&
             want_seq > 0 &&
-            flushed_seq_.load(std::memory_order_acquire) >= want_seq &&
-            !has_pending_quarantine()) {
+            flushed_seq_.load(std::memory_order_acquire) >= want_seq) {
             already_flushed = true;
         } else if (flush_in_progress_) {
             async_flush_waiters_.push_back(

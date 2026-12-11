@@ -143,7 +143,12 @@ void test_snapshots_birth_death_and_delete() {
     auto live_before = store->stats().live_aus;
     assert(store->delete_snapshot(1, s1));
     assert(store->flush());
+    assert(store->stats().quarantined_aus != 0);
+    uint64_t flushes_before = store->stats().flushes_total;
     assert(store->flush());
+    assert(store->stats().flushes_total == flushes_before);
+    store = Store::open(&dev);
+    assert(store != nullptr);
     auto live_after = store->stats().live_aus;
     assert(live_after == live_before - 1);
 
@@ -166,7 +171,8 @@ void test_snapshots_birth_death_and_delete() {
     auto live_before2 = reopened->stats().live_aus;
     assert(reopened->delete_snapshot(1, s0));
     assert(reopened->flush());
-    assert(reopened->flush());
+    reopened = Store::open(&dev);
+    assert(reopened != nullptr);
     assert(reopened->stats().live_aus == live_before2 - 2);
     assert(reopened->stats().history_entries == 0);
 
@@ -732,7 +738,8 @@ void test_discard_trim_and_snapshot_preservation() {
     auto live_before = rec->stats().live_aus;
     assert(rec->delete_snapshot(1, s0));
     assert(rec->flush());
-    assert(rec->flush());
+    rec = Store::open(&dev);
+    assert(rec != nullptr);
     assert(rec->stats().live_aus == live_before - 80);
     assert(rec->stats().history_entries == 0);
 

@@ -726,7 +726,9 @@ private:
     apply_sub_au_overlay(uint32_t obj_id, uint32_t lba_au, void* buf) const;
     bool flush_sub_au_cache();
     rawstd::Task<bool> flush_sub_au_cache_async(AsyncIoQueue* q);
-    bool submit_pending_io(bool do_fsync, uint64_t want_seq = 0);
+    bool submit_pending_io(
+        bool do_fsync, uint64_t want_seq = 0, bool reclaim_quarantine = false
+    );
     rawstd::Task<bool> flush_wave(
         AsyncIoQueue* q, bool do_fsync, uint64_t& done_seq,
         bool allow_auto_compact
@@ -812,6 +814,7 @@ private:
     uint32_t threaded_word_cursor_ = 0;
     uint32_t free_aus_ = 0;
     std::deque<QuarantinedRun> quarantine_;
+    size_t quarantine_lsn_scan_begin_ = 0;
     uint64_t quarantined_aus_ = 0;
 
     // RAM metadata state
