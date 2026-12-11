@@ -1,8 +1,6 @@
 #ifndef RAWSTOR_OBJECT_HPP
 #define RAWSTOR_OBJECT_HPP
 
-#include "wire_membership.hpp"
-
 #include <rawstor/object.h>
 #include <rawstor/target.h>
 
@@ -227,11 +225,11 @@ private:
     // the base Object's own `_version_id`) -- the same ones Target::open()
     // opened the eagerly opened last chunk with.
     int _flags;
-    // The MDS the object was opened through and the membership it had
-    // published for each chunk, for the Chunks it opens; none for a target
-    // that does not come from an MDS.
+    // The MDS the object was opened through and the membership revision it
+    // had published for each chunk, for the Chunks it opens; none for a
+    // target that does not come from an MDS.
     std::optional<rawstd::URI> _mds;
-    std::vector<mds::WireMembership> _published;
+    std::vector<RawstdUUID> _revisions;
     std::vector<ChunkEntry> _chunks;
 
     // Object is only ever built by Target::open() (a friend), which has
@@ -250,7 +248,7 @@ private:
         uint64_t size, uint64_t chunk_size, int flags,
         std::vector<std::vector<rawstd::URI>> chunk_locations,
         std::unique_ptr<Chunk> last_chunk, std::optional<rawstd::URI> mds,
-        std::vector<mds::WireMembership> published
+        std::vector<RawstdUUID> revisions
     );
 
     // Returns the chunk's already-open (or freshly opened) Chunk. A

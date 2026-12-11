@@ -138,10 +138,10 @@ private:
     // it on demand instead).
     std::vector<rawstd::URI> _uris;
     // The MDS the members above were resolved through and the membership
-    // it had published for each of their chunks, in chunk order: none for
-    // any other target.
+    // revision it had published for each of their chunks, in chunk order:
+    // none for any other target.
     std::optional<rawstd::URI> _mds;
-    std::vector<mds::WireMembership> _published;
+    std::vector<RawstdUUID> _revisions;
     rawstd::Task<std::vector<uint64_t>> _offsets(rawio::Queue& queue) const;
     // Every chunk addressed by its members' own URIs: an mds:// chunk is
     // resolved through the placement layout to its backends' URIs.
@@ -181,11 +181,11 @@ public:
     explicit Target(const std::vector<rawstd::URI>& uris);
 
     // A target of the members an mds:// target was resolved to, which
-    // remembers the MDS and the membership each chunk had published
-    // (open() hands them to every Chunk).
+    // remembers the MDS and the revision each chunk had published (open()
+    // hands them to every Chunk).
     Target(
         const std::vector<rawstd::URI>& uris, std::optional<rawstd::URI> mds,
-        std::vector<mds::WireMembership> published
+        std::vector<RawstdUUID> revisions
     );
 
     // Every URI this target's own string names, in order.

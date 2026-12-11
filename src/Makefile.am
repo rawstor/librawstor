@@ -66,7 +66,6 @@ librawstor_la_SOURCES = 3rdparty/nlohmann/json.hpp \
                         pki.cpp \
                         wire_backend.cpp \
                         wire_backend.hpp \
-                        wire_membership.hpp \
                         wire_backend_op.hpp \
                         ost_backend.cpp \
                         ost_backend.hpp \

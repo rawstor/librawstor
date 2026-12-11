@@ -81,13 +81,13 @@ MultiChunkObject::MultiChunkObject(
     uint64_t size, uint64_t chunk_size, int flags,
     std::vector<std::vector<rawstd::URI>> chunk_locations,
     std::unique_ptr<Chunk> last_chunk, std::optional<rawstd::URI> mds,
-    std::vector<mds::WireMembership> published
+    std::vector<RawstdUUID> revisions
 ) :
     Object(queue, id, version_id, size),
     _chunk_size(chunk_size),
     _flags(flags),
     _mds(std::move(mds)),
-    _published(std::move(published)) {
+    _revisions(std::move(revisions)) {
     _chunks.resize(chunk_locations.size());
     for (size_t i = 0; i < chunk_locations.size(); ++i) {
         _chunks[i].locations = std::move(chunk_locations[i]);
@@ -130,9 +130,8 @@ rawstd::Task<Chunk*> MultiChunkObject::_chunk(uint32_t index) {
         uint64_t offset = static_cast<uint64_t>(index) * _chunk_size;
         entry.chunk = co_await Chunk::create(
             _queue, entry.locations, _id, offset, _flags, _version_id, _mds,
-            static_cast<size_t>(index) < _published.size()
-                ? _published[index]
-                : mds::WireMembership{}
+            static_cast<size_t>(index) < _revisions.size() ? _revisions[index]
+                                                           : RawstdUUID{}
         );
     } catch (const std::system_error& e) {
         entry.open_errno = e.code().value();

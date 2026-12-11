@@ -774,16 +774,16 @@ remove_many(rawio::Queue& queue, const std::vector<rawstd::URI>& targets) {
 
 // One location's worth of Target::_expand() -- same one-off shape as
 // meta_one() above, for Slot::resolve_targets().
-rawstd::Task<rawstor::ResolvedTargets> targets_one(
+rawstd::Task<std::vector<rawstd::URI>> targets_one(
     rawio::Queue& queue, rawstd::URI location, RawstdUUID id,
-    RawstdUUID version_id
+    RawstdUUID version_id, std::vector<RawstdUUID>& revisions
 ) {
     std::unique_ptr<rawstor::Slot> slot =
         co_await rawstor::Slot::create(queue, location);
-    rawstor::ResolvedTargets ret;
+    std::vector<rawstd::URI> ret;
     std::exception_ptr error;
     try {
-        ret = co_await slot->resolve_targets(id, version_id);
+        ret = co_await slot->resolve_targets(id, version_id, revisions);
     } catch (...) {
         error = std::current_exception();
     }
@@ -1352,10 +1352,10 @@ Target::Target(const std::vector<rawstd::URI>& uris) :
 
 Target::Target(
     const std::vector<rawstd::URI>& uris, std::optional<rawstd::URI> mds,
-    std::vector<mds::WireMembership> published
+    std::vector<RawstdUUID> revisions
 ) :
     _mds(std::move(mds)),
-    _published(std::move(published)) {
+    _revisions(std::move(revisions)) {
     validate_not_empty(uris);
 
     // The whole target's own identity (Target's own class doc comment,
@@ -1844,9 +1844,9 @@ rawstd::Task<std::vector<Target>> Target::chunks(rawio::Queue& queue) const {
         for (const auto& group : chunk_uris_by_offset(_uris)) {
             targets.emplace_back(
                 group, _mds,
-                index < _published.size()
-                    ? std::vector<mds::WireMembership>{_published[index]}
-                    : std::vector<mds::WireMembership>{}
+                index < _revisions.size()
+                    ? std::vector<RawstdUUID>{_revisions[index]}
+                    : std::vector<RawstdUUID>{}
             );
             ++index;
         }
@@ -1897,11 +1897,10 @@ Target::_physical_chunks(rawio::Queue& queue) const {
 
 rawstd::Task<Target> Target::_expand(rawio::Queue& queue) const {
     rawstd::URI mds = strip_path(_uris.front());
-    ResolvedTargets resolved =
-        co_await targets_one(queue, mds, object_id(), _version_id);
-    co_return Target(
-        resolved.targets, std::move(mds), std::move(resolved.memberships)
-    );
+    std::vector<RawstdUUID> revisions;
+    std::vector<rawstd::URI> members =
+        co_await targets_one(queue, mds, object_id(), _version_id, revisions);
+    co_return Target(members, std::move(mds), std::move(revisions));
 }
 
 rawstd::Task<std::vector<Target>> Target::slots(rawio::Queue& queue) const {
@@ -2178,8 +2177,8 @@ Target::open(rawio::Queue& queue, int flags) const {
     std::unique_ptr<Chunk> last = co_await Chunk::create(
         queue, chunk_locations.back(), last_id, last_offset, flags,
         last_version_id, _mds,
-        chunks.size() <= _published.size() ? _published[chunks.size() - 1]
-                                           : mds::WireMembership{}
+        chunks.size() <= _revisions.size() ? _revisions[chunks.size() - 1]
+                                           : RawstdUUID{}
     );
 
     uint64_t chunk_size = last->spec().chunk_size;
@@ -2242,7 +2241,7 @@ Target::open(rawio::Queue& queue, int flags) const {
 
     co_return std::unique_ptr<Object>(new MultiChunkObject(
         queue, last_id, last_version_id, size, chunk_size, flags,
-        std::move(chunk_locations), std::move(last), _mds, _published
+        std::move(chunk_locations), std::move(last), _mds, _revisions
     ));
 }
 

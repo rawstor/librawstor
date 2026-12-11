@@ -2005,16 +2005,19 @@ rawstd::Task<std::vector<RawstorObjectMeta>> Slot::meta(
     }
 }
 
-rawstd::Task<ResolvedTargets>
-Slot::resolve_targets(const RawstdUUID& id, const RawstdUUID& version_id) {
+rawstd::Task<std::vector<rawstd::URI>> Slot::resolve_targets(
+    const RawstdUUID& id, const RawstdUUID& version_id,
+    std::vector<RawstdUUID>& revisions
+) {
     const char* func_name = __FUNCTION__;
     rawstd::TraceEvent trace_event =
         RAWSTD_TRACE_EVENT('c', "%s()\n", func_name);
     rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
 
     try {
-        ResolvedTargets result = co_await _with_retry(
-            func_name, trace_event, &Backend::resolve_targets, id, version_id
+        std::vector<rawstd::URI> result = co_await _with_retry(
+            func_name, trace_event, &Backend::resolve_targets, id, version_id,
+            revisions
         );
         _finish(t_call);
         co_return result;
@@ -2024,8 +2027,9 @@ Slot::resolve_targets(const RawstdUUID& id, const RawstdUUID& version_id) {
     }
 }
 
-rawstd::Task<mds::WireChunkMembership> Slot::resolve_membership(
-    const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision
+rawstd::Task<std::vector<RawstorObjectConfig>> Slot::resolve_voters(
+    const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision,
+    const std::vector<rawstd::URI>& members
 ) {
     const char* func_name = __FUNCTION__;
     rawstd::TraceEvent trace_event =
@@ -2033,9 +2037,9 @@ rawstd::Task<mds::WireChunkMembership> Slot::resolve_membership(
     rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
 
     try {
-        mds::WireChunkMembership result = co_await _with_retry(
-            func_name, trace_event, &Backend::resolve_membership, id, offset,
-            revision
+        std::vector<RawstorObjectConfig> result = co_await _with_retry(
+            func_name, trace_event, &Backend::resolve_voters, id, offset,
+            revision, members
         );
         _finish(t_call);
         co_return result;
