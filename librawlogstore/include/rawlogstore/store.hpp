@@ -20,6 +20,31 @@
 
 namespace rawlog {
 
+#ifdef RAWLOG_TESTING
+namespace test_hooks {
+void rmw_lock_contended();
+}
+#endif
+
+class RmwMutex {
+public:
+    void lock() {
+#ifdef RAWLOG_TESTING
+        while (!mutex_.try_lock()) {
+            test_hooks::rmw_lock_contended();
+            std::this_thread::yield();
+        }
+#else
+        mutex_.lock();
+#endif
+    }
+
+    void unlock() { mutex_.unlock(); }
+
+private:
+    std::mutex mutex_;
+};
+
 // Writer-preferring RWLock (prevents reader floods from starving writers on
 // Linux/glibc)
 class WriterPrefRwLock {
@@ -771,7 +796,7 @@ private:
     // xor_apply and serializing sub-AU cache flushes with overlapping full-AU
     // writes.
     static constexpr size_t kNumRmwLocks = 256;
-    std::array<std::mutex, kNumRmwLocks> rmw_locks_;
+    std::array<RmwMutex, kNumRmwLocks> rmw_locks_;
     static size_t rmw_stripe(uint32_t obj_id, uint32_t lba_au) {
         return (static_cast<size_t>(obj_id) * 31 + lba_au) & (kNumRmwLocks - 1);
     }

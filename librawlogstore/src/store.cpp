@@ -1,7 +1,5 @@
 #include <rawlogstore/store.hpp>
 
-#include "test_hooks.hpp"
-
 #include <algorithm>
 #include <bit>
 #include <cassert>
@@ -1105,8 +1103,7 @@ bool Store::flush_sub_au_cache() {
         //    is still in flight;
         // 2) an I/O error on read()/write() never discards an earlier
         //    acknowledged sub-AU write.
-        test_hooks::before_rmw_lock(obj_id, lba_au);
-        std::lock_guard<std::mutex> rlk(rmw_locks_[rmw_stripe(obj_id, lba_au)]);
+        std::lock_guard<RmwMutex> rlk(rmw_locks_[rmw_stripe(obj_id, lba_au)]);
         SubAuEntry snapshot;
         {
             std::lock_guard<std::mutex> lk(sub_au_mu_);
@@ -1176,8 +1173,7 @@ rawstd::Task<bool> Store::flush_sub_au_cache_async(AsyncIoQueue* q) {
         bool flushed_for_retry = false;
 
         for (;;) {
-            test_hooks::before_rmw_lock(obj_id, lba_au);
-            std::unique_lock<std::mutex> rlk(
+            std::unique_lock<RmwMutex> rlk(
                 rmw_locks_[rmw_stripe(obj_id, lba_au)]
             );
             SubAuEntry snapshot;
@@ -1292,8 +1288,7 @@ bool Store::write_bytes(
                 // Serialize each AU with any concurrent sub-AU cache drain
                 for (uint16_t i = 0; i < chunk; ++i) {
                     uint32_t lba = cur_lba + i;
-                    test_hooks::before_rmw_lock(obj_id, lba);
-                    std::lock_guard<std::mutex> rlk(
+                    std::lock_guard<RmwMutex> rlk(
                         rmw_locks_[rmw_stripe(obj_id, lba)]
                     );
                     if (!write(
@@ -1342,8 +1337,7 @@ bool Store::write_bytes(
         );
 
         if (in_au == 0 && take == cfg_.au_size) {
-            test_hooks::before_rmw_lock(obj_id, lba_au);
-            std::lock_guard<std::mutex> rlk(
+            std::lock_guard<RmwMutex> rlk(
                 rmw_locks_[rmw_stripe(obj_id, lba_au)]
             );
             if (!write(obj_id, lba_au, bytes + pos, 1))
@@ -1376,8 +1370,7 @@ bool Store::write_bytes(
                     return false;
             }
 
-            test_hooks::before_rmw_lock(obj_id, lba_au);
-            std::lock_guard<std::mutex> rlk(
+            std::lock_guard<RmwMutex> rlk(
                 rmw_locks_[rmw_stripe(obj_id, lba_au)]
             );
             std::vector<uint8_t> ready_full_au;
@@ -1816,9 +1809,8 @@ bool Store::swap_write(
     }
     std::sort(stripes.begin(), stripes.end());
     stripes.erase(std::unique(stripes.begin(), stripes.end()), stripes.end());
-    std::vector<std::unique_lock<std::mutex>> guards;
+    std::vector<std::unique_lock<RmwMutex>> guards;
     guards.reserve(stripes.size());
-    test_hooks::before_rmw_lock(obj_id, lba_au);
     for (size_t s : stripes)
         guards.emplace_back(rmw_locks_[s]);
 
@@ -1855,9 +1847,8 @@ bool Store::xor_apply(
     }
     std::sort(stripes.begin(), stripes.end());
     stripes.erase(std::unique(stripes.begin(), stripes.end()), stripes.end());
-    std::vector<std::unique_lock<std::mutex>> guards;
+    std::vector<std::unique_lock<RmwMutex>> guards;
     guards.reserve(stripes.size());
-    test_hooks::before_rmw_lock(obj_id, lba_au);
     for (size_t s : stripes)
         guards.emplace_back(rmw_locks_[s]);
 

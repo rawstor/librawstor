@@ -1793,18 +1793,16 @@ void test_sub_au_drain_race_and_error_retry_and_quarantine() {
     // Now drain_thr is mid-RMW on the ONLY cached AU!
     // Launch a full-AU write on LBA 0: it must serialize behind drain_thr,
     // never slip past and get overwritten by drain_thr's stale merged image!
-    std::atomic<bool> full_write_at_rmw_lock{false};
+    std::atomic<bool> full_write_contending{false};
     std::atomic<bool> full_write_done{false};
-    test_hooks::set_before_rmw_lock_hook([&](uint32_t obj_id, uint32_t lba_au) {
-        assert(obj_id == 1);
-        assert(lba_au == 0);
-        full_write_at_rmw_lock.store(true, std::memory_order_release);
+    test_hooks::set_rmw_lock_contended_hook([&] {
+        full_write_contending.store(true, std::memory_order_release);
     });
     std::thread full_thr([&] {
         assert(store->write_bytes(1, 0, newer_full_au.data(), kAuSize));
         full_write_done.store(true, std::memory_order_release);
     });
-    while (!full_write_at_rmw_lock.load(std::memory_order_acquire)) {
+    while (!full_write_contending.load(std::memory_order_acquire)) {
         std::this_thread::yield();
     }
     assert(!full_write_done.load(std::memory_order_acquire));
@@ -1812,7 +1810,7 @@ void test_sub_au_drain_race_and_error_retry_and_quarantine() {
     dev.release_pread.store(true, std::memory_order_release);
     drain_thr.join();
     full_thr.join();
-    test_hooks::set_before_rmw_lock_hook({});
+    test_hooks::set_rmw_lock_contended_hook({});
     assert(store->flush());
 
     std::vector<uint8_t> got_au(kAuSize);
