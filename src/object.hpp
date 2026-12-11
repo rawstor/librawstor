@@ -11,6 +11,7 @@
 #include <rawstd/uuid.h>
 
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include <cstddef>
@@ -224,6 +225,11 @@ private:
     // the base Object's own `_version_id`) -- the same ones Target::open()
     // opened the eagerly opened last chunk with.
     int _flags;
+    // The MDS the object was opened through and the membership revision it
+    // had published for each chunk, for the Chunks it opens; none for a
+    // target that does not come from an MDS.
+    std::optional<rawstd::URI> _mds;
+    std::vector<RawstdUUID> _revisions;
     std::vector<ChunkEntry> _chunks;
 
     // Object is only ever built by Target::open() (a friend), which has
@@ -241,7 +247,8 @@ private:
         rawio::Queue& queue, const RawstdUUID& id, const RawstdUUID& version_id,
         uint64_t size, uint64_t chunk_size, int flags,
         std::vector<std::vector<rawstd::URI>> chunk_locations,
-        std::unique_ptr<Chunk> last_chunk
+        std::unique_ptr<Chunk> last_chunk, std::optional<rawstd::URI> mds,
+        std::vector<RawstdUUID> revisions
     );
 
     // Returns the chunk's already-open (or freshly opened) Chunk. A

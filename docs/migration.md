@@ -19,7 +19,9 @@ document's own numbering (see [Implementation stages](#implementation-stages));
 | A chunk's register starts at its membership record | 1 | ✅ | `Target::create(memberships)`, `Target::initialize()`, `initialize_members()` (`src/target.cpp`); `Backend::create()` and `Backend::resize()` (`src/mds_backend.cpp`): epoch 1, the record's revision, the voter set and each slot's own `member` bit; a replacement for a missing copy is no voter until the membership says so |
 | Reconstruct completes or aborts an interrupted change through the register | 1 | ❌ | [Recovery](#reconstructing-after-loss-of-the-mds-database) |
 | Quorum over voters; joint decision for a change of voters | 1 | 🟡 | A `Chunk` counts the write quorum, the open, the register's prepare and accept over the voters its members' records name: a majority of `source`, and of `target` as well in a joint change; a non-voter never counts (`Voters`, `src/chunk.cpp`, `Proposer::set_quorum()`, `librawstd/include/rawstd/caspaxos.hpp`; `MirrorQuorumTest`). Not yet: a leaving member's replies in the old quorum, and the commit rule of [Completing a commit](#completing-a-commit) |
-| A running writer follows a member change (`-ESTALE`, refresh `RESOLVE_OBJECT`) | 1 | ❌ | [Following a change](#how-a-writer-follows-a-change) |
+| A running writer notices a new membership revision, resolves it by `RESOLVE_MEMBERSHIP` and pauses acknowledgements when its members are not the ones the revision names | 1 | ✅ | [Following a change](#how-a-writer-follows-a-change) |
+| A running writer takes the members of a changed membership over (a new member list under live I/O) | 1 | ❌ | [Following a change](#how-a-writer-follows-a-change): the members of a chunk are fixed positions of its mirror state, shared by every Chunk of the process, so a changed list needs a new mirror state and a switch of all of them |
+| A running writer reaches the MDS after the MDS moved | 1 | ❌ | [Following a change](#how-a-writer-follows-a-change): a writer keeps the address it was opened with and has no other |
 | Placement of added slots next to kept ones | 2 | ❌ | [MDS side](#mds-side) |
 | MDS operation and plan records, ownership leases, `OBJ_OPERATION_*`, `OBJ_RECONFIGURE_*` | 2 | ❌ | [MDS side](#mds-side) |
 | Executor and CLI: `rawstor object migrate`, `rawstor object mirrors` | 3 | ❌ | [Executor](#executor) |
@@ -343,7 +345,7 @@ sequenceDiagram
 The published layout switches once, at finalize. Until then it lists `S`, afterwards
 `S'`; since the commit was accepted by majorities of both, an open that reads
 the members the layout lists reaches a member holding the newest value either way.
-`RESOLVE_OBJECT` returns [one list of slot addresses](#resolving-slots-during-a-change)
+`RESOLVE_MEMBERSHIP` returns [one list of slot addresses](#resolving-slots-during-a-change)
 for the requested membership revision, including its voter sets and transition
 layout when needed.
 
@@ -450,7 +452,7 @@ An attached writer such as `rawstor-vhost` keeps the MDS target and caches
 immutable membership records by object, chunk and revision. On `-ESTALE`
 it reads the register. A health-only epoch change preserves revision, so the
 writer can reconstruct local roles against its cached targets without
-MDS. A new revision requires `RESOLVE_OBJECT` for that exact membership, even if
+MDS. A new revision requires `RESOLVE_MEMBERSHIP` for that exact membership, even if
 slot addresses have not changed. The reply supplies the ordered
 targets, allocation kinds, current and previous voters and phase. Client
 sessions can be reused by target across index changes.
@@ -461,6 +463,12 @@ that revision and follows the register protocol for its voter sets. A partially 
 joint commit follows the [completion rules](#completing-a-commit) before it
 can serve writes. New syncing members receive duplicated writes; departed
 sessions close as directed by the adopted membership.
+
+A writer asks the MDS at the address its target was opened with: it keeps
+that address and no other. If the MDS has moved (a new address, or another
+server in its place), the question gets no answer and the writer is paused
+as below until it is reopened; finding the MDS again is a separate item of
+the plan.
 
 A writer pauses acknowledgements when an observed revision is unknown and
 MDS cannot resolve it. It must not infer the new layout from local roles,
@@ -970,7 +978,7 @@ know what they break, and test stands know what to rebuild.
 | Wire: `ALLOCATE` | Carries the `plan_id` for the local allocation | Old clients creating copies on new servers | Changed in place |
 | Wire: `RELEASE` | Carries a `plan_id` bound, nil meaning none | Existing callers send nil | Existing behavior for unbounded removal |
 | Wire: epoch 0 | Already refused by a member with a recorded epoch | Clients omitting epoch | Reconfiguration refuses slots without a register |
-| Wire: `RESOLVE_OBJECT` | Published membership bootstrap and exact lookup by object, chunk and revision; returns targets, voter sets and phase | Clients/MDS using different reply layouts | Land with durable membership records in stage 1 |
+| Wire: `RESOLVE_OBJECT`, `RESOLVE_MEMBERSHIP` | The published membership for bootstrap, and an exact lookup by object, chunk and revision; each returns targets, voter sets and phase | Clients/MDS using different reply layouts | Land with durable membership records in stage 1 |
 | Wire: new opcodes | `OBJ_OPERATION_*`, `OBJ_RECONFIGURE_*` | Old servers answer `-ENOSYS` | Stage 2 orchestration |
 | Record on members | Revision reference, plan guards and the summary; retain local role, allocation kind, common register fields and ballots. The same `META_FORMAT_VERSION` 1 in the `file://` meta file, the LVM tag and the ZFS property alike, with the fields added | A record written before the change is unreadable, and an old binary cannot read a new one | None: there are no live installations, and test stands recreate their objects |
 | Record size | Fixed: a revision, a phase, a plan id, two set names of a revision each, four sizes and two bits; validate `META_MAX_SIZE` on every backend | No 16-slot mask or 15-member at-rest limit | Check transition sizes against client/MDS protocol limits |
@@ -1066,7 +1074,7 @@ Each stage is tested at the layer it adds, through existing interfaces:
 0. **Preparation.** Test and document `weight 0`; the MDS query of slots and
    version members by location.
 1. **MDS membership and the slot summary.** Implement immutable MDS
-   membership records and exact `RESOLVE_OBJECT` by revision. Add the revision, plan
+   membership records and exact `RESOLVE_MEMBERSHIP` by revision. Add the revision, plan
    guards, the phase and the `source`/`target` summary to
    local slot records, without
    peer rosters. Update client configuration, voter-based and joint quorums,

@@ -298,6 +298,11 @@ public:
     rawstd::Task<std::vector<rawstd::URI>>
     resolve_targets(const RawstdUUID& id, const RawstdUUID& version_id = {});
 
+    rawstd::Task<std::vector<RawstorObjectConfig>> resolve_voters(
+        const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision,
+        const std::vector<rawstd::URI>& members
+    );
+
     rawstd::Task<bool> sync_prepare(
         const RawstdUUID& id, uint64_t offset,
         const RawstorObjectBallot& ballot, RawstorObjectMeta& meta

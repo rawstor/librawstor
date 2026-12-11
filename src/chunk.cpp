@@ -633,6 +633,7 @@ private:
     bool _valid = false;
     std::atomic<bool> _dirty{false};
     std::atomic<bool> _frozen{false};
+    std::atomic<bool> _unresolved{false};
     std::vector<std::unique_ptr<rawstd::Fsm<MemberState>>> _states;
     uint64_t _size = 0;
     MirrorConfig _configuration{};
@@ -725,7 +726,9 @@ public:
     template <class Own>
     void refresh_voters(size_t members, Own own) {
         std::lock_guard<std::mutex> guard(_mutex);
-        set_voters(voters_of(members, _configuration.config, own));
+        set_voters(voters_of(members, _configuration.config, [&](size_t i) {
+            return own(i, _configuration.config);
+        }));
     }
     rawstd::caspaxos::Proposer<MirrorConfig>& proposer() noexcept {
         return _proposer;
@@ -798,7 +801,22 @@ public:
         return _dirty.load(std::memory_order_acquire);
     }
     bool frozen() const noexcept {
-        return _frozen.load(std::memory_order_acquire);
+        return _frozen.load(std::memory_order_acquire) ||
+               _unresolved.load(std::memory_order_acquire);
+    }
+    // Set while the membership the register holds is not one this
+    // writer can follow; the quorum's own recovery does not end it.
+    void set_unresolved(bool unresolved) noexcept {
+        _unresolved.store(unresolved, std::memory_order_release);
+    }
+    bool unresolved() const noexcept {
+        return _unresolved.load(std::memory_order_acquire);
+    }
+    RawstdUUID revision() {
+        std::lock_guard<std::mutex> lock(_mutex);
+        RawstdUUID ret;
+        memcpy(&ret, _configuration.config.revision, sizeof(ret));
+        return ret;
     }
     MemberState state(size_t member) const noexcept {
         return _states[member]->state();
@@ -1122,7 +1140,7 @@ public:
             begin_exclusion_locked(member);
         } else {
             _states[member]->set(MemberState::IN_SYNC);
-            if (frozen() && !_below_quorum()) {
+            if (_frozen.load(std::memory_order_acquire) && !_below_quorum()) {
                 rawstd_info(
                     "Mirror write quorum restored: unfreezing writes\n"
                 );
@@ -1216,7 +1234,9 @@ void Chunk::_unlock() noexcept {
 Chunk::Chunk(
     Private, rawio::Queue& queue, const RawstdUUID& id, uint64_t offset,
     bool readonly, bool force, RawstorObjectSpec spec, const RawstdUUID& owner,
-    std::vector<Member> members, std::shared_ptr<MirrorControl> control
+    std::vector<Member> members, std::shared_ptr<MirrorControl> control,
+    std::optional<rawstd::URI> mds,
+    std::vector<RawstorObjectConfig> record_configs
 ) :
     _queue(queue),
     _id(id),
@@ -1224,6 +1244,8 @@ Chunk::Chunk(
     _spec(spec),
     _owner(owner),
     _members(std::move(members)),
+    _mds(std::move(mds)),
+    _record_configs(std::move(record_configs)),
     _readonly(readonly),
     _skip_quorum(readonly && force),
     _control(std::move(control)),
@@ -1535,7 +1557,8 @@ namespace rawstor {
 rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     rawio::Queue& queue, const std::vector<rawstd::URI>& locations,
     const RawstdUUID& id, uint64_t offset, int flags,
-    const RawstdUUID& version_id
+    const RawstdUUID& version_id, std::optional<rawstd::URI> mds,
+    const RawstdUUID& published
 ) {
     if ((flags & ~(RAWSTOR_READONLY | RAWSTOR_FORCE)) != 0 ||
         (!rawstd_uuid_is_nil(&version_id) && (flags & RAWSTOR_READONLY) == 0)) {
@@ -1810,6 +1833,27 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     RawstdUUID owner;
     memcpy(owner.bytes, agreed->account_id, sizeof(owner.bytes));
 
+    // A published revision names a settled membership over exactly these
+    // members, every one of them a voter: the voters of a register that holds
+    // none come from it.
+    std::vector<RawstorObjectConfig> record;
+    if (mds && !rawstd_uuid_is_nil(&published)) {
+        RawstorObjectConfig config{};
+        memcpy(config.revision, &published, sizeof(config.revision));
+        config.phase = RAWSTOR_OBJECT_PHASE_SETTLED;
+        memcpy(
+            config.source.revision, &published, sizeof(config.source.revision)
+        );
+        config.source.data = static_cast<uint8_t>(data_members);
+        config.source.witnesses =
+            static_cast<uint8_t>(locations.size() - data_members);
+        config.source.member = 1;
+        if (rawstor_object_membership_valid(&config) &&
+            membership_supported(config, locations.size())) {
+            record.assign(locations.size(), config);
+        }
+    }
+
     // Everything Chunk needs to exist is gathered -- deciding whether
     // it's actually trustworthy enough to open from (the single-member
     // shortcut, or _reconcile_sync_set()'s own quorum/split-brain/no-
@@ -1817,7 +1861,7 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     std::unique_ptr<Chunk> chunk = std::make_unique<Chunk>(
         Private(), queue, id, offset, (flags & RAWSTOR_READONLY) != 0,
         (flags & RAWSTOR_FORCE) != 0, std::move(spec), owner,
-        std::move(members), control
+        std::move(members), control, std::move(mds), std::move(record)
     );
     open_guard.opened = true;
 
@@ -2122,17 +2166,20 @@ rawstd::Task<void> Chunk::_decide(
             [&](const MirrorConfig& current) -> std::optional<MirrorConfig> {
                 // So is a membership this writer does not know: it changes
                 // only by a reconfiguration, never by a health decision.
+                const bool first =
+                    rawstor_object_uuid_nil(current.config.revision) &&
+                    !rawstor_object_uuid_nil(value.config.revision);
                 if ((current.config.epoch > c.epoch() &&
                      transport.observed_epoch > c.epoch()) ||
-                    !rawstor_object_same_membership(
-                        &current.config, &value.config, 0
-                    )) {
+                    (!first && !rawstor_object_same_membership(
+                                   &current.config, &value.config, 0
+                               ))) {
                     foreign = current;
                     return std::nullopt;
                 }
                 auto proposed = value;
                 if (proposed.config.epoch <= current.config.epoch &&
-                    proposed.roles != current.roles) {
+                    (proposed.roles != current.roles || first)) {
                     if (current.config.epoch == UINT64_MAX) {
                         RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
                     }
@@ -2153,6 +2200,7 @@ rawstd::Task<void> Chunk::_decide(
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
     if (foreign) {
+        co_await _follow(*foreign);
         {
             std::lock_guard<std::mutex> guard(c.mutex());
             _adopt_locked(*foreign);
@@ -2183,7 +2231,7 @@ void Chunk::_adopt_locked(const MirrorConfig& v) {
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
     c.set_voters(voters_of(_members.size(), v.config, [&](size_t i) {
-        return _members[i].reachable ? &_members[i].meta.config : nullptr;
+        return _voter_config(i, v.config);
     }));
     std::vector<bool> usable(_members.size());
     for (size_t i = 0; i < _members.size(); ++i) {
@@ -2228,10 +2276,96 @@ rawstd::Task<void> Chunk::_adopt() {
         c.freeze_locked();
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
+    if (decided.config.epoch > c.epoch_locked()) {
+        co_await _follow(decided);
+    }
     std::lock_guard<std::mutex> guard(c.mutex());
     if (decided.config.epoch > c.epoch_locked()) {
         _adopt_locked(decided);
     }
+}
+
+/*
+ * Checks that this writer's members are the ones the membership `v` names,
+ * before the writer takes `v` over: a membership with the same members
+ * (only the voters and the phase differ) is followed by the voters the
+ * members' own records give; one the MDS cannot show, or one that names
+ * other members, is not -- the writer would acknowledge writes to a set
+ * that is not the chunk's. It stops acknowledging, as for a lost quorum
+ * (EIO), until a later read of the register shows a membership it can
+ * follow.
+ */
+rawstd::Task<void> Chunk::_follow(const MirrorConfig& v) {
+    MirrorControl& c = *_control;
+    RawstdUUID revision;
+    memcpy(&revision, v.config.revision, sizeof(revision));
+    if (rawstd_uuid_is_nil(&revision)) {
+        co_return;
+    }
+    const RawstdUUID known = c.revision();
+    if (rawstd_uuid_cmp(&revision, &known) == 0) {
+        co_return;
+    }
+
+    bool same = false;
+    if (_mds) {
+        try {
+            std::vector<rawstd::URI> members;
+            for (const Member& member : _members) {
+                members.push_back(member.location);
+            }
+            std::vector<RawstorObjectConfig> record = co_await _resolve_voters(
+                _queue, *_mds, _id, _offset, revision, members
+            );
+            same =
+                !record.empty() &&
+                memcmp(record.front().revision, &revision, sizeof(revision)) ==
+                    0;
+        } catch (const std::system_error& e) {
+            rawstd_warning(
+                "Cannot resolve the chunk's membership: %s\n", e.what()
+            );
+        }
+    }
+    if (!same) {
+        rawstd_error(
+            "The chunk's membership changed and cannot be followed: "
+            "writes are not acknowledged\n"
+        );
+        c.set_unresolved(true);
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
+    c.set_unresolved(false);
+}
+
+rawstd::Task<std::vector<RawstorObjectConfig>> Chunk::_resolve_voters(
+    rawio::Queue& queue, const rawstd::URI& mds, const RawstdUUID& id,
+    uint64_t offset, const RawstdUUID& revision,
+    const std::vector<rawstd::URI>& members
+) {
+    std::unique_ptr<Slot> slot = co_await Slot::create(queue, mds);
+    std::vector<RawstorObjectConfig> ret;
+    std::exception_ptr error;
+    try {
+        ret = co_await slot->resolve_voters(id, offset, revision, members);
+    } catch (...) {
+        error = std::current_exception();
+    }
+    co_await slot->close();
+    if (error) {
+        std::rethrow_exception(error);
+    }
+    co_return ret;
+}
+
+const RawstorObjectConfig*
+Chunk::_voter_config(size_t index, const RawstorObjectConfig& config) const {
+    if (index < _record_configs.size() &&
+        !rawstor_object_uuid_nil(config.revision) &&
+        same_set(_record_configs[index].source, config.source)) {
+        return &_record_configs[index];
+    }
+    return _members[index].reachable ? &_members[index].meta.config : nullptr;
 }
 
 bool Chunk::_below_write_quorum(const std::vector<bool>& votes) const {
@@ -2278,9 +2412,11 @@ void Chunk::_own_membership(RawstorObjectConfig& request, size_t index) const {
 // chunk is at: a member back from an outage, or one a decision has just
 // written, may name itself a voter where it did not.
 void Chunk::_refresh_voters() {
-    _control->refresh_voters(_members.size(), [&](size_t i) {
-        return _members[i].reachable ? &_members[i].meta.config : nullptr;
-    });
+    _control->refresh_voters(
+        _members.size(), [&](size_t i, const RawstorObjectConfig& config) {
+            return _voter_config(i, config);
+        }
+    );
 }
 
 /*
@@ -2485,11 +2621,7 @@ void Chunk::_reconcile_sync_set() {
     _control->set_voters(
         current ? voters_of(
                       _members.size(), *current,
-                      [&](size_t i) {
-                          return _members[i].reachable
-                                     ? &_members[i].meta.config
-                                     : nullptr;
-                      }
+                      [&](size_t i) { return _voter_config(i, *current); }
                   )
                 : Voters(_members.size())
     );
@@ -2624,6 +2756,19 @@ void Chunk::_reconcile_sync_set() {
     if (current) {
         copy_membership(configuration.config, *current);
     }
+    if (!_record_configs.empty() &&
+        rawstor_object_uuid_nil(configuration.config.revision)) {
+        // No membership is recorded in the register yet: the first value
+        // decided carries the one the MDS published.
+        const RawstorObjectConfig& record = _record_configs.front();
+        memcpy(
+            configuration.config.revision, record.revision,
+            sizeof(record.revision)
+        );
+        configuration.config.phase = record.phase;
+        configuration.config.source = record.source;
+        configuration.config.source.member = 0;
+    }
     configuration.roles.resize(_members.size());
     for (size_t i = 0; i < state.size(); ++i) {
         configuration.roles[i] =
@@ -2634,6 +2779,13 @@ void Chunk::_reconcile_sync_set() {
                 : RAWSTOR_OBJECT_MEMBER_EXCLUDED;
     }
     c.initialize_locked(state, size, configuration, unrecorded_stale);
+    if (!_record_configs.empty()) {
+        c.set_voters(
+            voters_of(_members.size(), configuration.config, [&](size_t i) {
+                return _voter_config(i, configuration.config);
+            })
+        );
+    }
     for (const Member& member : _members) {
         c.proposer().observe(
             {member.meta.promised.counter, member.meta.promised.proposer}
@@ -2654,6 +2806,17 @@ rawstd::Task<void> Chunk::_with_dirty() {
     // must not each start a barrier.
     while (_meta_gate.running()) {
         co_await _meta_gate.settle();
+    }
+
+    if (_control->unresolved()) {
+        // Reads the register again before the pause rejects the write: a
+        // membership that can be followed now ends it.
+        co_await _lock();
+        try {
+            co_await _adopt();
+        } catch (const std::system_error&) {
+        }
+        _unlock();
     }
 
     if (_control->frozen()) {

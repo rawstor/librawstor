@@ -495,6 +495,13 @@ URI URI::parent() const {
     return URI(oss.str());
 }
 
+URI URI::without_query() const {
+    return URI(
+        _source.substr(0, path_end(_source)) +
+        (_fragment.empty() ? "" : '#' + _fragment)
+    );
+}
+
 URI URI::with_param(const std::string& name, const std::string& value) const {
     // The pairs of other names stay as they were written.
     std::string query;
