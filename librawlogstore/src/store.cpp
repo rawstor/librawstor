@@ -3393,10 +3393,14 @@ bool Store::replay_meta_log(const Superblock& sb) {
             if (!decode_meta_batch(
                     seg_buf.bytes(), seg_bytes_, pos, expected_lsn, batch
                 )) {
+                // Replay uses point-in-time WAL semantics: an invalid batch
+                // ends the journal, and recovery accepts the valid prefix
+                // without scanning for a later suffix, even if that suffix
+                // was acknowledged before durable metadata was corrupted.
                 if (cur_seg == sb.meta_tail_seg && pos == 0 &&
                     sb.meta_tail_lsn > 1) {
-                    return false; // Tail segment's first batch was fsynced
-                                  // before SB update -> corrupt!
+                    return false; // A compacted tail's first batch had to be
+                                  // durable before the superblock selected it.
                 }
                 break;
             }
