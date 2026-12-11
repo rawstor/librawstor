@@ -424,6 +424,24 @@ TEST(URITest, with_param_keeps_the_fragment) {
     );
 }
 
+TEST(URITest, a_child_with_a_fragment_keeps_the_query_of_its_parent) {
+    rawstd::URI parent("ost://host:7777/foo?a=b#old");
+
+    EXPECT_EQ(
+        rawstd::URI(parent, "bar#new").str(), "ost://host:7777/foo/bar?a=b#new"
+    );
+    EXPECT_EQ(
+        rawstd::URI(parent, "bar?c=d").str(), "ost://host:7777/foo/bar?c=d#old"
+    );
+    EXPECT_EQ(
+        rawstd::URI(parent, "bar?c=d#new").str(),
+        "ost://host:7777/foo/bar?c=d#new"
+    );
+    EXPECT_EQ(
+        rawstd::URI(parent, "bar").str(), "ost://host:7777/foo/bar?a=b#old"
+    );
+}
+
 TEST(URITest, canonical_and_child_keep_the_fragment) {
     EXPECT_EQ(
         rawstd::URI("file:///tmp/dir/#frag").canonical(), "file:///tmp/dir#frag"

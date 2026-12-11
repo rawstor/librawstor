@@ -27,15 +27,33 @@ size_t path_end(const std::string& uri) {
     return end == uri.npos ? uri.size() : end;
 }
 
+// `child` joined to the path of `parent`. What `parent` has after its path
+// stays: its query, unless the child has one, and its fragment, unless the
+// child has one.
 std::string join(const std::string& parent, const std::string& child) {
     const size_t end = path_end(parent);
     const std::string base = parent.substr(0, end);
-    std::string ret =
-        base.empty() || base.back() == '/' ? base + child : base + '/' + child;
-    if (child.find_first_of("?#") == child.npos) {
-        ret += parent.substr(end);
+    const std::string tail = parent.substr(end);
+    const size_t tail_hash = tail.find('#');
+    const std::string parent_query = tail.substr(0, tail_hash);
+    const std::string parent_fragment =
+        tail_hash == tail.npos ? "" : tail.substr(tail_hash);
+
+    const size_t cut = child.find_first_of("?#");
+    const std::string child_path = child.substr(0, cut);
+    const std::string child_tail = cut == child.npos ? "" : child.substr(cut);
+
+    std::string ret = base.empty() || base.back() == '/'
+                          ? base + child_path
+                          : base + '/' + child_path;
+    if (child_tail.empty()) {
+        return ret + parent_query + parent_fragment;
     }
-    return ret;
+    if (child_tail.front() == '#') {
+        return ret + parent_query + child_tail;
+    }
+    return ret + child_tail +
+           (child_tail.find('#') == child_tail.npos ? parent_fragment : "");
 }
 
 // `uri` with the password of its user information left out, which `username`
