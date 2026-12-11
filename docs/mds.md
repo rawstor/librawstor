@@ -618,6 +618,14 @@ flowchart TB
   explicitly degraded and is reported — an operator may relax the policy, the
   system never does it silently. (Design-by-construction: "protected by
   policy" is an invariant, not a best effort.)
+- **Slots added to a chunk** (a change of its members, see
+  [migration](migration.md#mds-side)) are placed by the same function, given
+  the members the chunk keeps and the slot each fills: the same HRW over the
+  backends in failure domains none of them is in, with the key shape of
+  `stripe_width` above. A new chunk is the case with none kept; a member that
+  leaves is not kept, and its slot is placed again. A weight-0 location is
+  never chosen, and the witness follows the parity of the width the chunk ends
+  up with. With no free domain left the chunk's change fails and is reported.
 
 ## Redundancy
 

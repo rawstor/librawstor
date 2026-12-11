@@ -22,7 +22,7 @@ document's own numbering (see [Implementation stages](#implementation-stages));
 | A running writer notices a new membership revision, resolves it by `RESOLVE_MEMBERSHIP` and pauses acknowledgements when its members are not the ones the revision names | 1 | ✅ | [Following a change](#how-a-writer-follows-a-change) |
 | A running writer takes the members of a changed membership over (a new member list under live I/O) | 1 | ❌ | [Following a change](#how-a-writer-follows-a-change): the members of a chunk are fixed positions of its mirror state, shared by every Chunk of the process, so a changed list needs a new mirror state and a switch of all of them |
 | A running writer reaches the MDS after the MDS moved | 1 | ❌ | [Following a change](#how-a-writer-follows-a-change): a writer keeps the address it was opened with and has no other |
-| Placement of added slots next to kept ones | 2 | ❌ | [MDS side](#mds-side) |
+| Placement of added slots in failure domains the kept members are not in | 2 | ✅ | `place_chunk()` with the members it keeps (`mds/src/placement.cpp`); `PlacementTest`; [MDS side](#mds-side) |
 | MDS operation and plan records, ownership leases, `OBJ_OPERATION_*`, `OBJ_RECONFIGURE_*` | 2 | ❌ | [MDS side](#mds-side) |
 | Executor and CLI: `rawstor object migrate`, `rawstor object mirrors` | 3 | ❌ | [Executor](#executor) |
 | `rawstor location drain`, drain status in `rawstor location info`; replacing a dead location's slots | 4 | ❌ | [Draining a location](#draining-a-location) |
@@ -645,9 +645,13 @@ these primitives into the following operation protocol and production plans:
   add, joint, settled and abort bindings before any corresponding register
   accept. These records and the membership-aware `RESOLVE_OBJECT` are stage-1
   prerequisites; stage 2 adds production placement and operation ownership;
-- a placement function for added slots next to `place_chunk()` in
-  `mds/src/placement.cpp`: the same hierarchical HRW, with the kept members'
-  domains excluded, keyed per object for K < all;
+- placement of the slots a change adds is `place_chunk()` given the members the
+  chunk keeps, by the slot each fills: the same hierarchical HRW over the
+  backends in failure domains none of them is in, with the same key shapes (so
+  a K = 1 disk is placed once for the object, not chunk by chunk). Placing a
+  new object is the case with none kept; the witness follows the parity of the
+  width the chunk ends up with. It hard-fails when there is no free domain for
+  what it places;
 - `LIST` limited to one location: the objects that have a slot or a version
   member on a location of the topology, one row per object, paged by id (the location
   URI in the body of the request, `-ENOENT` for a location the topology does not have). It is what a drain

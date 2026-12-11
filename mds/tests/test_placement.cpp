@@ -447,3 +447,192 @@ TEST(PlacementTest, data_only_backends_cannot_supply_a_witness) {
         );
     }
 }
+
+namespace {
+
+using rawstor::mdsserver::place_chunk;
+
+// `count` OSTs on hosts of their own, ids 1..count.
+std::vector<RawstdUUID> add_hosts(Topology& topology, unsigned count) {
+    std::vector<RawstdUUID> ids;
+    for (unsigned i = 1; i <= count; ++i) {
+        char uuid[40];
+        snprintf(uuid, sizeof(uuid), "00000000-0000-7000-8000-%012u", i);
+        topology.add(make_ost(uuid, 100, std::to_string(i).c_str()));
+        RawstdUUID id{};
+        if (rawstd_uuid_from_string(&id, uuid) < 0) {
+            RAWSTD_THROW_ERRNO();
+        }
+        ids.push_back(id);
+    }
+    return ids;
+}
+
+std::string str(const RawstdUUID& id) {
+    RawstdUUIDString s;
+    rawstd_uuid_to_string(&id, &s);
+    return s;
+}
+
+} // namespace
+
+// The slots a chunk keeps are not placed again, the others take the indices
+// they leave, and no member of the chunk, kept or placed, shares a domain.
+TEST(PlacementTest, slots_the_chunk_keeps_are_not_placed_again) {
+    Topology topology;
+    const auto ids = add_hosts(topology, 6);
+    for (uint64_t stripe : {uint64_t(0), uint64_t(1), uint64_t(3)}) {
+        for (unsigned width : {2u, 3u, 4u}) {
+            SCOPED_TRACE(width);
+            PlacementPolicy policy{width, Level::Server, stripe, 5};
+            auto id = make_id();
+            for (uint64_t index = 0; index < 6; ++index) {
+                const auto whole = place_chunk(topology, id, index, policy);
+                // Keep every slot but the first data one: it is placed
+                // again, away from the others.
+                std::vector<PlacementSlot> kept(whole.begin() + 1, whole.end());
+                const auto placed =
+                    place_chunk(topology, id, index, policy, kept);
+                ASSERT_EQ(placed.size(), 1u);
+                EXPECT_EQ(placed[0].slot_index, 0u);
+                std::set<std::string> members;
+                for (const PlacementSlot& slot : kept) {
+                    EXPECT_TRUE(members.insert(str(slot.ost_id)).second);
+                }
+                EXPECT_TRUE(members.insert(str(placed[0].ost_id)).second);
+                // Deterministic.
+                const auto again =
+                    place_chunk(topology, id, index, policy, kept);
+                ASSERT_EQ(again.size(), 1u);
+                EXPECT_EQ(
+                    rawstd_uuid_cmp(&placed[0].ost_id, &again[0].ost_id), 0
+                );
+            }
+        }
+    }
+}
+
+// Placing what a chunk already holds is nothing to place, and a chunk with no
+// kept member is the whole chunk.
+TEST(PlacementTest, a_chunk_that_keeps_everything_places_nothing) {
+    Topology topology;
+    add_hosts(topology, 5);
+    for (unsigned width : {1u, 2u, 3u}) {
+        PlacementPolicy policy{width, Level::Server, 0, 1};
+        auto id = make_id();
+        const auto whole = place_chunk(topology, id, 0, policy);
+        ASSERT_EQ(whole.size(), width + (width % 2 == 0));
+        EXPECT_TRUE(place_chunk(topology, id, 0, policy, whole).empty());
+    }
+}
+
+// Growing 2 -> 3 mirrors: the witness is no longer wanted, so the kept
+// members are the two data copies and a third data copy is placed.
+TEST(PlacementTest, growing_to_an_odd_width_places_only_a_data_slot) {
+    Topology topology;
+    const auto ids = add_hosts(topology, 4);
+    PlacementPolicy policy{3, Level::Server, STRIPE_ALL, 0};
+    const auto placed =
+        place_chunk(topology, make_id(), 0, policy, {{0, ids[0]}, {1, ids[1]}});
+    ASSERT_EQ(placed.size(), 1u);
+    EXPECT_EQ(placed[0].slot_index, 2u);
+    EXPECT_NE(rawstd_uuid_cmp(&placed[0].ost_id, &ids[0]), 0);
+    EXPECT_NE(rawstd_uuid_cmp(&placed[0].ost_id, &ids[1]), 0);
+}
+
+// 3 -> 2 mirrors: the third copy leaves and a witness is placed in a domain of
+// its own, from the witness-capable backends.
+TEST(PlacementTest, shrinking_to_an_even_width_places_a_witness) {
+    using rawstor::mdsserver::Role;
+    Topology topology;
+    for (unsigned i = 1; i <= 3; ++i) {
+        char uuid[40];
+        snprintf(uuid, sizeof(uuid), "00000000-0000-7000-8000-%012u", i);
+        auto backend = make_ost(uuid, 100, std::to_string(i).c_str());
+        backend.roles = {Role::Data};
+        topology.add(backend);
+    }
+    const std::vector<RawstdUUID> ids = [&] {
+        std::vector<RawstdUUID> ret;
+        for (const auto& backend : topology.osts()) {
+            ret.push_back(backend.id);
+        }
+        return ret;
+    }();
+    auto witness = make_ost("00000000-0000-7000-8000-000000000009", 100, "w");
+    witness.roles = {Role::Witness};
+    topology.add(witness);
+    for (uint64_t stripe : {uint64_t(0), uint64_t(1), uint64_t(3)}) {
+        PlacementPolicy policy{2, Level::Server, stripe, 0};
+        const auto placed = place_chunk(
+            topology, make_id(), 0, policy, {{0, ids[0]}, {1, ids[1]}}
+        );
+        ASSERT_EQ(placed.size(), 1u);
+        EXPECT_EQ(placed[0].slot_index, 2u);
+        EXPECT_EQ(rawstd_uuid_cmp(&placed[0].ost_id, &witness.id), 0);
+    }
+}
+
+// K=1 keys by the object alone: every chunk gets the same placed OSTs.
+TEST(PlacementTest, placed_slots_of_an_object_local_stripe_repeat) {
+    Topology topology;
+    const auto ids = add_hosts(topology, 5);
+    PlacementPolicy policy{2, Level::Server, 1, 0};
+    auto id = make_id();
+    const auto first =
+        place_chunk(topology, id, 0, policy, {{0, ids[0]}, {2, ids[1]}});
+    ASSERT_EQ(first.size(), 1u);
+    EXPECT_EQ(first[0].slot_index, 1u);
+    for (uint64_t index = 1; index < 6; ++index) {
+        const auto slots = place_chunk(
+            topology, id, index, policy, {{0, ids[0]}, {2, ids[1]}}
+        );
+        ASSERT_EQ(slots.size(), 1u);
+        EXPECT_EQ(rawstd_uuid_cmp(&slots[0].ost_id, &first[0].ost_id), 0);
+    }
+}
+
+TEST(PlacementTest, kept_members_that_do_not_fit_the_chunk_are_refused) {
+    Topology topology;
+    const auto ids = add_hosts(topology, 3);
+    PlacementPolicy odd{3, Level::Server, 1, 0};
+    PlacementPolicy even{2, Level::Server, 1, 0};
+    // A witness in a chunk of odd width.
+    EXPECT_THROW(
+        place_chunk(topology, make_id(), 0, odd, {{3, ids[0]}}),
+        std::system_error
+    );
+    // A slot past the chunk.
+    EXPECT_THROW(
+        place_chunk(topology, make_id(), 0, even, {{4, ids[0]}}),
+        std::system_error
+    );
+    // One slot twice, or one domain twice.
+    EXPECT_THROW(
+        place_chunk(topology, make_id(), 0, even, {{0, ids[0]}, {0, ids[1]}}),
+        std::system_error
+    );
+    EXPECT_THROW(
+        place_chunk(topology, make_id(), 0, even, {{0, ids[0]}, {1, ids[0]}}),
+        std::system_error
+    );
+    // A kept member the topology does not have.
+    RawstdUUID unknown{};
+    ASSERT_EQ(
+        rawstd_uuid_from_string(
+            &unknown, "00000000-0000-7000-8000-0000000000ff"
+        ),
+        0
+    );
+    EXPECT_THROW(
+        place_chunk(topology, make_id(), 0, odd, {{0, unknown}}),
+        std::system_error
+    );
+    // One free domain, two slots to place.
+    Topology small;
+    const auto small_ids = add_hosts(small, 2);
+    EXPECT_THROW(
+        place_chunk(small, make_id(), 0, odd, {{0, small_ids[0]}}),
+        std::system_error
+    );
+}
