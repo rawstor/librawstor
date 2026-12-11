@@ -58,6 +58,8 @@ public:
 
     ~TestTempDir() { ::rmdir(dir_.c_str()); }
 
+    const std::string& path() const { return dir_; }
+
     std::string file(const char* name) const { return dir_ + '/' + name; }
 
 private:
@@ -1981,6 +1983,21 @@ void test_exclusive_device_flock() {
         symlink_threw = true;
     }
     assert(symlink_threw);
+
+    const std::string parent_link = path + ".parent";
+    assert(::symlink(temp_dir.path().c_str(), parent_link.c_str()) == 0);
+    const std::string intermediate =
+        parent_link + "/" + target.substr(temp_dir.path().size() + 1);
+    bool intermediate_threw = false;
+    try {
+        IoUringDevice dev(intermediate, 8ULL << 20, /*direct_io=*/true, 64);
+        (void)dev;
+    } catch (const std::runtime_error&) {
+        intermediate_threw = true;
+    }
+    assert(intermediate_threw);
+    ::unlink(parent_link.c_str());
+
     struct stat target_stat{};
     assert(::stat(target.c_str(), &target_stat) == 0);
     assert(target_stat.st_size == 4096);

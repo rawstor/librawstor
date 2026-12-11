@@ -29,6 +29,54 @@ public:
 private:
     std::function<void(int)> cb_;
 };
+
+int open_path_no_symlinks(const std::string& path, int flags, mode_t mode) {
+    if (path.empty()) {
+        errno = ENOENT;
+        return -1;
+    }
+
+    int dir_fd = AT_FDCWD;
+    size_t pos = 0;
+    if (path.front() == '/') {
+        dir_fd = ::open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (dir_fd < 0)
+            return -1;
+        pos = 1;
+    }
+
+    for (;;) {
+        while (pos < path.size() && path[pos] == '/')
+            ++pos;
+        if (pos == path.size()) {
+            errno = EISDIR;
+            break;
+        }
+        size_t end = path.find('/', pos);
+        bool last = end == std::string::npos;
+        std::string component = path.substr(pos, end - pos);
+        int fd =
+            last ? ::openat(dir_fd, component.c_str(), flags | O_CLOEXEC, mode)
+                 : ::openat(
+                       dir_fd, component.c_str(),
+                       O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+                   );
+        if (fd < 0)
+            break;
+        if (dir_fd != AT_FDCWD)
+            ::close(dir_fd);
+        dir_fd = fd;
+        if (last)
+            return dir_fd;
+        pos = end + 1;
+    }
+
+    int err = errno;
+    if (dir_fd != AT_FDCWD)
+        ::close(dir_fd);
+    errno = err;
+    return -1;
+}
 } // namespace
 
 std::shared_ptr<AsyncCompletion>
@@ -149,11 +197,11 @@ IoUringDevice::IoUringDevice(
     static std::atomic<uint64_t> next_id{1};
     instance_id_ = next_id.fetch_add(1, std::memory_order_relaxed);
     int flags = O_RDWR | O_CREAT | O_NOFOLLOW | (direct_io ? O_DIRECT : 0);
-    fd_ = ::open(path.c_str(), flags, 0600);
+    fd_ = open_path_no_symlinks(path, flags, 0600);
     if (fd_ < 0 && direct_io && (errno == EINVAL || errno == EOPNOTSUPP)) {
         // Fallback for filesystems like tmpfs that reject O_DIRECT
         direct_io_ = false;
-        fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
+        fd_ = open_path_no_symlinks(path, O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
     }
     if (fd_ < 0) {
         throw std::runtime_error(

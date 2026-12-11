@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 
+#include <cassert>
 #include <cstring>
 #include <ctime>
 
@@ -63,6 +64,8 @@ protected:
     std::coroutine_handle<> _handle;
     size_t* _value_ptr;
     int* _error_ptr;
+    unsigned int _dispatch_refs = 0;
+    bool _dispatch_terminal = false;
 
 public:
     rawstd::TraceEvent trace_event;
@@ -74,6 +77,19 @@ public:
         trace_event(std::move(trace_event)) {}
 
     virtual ~Completion() = default;
+
+    // Every saved outer or nested CQE holds a reference. A terminal CQE marks
+    // the token for deletion, which happens only after all saved CQEs ran.
+    void retain_dispatch() noexcept { ++_dispatch_refs; }
+
+    void release_dispatch(bool terminal) {
+        if (terminal)
+            _dispatch_terminal = true;
+        assert(_dispatch_refs > 0);
+        --_dispatch_refs;
+        if (_dispatch_refs == 0 && _dispatch_terminal)
+            delete this;
+    }
 
     // Called once from Queue::_attach() (itself called from
     // Awaitable<T>::await_suspend()), before the next
@@ -591,63 +607,51 @@ Queue::~Queue() {
 }
 
 void Queue::_dispatch() {
-    struct PendingCompletion {
-        Completion* completion;
-        int result;
-        unsigned int flags;
-    };
-
-    std::vector<PendingCompletion> completions;
-    completions.reserve(io_uring_cq_ready(&_ring));
     std::exception_ptr pending;
-
     ++_dispatch_generation;
 
-    unsigned int head;
-    io_uring_cqe* cqe;
-    io_uring_for_each_cqe(&_ring, head, cqe) {
-        completions.push_back(
-            {static_cast<Completion*>(io_uring_cqe_get_data(cqe)), cqe->res,
-             cqe->flags}
-        );
-    }
-    if (!completions.empty())
-        io_uring_cq_advance(&_ring, completions.size());
+    if (!_has_pending_completions()) {
+        _pending_completions.clear();
+        _pending_completion_pos = 0;
+        _pending_completions.reserve(io_uring_cq_ready(&_ring));
 
-    for (auto& item : completions) {
-        std::unique_ptr<Completion> c(item.completion);
+        unsigned int head;
+        io_uring_cqe* cqe;
+        io_uring_for_each_cqe(&_ring, head, cqe) {
+            Completion* completion =
+                static_cast<Completion*>(io_uring_cqe_get_data(cqe));
+            completion->retain_dispatch();
+            _pending_completions.push_back({completion, cqe->res, cqe->flags});
+        }
+        if (!_pending_completions.empty()) {
+            io_uring_cq_advance(&_ring, _pending_completions.size());
+        }
+    }
+
+    while (_has_pending_completions()) {
+        PendingCompletion item =
+            _pending_completions[_pending_completion_pos++];
+        Completion* c = static_cast<Completion*>(item.completion);
         RAWSTD_TRACE_EVENT_MESSAGE(
             c->trace_event, "result = %d, flags = %u\n", item.result, item.flags
         );
 
         try {
             c->complete(item.result, item.flags);
-            // complete() may have resumed a rawstd::DetachedTask that
-            // threw -- see DetachedTask's own doc comment for why
-            // that can't be delivered by rethrowing directly out of
-            // complete()/resume() itself, and rethrow_if_pending()'s
-            // for why this is one of only two places that need to
-            // check.
             rawstd::DetachedTask::rethrow_if_pending();
         } catch (...) {
             rawstd_trace("complete error\n");
-            // A callback throwing must not abandon the rest of this
-            // completion batch: every other cqe still in it owns a
-            // heap-allocated Completion (or, for a multishot op, needs its
-            // ownership released below). Run the whole batch and
-            // re-raise the first exception once it is fully drained.
-            if (!pending) {
+            if (!pending)
                 pending = std::current_exception();
-            }
         }
 
-        if (item.flags & IORING_CQE_F_MORE)
-            c.release();
+        c->release_dispatch((item.flags & IORING_CQE_F_MORE) == 0);
     }
 
-    if (pending) {
+    _pending_completions.clear();
+    _pending_completion_pos = 0;
+    if (pending)
         std::rethrow_exception(pending);
-    }
 }
 
 const std::string& Queue::engine_name() {
@@ -1239,6 +1243,10 @@ rawio::Awaitable<void> Queue::cancel_all() {
 }
 
 void Queue::wait() {
+    if (_has_pending_completions()) {
+        _dispatch();
+        return;
+    }
     rawstd_trace("io_uring_submit_and_wait()\n");
     // Ideally used with a ring setup with
     // IORING_SETUP_SINGLE_ISSUER|IORING_SETUP_DEFER_TASKRUN as that will
@@ -1254,6 +1262,10 @@ void Queue::wait() {
 }
 
 void Queue::wait_timeout(unsigned int msec) {
+    if (_has_pending_completions()) {
+        _dispatch();
+        return;
+    }
     io_uring_cqe* cqe;
     __kernel_timespec ts = {
         .tv_sec = msec / 1000, .tv_nsec = 1000000u * (msec % 1000)
