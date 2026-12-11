@@ -21,8 +21,7 @@ namespace {
 std::string sqlite_path(const rawstd::URI& uri) {
     const std::string& path = uri.path().str();
     if (!uri.authority().empty() || uri.path().filename().empty() ||
-        path.find('#') != std::string::npos ||
-        uri.str().find('?') != std::string::npos) {
+        uri.str().find_first_of("?#") != std::string::npos) {
         rawstd_error(
             "Invalid SQLite connection string %s: expected "
             "sqlite:///path/to/file\n",

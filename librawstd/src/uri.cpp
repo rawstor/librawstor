@@ -11,38 +11,29 @@
 
 namespace {
 
-// Where the authority of `uri` ends: at the first '/' or '?' after the
-// scheme, or at its end. A '?' before the last '@' of the part up to the
-// first '/' is part of the user information (a password may hold one) and
-// does not end it; so would an '@' in the query of a URI without a path.
+// Where the authority of `uri` ends (RFC 3986, 3.2): at the first '/', '?' or
+// '#' after the scheme, or at its end.
 size_t authority_end(const std::string& uri) {
     const size_t scheme_delim = uri.find("://");
     const size_t start = scheme_delim == uri.npos ? 0 : scheme_delim + 3;
-    size_t slash = uri.find('/', start);
-    if (slash == uri.npos) {
-        slash = uri.length();
-    }
-    size_t userinfo_end = start;
-    for (size_t at = uri.find('@', start); at != uri.npos && at < slash;
-         at = uri.find('@', at + 1)) {
-        userinfo_end = at + 1;
-    }
-    const size_t query = uri.find('?', userinfo_end);
-    return query != uri.npos && query < slash ? query : slash;
+    const size_t end = uri.find_first_of("/?#", start);
+    return end == uri.npos ? uri.size() : end;
 }
 
-// Where the query of `uri` starts, at its '?', or npos.
-size_t query_start(const std::string& uri) {
-    return uri.find('?', authority_end(uri));
+// Where the path of `uri` ends (RFC 3986, 3.3): at the first '?' or '#' after
+// its authority, or at its end. What follows is its query and fragment.
+size_t path_end(const std::string& uri) {
+    const size_t end = uri.find_first_of("?#", authority_end(uri));
+    return end == uri.npos ? uri.size() : end;
 }
 
 std::string join(const std::string& parent, const std::string& child) {
-    const size_t query = query_start(parent);
-    const std::string base = parent.substr(0, query);
+    const size_t end = path_end(parent);
+    const std::string base = parent.substr(0, end);
     std::string ret =
         base.empty() || base.back() == '/' ? base + child : base + '/' + child;
-    if (query != parent.npos && child.find('?') == child.npos) {
-        ret += parent.substr(query);
+    if (child.find_first_of("?#") == child.npos) {
+        ret += parent.substr(end);
     }
     return ret;
 }
@@ -110,7 +101,7 @@ bool parse_host(
 void parse_uri(
     const std::string& uri, std::string* scheme, std::string* username,
     std::string* password, std::string* hostname, unsigned int* port,
-    std::string* path, std::string* query
+    std::string* path, std::string* query, std::string* fragment
 ) {
     size_t scheme_delim = uri.find("://");
     if (scheme_delim != uri.npos) {
@@ -123,8 +114,8 @@ void parse_uri(
 
     // The authority (userinfo@host:port) ends where authority_end() says --
     // bounding the userinfo search to before it keeps an '@' appearing in
-    // the path itself (a path segment can legitimately contain one) from
-    // being mistaken for userinfo syntax.
+    // the path or the query (both can legitimately contain one) from being
+    // mistaken for userinfo syntax.
     const size_t authority_stop = authority_end(uri);
 
     size_t at_delim = uri.find('@', scheme_delim);
@@ -154,9 +145,13 @@ void parse_uri(
         // host.
         *hostname = host;
     }
-    const size_t query_delim = query_start(uri);
-    *path = uri.substr(authority_stop, query_delim - authority_stop);
-    *query = query_delim == uri.npos ? "" : uri.substr(query_delim + 1);
+    const size_t path_stop = path_end(uri);
+    *path = uri.substr(authority_stop, path_stop - authority_stop);
+    std::string rest = uri.substr(path_stop);
+    const size_t hash = rest.find('#');
+    *fragment = hash == rest.npos ? "" : rest.substr(hash + 1);
+    rest = rest.substr(0, hash);
+    *query = rest.empty() ? "" : rest.substr(1);
 }
 
 std::string
@@ -361,7 +356,7 @@ URI::URI(const std::string& uri) : _source(uri) {
     std::string query;
     parse_uri(
         _source, &_scheme, &_username, &_password, &_hostname, &_port, &path,
-        &query
+        &query, &_fragment
     );
     _uri = without_password(_source, _username, _password);
 
@@ -378,7 +373,7 @@ URI::URI(const URI& parent, const std::string& child) :
     std::string query;
     parse_uri(
         _source, &_scheme, &_username, &_password, &_hostname, &_port, &path,
-        &query
+        &query, &_fragment
     );
     _uri = without_password(_source, _username, _password);
 
@@ -401,7 +396,8 @@ URI::URI(const URI& other) :
     _hostname(other._hostname),
     _port(other._port),
     _path(other._path),
-    _query(other._query) {
+    _query(other._query),
+    _fragment(other._fragment) {
 }
 
 URI::URI(URI&& other) noexcept :
@@ -416,7 +412,8 @@ URI::URI(URI&& other) noexcept :
     _hostname(std::move(other._hostname)),
     _port(std::exchange(other._port, 0)),
     _path(std::move(other._path)),
-    _query(std::move(other._query)) {
+    _query(std::move(other._query)),
+    _fragment(std::move(other._fragment)) {
 }
 
 URI& URI::operator=(const URI& other) {
@@ -435,6 +432,7 @@ URI& URI::operator=(const URI& other) {
         _port = std::exchange(copy._port, 0);
         _path = std::move(copy._path);
         _query = std::move(copy._query);
+        _fragment = std::move(copy._fragment);
     }
     return *this;
 }
@@ -453,14 +451,14 @@ URI& URI::operator=(URI&& other) noexcept {
         _port = std::exchange(other._port, 0);
         _path = std::move(other._path);
         _query = std::move(other._query);
+        _fragment = std::move(other._fragment);
     }
     return *this;
 }
 
 std::string URI::canonical() const {
     const std::string& path = _path.str();
-    const size_t query = query_start(_uri);
-    const size_t end = query == _uri.npos ? _uri.size() : query;
+    const size_t end = path_end(_uri);
     if (path.size() > end ||
         _uri.compare(end - path.size(), path.size(), path) != 0) {
         return _uri;
@@ -495,7 +493,10 @@ URI URI::with_param(const std::string& name, const std::string& value) const {
         start = end + 1;
     }
     query += name + '=' + value;
-    return URI(_source.substr(0, query_start(_source)) + '?' + query);
+    return URI(
+        _source.substr(0, path_end(_source)) + '?' + query +
+        (_fragment.empty() ? "" : '#' + _fragment)
+    );
 }
 
 } // namespace rawstd

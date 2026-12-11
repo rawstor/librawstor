@@ -366,35 +366,72 @@ TEST(URITest, with_param) {
     EXPECT_TRUE(uri.query().empty());
 }
 
-TEST(URITest, a_question_mark_in_a_password_is_not_a_query) {
-    rawstd::URI with_path("ost://user:pa?ss@example.com:7777/foo?a=b");
+// RFC 3986, 3.2.1: the user information has no '?' or '#' of its own, they are
+// written percent-encoded, and are taken as written.
+TEST(URITest, a_percent_encoded_password_is_taken_as_written) {
+    rawstd::URI uri("ost://user:pa%3Fss@example.com:7777/foo?a=b");
 
-    EXPECT_EQ(with_path.str(), "ost://user@example.com:7777/foo?a=b");
-    EXPECT_EQ(with_path.username(), "user");
-    EXPECT_EQ(with_path.password(), "pa?ss");
-    EXPECT_EQ(with_path.hostname(), "example.com");
-    EXPECT_EQ(with_path.port(), 7777u);
-    EXPECT_EQ(with_path.path().str(), "/foo");
-    EXPECT_EQ(with_path.query().str(), "a=b");
+    EXPECT_EQ(uri.str(), "ost://user@example.com:7777/foo?a=b");
+    EXPECT_EQ(uri.password(), "pa%3Fss");
+    EXPECT_EQ(uri.hostname(), "example.com");
+    EXPECT_EQ(uri.query().str(), "a=b");
+}
 
-    rawstd::URI without_path("ost://user:pa?ss@example.com:7777");
+// RFC 3986, 3.4: an '@' is a character of a query like any other.
+TEST(URITest, an_at_sign_in_a_query_is_not_user_information) {
+    rawstd::URI without_path("ost://example.com:7777?email=a@b");
 
-    EXPECT_EQ(without_path.str(), "ost://user@example.com:7777");
-    EXPECT_EQ(without_path.password(), "pa?ss");
+    EXPECT_EQ(without_path.userinfo(), "");
     EXPECT_EQ(without_path.hostname(), "example.com");
-    EXPECT_TRUE(without_path.query().empty());
+    EXPECT_EQ(without_path.port(), 7777u);
+    EXPECT_EQ(without_path.path().str(), "");
+    EXPECT_EQ(without_path.query().find("email"), "a@b");
 
-    rawstd::URI with_query("ost://user:pa?ss@example.com:7777?a=b");
+    rawstd::URI with_path("ost://example.com:7777/foo?email=a@b");
 
-    EXPECT_EQ(with_query.str(), "ost://user@example.com:7777?a=b");
-    EXPECT_EQ(with_query.password(), "pa?ss");
-    EXPECT_EQ(with_query.query().find("a"), "b");
+    EXPECT_EQ(with_path.userinfo(), "");
+    EXPECT_EQ(with_path.hostname(), "example.com");
+    EXPECT_EQ(with_path.query().find("email"), "a@b");
+}
 
+// RFC 3986, 3.5: the fragment follows the '#' and ends the query.
+TEST(URITest, fragment) {
+    rawstd::URI uri("ost://example.com:7777/foo?a=b#frag");
+
+    EXPECT_EQ(uri.path().str(), "/foo");
+    EXPECT_EQ(uri.query().str(), "a=b");
+    EXPECT_EQ(uri.fragment(), "frag");
+
+    rawstd::URI without_query("file:///tmp/dir#frag");
+
+    EXPECT_EQ(without_query.path().str(), "/tmp/dir");
+    EXPECT_TRUE(without_query.query().empty());
+    EXPECT_EQ(without_query.fragment(), "frag");
+
+    rawstd::URI without_path("ost://example.com:7777#frag");
+
+    EXPECT_EQ(without_path.hostname(), "example.com");
+    EXPECT_EQ(without_path.path().str(), "");
+    EXPECT_EQ(without_path.fragment(), "frag");
+
+    EXPECT_EQ(rawstd::URI("ost://example.com/foo").fragment(), "");
+}
+
+TEST(URITest, with_param_keeps_the_fragment) {
     EXPECT_EQ(
-        with_path.with_param("c", "d").str(),
-        "ost://user@example.com:7777/foo?a=b&c=d"
+        rawstd::URI("ost://host:7777/foo?a=b#frag").with_param("c", "d").str(),
+        "ost://host:7777/foo?a=b&c=d#frag"
     );
-    EXPECT_EQ(with_path.with_param("c", "d").password(), "pa?ss");
+}
+
+TEST(URITest, canonical_and_child_keep_the_fragment) {
+    EXPECT_EQ(
+        rawstd::URI("file:///tmp/dir/#frag").canonical(), "file:///tmp/dir#frag"
+    );
+    EXPECT_EQ(
+        rawstd::URI(rawstd::URI("ost://host:7777/foo?a=b#frag"), "bar").str(),
+        "ost://host:7777/foo/bar?a=b#frag"
+    );
 }
 
 TEST(URITest, basics) {
