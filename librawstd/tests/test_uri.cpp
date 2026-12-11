@@ -356,8 +356,45 @@ TEST(URITest, with_param) {
     EXPECT_EQ(two.str(), "ost://user@host:7777/foo?x=1&revision=def");
     EXPECT_EQ(two.password(), "pw");
 
+    // Pairs of other names stay as written.
+    rawstd::URI plain("ost://host:7777/foo?flag&a=1&a=2&b=");
+    EXPECT_EQ(
+        plain.with_param("a", "3").str(), "ost://host:7777/foo?flag&b=&a=3"
+    );
+
     // The original is left as it was.
     EXPECT_TRUE(uri.query().empty());
+}
+
+TEST(URITest, a_question_mark_in_a_password_is_not_a_query) {
+    rawstd::URI with_path("ost://user:pa?ss@example.com:7777/foo?a=b");
+
+    EXPECT_EQ(with_path.str(), "ost://user@example.com:7777/foo?a=b");
+    EXPECT_EQ(with_path.username(), "user");
+    EXPECT_EQ(with_path.password(), "pa?ss");
+    EXPECT_EQ(with_path.hostname(), "example.com");
+    EXPECT_EQ(with_path.port(), 7777u);
+    EXPECT_EQ(with_path.path().str(), "/foo");
+    EXPECT_EQ(with_path.query().str(), "a=b");
+
+    rawstd::URI without_path("ost://user:pa?ss@example.com:7777");
+
+    EXPECT_EQ(without_path.str(), "ost://user@example.com:7777");
+    EXPECT_EQ(without_path.password(), "pa?ss");
+    EXPECT_EQ(without_path.hostname(), "example.com");
+    EXPECT_TRUE(without_path.query().empty());
+
+    rawstd::URI with_query("ost://user:pa?ss@example.com:7777?a=b");
+
+    EXPECT_EQ(with_query.str(), "ost://user@example.com:7777?a=b");
+    EXPECT_EQ(with_query.password(), "pa?ss");
+    EXPECT_EQ(with_query.query().find("a"), "b");
+
+    EXPECT_EQ(
+        with_path.with_param("c", "d").str(),
+        "ost://user@example.com:7777/foo?a=b&c=d"
+    );
+    EXPECT_EQ(with_path.with_param("c", "d").password(), "pa?ss");
 }
 
 TEST(URITest, basics) {

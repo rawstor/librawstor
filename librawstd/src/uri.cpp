@@ -11,11 +11,29 @@
 
 namespace {
 
-// Where the query of `uri` starts, at its '?': the first one after the
-// scheme, or npos.
-size_t query_start(const std::string& uri) {
+// Where the authority of `uri` ends: at the first '/' or '?' after the
+// scheme, or at its end. A '?' before the last '@' of the part up to the
+// first '/' is part of the user information (a password may hold one) and
+// does not end it; so would an '@' in the query of a URI without a path.
+size_t authority_end(const std::string& uri) {
     const size_t scheme_delim = uri.find("://");
-    return uri.find('?', scheme_delim == uri.npos ? 0 : scheme_delim + 3);
+    const size_t start = scheme_delim == uri.npos ? 0 : scheme_delim + 3;
+    size_t slash = uri.find('/', start);
+    if (slash == uri.npos) {
+        slash = uri.length();
+    }
+    size_t userinfo_end = start;
+    for (size_t at = uri.find('@', start); at != uri.npos && at < slash;
+         at = uri.find('@', at + 1)) {
+        userinfo_end = at + 1;
+    }
+    const size_t query = uri.find('?', userinfo_end);
+    return query != uri.npos && query < slash ? query : slash;
+}
+
+// Where the query of `uri` starts, at its '?', or npos.
+size_t query_start(const std::string& uri) {
+    return uri.find('?', authority_end(uri));
 }
 
 std::string join(const std::string& parent, const std::string& child) {
@@ -103,17 +121,14 @@ void parse_uri(
         scheme_delim = 0;
     }
 
-    // The authority (userinfo@host:port) ends at the first '/' or '?' after
-    // the scheme -- bounding the userinfo search to before it keeps an '@'
-    // appearing in the path itself (a path segment can legitimately
-    // contain one) from being mistaken for userinfo syntax.
-    size_t authority_end = uri.find_first_of("/?", scheme_delim);
-    if (authority_end == uri.npos) {
-        authority_end = uri.length();
-    }
+    // The authority (userinfo@host:port) ends where authority_end() says --
+    // bounding the userinfo search to before it keeps an '@' appearing in
+    // the path itself (a path segment can legitimately contain one) from
+    // being mistaken for userinfo syntax.
+    const size_t authority_stop = authority_end(uri);
 
     size_t at_delim = uri.find('@', scheme_delim);
-    if (at_delim != uri.npos && at_delim < authority_end) {
+    if (at_delim != uri.npos && at_delim < authority_stop) {
         at_delim += 1;
         size_t colon_delim = uri.find(":", scheme_delim);
         if (colon_delim != uri.npos && colon_delim < at_delim) {
@@ -132,7 +147,7 @@ void parse_uri(
     }
 
     const auto host =
-        std::string_view(uri).substr(at_delim, authority_end - at_delim);
+        std::string_view(uri).substr(at_delim, authority_stop - at_delim);
     *port = 0;
     if (!parse_host(host, 0, hostname, port) && host.starts_with('[')) {
         // Keep invalid authorities visible to schemes that require an empty
@@ -140,7 +155,7 @@ void parse_uri(
         *hostname = host;
     }
     const size_t query_delim = query_start(uri);
-    *path = uri.substr(authority_end, query_delim - authority_end);
+    *path = uri.substr(authority_stop, query_delim - authority_stop);
     *query = query_delim == uri.npos ? "" : uri.substr(query_delim + 1);
 }
 
@@ -465,11 +480,19 @@ URI URI::parent() const {
 }
 
 URI URI::with_param(const std::string& name, const std::string& value) const {
+    // The pairs of other names stay as they were written.
     std::string query;
-    for (const auto& [key, current] : _query.params()) {
-        if (key != name) {
-            query += key + '=' + current + '&';
+    const std::string& written = _query.str();
+    for (size_t start = 0; start <= written.size();) {
+        size_t end = written.find('&', start);
+        if (end == written.npos) {
+            end = written.size();
         }
+        const std::string pair = written.substr(start, end - start);
+        if (!pair.empty() && pair.substr(0, pair.find('=')) != name) {
+            query += pair + '&';
+        }
+        start = end + 1;
     }
     query += name + '=' + value;
     return URI(_source.substr(0, query_start(_source)) + '?' + query);
