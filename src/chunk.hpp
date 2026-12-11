@@ -97,6 +97,15 @@ private:
     RawstdUUID _owner;
     std::vector<Member> _members;
 
+    // The MDS the chunk was opened through, to ask for the record of a
+    // membership revision; none for a chunk not opened through an mds://
+    // target.
+    std::optional<rawstd::URI> _mds;
+    // The settled membership the MDS had published for the chunk when it
+    // was opened, as one record per member (empty when there is none): the
+    // set it names and whether that member is a voter of it.
+    std::vector<RawstorObjectConfig> _record_configs;
+
     // Opened RAWSTOR_READONLY (create()'s `flags`): nothing that would
     // write is ever done -- no DIRTY barrier, no read-repair, no reconnect
     // probe/resync -- every write fails with EROFS instead.
@@ -120,6 +129,23 @@ private:
     // no sign of life for the lease.
     rawstd::DetachedTask _resync_watch();
     rawstd::Task<void> _adopt();
+    // Throws EIO, and pauses acknowledgements, unless the members this
+    // Chunk writes to are the ones `v` names.
+    rawstd::Task<void> _follow(const MirrorConfig& v);
+    // The membership `revision` of the chunk as its members `members`
+    // hold it (Backend::resolve_voters()), asked of `mds` through a
+    // connection of its own that lasts for the call.
+    static rawstd::Task<std::vector<RawstorObjectConfig>> _resolve_voters(
+        rawio::Queue& queue, const rawstd::URI& mds, const RawstdUUID& id,
+        uint64_t offset, const RawstdUUID& revision,
+        const std::vector<rawstd::URI>& members
+    );
+    // The record of the member at `index` that counts for the membership
+    // `config` names: the published record when it names that very set
+    // (records are immutable, so it tells the voters whatever a copy
+    // holds), else the member's own, null when it is not reachable.
+    const RawstorObjectConfig*
+    _voter_config(size_t index, const RawstorObjectConfig& config) const;
     rawstd::Task<void> _decide(
         MirrorConfig& value, const std::vector<bool>& accepting,
         std::vector<size_t>& failed
@@ -534,14 +560,17 @@ public:
     static rawstd::Task<std::unique_ptr<Chunk>> create(
         rawio::Queue& queue, const std::vector<rawstd::URI>& locations,
         const RawstdUUID& id, uint64_t offset, int flags,
-        const RawstdUUID& version_id
+        const RawstdUUID& version_id,
+        std::optional<rawstd::URI> mds = std::nullopt,
+        const RawstdUUID& published = {}
     );
 
     Chunk(
         Private, rawio::Queue& queue, const RawstdUUID& id, uint64_t offset,
         bool readonly, bool force, RawstorObjectSpec spec,
         const RawstdUUID& owner, std::vector<Member> members,
-        std::shared_ptr<MirrorControl> control
+        std::shared_ptr<MirrorControl> control, std::optional<rawstd::URI> mds,
+        std::vector<RawstorObjectConfig> record_configs
     );
     Chunk(const Chunk&) = delete;
     Chunk(Chunk&&) = delete;

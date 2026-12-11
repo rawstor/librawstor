@@ -998,6 +998,43 @@ TEST(ObjectResizeTest, every_chunk_starts_at_its_membership_record) {
     EXPECT_EQ(target_remove(*queue, target), 0);
 }
 
+// The revision a member URI names is taken as the chunk's settled
+// membership as it stands: opening does not ask the MDS about it.
+TEST(ObjectResizeTest, open_does_not_ask_the_mds_about_a_named_revision) {
+    rawstor::tests::ObjectEnv env(8982, 8983);
+    std::string target =
+        object_target(env, "018f4e2a-3000-7000-8000-0000000000c2");
+
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(4);
+
+    RawstorObjectSpec spec{};
+    spec.size = 512ull << 10;
+    spec.width = 1;
+    spec.chunk_size = 512ull << 10;
+    ASSERT_EQ(target_create(*queue, target, spec), 0);
+
+    rawstd::URI mds = rawstd::URI(target).parent();
+    RawstdUUID id;
+    ASSERT_EQ(
+        rawstd_uuid_from_string(&id, "018f4e2a-3000-7000-8000-0000000000c2"), 0
+    );
+    auto backend = run(*queue, rawstor::Backend::create(*queue, mds));
+    std::vector<rawstd::URI> members =
+        run(*queue, backend->resolve_targets(id));
+    run(*queue, backend->close());
+
+    // A revision the MDS never published.
+    for (rawstd::URI& uri : members) {
+        uri = uri.with_param("rev", "018f4e2a-3000-7000-8000-0000000000ff");
+    }
+    rawstor::Target named_target(members, mds);
+    std::unique_ptr<rawstor::Object> object =
+        run(*queue, named_target.open(*queue, 0));
+    run(*queue, object->close());
+
+    EXPECT_EQ(target_remove(*queue, target), 0);
+}
+
 // The chunks a grow adds belong to the owner of the object, whichever address
 // the grow is asked through (docs/accounts.md).
 TEST(ObjectResizeTest, new_chunks_belong_to_the_owner_of_the_object) {

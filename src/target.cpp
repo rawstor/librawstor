@@ -129,6 +129,19 @@ uint64_t extract_offset(const rawstd::URI& uri) {
     return rawstor::parse_target_path(uri.path().str()).offset;
 }
 
+// The membership revision the URI's chunk has published, which an mds://
+// target names as the `rev` parameter of each of its member URIs: nil
+// when the URI has none.
+RawstdUUID extract_revision(const rawstd::URI& uri) {
+    RawstdUUID ret{};
+    const std::optional<std::string> rev = uri.query().find("rev");
+    if (rev && rawstd_uuid_from_string(&ret, rev->c_str()) != 0) {
+        rawstd_error("Invalid revision in %s\n", uri.str().c_str());
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    return ret;
+}
+
 // The URI with its own trailing identity (TargetPath) stripped back off
 // -- the Location it was built under (Location::create()'s own
 // inverse). Calls URI::parent() once per identity segment instead of
@@ -1346,7 +1359,10 @@ TargetPath parse_target_path(const std::string& path) {
 // plain, non-mds:// target's URIs all carry no offset segment at all --
 // extract_offset()'s own default of 0 for all of them puts every one of
 // them in the same single bucket, the ordinary single-chunk case.
-Target::Target(const std::vector<rawstd::URI>& uris) {
+Target::Target(
+    const std::vector<rawstd::URI>& uris, std::optional<rawstd::URI> mds
+) :
+    _mds(std::move(mds)) {
     validate_not_empty(uris);
 
     // The whole target's own identity (Target's own class doc comment,
@@ -1832,7 +1848,7 @@ rawstd::Task<std::vector<Target>> Target::chunks(rawio::Queue& queue) const {
     if (!is_opaque(_uris)) {
         std::vector<Target> targets;
         for (const auto& group : chunk_uris_by_offset(_uris)) {
-            targets.emplace_back(group);
+            targets.emplace_back(group, _mds);
         }
         co_return targets;
     }
@@ -1880,10 +1896,10 @@ Target::_physical_chunks(rawio::Queue& queue) const {
 }
 
 rawstd::Task<Target> Target::_expand(rawio::Queue& queue) const {
-    std::vector<rawstd::URI> members = co_await targets_one(
-        queue, strip_path(_uris.front()), object_id(), _version_id
-    );
-    co_return Target(members);
+    rawstd::URI mds = strip_path(_uris.front());
+    std::vector<rawstd::URI> members =
+        co_await targets_one(queue, mds, object_id(), _version_id);
+    co_return Target(members, std::move(mds));
 }
 
 rawstd::Task<std::vector<Target>> Target::slots(rawio::Queue& queue) const {
@@ -1891,7 +1907,7 @@ rawstd::Task<std::vector<Target>> Target::slots(rawio::Queue& queue) const {
     std::vector<Target> slots;
     for (const auto& chunk : chunks) {
         for (const auto& uri : chunk.uris()) {
-            slots.emplace_back(std::vector<rawstd::URI>{uri});
+            slots.emplace_back(std::vector<rawstd::URI>{uri.without_query()});
         }
     }
     co_return slots;
@@ -2154,12 +2170,18 @@ Target::open(rawio::Queue& queue, int flags) const {
         chunk_locations.push_back(std::move(locations));
     }
 
+    std::vector<RawstdUUID> revisions;
+    revisions.reserve(chunks.size());
+    for (const auto& chunk_uris : chunks) {
+        revisions.push_back(extract_revision(chunk_uris.front()));
+    }
+
     RawstdUUID last_id = uuid_from_target(chunks.back().front());
     uint64_t last_offset = extract_offset(chunks.back().front());
     RawstdUUID last_version_id = extract_version_id(chunks.back().front());
     std::unique_ptr<Chunk> last = co_await Chunk::create(
         queue, chunk_locations.back(), last_id, last_offset, flags,
-        last_version_id
+        last_version_id, _mds, revisions.back()
     );
 
     uint64_t chunk_size = last->spec().chunk_size;
@@ -2222,7 +2244,7 @@ Target::open(rawio::Queue& queue, int flags) const {
 
     co_return std::unique_ptr<Object>(new MultiChunkObject(
         queue, last_id, last_version_id, size, chunk_size, flags,
-        std::move(chunk_locations), std::move(last)
+        std::move(chunk_locations), std::move(last), _mds, std::move(revisions)
     ));
 }
 

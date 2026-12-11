@@ -173,6 +173,13 @@ public:
         const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision
     );
 
+    // resolve_membership() as the voters of `members` (Backend's own doc
+    // comment).
+    rawstd::Task<std::vector<RawstorObjectConfig>> resolve_voters(
+        const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision,
+        const std::vector<rawstd::URI>& members
+    ) override;
+
     // Makes `owner` the owner of the whole object: the MDS first, then every
     // member's own record, one at a time, and again until the MDS still has the
     // owner they were written with, which another transfer meanwhile can
