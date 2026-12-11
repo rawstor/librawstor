@@ -1359,10 +1359,6 @@ TargetPath parse_target_path(const std::string& path) {
 // plain, non-mds:// target's URIs all carry no offset segment at all --
 // extract_offset()'s own default of 0 for all of them puts every one of
 // them in the same single bucket, the ordinary single-chunk case.
-Target::Target(const std::vector<rawstd::URI>& uris) :
-    Target(uris, std::nullopt) {
-}
-
 Target::Target(
     const std::vector<rawstd::URI>& uris, std::optional<rawstd::URI> mds
 ) :

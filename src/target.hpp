@@ -176,12 +176,11 @@ private:
     _data_members(rawio::Queue& queue) const;
 
 public:
-    explicit Target(const std::vector<rawstd::URI>& uris);
-
-    // A target of the members an mds:// target was resolved to, which
-    // remembers the MDS (open() hands it to every Chunk).
-    Target(
-        const std::vector<rawstd::URI>& uris, std::optional<rawstd::URI> mds
+    // `mds` is the MDS an mds:// target was resolved through, for the
+    // members it resolved to: open() hands it to every Chunk.
+    explicit Target(
+        const std::vector<rawstd::URI>& uris,
+        std::optional<rawstd::URI> mds = std::nullopt
     );
 
     // Every URI this target's own string names, in order.
