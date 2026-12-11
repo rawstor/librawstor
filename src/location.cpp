@@ -163,6 +163,12 @@ with_account(const rawstd::URI& uri, const std::optional<RawstdUUID>& account) {
         ret += info + "@";
     }
     ret += uri.host() + uri.path().str();
+    if (!uri.query().str().empty()) {
+        ret += "?" + uri.query().str();
+    }
+    if (!uri.fragment().empty()) {
+        ret += "#" + uri.fragment();
+    }
     return rawstd::URI(ret);
 }
 
