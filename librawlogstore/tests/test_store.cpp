@@ -684,9 +684,15 @@ void test_segment_crossing_extent_accounting() {
     auto data = make_pattern(4096, 80, 510);
     assert(store->write(1, 0, data.data(), 80));
     assert(store->flush());
+    const auto free_before = store->stats().free_segments;
     store.reset();
     store = Store::open(&dev);
     assert(store != nullptr);
+    // Replay can coalesce adjacent PUTs into one extent across two
+    // segments. Neither segment may return to the free list on reopen.
+    assert(store->stats().free_segments == free_before);
+    assert(store->write(1, 80, data.data(), 1));
+    assert(store->flush());
     assert(store->compact_meta_log());
     std::vector<uint8_t> got(data.size());
     assert(store->read(1, 0, got.data(), 80));

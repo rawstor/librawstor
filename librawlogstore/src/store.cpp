@@ -4066,13 +4066,13 @@ void Store::rebuild_allocator_from_ram(
     }
 
     auto mark_live = [&](uint32_t pba_au, uint16_t len_aus) {
-        uint32_t seg = pba_au / cfg_.seg_aus;
+        // AdaptiveMap may merge contiguous PBAs across segment boundaries.
         for (uint16_t i = 0; i < len_aus; ++i) {
             uint32_t p = pba_au + i;
             uint64_t mask = 1ULL << (p & 63);
             if ((used_bitmap_[p >> 6] & mask) == 0) {
                 used_bitmap_[p >> 6] |= mask;
-                segments_[seg].live_aus++;
+                segments_[p / cfg_.seg_aus].live_aus++;
                 --free_aus_;
             }
         }
