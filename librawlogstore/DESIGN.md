@@ -96,16 +96,20 @@ struct alignas(8) CompactDenseRegion {
 
 ```mermaid
 flowchart LR
-    W["write() / prepare()"] -->|"lock-free XXH3"| S["active StagingBuffer (1024 * au_size; 4 MiB at 4 KiB AU)"]
+    W["write() / prepare()"] -->|"reserve slots"| S["active StagingBuffer (1024 * au_size; 4 MiB at 4 KiB AU)"]
     S -->|"buffer full"| SUB0["submit_batch(data + MetaBatch)\nno FSYNC"]
     F["flush()"] -->|"piggyback: flushed_seq >= want_seq?"| RET["instant return (0 I/O)"]
-    F -->|"else swap staging 0/1"| SUB1["1 io_uring submit:\ndata runs + 1 MetaBatch"]
+    F -->|"else swap staging 0/1"| SUB1["1 io_uring submit:\ndata runs + metadata batches"]
     SUB1 --> FSYNC["1x IORING_FSYNC_DATASYNC"]
     FSYNC --> Q["drain quarantine_ only through\na durable journal proof"]
     Q -->|"meta_chain > target"| COMP["Incremental Meta-Log Compaction\n+ Superblock ping-pong"]
 ```
 
 `flush()` and `flush_async()` drive the same coroutine-based flush and compaction state machines. The synchronous API uses an inline `AsyncIoQueue` adapter over `BlockDevice`; the asynchronous API uses the caller's queue. Both preserve the same staging, retry, group-commit, and barrier semantics. The `raw://` backend also uses the caller's queue for 4 KiB-aligned reads and writes on every AU size. Byte-unaligned RMW keeps its synchronous disk read under the per-AU serialization lock to avoid a separate AU-versioning protocol.
+
+With 4 KiB allocation units, `write_bytes()` and `write_bytes_async()` reserve one contiguous range of staging slots for an aligned request of up to 4 MiB. A full buffer triggers submission before hashing or copying that range. If submission fails or allocation runs out of space, no prefix of the rejected range becomes visible. Even when allocation spans physical segments, the journal keeps all PUT records for the request in one batch so recovery can validate them together.
+
+A successful write is buffered. Call `flush()` or `flush_async()` for durability. A failed flush leaves the staged data available for retry. Requests larger than 4 MiB can leave a completed prefix if a later part fails.
 
 | Operation | Data Area Writes | Meta-Log Writes | `FSYNC` Barriers | Notes |
 |---|---|---|---|---|

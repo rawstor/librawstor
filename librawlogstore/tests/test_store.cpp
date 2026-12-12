@@ -2322,7 +2322,7 @@ void test_sub_au_drain_race_and_error_retry_and_quarantine() {
 
     auto store = Store::format(&dev, cfg);
     assert(store != nullptr);
-    assert(store->create_object(1, 512));
+    assert(store->create_object(1, 2049));
 
     // Seed LBA 0 on disk so partial sub-AU drain must issue a pread()
     auto base_au = make_pattern(kAuSize, 1, 100);
@@ -2392,12 +2392,13 @@ void test_sub_au_drain_race_and_error_retry_and_quarantine() {
     assert(got_au == newer_full_au);
 
     // --- Part 3: Low-space quarantine flush during sub-AU drain of same-stripe
-    // LBAs (0 and 256) must NOT deadlock!
+    // LBAs (0 and 2048) must NOT deadlock!
     assert(store->create_object(2, 1024));
     std::vector<uint8_t> filler(kAuSize, 0x5A);
-    for (uint32_t i = 0; i < 512; ++i) {
+    for (uint32_t i = 0; i < 511; ++i) {
         assert(store->write(1, i, filler.data(), 1));
     }
+    assert(store->write(1, 2048, filler.data(), 1));
     assert(store->flush());
     uint32_t obj2_written = 0;
     while (obj2_written < 1024) {
@@ -2417,11 +2418,11 @@ void test_sub_au_drain_race_and_error_retry_and_quarantine() {
     }
     assert(store->stats().quarantined_aus >= 8);
 
-    // Stage two sub-AU writes on obj 1 at LBA 0 and LBA 256 (same rmw_stripe!)
+    // Stage two sub-AU writes on obj 1 at LBA 0 and LBA 2048 (same rmw_stripe!)
     auto s0 = make_pattern(4096, 1, 501);
-    auto s256 = make_pattern(4096, 1, 502);
+    auto s2048 = make_pattern(4096, 1, 502);
     assert(store->write_bytes(1, 0, s0.data(), 4096));
-    assert(store->write_bytes(1, 256ULL * kAuSize, s256.data(), 4096));
+    assert(store->write_bytes(1, 2048ULL * kAuSize, s2048.data(), 4096));
 
     // An outstanding async read on the same event loop must turn the low-space
     // retry into a transient failure, not a busy loop that blocks its callback.
@@ -2444,8 +2445,8 @@ void test_sub_au_drain_race_and_error_retry_and_quarantine() {
     assert(store->stats().quarantine_flushes > qf_before);
     assert(store->read_bytes(1, 0, got_slice.data(), 4096) && got_slice == s0);
     assert(
-        store->read_bytes(1, 256ULL * kAuSize, got_slice.data(), 4096) &&
-        got_slice == s256
+        store->read_bytes(1, 2048ULL * kAuSize, got_slice.data(), 4096) &&
+        got_slice == s2048
     );
 
     std::cout
@@ -3422,14 +3423,14 @@ void test_async_byte_write_reports_failed_submit() {
     StoreFormatConfig cfg{4096, 128, 16ULL << 20};
     FailInjectMemDevice dev(cfg.total_bytes);
     auto store = Store::format(&dev, cfg);
-    assert(store && store->create_object(1, 1025));
-    auto data = make_pattern(4096, 1024, 45);
-    assert(store->write(1, 0, data.data(), 1024));
+    assert(store && store->create_object(1, 1056));
+    auto data = make_pattern(4096, 960, 45);
+    assert(store->write(1, 0, data.data(), 960));
     DeferredMemAsyncQueue queue(&dev);
     dev.fail_next_pwrite = true;
     int completions = 0;
     store->write_bytes_async(
-        &queue, 1, 1024 * 4096, data.data(), 4096, [&](WriteResult result) {
+        &queue, 1, 960 * 4096, data.data(), 96 * 4096, [&](WriteResult result) {
             assert(result.error == EIO);
             ++completions;
         }
@@ -3440,33 +3441,78 @@ void test_async_byte_write_reports_failed_submit() {
     assert(store->flush());
     store.reset();
     auto recovered = Store::open(&dev);
-    std::vector<uint8_t> got(4096);
-    assert(recovered && recovered->read(1, 1024, got.data(), 1));
-    assert(got == std::vector<uint8_t>(4096, 0));
-    assert(recovered->read(1, 0, got.data(), 1));
+    std::vector<uint8_t> got(96 * 4096);
+    assert(recovered && recovered->read(1, 960, got.data(), 96));
+    assert(got == std::vector<uint8_t>(got.size(), 0));
+    assert(recovered->read(1, 0, got.data(), 96));
     assert(std::memcmp(got.data(), data.data(), got.size()) == 0);
     std::cout << "[PASS] test_async_byte_write_reports_failed_submit\n";
+}
+
+void test_fragmented_byte_write_recovery() {
+    StoreFormatConfig cfg{4096, 64, 16ULL << 20};
+    MemBlockDevice dev(cfg.total_bytes);
+    auto store = Store::format(&dev, cfg);
+    assert(store && store->create_object(1, 96));
+    // Leave one record in the first batch. The write needs two segments.
+    constexpr size_t batch_bytes = 62 * 4096;
+    constexpr size_t capacity =
+        (batch_bytes - sizeof(MetaBatchHeader)) / sizeof(MetaRecord);
+    for (size_t i = 1; i < capacity - 1; ++i)
+        assert(store->discard(1, 0, 1));
+    auto data = make_pattern(4096, 96, 31);
+    assert(store->write_bytes(1, 0, data.data(), data.size()));
+    assert(store->flush());
+    store.reset();
+
+    // Simulate loss of the last metadata block before it became durable.
+    MetaBatchHeader hdr{};
+    assert(dev.pread_exact(8192 + batch_bytes, &hdr, sizeof(hdr)));
+    assert(hdr.magic == kMetaBatchMagic && hdr.flags == kBatchFlagNormal);
+    std::vector<uint8_t> zero(4096);
+    assert(dev.pwrite_exact(8192 + batch_bytes, zero.data(), zero.size()));
+    auto recovered = Store::open(&dev);
+    assert(recovered && recovered->read(1, 0, data.data(), 96));
+    assert(data == std::vector<uint8_t>(data.size(), 0));
+    std::cout << "[PASS] test_fragmented_byte_write_recovery\n";
+}
+
+void test_aligned_byte_write_enospc() {
+    // One data segment fits only the first 64 of 96 blocks.
+    StoreFormatConfig cfg{4096, 64, 8192 + 4 * 64 * 4096};
+    MemBlockDevice dev(cfg.total_bytes);
+    auto store = Store::format(&dev, cfg);
+    assert(store && store->create_object(1, 96) && store->flush());
+    auto data = make_pattern(4096, 96, 71);
+    auto result = store->write_bytes(1, 0, data.data(), data.size());
+    assert(result.error == ENOSPC);
+    assert(store->flush());
+    store.reset();
+    auto recovered = Store::open(&dev);
+    assert(recovered && recovered->read(1, 0, data.data(), 96));
+    assert(data == std::vector<uint8_t>(data.size(), 0));
+    std::cout << "[PASS] test_aligned_byte_write_enospc\n";
 }
 
 void test_aligned_byte_write_bounds() {
     StoreFormatConfig cfg{4096, 64, 16ULL << 20};
     MemBlockDevice dev(cfg.total_bytes);
     auto store = Store::format(&dev, cfg);
-    assert(store && store->create_object(1, 32));
-    auto data = make_pattern(4096, 33, 72);
+    assert(store && store->create_object(1, 1024));
+    auto data = make_pattern(4096, 1025, 72);
     assert(!store->write_bytes(2, 0, data.data(), 4096));
-    for (uint64_t lba : {32ULL, 0xffffffffULL, 0x100000000ULL})
+    for (uint64_t lba : {1024ULL, 0xffffffffULL, 0x100000000ULL})
         assert(!store->write_bytes(1, lba * 4096, data.data(), 4096));
 
     // The first batch fits, but the complete request does not.
     assert(!store->write_bytes(1, 0, data.data(), data.size()));
     assert(store->stats().writes_total == 0);
-    assert(store->write_bytes(1, 31 * 4096, data.data(), 4096));
+    assert(store->write_bytes(1, 1023 * 4096, data.data(), 4096));
     assert(store->flush());
     auto got = make_pattern(4096, 1, 73);
     assert(store->read(1, 0, got.data(), 1));
     assert(got == std::vector<uint8_t>(4096, 0));
-    assert(store->read(1, 31, got.data(), 1));
+    assert(store->read(1, 1023, got.data(), 1));
     assert(std::equal(got.begin(), got.end(), data.begin()));
     std::cout << "[PASS] test_aligned_byte_write_bounds\n";
 }
@@ -3475,13 +3521,13 @@ void test_aligned_byte_write_batches() {
     StoreFormatConfig cfg{4096, 64, 16ULL << 20};
     MemBlockDevice dev(cfg.total_bytes);
     auto store = Store::format(&dev, cfg);
-    assert(store && store->create_object(256, 512));
+    assert(store && store->create_object(2048, 3072));
     DeferredMemAsyncQueue queue(&dev);
-    auto data = make_pattern(4096, 32, 42);
+    auto data = make_pattern(4096, 1024, 42);
     // Cross both a stripe wrap and a map region boundary.
     bool done = false;
     store->write_bytes_async(
-        &queue, 256, 240 * 4096, data.data(), data.size(), [&](bool ok) {
+        &queue, 2048, 2032 * 4096, data.data(), data.size(), [&](bool ok) {
             assert(ok && !done);
             done = true;
         }
@@ -3493,7 +3539,8 @@ void test_aligned_byte_write_batches() {
     auto recovered = Store::open(&dev);
     std::vector<uint8_t> got(data.size());
     assert(
-        recovered && recovered->read(256, 240, got.data(), 32) && got == data
+        recovered && recovered->read(2048, 2032, got.data(), 1024) &&
+        got == data
     );
     std::cout << "[PASS] test_aligned_byte_write_batches\n";
 }
@@ -3653,7 +3700,9 @@ int main() {
     test_invalid_batch_does_not_leave_stale_sqe();
     test_recovery_barrier_rollover();
     test_recovery_barrier_retry();
+    test_fragmented_byte_write_recovery();
     test_async_byte_write_reports_failed_submit();
+    test_aligned_byte_write_enospc();
     test_aligned_byte_write_bounds();
     test_aligned_byte_write_batches();
     test_async_read_error_allows_reentry();

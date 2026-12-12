@@ -865,14 +865,15 @@ bool Store::write(
         return false;
     const auto* bytes = static_cast<const uint8_t*>(buf);
 
-    // 1. Compute XXH3 completely LOCK-FREE!
-    uint64_t whole_hash =
-        XXH3_64bits(bytes, static_cast<size_t>(len_aus) * cfg_.au_size);
+    // A physical run cannot span segments. Larger writes use per-run hashes.
+    auto hash_whole = [&]() -> uint64_t {
+        if (len_aus > cfg_.seg_aus)
+            return 0;
+        return XXH3_64bits(bytes, static_cast<size_t>(len_aus) * cfg_.au_size);
+    };
 
     for (;;) {
         wait_if_compact_quiesced();
-        // 2. For normal writes (<= kStagingSlots), reserve staging slot and
-        // memcpy 4 KiB+ LOCK-FREE!
         if (len_aus <= kStagingSlots) {
             uint8_t sidx =
                 active_staging_atomic_.load(std::memory_order_acquire);
@@ -897,7 +898,9 @@ bool Store::write(
                 continue;
             }
 
-            // Parallel lock-free memcpy into our reserved staging slots!
+            // A full buffer forces an async retry of this same range.
+            // Hash only after the reservation succeeds, still outside mu_.
+            const uint64_t whole_hash = hash_whole();
             std::memcpy(
                 stg.buf.bytes() + static_cast<size_t>(base_slot) * cfg_.au_size,
                 bytes, static_cast<size_t>(len_aus) * cfg_.au_size
@@ -1044,6 +1047,7 @@ bool Store::write(
         }
 
         // Rare >4 MiB single write: direct write under mu_
+        const uint64_t whole_hash = hash_whole();
         WriteGuard lk(mu_);
         auto it = objects_.find(obj_id);
         if (it == objects_.end())
@@ -1434,17 +1438,16 @@ bool Store::write_bytes_impl(
 
     const auto* bytes = static_cast<const uint8_t*>(buf);
 
-    // A 4 KiB store cannot have dirty sub-AU slices. Bound lock hold
-    // time and staging reservations to 128 KiB per group.
+    // Reserve the entire request whenever it fits in one staging buffer.
+    // Splitting it earlier can expose a prefix on ENOSPC or submit failure.
     if (cfg_.au_size == kBlockAlign) {
-        constexpr uint16_t batch = 32;
-        static_assert(batch <= kNumRmwLocks && batch <= kStagingSlots);
+        static_assert(kStagingSlots <= UINT16_MAX);
         size_t pos = 0;
         while (pos < len) {
             uint32_t lba =
                 static_cast<uint32_t>((byte_off + pos) / kBlockAlign);
             auto count = static_cast<uint16_t>(
-                std::min<size_t>(batch, (len - pos) / kBlockAlign)
+                std::min<size_t>(kStagingSlots, (len - pos) / kBlockAlign)
             );
             size_t first = rmw_stripe(obj_id, lba);
             if (count == 1) {
@@ -1454,16 +1457,7 @@ bool Store::write_bytes_impl(
                     ))
                     return false;
             } else {
-                // Use the same ascending order as swap_write and xor_apply,
-                // including when the stripe range wraps through zero.
-                std::array<std::unique_lock<RmwMutex>, batch> locks;
-                size_t end = first + count;
-                size_t held = 0;
-                for (size_t i = kNumRmwLocks; i < end; ++i)
-                    locks[held++] =
-                        std::unique_lock(rmw_locks_[i - kNumRmwLocks]);
-                for (size_t i = first; i < std::min(end, kNumRmwLocks); ++i)
-                    locks[held++] = std::unique_lock(rmw_locks_[i]);
+                auto locks = lock_rmw_range(obj_id, lba, count);
                 if (!write(
                         obj_id, lba, bytes + pos, count, allow_sync_flush,
                         action
@@ -2108,28 +2102,28 @@ void Store::read_async(
     }
 }
 
+std::vector<std::unique_lock<RmwMutex>>
+Store::lock_rmw_range(uint32_t obj_id, uint32_t lba, uint16_t count) {
+    // Acquire each stripe once, in ascending order even on wraparound.
+    const size_t first = rmw_stripe(obj_id, lba);
+    const size_t n = std::min<size_t>(count, kNumRmwLocks);
+    const size_t end = first + n;
+    std::vector<std::unique_lock<RmwMutex>> guards;
+    guards.reserve(n);
+    for (size_t i = kNumRmwLocks; i < end; ++i)
+        guards.emplace_back(rmw_locks_[i - kNumRmwLocks]);
+    for (size_t i = first; i < std::min(end, kNumRmwLocks); ++i)
+        guards.emplace_back(rmw_locks_[i]);
+    return guards;
+}
+
 bool Store::swap_write(
     uint64_t tx_id, uint32_t obj_id, uint32_t lba_au, const void* new_buf,
     uint16_t len_aus, void* out_delta_buf
 ) {
     if (len_aus == 0)
         return false;
-    // Lock striped RMW mutexes in ascending index order to serialize concurrent
-    // multi-attach writers
-    std::vector<size_t> stripes;
-    stripes.reserve(len_aus);
-    for (uint16_t i = 0; i < len_aus; ++i) {
-        stripes.push_back(
-            (static_cast<size_t>(obj_id) * 31 + (lba_au + i)) &
-            (kNumRmwLocks - 1)
-        );
-    }
-    std::sort(stripes.begin(), stripes.end());
-    stripes.erase(std::unique(stripes.begin(), stripes.end()), stripes.end());
-    std::vector<std::unique_lock<RmwMutex>> guards;
-    guards.reserve(stripes.size());
-    for (size_t s : stripes)
-        guards.emplace_back(rmw_locks_[s]);
+    auto guards = lock_rmw_range(obj_id, lba_au, len_aus);
 
     size_t nbytes = static_cast<size_t>(len_aus) * cfg_.au_size;
     AlignedBuffer old_buf(nbytes, kBlockAlign);
@@ -2154,20 +2148,7 @@ bool Store::xor_apply(
 ) {
     if (len_aus == 0)
         return false;
-    std::vector<size_t> stripes;
-    stripes.reserve(len_aus);
-    for (uint16_t i = 0; i < len_aus; ++i) {
-        stripes.push_back(
-            (static_cast<size_t>(obj_id) * 31 + (lba_au + i)) &
-            (kNumRmwLocks - 1)
-        );
-    }
-    std::sort(stripes.begin(), stripes.end());
-    stripes.erase(std::unique(stripes.begin(), stripes.end()), stripes.end());
-    std::vector<std::unique_lock<RmwMutex>> guards;
-    guards.reserve(stripes.size());
-    for (size_t s : stripes)
-        guards.emplace_back(rmw_locks_[s]);
+    auto guards = lock_rmw_range(obj_id, lba_au, len_aus);
 
     size_t nbytes = static_cast<size_t>(len_aus) * cfg_.au_size;
     AlignedBuffer p_buf(nbytes, kBlockAlign);
@@ -2758,10 +2739,22 @@ rawstd::Task<bool> Store::flush_wave(
                     max_normal_records_per_batch(seg_bytes_);
                 size_t off = 0;
                 do {
-                    const uint32_t count =
-                        static_cast<uint32_t>(std::min<size_t>(
-                            max_records, flushing.meta.size() - off
-                        ));
+                    uint32_t count = static_cast<uint32_t>(std::min<size_t>(
+                        max_records, flushing.meta.size() - off
+                    ));
+                    // Replay validates a whole batch. Keep consecutive staged
+                    // PUTs together so a fragmented write cannot be torn.
+                    // At most kStagingSlots such records fit in a wave.
+                    if (off + count < flushing.meta.size()) {
+                        auto staged_put = [&](size_t i) {
+                            const auto& rec = flushing.meta[i];
+                            return static_cast<MetaOp>(rec.op) == MetaOp::PUT &&
+                                   flushing.find_pba(rec.pba_au);
+                        };
+                        while (count > 1 && staged_put(off + count) &&
+                               staged_put(off + count - 1))
+                            --count;
+                    }
                     const MetaRecord* batch_records =
                         count == 0 ? nullptr : flushing.meta.data() + off;
                     if (!enqueue_meta_batch(

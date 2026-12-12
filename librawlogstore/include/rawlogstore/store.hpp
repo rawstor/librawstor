@@ -157,6 +157,9 @@ public:
 
     // Byte-addressed write with atomic read-modify-write for unaligned ranges
     // and deferred sub-AU coalescing (e.g. 4 KiB on 64 KiB HDD).
+    // With 4 KiB AUs, aligned writes up to 4 MiB are staged as one unit
+    // and replayed in one metadata batch. Larger writes can leave a prefix.
+    // Success means buffered. A failed flush does not roll back the write.
     WriteResult write_bytes(
         uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len
     );
@@ -850,11 +853,13 @@ private:
     // Striped per-LBA RMW locks for concurrent multi-attach EC swap_write /
     // xor_apply and serializing sub-AU cache flushes with overlapping full-AU
     // writes.
-    static constexpr size_t kNumRmwLocks = 256;
+    static constexpr size_t kNumRmwLocks = 2048;
     std::array<RmwMutex, kNumRmwLocks> rmw_locks_;
     static size_t rmw_stripe(uint32_t obj_id, uint32_t lba_au) {
         return (static_cast<size_t>(obj_id) * 31 + lba_au) & (kNumRmwLocks - 1);
     }
+    std::vector<std::unique_lock<RmwMutex>>
+    lock_rmw_range(uint32_t obj_id, uint32_t lba, uint16_t count);
 
     // Deferred sub-AU write-back coalescing cache (for au_size > 4 KiB, e.g. 64
     // KiB HDD)
