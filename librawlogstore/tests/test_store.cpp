@@ -3340,6 +3340,29 @@ void test_async_byte_write_reports_failed_submit() {
     std::cout << "[PASS] test_async_byte_write_reports_failed_submit\n";
 }
 
+void test_aligned_byte_write_bounds() {
+    StoreFormatConfig cfg{4096, 64, 16ULL << 20};
+    MemBlockDevice dev(cfg.total_bytes);
+    auto store = Store::format(&dev, cfg);
+    assert(store && store->create_object(1, 32));
+    auto data = make_pattern(4096, 33, 72);
+    assert(!store->write_bytes(2, 0, data.data(), 4096));
+    for (uint64_t lba : {32ULL, 0xffffffffULL, 0x100000000ULL})
+        assert(!store->write_bytes(1, lba * 4096, data.data(), 4096));
+
+    // The first batch fits, but the complete request does not.
+    assert(!store->write_bytes(1, 0, data.data(), data.size()));
+    assert(store->stats().writes_total == 0);
+    assert(store->write_bytes(1, 31 * 4096, data.data(), 4096));
+    assert(store->flush());
+    auto got = make_pattern(4096, 1, 73);
+    assert(store->read(1, 0, got.data(), 1));
+    assert(got == std::vector<uint8_t>(4096, 0));
+    assert(store->read(1, 31, got.data(), 1));
+    assert(std::equal(got.begin(), got.end(), data.begin()));
+    std::cout << "[PASS] test_aligned_byte_write_bounds\n";
+}
+
 void test_aligned_byte_write_batches() {
     StoreFormatConfig cfg{4096, 64, 16ULL << 20};
     MemBlockDevice dev(cfg.total_bytes);
@@ -3498,6 +3521,7 @@ int main() {
     test_invalid_batch_does_not_leave_stale_sqe();
     test_recovery_barrier_retry();
     test_async_byte_write_reports_failed_submit();
+    test_aligned_byte_write_bounds();
     test_aligned_byte_write_batches();
     test_aligned_byte_read_batches();
     test_flush_avoids_map_scan();

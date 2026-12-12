@@ -1401,7 +1401,14 @@ bool Store::write_bytes_impl(
     if (len == 0 || len > UINT64_MAX - byte_off) {
         return false;
     }
-    {
+    // A single aligned AU is validated under the write lock in write().
+    // Larger requests must validate the entire range before the first batch.
+    const bool single = cfg_.au_size == kBlockAlign && len == kBlockAlign &&
+                        byte_off % kBlockAlign == 0;
+    if (single) {
+        if (byte_off / kBlockAlign >= UINT32_MAX)
+            return false;
+    } else {
         ReadGuard lk(mu_);
         auto it = objects_.find(obj_id);
         if (it == objects_.end()) {
