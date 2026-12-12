@@ -1,5 +1,7 @@
 #include <rawlogstore/adaptive_map.hpp>
 
+#include "test_hooks.hpp"
+
 #include <algorithm>
 #include <cstring>
 
@@ -546,6 +548,9 @@ void AdaptiveMap::collapse_birth_gen(uint16_t uniform_gen) {
 }
 
 AdaptiveMapStats AdaptiveMap::stats() const {
+#ifdef RAWLOG_TESTING
+    ++test_hooks::map_scans;
+#endif
     AdaptiveMapStats s;
     s.ram_bytes = sizeof(AdaptiveMap);
     for (const auto& [_, page] : pages_) {

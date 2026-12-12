@@ -1521,8 +1521,7 @@ public:
         return inner_.submit_batch(reqs);
     }
     bool flush() override {
-        if (fail_next_flush) {
-            fail_next_flush = false;
+        if (fail_flush_number && --fail_flush_number == 0) {
             return false;
         }
         return inner_.flush();
@@ -1532,7 +1531,7 @@ public:
     bool fail_data_reads = false;
     bool fail_next_pwrite = false;
     bool fail_next_submit = false;
-    bool fail_next_flush = false;
+    unsigned fail_flush_number = 0;
     std::atomic<bool> pause_next_pread{false};
     std::atomic<bool> in_pread{false};
     std::atomic<bool> release_pread{false};
@@ -3202,6 +3201,104 @@ void test_async_byte_io_and_submit_without_fsync() {
     std::cout << "[PASS] test_async_byte_io_and_submit_without_fsync\n";
 }
 
+void test_recovery_barrier_retry() {
+    // open() flushes recovered data, submits the proof, then flushes it.
+    for (unsigned fail_at : {1u, 2u, 3u}) {
+        StoreFormatConfig cfg{4096, 64, 16ULL << 20};
+        FailInjectMemDevice dev(cfg.total_bytes);
+        auto store = Store::format(&dev, cfg);
+        assert(store && store->create_object(1, 8));
+        auto data = make_pattern(4096, 1, 71);
+        assert(store->write(1, 0, data.data(), 1) && store->flush());
+        store.reset();
+        dev.fail_next_submit = fail_at == 2;
+        dev.fail_flush_number = fail_at == 1 ? 1 : fail_at == 3 ? 2 : 0;
+        OpenStatus status = OpenStatus::Ok;
+        assert(!Store::open(&dev, &status) && status == OpenStatus::IoError);
+        assert(!dev.fail_next_submit && !dev.fail_flush_number);
+        for (int i = 0; i < 2; ++i) {
+            auto recovered = Store::open(&dev, &status);
+            assert(recovered && status == OpenStatus::Ok);
+            std::vector<uint8_t> got(4096);
+            assert(recovered->read(1, 0, got.data(), 1) && got == data);
+        }
+    }
+    std::cout << "[PASS] test_recovery_barrier_retry\n";
+}
+
+void test_aligned_byte_write_batches() {
+    StoreFormatConfig cfg{4096, 64, 16ULL << 20};
+    MemBlockDevice dev(cfg.total_bytes);
+    auto store = Store::format(&dev, cfg);
+    assert(store && store->create_object(256, 512));
+    DeferredMemAsyncQueue queue(&dev);
+    auto data = make_pattern(4096, 32, 42);
+    // Cross both a stripe wrap and a map region boundary.
+    bool done = false;
+    store->write_bytes_async(
+        &queue, 256, 240 * 4096, data.data(), data.size(), [&](bool ok) {
+            assert(ok && !done);
+            done = true;
+        }
+    );
+    queue.submit_and_poll(1);
+    assert(done && store->flush());
+    assert(store->stats().writes_total == 1);
+    store.reset();
+    auto recovered = Store::open(&dev);
+    std::vector<uint8_t> got(data.size());
+    assert(
+        recovered && recovered->read(256, 240, got.data(), 32) && got == data
+    );
+    std::cout << "[PASS] test_aligned_byte_write_batches\n";
+}
+
+void test_aligned_byte_read_batches() {
+    StoreFormatConfig cfg{65536, 64, 32ULL << 20};
+    MemBlockDevice dev(cfg.total_bytes);
+    auto store = Store::format(&dev, cfg);
+    assert(store && store->create_object(1, 2));
+    auto data = make_pattern(cfg.au_size, 2, 43);
+    assert(store->write(1, 0, data.data(), 2) && store->flush());
+    DeferredMemAsyncQueue queue(&dev);
+    AlignedBuffer got(data.size(), 4096);
+    auto read = [&] {
+        bool done = false;
+        store->read_bytes_async(
+            &queue, 1, 0, got.ptr, data.size(), [&](bool ok) {
+                assert(ok && !done);
+                done = true;
+            }
+        );
+        queue.submit_and_poll(1);
+        assert(done && std::memcmp(data.data(), got.ptr, data.size()) == 0);
+    };
+    read();
+    assert(queue.reads_submitted == 1);
+    // The full-AU path must still respect dirty slices.
+    std::fill_n(data.data() + 65536, 4096, 0x33);
+    assert(store->write_bytes(1, 65536, data.data() + 65536, 4096));
+    read();
+    std::cout << "[PASS] test_aligned_byte_read_batches\n";
+}
+
+void test_flush_avoids_map_scan() {
+    StoreFormatConfig cfg{4096, 64, 16ULL << 20};
+    MemBlockDevice dev(cfg.total_bytes);
+    auto store = Store::format(&dev, cfg);
+    assert(store && store->create_object(1, 32));
+    auto data = make_pattern(4096, 1, 44);
+    test_hooks::map_scans = 0;
+    for (unsigned i = 0; i < 150; ++i) {
+        assert(store->write(1, 0, data.data(), 1));
+        assert(store->flush());
+    }
+    assert(test_hooks::map_scans == 0);
+    assert(store->stats().meta_compactions > 0);
+    assert(test_hooks::map_scans > 0);
+    std::cout << "[PASS] test_flush_avoids_map_scan\n";
+}
+
 void test_invalid_batch_does_not_leave_stale_sqe() {
     TestTempDir temp_dir;
     const std::string path = temp_dir.file("store.img");
@@ -3283,6 +3380,10 @@ int main() {
     test_unaligned_write_rmw_is_serialized();
     test_async_byte_io_and_submit_without_fsync();
     test_invalid_batch_does_not_leave_stale_sqe();
-    std::cout << "ALL 46 TESTS PASSED!\n";
+    test_recovery_barrier_retry();
+    test_aligned_byte_write_batches();
+    test_aligned_byte_read_batches();
+    test_flush_avoids_map_scan();
+    std::cout << "ALL TESTS PASSED!\n";
     return 0;
 }

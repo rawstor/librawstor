@@ -555,6 +555,47 @@ TEST(RawBackendTest, UriParams64kAuAndReopen) {
     }
 }
 
+TEST(RawBackendTest, WriteDistinguishesReadFailureFromFullStore) {
+    rawstor::tests::TmpDir dir;
+    std::string path = (dir.path() / "errors.img").string();
+    auto q = rawio::Queue::create(64);
+    auto b = run_task(
+        *q, rawstor::Backend::create(
+                *q, rawstd::URI("raw://" + path + "?size=16M&seg_aus=64")
+            )
+    );
+    auto id = make_uuid(72);
+    RawstorObjectSpec sp{};
+    sp.size = sp.chunk_size = 32ULL << 20;
+    sp.width = 1;
+    run_task(
+        *q,
+        b->create(make_uuid(73), id, 0, sp, RAWSTOR_MEMBER_DATA, make_uuid(74))
+    );
+    run_task(*q, b->set_object(RawstdUUID{}, id, 0, 0));
+    std::vector<uint8_t> data(1 << 20, 0x51);
+    ASSERT_EQ(
+        run_task(*q, b->pwrite(data.data(), data.size(), 0, true, 0)),
+        data.size()
+    );
+    try {
+        for (size_t pos = data.size(); pos < sp.size; pos += data.size())
+            run_task(*q, b->pwrite(data.data(), data.size(), pos, true, 0));
+        FAIL() << "Expected ENOSPC";
+    } catch (const std::system_error& e) {
+        EXPECT_EQ(e.code().value(), ENOSPC);
+    }
+    // Force a short read in the unaligned RMW on a durable, mapped AU.
+    ASSERT_EQ(::truncate(path.c_str(), 0), 0);
+    try {
+        run_task(*q, b->pwrite(data.data(), 1, 1, false, 0));
+        FAIL() << "Expected EIO";
+    } catch (const std::system_error& e) {
+        EXPECT_EQ(e.code().value(), EIO);
+    }
+    run_task(*q, b->close());
+}
+
 TEST(RawBackendTest, CorruptStoreNotWipedOnOpen) {
     rawstor::tests::TmpDir dir;
     std::string img_path = (dir.path() / "corrupt_protect.img").string();
