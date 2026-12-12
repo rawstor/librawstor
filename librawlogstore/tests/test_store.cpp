@@ -21,6 +21,7 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
+#include <xxhash.h>
 
 using namespace rawlog;
 
@@ -2574,7 +2575,42 @@ void test_non_durable_meta_gap_recovers() {
     std::cout << "[PASS] test_non_durable_meta_gap_recovers\n";
 }
 
-void test_meta_gap_truncates_suffix() {
+void test_replay_rejects_inconsistent_durability_proof() {
+    StoreFormatConfig cfg{4096, 64, 16ULL << 20};
+    MemBlockDevice dev(cfg.total_bytes);
+    auto store = Store::format(&dev, cfg);
+    assert(store);
+    for (unsigned id = 1; id <= 3; ++id) {
+        assert(store->create_object(id, 1));
+        assert(store->flush());
+    }
+    store.reset();
+
+    // A valid checksum must not let a later batch retract a proof already
+    // used by replay, or claim that its own data was previously flushed.
+    constexpr uint64_t offset = 8192 + 2 * kBlockAlign;
+    struct {
+        MetaBatchHeader hdr;
+        MetaRecord record;
+    } batch{};
+    static_assert(
+        sizeof(batch) == sizeof(MetaBatchHeader) + sizeof(MetaRecord)
+    );
+    assert(dev.pread_exact(offset, &batch, sizeof(batch)));
+    assert(batch.hdr.lsn == 3 && batch.hdr.durable_lsn == 2);
+    assert(batch.hdr.record_count == 1);
+    for (auto proof : {0, 3}) {
+        batch.hdr.durable_lsn = proof;
+        batch.hdr.header_and_body_hash = 0;
+        batch.hdr.header_and_body_hash = XXH3_64bits(&batch, sizeof(batch));
+        assert(dev.pwrite_exact(offset, &batch, sizeof(batch)));
+        OpenStatus status = OpenStatus::Ok;
+        assert(!Store::open(&dev, &status) && status == OpenStatus::Corrupt);
+    }
+    std::cout << "[PASS] test_replay_rejects_inconsistent_durability_proof\n";
+}
+
+void test_meta_gap_truncates_suffix(bool cross_segment) {
     MemBlockDevice dev(16ULL << 20);
     StoreFormatConfig cfg;
     cfg.au_size = 4096;
@@ -2589,9 +2625,17 @@ void test_meta_gap_truncates_suffix() {
     const std::string new_meta = "new-catalog";
     assert(store->write(1, 0, old_data.data(), 1));
     assert(store->flush());
+    if (cross_segment) {
+        // Leave the last PUT in this segment and its OBJ_META in the next.
+        for (uint32_t id = 2; id < cfg.seg_aus - 1; ++id) {
+            assert(store->create_object(id, 1));
+            assert(store->flush());
+        }
+    }
     assert(store->write(1, 0, new_data.data(), 1));
     assert(store->set_object_meta(1, new_meta.data(), new_meta.size()));
     assert(store->flush());
+    assert(store->stats().meta_segments == (cross_segment ? 2u : 1u));
     store.reset();
 
     uint64_t last_put_data_off = 0;
@@ -2637,7 +2681,8 @@ void test_meta_gap_truncates_suffix() {
     got_meta.clear();
     assert(reopened_twice->get_object_meta(1, got_meta));
     assert(got_meta.empty());
-    std::cout << "[PASS] test_meta_gap_truncates_suffix\n";
+    std::cout << "[PASS] test_meta_gap_truncates_suffix cross_segment="
+              << cross_segment << "\n";
 }
 
 void test_replay_delete_matches_live_commit() {
@@ -3542,7 +3587,9 @@ int main() {
     test_sub_au_drain_race_and_error_retry_and_quarantine();
     test_async_sub_au_drain_allows_same_loop_write();
     test_non_durable_meta_gap_recovers();
-    test_meta_gap_truncates_suffix();
+    test_replay_rejects_inconsistent_durability_proof();
+    test_meta_gap_truncates_suffix(false);
+    test_meta_gap_truncates_suffix(true);
     test_replay_delete_matches_live_commit();
     test_oversized_device_rejected();
     test_large_metadata_batches_split();

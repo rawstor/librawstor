@@ -3660,11 +3660,15 @@ Store::AsyncQuiesceGuard::~AsyncQuiesceGuard() {
     store->quiesce_cv_.notify_all();
 }
 
+static bool needs_data_hash(const MetaRecord& rec) {
+    auto op = static_cast<MetaOp>(rec.op);
+    return op == MetaOp::PUT || (op == MetaOp::PREPARE && rec.flags == 0);
+}
+
 Store::DataVerifyStatus
 Store::verify_batch_data_hashes(const std::vector<MetaRecord>& recs) {
     for (const auto& rec : recs) {
-        auto op = static_cast<MetaOp>(rec.op);
-        if (op == MetaOp::PUT || (op == MetaOp::PREPARE && rec.flags == 0)) {
+        if (needs_data_hash(rec)) {
             size_t nbytes = static_cast<size_t>(rec.len_aus) * cfg_.au_size;
             AlignedBuffer tmp(nbytes, kBlockAlign);
             if (!dev_->pread_exact(
@@ -3837,15 +3841,95 @@ bool Store::replay_meta_log(const Superblock& sb) {
         uint32_t next_off;
         uint32_t flags;
         uint32_t linked_next_seg = kInvalidSeg;
+        bool needs_verification = false;
         std::vector<MetaRecord> recs;
         std::vector<CompactDenseRegion> dense;
         PendingObjMeta obj_meta;
     };
-    std::vector<ParsedBatch> batches;
+    std::deque<ParsedBatch> pending;
+    uint64_t proven_durable = 0;
+    uint32_t final_seg = sb.meta_tail_seg;
+    uint32_t final_off = 0;
+    uint64_t final_lsn = sb.meta_tail_lsn;
+
+    std::unordered_map<uint32_t, std::vector<uint8_t>> deferred_obj_metas;
+    auto retain_range = [&](uint32_t pba, uint16_t len) {
+        if (static_cast<uint64_t>(pba) + len > total_data_aus_)
+            return false;
+        // Until the recovery barrier is durable, even overwritten or
+        // discarded data may be needed to verify the log on another open.
+        // Reuse the fresh allocator; open() rebuilds it from live state last.
+        mark_recovered_range(pba, len);
+        return true;
+    };
+    auto retain_record = [&](const MetaRecord& rec) {
+        switch (static_cast<MetaOp>(rec.op)) {
+        case MetaOp::PUT:
+        case MetaOp::PREPARE:
+        case MetaOp::COMPACT_LIVE:
+            return retain_range(rec.pba_au, rec.len_aus);
+        case MetaOp::COMPACT_HIST:
+            return retain_range(rec.pba_au, 1);
+        default:
+            return true;
+        }
+    };
+
+    auto apply_front = [&]() {
+        auto& b = pending.front();
+        if (b.flags == kBatchFlagNormal) {
+            for (const auto& rec : b.recs) {
+                if (!retain_record(rec))
+                    return false;
+                apply_replay_record(rec, deferred_obj_metas);
+            }
+        } else if (b.flags == kBatchFlagDenseRegion) {
+            for (const auto& dr : b.dense) {
+                for (uint32_t pba : dr.pba) {
+                    if (pba != kInvalidPba && !retain_range(pba, 1))
+                        return false;
+                }
+                auto it = objects_.find(dr.obj_id);
+                if (it == objects_.end()) {
+                    ObjectState obj;
+                    obj.id = dr.obj_id;
+                    auto dit = deferred_obj_metas.find(dr.obj_id);
+                    if (dit != deferred_obj_metas.end()) {
+                        obj.meta_blob = std::move(dit->second);
+                        deferred_obj_metas.erase(dit);
+                    }
+                    it = objects_.emplace(dr.obj_id, std::move(obj)).first;
+                }
+                it->second.live.import_dense_region(dr);
+            }
+        } else if (b.flags == kBatchFlagObjMeta) {
+            auto it = objects_.find(b.obj_meta.obj_id);
+            if (it != objects_.end()) {
+                it->second.meta_blob = std::move(b.obj_meta.blob);
+                deferred_obj_metas.erase(b.obj_meta.obj_id);
+            } else {
+                deferred_obj_metas[b.obj_meta.obj_id] =
+                    std::move(b.obj_meta.blob);
+            }
+        }
+
+        if (b.linked_next_seg != kInvalidSeg) {
+            final_seg = b.linked_next_seg;
+            final_off = 0;
+        } else {
+            final_seg = b.seg_id;
+            final_off = b.next_off;
+        }
+        final_lsn = b.lsn + 1;
+        recovery_barrier_needed_ =
+            !(b.flags == kBatchFlagNormal && b.recs.empty() &&
+              b.durable_lsn + 1 == b.lsn);
+        pending.pop_front();
+        return true;
+    };
+
     meta_chain_.clear();
 
-    // Streaming read: 1 META segment at a time (e.g. 4 MiB buffer, never
-    // allocates full log!)
     AlignedBuffer seg_buf(seg_bytes_, kBlockAlign);
     uint32_t cur_seg = sb.meta_tail_seg;
     uint64_t expected_lsn = sb.meta_tail_lsn;
@@ -3878,7 +3962,13 @@ bool Store::replay_meta_log(const Superblock& sb) {
                 break;
             }
 
-            ParsedBatch pb;
+            // Earlier proofs may already have released batches without a
+            // data read. A contradictory proof cannot safely be replayed.
+            if (batch.hdr.durable_lsn < proven_durable ||
+                batch.hdr.durable_lsn >= batch.hdr.lsn)
+                return false;
+            proven_durable = batch.hdr.durable_lsn;
+            auto& pb = pending.emplace_back();
             pb.lsn = batch.hdr.lsn;
             pb.durable_lsn = batch.hdr.durable_lsn;
             pb.seg_id = cur_seg;
@@ -3889,6 +3979,9 @@ bool Store::replay_meta_log(const Superblock& sb) {
                 if (pb.flags == kBatchFlagNormal) {
                     pb.recs.assign(
                         batch.recs, batch.recs + batch.hdr.record_count
+                    );
+                    pb.needs_verification = std::any_of(
+                        pb.recs.begin(), pb.recs.end(), needs_data_hash
                     );
                     if (static_cast<MetaOp>(pb.recs[0].op) ==
                         MetaOp::LINK_NEXT_SEG) {
@@ -3909,7 +4002,15 @@ bool Store::replay_meta_log(const Superblock& sb) {
                 );
             }
 
-            batches.push_back(std::move(pb));
+            // Only a PUT or PREPARE awaiting a durability proof can stop
+            // replay. Preserve everything behind it in journal order.
+            while (!pending.empty()) {
+                const auto& front = pending.front();
+                if (front.lsn > proven_durable && front.needs_verification)
+                    break;
+                if (!apply_front())
+                    return false;
+            }
             pos += batch.hdr.total_bytes;
             expected_lsn++;
             if (next_seg != kInvalidSeg)
@@ -3921,104 +4022,24 @@ bool Store::replay_meta_log(const Superblock& sb) {
         cur_seg = next_seg;
     }
 
-    uint64_t proven_durable = batches.empty() ? 0 : batches.back().durable_lsn;
-    uint32_t final_seg = sb.meta_tail_seg;
-    uint32_t final_off = 0;
-    uint64_t final_lsn = sb.meta_tail_lsn;
-
-    std::unordered_map<uint32_t, std::vector<uint8_t>> deferred_obj_metas;
-    auto retain_range = [&](uint32_t pba, uint16_t len) {
-        if (static_cast<uint64_t>(pba) + len > total_data_aus_)
+    // No later header can vouch for the remaining suffix.
+    while (!pending.empty()) {
+        auto status = verify_batch_data_hashes(pending.front().recs);
+        if (status == DataVerifyStatus::IoError) {
+            replay_io_error_ = true;
             return false;
-        // Until the recovery barrier is durable, even overwritten or
-        // discarded data may be needed to verify the log on another open.
-        // Reuse the fresh allocator; open() rebuilds it from live state last.
-        mark_recovered_range(pba, len);
-        return true;
-    };
-    auto retain_record = [&](const MetaRecord& rec) {
-        switch (static_cast<MetaOp>(rec.op)) {
-        case MetaOp::PUT:
-        case MetaOp::PREPARE:
-        case MetaOp::COMPACT_LIVE:
-            return retain_range(rec.pba_au, rec.len_aus);
-        case MetaOp::COMPACT_HIST:
-            return retain_range(rec.pba_au, 1);
-        default:
-            return true;
         }
-    };
-
-    size_t accepted_batches = 0;
-    for (size_t batch_idx = 0; batch_idx < batches.size(); ++batch_idx) {
-        const auto& b = batches[batch_idx];
-        if (b.lsn > proven_durable && b.flags == kBatchFlagNormal) {
-            DataVerifyStatus verify_status = verify_batch_data_hashes(b.recs);
-            if (verify_status == DataVerifyStatus::IoError) {
-                replay_io_error_ = true;
-                return false;
+        if (status == DataVerifyStatus::Mismatch) {
+            recovery_barrier_needed_ = true;
+            if (pending.size() > 1) {
+                const auto& suffix = pending[1];
+                recovery_suffix_off_ =
+                    seg_to_disk_offset(suffix.seg_id) + suffix.batch_off;
             }
-            if (verify_status == DataVerifyStatus::Mismatch) {
-                if (batch_idx + 1 < batches.size()) {
-                    const auto& suffix = batches[batch_idx + 1];
-                    recovery_suffix_off_ =
-                        seg_to_disk_offset(suffix.seg_id) + suffix.batch_off;
-                }
-                break;
-            }
+            break;
         }
-        if (b.flags == kBatchFlagNormal) {
-            for (const auto& rec : b.recs) {
-                if (!retain_record(rec))
-                    return false;
-                apply_replay_record(rec, deferred_obj_metas);
-            }
-        } else if (b.flags == kBatchFlagDenseRegion) {
-            for (const auto& dr : b.dense) {
-                for (uint32_t pba : dr.pba) {
-                    if (pba != kInvalidPba && !retain_range(pba, 1))
-                        return false;
-                }
-                auto it = objects_.find(dr.obj_id);
-                if (it == objects_.end()) {
-                    ObjectState obj;
-                    obj.id = dr.obj_id;
-                    auto dit = deferred_obj_metas.find(dr.obj_id);
-                    if (dit != deferred_obj_metas.end()) {
-                        obj.meta_blob = std::move(dit->second);
-                        deferred_obj_metas.erase(dit);
-                    }
-                    it = objects_.emplace(dr.obj_id, std::move(obj)).first;
-                }
-                it->second.live.import_dense_region(dr);
-            }
-        } else if (b.flags == kBatchFlagObjMeta) {
-            auto it = objects_.find(b.obj_meta.obj_id);
-            if (it != objects_.end()) {
-                it->second.meta_blob = b.obj_meta.blob;
-                deferred_obj_metas.erase(b.obj_meta.obj_id);
-            } else {
-                deferred_obj_metas[b.obj_meta.obj_id] = b.obj_meta.blob;
-            }
-        }
-
-        if (b.linked_next_seg != kInvalidSeg) {
-            final_seg = b.linked_next_seg;
-            final_off = 0;
-        } else {
-            final_seg = b.seg_id;
-            final_off = b.next_off;
-        }
-        final_lsn = b.lsn + 1;
-        ++accepted_batches;
-    }
-
-    if (accepted_batches == batches.size() && !batches.empty()) {
-        const auto& last = batches.back();
-        if (last.flags == kBatchFlagNormal && last.recs.empty() &&
-            last.durable_lsn + 1 == last.lsn) {
-            recovery_barrier_needed_ = false;
-        }
+        if (!apply_front())
+            return false;
     }
 
     // Trim meta_chain_ to only segments up through final_seg (discard any
