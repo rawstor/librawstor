@@ -40,8 +40,8 @@ using rawstor::mdsserver::ObjectDescriptor;
 using rawstor::mdsserver::ObjectLayout;
 using rawstor::mdsserver::ObjectStore;
 using rawstor::mdsserver::Operation;
-using rawstor::mdsserver::OperationKind;
 using rawstor::mdsserver::OperationState;
+using rawstor::mdsserver::OperationType;
 using rawstor::mdsserver::Opts;
 using rawstor::mdsserver::PlacementPolicy;
 using rawstor::mdsserver::Reconfiguration;
@@ -2431,7 +2431,7 @@ Operation mirrors_of(const RawstdUUID& object, unsigned width) {
     Operation ask;
     ask.id = make_id();
     ask.object = object;
-    ask.kind = OperationKind::mirrors;
+    ask.type = OperationType::mirrors;
     ask.width = width;
     return ask;
 }
@@ -2442,7 +2442,7 @@ Operation migrate_of(
     Operation ask;
     ask.id = make_id();
     ask.object = object;
-    ask.kind = OperationKind::migrate;
+    ask.type = OperationType::migrate;
     if (rawstd_uuid_from_string(&ask.from, from) < 0) {
         RAWSTD_THROW_ERRNO();
     }
@@ -2469,7 +2469,7 @@ TEST_F(ObjectStoreTest, an_object_has_no_operation_until_one_starts) {
     Operation started = store.operation_start(RawstdUUID{}, ask);
     EXPECT_EQ(started.state, OperationState::running);
     EXPECT_EQ(rawstd_uuid_cmp(&started.id, &ask.id), 0);
-    EXPECT_EQ(started.kind, OperationKind::mirrors);
+    EXPECT_EQ(started.type, OperationType::mirrors);
     EXPECT_EQ(started.width, 2u);
 
     std::optional<Operation> stored = store.operation(id);
@@ -2557,7 +2557,7 @@ TEST_F(ObjectStoreTest, an_operation_ask_has_to_fit_its_kind) {
     EXPECT_EQ(code(mirrors_of(id, 0)), EINVAL);
     EXPECT_EQ(code(mirrors_of(id, 256)), EINVAL);
     Operation drain = migrate_of(id, ost1);
-    drain.kind = OperationKind::drain;
+    drain.type = OperationType::drain;
     drain.to = migrate_of(id, ost2).from;
     EXPECT_EQ(code(drain), EINVAL);
     Operation nothing = migrate_of(id, ost1);
@@ -2620,13 +2620,13 @@ RawstdUUID other_than(unsigned count, const RawstdUUID& ost) {
 }
 
 Operation operation_on(
-    const RawstdUUID& object, OperationKind kind, unsigned width = 0,
+    const RawstdUUID& object, OperationType type, unsigned width = 0,
     const RawstdUUID& from = {}, const RawstdUUID& to = {}
 ) {
     Operation ask;
     ask.id = make_id();
     ask.object = object;
-    ask.kind = kind;
+    ask.type = type;
     ask.width = width;
     ask.from = from;
     ask.to = to;
@@ -2675,7 +2675,7 @@ TEST_F(ReconfigurationTest, migrating_the_one_copy_records_the_change) {
     const ObjectLayout layout = store.open(id, RawstdUUID{});
     const RawstdUUID a = layout.chunks[0][0].ost_id;
     store.operation_start(
-        RawstdUUID{}, operation_on(id, OperationKind::migrate, 0, a)
+        RawstdUUID{}, operation_on(id, OperationType::migrate, 0, a)
     );
 
     RawstdUUID owner = make_id();
@@ -2732,7 +2732,7 @@ TEST_F(ReconfigurationTest, a_chunk_with_a_plan_answers_with_it) {
     RawstdUUID id = make_object(store, 1);
     const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
     store.operation_start(
-        RawstdUUID{}, operation_on(id, OperationKind::migrate, 0, a)
+        RawstdUUID{}, operation_on(id, OperationType::migrate, 0, a)
     );
     RawstdUUID key = make_id();
     Reconfiguration first =
@@ -2752,7 +2752,7 @@ TEST_F(ReconfigurationTest, a_destination_the_operation_names_is_taken) {
     const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
     const RawstdUUID to = other_than(4, a);
     store.operation_start(
-        RawstdUUID{}, operation_on(id, OperationKind::migrate, 0, a, to)
+        RawstdUUID{}, operation_on(id, OperationType::migrate, 0, a, to)
     );
     Reconfiguration plan = store.reconfigure_begin(
         RawstdUUID{}, id, 0, op_of(store, id), make_id()
@@ -2772,7 +2772,7 @@ TEST_F(ReconfigurationTest, a_destination_the_chunk_cannot_take_is_refused) {
     ASSERT_EQ(source.slots.size(), 3u);
     store.operation_start(
         RawstdUUID{}, operation_on(
-                          id, OperationKind::migrate, 0, source.slots[0].ost_id,
+                          id, OperationType::migrate, 0, source.slots[0].ost_id,
                           source.slots[1].ost_id
                       )
     );
@@ -2795,7 +2795,7 @@ TEST_F(
     RawstdUUID id = make_object(store, 1);
     const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
     store.operation_start(
-        RawstdUUID{}, operation_on(id, OperationKind::mirrors, 2)
+        RawstdUUID{}, operation_on(id, OperationType::mirrors, 2)
     );
     Reconfiguration plan = store.reconfigure_begin(
         RawstdUUID{}, id, 0, op_of(store, id), make_id()
@@ -2833,7 +2833,7 @@ TEST_F(ReconfigurationTest, growing_to_an_odd_width_replaces_the_witness) {
     );
     ASSERT_EQ(source.slots.size(), 3u);
     store.operation_start(
-        RawstdUUID{}, operation_on(id, OperationKind::mirrors, 3)
+        RawstdUUID{}, operation_on(id, OperationType::mirrors, 3)
     );
     Reconfiguration plan = store.reconfigure_begin(
         RawstdUUID{}, id, 0, op_of(store, id), make_id()
@@ -2865,7 +2865,7 @@ TEST_F(ReconfigurationTest, shrinking_takes_away_the_witness_and_a_copy) {
         id, 0, store.open(id, RawstdUUID{}).memberships[0].revision
     );
     store.operation_start(
-        RawstdUUID{}, operation_on(id, OperationKind::mirrors, 1)
+        RawstdUUID{}, operation_on(id, OperationType::mirrors, 1)
     );
     Reconfiguration plan = store.reconfigure_begin(
         RawstdUUID{}, id, 0, op_of(store, id), make_id()
@@ -2894,7 +2894,7 @@ TEST_F(ReconfigurationTest, shrinking_to_an_even_width_adds_a_witness) {
     );
     ASSERT_EQ(source.slots.size(), 3u);
     store.operation_start(
-        RawstdUUID{}, operation_on(id, OperationKind::mirrors, 2)
+        RawstdUUID{}, operation_on(id, OperationType::mirrors, 2)
     );
     Reconfiguration plan = store.reconfigure_begin(
         RawstdUUID{}, id, 0, op_of(store, id), make_id()
@@ -2924,7 +2924,7 @@ TEST_F(ReconfigurationTest, a_chunk_with_nothing_to_change_is_not_begun) {
     // No operation, a different one, an object that is not there.
     EXPECT_EQ(begin(), ENOENT);
     store.operation_start(
-        RawstdUUID{}, operation_on(id, OperationKind::mirrors, 2)
+        RawstdUUID{}, operation_on(id, OperationType::mirrors, 2)
     );
     EXPECT_EQ(begin(), ENODATA);
     EXPECT_EQ(
@@ -2958,7 +2958,7 @@ TEST_F(
     const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
     const RawstdUUID other = other_than(4, a);
     store.operation_start(
-        RawstdUUID{}, operation_on(id, OperationKind::migrate, 0, other)
+        RawstdUUID{}, operation_on(id, OperationType::migrate, 0, other)
     );
     EXPECT_EQ(
         errno_of([&] {
@@ -2976,7 +2976,7 @@ TEST_F(ReconfigurationTest, an_unsatisfiable_placement_records_nothing) {
     ObjectStore& store = make_hosts_store(2);
     RawstdUUID id = make_object(store, 1);
     store.operation_start(
-        RawstdUUID{}, operation_on(id, OperationKind::mirrors, 2)
+        RawstdUUID{}, operation_on(id, OperationType::mirrors, 2)
     );
     EXPECT_EQ(
         errno_of([&] {
@@ -2993,7 +2993,7 @@ TEST_F(ReconfigurationTest, the_chunks_of_an_object_have_plans_of_their_own) {
     ObjectStore& store = make_hosts_store(4);
     RawstdUUID id = make_object(store, 1, 2);
     store.operation_start(
-        RawstdUUID{}, operation_on(id, OperationKind::mirrors, 2)
+        RawstdUUID{}, operation_on(id, OperationType::mirrors, 2)
     );
     Reconfiguration first = store.reconfigure_begin(
         RawstdUUID{}, id, 0, op_of(store, id), make_id()
@@ -3015,7 +3015,7 @@ TEST_F(ReconfigurationTest, a_plan_is_taken_over_once_its_lease_ran_out) {
     ObjectStore& store = make_hosts_store(4, opts);
     RawstdUUID id = make_object(store, 1);
     store.operation_start(
-        RawstdUUID{}, operation_on(id, OperationKind::mirrors, 2)
+        RawstdUUID{}, operation_on(id, OperationType::mirrors, 2)
     );
     RawstdUUID first_owner = make_id();
     Reconfiguration plan = store.reconfigure_begin(
@@ -3055,7 +3055,7 @@ TEST_F(ReconfigurationTest, a_plan_that_has_its_lease_is_not_taken_over) {
     ObjectStore& store = make_hosts_store(4, opts);
     RawstdUUID id = make_object(store, 1);
     store.operation_start(
-        RawstdUUID{}, operation_on(id, OperationKind::mirrors, 2)
+        RawstdUUID{}, operation_on(id, OperationType::mirrors, 2)
     );
     RawstdUUID owner = make_id();
     Reconfiguration plan =
@@ -3085,7 +3085,7 @@ TEST_F(ReconfigurationTest, a_plan_that_commits_publishes_its_settled_record) {
     RawstdUUID id = make_object(store, 1);
     const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
     store.operation_start(
-        RawstdUUID{}, operation_on(id, OperationKind::migrate, 0, a)
+        RawstdUUID{}, operation_on(id, OperationType::migrate, 0, a)
     );
     Reconfiguration plan = store.reconfigure_begin(
         RawstdUUID{}, id, 0, op_of(store, id), make_id()
@@ -3178,7 +3178,7 @@ TEST_F(ReconfigurationTest, a_plan_that_aborts_keeps_the_members_it_had) {
     RawstdUUID id = make_object(store, 1);
     const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
     store.operation_start(
-        RawstdUUID{}, operation_on(id, OperationKind::migrate, 0, a)
+        RawstdUUID{}, operation_on(id, OperationType::migrate, 0, a)
     );
     Reconfiguration plan = store.reconfigure_begin(
         RawstdUUID{}, id, 0, op_of(store, id), make_id()
@@ -3230,7 +3230,7 @@ TEST_F(ReconfigurationTest, an_object_being_changed_is_kept_as_it_is) {
     ObjectStore& store = make_hosts_store(4);
     RawstdUUID id = make_object(store, 1);
     const Operation operation = store.operation_start(
-        RawstdUUID{}, operation_on(id, OperationKind::mirrors, 2)
+        RawstdUUID{}, operation_on(id, OperationType::mirrors, 2)
     );
     auto resize = [&] {
         return errno_of([&] {
@@ -3274,7 +3274,7 @@ TEST_F(ReconfigurationTest, finishing_a_change_of_mirrors_sets_the_width) {
     ObjectStore& store = make_hosts_store(4);
     RawstdUUID id = make_object(store, 1, 2);
     const Operation operation = store.operation_start(
-        RawstdUUID{}, operation_on(id, OperationKind::mirrors, 2)
+        RawstdUUID{}, operation_on(id, OperationType::mirrors, 2)
     );
     auto finish = [&](const RawstdUUID& operation_id) {
         return errno_of([&] {
@@ -3319,7 +3319,7 @@ TEST_F(ReconfigurationTest, a_member_that_holds_a_version_does_not_leave) {
     const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
     store.commit_version(RawstdUUID{}, id, make_id(), {VersionMember{0, a}});
     const Operation move = store.operation_start(
-        RawstdUUID{}, operation_on(id, OperationKind::migrate, 0, a)
+        RawstdUUID{}, operation_on(id, OperationType::migrate, 0, a)
     );
     EXPECT_EQ(
         errno_of([&] {
@@ -3334,7 +3334,7 @@ TEST_F(ReconfigurationTest, a_member_that_holds_a_version_does_not_leave) {
     // Adding a member is allowed.
     store.operation_finish(RawstdUUID{}, id, move.id);
     store.operation_start(
-        RawstdUUID{}, operation_on(id, OperationKind::mirrors, 2)
+        RawstdUUID{}, operation_on(id, OperationType::mirrors, 2)
     );
     store.reconfigure_begin(RawstdUUID{}, id, 0, op_of(store, id), make_id());
 }
@@ -3347,7 +3347,7 @@ TEST_F(ReconfigurationTest, a_pending_release_outlives_the_plan_and_object) {
     const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
     const RawstdUUID b = other_than(2, a);
     const Operation move = store.operation_start(
-        RawstdUUID{}, operation_on(id, OperationKind::migrate, 0, a)
+        RawstdUUID{}, operation_on(id, OperationType::migrate, 0, a)
     );
     Reconfiguration aborted = store.reconfigure_begin(
         RawstdUUID{}, id, 0, op_of(store, id), make_id()
@@ -3364,7 +3364,7 @@ TEST_F(ReconfigurationTest, a_pending_release_outlives_the_plan_and_object) {
     EXPECT_EQ(begin(), EINVAL);
     store.operation_finish(RawstdUUID{}, id, move.id);
     const Operation named = store.operation_start(
-        RawstdUUID{}, operation_on(id, OperationKind::migrate, 0, a, b)
+        RawstdUUID{}, operation_on(id, OperationType::migrate, 0, a, b)
     );
     EXPECT_EQ(begin(), EINVAL);
 
@@ -3401,7 +3401,7 @@ TEST_F(ReconfigurationTest, an_ost_a_plan_places_on_stays_in_the_topology) {
     const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
     const RawstdUUID b = other_than(2, a);
     store.operation_start(
-        RawstdUUID{}, operation_on(id, OperationKind::migrate, 0, a)
+        RawstdUUID{}, operation_on(id, OperationType::migrate, 0, a)
     );
     store.reconfigure_begin(RawstdUUID{}, id, 0, op_of(store, id), make_id());
     leave(store, make_hosts(2).select({b}).osts().front());
@@ -3415,14 +3415,14 @@ TEST_F(ReconfigurationTest, an_operation_is_joined_after_its_destination_left) {
     const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
     const RawstdUUID b = other_than(2, a);
     const Operation move = store.operation_start(
-        RawstdUUID{}, operation_on(id, OperationKind::migrate, 0, a, b)
+        RawstdUUID{}, operation_on(id, OperationType::migrate, 0, a, b)
     );
     leave(store, make_hosts(2).select({b}).osts().front());
     EXPECT_EQ(store.topology()->osts().size(), 1u);
     EXPECT_TRUE(same(
         store
             .operation_start(
-                RawstdUUID{}, operation_on(id, OperationKind::migrate, 0, a, b)
+                RawstdUUID{}, operation_on(id, OperationType::migrate, 0, a, b)
             )
             .id,
         move.id
@@ -3437,7 +3437,7 @@ TEST_F(ReconfigurationTest, a_retry_does_not_answer_with_what_came_after) {
     ObjectStore& store = make_hosts_store(4, opts);
     RawstdUUID id = make_object(store, 1);
     store.operation_start(
-        RawstdUUID{}, operation_on(id, OperationKind::mirrors, 2)
+        RawstdUUID{}, operation_on(id, OperationType::mirrors, 2)
     );
     const RawstdUUID first = make_id();
     const RawstdUUID begin_key = make_id();
@@ -3477,7 +3477,7 @@ TEST_F(ReconfigurationTest, a_version_is_not_registered_on_a_member_that_left) {
     RawstdUUID id = make_object(store, 1);
     const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
     const Operation move = store.operation_start(
-        RawstdUUID{}, operation_on(id, OperationKind::migrate, 0, a)
+        RawstdUUID{}, operation_on(id, OperationType::migrate, 0, a)
     );
     Reconfiguration plan =
         store.reconfigure_begin(RawstdUUID{}, id, 0, move.id, make_id());
@@ -3507,7 +3507,7 @@ TEST_F(
     const RawstdUUID version = make_id();
     store.commit_version(RawstdUUID{}, id, version, {VersionMember{0, a}});
     const Operation grow = store.operation_start(
-        RawstdUUID{}, operation_on(id, OperationKind::mirrors, 2)
+        RawstdUUID{}, operation_on(id, OperationType::mirrors, 2)
     );
     Reconfiguration plan =
         store.reconfigure_begin(RawstdUUID{}, id, 0, grow.id, make_id());
@@ -3525,14 +3525,14 @@ TEST_F(ReconfigurationTest, a_replaced_operation_answers_no_one) {
     ObjectStore& store = make_hosts_store(4);
     RawstdUUID id = make_object(store, 1);
     const RawstdUUID key = make_id();
-    const Operation ask = operation_on(id, OperationKind::mirrors, 1);
+    const Operation ask = operation_on(id, OperationType::mirrors, 1);
     const Operation first = store.operation_start(key, ask);
     EXPECT_TRUE(same(store.operation_start(key, ask).id, first.id));
     store.operation_finish(RawstdUUID{}, id, first.id);
     // A begin that joins nothing but was answered for the first operation.
     const Operation move = store.operation_start(
         RawstdUUID{}, operation_on(
-                          id, OperationKind::migrate, 0,
+                          id, OperationType::migrate, 0,
                           store.open(id, RawstdUUID{}).chunks[0][0].ost_id
                       )
     );
@@ -3542,7 +3542,7 @@ TEST_F(ReconfigurationTest, a_replaced_operation_answers_no_one) {
     store.reconfigure_abort(make_id(), plan.plan_id, 1);
     store.operation_finish(RawstdUUID{}, id, move.id);
     store.operation_start(
-        RawstdUUID{}, operation_on(id, OperationKind::mirrors, 2)
+        RawstdUUID{}, operation_on(id, OperationType::mirrors, 2)
     );
 
     EXPECT_EQ(errno_of([&] { store.operation_start(key, ask); }), ESTALE);
@@ -3573,7 +3573,7 @@ TEST_F(ReconfigurationTest, a_claim_of_an_earlier_generation_is_not_repeated) {
     ObjectStore& store = make_hosts_store(4, opts);
     RawstdUUID id = make_object(store, 1);
     const Operation grow = store.operation_start(
-        RawstdUUID{}, operation_on(id, OperationKind::mirrors, 2)
+        RawstdUUID{}, operation_on(id, OperationType::mirrors, 2)
     );
     const RawstdUUID first = make_id();
     Reconfiguration plan =
@@ -3596,7 +3596,7 @@ TEST_F(ReconfigurationTest, reconstruct_drops_the_plans) {
     RawstdUUID id = make_object(store, 1);
     const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
     const Operation grow = store.operation_start(
-        RawstdUUID{}, operation_on(id, OperationKind::mirrors, 2)
+        RawstdUUID{}, operation_on(id, OperationType::mirrors, 2)
     );
     Reconfiguration plan =
         store.reconfigure_begin(RawstdUUID{}, id, 0, grow.id, make_id());
@@ -3616,7 +3616,7 @@ TEST_F(ReconfigurationTest, a_change_too_wide_to_record_is_refused) {
     ObjectStore& store = make_hosts_store(256);
     RawstdUUID id = make_object(store, 254);
     store.operation_start(
-        RawstdUUID{}, operation_on(id, OperationKind::mirrors, 255)
+        RawstdUUID{}, operation_on(id, OperationType::mirrors, 255)
     );
     EXPECT_EQ(
         errno_of([&] {
@@ -3637,7 +3637,7 @@ TEST_F(
     RawstdUUID id = make_object(store, 1);
     const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
     store.operation_start(
-        RawstdUUID{}, operation_on(id, OperationKind::migrate, 0, a)
+        RawstdUUID{}, operation_on(id, OperationType::migrate, 0, a)
     );
     Reconfiguration plan = store.reconfigure_begin(
         RawstdUUID{}, id, 0, op_of(store, id), make_id()

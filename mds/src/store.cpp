@@ -117,14 +117,14 @@ constexpr const char* SCHEMA =
     ") WITHOUT ROWID;"
     /*
      * The operation of an object (docs/migration.md, "MDS side"), at most
-     * one: `kind`, `from_ost`, `to_ost` and `width` are what it asks for,
+     * one: `type`, `from_ost`, `to_ost` and `width` are what it asks for,
      * `state` an OperationState.
      */
     "CREATE TABLE IF NOT EXISTS operations ("
     "  object_id BLOB PRIMARY KEY"
     "    REFERENCES objects(id) ON DELETE CASCADE,"
     "  operation_id BLOB NOT NULL,"
-    "  kind INTEGER NOT NULL,"
+    "  type INTEGER NOT NULL,"
     "  from_ost BLOB NOT NULL,"
     "  to_ost BLOB NOT NULL,"
     "  width INTEGER NOT NULL,"
@@ -1014,7 +1014,7 @@ namespace {
 std::optional<Operation>
 load_operation(Database& db, const RawstdUUID& object) {
     auto select = db.prepare(
-        "SELECT operation_id, kind, from_ost, to_ost, width, state"
+        "SELECT operation_id, type, from_ost, to_ost, width, state"
         " FROM operations WHERE object_id = ?;"
     );
     select->bind_blob(1, object.bytes, sizeof(object.bytes));
@@ -1024,7 +1024,7 @@ load_operation(Database& db, const RawstdUUID& object) {
     Operation ret;
     select->column_uuid(0, &ret.id);
     ret.object = object;
-    ret.kind = static_cast<OperationKind>(select->column_int64(1));
+    ret.type = static_cast<OperationType>(select->column_int64(1));
     select->column_uuid(2, &ret.from);
     select->column_uuid(3, &ret.to);
     ret.width = static_cast<unsigned>(select->column_int64(4));
@@ -1039,21 +1039,21 @@ bool in_topology(Database& db, const RawstdUUID& ost) {
 }
 
 bool same_ask(const Operation& a, const Operation& b) {
-    return a.kind == b.kind && rawstd_uuid_cmp(&a.from, &b.from) == 0 &&
+    return a.type == b.type && rawstd_uuid_cmp(&a.from, &b.from) == 0 &&
            rawstd_uuid_cmp(&a.to, &b.to) == 0 && a.width == b.width;
 }
 
-/* Whether `ask` fits its kind: the fields a kind does not use are nil or 0. */
+/* Whether `ask` fits its type: the fields a type does not use are nil or 0. */
 bool well_formed(const Operation& ask) {
     const bool from = !rawstd_uuid_is_nil(&ask.from);
     const bool to = !rawstd_uuid_is_nil(&ask.to);
-    switch (ask.kind) {
-    case OperationKind::migrate:
+    switch (ask.type) {
+    case OperationType::migrate:
         return from && ask.width == 0 &&
                !(to && rawstd_uuid_cmp(&ask.from, &ask.to) == 0);
-    case OperationKind::mirrors:
+    case OperationType::mirrors:
         return !from && !to && ask.width >= 1 && ask.width <= UINT8_MAX;
-    case OperationKind::drain:
+    case OperationType::drain:
         return from && !to && ask.width == 0;
     }
     return false;
@@ -1103,12 +1103,12 @@ Operation ObjectStore::operation_start(
         }
         auto insert = _db->prepare(
             "INSERT OR REPLACE INTO operations"
-            " (object_id, operation_id, kind, from_ost, to_ost, width, state)"
+            " (object_id, operation_id, type, from_ost, to_ost, width, state)"
             " VALUES (?, ?, ?, ?, ?, ?, ?);"
         );
         insert->bind_blob(1, ask.object.bytes, sizeof(ask.object.bytes))
             .bind_blob(2, ask.id.bytes, sizeof(ask.id.bytes))
-            .bind_int64(3, static_cast<uint64_t>(ask.kind))
+            .bind_int64(3, static_cast<uint64_t>(ask.type))
             .bind_blob(4, ask.from.bytes, sizeof(ask.from.bytes))
             .bind_blob(5, ask.to.bytes, sizeof(ask.to.bytes))
             .bind_int64(6, ask.width)
@@ -1179,7 +1179,7 @@ Operation ObjectStore::operation_finish(
         RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
     }
     if (current->state == OperationState::running &&
-        current->kind == OperationKind::mirrors) {
+        current->type == OperationType::mirrors) {
         // New chunks take the width once every chunk there is has it.
         auto other = _db->prepare(
             "SELECT 1 FROM chunks c WHERE c.object_id = ? AND c.published"
@@ -1552,7 +1552,7 @@ Reconfiguration ObjectStore::reconfigure_begin(
 
     unsigned width = data_width;
     std::vector<bool> leaving(members.size(), false);
-    if (operation->kind == OperationKind::mirrors) {
+    if (operation->type == OperationType::mirrors) {
         width = operation->width;
         if (width == data_width) {
             RAWSTD_THROW_SYSTEM_ERROR(ENODATA);
@@ -1615,7 +1615,7 @@ Reconfiguration ObjectStore::reconfigure_begin(
         }
     }
     if (std::find(leaving.begin(), leaving.end(), true) == leaving.end() &&
-        operation->kind != OperationKind::mirrors) {
+        operation->type != OperationType::mirrors) {
         RAWSTD_THROW_SYSTEM_ERROR(ENODATA);
     }
 
@@ -1675,7 +1675,7 @@ Reconfiguration ObjectStore::reconfigure_begin(
     }
     const Topology pool = loaded.select(pool_ids);
     std::vector<PlacementSlot> added;
-    if (operation->kind == OperationKind::migrate &&
+    if (operation->type == OperationType::migrate &&
         !rawstd_uuid_is_nil(&operation->to)) {
         const TopologyOST* to = nullptr;
         for (const TopologyOST& ost : pool.osts()) {

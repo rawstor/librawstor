@@ -100,7 +100,7 @@ A change of an object's members is an operation on the object, carried out
 one chunk at a time by reconfiguration plans
 ([Migration](migration.md#mds-side)).
 
-`operations` holds at most one row per object: what is asked for (`kind`:
+`operations` holds at most one row per object: what is asked for (`type`:
 `1` migrate, `2` mirrors, `3` drain; `from_ost`, `to_ost`, `width`) and its
 `state` (`1` running, `2` aborting, `3` done).
 
@@ -135,7 +135,7 @@ classDiagram
     class operations {
       object_id PK
       operation_id
-      kind
+      type
       from_ost
       to_ost
       width

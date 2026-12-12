@@ -113,7 +113,7 @@ struct ResizeResult {
  * `drain` migrates every slot off the entry `from`. Unused fields are nil
  * or 0.
  */
-enum class OperationKind : unsigned { migrate = 1, mirrors = 2, drain = 3 };
+enum class OperationType : unsigned { migrate = 1, mirrors = 2, drain = 3 };
 
 enum class OperationState : unsigned { running = 1, aborting = 2, done = 3 };
 
@@ -124,7 +124,7 @@ enum class OperationState : unsigned { running = 1, aborting = 2, done = 3 };
 struct Operation {
     RawstdUUID id{};
     RawstdUUID object{};
-    OperationKind kind = OperationKind::migrate;
+    OperationType type = OperationType::migrate;
     RawstdUUID from{};
     RawstdUUID to{};
     unsigned width = 0;
@@ -503,7 +503,7 @@ public:
      * same, whoever drew its id. Another operation that is running or being
      * aborted is EBUSY; a finished one is replaced. ENOENT for an unknown
      * object or an entry the topology does not have, EINVAL for an ask that
-     * does not fit its kind.
+     * does not fit its type.
      */
     Operation
     operation_start(const RawstdUUID& idempotency_key, const Operation& ask);
