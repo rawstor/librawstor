@@ -66,7 +66,7 @@ struct alignas(8) MetaBatchHeader {
 ```cpp
 enum class MetaOp : uint8_t {
     PUT           = 1,  // Standard write (obj, lba, pba, len, aux0=birth_gen, data_hash)
-    PREPARE       = 2,  // Staged write for EC (aux0=tx_id, obj, lba, pba, len, data_hash)
+    PREPARE       = 2,  // Staged write for EC (aux0=tx_id, aux1=ordinal, obj, lba, pba, len, data_hash)
     COMMIT        = 3,  // Atomic transaction commit (aux0=tx_id)
     ABORT         = 4,  // Transaction rollback (aux0=tx_id)
     SNAP_CREATE   = 5,  // O(1) RO snapshot creation (obj, aux0=snap_gen)
@@ -122,6 +122,30 @@ An asynchronous writer that repeatedly finds the buffer full can reserve slots i
 | **`create_snapshot()`** | **0** | 1 `SNAP_CREATE` (40 B) | **0** (until `flush`) | O(1), increments `obj.cur_gen`. |
 | **`delete_snapshot()`** | **0** | 1 `SNAP_DELETE` (40 B) | **0** (until `flush`) | Walks only `deadlists[snap_gen]`: blocks with `birth > g_prev` are quarantined; others move to `deadlists[g_prev]`. |
 | **Meta-Log Compaction** | **0** (data blocks never move) | Compact dump of surviving metadata from oldest segment + `FSYNC`, then ping-pong `Superblock` + `FSYNC` | **2** (infrequent, incremental 1 seg at a time) | Triggered automatically inside `flush()` / `flush_async()`. |
+
+Each prepared extent carries a one-based ordinal within its transaction.
+Compaction preserves it because moving an older segment to the tail can
+reverse overlapping writes. Replay orders extents by ordinal and applies
+an identical copy only once if a crash leaves both segments visible.
+Older records with ordinal zero retain journal order. Their original
+order cannot be inferred if compaction already changed it. Transaction
+IDs can be reused after commit or abort. During compaction, a PREPARE
+that does not match a pending extent is checked against live mappings
+and snapshot history like a PUT.
+
+Compaction can move an object's creation record and older snapshots
+past a COMMIT. Replay keeps committed ranges in a sparse map until a
+PUT, an original SNAP_CREATE or a compacted OBJ_CREATE establishes
+their generation. Discards trim that map. A delete or a fresh object
+creation drops it, so a commit for a deleted object cannot recreate it.
+
+If PREPARE rotates out before COMMIT, compaction also copies the
+snapshot version displaced by that extent. The surviving COMMIT alone
+cannot identify the overwritten range. For a given object, LBA and PBA,
+COMPACT_HIST supplies the exact lifetime, replacing any interval inferred
+from the surviving operations. This also handles a crash that leaves
+both copies visible after deleting the last snapshot changed the live
+birth generation.
 
 `durable_lsn` tracks data durability, while `reusable_lsn` is the greatest `durable_lsn` value carried by a batch that has itself passed `FSYNC`. Only `reusable_lsn` releases quarantine: a later crash may lose every newer non-durable batch and make its predecessor's header the recovery proof. An empty flush that takes the flush lane with pending quarantine appends a zero-record barrier batch before `FSYNC`. A flush whose sequence was already covered by another wave piggybacks instead and may leave quarantine pending. This keeps group commit independent of space reclamation. Allocation under space pressure explicitly takes a non-piggybacking flush lane and retries until reclamation makes progress; recovery also rebuilds the allocator from live metadata after its durable barrier.
 
@@ -205,5 +229,12 @@ state before or after that wave. Committing transactions on a disposable
 copy checks their payloads. Interrupting recovery must preserve its
 chosen state. The matrix also writes, flushes and reopens after recovery.
 Separate gap tests cover multiple object metadata batches. These checks
-assume atomic 4 KiB sectors and successful flushes. They do not enumerate
-concurrent schedules or arbitrary histories.
+assume atomic 4 KiB sectors and successful flushes. The matrix covers a
+bounded sequence of operations.
+
+A separate queue test runs every event order for one delayed read and
+two flushes with a snapshot between writes. It checks the recovered
+image at each successful flush callback. In test builds, `stats()`
+also reconstructs physical ownership from the META chain, live blocks,
+snapshot history, pending transactions and quarantine. It checks for
+duplicate owners and compares the result with allocator bookkeeping.

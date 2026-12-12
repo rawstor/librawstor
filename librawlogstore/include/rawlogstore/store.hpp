@@ -106,6 +106,7 @@ struct PendingTxExtent {
     uint32_t pba_au = 0;
     uint16_t len_aus = 0;
     uint64_t data_hash = 0;
+    uint64_t ordinal = 0;
 };
 
 struct ReadOp {
@@ -245,6 +246,10 @@ public:
     StoreStats stats() const;
 
 private:
+#ifdef RAWLOG_TESTING
+    void check_allocator() const;
+#endif
+
     // Compact flat slab pool for snapshot history (~28 B per overwritten AU,
     // zero per-entry malloc)
     class HistoryPool {
@@ -285,9 +290,13 @@ private:
             } else if (dedup) {
                 uint32_t cur = buckets_[idx].head;
                 while (cur != kInvalidNode) {
-                    const auto& n = nodes_[cur];
-                    if (n.pba == pba && n.birth_gen == birth_gen &&
-                        n.death_gen == death_gen) {
+                    auto& n = nodes_[cur];
+                    // COMPACT_HIST carries the actual lifetime. Replay can
+                    // infer a different birth after the last snapshot was
+                    // deleted, or a later death if PREPARE rotated away.
+                    if (n.pba == pba) {
+                        n.birth_gen = birth_gen;
+                        n.death_gen = death_gen;
                         return;
                     }
                     cur = n.next;
@@ -795,10 +804,8 @@ private:
     enum class DataVerifyStatus : uint8_t { Ok, Mismatch, IoError };
     DataVerifyStatus
     verify_batch_data_hashes(const std::vector<MetaRecord>& recs);
-    void apply_replay_record(
-        const MetaRecord& rec,
-        std::unordered_map<uint32_t, std::vector<uint8_t>>& deferred_obj_metas
-    );
+    struct ReplayState;
+    bool apply_replay_record(const MetaRecord& rec, ReplayState& state);
     void mark_recovered_range(uint32_t pba_au, uint16_t len_aus);
     void rebuild_allocator_from_ram();
 

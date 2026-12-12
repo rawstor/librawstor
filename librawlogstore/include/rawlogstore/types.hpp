@@ -97,7 +97,7 @@ struct alignas(8) MetaRecord {
     uint32_t lba_au;    // logical offset in AUs
     uint32_t pba_au;    // physical offset in AUs (from data_offset)
     uint64_t aux0;      // tx_id / birth_gen / snap_gen / next_meta_seg_id
-    uint64_t aux1;      // death_gen / size_aus
+    uint64_t aux1;      // death_gen / size_aus / PREPARE ordinal
     uint64_t data_hash; // XXH3_64bits of data payload for crash recovery
 };
 static_assert(sizeof(MetaRecord) == 40);

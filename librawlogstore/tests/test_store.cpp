@@ -27,8 +27,13 @@ using namespace rawlog;
 
 namespace {
 
+unsigned history_seed = 0, history_step = 0;
+
 [[noreturn]] void
 test_assertion_failed(const char* expression, const char* file, int line) {
+    if (history_seed)
+        std::cerr << "history seed " << history_seed << " step " << history_step
+                  << '\n';
     std::cerr << file << ':' << line << ": check failed: " << expression
               << '\n';
     std::abort();
@@ -433,10 +438,18 @@ struct CrashModel {
     using Image = std::vector<Block>;
     Image live;
     std::map<uint64_t, Image> snaps;
-    std::map<uint64_t, std::pair<uint32_t, Block>> pending_tx;
+    // Only the last prepared value for each LBA matters at commit.
+    std::map<uint64_t, std::map<uint32_t, Block>> pending_tx;
+
+    void commit(uint64_t tx) {
+        for (const auto& [lba, data] : pending_tx.at(tx))
+            live[lba] = data;
+        pending_tx.erase(tx);
+    }
     Image second;
 
     bool matches(Store& store) const {
+        (void)store.stats(); // Also check physical ownership in test builds.
         auto ids = store.list_objects();
         std::sort(ids.begin(), ids.end());
         const auto expected = second.empty() ? std::vector<uint32_t>{1}
@@ -471,11 +484,12 @@ struct CrashModel {
 
     // Consume a disposable recovery to verify hidden prepared data too.
     void check_pending(Store& store) const {
-        Block got(4096);
-        for (const auto& [tx, extent] : pending_tx) {
+        auto expected = *this;
+        while (!expected.pending_tx.empty()) {
+            auto tx = expected.pending_tx.begin()->first;
             assert(store.commit(tx));
-            assert(store.read(1, extent.first, got.data(), 1));
-            assert(got == extent.second);
+            expected.commit(tx);
+            assert(expected.matches(store));
         }
     }
 };
@@ -558,9 +572,8 @@ void test_crash_recovery_matrix() {
                 auto clean = disk.simulate_clean_power_loss();
                 rec = Store::open(clean.get());
                 CrashModel next = accepted;
-                for (const auto& [tx, extent] : next.pending_tx)
-                    next.live[extent.first] = extent.second;
-                next.pending_tx.clear();
+                while (!next.pending_tx.empty())
+                    next.commit(next.pending_tx.begin()->first);
                 next.second[0] = extra;
                 assert(rec && next.matches(*rec));
             }
@@ -590,7 +603,7 @@ void test_crash_recovery_matrix() {
     write(0, 4);
     auto prepared = make_pattern(4096, 1, 5);
     assert(store->prepare(7, 1, 1, prepared.data(), 1));
-    live.pending_tx[7] = {1, prepared};
+    live.pending_tx[7][1] = prepared;
     flush();
     assert(store->create_snapshot(1, second));
     live.snaps[second] = live.live;
@@ -605,7 +618,7 @@ void test_crash_recovery_matrix() {
 
     // Keep an unresolved transaction across the first rotation.
     assert(store->prepare(8, 1, 0, prepared.data(), 1));
-    live.pending_tx[8] = {0, prepared};
+    live.pending_tx[8][0] = prepared;
     flush();
     for (unsigned round = 0; round < 2; ++round) {
         for (unsigned i = 0; i < 65; ++i) {
@@ -642,6 +655,176 @@ void test_crash_recovery_matrix() {
     assert(crashes && repeated && proofs);
     std::cout << "[PASS] test_crash_recovery_matrix (" << crashes
               << " crashes, " << repeated << " recovery crashes)\n";
+}
+
+void test_delete_compacted_snapshot() {
+    StoreFormatConfig cfg{4096, 64, 2ULL << 20};
+    MemBlockDevice dev(cfg.total_bytes);
+    auto store = Store::format(&dev, cfg);
+    assert(store && store->create_object(1, 1));
+    auto data = make_pattern(4096, 1, 91);
+    assert(store->write(1, 0, data.data(), 1));
+    uint64_t snap;
+    assert(store->create_snapshot(1, snap));
+    assert(store->discard(1, 0, 1) && store->flush());
+    while (store->stats().meta_segments == 1)
+        assert(store->set_object_meta(1, "x", 1) && store->flush());
+    assert(store->compact_meta_log());
+    assert(store->delete_snapshot(1, snap) && store->flush());
+    store.reset();
+    store = Store::open(&dev);
+    assert(store && store->stats().history_entries == 0);
+    std::cout << "[PASS] test_delete_compacted_snapshot\n";
+}
+
+void test_commit_after_compacted_snapshot() {
+    StoreFormatConfig cfg{4096, 64, 2ULL << 20};
+    MemBlockDevice dev(cfg.total_bytes);
+    auto store = Store::format(&dev, cfg);
+    assert(store && store->create_object(1, 2) && store->create_object(2, 1));
+    assert(store->create_object(3, 2));
+    auto old = make_pattern(4096, 1, 92);
+    auto data = make_pattern(4096, 1, 93);
+    assert(store->write(1, 0, old.data(), 1));
+    uint64_t snap;
+    assert(store->create_snapshot(1, snap) && store->flush());
+    while (store->stats().meta_segments == 1)
+        assert(store->set_object_meta(1, "x", 1) && store->flush());
+    // Replay sees a partial object 1 and no object 2 before COMMIT.
+    assert(store->write(1, 1, data.data(), 1));
+    assert(store->prepare(7, 1, 0, data.data(), 1));
+    assert(store->prepare(7, 2, 0, data.data(), 1));
+    auto pair = make_pattern(4096, 2, 94);
+    assert(store->prepare(7, 3, 0, pair.data(), 2));
+    assert(store->commit(7));
+    // A discard can split an early commit before the first generation
+    // marker. The following snapshot must still see its surviving half.
+    assert(store->discard(3, 0, 1));
+    uint64_t later;
+    assert(store->create_snapshot(3, later));
+    assert(store->write(3, 1, data.data(), 1) && store->flush());
+    assert(store->compact_meta_log());
+    store.reset();
+    store = Store::open(&dev);
+    std::vector<uint8_t> got(4096);
+    assert(store && store->read(1, 0, got.data(), 1, snap) && got == old);
+    assert(store->read(1, 0, got.data(), 1) && got == data);
+    assert(store->read(2, 0, got.data(), 1) && got == data);
+    std::fill_n(pair.begin(), 4096, 0);
+    got.resize(pair.size());
+    assert(store->read(3, 0, got.data(), 2, later) && got == pair);
+    std::copy(data.begin(), data.end(), pair.begin() + 4096);
+    assert(store->read(3, 0, got.data(), 2) && got == pair);
+    std::cout << "[PASS] test_commit_after_compacted_snapshot\n";
+}
+
+void test_mixed_recovery_histories() {
+    StoreFormatConfig cfg{4096, 64, 2ULL << 20};
+    unsigned cuts = 0, repeated = 0, rotations = 0;
+    for (unsigned seed = 1; seed <= 9; ++seed) {
+        std::mt19937_64 ops(seed), faults(seed + 1000);
+        auto dev = std::make_unique<FaultInjectDevice>(cfg.total_bytes);
+        auto store = Store::format(dev.get(), cfg);
+        assert(
+            store && store->create_object(1, 4) && store->create_object(2, 1)
+        );
+        assert(store->flush());
+        CrashModel model;
+        model.live.assign(4, CrashModel::Block(4096));
+        model.second.assign(1, CrashModel::Block(4096));
+        for (unsigned step = 1; step <= 160; ++step) {
+            history_seed = seed;
+            history_step = step;
+            const auto prior = model;
+            const auto count = 1 + ops() % 4;
+            for (unsigned i = 0; i < count; ++i) {
+                const auto action = ops() % 10;
+                const auto tx = 1 + ops() % 3;
+                const auto lba = static_cast<uint32_t>(ops() % 4);
+                auto data = make_pattern(4096, 1, step * 10 + i);
+                if (action < 3) {
+                    assert(store->prepare(tx, 1, lba, data.data(), 1));
+                    model.pending_tx[tx][lba] = data;
+                } else if (action < 5 && model.pending_tx.contains(tx)) {
+                    if (action == 3) {
+                        assert(store->commit(tx));
+                        model.commit(tx);
+                    } else {
+                        assert(store->abort(tx));
+                        model.pending_tx.erase(tx);
+                    }
+                } else if (action == 5 && model.snaps.size() < 4) {
+                    uint64_t gen;
+                    assert(store->create_snapshot(1, gen));
+                    assert(model.snaps.emplace(gen, model.live).second);
+                } else if (action == 6 && !model.snaps.empty()) {
+                    auto it = model.snaps.begin();
+                    std::advance(it, ops() % model.snaps.size());
+                    assert(store->delete_snapshot(1, it->first));
+                    model.snaps.erase(it);
+                } else if (action == 7) {
+                    assert(store->discard(1, lba, 1));
+                    model.live[lba].assign(4096, 0);
+                } else {
+                    assert(store->write(1, lba, data.data(), 1));
+                    model.live[lba] = data;
+                }
+                assert(model.matches(*store));
+            }
+
+            // A marker in the same batch distinguishes a PREPARE-only
+            // update from its predecessor even when the tx ID is unchanged.
+            const bool sample = step % 8 == 0;
+            if (sample) {
+                model.second[0] = make_pattern(4096, 1, step);
+                assert(store->write(2, 0, model.second[0].data(), 1));
+            }
+            bool compacting = false;
+            auto cut = [&] {
+                ++cuts;
+                auto disk = dev->simulate_power_loss(faults);
+                std::unique_ptr<FaultInjectDevice> again;
+                disk->before_flush = [&] {
+                    again = disk->simulate_power_loss(faults);
+                };
+                auto rec = Store::open(disk.get());
+                assert(rec);
+                disk->before_flush = {};
+                const auto& expected =
+                    !compacting && prior.matches(*rec) ? prior : model;
+                assert(expected.matches(*rec));
+                expected.check_pending(*rec);
+                if (again) {
+                    ++repeated;
+                    auto recovered = Store::open(again.get());
+                    assert(recovered && expected.matches(*recovered));
+                    expected.check_pending(*recovered);
+                }
+            };
+            if (sample)
+                dev->before_flush = cut;
+            assert(store->flush());
+            if (store->stats().meta_segments > 1 && ops() % 5 == 0) {
+                compacting = true;
+                dev->before_flush = cut;
+                assert(store->compact_meta_log());
+                ++rotations;
+            }
+            dev->before_flush = {};
+            if (sample || compacting) {
+                store.reset();
+                dev = dev->simulate_clean_power_loss();
+                store = Store::open(dev.get());
+                assert(store && model.matches(*store));
+            }
+        }
+        model.check_pending(*store);
+    }
+    history_seed = 0;
+    assert(cuts && repeated && rotations);
+    std::cout << "[PASS] test_mixed_recovery_histories (" << cuts
+              << " crashes, " << repeated << " recovery crashes, " << rotations
+              << " compactions)\n";
 }
 
 void test_crash_reorder_torn_write_fuzzer() {
@@ -704,7 +887,7 @@ void test_crash_reorder_torn_write_fuzzer() {
             uint32_t lba = static_cast<uint32_t>(rng() % obj_aus);
             auto data = make_pattern(4096, 1, 900000 + next_tx);
             assert(store->prepare(next_tx, 1, lba, data.data(), 1));
-            live_model.pending_tx[next_tx] = {lba, data};
+            live_model.pending_tx[next_tx][lba] = data;
             next_tx++;
         } else if (action < 80 && !live_model.pending_tx.empty()) {
             // Commit or Abort oldest pending TX
@@ -712,11 +895,11 @@ void test_crash_reorder_torn_write_fuzzer() {
             uint64_t tx_id = it->first;
             if (rng() % 2 == 0) {
                 assert(store->commit(tx_id));
-                live_model.live[it->second.first] = it->second.second;
+                live_model.commit(tx_id);
             } else {
                 assert(store->abort(tx_id));
+                live_model.pending_tx.erase(it);
             }
-            live_model.pending_tx.erase(it);
         } else if (action < 88 && live_model.snaps.size() < 5) {
             uint64_t sg = 0;
             assert(store->create_snapshot(1, sg));
@@ -1902,6 +2085,22 @@ public:
         return ran;
     }
 
+    size_t ready() {
+        std::lock_guard<std::mutex> lk(pending_mu_);
+        return pending_.size();
+    }
+
+    void run_one(size_t index) {
+        std::function<void()> event;
+        {
+            std::lock_guard<std::mutex> lk(pending_mu_);
+            assert(index < pending_.size());
+            event = std::move(pending_[index]);
+            pending_.erase(pending_.begin() + index);
+        }
+        event();
+    }
+
     std::function<void()> on_first_pwrite;
     std::function<void()> on_next_fsync;
     size_t reads_submitted = 0;
@@ -1918,6 +2117,88 @@ private:
     std::mutex pending_mu_;
     std::vector<std::function<void()>> pending_;
 };
+
+// Replay the same history from scratch, advancing the last choice with an
+// unexplored alternative. Each choice runs exactly one queued event.
+void test_async_flush_schedules() {
+    StoreFormatConfig cfg{4096, 64, 2ULL << 20};
+    const auto old = make_pattern(4096, 1, 41);
+    const auto first = make_pattern(4096, 1, 42);
+    const auto second = make_pattern(4096, 1, 43);
+    std::vector<size_t> path;
+    unsigned schedules = 0, delayed_reads = 0, overlapping_flushes = 0;
+    do {
+        FaultInjectDevice dev(cfg.total_bytes);
+        auto store = Store::format(&dev, cfg);
+        assert(store && store->create_object(1, 1));
+        assert(store->write(1, 0, old.data(), 1) && store->flush());
+        DeferredMemAsyncQueue q(&dev);
+        bool read_done = false, first_done = false, second_done = false;
+        std::vector<uint8_t> got(4096);
+        store->read_async(&q, 1, 0, got.data(), 1, [&](bool ok) {
+            assert(ok && !read_done && got == old);
+            read_done = true;
+        });
+        assert(q.reads_submitted == 1);
+
+        CrashModel model;
+        model.live = {first};
+        auto durable = [&](const CrashModel& expected) {
+            auto disk = dev.simulate_clean_power_loss();
+            auto rec = Store::open(disk.get());
+            assert(rec && expected.matches(*rec));
+        };
+        assert(store->write(1, 0, first.data(), 1));
+        store->flush_async(&q, [&, expected = model](bool ok) {
+            assert(ok && !first_done);
+            durable(expected);
+            first_done = true;
+        });
+        // The second submission competes with DATA, META and FSYNC from
+        // the first wave. Its snapshot must always preserve the first PUT.
+        auto writer = q.make_completion([&](int err) {
+            assert(!err);
+            if (!first_done)
+                ++overlapping_flushes;
+            uint64_t snap;
+            assert(store->create_snapshot(1, snap));
+            model.snaps[snap] = model.live;
+            assert(store->write(1, 0, second.data(), 1));
+            model.live[0] = second;
+            store->flush_async(&q, [&](bool ok) {
+                assert(ok && first_done && !second_done);
+                durable(model);
+                second_done = true;
+                if (!read_done)
+                    ++delayed_reads;
+            });
+        });
+        writer->complete(0);
+
+        std::vector<size_t> widths;
+        while (const size_t n = q.ready()) {
+            const size_t step = widths.size();
+            assert(step < 16);
+            if (path.size() == step)
+                path.push_back(0);
+            widths.push_back(n);
+            q.run_one(path[step]);
+            assert(model.matches(*store));
+            if (!read_done)
+                assert(store->stats().quarantined_aus == 1);
+        }
+        assert(read_done && first_done && second_done);
+        assert(widths.size() == path.size());
+        ++schedules;
+        while (!path.empty() && ++path.back() == widths[path.size() - 1])
+            path.pop_back();
+    } while (!path.empty());
+    assert(
+        delayed_reads && overlapping_flushes && overlapping_flushes < schedules
+    );
+    std::cout << "[PASS] test_async_flush_schedules (" << schedules
+              << " schedules, " << delayed_reads << " delayed reads)\n";
+}
 
 void test_staged_seq_not_stolen_across_buffers() {
     MemBlockDevice dev(16ULL << 20);
@@ -3005,6 +3286,129 @@ void test_compaction_rejects_corrupt_segment() {
     std::cout << "[PASS] test_compaction_rejects_corrupt_segment\n";
 }
 
+void test_interrupted_compaction_after_last_snapshot_delete() {
+    StoreFormatConfig cfg{4096, 64, 2ULL << 20};
+    FaultInjectDevice dev(cfg.total_bytes);
+    auto store = Store::format(&dev, cfg);
+    auto value = make_pattern(4096, 1, 21);
+    assert(store && store->create_object(1, 1));
+    assert(store->write(1, 0, value.data(), 1));
+    uint64_t first, second;
+    assert(store->create_snapshot(1, first));
+    assert(store->delete_snapshot(1, first));
+    assert(store->create_snapshot(1, second));
+    assert(store->discard(1, 0, 1) && store->flush());
+    while (store->stats().meta_segments == 1)
+        assert(store->set_object_meta(1, "x", 1) && store->flush());
+
+    // Lose the superblock update. Replay sees both the original PUT
+    // and a COMPACT_HIST with a collapsed birth generation.
+    std::unique_ptr<FaultInjectDevice> crash;
+    dev.before_flush = [&] { crash = dev.simulate_clean_power_loss(); };
+    assert(store->compact_meta_log() && crash);
+    store = Store::open(crash.get());
+    std::vector<uint8_t> got(4096);
+    assert(store && store->read(1, 0, got.data(), 1, second) && got == value);
+    (void)store->stats();
+    assert(store->delete_snapshot(1, second));
+    assert(store->stats().quarantined_aus == 1);
+    std::cout
+        << "[PASS] test_interrupted_compaction_after_last_snapshot_delete\n";
+}
+
+void test_compacted_prepare_preserves_later_snapshot() {
+    for (bool overwrite : {false, true}) {
+        StoreFormatConfig cfg{4096, 64, 2ULL << 20};
+        MemBlockDevice dev(cfg.total_bytes);
+        auto store = Store::format(&dev, cfg);
+        auto prepared = make_pattern(4096, 1, 23);
+        auto old = make_pattern(4096, 1, 24);
+        assert(store && store->create_object(1, 1));
+        assert(store->prepare(7, 1, 0, prepared.data(), 1) && store->flush());
+        while (store->stats().meta_segments == 1)
+            assert(store->set_object_meta(1, "x", 1) && store->flush());
+
+        // Only PREPARE rotates out. The surviving COMMIT no longer knows
+        // which mapping it displaced in the second segment.
+        uint64_t snap;
+        assert(store->write(1, 0, old.data(), 1));
+        assert(store->create_snapshot(1, snap));
+        assert(store->commit(7) && store->flush());
+        uint64_t after = kGenInfinity;
+        if (overwrite) {
+            assert(store->create_snapshot(1, after));
+            assert(store->write(1, 0, old.data(), 1) && store->flush());
+        }
+        assert(store->compact_meta_log());
+        store.reset();
+        store = Store::open(&dev);
+        std::vector<uint8_t> got(4096);
+        assert(store && store->read(1, 0, got.data(), 1, snap) && got == old);
+        assert(store->read(1, 0, got.data(), 1, after) && got == prepared);
+        (void)store->stats();
+    }
+    std::cout << "[PASS] test_compacted_prepare_preserves_later_snapshot\n";
+}
+
+void test_interrupted_compaction_pending_commit() {
+    // Two META segments, two reserved segments and one DATA segment.
+    StoreFormatConfig cfg{4096, 64, 8192 + 5 * 64 * 4096};
+    FaultInjectDevice dev(cfg.total_bytes);
+    auto store = Store::format(&dev, cfg);
+    auto value = make_pattern(4096, 1, 21);
+    assert(store && store->create_object(1, 64));
+    assert(store->prepare(7, 1, 0, value.data(), 1) && store->flush());
+    while (store->stats().meta_segments == 1) {
+        assert(store->set_object_meta(1, "x", 1) && store->flush());
+    }
+    // The last flush publishes the new superblock. Lose it, preserving
+    // both the original PREPARE and its durable compaction copy.
+    std::unique_ptr<FaultInjectDevice> crash;
+    dev.before_flush = [&] { crash = dev.simulate_clean_power_loss(); };
+    assert(store->compact_meta_log() && crash);
+    store = Store::open(crash.get());
+    assert(store && store->commit(7) && store->flush());
+
+    // Fill the remaining space. Recycling the committed PBA would allow
+    // the final write to overwrite LBA 0.
+    auto other = make_pattern(4096, 62, 22);
+    assert(store->write(1, 1, other.data(), 62) && store->flush());
+    assert(store->write(1, 63, other.data(), 1) && store->flush());
+    std::vector<uint8_t> got(4096);
+    assert(store->read(1, 0, got.data(), 1) && got == value);
+    store.reset();
+    store = Store::open(crash.get());
+    assert(store && store->read(1, 0, got.data(), 1) && got == value);
+    assert(store->stats().quarantined_aus == 0);
+    std::cout << "[PASS] test_interrupted_compaction_pending_commit\n";
+}
+
+void test_compaction_reused_transaction_id() {
+    StoreFormatConfig cfg{4096, 64, 8ULL << 20};
+    MemBlockDevice dev(cfg.total_bytes);
+    auto store = Store::format(&dev, cfg);
+    assert(store && store->create_object(1, 2));
+    auto first = make_pattern(4096, 1, 51);
+    auto second = make_pattern(4096, 1, 52);
+    assert(store->prepare(7, 1, 0, first.data(), 1));
+    assert(store->commit(7) && store->flush());
+    while (store->stats().meta_segments == 1) {
+        assert(store->set_object_meta(1, "x", 1) && store->flush());
+    }
+    assert(store->prepare(7, 1, 1, second.data(), 1) && store->flush());
+    assert(store->compact_meta_log());
+    store.reset();
+    store = Store::open(&dev);
+    std::vector<uint8_t> got(4096);
+    assert(store && store->read(1, 0, got.data(), 1) && got == first);
+    assert(store->commit(7) && store->flush());
+    store.reset();
+    store = Store::open(&dev);
+    assert(store && store->read(1, 0, got.data(), 1) && got == first);
+    assert(store->read(1, 1, got.data(), 1) && got == second);
+    std::cout << "[PASS] test_compaction_reused_transaction_id\n";
+}
+
 void test_compaction_preserves_split_pending_transaction() {
     MemBlockDevice dev(8ULL << 20);
     StoreFormatConfig cfg;
@@ -3027,6 +3431,10 @@ void test_compaction_preserves_split_pending_transaction() {
         assert(store->flush());
     }
     assert(store->prepare(tx_id, 1, 1, second.data(), 1));
+    // The later write to LBA 0 must win even when the first PREPARE
+    // moves to the end of the journal.
+    auto last = make_pattern(4096, 1, 7403);
+    assert(store->prepare(tx_id, 1, 0, last.data(), 1));
     assert(store->flush());
     assert(store->compact_meta_log());
     store.reset();
@@ -3042,7 +3450,7 @@ void test_compaction_preserves_split_pending_transaction() {
     auto reopened = Store::open(&dev);
     assert(reopened != nullptr);
     std::vector<uint8_t> got(4096);
-    assert(reopened->read(1, 0, got.data(), 1) && got == first);
+    assert(reopened->read(1, 0, got.data(), 1) && got == last);
     assert(reopened->read(1, 1, got.data(), 1) && got == second);
     std::cout << "[PASS] test_compaction_preserves_split_pending_transaction\n";
 }
@@ -3932,6 +4340,9 @@ int main() {
     test_prepare_commit_abort_ec_semantics();
     test_threaded_logging_no_gc_endurance();
     test_crash_recovery_matrix();
+    test_delete_compacted_snapshot();
+    test_commit_after_compacted_snapshot();
+    test_mixed_recovery_histories();
     test_crash_reorder_torn_write_fuzzer();
     test_group_commit_reused_pba_crash_recovery();
     test_empty_flush_reuses_only_encoded_proof();
@@ -3951,6 +4362,7 @@ int main() {
     test_shared_completion_wakeup();
     test_rawio_queue_adapter_integration();
     test_async_flush_compaction_and_mixed_sync();
+    test_async_flush_schedules();
     test_staged_seq_not_stolen_across_buffers();
     test_async_compaction_drains_dirty_staging();
     test_same_worker_sync_flush_and_multi_adapter_no_deadlock();
@@ -3970,6 +4382,10 @@ int main() {
     test_oversized_device_rejected();
     test_large_metadata_batches_split();
     test_compaction_rejects_corrupt_segment();
+    test_interrupted_compaction_after_last_snapshot_delete();
+    test_compacted_prepare_preserves_later_snapshot();
+    test_interrupted_compaction_pending_commit();
+    test_compaction_reused_transaction_id();
     test_compaction_preserves_split_pending_transaction();
     test_sub_au_rejects_invalid_ranges();
     test_async_sub_au_flush_uses_queue();

@@ -2301,7 +2301,8 @@ bool Store::prepare(
                 cur_slot += r.len;
             }
 
-            tx_vec.push_back({obj_id, cur_lba, r.pba, r.len, dhash});
+            const auto ordinal = tx_vec.empty() ? 1 : tx_vec.back().ordinal + 1;
+            tx_vec.push_back({obj_id, cur_lba, r.pba, r.len, dhash, ordinal});
 
             MetaRecord rec{};
             rec.op = static_cast<uint8_t>(MetaOp::PREPARE);
@@ -2310,6 +2311,7 @@ bool Store::prepare(
             rec.lba_au = cur_lba;
             rec.pba_au = r.pba;
             rec.aux0 = tx_id;
+            rec.aux1 = ordinal;
             rec.data_hash = dhash;
             stg.meta.push_back(rec);
 
@@ -3244,7 +3246,7 @@ Store::parse_and_filter_meta_seg(const uint8_t* seg_data, uint64_t start_lsn) {
     std::unordered_set<uint32_t> emitted_obj_metas;
     std::unordered_set<uint64_t> emitted_snaps; // (obj_id << 32) | snap_gen
     std::unordered_set<uint64_t> emitted_hist;  // (obj_id << 32) | pba
-    std::unordered_map<uint64_t, size_t> pending_tx_cursors;
+    std::unordered_set<uint32_t> emitted_prepares;
 
     {
         ReadGuard lk(mu_);
@@ -3388,6 +3390,34 @@ Store::parse_and_filter_meta_seg(const uint8_t* seg_data, uint64_t start_lsn) {
                 }
                 break;
             }
+            case MetaOp::PREPARE: {
+                auto tit = pending_txs_.find(rec.aux0);
+                if (tit != pending_txs_.end()) {
+                    // Rotation can put older extents after newer ones.
+                    auto candidates = std::ranges::equal_range(
+                        tit->second, rec.aux1, {}, &PendingTxExtent::ordinal
+                    );
+                    auto it =
+                        std::ranges::find_if(candidates, [&](const auto& e) {
+                            return e.obj_id == rec.obj_id &&
+                                   e.lba_au == rec.lba_au &&
+                                   e.pba_au == rec.pba_au &&
+                                   e.len_aus == rec.len_aus;
+                        });
+                    if (it != candidates.end()) {
+                        if (emitted_prepares.insert(rec.pba_au).second) {
+                            MetaRecord pr = rec;
+                            pr.flags = 1;
+                            pr.data_hash = it->data_hash;
+                            keep_recs.push_back(pr);
+                        }
+                        break;
+                    }
+                }
+                // A later transaction can reuse a committed transaction's ID.
+                // Its predecessor may still own live or snapshot blocks.
+                [[fallthrough]];
+            }
             case MetaOp::PUT:
             case MetaOp::COMPACT_LIVE: {
                 auto oit = objects_.find(rec.obj_id);
@@ -3395,9 +3425,24 @@ Store::parse_and_filter_meta_seg(const uint8_t* seg_data, uint64_t start_lsn) {
                     break;
                 const auto& obj = oit->second;
                 for (uint16_t i = 0; i < rec.len_aus; ++i) {
-                    check_pba_in_live_or_hist(
-                        obj, rec.lba_au + i, rec.pba_au + i
-                    );
+                    const auto lba = rec.lba_au + i;
+                    const auto pba = rec.pba_au + i;
+                    check_pba_in_live_or_hist(obj, lba, pba);
+                    // If only PREPARE rotates out, the surviving COMMIT
+                    // cannot retire a PUT from a later segment. Preserve
+                    // the version it displaced, including for dense maps.
+                    if (op != MetaOp::PREPARE || !obj.history.size())
+                        continue;
+                    auto live = obj.live.lookup(lba);
+                    uint16_t birth = live.birth_gen, death;
+                    if (live.pba != pba &&
+                        !obj.history.find_pba(lba, pba, birth, death))
+                        continue;
+                    if (birth) {
+                        auto prior = obj.history.lookup(lba, birth - 1);
+                        if (prior != kInvalidPba)
+                            check_pba_in_live_or_hist(obj, lba, prior);
+                    }
                 }
                 break;
             }
@@ -3406,41 +3451,6 @@ Store::parse_and_filter_meta_seg(const uint8_t* seg_data, uint64_t start_lsn) {
                 if (oit == objects_.end())
                     break;
                 check_pba_in_live_or_hist(oit->second, rec.lba_au, rec.pba_au);
-                break;
-            }
-            case MetaOp::PREPARE: {
-                uint64_t tx_id = rec.aux0;
-                auto tit = pending_txs_.find(tx_id);
-                if (tit != pending_txs_.end()) {
-                    const auto& extents = tit->second;
-                    size_t& cursor = pending_tx_cursors[tx_id];
-                    size_t match = cursor;
-                    while (match < extents.size()) {
-                        const auto& e = extents[match];
-                        if (e.obj_id == rec.obj_id && e.lba_au == rec.lba_au &&
-                            e.pba_au == rec.pba_au &&
-                            e.len_aus == rec.len_aus) {
-                            break;
-                        }
-                        ++match;
-                    }
-                    if (match < extents.size()) {
-                        MetaRecord pr = rec;
-                        pr.flags = 1;
-                        pr.data_hash = extents[match].data_hash;
-                        keep_recs.push_back(pr);
-                        cursor = match + 1;
-                    }
-                } else {
-                    auto oit = objects_.find(rec.obj_id);
-                    if (oit != objects_.end()) {
-                        for (uint16_t i = 0; i < rec.len_aus; ++i) {
-                            check_pba_in_live_or_hist(
-                                oit->second, rec.lba_au + i, rec.pba_au + i
-                            );
-                        }
-                    }
-                }
                 break;
             }
             case MetaOp::COMMIT:
@@ -3696,10 +3706,14 @@ Store::verify_batch_data_hashes(const std::vector<MetaRecord>& recs) {
     return DataVerifyStatus::Ok;
 }
 
-void Store::apply_replay_record(
-    const MetaRecord& rec,
-    std::unordered_map<uint32_t, std::vector<uint8_t>>& deferred_obj_metas
-) {
+struct Store::ReplayState {
+    std::unordered_map<uint32_t, std::vector<uint8_t>> deferred_obj_metas;
+    std::unordered_set<uint32_t> known_generations;
+    std::unordered_map<uint32_t, AdaptiveMap> early_commits;
+};
+
+bool Store::apply_replay_record(const MetaRecord& rec, ReplayState& state) {
+    auto& deferred_obj_metas = state.deferred_obj_metas;
     auto ensure_obj = [&](uint32_t obj_id,
                           uint32_t min_size_aus) -> ObjectState& {
         auto it = objects_.find(obj_id);
@@ -3720,21 +3734,44 @@ void Store::apply_replay_record(
         return it->second;
     };
 
+    // Compaction can move OBJ_CREATE and older snapshots behind COMMIT.
+    // Until the first generation marker, all commits belong to one generation.
+    // Only the last mapping per AU can survive that interval.
+    auto resolve_generation = [&](ObjectState& obj, uint16_t gen) {
+        if (!state.known_generations.insert(rec.obj_id).second)
+            return;
+        obj.cur_gen = gen;
+        auto it = state.early_commits.find(rec.obj_id);
+        if (it == state.early_commits.end())
+            return;
+        it->second.for_each_live([&](uint32_t lba, uint32_t pba, uint16_t len,
+                                     uint16_t) {
+            obj.live.set_range(lba, len, pba, gen, nullptr);
+        });
+        state.early_commits.erase(it);
+    };
+
     auto op = static_cast<MetaOp>(rec.op);
     switch (op) {
     case MetaOp::OBJ_CREATE: {
+        if (!rec.flags)
+            state.early_commits.erase(rec.obj_id);
         auto& obj = ensure_obj(rec.obj_id, static_cast<uint32_t>(rec.aux1));
+        resolve_generation(obj, static_cast<uint16_t>(rec.aux0));
         if (rec.aux0 > obj.cur_gen)
             obj.cur_gen = static_cast<uint16_t>(rec.aux0);
         break;
     }
     case MetaOp::OBJ_DELETE: {
+        state.early_commits.erase(rec.obj_id);
+        state.known_generations.erase(rec.obj_id);
         objects_.erase(rec.obj_id);
         deferred_obj_metas.erase(rec.obj_id);
         break;
     }
     case MetaOp::PUT: {
         auto& obj = ensure_obj(rec.obj_id, rec.lba_au + rec.len_aus);
+        resolve_generation(obj, static_cast<uint16_t>(rec.aux0));
         apply_live_overwrite(
             obj, rec.lba_au, rec.len_aus, rec.pba_au,
             static_cast<uint16_t>(rec.aux0), false, 0
@@ -3742,6 +3779,9 @@ void Store::apply_replay_record(
         break;
     }
     case MetaOp::DISCARD: {
+        auto early = state.early_commits.find(rec.obj_id);
+        if (early != state.early_commits.end())
+            early->second.clear_range(rec.lba_au, rec.len_aus, nullptr);
         auto it = objects_.find(rec.obj_id);
         if (it != objects_.end()) {
             apply_live_discard(it->second, rec.lba_au, rec.len_aus, false, 0);
@@ -3749,8 +3789,25 @@ void Store::apply_replay_record(
         break;
     }
     case MetaOp::PREPARE: {
-        pending_txs_[rec.aux0].push_back(
-            {rec.obj_id, rec.lba_au, rec.pba_au, rec.len_aus, rec.data_hash}
+        // A crash before superblock publication can expose both copies.
+        // A committed extent must never overwrite and quarantine itself.
+        auto& extents = pending_txs_[rec.aux0];
+        auto pos = std::ranges::lower_bound(
+            extents, rec.aux1, {}, &PendingTxExtent::ordinal
+        );
+        // Unnumbered PREPARE records retain their journal order.
+        while (pos != extents.end() && pos->ordinal == rec.aux1) {
+            if (pos->pba_au == rec.pba_au)
+                return pos->obj_id == rec.obj_id && pos->lba_au == rec.lba_au &&
+                       pos->len_aus == rec.len_aus &&
+                       pos->data_hash == rec.data_hash;
+            if (rec.aux1)
+                return false;
+            ++pos;
+        }
+        extents.insert(
+            pos, {rec.obj_id, rec.lba_au, rec.pba_au, rec.len_aus,
+                  rec.data_hash, rec.aux1}
         );
         break;
     }
@@ -3758,6 +3815,12 @@ void Store::apply_replay_record(
         auto it = pending_txs_.find(rec.aux0);
         if (it != pending_txs_.end()) {
             for (const auto& ext : it->second) {
+                if (!state.known_generations.contains(ext.obj_id)) {
+                    state.early_commits[ext.obj_id].set_range(
+                        ext.lba_au, ext.len_aus, ext.pba_au, 0, nullptr
+                    );
+                    continue;
+                }
                 auto oit = objects_.find(ext.obj_id);
                 if (oit != objects_.end()) {
                     apply_live_overwrite(
@@ -3776,6 +3839,8 @@ void Store::apply_replay_record(
     }
     case MetaOp::SNAP_CREATE: {
         auto& obj = ensure_obj(rec.obj_id, 1);
+        if (!rec.flags)
+            resolve_generation(obj, static_cast<uint16_t>(rec.aux0));
         uint16_t sg = static_cast<uint16_t>(rec.aux0);
         if (std::find(obj.alive_snaps.begin(), obj.alive_snaps.end(), sg) ==
             obj.alive_snaps.end()) {
@@ -3837,6 +3902,7 @@ void Store::apply_replay_record(
     case MetaOp::OBJ_META:
         break;
     }
+    return true;
 }
 
 bool Store::replay_meta_log(const Superblock& sb) {
@@ -3864,7 +3930,8 @@ bool Store::replay_meta_log(const Superblock& sb) {
     uint32_t final_off = 0;
     uint64_t final_lsn = sb.meta_tail_lsn;
 
-    std::unordered_map<uint32_t, std::vector<uint8_t>> deferred_obj_metas;
+    ReplayState state;
+    auto& deferred_obj_metas = state.deferred_obj_metas;
     auto retain_range = [&](uint32_t pba, uint16_t len) {
         if (static_cast<uint64_t>(pba) + len > total_data_aus_)
             return false;
@@ -3893,7 +3960,8 @@ bool Store::replay_meta_log(const Superblock& sb) {
             for (const auto& rec : b.recs) {
                 if (!retain_record(rec))
                     return false;
-                apply_replay_record(rec, deferred_obj_metas);
+                if (!apply_replay_record(rec, state))
+                    return false;
             }
         } else if (b.flags == kBatchFlagDenseRegion) {
             for (const auto& dr : b.dense) {
@@ -4087,24 +4155,24 @@ bool Store::replay_meta_log(const Superblock& sb) {
         rebuild_segment_buckets();
     }
 
-    // Rebuild deadlists cleanly from surviving (alive_snaps, history)
+    // COMPACT_HIST can precede its SNAP_CREATE, so only the final
+    // snapshot set determines whether a version still owns its PBA.
     for (auto& [_, obj] : objects_) {
         obj.deadlists.clear();
-        compact_bytes_ += obj.compact_bytes();
+        std::vector<DeadlistEntry> obsolete;
         obj.history.for_each([&](uint32_t lba, uint32_t pba, uint16_t bgen,
                                  uint16_t dgen) {
-            uint16_t owner_snap = 0;
-            bool found_snap = false;
-            for (uint16_t sg : obj.alive_snaps) {
-                if (sg < dgen) {
-                    owner_snap = sg;
-                    found_snap = true;
-                }
-            }
-            if (found_snap) {
-                obj.deadlists[owner_snap].push_back({lba, pba, bgen, dgen});
-            }
+            auto end = std::ranges::lower_bound(obj.alive_snaps, dgen);
+            if (end == obj.alive_snaps.begin() || *std::prev(end) < bgen)
+                obsolete.push_back({lba, pba, bgen, dgen});
+            else
+                obj.deadlists[*std::prev(end)].push_back(
+                    {lba, pba, bgen, dgen}
+                );
         });
+        for (const auto& e : obsolete)
+            obj.history.erase(e.lba_au, e.pba_au, e.birth_gen, e.death_gen);
+        compact_bytes_ += obj.compact_bytes();
     }
 
     meta_head_off_ = final_off;
@@ -4168,6 +4236,9 @@ void Store::rebuild_allocator_from_ram() {
 
 StoreStats Store::stats() const {
     ReadGuard lk(mu_);
+#ifdef RAWLOG_TESTING
+    check_allocator();
+#endif
     StoreStats s = stats_;
     s.reads_total = reads_total_.load(std::memory_order_relaxed);
     s.meta_segments = meta_chain_.size();
