@@ -489,7 +489,8 @@ reserved ranges per role:
 0x01..  data:            READ, WRITE, DISCARD, ALLOCATE, RELEASE, FLUSH
 0x40..  object (MDS):    OBJ_CREATE, RESOLVE_OBJECT, OBJ_RESIZE, OBJ_REMOVE,
                          OBJ_COMMIT_VERSION, OBJ_REMOVE_VERSION,
-                         OBJ_TRANSFER, OST_REGISTER, RESOLVE_MEMBERSHIP
+                         OBJ_TRANSFER, OST_REGISTER, RESOLVE_MEMBERSHIP,
+                         OBJ_OPERATION_*, OBJ_RECONFIGURE_*
 ```
 
 - `HANDSHAKE` is the mandatory first request on **every** connection: the

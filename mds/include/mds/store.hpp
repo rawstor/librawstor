@@ -622,6 +622,9 @@ public:
     void
     reconfiguration_released(const RawstdUUID& plan_id, const RawstdUUID& ost);
 
+    /* The plan by its id, none for an unknown one. */
+    std::optional<Reconfiguration> reconfiguration(const RawstdUUID& plan_id);
+
     /* The chunk's plan in flight, none when it has none. */
     std::optional<Reconfiguration>
     reconfiguration(const RawstdUUID& object, uint64_t offset);

@@ -1994,6 +1994,19 @@ TEST_F(
     });
     peer.permissions({RAWSTOR_ROLE_MANAGER, {}});
     error(EACCES, [&] { store.authorize(&peer, RAWSTOR_CMD_OBJ_TRANSFER); });
+    // The commands of operations and plans take what a resize takes.
+    for (RawstorCommandType command = RAWSTOR_CMD_OBJ_OPERATION_START;
+         command <= RAWSTOR_CMD_OBJ_RECONFIGURE_RELEASED; ++command) {
+        SCOPED_TRACE(command);
+        EXPECT_EQ(
+            store.authorize(&peer, command, object).permissions,
+            RAWSTOR_PERM_ALL
+        );
+        error(ENOENT, [&] { store.authorize(&peer, command); });
+        peer.permissions({RAWSTOR_ROLE_READER, {}});
+        error(EACCES, [&] { store.authorize(&peer, command, object); });
+        peer.permissions({RAWSTOR_ROLE_MANAGER, {}});
+    }
     EXPECT_EQ(
         store.authorize(&peer, RAWSTOR_CMD_OBJ_REMOVE, object).permissions,
         RAWSTOR_PERM_ALL

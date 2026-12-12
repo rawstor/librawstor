@@ -24,7 +24,7 @@ document's own numbering (see [Implementation stages](#implementation-stages));
 | A running writer reaches the MDS after the MDS moved | 1 | ❌ | [Following a change](#how-a-writer-follows-a-change): a writer keeps the address it was opened with and has no other |
 | Placement of added slots in failure domains the kept members are not in | 2 | ✅ | `place_chunk()` with the members it keeps (`mds/src/placement.cpp`); `PlacementTest`; [MDS side](#mds-side) |
 | MDS operation and plan records, ownership leases | 2 | ✅ | `ObjectStore::operation_*`, `reconfigure_*` (`mds/src/store.cpp`); `ReconfigurationTest`; [MDS side](#mds-side) |
-| `OBJ_OPERATION_*`, `OBJ_RECONFIGURE_*` on the wire | 2 | ❌ | [MDS side](#mds-side) |
+| `OBJ_OPERATION_*`, `OBJ_RECONFIGURE_*` on the wire | 2 | ✅ | `mds/src/client.cpp`; `ReconfigurationWireTest`; [protocol](protocol.md#operations-and-plans). No client calls them yet |
 | Executor and CLI: `rawstor object migrate`, `rawstor object mirrors` | 3 | ❌ | [Executor](#executor) |
 | `rawstor location drain`, drain status in `rawstor location info`; replacing a dead location's slots | 4 | ❌ | [Draining a location](#draining-a-location) |
 | Versions copied to a new member | 5 | ❌ | [Versions](#versions) |
@@ -642,8 +642,9 @@ these primitives into the following operation protocol and production plans:
   `applied_mutations`;
 - `OBJ_OPERATION_START` (creates the object's operation, or returns the one
   that asks for the same; another one is `-EBUSY`), `OBJ_OPERATION_ABORT`
-  (state `aborting`). A request about an operation names its id and is refused
-  `-ESTALE` once the object has another one;
+  (state `aborting`), `OBJ_OPERATION_FINISH` (state `done`: with no plan
+  in flight). A request about an operation names its id and is refused `-ESTALE` once
+  the object has another one;
 - `OBJ_RECONFIGURE_BEGIN` (names the operation; places, records, and gives the
   plan to the caller),
   `OBJ_RECONFIGURE_CLAIM` (takes over a plan whose lease ran out, `generation++`),
@@ -651,8 +652,11 @@ these primitives into the following operation protocol and production plans:
   an executor learns of an abort), `OBJ_RECONFIGURE_FINALIZE` (publish the
   recorded final layout, update the chunk's snapshot member records and advance
   the object descriptor version),
-  `OBJ_RECONFIGURE_ABORT` (drops a plan whose abort was decided in the
-  register). Every request about a plan carries its `generation`; an older one
+  `OBJ_RECONFIGURE_SETTLE` (the members of the change are the chunk's only
+  ones), `OBJ_RECONFIGURE_ABORT` (drops a plan whose abort was decided in the
+  register), `OBJ_RECONFIGURE_RELEASES` and `_RELEASED` (the copies the plan
+  leaves to be released, and each one gone). Every request that moves a plan on
+  carries its `generation`; an older one
   is refused `-ESTALE`. All are idempotent
   ([Idempotent mutations](mds.md#idempotent-mutations)). A chunk plan in flight
   refuses a version and a removal of its object with `-EBUSY`, so these never

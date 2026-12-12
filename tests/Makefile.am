@@ -69,6 +69,7 @@ AM_LDFLAGS += -pthread
 test_all_SOURCES += object_env.cpp \
                     object_env.hpp \
                     test_barrier.cpp \
+                    test_reconfiguration_wire.cpp \
                     test_image.cpp \
                     test_tls_mds.cpp \
                     test_object.cpp \

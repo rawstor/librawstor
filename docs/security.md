@@ -363,6 +363,7 @@ MDS commands:
 | `LIST_VERSIONS` | `reader` | — | — | yes |
 | `LIST` | default role grants `read`; answers only the certificate account | — | — | yes: any account or all |
 | `OBJ_CREATE`, `OBJ_RESIZE`, `OBJ_REMOVE`, `OBJ_COMMIT_VERSION`, `OBJ_REMOVE_VERSION` | `manager` | — | — | yes |
+| `OBJ_OPERATION_*`, `OBJ_RECONFIGURE_*` | `manager` of the object; of a plan, of its object | — | — | yes |
 | `ALLOCATE`, `RELEASE`, `META`, `SET_OWNER`, `SYNC_PREPARE`, `SYNC_ACCEPT` on a witness hosted by the MDS | as the same command on an OST (`SYNC_*`: `write`), by certificate | — | — | as on an OST |
 | `LOCATION_INFO`, `LIST_LOCATIONS` | — | — | — | yes |
 | `OBJ_TRANSFER` (changes the owner of an object) | — | — | — | yes |

@@ -832,6 +832,17 @@ ObjectStore::Access ObjectStore::authorize(
         case RAWSTOR_CMD_OBJ_REMOVE:
         case RAWSTOR_CMD_OBJ_COMMIT_VERSION:
         case RAWSTOR_CMD_OBJ_REMOVE_VERSION:
+        case RAWSTOR_CMD_OBJ_OPERATION_START:
+        case RAWSTOR_CMD_OBJ_OPERATION_ABORT:
+        case RAWSTOR_CMD_OBJ_OPERATION_FINISH:
+        case RAWSTOR_CMD_OBJ_RECONFIGURE_BEGIN:
+        case RAWSTOR_CMD_OBJ_RECONFIGURE_CLAIM:
+        case RAWSTOR_CMD_OBJ_RECONFIGURE_RENEW:
+        case RAWSTOR_CMD_OBJ_RECONFIGURE_FINALIZE:
+        case RAWSTOR_CMD_OBJ_RECONFIGURE_SETTLE:
+        case RAWSTOR_CMD_OBJ_RECONFIGURE_ABORT:
+        case RAWSTOR_CMD_OBJ_RECONFIGURE_RELEASES:
+        case RAWSTOR_CMD_OBJ_RECONFIGURE_RELEASED:
         case RAWSTOR_CMD_LOCATION_INFO:
         case RAWSTOR_CMD_LIST_LOCATIONS:
         case RAWSTOR_CMD_OBJ_TRANSFER:
@@ -878,6 +889,17 @@ ObjectStore::Access ObjectStore::authorize(
         case RAWSTOR_CMD_OBJ_REMOVE:
         case RAWSTOR_CMD_OBJ_COMMIT_VERSION:
         case RAWSTOR_CMD_OBJ_REMOVE_VERSION:
+        case RAWSTOR_CMD_OBJ_OPERATION_START:
+        case RAWSTOR_CMD_OBJ_OPERATION_ABORT:
+        case RAWSTOR_CMD_OBJ_OPERATION_FINISH:
+        case RAWSTOR_CMD_OBJ_RECONFIGURE_BEGIN:
+        case RAWSTOR_CMD_OBJ_RECONFIGURE_CLAIM:
+        case RAWSTOR_CMD_OBJ_RECONFIGURE_RENEW:
+        case RAWSTOR_CMD_OBJ_RECONFIGURE_FINALIZE:
+        case RAWSTOR_CMD_OBJ_RECONFIGURE_SETTLE:
+        case RAWSTOR_CMD_OBJ_RECONFIGURE_ABORT:
+        case RAWSTOR_CMD_OBJ_RECONFIGURE_RELEASES:
+        case RAWSTOR_CMD_OBJ_RECONFIGURE_RELEASED:
             RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
         default:
             break;
@@ -927,6 +949,17 @@ ObjectStore::Access ObjectStore::authorize(
     case RAWSTOR_CMD_OBJ_REMOVE:
     case RAWSTOR_CMD_OBJ_COMMIT_VERSION:
     case RAWSTOR_CMD_OBJ_REMOVE_VERSION:
+    case RAWSTOR_CMD_OBJ_OPERATION_START:
+    case RAWSTOR_CMD_OBJ_OPERATION_ABORT:
+    case RAWSTOR_CMD_OBJ_OPERATION_FINISH:
+    case RAWSTOR_CMD_OBJ_RECONFIGURE_BEGIN:
+    case RAWSTOR_CMD_OBJ_RECONFIGURE_CLAIM:
+    case RAWSTOR_CMD_OBJ_RECONFIGURE_RENEW:
+    case RAWSTOR_CMD_OBJ_RECONFIGURE_FINALIZE:
+    case RAWSTOR_CMD_OBJ_RECONFIGURE_SETTLE:
+    case RAWSTOR_CMD_OBJ_RECONFIGURE_ABORT:
+    case RAWSTOR_CMD_OBJ_RECONFIGURE_RELEASES:
+    case RAWSTOR_CMD_OBJ_RECONFIGURE_RELEASED:
         required = RAWSTOR_PERM_MANAGE;
         break;
     default:
@@ -2076,6 +2109,12 @@ void ObjectStore::reconfiguration_released(
         .bind_blob(2, ost.bytes, sizeof(ost.bytes))
         .step();
     tx.commit();
+}
+
+std::optional<Reconfiguration>
+ObjectStore::reconfiguration(const RawstdUUID& plan_id) {
+    std::lock_guard<std::recursive_mutex> guard(_mutex);
+    return load_plan(*_db, plan_id);
 }
 
 std::optional<Reconfiguration>
