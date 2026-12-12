@@ -1715,6 +1715,8 @@ void test_async_compaction_drains_dirty_staging() {
     auto v2 = make_pattern(4096, 1, 404);
     auto v3 = make_pattern(4096, 1, 505);
     assert(store->write(1, 0, v1.data(), 1));
+    uint64_t snap;
+    assert(store->create_snapshot(1, snap));
     assert(store->flush());
 
     // Fill meta batches on other LBAs until we have 2 meta segments and the 2nd
@@ -1771,6 +1773,10 @@ void test_async_compaction_drains_dirty_staging() {
     std::vector<uint8_t> got(4096);
     assert(reopened->read(1, 0, got.data(), 1));
     assert(got == v2);
+    // The old segment held both the original PUT and SNAP_CREATE.
+    // The injected overwrite must preserve v1 as history across rotation.
+    assert(reopened->read(1, 0, got.data(), 1, snap));
+    assert(got == v1);
     assert(reopened->read(1, 2, got.data(), 1));
     assert(got == v3);
 
