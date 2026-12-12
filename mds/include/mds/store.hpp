@@ -508,12 +508,13 @@ public:
     operation_start(const RawstdUUID& idempotency_key, const Operation& ask);
 
     /*
-     * Marks the object's operation as being aborted, which its executors
-     * learn of; one that is finished stays so. ENOENT when the object has
-     * none.
+     * Marks the object's operation `operation_id` as being aborted, which its
+     * executors learn of; one that is finished stays so. ENOENT when the
+     * object has none, ESTALE when it has another one.
      */
     Operation operation_abort(
-        const RawstdUUID& idempotency_key, const RawstdUUID& object
+        const RawstdUUID& idempotency_key, const RawstdUUID& object,
+        const RawstdUUID& operation_id
     );
 
     /*
@@ -533,7 +534,8 @@ public:
     std::optional<Operation> operation(const RawstdUUID& object);
 
     /*
-     * Begins the plan that carries out the object's operation on the chunk
+     * Begins the plan that carries out the object's operation `operation_id`
+     * on the chunk
      * at `offset`, for the executor `owner`: what changes follows from the
      * operation and the chunk's published, settled membership, and the added
      * slots are placed like those of a new chunk, around the members that
@@ -542,14 +544,15 @@ public:
      * flight answers with it, placing nothing again, and a repeat of
      * `idempotency_key` with the plan it was answered with. ENOENT for an
      * unknown object, chunk or operation, ECANCELED unless the operation is
-     * running, ENODATA when the chunk has nothing to change, EBUSY when a
-     * member that would leave holds a version, EINVAL for a destination the
-     * chunk cannot take, for a placement that is unsatisfiable and for a
-     * change that needs more than RAWSTOR_OBJECT_MAX_WIDTH members at once.
+     * running, ESTALE when the object has another one, ENODATA when the chunk
+     * has nothing to change, EBUSY when a member that would leave holds a
+     * version, EINVAL for a destination the chunk cannot take, for a placement
+     * that is unsatisfiable and for a change that needs more than
+     * RAWSTOR_OBJECT_MAX_WIDTH members at once.
      */
     Reconfiguration reconfigure_begin(
         const RawstdUUID& idempotency_key, const RawstdUUID& object,
-        uint64_t offset, const RawstdUUID& owner
+        uint64_t offset, const RawstdUUID& operation_id, const RawstdUUID& owner
     );
 
     /*

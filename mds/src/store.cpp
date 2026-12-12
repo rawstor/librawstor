@@ -1067,13 +1067,18 @@ Operation ObjectStore::operation_start(
 ) {
     std::lock_guard<std::recursive_mutex> guard(_mutex);
     Transaction tx(*_db);
-    if (replay_mutation(
+    if (std::optional<std::vector<unsigned char>> recorded = replay_mutation(
             *_db, idempotency_key, MutationType::operation_start, ask.object
         )) {
-        // Not applied again: the operation is what the object has now.
+        // Not applied again: the operation the key was answered with, as it
+        // is now.
         std::optional<Operation> current = load_operation(*_db, ask.object);
         if (!current) {
             RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+        }
+        const RawstdUUID id = ResultReader(*recorded).get<RawstdUUID>();
+        if (rawstd_uuid_cmp(&current->id, &id) != 0) {
+            RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
         }
         return *current;
     }
@@ -1112,20 +1117,25 @@ Operation ObjectStore::operation_start(
             .step();
     }
     record_mutation(
-        *_db, idempotency_key, MutationType::operation_start, ask.object, {}
+        *_db, idempotency_key, MutationType::operation_start, ask.object,
+        ResultWriter().put(ret.id).data()
     );
     tx.commit();
     return ret;
 }
 
 Operation ObjectStore::operation_abort(
-    const RawstdUUID& idempotency_key, const RawstdUUID& object
+    const RawstdUUID& idempotency_key, const RawstdUUID& object,
+    const RawstdUUID& operation_id
 ) {
     std::lock_guard<std::recursive_mutex> guard(_mutex);
     Transaction tx(*_db);
     std::optional<Operation> current = load_operation(*_db, object);
     if (!current) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+    }
+    if (rawstd_uuid_cmp(&current->id, &operation_id) != 0) {
+        RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
     }
     if (replay_mutation(
             *_db, idempotency_key, MutationType::operation_abort, object
@@ -1480,7 +1490,7 @@ void set_plan_state(
 
 Reconfiguration ObjectStore::reconfigure_begin(
     const RawstdUUID& idempotency_key, const RawstdUUID& object,
-    uint64_t offset, const RawstdUUID& owner
+    uint64_t offset, const RawstdUUID& operation_id, const RawstdUUID& owner
 ) {
     std::lock_guard<std::recursive_mutex> guard(_mutex);
     Transaction tx(*_db);
@@ -1507,6 +1517,9 @@ Reconfiguration ObjectStore::reconfigure_begin(
     const std::optional<Operation> operation = load_operation(*_db, object);
     if (!operation) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+    }
+    if (rawstd_uuid_cmp(&operation->id, &operation_id) != 0) {
+        RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
     }
     if (operation->state != OperationState::running) {
         RAWSTD_THROW_SYSTEM_ERROR(ECANCELED);
@@ -1844,10 +1857,12 @@ Reconfiguration ObjectStore::reconfigure_claim(
     if (!plan) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
     }
-    if (replay_mutation(
+    if (std::optional<std::vector<unsigned char>> recorded = replay_mutation(
             *_db, idempotency_key, MutationType::reconfigure_claim, plan_id
         )) {
-        if (rawstd_uuid_cmp(&plan->owner, &owner) != 0) {
+        // The generation tells a claim from a later one of the same owner.
+        if (rawstd_uuid_cmp(&plan->owner, &owner) != 0 ||
+            plan->generation != ResultReader(*recorded).get<uint64_t>()) {
             RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
         }
         return *plan;
@@ -1873,7 +1888,8 @@ Reconfiguration ObjectStore::reconfigure_claim(
         .bind_blob(4, plan_id.bytes, sizeof(plan_id.bytes))
         .step();
     record_mutation(
-        *_db, idempotency_key, MutationType::reconfigure_claim, plan_id, {}
+        *_db, idempotency_key, MutationType::reconfigure_claim, plan_id,
+        ResultWriter().put(static_cast<uint64_t>(plan->generation)).data()
     );
     tx.commit();
     return *plan;
@@ -2977,6 +2993,9 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
     _db->exec(
         "DELETE FROM objects WHERE origin_id IS NOT NULL;"
         "DELETE FROM objects;"
+        // A plan does not cascade with its object, and what one of the
+        // replaced database left to release may be a member of this one.
+        "DELETE FROM reconfigurations;"
     );
     // The records of the database it replaces are gone with their objects:
     // its membership revisions are unknown to this one.
@@ -3164,6 +3183,34 @@ uint64_t ObjectStore::commit_version(
         }
     }
 
+    // A copy taken on a member that a plan has taken out of its chunk since
+    // is not registered: its OST is due to release the chunk.
+    {
+        auto left = _db->prepare(
+            (std::string(
+                 "SELECT 1 FROM plan_changes c"
+                 " JOIN reconfigurations r ON r.plan_id = c.plan_id"
+                 " WHERE r.object_id = ?1 AND r.offset = ?2"
+                 " AND c.ost_id = ?3 AND NOT c.added AND r.state = 3"
+                 " AND NOT EXISTS (SELECT 1 FROM slots s"
+                 " WHERE s.object_id = ?1 AND s.offset = ?2"
+                 " AND s.ost_id = ?3 AND "
+             ) +
+             in_layout + ") LIMIT 1;")
+                .c_str()
+        );
+        for (const VersionMember& m : members) {
+            left->reset();
+            left->bind_blob(1, id.bytes, sizeof(id.bytes))
+                .bind_int64(2, m.logical_index * descriptor.chunk_size)
+                .bind_blob(3, m.ost_id.bytes, sizeof(m.ost_id.bytes));
+            if (left->step()) {
+                rawstd_error("A version member has left its chunk\n");
+                RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+            }
+        }
+    }
+
     uint64_t revision = descriptor.revision + 1;
 
     {
@@ -3255,6 +3302,11 @@ std::vector<VersionMember> ObjectStore::remove_version(
             m.ost_id = r.get<RawstdUUID>();
         }
         return ret;
+    }
+    // The removal of an object takes its versions first, so it is refused
+    // here, before anything is destroyed.
+    if (plan_in_flight(*_db, id)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
     }
 
     if (rawstd_uuid_is_nil(&version_id)) {

@@ -642,8 +642,10 @@ these primitives into the following operation protocol and production plans:
   `applied_mutations`;
 - `OBJ_OPERATION_START` (creates the object's operation, or returns the one
   that asks for the same; another one is `-EBUSY`), `OBJ_OPERATION_ABORT`
-  (state `aborting`);
-- `OBJ_RECONFIGURE_BEGIN` (places, records, and gives the plan to the caller),
+  (state `aborting`). A request about an operation names its id and is refused
+  `-ESTALE` once the object has another one;
+- `OBJ_RECONFIGURE_BEGIN` (names the operation; places, records, and gives the
+  plan to the caller),
   `OBJ_RECONFIGURE_CLAIM` (takes over a plan whose lease ran out, `generation++`),
   `OBJ_RECONFIGURE_RENEW` (extends the lease; answers the operation's state, so
   an executor learns of an abort), `OBJ_RECONFIGURE_FINALIZE` (publish the

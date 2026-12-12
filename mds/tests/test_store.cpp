@@ -126,6 +126,12 @@ void leave(ObjectStore& store, const TopologyOST& ost) {
     store.register_ost(registration_of(ost, nullptr, true));
 }
 
+// The id of the object's operation, nil when it has none.
+RawstdUUID op_of(ObjectStore& store, const RawstdUUID& object) {
+    const auto operation = store.operation(object);
+    return operation ? operation->id : RawstdUUID{};
+}
+
 int errno_of(const std::function<void()>& call) {
     try {
         call();
@@ -2500,7 +2506,8 @@ TEST_F(ObjectStoreTest, an_operation_is_joined_by_the_same_ask_only) {
 
     // Still the first one, also while it is being aborted.
     EXPECT_EQ(
-        store.operation_abort(RawstdUUID{}, id).state, OperationState::aborting
+        store.operation_abort(RawstdUUID{}, id, op_of(store, id)).state,
+        OperationState::aborting
     );
     EXPECT_EQ(
         errno_of([&] {
@@ -2523,13 +2530,18 @@ TEST_F(ObjectStoreTest, an_operation_start_is_idempotent_by_its_key) {
     EXPECT_EQ(rawstd_uuid_cmp(&first.id, &repeat.id), 0);
 
     // The key of one call is not the key of another.
-    EXPECT_EQ(errno_of([&] { store.operation_abort(key, id); }), EINVAL);
+    EXPECT_EQ(
+        errno_of([&] { store.operation_abort(key, id, op_of(store, id)); }),
+        EINVAL
+    );
     RawstdUUID abort_key = make_id();
     EXPECT_EQ(
-        store.operation_abort(abort_key, id).state, OperationState::aborting
+        store.operation_abort(abort_key, id, op_of(store, id)).state,
+        OperationState::aborting
     );
     EXPECT_EQ(
-        store.operation_abort(abort_key, id).state, OperationState::aborting
+        store.operation_abort(abort_key, id, op_of(store, id)).state,
+        OperationState::aborting
     );
 }
 
@@ -2562,7 +2574,10 @@ TEST_F(ObjectStoreTest, an_operation_ask_has_to_fit_its_kind) {
     EXPECT_EQ(code(mirrors_of(make_id(), 2)), ENOENT);
     EXPECT_FALSE(store.operation(id));
     EXPECT_EQ(
-        errno_of([&] { store.operation_abort(RawstdUUID{}, id); }), ENOENT
+        errno_of([&] {
+            store.operation_abort(RawstdUUID{}, id, op_of(store, id));
+        }),
+        ENOENT
     );
 
     // A well-formed migrate and a drain are taken.
@@ -2664,7 +2679,8 @@ TEST_F(ReconfigurationTest, migrating_the_one_copy_records_the_change) {
     );
 
     RawstdUUID owner = make_id();
-    Reconfiguration plan = store.reconfigure_begin(RawstdUUID{}, id, 0, owner);
+    Reconfiguration plan =
+        store.reconfigure_begin(RawstdUUID{}, id, 0, op_of(store, id), owner);
     EXPECT_EQ(plan.state, ReconfigurationState::begun);
     EXPECT_EQ(plan.generation, 1u);
     EXPECT_TRUE(same(plan.owner, owner));
@@ -2719,10 +2735,12 @@ TEST_F(ReconfigurationTest, a_chunk_with_a_plan_answers_with_it) {
         RawstdUUID{}, operation_on(id, OperationKind::migrate, 0, a)
     );
     RawstdUUID key = make_id();
-    Reconfiguration first = store.reconfigure_begin(key, id, 0, make_id());
-    Reconfiguration replay = store.reconfigure_begin(key, id, 0, make_id());
+    Reconfiguration first =
+        store.reconfigure_begin(key, id, 0, op_of(store, id), make_id());
+    Reconfiguration replay =
+        store.reconfigure_begin(key, id, 0, op_of(store, id), make_id());
     Reconfiguration other =
-        store.reconfigure_begin(make_id(), id, 0, make_id());
+        store.reconfigure_begin(make_id(), id, 0, op_of(store, id), make_id());
     EXPECT_TRUE(same(replay.plan_id, first.plan_id));
     EXPECT_TRUE(same(other.plan_id, first.plan_id));
     EXPECT_TRUE(same(other.owner, first.owner));
@@ -2736,8 +2754,9 @@ TEST_F(ReconfigurationTest, a_destination_the_operation_names_is_taken) {
     store.operation_start(
         RawstdUUID{}, operation_on(id, OperationKind::migrate, 0, a, to)
     );
-    Reconfiguration plan =
-        store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+    Reconfiguration plan = store.reconfigure_begin(
+        RawstdUUID{}, id, 0, op_of(store, id), make_id()
+    );
     MembershipRecord settled = store.membership(id, 0, plan.settled);
     ASSERT_EQ(settled.slots.size(), 1u);
     EXPECT_TRUE(same(settled.slots[0].ost_id, to));
@@ -2759,7 +2778,9 @@ TEST_F(ReconfigurationTest, a_destination_the_chunk_cannot_take_is_refused) {
     );
     EXPECT_EQ(
         errno_of([&] {
-            store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+            store.reconfigure_begin(
+                RawstdUUID{}, id, 0, op_of(store, id), make_id()
+            );
         }),
         EINVAL
     );
@@ -2776,8 +2797,9 @@ TEST_F(
     store.operation_start(
         RawstdUUID{}, operation_on(id, OperationKind::mirrors, 2)
     );
-    Reconfiguration plan =
-        store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+    Reconfiguration plan = store.reconfigure_begin(
+        RawstdUUID{}, id, 0, op_of(store, id), make_id()
+    );
 
     MembershipRecord settled = store.membership(id, 0, plan.settled);
     ASSERT_EQ(settled.slots.size(), 3u);
@@ -2813,8 +2835,9 @@ TEST_F(ReconfigurationTest, growing_to_an_odd_width_replaces_the_witness) {
     store.operation_start(
         RawstdUUID{}, operation_on(id, OperationKind::mirrors, 3)
     );
-    Reconfiguration plan =
-        store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+    Reconfiguration plan = store.reconfigure_begin(
+        RawstdUUID{}, id, 0, op_of(store, id), make_id()
+    );
 
     MembershipRecord settled = store.membership(id, 0, plan.settled);
     ASSERT_EQ(settled.slots.size(), 3u);
@@ -2844,8 +2867,9 @@ TEST_F(ReconfigurationTest, shrinking_takes_away_the_witness_and_a_copy) {
     store.operation_start(
         RawstdUUID{}, operation_on(id, OperationKind::mirrors, 1)
     );
-    Reconfiguration plan =
-        store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+    Reconfiguration plan = store.reconfigure_begin(
+        RawstdUUID{}, id, 0, op_of(store, id), make_id()
+    );
 
     MembershipRecord settled = store.membership(id, 0, plan.settled);
     ASSERT_EQ(settled.slots.size(), 1u);
@@ -2872,8 +2896,9 @@ TEST_F(ReconfigurationTest, shrinking_to_an_even_width_adds_a_witness) {
     store.operation_start(
         RawstdUUID{}, operation_on(id, OperationKind::mirrors, 2)
     );
-    Reconfiguration plan =
-        store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+    Reconfiguration plan = store.reconfigure_begin(
+        RawstdUUID{}, id, 0, op_of(store, id), make_id()
+    );
     MembershipRecord settled = store.membership(id, 0, plan.settled);
     ASSERT_EQ(settled.slots.size(), 3u);
     EXPECT_EQ(settled.membership.slots[2].member_role, RAWSTOR_MEMBER_WITNESS);
@@ -2891,7 +2916,9 @@ TEST_F(ReconfigurationTest, a_chunk_with_nothing_to_change_is_not_begun) {
     RawstdUUID id = make_object(store, 2);
     auto begin = [&] {
         return errno_of([&] {
-            store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+            store.reconfigure_begin(
+                RawstdUUID{}, id, 0, op_of(store, id), make_id()
+            );
         });
     };
     // No operation, a different one, an object that is not there.
@@ -2902,19 +2929,23 @@ TEST_F(ReconfigurationTest, a_chunk_with_nothing_to_change_is_not_begun) {
     EXPECT_EQ(begin(), ENODATA);
     EXPECT_EQ(
         errno_of([&] {
-            store.reconfigure_begin(RawstdUUID{}, make_id(), 0, make_id());
+            store.reconfigure_begin(
+                RawstdUUID{}, make_id(), 0, op_of(store, make_id()), make_id()
+            );
         }),
         ENOENT
     );
     EXPECT_EQ(
         errno_of([&] {
-            store.reconfigure_begin(RawstdUUID{}, id, chunk_size, make_id());
+            store.reconfigure_begin(
+                RawstdUUID{}, id, chunk_size, op_of(store, id), make_id()
+            );
         }),
         ENOENT
     );
 
     // A migrate off an entry the chunk has no slot on.
-    store.operation_abort(RawstdUUID{}, id);
+    store.operation_abort(RawstdUUID{}, id, op_of(store, id));
     EXPECT_EQ(begin(), ECANCELED);
 }
 
@@ -2931,7 +2962,9 @@ TEST_F(
     );
     EXPECT_EQ(
         errno_of([&] {
-            store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+            store.reconfigure_begin(
+                RawstdUUID{}, id, 0, op_of(store, id), make_id()
+            );
         }),
         ENODATA
     );
@@ -2947,7 +2980,9 @@ TEST_F(ReconfigurationTest, an_unsatisfiable_placement_records_nothing) {
     );
     EXPECT_EQ(
         errno_of([&] {
-            store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+            store.reconfigure_begin(
+                RawstdUUID{}, id, 0, op_of(store, id), make_id()
+            );
         }),
         EINVAL
     );
@@ -2960,11 +2995,13 @@ TEST_F(ReconfigurationTest, the_chunks_of_an_object_have_plans_of_their_own) {
     store.operation_start(
         RawstdUUID{}, operation_on(id, OperationKind::mirrors, 2)
     );
-    Reconfiguration first =
-        store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+    Reconfiguration first = store.reconfigure_begin(
+        RawstdUUID{}, id, 0, op_of(store, id), make_id()
+    );
     EXPECT_FALSE(store.reconfiguration(id, chunk_size));
-    Reconfiguration second =
-        store.reconfigure_begin(RawstdUUID{}, id, chunk_size, make_id());
+    Reconfiguration second = store.reconfigure_begin(
+        RawstdUUID{}, id, chunk_size, op_of(store, id), make_id()
+    );
     EXPECT_FALSE(same(first.plan_id, second.plan_id));
     EXPECT_EQ(second.offset, chunk_size);
     EXPECT_TRUE(same(store.reconfiguration(id, 0)->plan_id, first.plan_id));
@@ -2981,8 +3018,9 @@ TEST_F(ReconfigurationTest, a_plan_is_taken_over_once_its_lease_ran_out) {
         RawstdUUID{}, operation_on(id, OperationKind::mirrors, 2)
     );
     RawstdUUID first_owner = make_id();
-    Reconfiguration plan =
-        store.reconfigure_begin(RawstdUUID{}, id, 0, first_owner);
+    Reconfiguration plan = store.reconfigure_begin(
+        RawstdUUID{}, id, 0, op_of(store, id), first_owner
+    );
 
     // The owner claiming again is its own, at its own generation.
     Reconfiguration same_owner =
@@ -3020,7 +3058,8 @@ TEST_F(ReconfigurationTest, a_plan_that_has_its_lease_is_not_taken_over) {
         RawstdUUID{}, operation_on(id, OperationKind::mirrors, 2)
     );
     RawstdUUID owner = make_id();
-    Reconfiguration plan = store.reconfigure_begin(RawstdUUID{}, id, 0, owner);
+    Reconfiguration plan =
+        store.reconfigure_begin(RawstdUUID{}, id, 0, op_of(store, id), owner);
     EXPECT_EQ(
         errno_of([&] {
             store.reconfigure_claim(RawstdUUID{}, plan.plan_id, make_id());
@@ -3030,7 +3069,7 @@ TEST_F(ReconfigurationTest, a_plan_that_has_its_lease_is_not_taken_over) {
     EXPECT_EQ(
         store.reconfigure_renew(plan.plan_id, 1), OperationState::running
     );
-    store.operation_abort(RawstdUUID{}, id);
+    store.operation_abort(RawstdUUID{}, id, op_of(store, id));
     // The renewal tells the executor the operation is being aborted.
     EXPECT_EQ(
         store.reconfigure_renew(plan.plan_id, 1), OperationState::aborting
@@ -3048,8 +3087,9 @@ TEST_F(ReconfigurationTest, a_plan_that_commits_publishes_its_settled_record) {
     store.operation_start(
         RawstdUUID{}, operation_on(id, OperationKind::migrate, 0, a)
     );
-    Reconfiguration plan =
-        store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+    Reconfiguration plan = store.reconfigure_begin(
+        RawstdUUID{}, id, 0, op_of(store, id), make_id()
+    );
     const uint64_t revision = store.open(id, RawstdUUID{}).descriptor.revision;
     const RawstdUUID b = store.membership(id, 0, plan.settled).slots[0].ost_id;
 
@@ -3123,7 +3163,9 @@ TEST_F(ReconfigurationTest, a_plan_that_commits_publishes_its_settled_record) {
     // nothing left on the OST it moves from.
     EXPECT_EQ(
         errno_of([&] {
-            store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+            store.reconfigure_begin(
+                RawstdUUID{}, id, 0, op_of(store, id), make_id()
+            );
         }),
         ENODATA
     );
@@ -3138,8 +3180,9 @@ TEST_F(ReconfigurationTest, a_plan_that_aborts_keeps_the_members_it_had) {
     store.operation_start(
         RawstdUUID{}, operation_on(id, OperationKind::migrate, 0, a)
     );
-    Reconfiguration plan =
-        store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+    Reconfiguration plan = store.reconfigure_begin(
+        RawstdUUID{}, id, 0, op_of(store, id), make_id()
+    );
     const RawstdUUID b = store.membership(id, 0, plan.settled).slots[0].ost_id;
 
     EXPECT_EQ(
@@ -3195,8 +3238,9 @@ TEST_F(ReconfigurationTest, an_object_being_changed_is_kept_as_it_is) {
         });
     };
     EXPECT_EQ(resize(), EBUSY);
-    Reconfiguration plan =
-        store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+    Reconfiguration plan = store.reconfigure_begin(
+        RawstdUUID{}, id, 0, op_of(store, id), make_id()
+    );
     EXPECT_EQ(
         errno_of([&] {
             store.commit_version(RawstdUUID{}, id, make_id(), {});
@@ -3211,7 +3255,7 @@ TEST_F(ReconfigurationTest, an_object_being_changed_is_kept_as_it_is) {
         EBUSY
     );
 
-    store.operation_abort(RawstdUUID{}, id);
+    store.operation_abort(RawstdUUID{}, id, op_of(store, id));
     store.reconfigure_abort(make_id(), plan.plan_id, 1);
     EXPECT_EQ(resize(), EBUSY);
     EXPECT_EQ(
@@ -3238,8 +3282,9 @@ TEST_F(ReconfigurationTest, finishing_a_change_of_mirrors_sets_the_width) {
         });
     };
     auto change = [&](uint64_t offset) {
-        Reconfiguration plan =
-            store.reconfigure_begin(RawstdUUID{}, id, offset, make_id());
+        Reconfiguration plan = store.reconfigure_begin(
+            RawstdUUID{}, id, offset, op_of(store, id), make_id()
+        );
         store.reconfigure_finalize(make_id(), plan.plan_id, 1);
         store.reconfigure_settle(make_id(), plan.plan_id, 1);
     };
@@ -3278,7 +3323,9 @@ TEST_F(ReconfigurationTest, a_member_that_holds_a_version_does_not_leave) {
     );
     EXPECT_EQ(
         errno_of([&] {
-            store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+            store.reconfigure_begin(
+                RawstdUUID{}, id, 0, op_of(store, id), make_id()
+            );
         }),
         EBUSY
     );
@@ -3289,7 +3336,7 @@ TEST_F(ReconfigurationTest, a_member_that_holds_a_version_does_not_leave) {
     store.operation_start(
         RawstdUUID{}, operation_on(id, OperationKind::mirrors, 2)
     );
-    store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+    store.reconfigure_begin(RawstdUUID{}, id, 0, op_of(store, id), make_id());
 }
 
 // A copy that is still to be released keeps its OST out of the chunk, and
@@ -3302,12 +3349,15 @@ TEST_F(ReconfigurationTest, a_pending_release_outlives_the_plan_and_object) {
     const Operation move = store.operation_start(
         RawstdUUID{}, operation_on(id, OperationKind::migrate, 0, a)
     );
-    Reconfiguration aborted =
-        store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+    Reconfiguration aborted = store.reconfigure_begin(
+        RawstdUUID{}, id, 0, op_of(store, id), make_id()
+    );
     store.reconfigure_abort(make_id(), aborted.plan_id, 1);
     auto begin = [&] {
         return errno_of([&] {
-            store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+            store.reconfigure_begin(
+                RawstdUUID{}, id, 0, op_of(store, id), make_id()
+            );
         });
     };
     // B still has the aborted plan's copy: there is no place to move to.
@@ -3340,7 +3390,7 @@ TEST_F(ReconfigurationTest, an_ost_a_plan_places_on_stays_in_the_topology) {
     store.operation_start(
         RawstdUUID{}, operation_on(id, OperationKind::migrate, 0, a)
     );
-    store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+    store.reconfigure_begin(RawstdUUID{}, id, 0, op_of(store, id), make_id());
     leave(store, make_hosts(2).select({b}).osts().front());
     EXPECT_EQ(store.topology()->osts().size(), 2u);
 }
@@ -3378,7 +3428,8 @@ TEST_F(ReconfigurationTest, a_retry_does_not_answer_with_what_came_after) {
     );
     const RawstdUUID first = make_id();
     const RawstdUUID begin_key = make_id();
-    Reconfiguration plan = store.reconfigure_begin(begin_key, id, 0, first);
+    Reconfiguration plan =
+        store.reconfigure_begin(begin_key, id, 0, op_of(store, id), first);
 
     const RawstdUUID claim_key = make_id();
     store.reconfigure_claim(claim_key, plan.plan_id, first);
@@ -3401,9 +3452,131 @@ TEST_F(ReconfigurationTest, a_retry_does_not_answer_with_what_came_after) {
     );
     store.reconfigure_settle(make_id(), plan.plan_id, 3);
 
-    Reconfiguration replay = store.reconfigure_begin(begin_key, id, 0, first);
+    Reconfiguration replay =
+        store.reconfigure_begin(begin_key, id, 0, op_of(store, id), first);
     EXPECT_TRUE(same(replay.plan_id, plan.plan_id));
     EXPECT_EQ(replay.state, ReconfigurationState::settled);
+}
+
+// A copy taken on a member that a plan has taken out since is not registered.
+TEST_F(ReconfigurationTest, a_version_is_not_registered_on_a_member_that_left) {
+    ObjectStore& store = make_hosts_store(4);
+    RawstdUUID id = make_object(store, 1);
+    const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
+    const Operation move = store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationKind::migrate, 0, a)
+    );
+    Reconfiguration plan =
+        store.reconfigure_begin(RawstdUUID{}, id, 0, move.id, make_id());
+    const RawstdUUID b = store.membership(id, 0, plan.settled).slots[0].ost_id;
+    store.reconfigure_finalize(make_id(), plan.plan_id, 1);
+    store.reconfigure_settle(make_id(), plan.plan_id, 1);
+
+    auto commit = [&](const RawstdUUID& member) {
+        return errno_of([&] {
+            store.commit_version(
+                RawstdUUID{}, id, make_id(), {VersionMember{0, member}}
+            );
+        });
+    };
+    EXPECT_EQ(commit(a), ESTALE);
+    EXPECT_EQ(commit(b), 0);
+}
+
+// The removal of an object takes its versions first: refused at the first one,
+// nothing is destroyed.
+TEST_F(
+    ReconfigurationTest, a_version_is_not_removed_while_a_plan_is_in_flight
+) {
+    ObjectStore& store = make_hosts_store(4);
+    RawstdUUID id = make_object(store, 1);
+    const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
+    const RawstdUUID version = make_id();
+    store.commit_version(RawstdUUID{}, id, version, {VersionMember{0, a}});
+    const Operation grow = store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationKind::mirrors, 2)
+    );
+    Reconfiguration plan =
+        store.reconfigure_begin(RawstdUUID{}, id, 0, grow.id, make_id());
+    EXPECT_EQ(
+        errno_of([&] { store.remove_version(RawstdUUID{}, id, version); }),
+        EBUSY
+    );
+    store.reconfigure_abort(make_id(), plan.plan_id, 1);
+    store.remove_version(RawstdUUID{}, id, version);
+}
+
+// An executor works for one operation: what it asks is refused once the
+// object has another.
+TEST_F(ReconfigurationTest, a_replaced_operation_answers_no_one) {
+    ObjectStore& store = make_hosts_store(4);
+    RawstdUUID id = make_object(store, 1);
+    const RawstdUUID key = make_id();
+    const Operation ask = operation_on(id, OperationKind::mirrors, 1);
+    const Operation first = store.operation_start(key, ask);
+    EXPECT_TRUE(same(store.operation_start(key, ask).id, first.id));
+    store.operation_finish(RawstdUUID{}, id, first.id);
+    store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationKind::mirrors, 2)
+    );
+
+    EXPECT_EQ(errno_of([&] { store.operation_start(key, ask); }), ESTALE);
+    EXPECT_EQ(
+        errno_of([&] { store.operation_abort(RawstdUUID{}, id, first.id); }),
+        ESTALE
+    );
+    EXPECT_EQ(
+        errno_of([&] {
+            store.reconfigure_begin(RawstdUUID{}, id, 0, first.id, make_id());
+        }),
+        ESTALE
+    );
+    EXPECT_EQ(store.operation(id)->state, OperationState::running);
+}
+
+// The same owner that gets the plan back holds it under another generation:
+// a repeat of its first claim is not that.
+TEST_F(ReconfigurationTest, a_claim_of_an_earlier_generation_is_not_repeated) {
+    Opts opts;
+    opts.plan_lease = 0;
+    ObjectStore& store = make_hosts_store(4, opts);
+    RawstdUUID id = make_object(store, 1);
+    const Operation grow = store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationKind::mirrors, 2)
+    );
+    const RawstdUUID first = make_id();
+    Reconfiguration plan =
+        store.reconfigure_begin(RawstdUUID{}, id, 0, grow.id, first);
+    const RawstdUUID key = make_id();
+    store.reconfigure_claim(key, plan.plan_id, first);
+    store.reconfigure_claim(make_id(), plan.plan_id, make_id());
+    EXPECT_EQ(
+        store.reconfigure_claim(make_id(), plan.plan_id, first).generation, 3u
+    );
+    EXPECT_EQ(
+        errno_of([&] { store.reconfigure_claim(key, plan.plan_id, first); }),
+        ESTALE
+    );
+}
+
+// Reconstruct knows nothing of a plan of the database it replaces.
+TEST_F(ReconfigurationTest, reconstruct_drops_the_plans) {
+    ObjectStore& store = make_hosts_store(4);
+    RawstdUUID id = make_object(store, 1);
+    const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
+    const Operation grow = store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationKind::mirrors, 2)
+    );
+    Reconfiguration plan =
+        store.reconfigure_begin(RawstdUUID{}, id, 0, grow.id, make_id());
+    store.reconstruct({ScanRecord{a, id, 0, make_meta(chunk_size, 1)}});
+
+    EXPECT_FALSE(store.reconfiguration(id, 0));
+    EXPECT_EQ(
+        errno_of([&] { store.reconfigure_abort(make_id(), plan.plan_id, 1); }),
+        ENOENT
+    );
+    EXPECT_EQ(store.open(id, RawstdUUID{}).chunks[0].size(), 1u);
 }
 
 // The add and joint records hold both memberships, and a record has at most
@@ -3416,7 +3589,9 @@ TEST_F(ReconfigurationTest, a_change_too_wide_to_record_is_refused) {
     );
     EXPECT_EQ(
         errno_of([&] {
-            store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+            store.reconfigure_begin(
+                RawstdUUID{}, id, 0, op_of(store, id), make_id()
+            );
         }),
         EINVAL
     );
@@ -3433,8 +3608,9 @@ TEST_F(
     store.operation_start(
         RawstdUUID{}, operation_on(id, OperationKind::migrate, 0, a)
     );
-    Reconfiguration plan =
-        store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+    Reconfiguration plan = store.reconfigure_begin(
+        RawstdUUID{}, id, 0, op_of(store, id), make_id()
+    );
     const RawstdUUID b = store.membership(id, 0, plan.settled).slots[0].ost_id;
     EXPECT_EQ(store.members_on(a).size(), 1u);
     EXPECT_TRUE(store.members_on(b).empty());

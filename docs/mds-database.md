@@ -115,6 +115,8 @@ the one an abort decides (`abort`). Settling or aborting a plan deletes the
 records that are no longer published, so an ended plan may name records that
 are gone. A plan is not tied to its object by a foreign key: removing the
 object keeps its plans, and with them what is still to be released.
+Reconstruct removes all of them: it does not know the database they came from,
+and a copy one of them was to release may be a member again.
 
 `plan_changes` holds the members a plan takes away from the chunk
 (`added` = 0) and the ones it puts in (`added` = 1). The end of the plan
