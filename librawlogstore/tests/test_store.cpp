@@ -16,6 +16,7 @@
 #include <mutex>
 #include <random>
 #include <stdexcept>
+#include <sys/resource.h>
 #include <system_error>
 #include <thread>
 #include <unistd.h>
@@ -1341,6 +1342,48 @@ void test_mid_log_corruption_truncates_suffix() {
     assert(std::string(got_meta.begin(), got_meta.end()) == meta);
 
     std::cout << "[PASS] test_mid_log_corruption_truncates_suffix\n";
+}
+
+void test_shared_completion_wakeup() {
+    auto queue = rawio::Queue::create(128);
+    RawioQueueAdapter adapter(queue.get(), -1);
+    const auto owner = std::this_thread::get_id();
+    std::vector<std::shared_ptr<AsyncCompletion>> pending;
+    int count = 0;
+    struct rlimit original;
+    assert(getrlimit(RLIMIT_NOFILE, &original) == 0);
+    auto limit = original;
+    limit.rlim_cur = std::min<rlim_t>(limit.rlim_cur, 96);
+    assert(setrlimit(RLIMIT_NOFILE, &limit) == 0);
+    for (int i = 0; i < 64; ++i) {
+        pending.push_back(adapter.make_completion([&, i](int err) {
+            assert(std::this_thread::get_id() == owner);
+            assert(err == -i);
+            ++count;
+            if (i == 0) {
+                auto nested = adapter.make_completion([&](int result) {
+                    assert(result == -EIO);
+                    ++count;
+                });
+                nested->complete(-EIO);
+            }
+        }));
+    }
+    assert(setrlimit(RLIMIT_NOFILE, &original) == 0);
+    for (int parity : {0, 1}) {
+        std::thread worker([&] {
+            for (int i = parity; i < 64; i += 2) {
+                pending[i]->complete(-i);
+                pending[i]->complete(-999);
+            }
+        });
+        worker.join();
+        wait_for_async(
+            [&] { return count == (parity ? 65 : 33); },
+            [&] { queue->wait_timeout(1); }
+        );
+    }
+    std::cout << "[PASS] test_shared_completion_wakeup\n";
 }
 
 void test_rawio_queue_adapter_integration() {
@@ -3424,6 +3467,7 @@ int main() {
     test_hot_block_lockfree_coalescing();
     test_sparse_object_map_allocates_only_written_regions();
     test_mid_log_corruption_truncates_suffix();
+    test_shared_completion_wakeup();
     test_rawio_queue_adapter_integration();
     test_async_flush_compaction_and_mixed_sync();
     test_staged_seq_not_stolen_across_buffers();

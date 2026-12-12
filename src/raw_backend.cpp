@@ -381,16 +381,14 @@ rawstd::Task<void> Backend::_connect() {
 }
 
 rawstd::Task<void> Backend::_flush_async() {
-    auto wake = std::make_shared<rawthread::Wake>();
-    auto ok = std::make_shared<std::atomic<bool>>(false);
-    _handle->store->flush_async(_io_adapter.get(), [wake, ok](bool result) {
-        ok->store(result, std::memory_order_release);
-        wake->signal();
-    });
-    co_await wake->wait(_queue);
-    if (!ok->load(std::memory_order_acquire)) {
-        RAWSTD_THROW_SYSTEM_ERROR(EIO);
-    }
+    CallbackAwaitable<int> aw{[this](std::function<void(int)> cb) {
+        auto completion = _io_adapter->make_completion(std::move(cb));
+        _handle->store->flush_async(_io_adapter.get(), [completion](bool ok) {
+            completion->complete(ok ? 0 : -EIO);
+        });
+    }};
+    if (int err = co_await aw)
+        RAWSTD_THROW_SYSTEM_ERROR(-err);
     co_return;
 }
 
