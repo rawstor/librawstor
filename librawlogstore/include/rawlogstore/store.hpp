@@ -716,6 +716,7 @@ private:
         uint32_t obj_id, uint32_t lba_au, const void* buf, uint16_t len_aus,
         bool allow_sync_flush, WriteAction& action
     );
+    bool valid_byte_range(uint32_t obj_id, uint64_t offset, size_t len) const;
     bool write_bytes_impl(
         uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len,
         bool allow_sync_flush, WriteAction& action,

@@ -1395,6 +1395,18 @@ WriteResult Store::write_bytes(
     return {action == WriteAction::NoSpace ? ENOSPC : EIO};
 }
 
+bool Store::valid_byte_range(
+    uint32_t obj_id, uint64_t offset, size_t len
+) const {
+    ReadGuard lk(mu_);
+    auto it = objects_.find(obj_id);
+    if (it == objects_.end())
+        return false;
+    const uint64_t bytes =
+        static_cast<uint64_t>(it->second.live.size_aus()) * cfg_.au_size;
+    return offset <= bytes && len <= bytes - offset;
+}
+
 bool Store::write_bytes_impl(
     uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len,
     bool allow_sync_flush, WriteAction& action, size_t* completed_bytes
@@ -1412,17 +1424,8 @@ bool Store::write_bytes_impl(
     if (single) {
         if (byte_off / kBlockAlign >= UINT32_MAX)
             return false;
-    } else {
-        ReadGuard lk(mu_);
-        auto it = objects_.find(obj_id);
-        if (it == objects_.end()) {
-            return false;
-        }
-        const uint64_t object_bytes =
-            static_cast<uint64_t>(it->second.live.size_aus()) * cfg_.au_size;
-        if (byte_off > object_bytes || len > object_bytes - byte_off) {
-            return false;
-        }
+    } else if (!valid_byte_range(obj_id, byte_off, len)) {
+        return false;
     }
 
     if ((byte_off % kBlockAlign) != 0 || (len % kBlockAlign) != 0) {
@@ -1680,18 +1683,8 @@ bool Store::read_bytes(
         }
     }
 
-    if ((byte_off % cfg_.au_size) != 0 || (len % cfg_.au_size) != 0) {
-        ReadGuard lk(mu_);
-        auto it = objects_.find(obj_id);
-        if (it == objects_.end()) {
-            return false;
-        }
-        uint64_t object_bytes =
-            static_cast<uint64_t>(it->second.live.size_aus()) * cfg_.au_size;
-        if (byte_off > object_bytes || len > object_bytes - byte_off) {
-            return false;
-        }
-    }
+    if (!valid_byte_range(obj_id, byte_off, len))
+        return false;
 
     AlignedBuffer tmp(cfg_.au_size, kBlockAlign);
     size_t pos = 0;
@@ -1743,23 +1736,9 @@ void Store::read_bytes_async(
     std::function<void(bool ok)> cb, uint64_t snap_gen
 ) {
     if (!q || len == 0 || (byte_off % kBlockAlign) != 0 ||
-        (len % kBlockAlign) != 0 || len > UINT64_MAX - byte_off) {
+        (len % kBlockAlign) != 0 || !valid_byte_range(obj_id, byte_off, len)) {
         cb(false);
         return;
-    }
-    {
-        ReadGuard lk(mu_);
-        auto it = objects_.find(obj_id);
-        if (it == objects_.end()) {
-            cb(false);
-            return;
-        }
-        uint64_t object_bytes =
-            static_cast<uint64_t>(it->second.live.size_aus()) * cfg_.au_size;
-        if (byte_off > object_bytes || len > object_bytes - byte_off) {
-            cb(false);
-            return;
-        }
     }
     // Direct I/O needs an aligned destination. Let read_async merge
     // contiguous PBAs and split holes, staging slots and fragmented runs.

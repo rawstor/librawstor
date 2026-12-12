@@ -3498,6 +3498,27 @@ void test_aligned_byte_write_batches() {
     std::cout << "[PASS] test_aligned_byte_write_batches\n";
 }
 
+void test_async_read_error_allows_reentry() {
+    StoreFormatConfig cfg{4096, 64, 16ULL << 20};
+    MemBlockDevice dev(cfg.total_bytes);
+    auto store = Store::format(&dev, cfg);
+    assert(store);
+    DeferredMemAsyncQueue queue(&dev);
+    AlignedBuffer buf(4096, 4096);
+    // On both a missing object and an out-of-range read the callback can
+    // take the write lock immediately, on the same thread.
+    for (uint32_t id : {1u, 2u}) {
+        bool done = false;
+        store->read_bytes_async(&queue, 1, 4096, buf.ptr, 4096, [&](bool ok) {
+            assert(!ok && !done);
+            assert(store->create_object(id, 1));
+            done = true;
+        });
+        assert(done);
+    }
+    std::cout << "[PASS] test_async_read_error_allows_reentry\n";
+}
+
 void test_aligned_byte_read_batches() {
     StoreFormatConfig cfg{65536, 64, 32ULL << 20};
     MemBlockDevice dev(cfg.total_bytes);
@@ -3635,6 +3656,7 @@ int main() {
     test_async_byte_write_reports_failed_submit();
     test_aligned_byte_write_bounds();
     test_aligned_byte_write_batches();
+    test_async_read_error_allows_reentry();
     test_aligned_byte_read_batches();
     test_flush_avoids_map_scan();
     std::cout << "ALL TESTS PASSED!\n";
