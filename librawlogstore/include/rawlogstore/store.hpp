@@ -125,6 +125,11 @@ enum class OpenStatus : uint8_t {
     InvalidDevice,
 };
 
+struct WriteResult {
+    int error;
+    operator bool() const noexcept { return error == 0; }
+};
+
 class Store {
 public:
     Store(BlockDevice* dev, const StoreFormatConfig& cfg);
@@ -152,7 +157,7 @@ public:
 
     // Byte-addressed write with atomic read-modify-write for unaligned ranges
     // and deferred sub-AU coalescing (e.g. 4 KiB on 64 KiB HDD).
-    bool write_bytes(
+    WriteResult write_bytes(
         uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len
     );
     // Byte-addressed read from 4 KiB-aligned ranges.
@@ -162,7 +167,7 @@ public:
     );
     void write_bytes_async(
         AsyncIoQueue* q, uint32_t obj_id, uint64_t byte_off, const void* buf,
-        size_t len, std::function<void(bool ok)> cb
+        size_t len, std::function<void(WriteResult)> cb
     );
     void read_bytes_async(
         AsyncIoQueue* q, uint32_t obj_id, uint64_t byte_off, void* buf,
@@ -705,21 +710,24 @@ private:
         StagingBuffer& flushing, std::vector<IoRequest>& reqs
     ) const;
     Superblock make_superblock(const MetaSegEntry& tail);
+    enum class WriteAction { Error, NoSpace, Submit, Flush, Drain };
     bool write(
         uint32_t obj_id, uint32_t lba_au, const void* buf, uint16_t len_aus,
-        bool allow_sync_flush, bool* needs_io, bool* needs_fsync = nullptr
+        bool allow_sync_flush, WriteAction& action
     );
     bool write_bytes_impl(
         uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len,
-        bool allow_sync_flush, bool* needs_io, bool* needs_fsync,
-        bool* needs_drain, size_t* completed_bytes = nullptr
+        bool allow_sync_flush, WriteAction& action,
+        size_t* completed_bytes = nullptr
     );
     bool write_unaligned_bytes(
-        uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len
+        uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len,
+        WriteAction& action
     );
     rawstd::DetachedTask run_async_write_bytes(
         AsyncIoQueue* q, uint32_t obj_id, uint64_t byte_off, const void* buf,
-        size_t len, size_t completed_bytes, std::function<void(bool ok)> cb
+        size_t len, size_t completed_bytes, WriteAction action,
+        std::function<void(WriteResult)> cb
     );
     rawstd::DetachedTask run_async_read_bytes(
         AsyncIoQueue* q, uint32_t obj_id, uint64_t byte_off, void* buf,

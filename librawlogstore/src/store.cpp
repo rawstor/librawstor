@@ -846,19 +846,17 @@ bool Store::discard(uint32_t obj_id, uint32_t lba_au, uint16_t len_aus) {
 bool Store::write(
     uint32_t obj_id, uint32_t lba_au, const void* buf, uint16_t len_aus
 ) {
+    WriteAction action;
     return write(
-        obj_id, lba_au, buf, len_aus, /*allow_sync_flush=*/true, nullptr
+        obj_id, lba_au, buf, len_aus, /*allow_sync_flush=*/true, action
     );
 }
 
 bool Store::write(
     uint32_t obj_id, uint32_t lba_au, const void* buf, uint16_t len_aus,
-    bool allow_sync_flush, bool* needs_io, bool* needs_fsync
+    bool allow_sync_flush, WriteAction& action
 ) {
-    if (needs_io)
-        *needs_io = false;
-    if (needs_fsync)
-        *needs_fsync = false;
+    action = WriteAction::Error;
     if (len_aus == 0)
         return false;
     const auto* bytes = static_cast<const uint8_t*>(buf);
@@ -887,8 +885,7 @@ bool Store::write(
             if (base_slot + len_aus > kStagingSlots) {
                 stg.writers_in_flight.fetch_sub(1, std::memory_order_acq_rel);
                 if (!allow_sync_flush) {
-                    if (needs_io)
-                        *needs_io = true;
+                    action = WriteAction::Submit;
                     return false;
                 }
                 if (!submit_pending_io(/*do_fsync=*/false, 0))
@@ -952,6 +949,8 @@ bool Store::write(
                             if (!quarantine_.empty()) {
                                 stats_.quarantine_flushes++;
                                 need_quarantine_flush = true;
+                            } else {
+                                action = WriteAction::NoSpace;
                             }
                         } else {
                             SmallRuns runs;
@@ -1022,10 +1021,7 @@ bool Store::write(
                 return true;
             if (need_quarantine_flush) {
                 if (!allow_sync_flush) {
-                    if (needs_io)
-                        *needs_io = true;
-                    if (needs_fsync)
-                        *needs_fsync = true;
+                    action = WriteAction::Flush;
                     return false;
                 }
                 if (!submit_pending_io(
@@ -1059,10 +1055,7 @@ bool Store::write(
             if (!quarantine_.empty()) {
                 stats_.quarantine_flushes++;
                 if (!allow_sync_flush) {
-                    if (needs_io)
-                        *needs_io = true;
-                    if (needs_fsync)
-                        *needs_fsync = true;
+                    action = WriteAction::Flush;
                     return false;
                 }
                 lk.unlock();
@@ -1078,6 +1071,7 @@ bool Store::write(
                     return false;
                 continue;
             }
+            action = WriteAction::NoSpace;
             return false;
         }
 
@@ -1271,9 +1265,9 @@ rawstd::Task<bool> Store::flush_sub_au_cache_async(AsyncIoQueue* q) {
             const void* data = snapshot.dirty_count == slices_per_au
                                    ? snapshot.data.data()
                                    : base_buf.ptr;
-            bool needs_io = false;
+            WriteAction action;
             bool ok = write(
-                obj_id, lba_au, data, 1, /*allow_sync_flush=*/false, &needs_io
+                obj_id, lba_au, data, 1, /*allow_sync_flush=*/false, action
             );
             if (ok) {
                 std::lock_guard<std::mutex> lk(sub_au_mu_);
@@ -1285,7 +1279,8 @@ rawstd::Task<bool> Store::flush_sub_au_cache_async(AsyncIoQueue* q) {
                 }
                 break;
             }
-            if (!needs_io || flushed_for_retry)
+            if (flushed_for_retry ||
+                (action != WriteAction::Flush && action != WriteAction::Submit))
                 co_return false;
 
             flushed_for_retry = true;
@@ -1303,7 +1298,8 @@ rawstd::Task<bool> Store::flush_sub_au_cache_async(AsyncIoQueue* q) {
 }
 
 bool Store::write_unaligned_bytes(
-    uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len
+    uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len,
+    WriteAction& action
 ) {
     const auto* bytes = static_cast<const uint8_t*>(buf);
     size_t pos = 0;
@@ -1315,7 +1311,9 @@ bool Store::write_unaligned_bytes(
             std::min<size_t>(len - pos, kBlockAlign - in_sector)
         );
         if (in_sector == 0 && take == kBlockAlign) {
-            if (!write_bytes(obj_id, sector_off, bytes + pos, take)) {
+            if (!write_bytes_impl(
+                    obj_id, sector_off, bytes + pos, take, true, action
+                )) {
                 return false;
             }
             pos += take;
@@ -1337,7 +1335,7 @@ bool Store::write_unaligned_bytes(
                 std::memcpy(sector.bytes() + in_sector, bytes + pos, take);
 
                 if (cfg_.au_size == kBlockAlign) {
-                    if (!write(obj_id, lba_au, sector.ptr, 1)) {
+                    if (!write(obj_id, lba_au, sector.ptr, 1, true, action)) {
                         return false;
                     }
                 } else {
@@ -1384,28 +1382,22 @@ bool Store::write_unaligned_bytes(
     return true;
 }
 
-bool Store::write_bytes(
+WriteResult Store::write_bytes(
     uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len
 ) {
-    return write_bytes_impl(
-        obj_id, byte_off, buf, len, /*allow_sync_flush=*/true, nullptr, nullptr,
-        nullptr
-    );
+    WriteAction action;
+    if (write_bytes_impl(obj_id, byte_off, buf, len, true, action))
+        return {0};
+    return {action == WriteAction::NoSpace ? ENOSPC : EIO};
 }
 
 bool Store::write_bytes_impl(
     uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len,
-    bool allow_sync_flush, bool* needs_io, bool* needs_fsync, bool* needs_drain,
-    size_t* completed_bytes
+    bool allow_sync_flush, WriteAction& action, size_t* completed_bytes
 ) {
+    action = WriteAction::Error;
     if (completed_bytes)
         *completed_bytes = 0;
-    if (needs_io)
-        *needs_io = false;
-    if (needs_fsync)
-        *needs_fsync = false;
-    if (needs_drain)
-        *needs_drain = false;
     if (len == 0 || len > UINT64_MAX - byte_off) {
         return false;
     }
@@ -1423,7 +1415,7 @@ bool Store::write_bytes_impl(
     }
 
     if ((byte_off % kBlockAlign) != 0 || (len % kBlockAlign) != 0) {
-        return write_unaligned_bytes(obj_id, byte_off, buf, len);
+        return write_unaligned_bytes(obj_id, byte_off, buf, len, action);
     }
 
     const auto* bytes = static_cast<const uint8_t*>(buf);
@@ -1444,8 +1436,7 @@ bool Store::write_bytes_impl(
             if (count == 1) {
                 std::lock_guard<RmwMutex> lock(rmw_locks_[first]);
                 if (!write(
-                        obj_id, lba, bytes + pos, 1, allow_sync_flush, needs_io,
-                        needs_fsync
+                        obj_id, lba, bytes + pos, 1, allow_sync_flush, action
                     ))
                     return false;
             } else {
@@ -1461,7 +1452,7 @@ bool Store::write_bytes_impl(
                     locks[held++] = std::unique_lock(rmw_locks_[i]);
                 if (!write(
                         obj_id, lba, bytes + pos, count, allow_sync_flush,
-                        needs_io, needs_fsync
+                        action
                     ))
                     return false;
             }
@@ -1490,8 +1481,7 @@ bool Store::write_bytes_impl(
                 rmw_locks_[rmw_stripe(obj_id, lba_au)]
             );
             if (!write(
-                    obj_id, lba_au, bytes + pos, 1, allow_sync_flush, needs_io,
-                    needs_fsync
+                    obj_id, lba_au, bytes + pos, 1, allow_sync_flush, action
                 ))
                 return false;
             {
@@ -1519,10 +1509,7 @@ bool Store::write_bytes_impl(
             }
             if (need_drain) {
                 if (!allow_sync_flush) {
-                    if (needs_io)
-                        *needs_io = true;
-                    if (needs_drain)
-                        *needs_drain = true;
+                    action = WriteAction::Drain;
                     return false;
                 }
                 if (!flush_sub_au_cache())
@@ -1562,7 +1549,7 @@ bool Store::write_bytes_impl(
                 // Entire AU coalesced in RAM -> write directly with ZERO RMW!
                 if (!write(
                         obj_id, lba_au, ready_full_au.data(), 1,
-                        allow_sync_flush, needs_io, needs_fsync
+                        allow_sync_flush, action
                     ))
                     return false;
                 std::lock_guard<std::mutex> lk(sub_au_mu_);
@@ -1583,74 +1570,69 @@ bool Store::write_bytes_impl(
 
 void Store::write_bytes_async(
     AsyncIoQueue* q, uint32_t obj_id, uint64_t byte_off, const void* buf,
-    size_t len, std::function<void(bool ok)> cb
+    size_t len, std::function<void(WriteResult)> cb
 ) {
     if (!q || (byte_off % kBlockAlign) != 0 || (len % kBlockAlign) != 0) {
-        cb(false);
+        cb({EINVAL});
         return;
     }
-    bool needs_io = false;
-    bool needs_fsync = false;
-    bool needs_drain = false;
-    size_t completed_bytes = 0;
+    WriteAction action;
+    size_t completed = 0;
     if (write_bytes_impl(
-            obj_id, byte_off, buf, len, /*allow_sync_flush=*/false, &needs_io,
-            &needs_fsync, &needs_drain, &completed_bytes
+            obj_id, byte_off, buf, len, false, action, &completed
         )) {
-        cb(true);
+        cb({0});
         return;
     }
-    if (!needs_io) {
-        cb(false);
+    if (action == WriteAction::Error || action == WriteAction::NoSpace) {
+        cb({action == WriteAction::NoSpace ? ENOSPC : EIO});
         return;
     }
     (void)run_async_write_bytes(
-        q, obj_id, byte_off, buf, len, completed_bytes, std::move(cb)
+        q, obj_id, byte_off, buf, len, completed, action, std::move(cb)
     );
     rawstd::DetachedTask::rethrow_if_pending();
 }
 
 rawstd::DetachedTask Store::run_async_write_bytes(
     AsyncIoQueue* q, uint32_t obj_id, uint64_t byte_off, const void* buf,
-    size_t len, size_t completed_bytes, std::function<void(bool ok)> cb
+    size_t len, size_t pos, WriteAction action,
+    std::function<void(WriteResult)> cb
 ) {
-    bool ok = false;
+    WriteResult result{EIO};
     try {
         const auto* bytes = static_cast<const uint8_t*>(buf);
-        size_t pos = completed_bytes;
         for (;;) {
-            bool needs_io = false;
-            bool needs_fsync = false;
-            bool needs_drain = false;
-            size_t completed = 0;
-            if (write_bytes_impl(
-                    obj_id, byte_off + pos, bytes + pos, len - pos,
-                    /*allow_sync_flush=*/false, &needs_io, &needs_fsync,
-                    &needs_drain, &completed
-                )) {
-                ok = true;
-                break;
-            }
-            pos += completed;
-            if (!needs_io) {
-                break;
-            }
             AsyncOpAwaitable op;
             auto completion =
                 q->make_completion([&op](int err) { op.complete(err); });
             submit_async(
-                q, needs_fsync, needs_drain, 0, [completion](bool result) {
-                    completion->complete(result ? 0 : -EIO);
-                }
+                q, action == WriteAction::Flush, action == WriteAction::Drain,
+                0,
+                [completion](bool ok) { completion->complete(ok ? 0 : -EIO); }
             );
-            if (co_await op != 0) {
+            if (co_await op != 0)
+                break;
+            size_t completed = 0;
+            if (write_bytes_impl(
+                    obj_id, byte_off + pos, bytes + pos, len - pos, false,
+                    action, &completed
+                )) {
+                result = {0};
                 break;
             }
+            pos += completed;
+            if (action == WriteAction::NoSpace) {
+                result = {ENOSPC};
+                break;
+            }
+            if (action == WriteAction::Error)
+                break;
         }
     } catch (...) {
-        ok = false;
+        result = {EIO};
     }
-    cb(ok);
+    cb(result);
     co_return;
 }
 

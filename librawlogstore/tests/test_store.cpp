@@ -3232,6 +3232,36 @@ void test_recovery_barrier_retry() {
     std::cout << "[PASS] test_recovery_barrier_retry\n";
 }
 
+void test_async_byte_write_reports_failed_submit() {
+    StoreFormatConfig cfg{4096, 128, 16ULL << 20};
+    FailInjectMemDevice dev(cfg.total_bytes);
+    auto store = Store::format(&dev, cfg);
+    assert(store && store->create_object(1, 1025));
+    auto data = make_pattern(4096, 1024, 45);
+    assert(store->write(1, 0, data.data(), 1024));
+    DeferredMemAsyncQueue queue(&dev);
+    dev.fail_next_pwrite = true;
+    int completions = 0;
+    store->write_bytes_async(
+        &queue, 1, 1024 * 4096, data.data(), 4096, [&](WriteResult result) {
+            assert(result.error == EIO);
+            ++completions;
+        }
+    );
+    assert(completions == 0);
+    queue.submit_and_poll(1);
+    assert(!dev.fail_next_pwrite && completions == 1);
+    assert(store->flush());
+    store.reset();
+    auto recovered = Store::open(&dev);
+    std::vector<uint8_t> got(4096);
+    assert(recovered && recovered->read(1, 1024, got.data(), 1));
+    assert(got == std::vector<uint8_t>(4096, 0));
+    assert(recovered->read(1, 0, got.data(), 1));
+    assert(std::memcmp(got.data(), data.data(), got.size()) == 0);
+    std::cout << "[PASS] test_async_byte_write_reports_failed_submit\n";
+}
+
 void test_aligned_byte_write_batches() {
     StoreFormatConfig cfg{4096, 64, 16ULL << 20};
     MemBlockDevice dev(cfg.total_bytes);
@@ -3387,6 +3417,7 @@ int main() {
     test_async_byte_io_and_submit_without_fsync();
     test_invalid_batch_does_not_leave_stale_sqe();
     test_recovery_barrier_retry();
+    test_async_byte_write_reports_failed_submit();
     test_aligned_byte_write_batches();
     test_aligned_byte_read_batches();
     test_flush_avoids_map_scan();

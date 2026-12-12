@@ -268,16 +268,17 @@ RawOpenOpts parse_query_opts(const std::string& query) {
 
 // Lock-free C++20 awaitable bridging callback-based rawlog::Store async ops
 // onto rawio::Queue
-struct BoolCallbackAwaitable {
-    std::function<void(std::function<void(bool)>)> starter;
-    bool ok = false;
+template <class Result>
+struct CallbackAwaitable {
+    std::function<void(std::function<void(Result)>)> starter;
+    Result result{};
     std::atomic<int> state{0};
 
     bool await_ready() const noexcept { return false; }
 
     bool await_suspend(std::coroutine_handle<> h) {
-        starter([this, h](bool res) {
-            ok = res;
+        starter([this, h](Result res) {
+            result = res;
             if (state.exchange(1, std::memory_order_acq_rel) == 1) {
                 h.resume();
             }
@@ -285,7 +286,7 @@ struct BoolCallbackAwaitable {
         return state.exchange(1, std::memory_order_acq_rel) == 0;
     }
 
-    bool await_resume() const noexcept { return ok; }
+    Result await_resume() const noexcept { return result; }
 };
 
 std::mutex g_registry_mu;
@@ -405,8 +406,8 @@ rawstd::Task<void> Backend::_read_async(
 
     while (rem > 0) {
         uint16_t chunk = static_cast<uint16_t>(std::min<uint32_t>(rem, 65000));
-        BoolCallbackAwaitable aw{[this, obj_id, cur_lba, dst, pos, chunk,
-                                  snap_gen](std::function<void(bool)> cb) {
+        CallbackAwaitable<bool> aw{[this, obj_id, cur_lba, dst, pos, chunk,
+                                    snap_gen](std::function<void(bool)> cb) {
             _handle->store->read_async(
                 _io_adapter.get(), obj_id, cur_lba, dst + pos, chunk,
                 std::move(cb), snap_gen
@@ -425,8 +426,8 @@ rawstd::Task<void> Backend::_read_async(
 rawstd::Task<void> Backend::_read_bytes_async(
     uint64_t offset, void* buf, size_t len, uint64_t snap_gen
 ) {
-    BoolCallbackAwaitable aw{[this, offset, buf, len,
-                              snap_gen](std::function<void(bool)> cb) {
+    CallbackAwaitable<bool> aw{[this, offset, buf, len,
+                                snap_gen](std::function<void(bool)> cb) {
         _handle->store->read_bytes_async(
             _io_adapter.get(), _bound_obj_id, offset, buf, len, std::move(cb),
             snap_gen
@@ -1065,21 +1066,24 @@ rawstd::Task<size_t> Backend::pwrite(
     if (size == 0)
         co_return 0;
 
+    rawlog::WriteResult result;
     if ((offset % rawlog::kBlockAlign) == 0 &&
         (size % rawlog::kBlockAlign) == 0) {
-        BoolCallbackAwaitable aw{[this, offset, buf,
-                                  size](std::function<void(bool)> cb) {
-            _handle->store->write_bytes_async(
-                _io_adapter.get(), _bound_obj_id, offset, buf, size,
-                std::move(cb)
-            );
-        }};
-        if (!(co_await aw)) {
-            RAWSTD_THROW_SYSTEM_ERROR(ENOSPC);
-        }
-    } else if (!_handle->store->write_bytes(_bound_obj_id, offset, buf, size)) {
-        RAWSTD_THROW_SYSTEM_ERROR(ENOSPC);
+        CallbackAwaitable<rawlog::WriteResult> aw{
+            [this, offset, buf,
+             size](std::function<void(rawlog::WriteResult)> cb) {
+                _handle->store->write_bytes_async(
+                    _io_adapter.get(), _bound_obj_id, offset, buf, size,
+                    std::move(cb)
+                );
+            }
+        };
+        result = co_await aw;
+    } else {
+        result = _handle->store->write_bytes(_bound_obj_id, offset, buf, size);
     }
+    if (!result)
+        RAWSTD_THROW_SYSTEM_ERROR(result.error);
 
     if (sync) {
         co_await _flush_async();
