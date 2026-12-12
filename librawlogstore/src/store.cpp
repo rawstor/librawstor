@@ -1428,48 +1428,46 @@ bool Store::write_bytes_impl(
 
     const auto* bytes = static_cast<const uint8_t*>(buf);
 
-    // Fast path: aligned to au_size (chunked to avoid uint16_t len_aus
-    // truncation!)
-    if ((byte_off % cfg_.au_size) == 0 && (len % cfg_.au_size) == 0) {
-        uint64_t start_au = byte_off / cfg_.au_size;
-        uint64_t rem_aus = len / cfg_.au_size;
-        if (start_au + rem_aus > UINT32_MAX)
-            return false;
-
-        uint32_t cur_lba = static_cast<uint32_t>(start_au);
+    // A 4 KiB store cannot have dirty sub-AU slices. Bound lock hold
+    // time and staging reservations to 128 KiB per group.
+    if (cfg_.au_size == kBlockAlign) {
+        constexpr uint16_t batch = 32;
+        static_assert(batch <= kNumRmwLocks && batch <= kStagingSlots);
         size_t pos = 0;
-        while (rem_aus > 0) {
-            uint16_t chunk =
-                static_cast<uint16_t>(std::min<uint64_t>(rem_aus, 65000));
-            for (uint16_t i = 0; i < chunk; ++i) {
-                uint32_t lba = cur_lba + i;
-                std::lock_guard<RmwMutex> rlk(
-                    rmw_locks_[rmw_stripe(obj_id, lba)]
-                );
+        while (pos < len) {
+            uint32_t lba =
+                static_cast<uint32_t>((byte_off + pos) / kBlockAlign);
+            auto count = static_cast<uint16_t>(
+                std::min<size_t>(batch, (len - pos) / kBlockAlign)
+            );
+            size_t first = rmw_stripe(obj_id, lba);
+            if (count == 1) {
+                std::lock_guard<RmwMutex> lock(rmw_locks_[first]);
                 if (!write(
-                        obj_id, lba,
-                        bytes + pos + static_cast<size_t>(i) * cfg_.au_size, 1,
-                        allow_sync_flush, needs_io, needs_fsync
-                    )) {
+                        obj_id, lba, bytes + pos, 1, allow_sync_flush, needs_io,
+                        needs_fsync
+                    ))
                     return false;
-                }
-                std::lock_guard<std::mutex> lk(sub_au_mu_);
-                auto it = sub_au_cache_.find(
-                    (static_cast<uint64_t>(obj_id) << 32) | lba
-                );
-                if (it != sub_au_cache_.end()) {
-                    sub_au_cache_bytes_ -= it->second.data.size();
-                    sub_au_cache_.erase(it);
-                    sub_au_active_.fetch_sub(1, std::memory_order_release);
-                }
-                if (completed_bytes) {
-                    *completed_bytes =
-                        pos + static_cast<size_t>(i + 1) * cfg_.au_size;
-                }
+            } else {
+                // Use the same ascending order as swap_write and xor_apply,
+                // including when the stripe range wraps through zero.
+                std::array<std::unique_lock<RmwMutex>, batch> locks;
+                size_t end = first + count;
+                size_t held = 0;
+                for (size_t i = kNumRmwLocks; i < end; ++i)
+                    locks[held++] =
+                        std::unique_lock(rmw_locks_[i - kNumRmwLocks]);
+                for (size_t i = first; i < std::min(end, kNumRmwLocks); ++i)
+                    locks[held++] = std::unique_lock(rmw_locks_[i]);
+                if (!write(
+                        obj_id, lba, bytes + pos, count, allow_sync_flush,
+                        needs_io, needs_fsync
+                    ))
+                    return false;
             }
-            cur_lba += chunk;
-            rem_aus -= chunk;
-            pos += static_cast<size_t>(chunk) * cfg_.au_size;
+            pos += count * kBlockAlign;
+            if (completed_bytes)
+                *completed_bytes = pos;
         }
         return true;
     }
@@ -1769,6 +1767,19 @@ void Store::read_bytes_async(
             cb(false);
             return;
         }
+    }
+    // Direct I/O needs an aligned destination. Let read_async merge
+    // contiguous PBAs and split holes, staging slots and fragmented runs.
+    if (byte_off % cfg_.au_size == 0 && len % cfg_.au_size == 0 &&
+        reinterpret_cast<uintptr_t>(buf) % kBlockAlign == 0 &&
+        len / cfg_.au_size <= UINT16_MAX &&
+        (snap_gen != kGenInfinity ||
+         sub_au_active_.load(std::memory_order_acquire) == 0)) {
+        read_async(
+            q, obj_id, static_cast<uint32_t>(byte_off / cfg_.au_size), buf,
+            static_cast<uint16_t>(len / cfg_.au_size), std::move(cb), snap_gen
+        );
+        return;
     }
     (void)run_async_read_bytes(
         q, obj_id, byte_off, buf, len, std::move(cb), snap_gen
