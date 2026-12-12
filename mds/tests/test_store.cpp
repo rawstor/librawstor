@@ -3378,6 +3378,19 @@ TEST_F(ReconfigurationTest, a_pending_release_outlives_the_plan_and_object) {
         store.reconfiguration_releases(aborted.plan_id);
     ASSERT_EQ(releases.size(), 1u);
     EXPECT_TRUE(same(releases[0], b));
+
+    // The id is not taken again while its copy is there.
+    auto create = [&] {
+        return errno_of([&] {
+            store.create(
+                RawstdUUID{}, RawstdUUID{}, id, chunk_size, chunk_size,
+                make_policy(1)
+            );
+        });
+    };
+    EXPECT_EQ(create(), EEXIST);
+    store.reconfiguration_released(aborted.plan_id, b);
+    EXPECT_EQ(create(), 0);
 }
 
 // The records of a plan in flight name its new members, so their OSTs stay

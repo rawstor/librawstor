@@ -2653,6 +2653,21 @@ ObjectDescriptor ObjectStore::create(
         }
     }
 
+    // The copies an object of this id left behind have the names the new
+    // one's chunks would take.
+    {
+        auto pending = _db->prepare(
+            "SELECT 1 FROM plan_changes c"
+            " JOIN reconfigurations r ON r.plan_id = c.plan_id"
+            " WHERE r.object_id = ? AND " SQL_RELEASE_PENDING " LIMIT 1;"
+        );
+        pending->bind_blob(1, id.bytes, sizeof(id.bytes));
+        if (pending->step()) {
+            rawstd_error("Copies of this object are still to be released\n");
+            RAWSTD_THROW_SYSTEM_ERROR(EEXIST);
+        }
+    }
+
     ObjectDescriptor ret{};
     ret.id = id;
     ret.logical_size = logical_size;

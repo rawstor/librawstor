@@ -426,7 +426,8 @@ public:
 
     /*
      * Places every chunk up front; the backends stay sparse. The object's
-     * own id is client-generated (like every object id); EEXIST on reuse.
+     * own id is client-generated (like every object id); EEXIST on reuse, and
+     * while a removed object of the id has copies still to be released.
      * A repeated idempotency_key whose object has since been removed (the
      * caller's own rollback) creates it afresh.
      */
