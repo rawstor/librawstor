@@ -3516,11 +3516,29 @@ TEST_F(ReconfigurationTest, a_replaced_operation_answers_no_one) {
     const Operation first = store.operation_start(key, ask);
     EXPECT_TRUE(same(store.operation_start(key, ask).id, first.id));
     store.operation_finish(RawstdUUID{}, id, first.id);
+    // A begin that joins nothing but was answered for the first operation.
+    const Operation move = store.operation_start(
+        RawstdUUID{}, operation_on(
+                          id, OperationKind::migrate, 0,
+                          store.open(id, RawstdUUID{}).chunks[0][0].ost_id
+                      )
+    );
+    const RawstdUUID begin_key = make_id();
+    Reconfiguration plan =
+        store.reconfigure_begin(begin_key, id, 0, move.id, make_id());
+    store.reconfigure_abort(make_id(), plan.plan_id, 1);
+    store.operation_finish(RawstdUUID{}, id, move.id);
     store.operation_start(
         RawstdUUID{}, operation_on(id, OperationKind::mirrors, 2)
     );
 
     EXPECT_EQ(errno_of([&] { store.operation_start(key, ask); }), ESTALE);
+    EXPECT_EQ(
+        errno_of([&] {
+            store.reconfigure_begin(begin_key, id, 0, move.id, make_id());
+        }),
+        ESTALE
+    );
     EXPECT_EQ(
         errno_of([&] { store.operation_abort(RawstdUUID{}, id, first.id); }),
         ESTALE

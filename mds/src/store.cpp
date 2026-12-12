@@ -156,6 +156,8 @@ constexpr const char* SCHEMA =
     ") WITHOUT ROWID;"
     "CREATE UNIQUE INDEX IF NOT EXISTS reconfigurations_in_flight"
     " ON reconfigurations(object_id, offset) WHERE state IN (1, 2);"
+    "CREATE INDEX IF NOT EXISTS reconfigurations_by_chunk"
+    " ON reconfigurations(object_id, offset, state);"
     /*
      * The members a plan takes away from the chunk (`added` = 0) and the ones
      * it puts in (`added` = 1): what its end releases, `released` once done.
@@ -1490,7 +1492,12 @@ Reconfiguration ObjectStore::reconfigure_begin(
     if (std::optional<std::vector<unsigned char>> recorded = replay_mutation(
             *_db, idempotency_key, MutationType::reconfigure_begin, object
         )) {
-        // The plan this key was answered with, whatever became of it.
+        // The plan this key was answered with, whatever became of it, unless
+        // the object has another operation by now.
+        const std::optional<Operation> current = load_operation(*_db, object);
+        if (current && rawstd_uuid_cmp(&current->id, &operation_id) != 0) {
+            RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+        }
         const std::optional<Reconfiguration> plan =
             load_plan(*_db, ResultReader(*recorded).get<RawstdUUID>());
         if (!plan) {

@@ -166,6 +166,8 @@ classDiagram
 
 `reconfigurations_in_flight` is a unique partial index on
 `(object_id, offset)` over the plans in flight: at most one per chunk.
+`reconfigurations_by_chunk` indexes `(object_id, offset, state)` to find the
+ended plans of a chunk.
 
 ## Local witness state
 
