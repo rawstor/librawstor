@@ -3181,19 +3181,22 @@ TEST_F(ReconfigurationTest, a_plan_that_aborts_keeps_the_members_it_had) {
     EXPECT_TRUE(same(releases[0], b));
 }
 
-// While a chunk is being changed the object is not resized, versioned or
-// removed.
-TEST_F(ReconfigurationTest, a_plan_in_flight_keeps_the_object_as_it_is) {
+// While a chunk is being changed no version is committed and the object is
+// not removed, and it is not resized while it has an operation at all.
+TEST_F(ReconfigurationTest, an_object_being_changed_is_kept_as_it_is) {
     ObjectStore& store = make_hosts_store(4);
     RawstdUUID id = make_object(store, 1);
-    store.operation_start(
+    const Operation operation = store.operation_start(
         RawstdUUID{}, operation_on(id, OperationKind::mirrors, 2)
     );
+    auto resize = [&] {
+        return errno_of([&] {
+            store.resize(RawstdUUID{}, id, 2 * chunk_size);
+        });
+    };
+    EXPECT_EQ(resize(), EBUSY);
     Reconfiguration plan =
         store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
-    EXPECT_EQ(
-        errno_of([&] { store.resize(RawstdUUID{}, id, 2 * chunk_size); }), EBUSY
-    );
     EXPECT_EQ(
         errno_of([&] {
             store.commit_version(RawstdUUID{}, id, make_id(), {});
@@ -3201,10 +3204,223 @@ TEST_F(ReconfigurationTest, a_plan_in_flight_keeps_the_object_as_it_is) {
         EBUSY
     );
     EXPECT_EQ(errno_of([&] { store.remove(RawstdUUID{}, id); }), EBUSY);
+    EXPECT_EQ(
+        errno_of([&] {
+            store.operation_finish(RawstdUUID{}, id, operation.id);
+        }),
+        EBUSY
+    );
 
+    store.operation_abort(RawstdUUID{}, id);
     store.reconfigure_abort(make_id(), plan.plan_id, 1);
+    EXPECT_EQ(resize(), EBUSY);
+    EXPECT_EQ(
+        store.operation_finish(RawstdUUID{}, id, operation.id).state,
+        OperationState::done
+    );
+    // What was aborted leaves the width as it was.
+    EXPECT_EQ(store.open(id, RawstdUUID{}).descriptor.policy.width, 1u);
     store.resize(RawstdUUID{}, id, 2 * chunk_size);
     store.remove(RawstdUUID{}, id);
+}
+
+// A change of the number of mirrors gives the object its width once every
+// chunk has it.
+TEST_F(ReconfigurationTest, finishing_a_change_of_mirrors_sets_the_width) {
+    ObjectStore& store = make_hosts_store(4);
+    RawstdUUID id = make_object(store, 1, 2);
+    const Operation operation = store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationKind::mirrors, 2)
+    );
+    auto finish = [&](const RawstdUUID& operation_id) {
+        return errno_of([&] {
+            store.operation_finish(RawstdUUID{}, id, operation_id);
+        });
+    };
+    auto change = [&](uint64_t offset) {
+        Reconfiguration plan =
+            store.reconfigure_begin(RawstdUUID{}, id, offset, make_id());
+        store.reconfigure_finalize(make_id(), plan.plan_id, 1);
+        store.reconfigure_settle(make_id(), plan.plan_id, 1);
+    };
+    change(0);
+    EXPECT_EQ(finish(operation.id), EINVAL);
+    change(chunk_size);
+    EXPECT_EQ(finish(make_id()), ESTALE);
+    EXPECT_EQ(store.open(id, RawstdUUID{}).descriptor.policy.width, 1u);
+    const uint64_t revision = store.open(id, RawstdUUID{}).descriptor.revision;
+
+    RawstdUUID key = make_id();
+    EXPECT_EQ(
+        store.operation_finish(key, id, operation.id).state,
+        OperationState::done
+    );
+    EXPECT_EQ(
+        store.operation_finish(key, id, operation.id).state,
+        OperationState::done
+    );
+    ObjectLayout layout = store.open(id, RawstdUUID{});
+    EXPECT_EQ(layout.descriptor.policy.width, 2u);
+    EXPECT_GT(layout.descriptor.revision, revision);
+
+    store.resize(RawstdUUID{}, id, 3 * chunk_size);
+    EXPECT_EQ(store.open(id, RawstdUUID{}).chunks[2].size(), 3u);
+}
+
+// A version is read from the members that held it, so they stay.
+TEST_F(ReconfigurationTest, a_member_that_holds_a_version_does_not_leave) {
+    ObjectStore& store = make_hosts_store(4);
+    RawstdUUID id = make_object(store, 1);
+    const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
+    store.commit_version(RawstdUUID{}, id, make_id(), {VersionMember{0, a}});
+    const Operation move = store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationKind::migrate, 0, a)
+    );
+    EXPECT_EQ(
+        errno_of([&] {
+            store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+        }),
+        EBUSY
+    );
+    EXPECT_FALSE(store.reconfiguration(id, 0));
+
+    // Adding a member is allowed.
+    store.operation_finish(RawstdUUID{}, id, move.id);
+    store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationKind::mirrors, 2)
+    );
+    store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+}
+
+// A copy that is still to be released keeps its OST out of the chunk, and
+// is known after the object is gone.
+TEST_F(ReconfigurationTest, a_pending_release_outlives_the_plan_and_object) {
+    ObjectStore& store = make_hosts_store(2);
+    RawstdUUID id = make_object(store, 1);
+    const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
+    const RawstdUUID b = other_than(2, a);
+    const Operation move = store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationKind::migrate, 0, a)
+    );
+    Reconfiguration aborted =
+        store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+    store.reconfigure_abort(make_id(), aborted.plan_id, 1);
+    auto begin = [&] {
+        return errno_of([&] {
+            store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+        });
+    };
+    // B still has the aborted plan's copy: there is no place to move to.
+    EXPECT_EQ(begin(), EINVAL);
+    store.operation_finish(RawstdUUID{}, id, move.id);
+    const Operation named = store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationKind::migrate, 0, a, b)
+    );
+    EXPECT_EQ(begin(), EINVAL);
+
+    // The OST stays in the topology while there is something to release.
+    leave(store, make_hosts(2).select({b}).osts().front());
+    EXPECT_EQ(store.topology()->osts().size(), 2u);
+
+    store.operation_finish(RawstdUUID{}, id, named.id);
+    store.remove(RawstdUUID{}, id);
+    std::vector<RawstdUUID> releases =
+        store.reconfiguration_releases(aborted.plan_id);
+    ASSERT_EQ(releases.size(), 1u);
+    EXPECT_TRUE(same(releases[0], b));
+}
+
+// The records of a plan in flight name its new members, so their OSTs stay
+// in the topology.
+TEST_F(ReconfigurationTest, an_ost_a_plan_places_on_stays_in_the_topology) {
+    ObjectStore& store = make_hosts_store(2);
+    RawstdUUID id = make_object(store, 1);
+    const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
+    const RawstdUUID b = other_than(2, a);
+    store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationKind::migrate, 0, a)
+    );
+    store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+    leave(store, make_hosts(2).select({b}).osts().front());
+    EXPECT_EQ(store.topology()->osts().size(), 2u);
+}
+
+// The same ask joins the operation, whatever became of its destination.
+TEST_F(ReconfigurationTest, an_operation_is_joined_after_its_destination_left) {
+    ObjectStore& store = make_hosts_store(2);
+    RawstdUUID id = make_object(store, 1);
+    const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
+    const RawstdUUID b = other_than(2, a);
+    const Operation move = store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationKind::migrate, 0, a, b)
+    );
+    leave(store, make_hosts(2).select({b}).osts().front());
+    EXPECT_EQ(store.topology()->osts().size(), 1u);
+    EXPECT_TRUE(same(
+        store
+            .operation_start(
+                RawstdUUID{}, operation_on(id, OperationKind::migrate, 0, a, b)
+            )
+            .id,
+        move.id
+    ));
+}
+
+// A retry answers for what it asked about, and only while the asker may
+// still act on the answer.
+TEST_F(ReconfigurationTest, a_retry_does_not_answer_with_what_came_after) {
+    Opts opts;
+    opts.plan_lease = 0;
+    ObjectStore& store = make_hosts_store(4, opts);
+    RawstdUUID id = make_object(store, 1);
+    store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationKind::mirrors, 2)
+    );
+    const RawstdUUID first = make_id();
+    const RawstdUUID begin_key = make_id();
+    Reconfiguration plan = store.reconfigure_begin(begin_key, id, 0, first);
+
+    const RawstdUUID claim_key = make_id();
+    store.reconfigure_claim(claim_key, plan.plan_id, first);
+    store.reconfigure_claim(make_id(), plan.plan_id, make_id());
+    EXPECT_EQ(
+        errno_of([&] {
+            store.reconfigure_claim(claim_key, plan.plan_id, first);
+        }),
+        ESTALE
+    );
+
+    const RawstdUUID finalize_key = make_id();
+    store.reconfigure_finalize(finalize_key, plan.plan_id, 2);
+    store.reconfigure_claim(make_id(), plan.plan_id, make_id());
+    EXPECT_EQ(
+        errno_of([&] {
+            store.reconfigure_finalize(finalize_key, plan.plan_id, 2);
+        }),
+        ESTALE
+    );
+    store.reconfigure_settle(make_id(), plan.plan_id, 3);
+
+    Reconfiguration replay = store.reconfigure_begin(begin_key, id, 0, first);
+    EXPECT_TRUE(same(replay.plan_id, plan.plan_id));
+    EXPECT_EQ(replay.state, ReconfigurationState::settled);
+}
+
+// The add and joint records hold both memberships, and a record has at most
+// RAWSTOR_OBJECT_MAX_WIDTH members.
+TEST_F(ReconfigurationTest, a_change_too_wide_to_record_is_refused) {
+    ObjectStore& store = make_hosts_store(256);
+    RawstdUUID id = make_object(store, 254);
+    store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationKind::mirrors, 255)
+    );
+    EXPECT_EQ(
+        errno_of([&] {
+            store.reconfigure_begin(RawstdUUID{}, id, 0, make_id());
+        }),
+        EINVAL
+    );
+    EXPECT_FALSE(store.reconfiguration(id, 0));
 }
 
 // What a plan keeps for its change does not count as the chunk's members.

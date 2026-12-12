@@ -452,16 +452,17 @@ public:
         const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision
     );
 
-    /* Grow-only in v1. */
+    /* Grow-only in v1. EBUSY while the object has an operation not done. */
     ResizeResult resize(
         const RawstdUUID& idempotency_key, const RawstdUUID& id,
         uint64_t new_size
     );
 
     /*
-     * EBUSY while versions exist: they must be removed explicitly.
-     * Returns the layout the object had, for the caller's fan-out destroy
-     * of its chunks.
+     * EBUSY while versions exist, which must be removed explicitly, or a
+     * chunk has a plan in flight. What ended plans left to be released stays
+     * known. Returns the layout the object had, for the caller's fan-out
+     * destroy of its chunks.
      */
     ObjectLayout
     remove(const RawstdUUID& idempotency_key, const RawstdUUID& id);
@@ -515,6 +516,19 @@ public:
         const RawstdUUID& idempotency_key, const RawstdUUID& object
     );
 
+    /*
+     * Marks the object's operation `operation_id` done. A mirrors operation
+     * that is running gives the object its width, so that new chunks take it:
+     * EINVAL while a chunk has another one. One being aborted leaves the
+     * descriptor, and the chunks it already changed, as they are. EBUSY while
+     * a chunk of the object has a plan in flight, ENOENT when the object has
+     * no operation, ESTALE when it has another one.
+     */
+    Operation operation_finish(
+        const RawstdUUID& idempotency_key, const RawstdUUID& object,
+        const RawstdUUID& operation_id
+    );
+
     /* The object's operation, none when it has had none. */
     std::optional<Operation> operation(const RawstdUUID& object);
 
@@ -525,10 +539,13 @@ public:
      * slots are placed like those of a new chunk, around the members that
      * stay. Persists the plan with the add, joint, settled and abort
      * membership records before it replies. A chunk that has a plan in
-     * flight answers with it, placing nothing again. ENOENT for an unknown
-     * object, chunk or operation, ECANCELED unless the operation is running,
-     * ENODATA when the chunk has nothing to change, EINVAL for a destination
-     * the chunk cannot take, and EINVAL for a placement that is unsatisfiable.
+     * flight answers with it, placing nothing again, and a repeat of
+     * `idempotency_key` with the plan it was answered with. ENOENT for an
+     * unknown object, chunk or operation, ECANCELED unless the operation is
+     * running, ENODATA when the chunk has nothing to change, EBUSY when a
+     * member that would leave holds a version, EINVAL for a destination the
+     * chunk cannot take, for a placement that is unsatisfiable and for a
+     * change that needs more than RAWSTOR_OBJECT_MAX_WIDTH members at once.
      */
     Reconfiguration reconfigure_begin(
         const RawstdUUID& idempotency_key, const RawstdUUID& object,
@@ -539,7 +556,8 @@ public:
      * Makes `owner` the owner of the plan: the one it is already, without
      * changing the generation, or another one once the plan's lease ran out,
      * with the next generation; EBUSY while it holds. ENOENT for an unknown
-     * plan, ESTALE for one that is over.
+     * plan, ESTALE for one that is over and for a repeat of a claim whose
+     * owner has lost the plan since.
      */
     Reconfiguration reconfigure_claim(
         const RawstdUUID& idempotency_key, const RawstdUUID& plan_id,

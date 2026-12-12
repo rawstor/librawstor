@@ -113,7 +113,8 @@ columns name `chunks` records of the plan's chunk: the one the change starts
 from (`source`), the `add`, `joint` and `settled` steps of the change, and
 the one an abort decides (`abort`). Settling or aborting a plan deletes the
 records that are no longer published, so an ended plan may name records that
-are gone.
+are gone. A plan is not tied to its object by a foreign key: removing the
+object keeps its plans, and with them what is still to be released.
 
 `plan_changes` holds the members a plan takes away from the chunk
 (`added` = 0) and the ones it puts in (`added` = 1). The end of the plan
@@ -124,7 +125,7 @@ the second for an aborted one, and `released` marks those already released.
 classDiagram
     direction LR
     objects "1" *-- "0..1" operations : object_id, cascade
-    objects "1" *-- "*" reconfigurations : object_id, cascade
+    reconfigurations "*" ..> "0..1" objects : object_id
     reconfigurations "1" *-- "*" plan_changes : plan_id, cascade
     reconfigurations "1" ..> "*" chunks : offset, revisions
     operations "*" ..> "0..2" osts : from_ost, to_ost
