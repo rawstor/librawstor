@@ -3285,6 +3285,43 @@ void test_async_byte_io_and_submit_without_fsync() {
     std::cout << "[PASS] test_async_byte_io_and_submit_without_fsync\n";
 }
 
+void test_recovery_barrier_rollover() {
+    StoreFormatConfig cfg{4096, 64, 16ULL << 20};
+    MemBlockDevice dev(cfg.total_bytes);
+    auto store = Store::format(&dev, cfg);
+    assert(store);
+    // Leave room for one normal batch and the link to the next segment.
+    for (unsigned id = 1; id <= 62; ++id) {
+        assert(store->create_object(id, 1));
+        assert(store->flush());
+    }
+    // The PUT is absent from the final map but still needed to verify the
+    // last batch if a crash interrupts publication of the recovery barrier.
+    auto data = make_pattern(4096, 1, 73);
+    assert(store->write(1, 0, data.data(), 1));
+    assert(store->discard(1, 0, 1));
+    assert(store->flush());
+    assert(store->stats().meta_segments == 1);
+    store.reset();
+
+    MetaRecord put{};
+    assert(dev.pread_exact(
+        8192 + 62 * 4096 + sizeof(MetaBatchHeader), &put, sizeof(put)
+    ));
+    assert(static_cast<MetaOp>(put.op) == MetaOp::PUT);
+    auto offset = 8192 + uint64_t(put.pba_au) * cfg.au_size;
+    auto reopened = Store::open(&dev);
+    assert(reopened && reopened->stats().meta_segments == 2);
+    std::vector<uint8_t> got(4096);
+    assert(dev.pread_exact(offset, got.data(), got.size()) && got == data);
+    assert(reopened->stats().live_aus == 2 * cfg.seg_aus);
+    reopened.reset();
+    reopened = Store::open(&dev);
+    assert(reopened && reopened->read(1, 0, got.data(), 1));
+    assert(got == std::vector<uint8_t>(4096, 0));
+    std::cout << "[PASS] test_recovery_barrier_rollover\n";
+}
+
 void test_recovery_barrier_retry() {
     // open() flushes recovered data, submits the proof, then flushes it.
     for (unsigned fail_at : {1u, 2u, 3u}) {
@@ -3519,6 +3556,7 @@ int main() {
     test_unaligned_write_rmw_is_serialized();
     test_async_byte_io_and_submit_without_fsync();
     test_invalid_batch_does_not_leave_stale_sqe();
+    test_recovery_barrier_rollover();
     test_recovery_barrier_retry();
     test_async_byte_write_reports_failed_submit();
     test_aligned_byte_write_bounds();

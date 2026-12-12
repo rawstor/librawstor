@@ -670,6 +670,7 @@ private:
 
     bool alloc_aus_locked(uint16_t want_aus, SmallRuns& out_runs);
     uint32_t alloc_meta_seg_locked();
+    void mark_meta_segment(uint32_t seg);
     void free_meta_seg_locked(uint32_t seg_id);
     void quarantine_run(uint32_t pba_au, uint16_t len_aus, uint8_t staging_idx);
     void assign_quarantine_lsn(uint8_t staging_idx, uint64_t batch_lsn);
@@ -776,8 +777,7 @@ private:
     bool lookup_staged_slot(uint32_t pba, uint8_t* dst) const;
 
     // Recovery helpers
-    bool
-    replay_meta_log(const Superblock& sb, std::vector<uint8_t>& referenced_aus);
+    bool replay_meta_log(const Superblock& sb);
     enum class DataVerifyStatus : uint8_t { Ok, Mismatch, IoError };
     DataVerifyStatus
     verify_batch_data_hashes(const std::vector<MetaRecord>& recs);
@@ -785,9 +785,8 @@ private:
         const MetaRecord& rec,
         std::unordered_map<uint32_t, std::vector<uint8_t>>& deferred_obj_metas
     );
-    void rebuild_allocator_from_ram(
-        const std::vector<uint8_t>* retained_aus = nullptr
-    );
+    void mark_recovered_range(uint32_t pba_au, uint16_t len_aus);
+    void rebuild_allocator_from_ram();
 
     BlockDevice* dev_ = nullptr;
     StoreFormatConfig cfg_;

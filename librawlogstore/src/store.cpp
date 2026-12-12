@@ -275,13 +275,11 @@ std::unique_ptr<Store> Store::open(BlockDevice* dev, OpenStatus* out_status) {
     auto store = std::make_unique<Store>(dev, cfg);
     store->sb_seqno_ = best.sb_seqno;
 
-    std::vector<uint8_t> referenced_aus;
-    if (!store->replay_meta_log(best, referenced_aus)) {
+    if (!store->replay_meta_log(best)) {
         return set_status(
             store->replay_io_error_ ? OpenStatus::IoError : OpenStatus::Corrupt
         );
     }
-    store->rebuild_allocator_from_ram(&referenced_aus);
     if (store->recovery_barrier_needed_) {
         if (!store->write_recovery_barrier())
             return set_status(OpenStatus::IoError);
@@ -418,6 +416,12 @@ uint32_t Store::alloc_meta_seg_locked() {
     if ((nonempty_bucket_mask_ & 1u) == 0)
         return kInvalidSeg;
     uint32_t seg = bucket_head_[0];
+    mark_meta_segment(seg);
+    update_seg_bucket(seg);
+    return seg;
+}
+
+void Store::mark_meta_segment(uint32_t seg) {
     segments_[seg].is_meta = true;
     uint32_t base_pba = seg * cfg_.seg_aus;
     uint32_t w_start = base_pba >> 6;
@@ -427,8 +431,6 @@ uint32_t Store::alloc_meta_seg_locked() {
     }
     free_aus_ -= (cfg_.seg_aus - segments_[seg].live_aus);
     segments_[seg].live_aus = cfg_.seg_aus;
-    update_seg_bucket(seg);
-    return seg;
 }
 
 void Store::free_meta_seg_locked(uint32_t seg_id) {
@@ -3820,10 +3822,7 @@ void Store::apply_replay_record(
     }
 }
 
-bool Store::replay_meta_log(
-    const Superblock& sb, std::vector<uint8_t>& referenced_aus
-) {
-    referenced_aus.assign(total_data_aus_, 0);
+bool Store::replay_meta_log(const Superblock& sb) {
     recovery_suffix_off_ = 0;
     recovery_barrier_needed_ = true;
     replay_io_error_ = false;
@@ -3931,8 +3930,10 @@ bool Store::replay_meta_log(
     auto retain_range = [&](uint32_t pba, uint16_t len) {
         if (static_cast<uint64_t>(pba) + len > total_data_aus_)
             return false;
-        for (uint32_t i = 0; i < len; ++i)
-            referenced_aus[pba + i] = 1;
+        // Until the recovery barrier is durable, even overwritten or
+        // discarded data may be needed to verify the log on another open.
+        // Reuse the fresh allocator; open() rebuilds it from live state last.
+        mark_recovered_range(pba, len);
         return true;
     };
     auto retain_record = [&](const MetaRecord& rec) {
@@ -4026,6 +4027,14 @@ bool Store::replay_meta_log(
         meta_chain_.pop_back();
     }
 
+    // A recovery barrier can extend the log. Exclude its existing segments
+    // as well as the data retained above from the free segment bucket.
+    if (recovery_barrier_needed_) {
+        for (const auto& entry : meta_chain_)
+            mark_meta_segment(entry.seg_id);
+        rebuild_segment_buckets();
+    }
+
     // Rebuild deadlists cleanly from surviving (alive_snaps, history)
     for (auto& [_, obj] : objects_) {
         obj.deadlists.clear();
@@ -4052,9 +4061,20 @@ bool Store::replay_meta_log(
     return true;
 }
 
-void Store::rebuild_allocator_from_ram(
-    const std::vector<uint8_t>* retained_aus
-) {
+void Store::mark_recovered_range(uint32_t pba_au, uint16_t len_aus) {
+    // AdaptiveMap may merge contiguous PBAs across segment boundaries.
+    for (uint16_t i = 0; i < len_aus; ++i) {
+        uint32_t p = pba_au + i;
+        uint64_t mask = 1ULL << (p & 63);
+        if ((used_bitmap_[p >> 6] & mask) == 0) {
+            used_bitmap_[p >> 6] |= mask;
+            segments_[p / cfg_.seg_aus].live_aus++;
+            --free_aus_;
+        }
+    }
+}
+
+void Store::rebuild_allocator_from_ram() {
     std::fill(used_bitmap_.begin(), used_bitmap_.end(), 0ULL);
     for (auto& s : segments_) {
         s.live_aus = 0;
@@ -4062,48 +4082,21 @@ void Store::rebuild_allocator_from_ram(
     }
     free_aus_ = total_data_aus_;
 
-    // Mark active META segments first
-    for (const auto& me : meta_chain_) {
-        uint32_t seg = me.seg_id;
-        segments_[seg].is_meta = true;
-        segments_[seg].live_aus = cfg_.seg_aus;
-        uint32_t w_start = (seg * cfg_.seg_aus) >> 6;
-        uint32_t w_count = cfg_.seg_aus >> 6;
-        for (uint32_t w = 0; w < w_count; ++w) {
-            used_bitmap_[w_start + w] = ~0ULL;
-        }
-        free_aus_ -= cfg_.seg_aus;
-    }
-
-    auto mark_live = [&](uint32_t pba_au, uint16_t len_aus) {
-        // AdaptiveMap may merge contiguous PBAs across segment boundaries.
-        for (uint16_t i = 0; i < len_aus; ++i) {
-            uint32_t p = pba_au + i;
-            uint64_t mask = 1ULL << (p & 63);
-            if ((used_bitmap_[p >> 6] & mask) == 0) {
-                used_bitmap_[p >> 6] |= mask;
-                segments_[p / cfg_.seg_aus].live_aus++;
-                --free_aus_;
-            }
-        }
-    };
+    for (const auto& entry : meta_chain_)
+        mark_meta_segment(entry.seg_id);
 
     for (const auto& [obj_id, obj] : objects_) {
         obj.live.for_each_live([&](uint32_t, uint32_t pba, uint16_t len,
-                                   uint16_t) { mark_live(pba, len); });
+                                   uint16_t) {
+            mark_recovered_range(pba, len);
+        });
         obj.history.for_each([&](uint32_t, uint32_t pba, uint16_t, uint16_t) {
-            mark_live(pba, 1);
+            mark_recovered_range(pba, 1);
         });
     }
     for (const auto& [tx_id, exts] : pending_txs_) {
         for (const auto& e : exts) {
-            mark_live(e.pba_au, e.len_aus);
-        }
-    }
-    if (retained_aus != nullptr) {
-        for (uint32_t pba = 0; pba < total_data_aus_; ++pba) {
-            if ((*retained_aus)[pba] != 0)
-                mark_live(pba, 1);
+            mark_recovered_range(e.pba_au, e.len_aus);
         }
     }
 

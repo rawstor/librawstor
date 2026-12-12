@@ -153,7 +153,7 @@ Formulas per OST disk (`seg_aus = 1024`, i.e. 4 MiB segments at 4K AU and 64 MiB
 | **`AdaptiveMap` (worst-case + live snaps, `delta_gen` 8-bit)** | `1.25 KiB / 1 MiB` *(collapses to `1.00` when snaps deleted)* | **1.25 GiB** | **5.00 GiB** | **20.0 GiB** | **1.25 GiB** |
 | **Total RAM (typical / worst-case no snaps)** | — | **0.2-1.05 GiB** | **0.6-4.15 GiB** | **2.0-16.6 GiB** | **0.3-1.17 GiB** |
 
-**Recovery-only allocations:** replay uses a one-segment read buffer but retains decoded batches across the META chain. Its `referenced_aus` array also uses **1 byte per data AU** (about 4 GiB for a 16 TiB store with 4 KiB AUs), in addition to the steady-state structures above.
+**Recovery memory.** Replay uses a one-segment read buffer and retains decoded batches across the META chain. It uses the allocator bitmap to protect all physical blocks referenced by the accepted prefix, including overwritten and discarded blocks. This prevents a recovery barrier that extends the log from reusing data needed to verify that prefix after another crash. Once the barrier is durable, recovery rebuilds the allocator from the surviving mappings, snapshot history, pending transactions and META chain.
 
 **Snapshot delta (`HistoryPool` + `deadlists`):** grows **only** proportionally to overwritten blocks retained by live snapshots (~20-28 B/AU via the flat slab `HistoryPool`, ~5-7 MiB RAM per 1 GiB of overwritten delta).
 
