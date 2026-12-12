@@ -28,7 +28,9 @@ same object, offset and revision: each with its `member_role` (`1` DATA,
 `2` WITNESS) and whether it counts in the record's voter set (`voter`) and,
 during a joint change, in the previous one (`prev_voter`). A revision is a
 UUID the MDS draws. One record per chunk is `published`:
-the one `RESOLVE_OBJECT` returns.
+the one `RESOLVE_OBJECT` returns. The others belong to a
+[reconfiguration plan](#operations-and-reconfiguration-plans), and their
+slots do not count as members of the object.
 
 ```mermaid
 classDiagram
@@ -91,6 +93,79 @@ MDS reports `EBUSY` in that case.
 over the published records: at most one per chunk.
 `slots_by_ost` indexes `(ost_id, object_id)` to find live and version slots
 held at a location.
+
+## Operations and reconfiguration plans
+
+A change of an object's members is an operation on the object, carried out
+one chunk at a time by reconfiguration plans
+([Migration](migration.md#mds-side)).
+
+`operations` holds at most one row per object: what is asked for (`kind`:
+`1` migrate, `2` mirrors, `3` drain; `from_ost`, `to_ost`, `width`) and its
+`state` (`1` running, `2` aborting, `3` done).
+
+`reconfigurations` holds the plans of the chunks, one per `plan_id`. A plan
+names the `operation_id` it carries out, its `owner` with the `generation`
+of that ownership, the end of the owner's lease (`lease_until`, milliseconds
+since the epoch) and its `state` (`1` begun, `2` finalized, `3` settled,
+`4` aborted). A plan in state `1` or `2` is in flight. The five revision
+columns name `chunks` records of the plan's chunk: the one the change starts
+from (`source`), the `add`, `joint` and `settled` steps of the change, and
+the one an abort decides (`abort`). Settling or aborting a plan deletes the
+records that are no longer published, so an ended plan may name records that
+are gone. A plan is not tied to its object by a foreign key: removing the
+object keeps its plans, and with them what is still to be released.
+Reconstruct removes all of them: it does not know the database they came from,
+and a copy one of them was to release may be a member again.
+
+`plan_changes` holds the members a plan takes away from the chunk
+(`added` = 0) and the ones it puts in (`added` = 1). The end of the plan
+leaves the copies of one of the two behind, the first for a settled plan and
+the second for an aborted one, and `released` marks those already released.
+
+```mermaid
+classDiagram
+    direction LR
+    objects "1" *-- "0..1" operations : object_id, cascade
+    reconfigurations "*" ..> "0..1" objects : object_id
+    reconfigurations "1" *-- "*" plan_changes : plan_id, cascade
+    reconfigurations "1" ..> "*" chunks : offset, revisions
+    operations "*" ..> "0..2" osts : from_ost, to_ost
+    plan_changes "*" ..> "1" osts : ost_id
+    class operations {
+      object_id PK
+      operation_id
+      kind
+      from_ost
+      to_ost
+      width
+      state
+    }
+    class reconfigurations {
+      plan_id PK
+      object_id
+      offset
+      operation_id
+      owner
+      generation
+      lease_until
+      state
+      source_revision
+      add_revision
+      joint_revision
+      settled_revision
+      abort_revision
+    }
+    class plan_changes {
+      plan_id PK
+      ost_id PK
+      added
+      released
+    }
+```
+
+`reconfigurations_in_flight` is a unique partial index on
+`(object_id, offset)` over the plans in flight: at most one per chunk.
 
 ## Local witness state
 

@@ -945,13 +945,9 @@ rawstd::Task<void> Backend::resize(
             auto slot = co_await Slot::create(_queue, slot_location(member));
             std::exception_ptr error;
             try {
-                const auto role = member.slot_index == after.policy.width &&
-                                          after.policy.width % 2 == 0
-                                      ? RAWSTOR_MEMBER_WITNESS
-                                      : RAWSTOR_MEMBER_DATA;
                 co_await slot->create(
-                    after.id, i * after.chunk_size, chunk_spec(after), role,
-                    owner
+                    after.id, i * after.chunk_size, chunk_spec(after),
+                    member.member_role, owner
                 );
             } catch (const std::system_error& e) {
                 if (e.code().value() == EEXIST) {
@@ -1144,8 +1140,7 @@ rawstd::Task<void> Backend::create_version(
     for (uint64_t i = 0; i < layout.chunks.size(); ++i) {
         for (const WireSlot& slot : layout.chunks[i]) {
             if (slot.location.empty() ||
-                (layout.policy.width % 2 == 0 &&
-                 slot.slot_index == layout.policy.width)) {
+                slot.member_role == RAWSTOR_MEMBER_WITNESS) {
                 continue;
             }
             barrier.emplace_back(
@@ -1237,8 +1232,7 @@ rawstd::Task<void> Backend::_create_version_frozen(
         std::exception_ptr last_error;
         for (const WireSlot& slot : layout.chunks[i]) {
             if (slot.location.empty() ||
-                (layout.policy.width % 2 == 0 &&
-                 slot.slot_index == layout.policy.width)) {
+                slot.member_role == RAWSTOR_MEMBER_WITNESS) {
                 continue;
             }
             try {

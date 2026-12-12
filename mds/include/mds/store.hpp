@@ -106,6 +106,61 @@ struct ResizeResult {
     RawstdUUID account;
 };
 
+/*
+ * What an object's operation asks for (docs/migration.md, "MDS side"):
+ * `migrate` replaces the slots on the entry `from` by ones on `to`, placed
+ * when `to` is nil; `mirrors` makes every chunk `width` DATA copies wide;
+ * `drain` migrates every slot off the entry `from`. Unused fields are nil
+ * or 0.
+ */
+enum class OperationKind : unsigned { migrate = 1, mirrors = 2, drain = 3 };
+
+enum class OperationState : unsigned { running = 1, aborting = 2, done = 3 };
+
+/*
+ * The one operation an object has at a time: the id its caller drew, what it
+ * asks for and where it stands.
+ */
+struct Operation {
+    RawstdUUID id{};
+    RawstdUUID object{};
+    OperationKind kind = OperationKind::migrate;
+    RawstdUUID from{};
+    RawstdUUID to{};
+    unsigned width = 0;
+    OperationState state = OperationState::running;
+};
+
+enum class ReconfigurationState : unsigned {
+    begun = 1,
+    finalized = 2,
+    settled = 3,
+    aborted = 4,
+};
+
+/*
+ * The plan that changes the members of one chunk (docs/migration.md, "The
+ * change as register decisions"): the executor that owns it and the
+ * generation of that ownership, where it stands, and the revisions of the
+ * membership records the MDS persisted for it: the settled one the chunk
+ * started from, the add, joint and settled ones of the change, and the one an
+ * abort decides. `membership()` resolves each of them.
+ */
+struct Reconfiguration {
+    RawstdUUID plan_id{};
+    RawstdUUID object{};
+    uint64_t offset = 0;
+    RawstdUUID operation{};
+    RawstdUUID owner{};
+    uint64_t generation = 0;
+    ReconfigurationState state = ReconfigurationState::begun;
+    RawstdUUID source{};
+    RawstdUUID add{};
+    RawstdUUID joint{};
+    RawstdUUID settled{};
+    RawstdUUID abort{};
+};
+
 /* One live member the layout places on an OST: a chunk of an object. */
 struct Member {
     RawstdUUID id;
@@ -187,6 +242,9 @@ private:
     _descriptor(const RawstdUUID& id, const RawstdUUID& version_id = {});
     ObjectLayout
     _open_layout(const RawstdUUID& id, const RawstdUUID& version_id);
+    // The caller holds _mutex and a transaction.
+    MembershipRecord
+    _record(const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision);
     // The caller holds _mutex, and a transaction when it stores.
     RawstorObjectMeta _load_witness(const RawstdUUID& id, uint64_t offset);
     void _store_witness(
@@ -394,16 +452,17 @@ public:
         const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision
     );
 
-    /* Grow-only in v1. */
+    /* Grow-only in v1. EBUSY while the object has an operation not done. */
     ResizeResult resize(
         const RawstdUUID& idempotency_key, const RawstdUUID& id,
         uint64_t new_size
     );
 
     /*
-     * EBUSY while versions exist: they must be removed explicitly.
-     * Returns the layout the object had, for the caller's fan-out destroy
-     * of its chunks.
+     * EBUSY while versions exist, which must be removed explicitly, or a
+     * chunk has a plan in flight. What ended plans left to be released stays
+     * known. Returns the layout the object had, for the caller's fan-out
+     * destroy of its chunks.
      */
     ObjectLayout
     remove(const RawstdUUID& idempotency_key, const RawstdUUID& id);
@@ -436,6 +495,134 @@ public:
         const RawstdUUID& idempotency_key, const RawstdUUID& id,
         const RawstdUUID& version_id
     );
+
+    /*
+     * Starts `ask` (its `state` is ignored) as the operation of the object
+     * `ask.object`, or returns the one the object has when it asks for the
+     * same, whoever drew its id. Another operation that is running or being
+     * aborted is EBUSY; a finished one is replaced. ENOENT for an unknown
+     * object or an entry the topology does not have, EINVAL for an ask that
+     * does not fit its kind.
+     */
+    Operation
+    operation_start(const RawstdUUID& idempotency_key, const Operation& ask);
+
+    /*
+     * Marks the object's operation `operation_id` as being aborted, which its
+     * executors learn of; one that is finished stays so. ENOENT when the
+     * object has none, ESTALE when it has another one.
+     */
+    Operation operation_abort(
+        const RawstdUUID& idempotency_key, const RawstdUUID& object,
+        const RawstdUUID& operation_id
+    );
+
+    /*
+     * Marks the object's operation `operation_id` done. A mirrors operation
+     * that is running gives the object its width, so that new chunks take it:
+     * EINVAL while a chunk has another one. One being aborted leaves the
+     * descriptor, and the chunks it already changed, as they are. EBUSY while
+     * a chunk of the object has a plan in flight, ENOENT when the object has
+     * no operation, ESTALE when it has another one.
+     */
+    Operation operation_finish(
+        const RawstdUUID& idempotency_key, const RawstdUUID& object,
+        const RawstdUUID& operation_id
+    );
+
+    /* The object's operation, none when it has had none. */
+    std::optional<Operation> operation(const RawstdUUID& object);
+
+    /*
+     * Begins the plan that carries out the object's operation `operation_id`
+     * on the chunk
+     * at `offset`, for the executor `owner`: what changes follows from the
+     * operation and the chunk's published, settled membership, and the added
+     * slots are placed like those of a new chunk, around the members that
+     * stay. Persists the plan with the add, joint, settled and abort
+     * membership records before it replies. A chunk that has a plan in
+     * flight answers with it, placing nothing again, and a repeat of
+     * `idempotency_key` with the plan it was answered with. ENOENT for an
+     * unknown object, chunk or operation, ECANCELED unless the operation is
+     * running, ESTALE when the object has another one, ENODATA when the chunk
+     * has nothing to change, EBUSY when a member that would leave holds a
+     * version, EINVAL for a destination the chunk cannot take, for a placement
+     * that is unsatisfiable and for a change that needs more than
+     * RAWSTOR_OBJECT_MAX_WIDTH members at once.
+     */
+    Reconfiguration reconfigure_begin(
+        const RawstdUUID& idempotency_key, const RawstdUUID& object,
+        uint64_t offset, const RawstdUUID& operation_id, const RawstdUUID& owner
+    );
+
+    /*
+     * Makes `owner` the owner of the plan: the one it is already, without
+     * changing the generation, or another one once the plan's lease ran out,
+     * with the next generation; EBUSY while it holds. ENOENT for an unknown
+     * plan, ESTALE for one that is over and for a repeat of a claim whose
+     * owner has lost the plan since.
+     */
+    Reconfiguration reconfigure_claim(
+        const RawstdUUID& idempotency_key, const RawstdUUID& plan_id,
+        const RawstdUUID& owner
+    );
+
+    /*
+     * Extends the lease of the plan for its owner of `generation`, and
+     * returns the state of its operation, which is how an executor learns of
+     * an abort. ESTALE for another generation or a plan that is over.
+     */
+    OperationState
+    reconfigure_renew(const RawstdUUID& plan_id, uint64_t generation);
+
+    /*
+     * Publishes the settled record of the plan as the chunk's membership and
+     * advances the object's revision: the change is decided, and opens now
+     * get its members. Repeating it, or after the settle, answers the same;
+     * ESTALE for another generation, EINVAL for a plan that was aborted.
+     */
+    Reconfiguration reconfigure_finalize(
+        const RawstdUUID& idempotency_key, const RawstdUUID& plan_id,
+        uint64_t generation
+    );
+
+    /*
+     * Records that the settled membership is decided over the new members and
+     * retires the records of the plan and the one the chunk started from: a
+     * request for one of them is ESTALE from then on. EINVAL for a plan that
+     * is not finalized yet or was aborted.
+     */
+    Reconfiguration reconfigure_settle(
+        const RawstdUUID& idempotency_key, const RawstdUUID& plan_id,
+        uint64_t generation
+    );
+
+    /*
+     * Drops the plan whose abort the register decided: the record that
+     * decision names becomes the chunk's membership, and the others of the
+     * plan are retired. EINVAL for a plan that is finalized, whose commit the
+     * register may have decided.
+     */
+    Reconfiguration reconfigure_abort(
+        const RawstdUUID& idempotency_key, const RawstdUUID& plan_id,
+        uint64_t generation
+    );
+
+    /*
+     * The OSTs whose copy of the chunk an ended plan leaves behind, to be
+     * released: the members that left a settled plan, the ones added by an
+     * aborted one. None for a plan still in flight. ENOENT for an unknown
+     * plan.
+     */
+    std::vector<RawstdUUID> reconfiguration_releases(const RawstdUUID& plan_id);
+
+    /* Records that the copy on `ost` was released; a repeat does nothing. */
+    void
+    reconfiguration_released(const RawstdUUID& plan_id, const RawstdUUID& ost);
+
+    /* The chunk's plan in flight, none when it has none. */
+    std::optional<Reconfiguration>
+    reconfiguration(const RawstdUUID& object, uint64_t offset);
 
     /*
      * Rebuilds the whole layout from a scan of every OST in the topology

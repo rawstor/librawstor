@@ -23,7 +23,8 @@ document's own numbering (see [Implementation stages](#implementation-stages));
 | A running writer takes the members of a changed membership over (a new member list under live I/O) | 1 | ❌ | [Following a change](#how-a-writer-follows-a-change): the members of a chunk are fixed positions of its mirror state, shared by every Chunk of the process, so a changed list needs a new mirror state and a switch of all of them |
 | A running writer reaches the MDS after the MDS moved | 1 | ❌ | [Following a change](#how-a-writer-follows-a-change): a writer keeps the address it was opened with and has no other |
 | Placement of added slots in failure domains the kept members are not in | 2 | ✅ | `place_chunk()` with the members it keeps (`mds/src/placement.cpp`); `PlacementTest`; [MDS side](#mds-side) |
-| MDS operation and plan records, ownership leases, `OBJ_OPERATION_*`, `OBJ_RECONFIGURE_*` | 2 | ❌ | [MDS side](#mds-side) |
+| MDS operation and plan records, ownership leases | 2 | ✅ | `ObjectStore::operation_*`, `reconfigure_*` (`mds/src/store.cpp`); `ReconfigurationTest`; [MDS side](#mds-side) |
+| `OBJ_OPERATION_*`, `OBJ_RECONFIGURE_*` on the wire | 2 | ❌ | [MDS side](#mds-side) |
 | Executor and CLI: `rawstor object migrate`, `rawstor object mirrors` | 3 | ❌ | [Executor](#executor) |
 | `rawstor location drain`, drain status in `rawstor location info`; replacing a dead location's slots | 4 | ❌ | [Draining a location](#draining-a-location) |
 | Versions copied to a new member | 5 | ❌ | [Versions](#versions) |
@@ -496,8 +497,8 @@ a matching cached membership without contacting MDS.
 
 `rawstor object mirrors TARGET N`:
 
-1. The descriptor's policy `width` is set to `N` first, so that a resize places
-   its new chunks with it.
+1. The object takes no resize while the operation runs, so no chunk appears
+   with another width.
 2. Every existing chunk is reconfigured, a bounded number at a time:
    - **grow**: the added slots (and a witness, when the new width is even) are
      placed on locations of weight > 0 in failure domains different from every kept
@@ -507,9 +508,23 @@ a matching cached membership without contacting MDS.
      locations first, then the fullest; never the only in-sync data copy. The
      operator may name the locations.
 
+3. Once every chunk has `N` copies, finishing the operation sets the
+   descriptor's policy `width` to `N`, so that a resize places its new chunks
+   with it. An aborted operation leaves `width` as it was.
+
 The witness follows the parity of the width: 2 → 3 replaces the witness by a
 data copy in one change, 3 → 2 does the reverse, 1 → 2 adds a copy and a witness,
 2 → 1 removes both.
+
+### Resize is not an operation
+
+A resize is a change of the object too, carried out chunk by chunk: the MDS
+records the new layout, then the client allocates the volumes of the new
+chunks. It is not recorded in `operations`, so the MDS does not know whether
+the client finished it. A resize whose client died leaves chunks without
+volumes, and a plan for such a chunk cannot complete until the resize is
+repeated. Making a resize an operation of its own closes this, as the object
+would take no other change until that operation is done; it is not implemented.
 
 ### Migrating a disk
 
@@ -627,8 +642,10 @@ these primitives into the following operation protocol and production plans:
   `applied_mutations`;
 - `OBJ_OPERATION_START` (creates the object's operation, or returns the one
   that asks for the same; another one is `-EBUSY`), `OBJ_OPERATION_ABORT`
-  (state `aborting`);
-- `OBJ_RECONFIGURE_BEGIN` (places, records, and gives the plan to the caller),
+  (state `aborting`). A request about an operation names its id and is refused
+  `-ESTALE` once the object has another one;
+- `OBJ_RECONFIGURE_BEGIN` (names the operation; places, records, and gives the
+  plan to the caller),
   `OBJ_RECONFIGURE_CLAIM` (takes over a plan whose lease ran out, `generation++`),
   `OBJ_RECONFIGURE_RENEW` (extends the lease; answers the operation's state, so
   an executor learns of an abort), `OBJ_RECONFIGURE_FINALIZE` (publish the
@@ -638,8 +655,9 @@ these primitives into the following operation protocol and production plans:
   register). Every request about a plan carries its `generation`; an older one
   is refused `-ESTALE`. All are idempotent
   ([Idempotent mutations](mds.md#idempotent-mutations)). A chunk plan in flight
-  refuses a resize, a version and a removal of its object with `-EBUSY`, so
-  these never meet a half-changed chunk on the MDS side;
+  refuses a version and a removal of its object with `-EBUSY`, so these never
+  meet a half-changed chunk on the MDS side. A resize is refused for as long as
+  the object has an operation that is not `done`;
 - immutable membership records keyed by object, chunk and revision,
   containing ordered layouts and voter sets. Begin persists source,
   add, joint, settled and abort bindings before any corresponding register
@@ -949,17 +967,19 @@ intact, an unattended plan stays pending until an executor resumes or aborts it.
 | The same command after the first died | Resumes: claims the plans whose leases ran out, then the chunks not started |
 | The same command after the first finished | Nothing to do: no chunk has a slot on `--from`, or every chunk has width `N`. Exit 0 |
 | Another operation on the object (`--to C` while `--to B` runs, `mirrors 3` while `mirrors 2` runs) | `-EBUSY`, naming the running operation. It is aborted first, or waited for |
+| A run that ends with chunks it could not change | A `mirrors` operation is aborted and finished, leaving `width` as it was; `migrate` and `drain` are finished. Either way the object takes a resize again |
 | `--abort` | State `aborting`; executors learn it at their next renewal. A chunk not yet committed is aborted (the conditional decision, then `OBJ_RECONFIGURE_ABORT`, then the added members' volumes are released); a committed one is finished, as it cannot be undone. The object is left with some chunks moved; moving them back is another `migrate` |
 | A drain of `L` reaching an object whose operation removes `L` (`migrate --from L`) | Counts it as covered and goes on: the operation empties `L` |
 | A drain of `L` reaching an object with another operation | Skips it, reports it, and comes back to it on its next pass |
 | Two drains of one location | The same command twice: they join |
-| Resize, version, removal of the object | `-EBUSY` while one of its chunk plans is in flight (begun, not finalized); allowed between chunks. A scheduled snapshot retries |
+| Version, removal of the object | `-EBUSY` while one of its chunk plans is in flight (begun, not settled); allowed between chunks. A scheduled snapshot retries |
+| Resize of the object | `-EBUSY` until the operation is `done` |
 
 ### When a run gets stuck
 
 | Situation | What happens | What the operator sees and does |
 |---|---|---|
-| Executor killed, host lost | Writers go on (the added members stay non-voters, excluded once the resync lease runs out). The object refuses resize, version and removal while its plan is in flight | `rawstor object chunks` shows the plan and its lapsed owner. Run the command again, or `--abort` |
+| Executor killed, host lost | Writers go on (the added members stay non-voters, excluded once the resync lease runs out). The object refuses version and removal while its plan is in flight, and resize until the operation is done | `rawstor object chunks` shows the plan and its lapsed owner. Run the command again, or `--abort` |
 | Executor hung (stopped process, blocked I/O) | Its renewals stop: the same as killed for everyone else. When it wakes up it is refused (`-ESTALE`) and exits | As above |
 | The fill never completes (the added member keeps failing; `-ENOBUFS` under random writes, [Executor](#executor)) | The executor counts attempts per chunk; after `--attempts` (3 by default) it aborts that chunk's plan, records the error in the operation and goes on with the next chunk | The command ends with the failed chunks listed and a nonzero exit; the object is not blocked by them |
 | No location satisfies the placement | `OBJ_RECONFIGURE_BEGIN` fails for that chunk; recorded the same way | Add capacity or relax the operation (`--to`, the failure domain), run again |
@@ -990,7 +1010,7 @@ know what they break, and test stands know what to rebuild.
 | C API and ABI (`<rawstor/target.h>`) | Local config gains revision and plan guards, not a peer vector; MDS APIs expose membership records | Consumers and Python bindings need corresponding updates | ABI/soname handling and bindings updated with the final encoding |
 | API semantics: member order | Indices address the resolved MDS layout or plain URI list; no extra persistent membership positions | Register API and CLI consumers using indices | CLI assembles configuration from local records and MDS membership; backend acceptance is local |
 | API semantics: `width` | Current redundancy comes from MDS membership; copy metadata width is not compared for managed opens | Callers treating local width as current redundancy | Document distinction; size and chunk size remain validated |
-| API semantics: `-EBUSY` | Resize, version and removal refused while a chunk plan is in flight | Scripts and scheduled snapshots | Document retry behavior |
+| API semantics: `-EBUSY` | Version and removal refused while a chunk plan is in flight, resize while the object has an operation | Scripts and scheduled snapshots | Document retry behavior |
 | Contract: MDS after open | Resolve an unknown membership revision before using it, including a voter-only change with unchanged addresses | Deployments assuming MDS is needed only at open | Pause acknowledgements until resolved; cached membership supports ordinary I/O |
 | Documentation | MDS owns membership; slots keep a revision reference and a quorum summary; reconstruct completes or aborts a change through the register | Planned migration and recovery sections in `mds.md` | Keep both documents aligned in this change |
 
