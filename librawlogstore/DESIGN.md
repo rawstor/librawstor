@@ -111,6 +111,8 @@ With 4 KiB allocation units, `write_bytes()` and `write_bytes_async()` reserve o
 
 A successful write is buffered. Call `flush()` or `flush_async()` for durability. A failed flush leaves the staged data available for retry. Requests larger than 4 MiB can leave a completed prefix if a later part fails.
 
+An asynchronous writer that repeatedly finds the buffer full can reserve slots in the next buffer. After eight unsuccessful retries it requests priority, or after sixteen if the range occupies more than half the buffer. This leaves room for other writers during short bursts. Reservations expire on the next buffer switch after activation. A delayed event loop cannot block a flush or claim stale slots when the same buffer is reused. Priority is best effort and gives no strict bound on waiting time.
+
 | Operation | Data Area Writes | Meta-Log Writes | `FSYNC` Barriers | Notes |
 |---|---|---|---|---|
 | **`write()` (no flush)** | **0** (buffered in RAM `staging_`, up to 1024 AUs; 4 MiB at 4 KiB AU) | **0** (in RAM `stg.meta`) | **0** | Repeated 4K writes to the same `lba` in the same generation coalesce **in-place in RAM** (0 allocs, 0 disk writes). Overflowing the staging buffer submits data+meta without `FSYNC`. |

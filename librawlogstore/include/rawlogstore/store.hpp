@@ -714,16 +714,26 @@ private:
         StagingBuffer& flushing, std::vector<IoRequest>& reqs
     ) const;
     Superblock make_superblock(const MetaSegEntry& tail);
+    struct StagingReservation {
+        uint64_t generation = 0;
+        uint32_t slot = kStagingSlots;
+        unsigned misses = 0;
+    };
+    void reserve_retry(
+        StagingReservation& retry, uint64_t generation, uint16_t count
+    );
     enum class WriteAction { Error, NoSpace, Submit, Flush, Drain };
     bool write(
         uint32_t obj_id, uint32_t lba_au, const void* buf, uint16_t len_aus,
-        bool allow_sync_flush, WriteAction& action
+        bool allow_sync_flush, WriteAction& action,
+        StagingReservation* reservation = nullptr
     );
     bool valid_byte_range(uint32_t obj_id, uint64_t offset, size_t len) const;
     bool write_bytes_impl(
         uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len,
         bool allow_sync_flush, WriteAction& action,
-        size_t* completed_bytes = nullptr
+        size_t* completed_bytes = nullptr,
+        StagingReservation* reservation = nullptr
     );
     bool write_unaligned_bytes(
         uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len,
@@ -846,7 +856,9 @@ private:
         1024; // 4 MiB per buffer at 4 KiB AU
     StagingBuffer staging_[2];
     uint8_t active_staging_ = 0;
-    std::atomic<uint8_t> active_staging_atomic_{0};
+    std::atomic<uint64_t> staging_generation_{0};
+    uint32_t next_reserved_slots_ = 0; // protected by mu_
+
     int8_t retry_flushing_idx_ =
         -1; // >=0 when a failed flush batch is retained for retry
 

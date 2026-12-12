@@ -847,6 +847,29 @@ bool Store::discard(uint32_t obj_id, uint32_t lba_au, uint16_t len_aus) {
     return true;
 }
 
+void Store::reserve_retry(
+    StagingReservation& retry, uint64_t generation, uint16_t count
+) {
+    // Let short bursts use the whole buffer. Reserving on every miss
+    // leaves slots idle while the owning event loops are still asleep.
+    // A request larger than half a buffer cannot share it with another
+    // request of the same size, so allow a longer burst in that case.
+    const unsigned max_misses = count > kStagingSlots / 2 ? 16 : 8;
+    if (++retry.misses < max_misses || retry.generation == generation + 1)
+        return;
+
+    WriteGuard lk(mu_);
+    if (staging_generation_.load(std::memory_order_relaxed) != generation ||
+        count > kStagingSlots - next_reserved_slots_)
+        return;
+
+    // Assign disjoint ranges before publishing the next buffer. A stalled
+    // event loop may waste its range but cannot hold up a flush.
+    retry.generation = generation + 1;
+    retry.slot = next_reserved_slots_;
+    next_reserved_slots_ += count;
+}
+
 bool Store::write(
     uint32_t obj_id, uint32_t lba_au, const void* buf, uint16_t len_aus
 ) {
@@ -858,7 +881,7 @@ bool Store::write(
 
 bool Store::write(
     uint32_t obj_id, uint32_t lba_au, const void* buf, uint16_t len_aus,
-    bool allow_sync_flush, WriteAction& action
+    bool allow_sync_flush, WriteAction& action, StagingReservation* reservation
 ) {
     action = WriteAction::Error;
     if (len_aus == 0)
@@ -875,21 +898,33 @@ bool Store::write(
     for (;;) {
         wait_if_compact_quiesced();
         if (len_aus <= kStagingSlots) {
-            uint8_t sidx =
-                active_staging_atomic_.load(std::memory_order_acquire);
+            const auto generation =
+                staging_generation_.load(std::memory_order_acquire);
+            const uint8_t sidx = generation & 1;
             auto& stg = staging_[sidx];
             stg.writers_in_flight.fetch_add(1, std::memory_order_acq_rel);
-            if (active_staging_atomic_.load(std::memory_order_acquire) !=
-                sidx) {
+            if (staging_generation_.load(std::memory_order_acquire) !=
+                generation) {
                 stg.writers_in_flight.fetch_sub(1, std::memory_order_acq_rel);
                 continue;
             }
 
-            uint32_t base_slot =
-                stg.slot_cursor.fetch_add(len_aus, std::memory_order_acq_rel);
+            // Only a writer pinned in the designated generation may use
+            // the reserved range. An intervening flush expires the ticket.
+            uint32_t base_slot;
+            if (reservation && reservation->generation == generation &&
+                reservation->slot < kStagingSlots) {
+                base_slot = reservation->slot;
+            } else {
+                base_slot = stg.slot_cursor.fetch_add(
+                    len_aus, std::memory_order_acq_rel
+                );
+            }
             if (base_slot + len_aus > kStagingSlots) {
                 stg.writers_in_flight.fetch_sub(1, std::memory_order_acq_rel);
                 if (!allow_sync_flush) {
+                    if (reservation)
+                        reserve_retry(*reservation, generation, len_aus);
                     action = WriteAction::Submit;
                     return false;
                 }
@@ -1028,6 +1063,8 @@ bool Store::write(
                 return true;
             if (need_quarantine_flush) {
                 if (!allow_sync_flush) {
+                    if (reservation)
+                        *reservation = {};
                     action = WriteAction::Flush;
                     return false;
                 }
@@ -1413,7 +1450,8 @@ bool Store::valid_byte_range(
 
 bool Store::write_bytes_impl(
     uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len,
-    bool allow_sync_flush, WriteAction& action, size_t* completed_bytes
+    bool allow_sync_flush, WriteAction& action, size_t* completed_bytes,
+    StagingReservation* reservation
 ) {
     action = WriteAction::Error;
     if (completed_bytes)
@@ -1453,17 +1491,20 @@ bool Store::write_bytes_impl(
             if (count == 1) {
                 std::lock_guard<RmwMutex> lock(rmw_locks_[first]);
                 if (!write(
-                        obj_id, lba, bytes + pos, 1, allow_sync_flush, action
+                        obj_id, lba, bytes + pos, 1, allow_sync_flush, action,
+                        reservation
                     ))
                     return false;
             } else {
                 auto locks = lock_rmw_range(obj_id, lba, count);
                 if (!write(
                         obj_id, lba, bytes + pos, count, allow_sync_flush,
-                        action
+                        action, reservation
                     ))
                     return false;
             }
+            if (reservation)
+                *reservation = {};
             pos += count * kBlockAlign;
             if (completed_bytes)
                 *completed_bytes = pos;
@@ -1610,6 +1651,7 @@ rawstd::DetachedTask Store::run_async_write_bytes(
     WriteResult result{EIO};
     try {
         const auto* bytes = static_cast<const uint8_t*>(buf);
+        StagingReservation reservation;
         for (;;) {
             AsyncOpAwaitable op;
             auto completion =
@@ -1624,7 +1666,7 @@ rawstd::DetachedTask Store::run_async_write_bytes(
             size_t completed = 0;
             if (write_bytes_impl(
                     obj_id, byte_off + pos, bytes + pos, len - pos, false,
-                    action, &completed
+                    action, &completed, &reservation
                 )) {
                 result = {0};
                 break;
@@ -2654,9 +2696,11 @@ rawstd::Task<bool> Store::flush_wave(
                 } else {
                     flushing_idx = active_staging_;
                     active_staging_ ^= 1;
-                    active_staging_atomic_.store(
-                        active_staging_, std::memory_order_release
+                    staging_[active_staging_].slot_cursor.store(
+                        next_reserved_slots_, std::memory_order_relaxed
                     );
+                    next_reserved_slots_ = 0;
+                    staging_generation_.fetch_add(1, std::memory_order_release);
                 }
             }
         }

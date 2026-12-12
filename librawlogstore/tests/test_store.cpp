@@ -3419,6 +3419,75 @@ void test_recovery_barrier_retry() {
     std::cout << "[PASS] test_recovery_barrier_retry\n";
 }
 
+void test_async_write_retry_priority() {
+    for (bool expire : {false, true}) {
+        StoreFormatConfig cfg{4096, 256, 64ULL << 20};
+        MemBlockDevice dev(cfg.total_bytes);
+        auto store = Store::format(&dev, cfg);
+        assert(store && store->create_object(1, 3072));
+        auto data = make_pattern(4096, 1024, 17);
+        auto older = make_pattern(4096, 256, 91);
+        assert(store->write(1, 0, data.data(), 1024));
+
+        DeferredMemAsyncQueue first(&dev), next(&dev);
+        first.drain_all = false;
+        bool first_done = false, next_done = false;
+        store->write_bytes_async(
+            &first, 1, 1024ULL * 4096, older.data(), older.size(),
+            [&](bool ok) {
+                assert(ok && !first_done);
+                first_done = true;
+            }
+        );
+        // Race a fresh writer against every retry before dispatching the
+        // older writer's completion. The older writer must eventually win.
+        for (int wave = 0; wave < 16; ++wave) {
+            assert(!first_done);
+            assert(store->write(1, 1280, data.data(), 768));
+            next_done = false;
+            store->write_bytes_async(
+                &next, 1, 2048ULL * 4096, data.data(), 256 * 4096,
+                [&](bool ok) {
+                    assert(ok && !next_done);
+                    next_done = true;
+                }
+            );
+            if (!next_done)
+                break;
+            bool switched = false;
+            first.on_first_pwrite = [&] { switched = true; };
+            while (!switched)
+                assert(first.submit_and_poll(1) > 0);
+        }
+        assert(!next_done);
+        if (expire) {
+            // Complete the I/O but delay both writers. Cycle through
+            // both buffers before the older reservation is claimed.
+            first.submit_and_poll(1);
+            assert(!first_done);
+            assert(store->flush());
+            assert(store->write(1, 0, data.data(), 1024));
+            assert(store->flush());
+            assert(store->write(1, 0, data.data(), 256));
+        }
+        first.drain_all = true;
+        first.submit_and_poll(1);
+        assert(first_done && !next_done);
+        next.submit_and_poll(1);
+        assert(next_done && store->flush());
+        store.reset();
+        auto recovered = Store::open(&dev);
+        std::vector<uint8_t> got(older.size());
+        assert(recovered && recovered->read(1, 1024, got.data(), 256));
+        assert(got == older);
+        for (uint32_t lba : {0u, 2048u}) {
+            assert(recovered->read(1, lba, got.data(), 256));
+            assert(std::equal(got.begin(), got.end(), data.begin()));
+        }
+    }
+    std::cout << "[PASS] test_async_write_retry_priority\n";
+}
+
 void test_async_byte_write_reports_failed_submit() {
     StoreFormatConfig cfg{4096, 128, 16ULL << 20};
     FailInjectMemDevice dev(cfg.total_bytes);
@@ -3701,6 +3770,7 @@ int main() {
     test_recovery_barrier_rollover();
     test_recovery_barrier_retry();
     test_fragmented_byte_write_recovery();
+    test_async_write_retry_priority();
     test_async_byte_write_reports_failed_submit();
     test_aligned_byte_write_enospc();
     test_aligned_byte_write_bounds();
