@@ -466,6 +466,9 @@ private:
         uint32_t id = 0;
         uint16_t cur_gen = 0;
         AdaptiveMap live;
+        uint64_t compact_bytes() const {
+            return live.compact_bytes() + history.size() * sizeof(MetaRecord);
+        }
         std::vector<uint16_t> alive_snaps; // strictly ascending
         HistoryPool history;
         std::unordered_map<uint16_t, std::vector<DeadlistEntry>>
@@ -823,6 +826,7 @@ private:
     uint64_t quarantined_aus_ = 0;
 
     // RAM metadata state
+    uint64_t compact_bytes_ = 0;
     std::unordered_map<uint32_t, ObjectState> objects_;
     std::unordered_map<uint64_t, std::vector<PendingTxExtent>> pending_txs_;
 

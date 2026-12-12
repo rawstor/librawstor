@@ -73,6 +73,7 @@ public:
     // snapshots remain.
     void collapse_birth_gen(uint16_t uniform_gen);
 
+    uint64_t compact_bytes() const { return compact_bytes_; }
     AdaptiveMapStats stats() const;
 
 private:
@@ -104,12 +105,18 @@ private:
 
         bool is_dense() const { return dense != nullptr; }
         void promote_to_dense();
+        uint64_t compact_bytes() const {
+            // Keep the existing 256-byte estimate per nonempty extent region.
+            return is_dense() ? sizeof(CompactDenseRegion)
+                              : (extents.empty() ? 0 : 256);
+        }
     };
 
     static constexpr uint32_t kRegionsPerPage = 64;
     using RegionPage = std::array<Region, kRegionsPerPage>;
 
     uint32_t size_aus_ = 0;
+    uint64_t compact_bytes_ = 0;
     std::unordered_map<uint32_t, RegionPage> pages_;
 
     Region* find_region(uint32_t reg_idx);

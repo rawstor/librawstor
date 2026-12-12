@@ -681,6 +681,7 @@ bool Store::delete_object(uint32_t obj_id) {
         obj.history.for_each([&](uint32_t, uint32_t pba, uint16_t, uint16_t) {
             quarantine_run(pba, 1, active_staging_);
         });
+        compact_bytes_ -= obj.compact_bytes();
         objects_.erase(it);
 
         MetaRecord rec{};
@@ -757,6 +758,7 @@ void Store::apply_live_overwrite(
     ObjectState& obj, uint32_t lba_au, uint16_t len_aus, uint32_t pba_au,
     uint16_t birth_gen, bool track_quarantine, uint8_t staging_idx
 ) {
+    const auto previous = obj.compact_bytes();
     obj.live.set_range(
         lba_au, len_aus, pba_au, birth_gen,
         [&](uint32_t old_lba, uint32_t old_pba, uint16_t old_len,
@@ -778,12 +780,15 @@ void Store::apply_live_overwrite(
             }
         }
     );
+    if (track_quarantine)
+        compact_bytes_ += obj.compact_bytes() - previous;
 }
 
 void Store::apply_live_discard(
     ObjectState& obj, uint32_t lba_au, uint16_t len_aus, bool track_quarantine,
     uint8_t staging_idx
 ) {
+    const auto previous = obj.compact_bytes();
     obj.live.clear_range(
         lba_au, len_aus,
         [&](uint32_t old_lba, uint32_t old_pba, uint16_t old_len,
@@ -805,6 +810,8 @@ void Store::apply_live_discard(
             }
         }
     );
+    if (track_quarantine)
+        compact_bytes_ += obj.compact_bytes() - previous;
 }
 
 bool Store::discard(uint32_t obj_id, uint32_t lba_au, uint16_t len_aus) {
@@ -2416,6 +2423,7 @@ bool Store::delete_snapshot(uint32_t obj_id, uint64_t snap_gen) {
                          : static_cast<int32_t>(*(sit - 1));
     obj.alive_snaps.erase(sit);
 
+    const auto previous = obj.compact_bytes();
     auto dit = obj.deadlists.find(sg);
     if (dit != obj.deadlists.end()) {
         for (const auto& e : dit->second) {
@@ -2432,6 +2440,7 @@ bool Store::delete_snapshot(uint32_t obj_id, uint64_t snap_gen) {
         obj.live.collapse_birth_gen(obj.cur_gen);
     }
 
+    compact_bytes_ += obj.compact_bytes() - previous;
     MetaRecord rec{};
     rec.op = static_cast<uint8_t>(MetaOp::SNAP_DELETE);
     rec.obj_id = obj_id;
@@ -2457,18 +2466,8 @@ std::vector<uint64_t> Store::list_snapshots(uint32_t obj_id) const {
 bool Store::should_auto_compact() const {
     if (meta_chain_.size() < 3)
         return false;
-    // Estimate how many segments live metadata actually needs (dense regions =
-    // 2 KiB each)
-    uint64_t est_live_bytes = 0;
-    {
-        ReadGuard lk(mu_);
-        for (const auto& [_, obj] : objects_) {
-            auto ms = obj.live.stats();
-            est_live_bytes += ms.dense_regions * sizeof(CompactDenseRegion);
-            est_live_bytes += ms.extent_regions * 256;
-            est_live_bytes += obj.history.size() * sizeof(MetaRecord);
-        }
-    }
+    ReadGuard lk(mu_);
+    const uint64_t est_live_bytes = compact_bytes_;
     uint64_t target_segs =
         std::max<uint64_t>(2, (est_live_bytes / seg_bytes_) * 2 + 2);
     return meta_chain_.size() > target_segs;
@@ -4027,6 +4026,7 @@ bool Store::replay_meta_log(
     // Rebuild deadlists cleanly from surviving (alive_snaps, history)
     for (auto& [_, obj] : objects_) {
         obj.deadlists.clear();
+        compact_bytes_ += obj.compact_bytes();
         obj.history.for_each([&](uint32_t lba, uint32_t pba, uint16_t bgen,
                                  uint16_t dgen) {
             uint16_t owner_snap = 0;
@@ -4137,6 +4137,11 @@ StoreStats Store::stats() const {
         s.history_entries += obj.history.size();
         s.history_ram_bytes += obj.history.ram_bytes();
     }
+    assert(
+        compact_bytes_ == s.extent_regions * 256 +
+                              s.dense_regions * sizeof(CompactDenseRegion) +
+                              s.history_entries * sizeof(MetaRecord)
+    );
     return s;
 }
 

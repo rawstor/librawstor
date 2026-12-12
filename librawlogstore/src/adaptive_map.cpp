@@ -152,6 +152,11 @@ void AdaptiveMap::resize_aus(uint32_t new_size_aus) {
             if (reg != nullptr)
                 erase_region_if_empty(num_regions - 1);
         }
+        // Shrinking can discard entire pages and truncate the final region.
+        compact_bytes_ = 0;
+        for (const auto& [_, page] : pages_)
+            for (const auto& region : page)
+                compact_bytes_ += region.compact_bytes();
     }
     size_aus_ = new_size_aus;
 }
@@ -204,6 +209,7 @@ void AdaptiveMap::set_range(
             resize_aus(cur_lba + rem);
         }
         auto& reg = get_or_create_region(reg_idx);
+        const auto previous = reg.compact_bytes();
 
         if (reg.is_dense()) {
             uint16_t i = in_reg;
@@ -315,6 +321,7 @@ void AdaptiveMap::set_range(
             }
         }
 
+        compact_bytes_ += reg.compact_bytes() - previous;
         cur_lba += take;
         cur_pba += take;
         rem -= take;
@@ -341,6 +348,7 @@ void AdaptiveMap::clear_range(
             continue;
         }
         auto& reg = *reg_ptr;
+        const auto previous = reg.compact_bytes();
 
         if (reg.is_dense()) {
             uint16_t i = in_reg;
@@ -421,6 +429,7 @@ void AdaptiveMap::clear_range(
             reg.extents = std::move(next);
         }
 
+        compact_bytes_ += reg.compact_bytes() - previous;
         erase_region_if_empty(reg_idx);
         cur_lba += take;
         rem -= take;
@@ -502,11 +511,13 @@ void AdaptiveMap::import_dense_region(const CompactDenseRegion& in) {
         resize_aus(need_aus);
     }
     auto& reg = get_or_create_region(in.reg_idx);
+    const auto previous = reg.compact_bytes();
     if (!reg.dense) {
         reg.extents.clear();
         reg.extents.shrink_to_fit();
         reg.dense = std::make_unique<DenseLeaf>();
     }
+    compact_bytes_ += reg.compact_bytes() - previous;
     std::memcpy(reg.dense->pba, in.pba, sizeof(reg.dense->pba));
     reg.dense->delta_gen.reset();
     reg.dense->wide_gen.reset();
