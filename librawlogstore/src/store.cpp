@@ -2169,7 +2169,10 @@ bool Store::swap_write(
 
     size_t nbytes = static_cast<size_t>(len_aus) * cfg_.au_size;
     AlignedBuffer old_buf(nbytes, kBlockAlign);
-    if (!read(obj_id, lba_au, old_buf.ptr, len_aus))
+    if (!read_bytes(
+            obj_id, static_cast<uint64_t>(lba_au) * cfg_.au_size, old_buf.ptr,
+            nbytes
+        ))
         return false;
 
     // delta = D_old ^ D_new (64-bit word XOR)
@@ -2194,7 +2197,10 @@ bool Store::xor_apply(
 
     size_t nbytes = static_cast<size_t>(len_aus) * cfg_.au_size;
     AlignedBuffer p_buf(nbytes, kBlockAlign);
-    if (!read(obj_id, lba_au, p_buf.ptr, len_aus))
+    if (!read_bytes(
+            obj_id, static_cast<uint64_t>(lba_au) * cfg_.au_size, p_buf.ptr,
+            nbytes
+        ))
         return false;
 
     auto* p64 = reinterpret_cast<uint64_t*>(p_buf.ptr);
@@ -2324,11 +2330,28 @@ bool Store::prepare(
 }
 
 bool Store::commit(uint64_t tx_id) {
+    // Drain acknowledged slices before replacing the entire AU. A drain
+    // serializes with the RMW stripe and invalidates outstanding async reads.
+    if (!flush_sub_au_cache())
+        return false;
     wait_if_compact_quiesced();
     WriteGuard lk(mu_);
     auto it = pending_txs_.find(tx_id);
     if (it == pending_txs_.end())
         return false;
+
+    // A concurrent partial write may have arrived after the drain.
+    // Leave the transaction pending so a retry can drain it safely.
+    if (sub_au_active_.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> cache_lock(sub_au_mu_);
+        for (const auto& ext : it->second) {
+            uint64_t key =
+                (static_cast<uint64_t>(ext.obj_id) << 32) | ext.lba_au;
+            for (uint32_t i = 0; i < ext.len_aus; ++i)
+                if (sub_au_cache_.contains(key + i))
+                    return false;
+        }
+    }
 
     for (const auto& ext : it->second) {
         auto oit = objects_.find(ext.obj_id);
@@ -2442,7 +2465,7 @@ bool Store::delete_snapshot(uint32_t obj_id, uint64_t snap_gen) {
                 obj.deadlists[static_cast<uint16_t>(g_prev)].push_back(e);
             }
         }
-        obj.deadlists.erase(dit);
+        obj.deadlists.erase(sg);
     }
     if (obj.alive_snaps.empty()) {
         obj.live.collapse_birth_gen(obj.cur_gen);
@@ -2718,24 +2741,31 @@ rawstd::Task<bool> Store::flush_wave(
                 std::vector<IoRequest> reqs;
                 std::vector<AlignedBuffer> owned_meta_bufs;
                 meta_io_buf_in_reqs_ = false;
-                if (needs_quarantine_barrier) {
-                    if (!enqueue_meta_batch(
-                            kBatchFlagNormal, nullptr, 0, 0, owned_meta_bufs,
-                            reqs, barrier_lsn
-                        )) {
-                        rollback_meta_log_checkpoint(cp);
-                        co_return false;
+                try {
+                    if (needs_quarantine_barrier) {
+                        if (!enqueue_meta_batch(
+                                kBatchFlagNormal, nullptr, 0, 0,
+                                owned_meta_bufs, reqs, barrier_lsn
+                            )) {
+                            rollback_meta_log_checkpoint(cp);
+                            co_return false;
+                        }
+                        AsyncOpAwaitable op;
+                        q->submit_batch(reqs, [&op](int err) {
+                            op.complete(err);
+                        });
+                        if (co_await op != 0) {
+                            rollback_meta_log_checkpoint(cp);
+                            co_return false;
+                        }
                     }
                     AsyncOpAwaitable op;
-                    q->submit_batch(reqs, [&op](int err) { op.complete(err); });
+                    q->fsync([&op](int err) { op.complete(err); });
                     if (co_await op != 0) {
                         rollback_meta_log_checkpoint(cp);
                         co_return false;
                     }
-                }
-                AsyncOpAwaitable op;
-                q->fsync([&op](int err) { op.complete(err); });
-                if (co_await op != 0) {
+                } catch (...) {
                     rollback_meta_log_checkpoint(cp);
                     co_return false;
                 }
@@ -3881,7 +3911,7 @@ bool Store::apply_replay_record(const MetaRecord& rec, ReplayState& state) {
                                 .push_back(e);
                         }
                     }
-                    obj.deadlists.erase(dit);
+                    obj.deadlists.erase(sg);
                 }
             }
         }

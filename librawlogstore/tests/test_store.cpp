@@ -282,9 +282,12 @@ void test_rejected_write_does_not_exhaust_staging() {
     auto store = Store::format(&dev, cfg);
     assert(store != nullptr);
     assert(store->create_object(1, 1));
+    assert(store->flush());
     std::vector<uint8_t> data(1024 * 4096, 0x6A);
     assert(!store->write(99, 0, data.data(), 1024));
+    alarm(10);
     assert(store->write(1, 0, data.data(), 1));
+    alarm(0);
 
     std::cout << "[PASS] test_rejected_write_does_not_exhaust_staging\n";
 }
@@ -1957,6 +1960,8 @@ public:
         return inner_.pwrite_exact(offset, buf, len);
     }
     bool submit_batch(const std::vector<IoRequest>& reqs) override {
+        if (std::exchange(throw_submit, false))
+            throw std::runtime_error("submit");
         if (fail_next_submit) {
             fail_next_submit = false;
             return false;
@@ -1974,6 +1979,7 @@ public:
     bool fail_reads = false;
     bool fail_data_reads = false;
     bool fail_next_pwrite = false;
+    bool throw_submit = false;
     bool fail_next_submit = false;
     unsigned fail_flush_number = 0;
     std::atomic<bool> pause_next_pread{false};
@@ -1996,6 +2002,55 @@ private:
 
     MemBlockDevice inner_;
 };
+
+void test_empty_wave_exception() {
+    StoreFormatConfig cfg{4096, 64, 16ULL << 20};
+    FailInjectMemDevice dev(cfg.total_bytes);
+    auto s = Store::format(&dev, cfg);
+    assert(s && s->create_object(1, 1));
+    for (int i = 0; i < 2; ++i) {
+        auto data = make_pattern(4096, 1, i);
+        assert(s->write(1, 0, data.data(), 1) && s->flush());
+    }
+    dev.throw_submit = true;
+    assert(!s->compact_meta_log() && !dev.throw_submit);
+    assert(s->create_object(2, 1) && s->flush());
+    s.reset();
+    s = Store::open(&dev);
+    std::vector<uint8_t> blob;
+    assert(s && s->get_object_meta(2, blob));
+    std::cout << "[PASS] test_empty_wave_exception\n";
+}
+
+void test_ec_dirty_slices() {
+    StoreFormatConfig cfg{65536, 64, 64ULL << 20};
+    MemBlockDevice dev(cfg.total_bytes);
+    auto s = Store::format(&dev, cfg);
+    assert(s && s->create_object(1, 2));
+    std::vector<uint8_t> old(cfg.au_size), next(cfg.au_size, 0x55),
+        delta(cfg.au_size), got(cfg.au_size);
+    std::fill_n(old.begin() + 4096, 4096, 0xab);
+    for (unsigned i = 0; i < 2; ++i)
+        assert(
+            s->write_bytes(1, i * cfg.au_size + 4096, old.data() + 4096, 4096)
+        );
+    assert(s->swap_write(1, 1, 0, next.data(), 1, delta.data()));
+    for (size_t i = 0; i < delta.size(); ++i)
+        assert(delta[i] == (old[i] ^ next[i]));
+    assert(s->xor_apply(1, 1, 1, delta.data(), 1));
+    assert(s->commit(1));
+    for (unsigned i = 0; i < 2; ++i)
+        assert(
+            s->read_bytes(1, i * cfg.au_size, got.data(), got.size()) &&
+            got == next
+        );
+    assert(s->flush());
+    s.reset();
+    s = Store::open(&dev);
+    for (unsigned i = 0; i < 2; ++i)
+        assert(s && s->read(1, i, got.data(), 1) && got == next);
+    std::cout << "[PASS] test_ec_dirty_slices\n";
+}
 
 // Helper: deferred in-memory AsyncIoQueue that allows injecting concurrent
 // writes between pwrite submission and fsync completion.
@@ -3196,14 +3251,22 @@ void test_oversized_device_rejected() {
     class OversizedDevice final : public BlockDevice {
     public:
         uint64_t size() const override { return 17ULL << 40; }
-        bool pread_exact(uint64_t, void*, size_t) override { return false; }
+        bool pread_exact(uint64_t, void*, size_t) override {
+            assert(false);
+            return false;
+        }
         bool pwrite_exact(uint64_t, const void*, size_t) override {
+            assert(false);
             return false;
         }
         bool submit_batch(const std::vector<IoRequest>&) override {
+            assert(false);
             return false;
         }
-        bool flush() override { return false; }
+        bool flush() override {
+            assert(false);
+            return false;
+        }
     } dev;
 
     StoreFormatConfig cfg;
@@ -3969,6 +4032,8 @@ void test_recovery_gap() {
             rec = Store::open(crash.get());
             assert(rec);
             std::vector<uint8_t> blob;
+            if (resume)
+                assert(rec->get_object_meta(100, blob) && blob.empty());
             for (unsigned id = 1; id <= 3; ++id)
                 assert(rec->get_object_meta(id, blob) && blob.empty());
         }
@@ -4352,6 +4417,8 @@ int main() {
     test_dynamic_meta_segments_and_dense_compaction();
     test_discard_trim_and_snapshot_preservation();
     test_obj_meta_and_compaction();
+    test_empty_wave_exception();
+    test_ec_dirty_slices();
     test_ec_swap_write_and_xor_apply();
     test_async_read_iouring_event_loop();
     test_sub_au_hdd_64k_coalescing();
