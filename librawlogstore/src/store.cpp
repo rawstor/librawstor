@@ -2614,6 +2614,10 @@ void Store::release_flush_lane(
 void Store::collect_staging_data_reqs(
     StagingBuffer& flushing, std::vector<IoRequest>& reqs
 ) const {
+    // Limit individual data writes to 1 MiB for 4 KiB AUs. Keep the
+    // staging capacity and the metadata batch unchanged.
+    const uint32_t max_run =
+        cfg_.au_size == kBlockAlign ? (1u << 20) / kBlockAlign : kStagingSlots;
     uint32_t s = 0;
     while (s < flushing.used) {
         uint32_t pba = flushing.slot_to_pba[s];
@@ -2622,7 +2626,7 @@ void Store::collect_staging_data_reqs(
             continue;
         }
         uint32_t run = 1;
-        while (s + run < flushing.used &&
+        while (run < max_run && s + run < flushing.used &&
                flushing.slot_to_pba[s + run] == pba + run) {
             ++run;
         }
