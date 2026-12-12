@@ -908,37 +908,41 @@ bool Store::write(
                     lba_au + len_aus <= it->second.live.size_aus()) {
                     auto& obj = it->second;
 
-                    // Lock-free-memcpy-friendly hot-block coalescing:
-                    // If single-AU overwrite hits an already-staged PBA in this
-                    // active buffer, just re-point that PBA & MetaRecord to our
-                    // freshly-copied base_slot and invalidate old_slot -> 0 new
-                    // PBA alloc, 0 new MetaRecord, 0 disk write for old_slot!
-                    if (len_aus == 1) {
-                        MapLookup cur = obj.live.lookup(lba_au);
-                        if (cur.pba != kInvalidPba &&
-                            cur.birth_gen == obj.cur_gen) {
-                            const auto* he = stg.find_pba(cur.pba);
-                            if (he && he->meta_idx != StagingBuffer::kNoMeta) {
-                                MetaRecord& rec = stg.meta[he->meta_idx];
-                                if (rec.op ==
-                                        static_cast<uint8_t>(MetaOp::PUT) &&
-                                    rec.len_aus == 1) {
-                                    uint32_t old_slot = he->slot;
-                                    uint32_t midx = he->meta_idx;
-                                    stg.slot_to_pba[old_slot] = kInvalidPba;
-                                    stg.slot_to_pba[base_slot] = cur.pba;
-                                    stg.insert_pba(cur.pba, base_slot, midx);
-                                    if (base_slot + 1 > stg.used)
-                                        stg.used = base_slot + 1;
-                                    rec.data_hash = whole_hash;
-                                    record_staged_seq_locked(stg);
-                                    stats_.writes_total++;
-                                    stats_.write_aus_total += 1;
-                                    ok = true;
-                                }
-                            }
+                    // Replace a complete staged PUT only. A partial overwrite
+                    // or discard may have broken the mapping in its middle.
+                    auto coalesce = [&]() {
+                        const auto cur = obj.live.lookup(lba_au);
+                        if (cur.pba == kInvalidPba ||
+                            cur.birth_gen != obj.cur_gen)
+                            return false;
+                        const auto* entry = stg.find_pba(cur.pba);
+                        if (!entry || entry->meta_idx == StagingBuffer::kNoMeta)
+                            return false;
+                        const auto midx = entry->meta_idx;
+                        auto& rec = stg.meta[midx];
+                        if (rec.op != static_cast<uint8_t>(MetaOp::PUT) ||
+                            rec.obj_id != obj_id || rec.lba_au != lba_au ||
+                            rec.len_aus != len_aus || rec.pba_au != cur.pba ||
+                            rec.aux0 != obj.cur_gen)
+                            return false;
+                        for (uint32_t i = 1; i < len_aus; ++i) {
+                            if (obj.live.lookup(lba_au + i).pba != cur.pba + i)
+                                return false;
                         }
-                    }
+                        const auto old_slot = entry->slot;
+                        for (uint32_t i = 0; i < len_aus; ++i) {
+                            stg.slot_to_pba[old_slot + i] = kInvalidPba;
+                            stg.slot_to_pba[base_slot + i] = cur.pba + i;
+                            stg.insert_pba(cur.pba + i, base_slot + i, midx);
+                        }
+                        stg.used = std::max(stg.used, base_slot + len_aus);
+                        rec.data_hash = whole_hash;
+                        record_staged_seq_locked(stg);
+                        stats_.writes_total++;
+                        stats_.write_aus_total += len_aus;
+                        return true;
+                    };
+                    ok = coalesce();
 
                     if (!ok) {
                         uint32_t reserved_aus =
@@ -972,15 +976,11 @@ bool Store::write(
 
                                     uint32_t meta_idx =
                                         static_cast<uint32_t>(stg.meta.size());
-                                    uint32_t midx_for_slot =
-                                        (r.len == 1) ? meta_idx
-                                                     : StagingBuffer::kNoMeta;
                                     for (uint16_t i = 0; i < r.len; ++i) {
                                         stg.slot_to_pba[cur_slot + i] =
                                             r.pba + i;
                                         stg.insert_pba(
-                                            r.pba + i, cur_slot + i,
-                                            midx_for_slot
+                                            r.pba + i, cur_slot + i, meta_idx
                                         );
                                     }
                                     if (cur_slot + r.len > stg.used) {

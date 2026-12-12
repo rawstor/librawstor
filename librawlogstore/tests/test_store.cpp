@@ -1181,6 +1181,35 @@ void test_sub_au_hdd_64k_coalescing() {
     std::cout << "[PASS] test_sub_au_hdd_64k_coalescing\n";
 }
 
+void test_staged_range_overwrite() {
+    StoreFormatConfig cfg{4096, 256, 32ULL << 20};
+    MemBlockDevice dev(cfg.total_bytes);
+    auto store = Store::format(&dev, cfg);
+    assert(store && store->create_object(1, 64));
+    auto first = make_pattern(4096, 32, 13);
+    auto second = make_pattern(4096, 32, 14);
+    auto third = make_pattern(4096, 32, 15);
+    assert(store->write_bytes(1, 0, first.data(), first.size()));
+    assert(store->write_bytes(1, 0, second.data(), second.size()));
+    assert(store->stats().append_allocs == 1);
+    assert(store->stats().quarantined_aus == 0);
+    uint64_t snap;
+    assert(store->create_snapshot(1, snap));
+    assert(store->write_bytes(1, 0, first.data(), first.size()));
+    // A single replacement inside a staged run invalidates the match.
+    assert(store->write(1, 17, second.data(), 1));
+    assert(store->write_bytes(1, 0, third.data(), third.size()));
+    std::vector<uint8_t> got(third.size());
+    assert(store->read(1, 0, got.data(), 32) && got == third);
+    assert(store->read(1, 0, got.data(), 32, snap) && got == second);
+    assert(store->flush());
+    store.reset();
+    auto recovered = Store::open(&dev);
+    assert(recovered && recovered->read(1, 0, got.data(), 32) && got == third);
+    assert(recovered->read(1, 0, got.data(), 32, snap) && got == second);
+    std::cout << "[PASS] test_staged_range_overwrite\n";
+}
+
 void test_hot_block_lockfree_coalescing() {
     MemBlockDevice dev(16ULL << 20);
     StoreFormatConfig cfg;
@@ -3391,6 +3420,7 @@ int main() {
     test_ec_swap_write_and_xor_apply();
     test_async_read_iouring_event_loop();
     test_sub_au_hdd_64k_coalescing();
+    test_staged_range_overwrite();
     test_hot_block_lockfree_coalescing();
     test_sparse_object_map_allocates_only_written_regions();
     test_mid_log_corruption_truncates_suffix();
