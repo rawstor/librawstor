@@ -4,6 +4,8 @@
 #include <bit>
 #include <cassert>
 #include <cstring>
+#include <ranges>
+#include <span>
 #include <thread>
 #include <unordered_set>
 #include <xxhash.h>
@@ -3169,9 +3171,11 @@ Store::FilteredMetaSeg
 Store::parse_and_filter_meta_seg(const uint8_t* seg_data, uint64_t start_lsn) {
     FilteredMetaSeg out;
 
-    // Parse batches in old_seg (OUTSIDE mu_)
-    std::vector<MetaRecord> old_recs;
-    std::vector<CompactDenseRegion> old_dense;
+    // The caller owns the immutable segment throughout filtering. Keep
+    // validated batch views so we can process dense regions first.
+    std::vector<std::span<const MetaRecord>> old_recs;
+    std::vector<std::span<const CompactDenseRegion>> old_dense;
+    size_t dense_count = 0;
     std::vector<uint32_t> old_obj_meta_ids;
     uint32_t pos = 0;
     uint64_t expected_lsn = start_lsn;
@@ -3187,26 +3191,21 @@ Store::parse_and_filter_meta_seg(const uint8_t* seg_data, uint64_t start_lsn) {
         }
 
         if (batch.hdr.flags == kBatchFlagNormal) {
-            bool linked = false;
-            for (uint32_t i = 0; i < batch.hdr.record_count; ++i) {
-                if (static_cast<MetaOp>(batch.recs[i].op) ==
-                    MetaOp::LINK_NEXT_SEG) {
-                    if (i != 0 || batch.hdr.record_count != 1) {
+            std::span records(batch.recs, batch.hdr.record_count);
+            for (const auto& rec : records) {
+                if (static_cast<MetaOp>(rec.op) == MetaOp::LINK_NEXT_SEG) {
+                    if (records.size() != 1) {
                         out.corrupt = true;
                         return out;
                     }
-                    linked = true;
-                    break;
+                    closed = true;
                 }
-                old_recs.push_back(batch.recs[i]);
             }
-            if (linked)
-                closed = true;
+            if (!closed)
+                old_recs.push_back(records);
         } else if (batch.hdr.flags == kBatchFlagDenseRegion) {
-            old_dense.insert(
-                old_dense.end(), batch.dense,
-                batch.dense + batch.hdr.record_count
-            );
+            old_dense.emplace_back(batch.dense, batch.hdr.record_count);
+            dense_count += batch.hdr.record_count;
         } else {
             old_obj_meta_ids.push_back(batch.obj_meta.obj_id);
         }
@@ -3220,6 +3219,8 @@ Store::parse_and_filter_meta_seg(const uint8_t* seg_data, uint64_t start_lsn) {
         out.corrupt = true;
         return out;
     }
+
+    out.keep_dense.reserve(dense_count);
 
     // Short ReadGuard(mu_): filter ONLY records still alive in RAM!
     std::vector<MetaRecord> keep_recs;
@@ -3290,13 +3291,15 @@ Store::parse_and_filter_meta_seg(const uint8_t* seg_data, uint64_t start_lsn) {
             }
         };
 
-        for (const auto& dr : old_dense) {
+        for (const auto& dr : std::views::join(old_dense)) {
             auto oit = objects_.find(dr.obj_id);
             if (oit == objects_.end())
                 continue;
             uint32_t base_lba = dr.reg_idx * kRegionAus;
             if (oit->second.live.is_dense_region(dr.reg_idx)) {
                 maybe_emit_dense(oit->second, dr.reg_idx);
+                if (oit->second.history.size() == 0)
+                    continue;
                 for (uint32_t i = 0; i < kRegionAus; ++i) {
                     if (dr.pba[i] == kInvalidPba)
                         continue;
@@ -3331,7 +3334,7 @@ Store::parse_and_filter_meta_seg(const uint8_t* seg_data, uint64_t start_lsn) {
             }
         }
 
-        for (const auto& rec : old_recs) {
+        for (const auto& rec : std::views::join(old_recs)) {
             auto op = static_cast<MetaOp>(rec.op);
             switch (op) {
             case MetaOp::OBJ_CREATE: {
