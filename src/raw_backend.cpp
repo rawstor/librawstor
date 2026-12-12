@@ -163,7 +163,9 @@ struct StoreHandle {
     // O(1) per-chunk metadata staging: appends ONLY this chunk's ~200 B
     // OBJ_META blob! Caller must flush asynchronously via _flush_async() AFTER
     // releasing catalog_mu.
-    void stage_chunk_meta_locked(const ChunkKey& key, const ChunkEntry& ce) {
+    void stage_chunk_meta_locked(
+        const ChunkKey& key, const ChunkEntry& ce, uint64_t* sequence = nullptr
+    ) {
         nlohmann::json item;
         item["id"] = uuid_to_str(key.id);
         item["offset"] = key.offset;
@@ -184,7 +186,7 @@ struct StoreHandle {
         }
         std::string s = item.dump();
         if (!store->set_object_meta(
-                ce.obj_id, s.data(), static_cast<uint32_t>(s.size())
+                ce.obj_id, s.data(), static_cast<uint32_t>(s.size()), sequence
             )) {
             RAWSTD_THROW_SYSTEM_ERROR(EIO);
         }
@@ -383,9 +385,15 @@ rawstd::Task<void> Backend::_connect() {
 rawstd::Task<void> Backend::_flush_async() {
     CallbackAwaitable<int> aw{[this](std::function<void(int)> cb) {
         auto completion = _io_adapter->make_completion(std::move(cb));
-        _handle->store->flush_async(_io_adapter.get(), [completion](bool ok) {
-            completion->complete(ok ? 0 : -EIO);
-        });
+        try {
+            _handle->store->flush_async(
+                _io_adapter.get(),
+                [completion](bool ok) { completion->complete(ok ? 0 : -EIO); }
+            );
+        } catch (...) {
+            // Retire the registered poll through its normal completion path.
+            completion->complete(-EIO);
+        }
     }};
     if (int err = co_await aw)
         RAWSTD_THROW_SYSTEM_ERROR(-err);
@@ -618,6 +626,7 @@ rawstd::Task<void> Backend::create(
     ChunkKey key{id, offset};
     uint32_t obj_id = 0;
     std::shared_ptr<rawthread::Wake> create_wake;
+    uint64_t create_seq = 0;
     uint32_t retry_obj_id = 0;
     bool retry_pending = false;
     {
@@ -645,9 +654,6 @@ rawstd::Task<void> Backend::create(
             retry_pending = true;
         } else {
             obj_id = _handle->next_obj_id++;
-            if (!_handle->store->create_object(obj_id, stored_size_aus)) {
-                RAWSTD_THROW_SYSTEM_ERROR(EIO);
-            }
 
             rawstor::blk::Backend::ChunkIdentity identity{};
             identity.member_role = member_role;
@@ -670,8 +676,11 @@ rawstd::Task<void> Backend::create(
                 identity
             );
 
+            if (!_handle->store->create_object(obj_id, stored_size_aus)) {
+                RAWSTD_THROW_SYSTEM_ERROR(EIO);
+            }
             try {
-                _handle->stage_chunk_meta_locked(key, ce);
+                _handle->stage_chunk_meta_locked(key, ce, &create_seq);
                 _handle->pending_creates.emplace(key, std::move(ce));
             } catch (...) {
                 (void)_handle->store->delete_object(obj_id);
@@ -693,21 +702,23 @@ rawstd::Task<void> Backend::create(
     try {
         co_await _flush_async();
     } catch (...) {
-        auto failure = std::current_exception();
-        {
-            std::lock_guard<std::mutex> lk(_handle->catalog_mu);
-            auto it = _handle->pending_creates.find(key);
-            if (it != _handle->pending_creates.end() &&
-                it->second.obj_id == obj_id) {
-                _handle->pending_creates.erase(it);
+        // A post-fsync compaction error cannot undo a durable catalog entry.
+        if (!_handle->store->is_flushed(create_seq)) {
+            {
+                std::lock_guard<std::mutex> lk(_handle->catalog_mu);
+                auto it = _handle->pending_creates.find(key);
+                if (it != _handle->pending_creates.end() &&
+                    it->second.obj_id == obj_id) {
+                    _handle->pending_creates.erase(it);
+                }
+                (void)_handle->store->delete_object(obj_id);
             }
-            (void)_handle->store->delete_object(obj_id);
+            try {
+                create_wake->signal();
+            } catch (...) {
+            }
+            throw;
         }
-        try {
-            create_wake->signal();
-        } catch (...) {
-        }
-        std::rethrow_exception(failure);
     }
     {
         std::lock_guard<std::mutex> lk(_handle->catalog_mu);

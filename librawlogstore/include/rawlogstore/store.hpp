@@ -148,7 +148,16 @@ public:
     bool create_object(uint32_t obj_id, uint32_t size_aus);
     bool delete_object(uint32_t obj_id);
     std::vector<uint32_t> list_objects() const;
-    bool set_object_meta(uint32_t obj_id, const void* data, uint32_t len);
+    // The optional sequence identifies this exact update even when the
+    // subsequent flush fails during post-fsync maintenance.
+    bool set_object_meta(
+        uint32_t obj_id, const void* data, uint32_t len,
+        uint64_t* sequence = nullptr
+    );
+    bool is_flushed(uint64_t sequence) const {
+        return sequence != 0 &&
+               flushed_seq_.load(std::memory_order_acquire) >= sequence;
+    }
     bool get_object_meta(uint32_t obj_id, std::vector<uint8_t>& out) const;
 
     // Standard single-phase write (unflushed by default; buffered & coalesced

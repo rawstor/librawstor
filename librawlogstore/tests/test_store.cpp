@@ -2003,6 +2003,60 @@ private:
     MemBlockDevice inner_;
 };
 
+void test_metadata_durability_before_compaction() {
+    StoreFormatConfig cfg{4096, 64, 16ULL << 20};
+    FailInjectMemDevice dev(cfg.total_bytes);
+    auto s = Store::format(&dev, cfg);
+    assert(s && s->create_object(1, 1));
+    uint64_t seq = 0;
+    assert(s->set_object_meta(1, "x", 1, &seq));
+    dev.fail_next_submit = true;
+    assert(!s->flush() && !s->is_flushed(seq));
+    assert(s->flush() && s->is_flushed(seq));
+
+    // The first automatic compaction read fails after a successful fsync.
+    dev.fail_reads = true;
+    unsigned i = 0;
+    for (; i < 128; ++i) {
+        assert(s->set_object_meta(1, &i, sizeof(i), &seq));
+        assert(!s->is_flushed(seq));
+        if (!s->flush())
+            break;
+    }
+    assert(i < 128 && s->is_flushed(seq));
+    dev.fail_reads = false;
+    s.reset();
+    s = Store::open(&dev);
+    std::vector<uint8_t> blob;
+    assert(s && s->get_object_meta(1, blob) && blob.size() == sizeof(i));
+    assert(std::memcmp(blob.data(), &i, sizeof(i)) == 0);
+    std::cout << "[PASS] test_metadata_durability_before_compaction\n";
+}
+
+void test_deadlist_transfer_and_replay() {
+    StoreFormatConfig cfg{4096, 64, 16ULL << 20};
+    MemBlockDevice dev(cfg.total_bytes);
+    auto s = Store::format(&dev, cfg);
+    assert(s && s->create_object(1, 13));
+    auto data = make_pattern(4096, 13, 42);
+    assert(s->write(1, 0, data.data(), 13));
+    uint64_t gen = 0;
+    assert(s->create_snapshot(1, gen) && gen == 0);
+    // Fill distinct deadlists, leaving the oldest destination absent.
+    for (unsigned i = 0; i < 13; ++i) {
+        assert(s->create_snapshot(1, gen) && gen == i + 1);
+        assert(s->discard(1, i, 1));
+    }
+    assert(s->delete_snapshot(1, 1) && s->flush());
+    std::vector<uint8_t> got(data.size());
+    assert(s->read(1, 0, got.data(), 13, 0) && got == data);
+    s.reset();
+    s = Store::open(&dev);
+    assert(s && s->read(1, 0, got.data(), 13, 0) && got == data);
+    assert(s->delete_snapshot(1, 0) && s->flush());
+    std::cout << "[PASS] test_deadlist_transfer_and_replay\n";
+}
+
 void test_empty_wave_exception() {
     StoreFormatConfig cfg{4096, 64, 16ULL << 20};
     FailInjectMemDevice dev(cfg.total_bytes);
@@ -4417,6 +4471,8 @@ int main() {
     test_dynamic_meta_segments_and_dense_compaction();
     test_discard_trim_and_snapshot_preservation();
     test_obj_meta_and_compaction();
+    test_metadata_durability_before_compaction();
+    test_deadlist_transfer_and_replay();
     test_empty_wave_exception();
     test_ec_dirty_slices();
     test_ec_swap_write_and_xor_apply();

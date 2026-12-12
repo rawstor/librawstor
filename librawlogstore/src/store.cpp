@@ -721,7 +721,9 @@ bool Store::delete_object(uint32_t obj_id) {
     return true;
 }
 
-bool Store::set_object_meta(uint32_t obj_id, const void* data, uint32_t len) {
+bool Store::set_object_meta(
+    uint32_t obj_id, const void* data, uint32_t len, uint64_t* sequence
+) {
     if (len > seg_bytes_ - 2 * kBlockAlign)
         return false;
     wait_if_compact_quiesced();
@@ -735,6 +737,8 @@ bool Store::set_object_meta(uint32_t obj_id, const void* data, uint32_t len) {
     auto& stg = staging_[active_staging_];
     stg.obj_metas.push_back({obj_id, it->second.meta_blob});
     record_staged_seq_locked(stg);
+    if (sequence)
+        *sequence = staged_seq_.load(std::memory_order_relaxed);
     return true;
 }
 
@@ -1656,11 +1660,16 @@ rawstd::DetachedTask Store::run_async_write_bytes(
             AsyncOpAwaitable op;
             auto completion =
                 q->make_completion([&op](int err) { op.complete(err); });
-            submit_async(
-                q, action == WriteAction::Flush, action == WriteAction::Drain,
-                0,
-                [completion](bool ok) { completion->complete(ok ? 0 : -EIO); }
-            );
+            try {
+                submit_async(
+                    q, action == WriteAction::Flush,
+                    action == WriteAction::Drain, 0, [completion](bool ok) {
+                        completion->complete(ok ? 0 : -EIO);
+                    }
+                );
+            } catch (...) {
+                completion->complete(-EIO);
+            }
             if (co_await op != 0)
                 break;
             size_t completed = 0;
