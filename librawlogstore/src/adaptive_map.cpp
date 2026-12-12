@@ -506,9 +506,15 @@ bool AdaptiveMap::export_dense_region(
 }
 
 void AdaptiveMap::import_dense_region(const CompactDenseRegion& in) {
-    uint32_t need_aus = (in.reg_idx + 1) * kRegionAus;
-    if (need_aus > size_aus_) {
-        resize_aus(need_aus);
+    // OBJ_CREATE carries the exact size and can follow this region during
+    // replay. Trailing holes in a dense leaf do not extend the object.
+    const uint64_t base = uint64_t(in.reg_idx) * kRegionAus;
+    if (base + kRegionAus > size_aus_) {
+        uint32_t end = kRegionAus;
+        while (end && in.pba[end - 1] == kInvalidPba)
+            --end;
+        if (end && base + end > size_aus_)
+            resize_aus(static_cast<uint32_t>(base + end));
     }
     auto& reg = get_or_create_region(in.reg_idx);
     const auto previous = reg.compact_bytes();

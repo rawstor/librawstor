@@ -818,6 +818,32 @@ void test_concurrent_readers_and_writers_iouring() {
     ::unlink(path.c_str());
 }
 
+void test_dense_replay_preserves_object_size() {
+    StoreFormatConfig cfg{4096, 64, 16ULL << 20};
+    MemBlockDevice dev(cfg.total_bytes);
+    auto store = Store::format(&dev, cfg);
+    constexpr uint32_t size = 193;
+    assert(store && store->create_object(1, size));
+    auto data = make_pattern(4096, 1, 123);
+    // Fragment the last partial region and force a META segment rollover.
+    for (uint32_t i = 0; i <= kDenseThreshold; ++i) {
+        assert(store->write(1, i * 2, data.data(), 1));
+        assert(store->flush());
+    }
+    assert(store->compact_meta_log());
+    assert(store->stats().dense_compactions > 0);
+    std::vector<uint8_t> got(4096);
+    assert(!store->read(1, size, got.data(), 1));
+    store.reset();
+    store = Store::open(&dev);
+    assert(store && store->read(1, 0, got.data(), 1) && got == data);
+    assert(store->read(1, size - 1, got.data(), 1));
+    assert(got == std::vector<uint8_t>(4096, 0));
+    assert(!store->read(1, size, got.data(), 1));
+    assert(!store->write_bytes(1, size * 4096, data.data(), data.size()));
+    std::cout << "[PASS] test_dense_replay_preserves_object_size\n";
+}
+
 void test_dynamic_meta_segments_and_dense_compaction() {
     // Small 256 KiB segments (seg_aus = 64) on a 16 MiB device:
     // Forces dynamic META segment allocation, incremental rolling compaction,
@@ -3562,6 +3588,7 @@ int main() {
     test_empty_flush_reuses_only_encoded_proof();
     test_segment_crossing_extent_accounting();
     test_concurrent_readers_and_writers_iouring();
+    test_dense_replay_preserves_object_size();
     test_dynamic_meta_segments_and_dense_compaction();
     test_discard_trim_and_snapshot_preservation();
     test_obj_meta_and_compaction();
