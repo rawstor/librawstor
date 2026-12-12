@@ -167,3 +167,19 @@ Formulas per OST disk (`seg_aus = 1024`, i.e. 4 MiB segments at 4K AU and 64 MiB
 - **Open — Threaded-mode fragmentation:** Large sequential overwrites in Threaded mode can fragment across free holes; an optional idle defragmenter can be added later if needed.
 - **Done — Discard / TRIM:** Implemented `Store::discard()` (`MetaOp::DISCARD`) preserving blocks needed by active snapshots and auto-demoting empty dense regions back to extent mode.
 - **Open — Read-path checksum verification:** `XXH3` data hashes are currently verified during crash recovery (`Store::open`), not on regular live `read()` calls (for bitrot / EC Stage 4).
+
+## 5. Bounded replay checks
+
+Run `.github/tools/check-logstore-tla.sh /path/to/tla2tools.jar` with TLC
+1.7.4 and Java 21. The workflow pins the JAR checksum. The two physical
+models check up to three writes and one compaction with one or two LBAs.
+Their negative controls must violate `RecoveryLegal`.
+
+`RawLogStoreSnapshots` checks logical replay independently of PBA allocation.
+It enumerates up to five operations on two LBAs, one snapshot and one
+oldest-segment rotation. Writers may stage changes during the segment read
+and after filtering. The model checks both superblock choices against the
+previous durable view, then checks the flushed state against a snapshot
+image taken at creation. Skipping the drain or losing history must violate
+`CrashReplay`. The model abstracts the drain and metadata writes as atomic
+steps. It does not cover torn records, multiple generations or EC transactions.
