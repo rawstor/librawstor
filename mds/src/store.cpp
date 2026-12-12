@@ -505,21 +505,18 @@ bool plan_in_flight(Database& db, const RawstdUUID& object) {
  * record a live chunk has published. The records a plan keeps for its change
  * are not, until it publishes one.
  */
-const char* const in_layout =
-    "(s.revision = zeroblob(16) OR EXISTS (SELECT 1 FROM chunks c"
-    " WHERE c.object_id = s.object_id AND c.offset = s.offset"
-    " AND c.revision = s.revision AND c.published))";
+#define SQL_IN_LAYOUT                                                          \
+    "(s.revision = zeroblob(16) OR EXISTS (SELECT 1 FROM chunks c"             \
+    " WHERE c.object_id = s.object_id AND c.offset = s.offset"                 \
+    " AND c.revision = s.revision AND c.published))"
 
 std::unique_ptr<Statement>
 select_members_on(Database& db, const RawstdUUID& ost) {
-    auto select =
-        db.prepare((std::string(
-                        "SELECT DISTINCT s.object_id, s.offset FROM slots s"
-                        " JOIN objects o ON o.id = s.object_id"
-                        " WHERE s.ost_id = ? AND o.origin_id IS NULL AND "
-                    ) +
-                    in_layout + ";")
-                       .c_str());
+    auto select = db.prepare(
+        "SELECT DISTINCT s.object_id, s.offset FROM slots s"
+        " JOIN objects o ON o.id = s.object_id"
+        " WHERE s.ost_id = ? AND o.origin_id IS NULL AND " SQL_IN_LAYOUT ";"
+    );
     select->bind_blob(1, ost.bytes, sizeof(ost.bytes));
     return select;
 }
@@ -1234,20 +1231,17 @@ namespace {
  * plan left behind and nobody released yet: the members that left a settled
  * plan, the ones an aborted one added.
  */
-const char* const release_pending =
-    "NOT c.released AND ((r.state = 3 AND c.added = 0)"
-    " OR (r.state = 4 AND c.added = 1))";
+#define SQL_RELEASE_PENDING                                                    \
+    "NOT c.released AND ((r.state = 3 AND c.added = 0)"                        \
+    " OR (r.state = 4 AND c.added = 1))"
 
 std::vector<RawstdUUID>
 releases_of_chunk(Database& db, const RawstdUUID& object, uint64_t offset) {
-    auto select =
-        db.prepare((std::string(
-                        "SELECT c.ost_id FROM plan_changes c"
-                        " JOIN reconfigurations r ON r.plan_id = c.plan_id"
-                        " WHERE r.object_id = ? AND r.offset = ? AND "
-                    ) +
-                    release_pending + ";")
-                       .c_str());
+    auto select = db.prepare(
+        "SELECT c.ost_id FROM plan_changes c"
+        " JOIN reconfigurations r ON r.plan_id = c.plan_id"
+        " WHERE r.object_id = ? AND r.offset = ? AND " SQL_RELEASE_PENDING ";"
+    );
     select->bind_blob(1, object.bytes, sizeof(object.bytes))
         .bind_int64(2, offset);
     std::vector<RawstdUUID> ret;
@@ -1353,10 +1347,10 @@ void insert_record(
     }
 }
 
-const char* const plan_columns =
-    "SELECT plan_id, object_id, offset, operation_id, owner, generation,"
-    " state, source_revision, add_revision, joint_revision, settled_revision,"
-    " abort_revision, lease_until FROM reconfigurations";
+#define SQL_PLAN_COLUMNS                                                       \
+    "SELECT plan_id, object_id, offset, operation_id, owner, generation,"      \
+    " state, source_revision, add_revision, joint_revision, settled_revision," \
+    " abort_revision, lease_until FROM reconfigurations"
 
 Reconfiguration read_plan(Statement& select, uint64_t* lease_until = nullptr) {
     Reconfiguration ret;
@@ -1381,8 +1375,7 @@ Reconfiguration read_plan(Statement& select, uint64_t* lease_until = nullptr) {
 std::optional<Reconfiguration> load_plan(
     Database& db, const RawstdUUID& plan_id, uint64_t* lease_until = nullptr
 ) {
-    auto select =
-        db.prepare((std::string(plan_columns) + " WHERE plan_id = ?;").c_str());
+    auto select = db.prepare(SQL_PLAN_COLUMNS " WHERE plan_id = ?;");
     select->bind_blob(1, plan_id.bytes, sizeof(plan_id.bytes));
     if (!select->step()) {
         return std::nullopt;
@@ -1392,10 +1385,10 @@ std::optional<Reconfiguration> load_plan(
 
 std::optional<Reconfiguration>
 load_chunk_plan(Database& db, const RawstdUUID& object, uint64_t offset) {
-    auto select =
-        db.prepare((std::string(plan_columns) +
-                    " WHERE object_id = ? AND offset = ? AND state IN (1, 2);")
-                       .c_str());
+    auto select = db.prepare(
+        SQL_PLAN_COLUMNS
+        " WHERE object_id = ? AND offset = ? AND state IN (1, 2);"
+    );
     select->bind_blob(1, object.bytes, sizeof(object.bytes))
         .bind_int64(2, offset);
     if (!select->step()) {
@@ -2138,8 +2131,8 @@ std::vector<ChunkEntry> ObjectStore::list_chunks(
         "WHERE origin_id IS NULL AND (?=0 OR id IN ("
         "SELECT COALESCE(o.origin_id,o.id) FROM slots s "
         "JOIN objects o ON o.id = s.object_id WHERE s.ost_id IN (" +
-        in + ") AND " + in_layout +
-        "))) "
+        in +
+        ") AND " SQL_IN_LAYOUT "))) "
         "SELECT id,chunk_offset,type,account_id FROM entries WHERE id>? AND "
         "(?=1 OR account_id=?) "
         "ORDER BY id,type DESC,chunk_offset";
@@ -2447,15 +2440,11 @@ void ObjectStore::_sweep(Clock::time_point now, bool force) {
         // A slot of any kind holds an OST, the records of a plan included,
         // and so does a copy that is still to be released there.
         auto held = _db->prepare(
-            (std::string(
-                 "SELECT 1 WHERE EXISTS"
-                 " (SELECT 1 FROM slots WHERE ost_id = ?1)"
-                 " OR EXISTS (SELECT 1 FROM plan_changes c"
-                 " JOIN reconfigurations r ON r.plan_id = c.plan_id"
-                 " WHERE c.ost_id = ?1 AND "
-             ) +
-             release_pending + ");")
-                .c_str()
+            "SELECT 1 WHERE EXISTS"
+            " (SELECT 1 FROM slots WHERE ost_id = ?1)"
+            " OR EXISTS (SELECT 1 FROM plan_changes c"
+            " JOIN reconfigurations r ON r.plan_id = c.plan_id"
+            " WHERE c.ost_id = ?1 AND " SQL_RELEASE_PENDING ");"
         );
         std::vector<RawstdUUID> gone;
         const Topology topology = _load_topology();
@@ -3187,17 +3176,13 @@ uint64_t ObjectStore::commit_version(
     // is not registered: its OST is due to release the chunk.
     {
         auto left = _db->prepare(
-            (std::string(
-                 "SELECT 1 FROM plan_changes c"
-                 " JOIN reconfigurations r ON r.plan_id = c.plan_id"
-                 " WHERE r.object_id = ?1 AND r.offset = ?2"
-                 " AND c.ost_id = ?3 AND NOT c.added AND r.state = 3"
-                 " AND NOT EXISTS (SELECT 1 FROM slots s"
-                 " WHERE s.object_id = ?1 AND s.offset = ?2"
-                 " AND s.ost_id = ?3 AND "
-             ) +
-             in_layout + ") LIMIT 1;")
-                .c_str()
+            "SELECT 1 FROM plan_changes c"
+            " JOIN reconfigurations r ON r.plan_id = c.plan_id"
+            " WHERE r.object_id = ?1 AND r.offset = ?2"
+            " AND c.ost_id = ?3 AND NOT c.added AND r.state = 3"
+            " AND NOT EXISTS (SELECT 1 FROM slots s"
+            " WHERE s.object_id = ?1 AND s.offset = ?2"
+            " AND s.ost_id = ?3 AND " SQL_IN_LAYOUT ") LIMIT 1;"
         );
         for (const VersionMember& m : members) {
             left->reset();
