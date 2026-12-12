@@ -394,6 +394,7 @@ bool IoUringDevice::flush() {
     return res == 0;
 }
 
+#ifdef RAWLOG_TESTING
 // ---------------- FaultInjectDevice ----------------
 
 FaultInjectDevice::FaultInjectDevice(uint64_t size_bytes) :
@@ -441,6 +442,8 @@ bool FaultInjectDevice::submit_batch(const std::vector<IoRequest>& reqs) {
 }
 
 bool FaultInjectDevice::flush() {
+    if (before_flush)
+        before_flush();
     for (const auto& pw : pending_) {
         std::memcpy(
             durable_.data() + pw.offset, pw.data.data(), pw.data.size()
@@ -453,31 +456,31 @@ bool FaultInjectDevice::flush() {
 
 std::unique_ptr<FaultInjectDevice>
 FaultInjectDevice::simulate_power_loss(std::mt19937_64& rng) const {
+    std::uniform_real_distribution<double> prob(0.0, 1.0);
+    const double keep = prob(rng);
+    return simulate_power_loss([&](size_t) { return prob(rng) < keep; });
+}
+
+size_t FaultInjectDevice::pending_sector_count() const {
+    size_t count = 0;
+    for (const auto& pw : pending_)
+        count += (pw.data.size() + 4095) / 4096;
+    return count;
+}
+
+std::unique_ptr<FaultInjectDevice> FaultInjectDevice::simulate_power_loss(
+    const std::function<bool(size_t)>& keep_sector
+) const {
     std::vector<uint8_t> crashed = durable_;
-    // Break every pending write into 4 KiB atomic sectors and apply an ordered
-    // random subset, simulating partial writeback and torn multi-block writes.
-    struct SectorWrite {
-        uint64_t offset;
-        const uint8_t* ptr;
-        size_t len;
-    };
-    std::vector<SectorWrite> sectors;
+    size_t index = 0;
     for (const auto& pw : pending_) {
-        size_t pos = 0;
-        while (pos < pw.data.size()) {
-            size_t chunk = std::min<size_t>(4096, pw.data.size() - pos);
-            sectors.push_back({pw.offset + pos, pw.data.data() + pos, chunk});
-            pos += chunk;
-        }
-    }
-
-    // Pick a random drop probability for this crash event
-    std::uniform_real_distribution<double> prob_dist(0.0, 1.0);
-    double keep_prob = prob_dist(rng);
-
-    for (const auto& s : sectors) {
-        if (prob_dist(rng) < keep_prob) {
-            std::memcpy(crashed.data() + s.offset, s.ptr, s.len);
+        for (size_t pos = 0; pos < pw.data.size(); pos += 4096) {
+            if (keep_sector(index++)) {
+                const auto len = std::min<size_t>(4096, pw.data.size() - pos);
+                std::memcpy(
+                    crashed.data() + pw.offset + pos, pw.data.data() + pos, len
+                );
+            }
         }
     }
     return std::make_unique<FaultInjectDevice>(std::move(crashed));
@@ -487,6 +490,8 @@ std::unique_ptr<FaultInjectDevice>
 FaultInjectDevice::simulate_clean_power_loss() const {
     return std::make_unique<FaultInjectDevice>(durable_);
 }
+
+#endif
 
 void AsyncIoQueue::submit_batch(
     const std::vector<IoRequest>& reqs, std::function<void(int err)> cb

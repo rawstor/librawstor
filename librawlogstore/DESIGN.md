@@ -132,14 +132,14 @@ An asynchronous writer that repeatedly finds the buffer full can reserve slots i
 
 ### Crash Recovery (`Store::open`)
 1. Read `Superblock #0` and `#1`; select the valid copy with the highest `sb_seqno` (returning `OpenStatus::Unformatted` only when all 8 KiB are zero, and `OpenStatus::Corrupt` / `IoError` / `UnsupportedVersion` on errors so existing stores are never wiped).
-2. Stream the active `META` segment chain starting from `meta_tail_seg` with `expected_lsn = meta_tail_lsn`, verifying `magic`, `lsn`, and `header_and_body_hash`. The first invalid or missing batch ends recovery; never scan past a gap or apply a later batch.
-3. Advance `proven_durable` with each validated header. A later batch carries the LSN that had passed `FSYNC` before that batch was submitted. A checksummed header whose `durable_lsn` decreases or reaches its own LSN contradicts this ordering. Open returns `OpenStatus::Corrupt` before writing a recovery barrier.
+2. Stream the active `META` segment chain starting from `meta_tail_seg` with `expected_lsn = meta_tail_lsn`, verifying `magic`, `lsn`, and `header_and_body_hash`. The first invalid or missing batch ends recovery; never apply a later batch past a gap.
+3. A zero-record normal batch ends a flush wave with `FSYNC`. Every subsequent batch must carry a `durable_lsn` at least as high as that barrier's LSN. A lower value ends replay because a discarded suffix can still have matching LSNs and checksums after recovery fills a gap. Advance `proven_durable` with each accepted header. A later batch carries the LSN that had passed `FSYNC` before that batch was submitted. A checksummed header whose `durable_lsn` decreases or reaches its own LSN contradicts this ordering. Open returns `OpenStatus::Corrupt` before writing a recovery barrier.
 4. For all batches with `lsn <= proven_durable`, data is guaranteed to have survived an earlier `FSYNC` — apply without reading data blocks.
 5. For the remaining tail (`lsn > proven_durable`), read the referenced physical blocks from the Data Area and verify `XXH3_64bits(data) == rec.data_hash`. If any block in a batch did not reach disk (power loss / reorder / torn write), **that batch and everything after it is cleanly discarded**. Previously durable data remains intact thanks to RoW + quarantine up to `reusable_lsn`.
-6. Rebuild the allocator while retaining every PBA referenced by the accepted journal prefix, including overwritten versions. Flush the device so all accepted data is persistent, then append a zero-record recovery barrier carrying the recovered tail as `durable_lsn` and `FSYNC` again. This orders the proof after the data. The barrier may allocate META space, but cannot overwrite any block still needed by the recovered log. If data-hash verification rejected a parsed batch, invalidate its parsed successor and `FSYNC` before publishing the replacement barrier, so a later open cannot accept that suffix after the barrier. An open whose valid tail already carries the full recovered proof leaves the journal unchanged instead of appending another barrier.
+6. Rebuild the allocator while retaining every PBA referenced by the accepted journal prefix, including overwritten versions. Flush the device so all accepted data is persistent, then append a zero-record recovery barrier carrying the recovered tail as `durable_lsn` and `FSYNC` again. This orders the proof after the data. If the barrier starts a new META segment, persist it with a separate `FSYNC` before publishing the link. Otherwise a second crash could expose a discarded batch at the same LSN in that segment. The barrier may allocate META space, but cannot overwrite any block still needed by the recovered log. The barrier also fences discarded batches after an empty prefix or a failed data hash check. When the prefix already ends with a complete barrier, inspect the unused part of the buffered segment for later headers carrying that proof. Append a fresh barrier only if such headers could reappear as the journal grows. This check never applies records or follows links beyond the gap.
 7. After the barrier is durable, rebuild `used_bitmap_` and O(1) `segments_` buckets from live objects, snapshots and pending transactions. Subsequent crashes retain the barrier and can use its proof without verifying already durable predecessors again.
 
-The durability guarantee covers process crashes and power loss on a device that honors `FSYNC` and preserves previously written metadata. Recovery deliberately uses **point-in-time WAL semantics**: the first invalid or missing batch is treated as the logical end of the journal, and `open()` succeeds with the valid prefix even if a later batch had already been acknowledged by `flush()`. The format does not distinguish an unfinished crash tail from corruption of an older batch and never scans for a valid suffix. There is one exception: an invalid first batch of a compacted tail (`meta_tail_lsn > 1`) makes `open()` fail with `OpenStatus::Corrupt`, because that batch was required to be durable before the superblock could select the tail.
+The durability guarantee covers process crashes and power loss on a device that honors `FSYNC` and preserves previously written metadata. Recovery deliberately uses **point-in-time WAL semantics**: the first invalid or missing batch is treated as the logical end of the journal, and `open()` succeeds with the valid prefix even if a later batch had already been acknowledged by `flush()`. The format does not distinguish an unfinished crash tail from corruption of an older batch and never replays a suffix past a gap. There is one exception: an invalid first batch of a compacted tail (`meta_tail_lsn > 1`) makes `open()` fail with `OpenStatus::Corrupt`, because that batch was required to be durable before the superblock could select the tail.
 
 Consequently, if storage corrupts an already durable batch outside the compacted-tail guard (or fails to honor `FSYNC`), that batch and every later acknowledged batch are discarded. This is outside the durability guarantee and requires restoration from a replica or external backup rather than an automatic `OpenStatus::Corrupt`. After such a recovery, the valid prefix becomes the new consistency point and later writes may overwrite the discarded suffix. `proven_durable` controls data-hash verification only within the valid prefix; it is not a persisted global watermark for every batch that may have passed `FSYNC`.
 
@@ -189,3 +189,21 @@ previous durable view, then checks the flushed state against a snapshot
 image taken at creation. Skipping the drain or losing history must violate
 `CrashReplay`. The model abstracts the drain and metadata writes as atomic
 steps. It does not cover torn records, multiple generations or EC transactions.
+
+### C++ recovery checks
+
+Run `librawlogstore/tests/test_all` with tests enabled. The crash matrix
+enumerates every subset of pending 4 KiB sectors before each device flush
+in a bounded workload and again during `Store::open`. Surviving writes to
+the same sector retain submission order. Dropping the remaining writes
+also covers cuts earlier in the wave. The simulator is test-only.
+
+The reference model copies logical blocks at snapshot creation. Each
+modeled update wave fits in one normal batch. The recovered objects,
+snapshot images and prepared transactions must agree with one complete
+state before or after that wave. Committing transactions on a disposable
+copy checks their payloads. Interrupting recovery must preserve its
+chosen state. The matrix also writes, flushes and reopens after recovery.
+Separate gap tests cover multiple object metadata batches. These checks
+assume atomic 4 KiB sectors and successful flushes. They do not enumerate
+concurrent schedules or arbitrary histories.

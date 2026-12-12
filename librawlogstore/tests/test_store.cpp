@@ -426,10 +426,225 @@ void test_threaded_logging_no_gc_endurance() {
     std::cout << "[PASS] test_threaded_logging_no_gc_endurance\n";
 }
 
+// Logical images only. Each bounded wave fits in one staging buffer and
+// one metadata batch, so replay can publish all of it or none of it.
+struct CrashModel {
+    using Block = std::vector<uint8_t>;
+    using Image = std::vector<Block>;
+    Image live;
+    std::map<uint64_t, Image> snaps;
+    std::map<uint64_t, std::pair<uint32_t, Block>> pending_tx;
+    Image second;
+
+    bool matches(Store& store) const {
+        auto ids = store.list_objects();
+        std::sort(ids.begin(), ids.end());
+        const auto expected = second.empty() ? std::vector<uint32_t>{1}
+                                             : std::vector<uint32_t>{1, 2};
+        if (ids != expected ||
+            (!second.empty() && !store.list_snapshots(2).empty()))
+            return false;
+        auto snapshots = store.list_snapshots(1);
+        auto txs = store.list_pending_txs();
+        std::sort(snapshots.begin(), snapshots.end());
+        std::sort(txs.begin(), txs.end());
+        auto same_keys = [](const auto& keys, const auto& map) {
+            return std::equal(
+                keys.begin(), keys.end(), map.begin(), map.end(),
+                [](auto key, const auto& entry) { return key == entry.first; }
+            );
+        };
+        if (!same_keys(snapshots, snaps) || !same_keys(txs, pending_tx))
+            return false;
+        Block got(4096);
+        auto check = [&](uint32_t id, const Image& image, uint64_t gen) {
+            for (uint32_t i = 0; i < image.size(); ++i)
+                if (!store.read(id, i, got.data(), 1, gen) || got != image[i])
+                    return false;
+            return true;
+        };
+        for (const auto& [gen, image] : snaps)
+            if (!check(1, image, gen))
+                return false;
+        return check(1, live, kGenInfinity) && check(2, second, kGenInfinity);
+    }
+
+    // Consume a disposable recovery to verify hidden prepared data too.
+    void check_pending(Store& store) const {
+        Block got(4096);
+        for (const auto& [tx, extent] : pending_tx) {
+            assert(store.commit(tx));
+            assert(store.read(1, extent.first, got.data(), 1));
+            assert(got == extent.second);
+        }
+    }
+};
+
+// All subsets at the barrier include every earlier cut (drop the suffix).
+// Overlapping writes that survive are applied in submission order.
+template <typename Check>
+void each_crash(const FaultInjectDevice& dev, Check check) {
+    const auto n = dev.pending_sector_count();
+    assert(n <= 8);
+    for (unsigned mask = 0; mask < (1u << n); ++mask) {
+        auto disk = dev.simulate_power_loss([mask](size_t i) {
+            return mask & (1u << i);
+        });
+        check(*disk, mask, (1u << n) - 1);
+    }
+}
+
+void test_crash_recovery_matrix() {
+    StoreFormatConfig cfg{4096, 64, 2ULL << 20};
+    FaultInjectDevice dev(cfg.total_bytes);
+    auto store = Store::format(&dev, cfg);
+    assert(store && store->create_object(1, 2) && store->create_object(2, 1));
+    assert(store->flush());
+    CrashModel live;
+    live.live.assign(2, CrashModel::Block(4096));
+    live.second.assign(1, CrashModel::Block(4096));
+    CrashModel durable = live;
+    unsigned crashes = 0, repeated = 0, proofs = 0, waves = 0;
+    dev.before_flush = [&] {
+        ++waves;
+        if (waves == 1)
+            assert(dev.pending_sector_count() == 3); // Two DATA and one META.
+        each_crash(
+            dev, [&](FaultInjectDevice& disk, unsigned mask, unsigned all) {
+                ++crashes;
+                // Lose power again while open() publishes its recovery proof.
+                const CrashModel* interrupted = nullptr;
+                disk.before_flush = [&] {
+                    if (disk.pending_write_count())
+                        ++proofs;
+                    each_crash(
+                        disk,
+                        [&](FaultInjectDevice& again, unsigned, unsigned) {
+                            ++repeated;
+                            auto rec = Store::open(&again);
+                            assert(rec);
+                            if (!interrupted)
+                                interrupted =
+                                    durable.matches(*rec) ? &durable : &live;
+                            if (!interrupted->matches(*rec)) {
+                                std::cerr << "wave " << waves << " sector mask "
+                                          << mask << "/" << all
+                                          << " recovery crash " << repeated
+                                          << "\n";
+                                assert(false);
+                            }
+                            interrupted->check_pending(*rec);
+                        }
+                    );
+                };
+                auto rec = Store::open(&disk);
+                assert(rec);
+                const auto& accepted = durable.matches(*rec) ? durable : live;
+                if (!accepted.matches(*rec)) {
+                    std::cerr << "wave " << waves << " sector mask " << mask
+                              << "/" << all << "\n";
+                    assert(false);
+                }
+                assert(!interrupted || interrupted == &accepted);
+                if (!mask)
+                    assert(durable.matches(*rec));
+                if (mask == all)
+                    assert(live.matches(*rec));
+                disk.before_flush = {};
+                accepted.check_pending(*rec);
+                auto extra = make_pattern(4096, 1, 999);
+                assert(rec->write(2, 0, extra.data(), 1) && rec->flush());
+                rec.reset();
+                auto clean = disk.simulate_clean_power_loss();
+                rec = Store::open(clean.get());
+                CrashModel next = accepted;
+                for (const auto& [tx, extent] : next.pending_tx)
+                    next.live[extent.first] = extent.second;
+                next.pending_tx.clear();
+                next.second[0] = extra;
+                assert(rec && next.matches(*rec));
+            }
+        );
+        durable = live;
+    };
+    auto flush = [&] {
+        assert(live.matches(*store));
+        const auto before = waves;
+        assert(store->flush());
+        assert(waves > before);
+        auto disk = dev.simulate_clean_power_loss();
+        auto rec = Store::open(disk.get());
+        assert(rec && live.matches(*rec));
+    };
+    auto write = [&](unsigned lba, unsigned seed) {
+        live.live[lba] = make_pattern(4096, 1, seed);
+        assert(store->write(1, lba, live.live[lba].data(), 1));
+    };
+    write(0, 1);
+    write(1, 2);
+    flush();
+    uint64_t first, second;
+    assert(store->create_snapshot(1, first));
+    live.snaps[first] = live.live;
+    write(0, 3);
+    write(0, 4);
+    auto prepared = make_pattern(4096, 1, 5);
+    assert(store->prepare(7, 1, 1, prepared.data(), 1));
+    live.pending_tx[7] = {1, prepared};
+    flush();
+    assert(store->create_snapshot(1, second));
+    live.snaps[second] = live.live;
+    assert(store->commit(7));
+    live.live[1] = prepared;
+    live.pending_tx.clear();
+    assert(store->discard(1, 0, 1));
+    live.live[0].assign(4096, 0);
+    live.second[0] = make_pattern(4096, 1, 6);
+    assert(store->write(2, 0, live.second[0].data(), 1));
+    flush();
+
+    // Keep an unresolved transaction across the first rotation.
+    assert(store->prepare(8, 1, 0, prepared.data(), 1));
+    live.pending_tx[8] = {0, prepared};
+    flush();
+    for (unsigned round = 0; round < 2; ++round) {
+        for (unsigned i = 0; i < 65; ++i) {
+            write(0, 10 + round * 65 + i);
+            flush();
+        }
+        const auto before = store->stats().meta_compactions;
+        assert(store->compact_meta_log());
+        assert(store->stats().meta_compactions > before);
+        assert(live.matches(*store));
+        if (!round) {
+            assert(store->abort(8));
+            live.pending_tx.clear();
+        }
+        assert(store->delete_snapshot(1, round ? second : first));
+        live.snaps.erase(round ? second : first);
+        write(1, 200 + round);
+        flush();
+    }
+    // Every ordered pair of write/discard on two LBAs, including overlaps.
+    unsigned seed = 300;
+    for (unsigned pair = 0; pair < 16; ++pair) {
+        for (unsigned op : {pair / 4, pair % 4}) {
+            if (op < 2) {
+                write(op, seed++);
+            } else {
+                assert(store->discard(1, op - 2, 1));
+                live.live[op - 2].assign(4096, 0);
+            }
+            assert(live.matches(*store));
+        }
+        flush();
+    }
+    assert(crashes && repeated && proofs);
+    std::cout << "[PASS] test_crash_recovery_matrix (" << crashes
+              << " crashes, " << repeated << " recovery crashes)\n";
+}
+
 void test_crash_reorder_torn_write_fuzzer() {
-    // Simulates sudden power loss with an ordered random subset of surviving
-    // writes and torn 4 KiB sectors across flushes, snapshots,
-    // prepare/commit/abort, threaded logging, and compaction!
     StoreFormatConfig cfg;
     cfg.au_size = 4096;
     cfg.seg_aus = 128;
@@ -445,17 +660,25 @@ void test_crash_reorder_torn_write_fuzzer() {
 
     // Reference model of last FLUSHED (durable) state and current (unflushed)
     // state
-    struct Model {
-        std::vector<std::vector<uint8_t>> live;
-        std::map<uint64_t, std::vector<std::vector<uint8_t>>> snaps;
-        std::map<uint64_t, std::pair<uint32_t, std::vector<uint8_t>>>
-            pending_tx;
-    };
-
-    Model durable_model;
+    CrashModel durable_model;
     durable_model.live.assign(obj_aus, std::vector<uint8_t>(4096, 0));
-    Model live_model = durable_model;
-    std::map<uint32_t, std::vector<std::vector<uint8_t>>> values_since_flush;
+    CrashModel live_model = durable_model;
+    std::mt19937_64 failures(12345);
+    unsigned dirty_checks = 0;
+    dev->before_flush = [&] {
+        if (!dev->pending_write_count())
+            return;
+        for (unsigned sample = 0; sample < 4; ++sample) {
+            ++dirty_checks;
+            auto disk = dev->simulate_power_loss(failures);
+            auto rec = Store::open(disk.get());
+            assert(rec);
+            const auto& accepted =
+                durable_model.matches(*rec) ? durable_model : live_model;
+            assert(accepted.matches(*rec));
+            accepted.check_pending(*rec);
+        }
+    };
 
     std::mt19937_64 rng(0xC0FFEE1234ULL);
     uint64_t next_tx = 1;
@@ -475,7 +698,6 @@ void test_crash_reorder_torn_write_fuzzer() {
                 live_model.live[lba + k].assign(
                     data.begin() + k * 4096, data.begin() + (k + 1) * 4096
                 );
-                values_since_flush[lba + k].push_back(live_model.live[lba + k]);
             }
         } else if (action < 70) {
             // Prepare TX (single AU)
@@ -491,9 +713,6 @@ void test_crash_reorder_torn_write_fuzzer() {
             if (rng() % 2 == 0) {
                 assert(store->commit(tx_id));
                 live_model.live[it->second.first] = it->second.second;
-                values_since_flush[it->second.first].push_back(
-                    it->second.second
-                );
             } else {
                 assert(store->abort(tx_id));
             }
@@ -517,88 +736,25 @@ void test_crash_reorder_torn_write_fuzzer() {
                     live_model.live[lba + k].begin(),
                     live_model.live[lba + k].end(), 0
                 );
-                values_since_flush[lba + k].push_back(live_model.live[lba + k]);
             }
         } else {
             // Flush!
             assert(store->flush());
             durable_model = live_model;
-            values_since_flush.clear();
         }
 
-        // Every 8 iterations, simulate sudden power loss with an ordered
-        // random subset of surviving sectors and torn writes!
         if ((iter % 8) == 7) {
-            AlignedBuffer sb_copy(kBlockAlign, kBlockAlign);
-            assert(dev->pread_exact(0, sb_copy.ptr, kBlockAlign));
-            assert(dev->pwrite_exact(0, sb_copy.ptr, kBlockAlign));
-            assert(dev->pending_write_count() > 0);
-            // Test 1: clean power loss (no unflushed writes survived) -> MUST
-            // match durable_model exactly!
-            {
-                auto crashed_dev = dev->simulate_clean_power_loss();
-                auto rec = Store::open(crashed_dev.get());
-                assert(rec != nullptr);
-                for (uint32_t lba = 0; lba < obj_aus; ++lba) {
-                    std::vector<uint8_t> got(4096);
-                    assert(rec->read(1, lba, got.data(), 1));
-                    assert(got == durable_model.live[lba]);
-                }
-                for (const auto& [sg, snap_data] : durable_model.snaps) {
-                    for (uint32_t lba = 0; lba < obj_aus; ++lba) {
-                        std::vector<uint8_t> got(4096);
-                        assert(rec->read(1, lba, got.data(), 1, sg));
-                        assert(got == snap_data[lba]);
-                    }
-                }
-            }
-            // Test 2: dirty power loss (ordered random sector subset and torn
-            // 4K writes) -> recover a permitted WAL prefix without corrupting
-            // durable blocks.
-            {
-                auto crashed_dev = dev->simulate_power_loss(rng);
-                auto rec = Store::open(crashed_dev.get());
-                assert(rec != nullptr);
-                // Any snapshot that existed in BOTH durable and live must match
-                // bit-for-bit!
-                for (const auto& [sg, snap_data] : durable_model.snaps) {
-                    if (live_model.snaps.contains(sg)) {
-                        for (uint32_t lba = 0; lba < obj_aus; ++lba) {
-                            std::vector<uint8_t> got(4096);
-                            assert(rec->read(1, lba, got.data(), 1, sg));
-                            assert(got == snap_data[lba]);
-                        }
-                    }
-                }
-                // Every recovered LBA must come from the durable state or a
-                // value in the accepted post-flush WAL prefix.
-                for (uint32_t lba = 0; lba < obj_aus; ++lba) {
-                    std::vector<uint8_t> got(4096);
-                    assert(rec->read(1, lba, got.data(), 1));
-                    bool valid = got == durable_model.live[lba];
-                    auto values = values_since_flush.find(lba);
-                    if (values != values_since_flush.end()) {
-                        valid = valid || std::find(
-                                             values->second.begin(),
-                                             values->second.end(), got
-                                         ) != values->second.end();
-                    }
-                    assert(valid);
-                }
-                // Must be able to continue writing & flushing on the recovered
-                // store!
-                auto extra = make_pattern(4096, 1, 777777 + iter);
-                assert(rec->write(1, 0, extra.data(), 1));
-                assert(rec->flush());
-                std::vector<uint8_t> got(4096);
-                assert(rec->read(1, 0, got.data(), 1));
-                assert(got == extra);
-            }
+            auto disk = dev->simulate_clean_power_loss();
+            auto rec = Store::open(disk.get());
+            assert(rec && durable_model.matches(*rec));
+            durable_model.check_pending(*rec);
             crash_checks++;
         }
     }
 
-    std::cout << "[PASS] test_crash_reorder_torn_write_fuzzer (" << crash_checks
+    assert(dirty_checks > 0);
+    std::cout << "[PASS] test_crash_reorder_torn_write_fuzzer (" << dirty_checks
+              << " dirty, " << crash_checks << " clean"
               << " power-loss simulations)\n";
 }
 
@@ -3357,6 +3513,61 @@ void test_async_byte_io_and_submit_without_fsync() {
     std::cout << "[PASS] test_async_byte_io_and_submit_without_fsync\n";
 }
 
+void test_recovery_gap() {
+    StoreFormatConfig cfg{4096, 64, 2ULL << 20};
+    for (unsigned count : {0u, 3u, 4u, cfg.seg_aus - 1}) {
+        for (bool resume : {false, true}) {
+            FaultInjectDevice dev(cfg.total_bytes);
+            auto store = Store::format(&dev, cfg);
+            assert(store);
+            const bool rollover = count == cfg.seg_aus - 1;
+            for (unsigned id = 1; id <= count; ++id)
+                assert(store->create_object(id, 1) && store->flush());
+            // Exercise a gap immediately after a complete recovery barrier.
+            if (count == 4) {
+                store.reset();
+                store = Store::open(&dev);
+                assert(store);
+            }
+
+            // Lose the first sector (CREATE, LINK or OBJ_META). Later
+            // valid batches must stay invisible as the journal grows.
+            std::unique_ptr<FaultInjectDevice> crash;
+            dev.before_flush = [&] {
+                assert(
+                    dev.pending_sector_count() == (rollover || !count ? 4u : 3u)
+                );
+                crash = dev.simulate_power_loss([](size_t sector) {
+                    return sector != 0;
+                });
+            };
+            if (!count)
+                for (unsigned id = 1; id <= 3; ++id)
+                    assert(store->create_object(id, 1));
+            for (unsigned id = 1; id <= 3; ++id)
+                assert(store->set_object_meta(id, "x", 1));
+            assert(store->flush() && crash);
+            auto rec = Store::open(crash.get());
+            assert(rec);
+            if (!count) {
+                assert(rec->list_objects().empty());
+                for (unsigned id = 1; id <= 3; ++id)
+                    assert(rec->create_object(id, 1));
+                assert(rec->flush());
+            }
+            if (resume)
+                assert(rec->create_object(100, 1) && rec->flush());
+            rec.reset();
+            rec = Store::open(crash.get());
+            assert(rec);
+            std::vector<uint8_t> blob;
+            for (unsigned id = 1; id <= 3; ++id)
+                assert(rec->get_object_meta(id, blob) && blob.empty());
+        }
+    }
+    std::cout << "[PASS] test_recovery_gap\n";
+}
+
 void test_recovery_barrier_rollover() {
     StoreFormatConfig cfg{4096, 64, 16ULL << 20};
     MemBlockDevice dev(cfg.total_bytes);
@@ -3720,6 +3931,7 @@ int main() {
     test_repeated_open_does_not_grow_journal();
     test_prepare_commit_abort_ec_semantics();
     test_threaded_logging_no_gc_endurance();
+    test_crash_recovery_matrix();
     test_crash_reorder_torn_write_fuzzer();
     test_group_commit_reused_pba_crash_recovery();
     test_empty_flush_reuses_only_encoded_proof();
@@ -3767,6 +3979,7 @@ int main() {
     test_unaligned_write_rmw_is_serialized();
     test_async_byte_io_and_submit_without_fsync();
     test_invalid_batch_does_not_leave_stale_sqe();
+    test_recovery_gap();
     test_recovery_barrier_rollover();
     test_recovery_barrier_retry();
     test_fragmented_byte_write_recovery();

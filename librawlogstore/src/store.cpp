@@ -3114,22 +3114,9 @@ bool Store::write_superblock() {
 }
 
 bool Store::write_recovery_barrier() {
-    if (next_lsn_ == 1) {
-        reusable_lsn_ = 0;
-        return true;
-    }
-
     const uint64_t recovered_lsn = next_lsn_ - 1;
     if (!dev_->flush())
         return false;
-    if (recovery_suffix_off_ != 0) {
-        AlignedBuffer zero(kBlockAlign, kBlockAlign);
-        std::vector<IoRequest> invalidate{
-            {IoRequest::Op::WRITE, recovery_suffix_off_, kBlockAlign, zero.ptr}
-        };
-        if (!dev_->submit_batch(invalidate) || !dev_->flush())
-            return false;
-    }
     durable_lsn_ = recovered_lsn;
     std::vector<AlignedBuffer> owned_bufs;
     std::vector<IoRequest> reqs;
@@ -3139,6 +3126,16 @@ bool Store::write_recovery_barrier() {
             kBatchFlagNormal, nullptr, 0, 0, owned_bufs, reqs, barrier_lsn
         )) {
         return false;
+    }
+    if (reqs.size() == 2) {
+        // Rollover emits [link, barrier]. A lost link can leave a valid
+        // batch at the same LSN in the target segment. Persist the new
+        // head before making the link reachable.
+        const auto& head = reqs.back();
+        if (!dev_->pwrite_exact(head.offset, head.buf, head.length) ||
+            !dev_->flush())
+            return false;
+        reqs.pop_back();
     }
     if (!dev_->submit_batch(reqs) || !dev_->flush())
         return false;
@@ -3843,7 +3840,6 @@ void Store::apply_replay_record(
 }
 
 bool Store::replay_meta_log(const Superblock& sb) {
-    recovery_suffix_off_ = 0;
     recovery_barrier_needed_ = true;
     replay_io_error_ = false;
     if (sb.meta_tail_seg >= total_segments_)
@@ -3853,7 +3849,6 @@ bool Store::replay_meta_log(const Superblock& sb) {
         uint64_t lsn;
         uint64_t durable_lsn;
         uint32_t seg_id;
-        uint32_t batch_off;
         uint32_t next_off;
         uint32_t flags;
         uint32_t linked_next_seg = kInvalidSeg;
@@ -3864,6 +3859,7 @@ bool Store::replay_meta_log(const Superblock& sb) {
     };
     std::deque<ParsedBatch> pending;
     uint64_t proven_durable = 0;
+    uint64_t last_barrier = 0;
     uint32_t final_seg = sb.meta_tail_seg;
     uint32_t final_off = 0;
     uint64_t final_lsn = sb.meta_tail_lsn;
@@ -3968,7 +3964,7 @@ bool Store::replay_meta_log(const Superblock& sb) {
                 )) {
                 // Replay uses point-in-time WAL semantics: an invalid batch
                 // ends the journal, and recovery accepts the valid prefix
-                // without scanning for a later suffix, even if that suffix
+                // without applying any later suffix, even if that suffix
                 // was acknowledged before durable metadata was corrupted.
                 if (cur_seg == sb.meta_tail_seg && pos == 0 &&
                     sb.meta_tail_lsn > 1) {
@@ -3977,6 +3973,14 @@ bool Store::replay_meta_log(const Superblock& sb) {
                 }
                 break;
             }
+
+            // A zero-record barrier ends its wave with FSYNC. No later
+            // submission can precede that proof. A matching LSN alone
+            // can belong to a discarded suffix after a torn journal.
+            if (batch.hdr.durable_lsn < last_barrier)
+                break;
+            if (batch.hdr.flags == kBatchFlagNormal && !batch.hdr.record_count)
+                last_barrier = batch.hdr.lsn;
 
             // Earlier proofs may already have released batches without a
             // data read. A contradictory proof cannot safely be replayed.
@@ -3988,7 +3992,6 @@ bool Store::replay_meta_log(const Superblock& sb) {
             pb.lsn = batch.hdr.lsn;
             pb.durable_lsn = batch.hdr.durable_lsn;
             pb.seg_id = cur_seg;
-            pb.batch_off = pos;
             pb.next_off = pos + batch.hdr.total_bytes;
             pb.flags = batch.hdr.flags;
             if (batch.hdr.record_count > 0) {
@@ -4047,15 +4050,27 @@ bool Store::replay_meta_log(const Superblock& sb) {
         }
         if (status == DataVerifyStatus::Mismatch) {
             recovery_barrier_needed_ = true;
-            if (pending.size() > 1) {
-                const auto& suffix = pending[1];
-                recovery_suffix_off_ =
-                    seg_to_disk_offset(suffix.seg_id) + suffix.batch_off;
-            }
             break;
         }
         if (!apply_front())
             return false;
+    }
+
+    // A torn wave can start immediately after a complete barrier. If
+    // later sectors survived beyond the gap, fence them before reusing
+    // the missing LSN. Inspect only headers in the buffer already read;
+    // never replay these records or follow their links.
+    if (!recovery_barrier_needed_) {
+        for (size_t off = final_off + kBlockAlign; off < seg_bytes_;
+             off += kBlockAlign) {
+            MetaBatchHeader hdr;
+            std::memcpy(&hdr, seg_buf.bytes() + off, sizeof(hdr));
+            if (hdr.magic == kMetaBatchMagic && hdr.lsn > final_lsn &&
+                hdr.durable_lsn >= last_barrier) {
+                recovery_barrier_needed_ = true;
+                break;
+            }
+        }
     }
 
     // Trim meta_chain_ to only segments up through final_seg (discard any

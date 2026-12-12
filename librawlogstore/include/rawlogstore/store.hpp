@@ -825,7 +825,6 @@ private:
     uint32_t meta_head_off_ = 0; // byte offset inside meta_chain_.back()
     uint64_t next_lsn_ = 1;
     uint64_t durable_lsn_ = 0;
-    uint64_t recovery_suffix_off_ = 0;
     bool recovery_barrier_needed_ = true;
     bool replay_io_error_ = false;
     // Maximum durable_lsn carried by a metadata batch that is durable itself.

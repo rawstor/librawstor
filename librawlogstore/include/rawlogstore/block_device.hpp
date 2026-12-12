@@ -108,6 +108,7 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+#ifdef RAWLOG_TESTING
 // Crash / power-loss simulator with an ordered random subset of surviving
 // writes and torn 4 KiB sectors
 class FaultInjectDevice final : public BlockDevice {
@@ -122,6 +123,12 @@ public:
     bool flush() override;
 
     size_t pending_write_count() const { return pending_.size(); }
+
+    // Inspect the volatile writes before each durability boundary.
+    std::function<void()> before_flush;
+    size_t pending_sector_count() const;
+    std::unique_ptr<FaultInjectDevice>
+    simulate_power_loss(const std::function<bool(size_t)>& keep_sector) const;
 
     // Creates a post-crash disk image by applying an ordered random subset of
     // unflushed 4 KiB blocks, simulating partial writeback and torn multi-block
@@ -144,6 +151,8 @@ private:
         visible_; // durable_ + all pending_ (what live OS reads see)
     std::vector<PendingWrite> pending_;
 };
+
+#endif
 
 // Adapter wrapping any synchronous BlockDevice (e.g. MemBlockDevice /
 // FaultInjectDevice) as AsyncIoQueue
