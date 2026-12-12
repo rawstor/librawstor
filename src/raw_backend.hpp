@@ -47,12 +47,13 @@ private:
         uint64_t offset, void* buf, size_t len, uint64_t snap_gen
     );
 
-    rawstd::Task<void> _write_meta(
+    rawstd::Task<bool> _write_meta(
         const RawstdUUID& id, uint64_t offset,
         RawstorObjectSyncStateValue state, const RawstorObjectConfig& config,
         const RawstorObjectBallot& promised,
         const RawstorObjectBallot& accepted, const RawstdUUID* owner = nullptr,
-        const RawstorObjectSyncStateValue* expected_state = nullptr
+        const RawstorObjectSyncStateValue* expected_state = nullptr,
+        std::string vote = {}, bool proposed = true
     );
 
 public:

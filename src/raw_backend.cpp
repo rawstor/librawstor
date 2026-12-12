@@ -65,6 +65,8 @@ struct ChunkEntry {
     std::string meta_str;
     RawstdUUID create_idem_key{};
     std::shared_ptr<rawthread::Wake> create_wake;
+    // A retry can finish only the exact prepare or accept still pending.
+    std::string pending_vote;
     std::vector<VersionEntry> versions;
 };
 
@@ -460,12 +462,14 @@ rawstd::Task<void> Backend::leave() {
     co_return;
 }
 
-rawstd::Task<void> Backend::_write_meta(
+rawstd::Task<bool> Backend::_write_meta(
     const RawstdUUID& id, uint64_t offset, RawstorObjectSyncStateValue state,
     const RawstorObjectConfig& config, const RawstorObjectBallot& promised,
     const RawstorObjectBallot& accepted, const RawstdUUID* owner,
-    const RawstorObjectSyncStateValue* expected_state
+    const RawstorObjectSyncStateValue* expected_state, std::string vote,
+    bool proposed
 ) {
+    uint32_t obj_id = 0;
     {
         std::lock_guard<std::mutex> lk(_handle->catalog_mu);
         auto it = _handle->chunks.find(ChunkKey{id, offset});
@@ -473,34 +477,57 @@ rawstd::Task<void> Backend::_write_meta(
             RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
         }
 
-        RawstorObjectSyncStateValue old_state{};
-        RawstorObjectConfig old_cfg{};
-        RawstorObjectBallot old_prom{}, old_acc{};
-        rawstor::blk::Backend::ChunkIdentity identity{};
-        rawstor::blk::Backend::meta_decode(
-            it->second.meta_str, &old_state, &old_cfg, &old_prom, &old_acc,
-            &identity
-        );
-        if (!expected_state || old_state == *expected_state) {
-            if (owner) {
-                identity.account = *owner;
-            }
-            const auto& new_config =
-                (owner || expected_state) ? old_cfg : config;
-            const auto& new_promised =
-                (owner || expected_state) ? old_prom : promised;
-            const auto& new_accepted =
-                (owner || expected_state) ? old_acc : accepted;
-
-            it->second.meta_str = rawstor::blk::Backend::meta_encode(
-                expected_state ? state : old_state, new_config, new_promised,
-                new_accepted, identity
+        obj_id = it->second.obj_id;
+        if (!proposed) {
+            // The acceptor saw the staged ballot. Do not stage a second
+            // update or acknowledge a different proposal on its behalf.
+            if (vote.empty() || it->second.pending_vote != vote)
+                co_return false;
+        } else {
+            RawstorObjectSyncStateValue old_state{};
+            RawstorObjectConfig old_cfg{};
+            RawstorObjectBallot old_prom{}, old_acc{};
+            rawstor::blk::Backend::ChunkIdentity identity{};
+            rawstor::blk::Backend::meta_decode(
+                it->second.meta_str, &old_state, &old_cfg, &old_prom, &old_acc,
+                &identity
             );
-            _handle->stage_chunk_meta_locked(it->first, it->second);
+            if (!expected_state || old_state == *expected_state) {
+                if (owner) {
+                    identity.account = *owner;
+                }
+                const auto& new_config =
+                    (owner || expected_state) ? old_cfg : config;
+                const auto& new_promised =
+                    (owner || expected_state) ? old_prom : promised;
+                const auto& new_accepted =
+                    (owner || expected_state) ? old_acc : accepted;
+
+                auto encoded = rawstor::blk::Backend::meta_encode(
+                    expected_state ? state : old_state, new_config,
+                    new_promised, new_accepted, identity
+                );
+                encoded.swap(it->second.meta_str);
+                try {
+                    _handle->stage_chunk_meta_locked(it->first, it->second);
+                } catch (...) {
+                    encoded.swap(it->second.meta_str);
+                    throw;
+                }
+                if (!vote.empty())
+                    it->second.pending_vote = vote;
+            }
         }
     }
     co_await _flush_async();
-    co_return;
+    if (!vote.empty()) {
+        std::lock_guard<std::mutex> lk(_handle->catalog_mu);
+        auto it = _handle->chunks.find(ChunkKey{id, offset});
+        if (it != _handle->chunks.end() && it->second.obj_id == obj_id &&
+            it->second.pending_vote == vote)
+            it->second.pending_vote.clear();
+    }
+    co_return true;
 }
 
 rawstd::Task<void> Backend::set_state(
@@ -912,28 +939,31 @@ rawstd::Task<std::vector<RawstorObjectMeta>> Backend::meta(
 }
 
 rawstd::Task<bool> Backend::sync_prepare(
-    const RawstdUUID& id, uint64_t offset, const RawstorObjectBallot&,
+    const RawstdUUID& id, uint64_t offset, const RawstorObjectBallot& ballot,
     bool proposed, RawstorObjectMeta& m
 ) {
-    if (proposed) {
-        co_await _write_meta(
-            id, offset, m.state, m.config, m.promised, m.accepted
-        );
-    }
-    co_return proposed;
+    auto vote = "prepare/" + std::to_string(ballot.counter) + "/" +
+                std::to_string(ballot.proposer);
+    co_return co_await _write_meta(
+        id, offset, m.state, m.config, m.promised, m.accepted, nullptr, nullptr,
+        std::move(vote), proposed
+    );
 }
 
 rawstd::Task<bool> Backend::sync_accept(
-    const RawstdUUID& id, uint64_t offset, uint8_t, const RawstorObjectBallot&,
-    const RawstorObjectBallot&, const RawstorObjectConfig&, bool proposed,
-    RawstorObjectMeta& m
+    const RawstdUUID& id, uint64_t offset, uint8_t member_index,
+    const RawstorObjectBallot& ballot, const RawstorObjectBallot& next,
+    const RawstorObjectConfig& config, bool proposed, RawstorObjectMeta& m
 ) {
-    if (proposed) {
-        co_await _write_meta(
-            id, offset, m.state, m.config, m.promised, m.accepted
-        );
-    }
-    co_return proposed;
+    // Compare the entire request, including the next promise and value.
+    auto vote = "accept/" + std::to_string(member_index) + "/" +
+                rawstor::blk::Backend::meta_encode(
+                    RAWSTOR_OBJECT_SYNC_STATE_CLEAN, config, next, ballot, {}
+                );
+    co_return co_await _write_meta(
+        id, offset, m.state, m.config, m.promised, m.accepted, nullptr, nullptr,
+        std::move(vote), proposed
+    );
 }
 
 rawstd::Task<RawstorLocationInfo> Backend::info() {

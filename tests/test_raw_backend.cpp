@@ -20,6 +20,7 @@
 #include <future>
 #include <netinet/in.h>
 #include <string>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <system_error>
 #include <thread>
@@ -800,4 +801,70 @@ TEST(RawBackendTest, DuplicateVersionWaitsForPendingFlush) {
     EXPECT_EQ(run_task(*q2, second->list_versions(id, 0)).size(), 1u);
     run_task(*q2, second->close());
     run_task(*q1, first->close());
+}
+
+TEST(RawBackendTest, RetryOnlyThePendingVote) {
+    rawstor::tests::TmpDir dir;
+    rawstd::URI uri(
+        "raw://" + (dir.path() / "vote.img").string() + "?size=32M"
+    );
+    auto q = rawio::Queue::create(64);
+    auto id = make_uuid(20);
+    RawstorObjectSpec spec{};
+    spec.size = spec.chunk_size = 4096;
+    spec.width = 1;
+    auto b = run_task(*q, rawstor::Backend::create(*q, uri));
+    run_task(
+        *q, b->create(
+                make_uuid(21), id, 0, spec, RAWSTOR_MEMBER_DATA, make_uuid(22)
+            )
+    );
+    RawstorObjectBallot ballot{2, 1}, next{3, 1};
+    for (bool accept : {false, true}) {
+        auto other = run_task(*q, rawstor::Backend::create(*q, uri));
+        auto m = run_task(*q, other->meta(id, 0, {})).front();
+        m.promised = accept ? next : ballot;
+        if (accept) {
+            m.accepted = ballot;
+            m.config.epoch = 1;
+        }
+        auto vote = [&](bool proposed) {
+            return accept ? other->sync_accept(
+                                id, 0, 0, ballot, next, m.config, proposed, m
+                            )
+                          : other->sync_prepare(id, 0, ballot, proposed, m);
+        };
+        // A fresh adapter needs a pipe for its first flush completion.
+        rlimit limit{};
+        ASSERT_EQ(getrlimit(RLIMIT_NOFILE, &limit), 0);
+        rlimit none{0, limit.rlim_max};
+        ASSERT_EQ(setrlimit(RLIMIT_NOFILE, &none), 0);
+        auto failed = vote(true);
+        ASSERT_EQ(setrlimit(RLIMIT_NOFILE, &limit), 0);
+        EXPECT_THROW(run_task(*q, std::move(failed)), std::system_error);
+        m = run_task(*q, other->meta(id, 0, {})).front();
+        if (accept) {
+            auto different = m.config;
+            ++different.epoch;
+            EXPECT_FALSE(run_task(
+                *q,
+                other->sync_accept(id, 0, 0, ballot, next, different, false, m)
+            ));
+        } else {
+            EXPECT_FALSE(
+                run_task(*q, other->sync_prepare(id, 0, next, false, m))
+            );
+        }
+        EXPECT_TRUE(run_task(*q, vote(false)));
+        EXPECT_FALSE(run_task(*q, vote(false)));
+        run_task(*q, other->close());
+    }
+    run_task(*q, b->close());
+    b.reset();
+    b = run_task(*q, rawstor::Backend::create(*q, uri));
+    auto m = run_task(*q, b->meta(id, 0, {})).front();
+    EXPECT_EQ(m.accepted.counter, ballot.counter);
+    EXPECT_EQ(m.promised.counter, next.counter);
+    EXPECT_EQ(m.config.epoch, 1u);
+    run_task(*q, b->close());
 }
