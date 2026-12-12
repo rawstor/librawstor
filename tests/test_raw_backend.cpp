@@ -787,8 +787,16 @@ TEST(RawBackendTest, DuplicateVersionWaitsForPendingFlush) {
     auto second_version = second->create_version(idem, id, 0, version);
     EXPECT_FALSE(second_version.done());
 
+    auto remove = second->remove(idem, id, 0);
+    EXPECT_FALSE(remove.done());
     run_task(*q1, std::move(first_version));
     run_task(*q2, std::move(second_version));
+    try {
+        run_task(*q2, std::move(remove));
+        FAIL() << "removed a versioned chunk";
+    } catch (const std::system_error& e) {
+        EXPECT_EQ(e.code().value(), EBUSY);
+    }
     EXPECT_EQ(run_task(*q2, second->list_versions(id, 0)).size(), 1u);
     run_task(*q2, second->close());
     run_task(*q1, first->close());

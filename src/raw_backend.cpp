@@ -12,6 +12,7 @@
 #include <rawstd/logging.h>
 #include <rawstd/uuid.h>
 
+#include <rawthread/lock.hpp>
 #include <rawthread/wake.hpp>
 
 #include <algorithm>
@@ -112,6 +113,9 @@ struct StoreHandle {
     std::unique_ptr<rawlog::IoUringDevice> dev;
     std::unique_ptr<rawlog::Store> store;
 
+    // Snapshot operations may pump the IO queue. Serialize them with chunk
+    // removal without holding catalog_mu across store calls or suspension.
+    rawthread::Lock versions_lock;
     mutable std::mutex catalog_mu;
     uint32_t next_obj_id = 1;
     std::map<ChunkKey, ChunkEntry> chunks;
@@ -737,6 +741,8 @@ rawstd::Task<void> Backend::create(
 
 rawstd::Task<void>
 Backend::remove(const RawstdUUID&, const RawstdUUID& id, uint64_t offset) {
+    co_await _handle->versions_lock.lock(_queue);
+    std::lock_guard guard(_handle->versions_lock, std::adopt_lock);
     uint32_t obj_id = 0;
     {
         std::lock_guard<std::mutex> lk(_handle->catalog_mu);
@@ -769,6 +775,8 @@ rawstd::Task<void> Backend::create_version(
     if (rawstd_uuid_is_nil(&version_id)) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
+    co_await _handle->versions_lock.lock(_queue);
+    std::lock_guard guard(_handle->versions_lock, std::adopt_lock);
     uint32_t obj_id = 0;
     bool create = false;
     {
@@ -820,6 +828,8 @@ rawstd::Task<void> Backend::remove_version(
     if (rawstd_uuid_is_nil(&version_id)) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
+    co_await _handle->versions_lock.lock(_queue);
+    std::lock_guard guard(_handle->versions_lock, std::adopt_lock);
     uint32_t obj_id = 0;
     uint64_t snap_gen = 0;
     {
