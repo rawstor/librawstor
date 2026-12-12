@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Clients and servers support IPv6 for OST and MDS connections, using bracketed IPv6 addresses in locations and `--bind`.
+- The new `raw://` backend stores chunks in a local log-structured file or block device, with native snapshots, discard, asynchronous I/O and crash recovery.
 
 ### Changed
 

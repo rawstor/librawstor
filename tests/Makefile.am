@@ -12,7 +12,8 @@ AM_CXXFLAGS = $(GENERIC_CXXFLAGS) \
               -I$(top_srcdir)/librawtls/tests \
               $(OPENSSL_CFLAGS) \
               -I$(top_srcdir)/include \
-              -I$(top_srcdir)/src
+              -I$(top_srcdir)/src \
+              -I$(top_srcdir)/ost/include
 
 AM_LDFLAGS = $(ASAN_LDFLAGS) $(COVERAGE_LDFLAGS) -pthread \
              $(OPENSSL_LIBS) \
@@ -54,7 +55,14 @@ test_all_SOURCES = main.cpp \
                    test_register.cpp \
                    test_rate_pacer.cpp \
                    test_target.cpp
-test_all_LDADD = $(top_builddir)/src/librawstor.la
+test_all_LDADD = $(top_builddir)/src/librawstor.la \
+                 $(top_builddir)/ost/src/libost.la
+
+if WITH_LIBXXHASH
+if WITH_LIBURING
+test_all_SOURCES += test_raw_backend.cpp
+endif
+endif
 
 # Object::create_version()/version_remove()'s real MDS+OST wire path
 # needs a live rawstor::mdsserver::Server + rawstor::ostserver::Server pair
@@ -62,7 +70,6 @@ test_all_LDADD = $(top_builddir)/src/librawstor.la
 # rawstor::mdsserver::Server) only exists with sqlite3 (--without-sqlite3).
 if WITH_SQLITE3
 AM_CXXFLAGS += -pthread \
-               -I$(top_srcdir)/ost/include \
                -I$(top_srcdir)/mds/include \
                $(SQLITE3_CFLAGS)
 AM_LDFLAGS += -pthread
@@ -75,8 +82,7 @@ test_all_SOURCES += object_env.cpp \
                     test_resync_stress.cpp \
                     test_registration.cpp \
                     test_witness.cpp
-test_all_LDADD += $(top_builddir)/ost/src/libost.la \
-                  $(top_builddir)/mds/src/libmds.la \
+test_all_LDADD += $(top_builddir)/mds/src/libmds.la \
                   $(top_builddir)/mds/src/libmdsstore.la \
                   $(SQLITE3_LIBS) \
                   -lstdc++

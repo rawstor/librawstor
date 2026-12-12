@@ -19,6 +19,7 @@ AM_CXXFLAGS = $(GENERIC_CXXFLAGS) \
               -I$(top_srcdir)/librawio/include \
               -I$(top_srcdir)/librawthread/include \
               -I$(top_srcdir)/librawtls/include \
+              -I$(top_srcdir)/librawlogstore/include \
               -I$(top_srcdir)/include \
               -I$(top_srcdir)/src/3rdparty
 
@@ -98,6 +99,16 @@ librawstor_la_LIBADD = $(top_builddir)/librawthread/src/librawthread.la \
                        $(LIBXXHASH_LIBS) \
                        $(OPENSSL_LIBS) \
                        -lstdc++
+
+if WITH_LIBXXHASH
+if WITH_LIBURING
+    AM_CXXFLAGS += $(LIBURING_CFLAGS)
+    librawstor_la_SOURCES += raw_backend.cpp \
+                             raw_backend.hpp
+    librawstor_la_LIBADD += $(top_builddir)/librawlogstore/src/librawlogstore.la \
+                            $(LIBURING_LIBS)
+endif
+endif
 
 
 pkgconfigdir = $(libdir)/pkgconfig

@@ -1,0 +1,961 @@
+#pragma once
+
+#include "adaptive_map.hpp"
+#include "block_device.hpp"
+#include "types.hpp"
+
+#include <rawstd/coro.hpp>
+
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <pthread.h>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace rawlog {
+
+#ifdef RAWLOG_TESTING
+namespace test_hooks {
+void rmw_lock_contended();
+}
+#endif
+
+class RmwMutex {
+public:
+    void lock() {
+#ifdef RAWLOG_TESTING
+        while (!mutex_.try_lock()) {
+            test_hooks::rmw_lock_contended();
+            std::this_thread::yield();
+        }
+#else
+        mutex_.lock();
+#endif
+    }
+
+    void unlock() { mutex_.unlock(); }
+
+private:
+    std::mutex mutex_;
+};
+
+// Writer-preferring RWLock (prevents reader floods from starving writers on
+// Linux/glibc)
+class WriterPrefRwLock {
+public:
+    WriterPrefRwLock() {
+        pthread_rwlockattr_t attr;
+        pthread_rwlockattr_init(&attr);
+        pthread_rwlockattr_setkind_np(
+            &attr, PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP
+        );
+        pthread_rwlock_init(&rw_, &attr);
+        pthread_rwlockattr_destroy(&attr);
+    }
+    ~WriterPrefRwLock() { pthread_rwlock_destroy(&rw_); }
+
+    WriterPrefRwLock(const WriterPrefRwLock&) = delete;
+    WriterPrefRwLock& operator=(const WriterPrefRwLock&) = delete;
+
+    void lock() { pthread_rwlock_wrlock(&rw_); }
+    void unlock() { pthread_rwlock_unlock(&rw_); }
+    void lock_shared() { pthread_rwlock_rdlock(&rw_); }
+    void unlock_shared() { pthread_rwlock_unlock(&rw_); }
+
+private:
+    pthread_rwlock_t rw_{};
+};
+
+struct ReadGuard {
+    WriterPrefRwLock& lk;
+    explicit ReadGuard(WriterPrefRwLock& m) : lk(m) { lk.lock_shared(); }
+    ~ReadGuard() { lk.unlock_shared(); }
+};
+
+struct WriteGuard {
+    WriterPrefRwLock& lk;
+    bool locked = true;
+    explicit WriteGuard(WriterPrefRwLock& m) : lk(m) { lk.lock(); }
+    ~WriteGuard() {
+        if (locked)
+            lk.unlock();
+    }
+    void unlock() {
+        if (locked) {
+            lk.unlock();
+            locked = false;
+        }
+    }
+    void lock() {
+        if (!locked) {
+            lk.lock();
+            locked = true;
+        }
+    }
+};
+
+struct PendingTxExtent {
+    uint32_t obj_id = 0;
+    uint32_t lba_au = 0;
+    uint32_t pba_au = 0;
+    uint16_t len_aus = 0;
+    uint64_t data_hash = 0;
+    uint64_t ordinal = 0;
+};
+
+struct ReadOp {
+    uint32_t obj_id = 0;
+    uint32_t lba_au = 0;
+    void* buf = nullptr;
+    uint16_t len_aus = 0;
+    uint64_t snap_gen = kGenInfinity;
+};
+
+enum class OpenStatus : uint8_t {
+    Ok = 0,
+    Unformatted,
+    IoError,
+    Corrupt,
+    UnsupportedVersion,
+    InvalidDevice,
+};
+
+struct WriteResult {
+    int error;
+    operator bool() const noexcept { return error == 0; }
+};
+
+class Store {
+public:
+    Store(BlockDevice* dev, const StoreFormatConfig& cfg);
+
+    // Format a fresh device with superblock pair and empty meta-log.
+    static std::unique_ptr<Store>
+    format(BlockDevice* dev, const StoreFormatConfig& cfg);
+
+    // Open and crash-recover an existing store from device.
+    static std::unique_ptr<Store>
+    open(BlockDevice* dev, OpenStatus* out_status = nullptr);
+
+    // Object / chunk lifecycle & per-chunk metadata blob (stored atomically in
+    // meta-log)
+    bool create_object(uint32_t obj_id, uint32_t size_aus);
+    bool delete_object(uint32_t obj_id);
+    std::vector<uint32_t> list_objects() const;
+    // The optional sequence identifies this exact update even when the
+    // subsequent flush fails during post-fsync maintenance.
+    bool set_object_meta(
+        uint32_t obj_id, const void* data, uint32_t len,
+        uint64_t* sequence = nullptr
+    );
+    bool is_flushed(uint64_t sequence) const {
+        return sequence != 0 &&
+               flushed_seq_.load(std::memory_order_acquire) >= sequence;
+    }
+    bool get_object_meta(uint32_t obj_id, std::vector<uint8_t>& out) const;
+
+    // Standard single-phase write (unflushed by default; buffered & coalesced
+    // in RAM)
+    bool
+    write(uint32_t obj_id, uint32_t lba_au, const void* buf, uint16_t len_aus);
+
+    // Byte-addressed write with atomic read-modify-write for unaligned ranges
+    // and deferred sub-AU coalescing (e.g. 4 KiB on 64 KiB HDD).
+    // With 4 KiB AUs, aligned writes up to 4 MiB are staged as one unit
+    // and replayed in one metadata batch. Larger writes can leave a prefix.
+    // Success means buffered. A failed flush does not roll back the write.
+    WriteResult write_bytes(
+        uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len
+    );
+    // Byte-addressed read from 4 KiB-aligned ranges.
+    bool read_bytes(
+        uint32_t obj_id, uint64_t byte_off, void* buf, size_t len,
+        uint64_t snap_gen = kGenInfinity
+    );
+    void write_bytes_async(
+        AsyncIoQueue* q, uint32_t obj_id, uint64_t byte_off, const void* buf,
+        size_t len, std::function<void(WriteResult)> cb
+    );
+    void read_bytes_async(
+        AsyncIoQueue* q, uint32_t obj_id, uint64_t byte_off, void* buf,
+        size_t len, std::function<void(bool ok)> cb,
+        uint64_t snap_gen = kGenInfinity
+    );
+
+    // Unmap / TRIM logical range (frees physical AUs or preserves in active
+    // snapshot history)
+    bool discard(uint32_t obj_id, uint32_t lba_au, uint16_t len_aus);
+
+    // Single read from live (snap_gen == kGenInfinity) or from a specific RO
+    // snapshot
+    bool read(
+        uint32_t obj_id, uint32_t lba_au, void* buf, uint16_t len_aus,
+        uint64_t snap_gen = kGenInfinity
+    );
+
+    // Batched parallel read (resolves all ops under shared_lock, submits 1
+    // io_uring batch lock-free!)
+    bool read_batch(const std::vector<ReadOp>& ops);
+
+    // Non-blocking async read onto caller's AsyncIoQueue (plugs directly into
+    // rawstor-ost rawio::Queue)
+    void read_async(
+        AsyncIoQueue* q, uint32_t obj_id, uint32_t lba_au, void* buf,
+        uint16_t len_aus, std::function<void(bool ok)> cb,
+        uint64_t snap_gen = kGenInfinity
+    );
+
+    // 2-phase staged writes & EC RMW primitives (write-hole-free, multi-attach
+    // safe)
+    bool prepare(
+        uint64_t tx_id, uint32_t obj_id, uint32_t lba_au, const void* buf,
+        uint16_t len_aus
+    );
+    bool swap_write(
+        uint64_t tx_id, uint32_t obj_id, uint32_t lba_au, const void* new_buf,
+        uint16_t len_aus, void* out_delta_buf
+    );
+    bool xor_apply(
+        uint64_t tx_id, uint32_t obj_id, uint32_t lba_au, const void* delta_buf,
+        uint16_t len_aus
+    );
+    bool commit(uint64_t tx_id);
+    bool abort(uint64_t tx_id);
+
+    // Inspect uncommitted prepared transactions (e.g., after crash recovery for
+    // EC_PENDING)
+    std::vector<uint64_t> list_pending_txs() const;
+
+    // Linear RO snapshots (O(1) create, ZFS-style birth_gen/death_gen +
+    // deadlist delete)
+    bool create_snapshot(uint32_t obj_id, uint64_t& out_snap_gen);
+    bool delete_snapshot(uint32_t obj_id, uint64_t snap_gen);
+    std::vector<uint64_t> list_snapshots(uint32_t obj_id) const;
+
+    // Durability flush: submits data + meta in parallel, then issues one FSYNC.
+    bool flush();
+
+    // Non-blocking async flush onto caller's AsyncIoQueue (with automatic
+    // group-commit piggybacking). A piggybacked callback can run on the current
+    // flush leader's thread, so queue-bound continuations must marshal
+    // themselves back onto their own event loop.
+    void flush_async(AsyncIoQueue* q, std::function<void(bool ok)> cb);
+
+    // Explicit incremental meta-log compaction (also triggered automatically on
+    // flush)
+    bool compact_meta_log();
+
+    const StoreFormatConfig& config() const { return cfg_; }
+    StoreStats stats() const;
+
+private:
+#ifdef RAWLOG_TESTING
+    void check_allocator() const;
+#endif
+
+    // Compact flat slab pool for snapshot history (~28 B per overwritten AU,
+    // zero per-entry malloc)
+    class HistoryPool {
+    public:
+        static constexpr uint32_t kInvalidNode = 0xFFFFFFFFu;
+        static constexpr uint32_t kEmptyLba = 0xFFFFFFFFu;
+
+        struct Node {
+            uint32_t pba = kInvalidPba;
+            uint32_t next = kInvalidNode;
+            uint16_t birth_gen = 0;
+            uint16_t death_gen = 0;
+        };
+        static_assert(sizeof(Node) == 12);
+
+        struct Bucket {
+            uint32_t lba = kEmptyLba;
+            uint32_t head = kInvalidNode;
+        };
+        static_assert(sizeof(Bucket) == 8);
+
+        void insert(
+            uint32_t lba, uint32_t pba, uint16_t birth_gen, uint16_t death_gen,
+            bool dedup = false
+        ) {
+            if (buckets_.empty() || (bucket_used_ + 1) * 2 >= buckets_.size()) {
+                rehash(buckets_.empty() ? 64 : buckets_.size() * 2);
+            }
+            uint32_t mask = static_cast<uint32_t>(buckets_.size() - 1);
+            uint32_t idx = hash_lba(lba) & mask;
+            while (buckets_[idx].lba != kEmptyLba && buckets_[idx].lba != lba) {
+                idx = (idx + 1) & mask;
+            }
+            if (buckets_[idx].lba == kEmptyLba) {
+                buckets_[idx].lba = lba;
+                buckets_[idx].head = kInvalidNode;
+                bucket_used_++;
+            } else if (dedup) {
+                uint32_t cur = buckets_[idx].head;
+                while (cur != kInvalidNode) {
+                    auto& n = nodes_[cur];
+                    // COMPACT_HIST carries the actual lifetime. Replay can
+                    // infer a different birth after the last snapshot was
+                    // deleted, or a later death if PREPARE rotated away.
+                    if (n.pba == pba) {
+                        n.birth_gen = birth_gen;
+                        n.death_gen = death_gen;
+                        return;
+                    }
+                    cur = n.next;
+                }
+            }
+            uint32_t nid = alloc_node();
+            nodes_[nid] = {pba, buckets_[idx].head, birth_gen, death_gen};
+            buckets_[idx].head = nid;
+            entry_count_++;
+        }
+
+        uint32_t lookup(uint32_t lba, uint64_t snap_gen) const {
+            if (bucket_used_ == 0)
+                return kInvalidPba;
+            uint32_t idx = find_bucket(lba);
+            if (idx == kInvalidNode)
+                return kInvalidPba;
+            uint32_t cur = buckets_[idx].head;
+            while (cur != kInvalidNode) {
+                const auto& n = nodes_[cur];
+                if (n.birth_gen <= snap_gen && snap_gen < n.death_gen) {
+                    return n.pba;
+                }
+                cur = n.next;
+            }
+            return kInvalidPba;
+        }
+
+        bool find_pba(
+            uint32_t lba, uint32_t pba, uint16_t& out_birth, uint16_t& out_death
+        ) const {
+            if (bucket_used_ == 0)
+                return false;
+            uint32_t idx = find_bucket(lba);
+            if (idx == kInvalidNode)
+                return false;
+            uint32_t cur = buckets_[idx].head;
+            while (cur != kInvalidNode) {
+                const auto& n = nodes_[cur];
+                if (n.pba == pba) {
+                    out_birth = n.birth_gen;
+                    out_death = n.death_gen;
+                    return true;
+                }
+                cur = n.next;
+            }
+            return false;
+        }
+
+        bool erase(
+            uint32_t lba, uint32_t pba, uint16_t birth_gen, uint16_t death_gen
+        ) {
+            if (bucket_used_ == 0)
+                return false;
+            uint32_t mask = static_cast<uint32_t>(buckets_.size() - 1);
+            uint32_t idx = find_bucket(lba);
+            if (idx == kInvalidNode)
+                return false;
+
+            uint32_t prev = kInvalidNode;
+            uint32_t cur = buckets_[idx].head;
+            while (cur != kInvalidNode) {
+                const auto& n = nodes_[cur];
+                if (n.pba == pba && n.birth_gen == birth_gen &&
+                    n.death_gen == death_gen) {
+                    if (prev == kInvalidNode) {
+                        buckets_[idx].head = n.next;
+                    } else {
+                        nodes_[prev].next = n.next;
+                    }
+                    free_node(cur);
+                    entry_count_--;
+                    if (buckets_[idx].head == kInvalidNode) {
+                        erase_bucket_backward_shift(idx, mask);
+                        bucket_used_--;
+                    }
+                    return true;
+                }
+                prev = cur;
+                cur = n.next;
+            }
+            return false;
+        }
+
+        template <typename Fn>
+        void for_each(Fn&& cb) const {
+            for (const auto& b : buckets_) {
+                if (b.lba == kEmptyLba)
+                    continue;
+                uint32_t cur = b.head;
+                while (cur != kInvalidNode) {
+                    const auto& n = nodes_[cur];
+                    cb(b.lba, n.pba, n.birth_gen, n.death_gen);
+                    cur = n.next;
+                }
+            }
+        }
+
+        uint64_t size() const { return entry_count_; }
+        uint64_t ram_bytes() const {
+            return buckets_.capacity() * sizeof(Bucket) +
+                   nodes_.capacity() * sizeof(Node);
+        }
+
+    private:
+        static uint32_t hash_lba(uint32_t lba) {
+            uint32_t x = lba * 0x9E3779B1u;
+            return x ^ (x >> 16);
+        }
+
+        uint32_t find_bucket(uint32_t lba) const {
+            uint32_t mask = static_cast<uint32_t>(buckets_.size() - 1);
+            uint32_t idx = hash_lba(lba) & mask;
+            while (buckets_[idx].lba != kEmptyLba) {
+                if (buckets_[idx].lba == lba)
+                    return idx;
+                idx = (idx + 1) & mask;
+            }
+            return kInvalidNode;
+        }
+
+        void rehash(size_t new_cap) {
+            std::vector<Bucket> nb(new_cap, Bucket{});
+            uint32_t mask = static_cast<uint32_t>(new_cap - 1);
+            for (const auto& b : buckets_) {
+                if (b.lba == kEmptyLba)
+                    continue;
+                uint32_t idx = hash_lba(b.lba) & mask;
+                while (nb[idx].lba != kEmptyLba)
+                    idx = (idx + 1) & mask;
+                nb[idx] = b;
+            }
+            buckets_ = std::move(nb);
+        }
+
+        void erase_bucket_backward_shift(uint32_t hole, uint32_t mask) {
+            uint32_t cur = (hole + 1) & mask;
+            while (buckets_[cur].lba != kEmptyLba) {
+                uint32_t ideal = hash_lba(buckets_[cur].lba) & mask;
+                // Check if hole lies cyclically between ideal and cur
+                bool move = (hole <= cur) ? (ideal <= hole || ideal > cur)
+                                          : (ideal <= hole && ideal > cur);
+                if (move) {
+                    buckets_[hole] = buckets_[cur];
+                    hole = cur;
+                }
+                cur = (cur + 1) & mask;
+            }
+            buckets_[hole] = Bucket{};
+        }
+
+        uint32_t alloc_node() {
+            if (free_head_ != kInvalidNode) {
+                uint32_t id = free_head_;
+                free_head_ = nodes_[id].next;
+                return id;
+            }
+            uint32_t id = static_cast<uint32_t>(nodes_.size());
+            nodes_.push_back(Node{});
+            return id;
+        }
+
+        void free_node(uint32_t id) {
+            nodes_[id].next = free_head_;
+            free_head_ = id;
+        }
+
+        std::vector<Bucket> buckets_;
+        std::vector<Node> nodes_;
+        uint32_t free_head_ = kInvalidNode;
+        size_t bucket_used_ = 0;
+        uint64_t entry_count_ = 0;
+    };
+
+    struct DeadlistEntry {
+        uint32_t lba_au = 0;
+        uint32_t pba_au = 0;
+        uint16_t birth_gen = 0;
+        uint16_t death_gen = 0;
+    };
+    static_assert(sizeof(DeadlistEntry) == 12);
+
+    struct ObjectState {
+        uint32_t id = 0;
+        uint16_t cur_gen = 0;
+        AdaptiveMap live;
+        uint64_t compact_bytes() const {
+            return live.compact_bytes() + history.size() * sizeof(MetaRecord);
+        }
+        std::vector<uint16_t> alive_snaps; // strictly ascending
+        HistoryPool history;
+        std::unordered_map<uint16_t, std::vector<DeadlistEntry>>
+            deadlists; // keyed by snap_gen
+        std::vector<uint8_t>
+            meta_blob; // per-chunk META (state, ballots, owner, EC params)
+    };
+
+    struct PendingObjMeta {
+        uint32_t obj_id = 0;
+        std::vector<uint8_t> blob;
+    };
+
+    struct SubAuEntry {
+        std::vector<uint8_t> data;
+        std::vector<uint64_t>
+            dirty_words; // bit i = 4 KiB slice i within AU is dirty
+        uint32_t dirty_count = 0;
+        uint64_t generation = 0;
+
+        void init(uint32_t au_size, uint32_t slices_per_au) {
+            data.assign(au_size, 0);
+            dirty_words.assign((slices_per_au + 63) / 64, 0ULL);
+            dirty_count = 0;
+        }
+        bool test(uint32_t s) const {
+            return (dirty_words[s >> 6] & (1ULL << (s & 63))) != 0;
+        }
+        void set(uint32_t s) {
+            uint64_t bit = 1ULL << (s & 63);
+            if ((dirty_words[s >> 6] & bit) == 0) {
+                dirty_words[s >> 6] |= bit;
+                ++dirty_count;
+            }
+        }
+    };
+
+    struct PhysRun {
+        uint32_t pba = 0;
+        uint16_t len = 0;
+    };
+
+    // Zero-heap-alloc small vector for allocation runs on the write hot path
+    struct SmallRuns {
+        static constexpr size_t kInline = 8;
+        PhysRun inline_buf[kInline];
+        size_t count = 0;
+        std::vector<PhysRun> overflow;
+
+        void clear() {
+            count = 0;
+            overflow.clear();
+        }
+        void push_back(PhysRun r) {
+            if (count < kInline) {
+                inline_buf[count++] = r;
+            } else {
+                overflow.push_back(r);
+                ++count;
+            }
+        }
+        size_t size() const { return count; }
+        const PhysRun& operator[](size_t i) const {
+            return (i < kInline) ? inline_buf[i] : overflow[i - kInline];
+        }
+    };
+
+    struct QuarantinedRun {
+        uint32_t pba = 0;
+        uint16_t len = 0;
+        uint64_t free_after_lsn = UINT64_MAX;
+        uint8_t staging_idx = 0;
+    };
+
+    struct SegmentInfo {
+        uint32_t live_aus = 0; // includes quarantined AUs until drained; ==
+                               // seg_aus for META segs
+        uint8_t bucket = 0;
+        bool is_meta = false;
+        uint32_t prev = kInvalidSeg;
+        uint32_t next = kInvalidSeg;
+    };
+
+    struct MetaSegEntry {
+        uint32_t seg_id = 0;
+        uint64_t first_lsn = 0;
+    };
+
+    static constexpr uint32_t kInvalidSeg = 0xFFFFFFFFu;
+    static constexpr uint32_t kNumBuckets =
+        17; // 0 = FREE, 1..15 = partial, 16 = FULL/META
+    static constexpr uint32_t kReservedMetaFreeSegs =
+        2; // reserve 2 FREE segs so meta-log never starves
+
+    struct StagingBuffer {
+        static constexpr uint32_t kHashSize =
+            4096; // 4x kStagingSlots (load <= 25%)
+        static constexpr uint32_t kHashMask = kHashSize - 1;
+        static constexpr uint32_t kNoMeta = 0xFFFFFFFFu;
+
+        struct HashEntry {
+            uint32_t pba = kInvalidPba;
+            uint32_t slot = 0;
+            uint32_t meta_idx = kNoMeta;
+        };
+
+        AlignedBuffer buf;
+        uint32_t used = 0;
+        std::atomic<uint32_t> slot_cursor{
+            0
+        }; // lock-free slot reservation for parallel memcpy
+        std::atomic<uint32_t> writers_in_flight{
+            0
+        }; // flush waits for 0 before submitting I/O
+        std::vector<uint32_t> slot_to_pba;
+        std::vector<HashEntry> hash_tab;
+        std::vector<uint16_t> dirty_hash_slots;
+        std::vector<MetaRecord> meta;
+        std::vector<PendingObjMeta> obj_metas;
+        uint64_t min_seq = 0;
+
+        bool is_empty() const {
+            return meta.empty() && used == 0 && obj_metas.empty();
+        }
+
+        StagingBuffer() = default;
+        void init(uint32_t slots, uint32_t au_size) {
+            buf = AlignedBuffer(
+                static_cast<size_t>(slots) * au_size, kBlockAlign
+            );
+            slot_to_pba.assign(slots, kInvalidPba);
+            hash_tab.assign(kHashSize, HashEntry{});
+            dirty_hash_slots.reserve(slots);
+            meta.reserve(slots);
+            used = 0;
+            min_seq = 0;
+            slot_cursor.store(0, std::memory_order_relaxed);
+            writers_in_flight.store(0, std::memory_order_relaxed);
+        }
+        void clear() {
+            for (uint32_t i = 0; i < used; ++i) {
+                slot_to_pba[i] = kInvalidPba;
+            }
+            used = 0;
+            min_seq = 0;
+            slot_cursor.store(0, std::memory_order_relaxed);
+            for (uint16_t idx : dirty_hash_slots) {
+                hash_tab[idx].pba = kInvalidPba;
+            }
+            dirty_hash_slots.clear();
+            meta.clear();
+            obj_metas.clear();
+        }
+        static uint32_t hash_pba(uint32_t pba) {
+            uint32_t x = pba * 0x9E3779B1u;
+            return (x ^ (x >> 16)) & kHashMask;
+        }
+        void insert_pba(uint32_t pba, uint32_t slot, uint32_t meta_idx) {
+            uint32_t idx = hash_pba(pba);
+            while (hash_tab[idx].pba != kInvalidPba &&
+                   hash_tab[idx].pba != pba) {
+                idx = (idx + 1) & kHashMask;
+            }
+            if (hash_tab[idx].pba == kInvalidPba) {
+                dirty_hash_slots.push_back(static_cast<uint16_t>(idx));
+            }
+            hash_tab[idx] = {pba, slot, meta_idx};
+        }
+        const HashEntry* find_pba(uint32_t pba) const {
+            if (used == 0)
+                return nullptr;
+            uint32_t idx = hash_pba(pba);
+            while (hash_tab[idx].pba != kInvalidPba) {
+                if (hash_tab[idx].pba == pba)
+                    return &hash_tab[idx];
+                idx = (idx + 1) & kHashMask;
+            }
+            return nullptr;
+        }
+    };
+
+    // Internal unlocked helpers (caller holds mu_ unless noted)
+    uint64_t pba_to_disk_offset(uint32_t pba_au) const;
+    uint64_t seg_to_disk_offset(uint32_t seg_id) const;
+    uint8_t compute_seg_bucket(uint32_t seg) const;
+    void bucket_insert(uint32_t seg, uint8_t b);
+    void bucket_remove(uint32_t seg);
+    void update_seg_bucket(uint32_t seg);
+    void rebuild_segment_buckets();
+
+    void set_used_bits(uint32_t pba_au, uint16_t len_aus);
+    void clear_used_bits(uint32_t pba_au, uint16_t len_aus);
+    bool is_used_bit(uint32_t pba_au) const;
+
+    bool alloc_aus_locked(uint16_t want_aus, SmallRuns& out_runs);
+    uint32_t alloc_meta_seg_locked();
+    void mark_meta_segment(uint32_t seg);
+    void free_meta_seg_locked(uint32_t seg_id);
+    void quarantine_run(uint32_t pba_au, uint16_t len_aus, uint8_t staging_idx);
+    void assign_quarantine_lsn(uint8_t staging_idx, uint64_t batch_lsn);
+    void drain_quarantine(bool wait_for_readers = false);
+
+    void apply_live_overwrite(
+        ObjectState& obj, uint32_t lba_au, uint16_t len_aus, uint32_t pba_au,
+        uint16_t birth_gen, bool track_quarantine, uint8_t staging_idx
+    );
+    void apply_live_discard(
+        ObjectState& obj, uint32_t lba_au, uint16_t len_aus,
+        bool track_quarantine, uint8_t staging_idx
+    );
+
+    // Double-buffered flush & incremental meta-segment compaction (caller owns
+    // flush lane)
+    struct FilteredMetaSeg {
+        std::vector<MetaRecord> coalesced_recs;
+        std::vector<CompactDenseRegion> keep_dense;
+        std::vector<PendingObjMeta> keep_obj_metas;
+        bool skipped_dirty = false;
+        bool corrupt = false;
+    };
+    struct MetaLogCheckpoint {
+        size_t chain_size = 0;
+        uint32_t head_off = 0;
+        uint64_t next_lsn = 0;
+    };
+    inline void record_staged_seq_locked(StagingBuffer& stg) {
+        uint64_t seq = staged_seq_.load(std::memory_order_relaxed) + 1;
+        staged_seq_.store(seq, std::memory_order_release);
+        if (stg.min_seq == 0 || seq < stg.min_seq)
+            stg.min_seq = seq;
+    }
+    MetaLogCheckpoint save_meta_log_checkpoint() const;
+    void rollback_meta_log_checkpoint(const MetaLogCheckpoint& cp);
+    void collect_staging_data_reqs(
+        StagingBuffer& flushing, std::vector<IoRequest>& reqs
+    ) const;
+    Superblock make_superblock(const MetaSegEntry& tail);
+    struct StagingReservation {
+        uint64_t generation = 0;
+        uint32_t slot = kStagingSlots;
+        unsigned misses = 0;
+    };
+    void reserve_retry(
+        StagingReservation& retry, uint64_t generation, uint16_t count
+    );
+    enum class WriteAction { Error, NoSpace, Submit, Flush, Drain };
+    bool write(
+        uint32_t obj_id, uint32_t lba_au, const void* buf, uint16_t len_aus,
+        bool allow_sync_flush, WriteAction& action,
+        StagingReservation* reservation = nullptr
+    );
+    bool valid_byte_range(uint32_t obj_id, uint64_t offset, size_t len) const;
+    bool write_bytes_impl(
+        uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len,
+        bool allow_sync_flush, WriteAction& action,
+        size_t* completed_bytes = nullptr,
+        StagingReservation* reservation = nullptr
+    );
+    bool write_unaligned_bytes(
+        uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len,
+        WriteAction& action
+    );
+    rawstd::DetachedTask run_async_write_bytes(
+        AsyncIoQueue* q, uint32_t obj_id, uint64_t byte_off, const void* buf,
+        size_t len, size_t completed_bytes, WriteAction action,
+        std::function<void(WriteResult)> cb
+    );
+    rawstd::DetachedTask run_async_read_bytes(
+        AsyncIoQueue* q, uint32_t obj_id, uint64_t byte_off, void* buf,
+        size_t len, std::function<void(bool ok)> cb, uint64_t snap_gen
+    );
+    void
+    apply_sub_au_overlay(uint32_t obj_id, uint32_t lba_au, void* buf) const;
+    bool flush_sub_au_cache();
+    rawstd::Task<bool> flush_sub_au_cache_async(AsyncIoQueue* q);
+    bool submit_pending_io(
+        bool do_fsync, uint64_t want_seq = 0, bool reclaim_quarantine = false
+    );
+    rawstd::Task<bool> flush_wave(
+        AsyncIoQueue* q, bool do_fsync, uint64_t& done_seq,
+        bool allow_auto_compact
+    );
+    inline void wait_if_compact_quiesced() {
+        if (__builtin_expect(
+                !compact_quiesce_.load(std::memory_order_relaxed), 1
+            ))
+            return;
+        wait_compact_quiesce_slow();
+    }
+    void wait_compact_quiesce_slow();
+    bool enqueue_meta_batch(
+        uint32_t flags, const void* payload, uint32_t payload_bytes,
+        uint32_t record_count, std::vector<AlignedBuffer>& owned_bufs,
+        std::vector<IoRequest>& reqs, uint64_t& out_batch_lsn
+    );
+    FilteredMetaSeg
+    parse_and_filter_meta_seg(const uint8_t* seg_data, uint64_t start_lsn);
+    struct AsyncQuiesceGuard {
+        explicit AsyncQuiesceGuard(Store* s) : store(s) {}
+        Store* store;
+        ~AsyncQuiesceGuard();
+    };
+    rawstd::Task<bool> compact_oldest_meta_seg(
+        AsyncIoQueue* q, bool force_quiesce = false,
+        bool* out_skipped_dirty = nullptr
+    );
+    bool should_auto_compact() const;
+    bool should_force_compact_quiesce() const;
+    bool has_pending_quarantine() const;
+    bool write_superblock();
+    bool write_recovery_barrier();
+    bool lookup_staged_slot(uint32_t pba, uint8_t* dst) const;
+
+    // Recovery helpers
+    bool replay_meta_log(const Superblock& sb);
+    enum class DataVerifyStatus : uint8_t { Ok, Mismatch, IoError };
+    DataVerifyStatus
+    verify_batch_data_hashes(const std::vector<MetaRecord>& recs);
+    struct ReplayState;
+    bool apply_replay_record(const MetaRecord& rec, ReplayState& state);
+    void mark_recovered_range(uint32_t pba_au, uint16_t len_aus);
+    void rebuild_allocator_from_ram();
+
+    BlockDevice* dev_ = nullptr;
+    StoreFormatConfig cfg_;
+    uint64_t data_offset_ = 8192;
+    uint32_t seg_bytes_ = 0;
+    uint32_t total_segments_ = 0;
+    uint32_t total_data_aus_ = 0;
+
+    // Lock ordering: ALWAYS flush lane ownership BEFORE mu_!
+    mutable WriterPrefRwLock mu_;
+    mutable std::atomic<uint32_t> active_disk_readers_{0};
+    mutable std::atomic<uint32_t> active_async_readers_{0};
+
+    // Group-commit sequence counters for flush piggybacking
+    std::atomic<uint64_t> staged_seq_{0};
+    std::atomic<uint64_t> flushed_seq_{0};
+
+    // Superblock & dynamic linked META-segment chain (owned by the flush lane)
+    uint64_t sb_seqno_ = 0;
+    std::deque<MetaSegEntry>
+        meta_chain_;             // front = meta_tail_seg, back = meta_head_seg
+    uint32_t meta_head_off_ = 0; // byte offset inside meta_chain_.back()
+    uint64_t next_lsn_ = 1;
+    uint64_t durable_lsn_ = 0;
+    bool recovery_barrier_needed_ = true;
+    bool replay_io_error_ = false;
+    // Maximum durable_lsn carried by a metadata batch that is durable itself.
+    uint64_t reusable_lsn_ = 0;
+
+    // O(1) Bucketed Segment Allocator state (rebuilt from meta-log on mount)
+    std::vector<uint64_t> used_bitmap_;
+    std::vector<SegmentInfo> segments_;
+    std::array<uint32_t, kNumBuckets> bucket_head_{};
+    uint32_t nonempty_bucket_mask_ = 0;
+    uint32_t free_seg_count_ = 0;
+    uint32_t active_seg_ = 0;
+    uint32_t active_cursor_ = 0;
+    uint32_t threaded_seg_ = kInvalidSeg;
+    uint32_t threaded_word_cursor_ = 0;
+    uint32_t free_aus_ = 0;
+    std::deque<QuarantinedRun> quarantine_;
+    size_t quarantine_lsn_scan_begin_ = 0;
+    uint64_t quarantined_aus_ = 0;
+
+    // RAM metadata state
+    uint64_t compact_bytes_ = 0;
+    std::unordered_map<uint32_t, ObjectState> objects_;
+    std::unordered_map<uint64_t, std::vector<PendingTxExtent>> pending_txs_;
+
+    // Double-buffered RAM write staging (4 KiB-aligned for O_DIRECT / io_uring)
+    static constexpr uint32_t kStagingSlots =
+        1024; // 4 MiB per buffer at 4 KiB AU
+    StagingBuffer staging_[2];
+    uint8_t active_staging_ = 0;
+    std::atomic<uint64_t> staging_generation_{0};
+    uint32_t next_reserved_slots_ = 0; // protected by mu_
+
+    int8_t retry_flushing_idx_ =
+        -1; // >=0 when a failed flush batch is retained for retry
+
+    // Striped per-LBA RMW locks for concurrent multi-attach EC swap_write /
+    // xor_apply and serializing sub-AU cache flushes with overlapping full-AU
+    // writes.
+    static constexpr size_t kNumRmwLocks = 2048;
+    std::array<RmwMutex, kNumRmwLocks> rmw_locks_;
+    static size_t rmw_stripe(uint32_t obj_id, uint32_t lba_au) {
+        return (static_cast<size_t>(obj_id) * 31 + lba_au) & (kNumRmwLocks - 1);
+    }
+    std::vector<std::unique_lock<RmwMutex>>
+    lock_rmw_range(uint32_t obj_id, uint32_t lba, uint16_t count);
+
+    // Deferred sub-AU write-back coalescing cache (for au_size > 4 KiB, e.g. 64
+    // KiB HDD)
+    static constexpr size_t kMaxSubAuCacheBytes = 64ULL << 20;
+    mutable std::mutex sub_au_mu_;
+    std::unordered_map<uint64_t, SubAuEntry>
+        sub_au_cache_; // key = (obj_id << 32) | lba_au
+    size_t sub_au_cache_bytes_ = 0;
+    uint64_t next_sub_au_generation_ = 0;
+    std::atomic<size_t> sub_au_active_{0};
+
+    // Unified flush-lane coordinator (serializes sync flush(),
+    // compact_meta_log(), and non-blocking flush_async() without holding a
+    // mutex across async I/O)
+    struct AsyncFlushWaiter {
+        uint64_t want_seq = 0;
+        AsyncIoQueue* q = nullptr;
+        bool do_fsync = true;
+        bool drain_sub_au = true;
+        std::function<void(bool)> cb;
+    };
+    std::mutex flush_lane_mu_;
+    std::condition_variable flush_lane_cv_;
+    bool flush_in_progress_ = false;
+    AsyncIoQueue* active_flush_q_ = nullptr;
+    std::thread::id active_flush_thread_{};
+    std::vector<AsyncFlushWaiter> async_flush_waiters_;
+
+    // Brief write-quiesce gate used ONLY when urgent compaction must drain
+    // active staging Isolated on its own cache line to prevent false sharing
+    // with flush_lane_mu_ on 4T/8T writes.
+    alignas(64) std::atomic<bool> compact_quiesce_{false};
+    alignas(64) std::mutex quiesce_mu_;
+    std::condition_variable quiesce_cv_;
+
+    struct LaneReleaseGuard {
+        Store* s;
+        bool& ok_ref;
+        uint64_t& seq_ref;
+        bool did_fsync;
+        ~LaneReleaseGuard() {
+            s->release_flush_lane(ok_ref, seq_ref, {}, did_fsync);
+        }
+    };
+
+    bool acquire_sync_flush_lane(bool piggyback, uint64_t want_seq);
+    void release_flush_lane(
+        bool last_ok, uint64_t done_seq,
+        std::function<void(bool)> leader_cb = {}, bool did_fsync = true
+    );
+    rawstd::DetachedTask run_async_flush_wave(
+        AsyncIoQueue* q, bool do_fsync, bool drain_sub_au,
+        std::function<void(bool)> cb
+    );
+    void submit_async(
+        AsyncIoQueue* q, bool do_fsync, bool drain_sub_au, uint64_t want_seq,
+        std::function<void(bool)> cb
+    );
+    void start_async_flush_wave(
+        AsyncIoQueue* q, bool do_fsync, bool drain_sub_au,
+        std::function<void(bool)> cb
+    );
+
+    AlignedBuffer meta_io_buf_;
+    bool meta_io_buf_in_reqs_ = false;
+
+    // Telemetry
+    StoreStats stats_;
+    mutable std::atomic<uint64_t> reads_total_{0};
+};
+
+} // namespace rawlog

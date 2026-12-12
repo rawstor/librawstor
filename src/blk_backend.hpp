@@ -186,7 +186,10 @@ protected:
     // meta_decode() reverses meta_encode(), throwing EILSEQ if value is
     // not a well-formed encoding of the current META_FORMAT_VERSION
     // (including an empty string: the caller must not mistake "no value
-    // was ever recorded" for a valid record).
+    // was ever recorded" for a valid record, and a record from a
+    // different format version, which this repo will never write again
+    // once it's bumped).
+public:
     static std::string meta_encode(
         RawstorObjectSyncStateValue state, const RawstorObjectConfig& config,
         const RawstorObjectBallot& promised,

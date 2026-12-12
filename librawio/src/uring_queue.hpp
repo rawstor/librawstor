@@ -8,6 +8,7 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace rawio {
 namespace uring {
@@ -19,7 +20,8 @@ private:
     io_uring _ring;
 
     /*
-     * Bumped once per _dispatch() call (one reap of the completion ring).
+     * Bumped only when _dispatch() collects a newly reaped completion batch.
+     * Nested dispatch of saved CQEs keeps the generation stable.
      * IORING_POLL_ADD_MULTI can post more than one completion for a
      * single registration within the very same reap batch -- eventfd_write()
      * wakes the poll waitqueue on every write, so N writes coalesced
@@ -33,6 +35,18 @@ private:
      * single callback invocation.
      */
     unsigned int _dispatch_generation;
+
+    struct PendingCompletion {
+        void* completion;
+        int result;
+        unsigned int flags;
+    };
+    std::vector<PendingCompletion> _pending_completions;
+    size_t _pending_completion_pos = 0;
+
+    bool _has_pending_completions() const noexcept {
+        return _pending_completion_pos < _pending_completions.size();
+    }
 
     io_uring_sqe* _get_sqe();
 

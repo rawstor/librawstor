@@ -215,7 +215,8 @@ make_meta_cache(const char* location, unsigned int ttl_ms) {
         return nullptr;
     }
     const std::string& scheme = uris.front().scheme();
-    if (scheme != "file" && scheme != "lvm" && scheme != "zfs") {
+    if (scheme != "file" && scheme != "lvm" && scheme != "zfs" &&
+        scheme != "raw") {
         return nullptr;
     }
     return std::make_shared<rawstor::MetaCache>(

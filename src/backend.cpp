@@ -5,6 +5,9 @@
 #include "lvm_backend.hpp"
 #include "mds_backend.hpp"
 #include "ost_backend.hpp"
+#if defined(RAWSTOR_WITH_LIBXXHASH) && defined(RAWIO_WITH_LIBURING)
+#include "raw_backend.hpp"
+#endif
 #include "zfs_backend.hpp"
 
 #include <rawstd/logging.h>
@@ -60,6 +63,11 @@ Backend::create(rawio::Queue& queue, const rawstd::URI& location) {
     } else if (location.scheme() == "mds") {
         backend =
             std::make_shared<rawstor::mds::Backend>(Private(), queue, location);
+#if defined(RAWSTOR_WITH_LIBXXHASH) && defined(RAWIO_WITH_LIBURING)
+    } else if (location.scheme() == "raw") {
+        backend =
+            std::make_shared<rawstor::raw::Backend>(Private(), queue, location);
+#endif
     } else {
         rawstd_error("Unexpected URI scheme: %s\n", location.str().c_str());
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
