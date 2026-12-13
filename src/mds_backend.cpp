@@ -392,6 +392,18 @@ build_target_uris(const WireLayout& layout, const RawstdUUID& version_id) {
     return uris;
 }
 
+// Removes the one copy `uri` names, or finds it gone already. Each on its own:
+// that one copy is gone says nothing about another.
+rawstd::Task<void> remove_copy(rawio::Queue& queue, const rawstd::URI& uri) {
+    try {
+        co_await rawstor::Target(std::vector<rawstd::URI>{uri}).remove(queue);
+    } catch (const std::system_error& e) {
+        if (e.code().value() != ENOENT) {
+            throw;
+        }
+    }
+}
+
 } // namespace
 
 namespace rawstor {
@@ -922,13 +934,11 @@ rawstd::Task<void> Backend::remove(
     // Target::remove() (target.hpp's own doc comment) already fans out
     // across every URI of every chunk group in build_target_uris()'s
     // own flat string.
-    try {
-        co_await Target(build_target_uris(layout, RawstdUUID{})).remove(_queue);
-    } catch (const std::system_error& e) {
-        if (e.code().value() != ENOENT) {
-            throw;
-        }
-    }
+    const std::vector<rawstd::URI> copies =
+        build_target_uris(layout, RawstdUUID{});
+    co_await rawstd::gather(copies.size(), [&](size_t i) {
+        return remove_copy(_queue, copies[i]);
+    });
 }
 
 rawstd::Task<void> Backend::resize(

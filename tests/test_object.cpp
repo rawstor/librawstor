@@ -43,6 +43,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <cerrno>
 
@@ -1232,6 +1233,76 @@ TEST(ObjectAccountTest, a_transfer_moves_the_object_and_its_chunks) {
 }
 
 // Grow-only: the MDS itself rejects a smaller new_size.
+// Removing an object answers for every copy: one that is gone already does not
+// hide that another could not be removed.
+TEST(ObjectRemoveTest, a_missing_copy_does_not_hide_a_later_failure) {
+    rawstor::tests::TmpDir dir;
+    rawstor::mdsserver::TopologyOST local{};
+    ASSERT_EQ(
+        rawstd_uuid_from_string(
+            &local.id, "018f4e2a-0000-7000-8000-000000000009"
+        ),
+        0
+    );
+    local.location = dir.uri();
+    local.weight = 100;
+    local.path[0] = "dc1";
+    local.path[1] = "row1";
+    local.path[2] = "rack1";
+    local.path[3] = "host2";
+    rawstor::tests::ObjectEnv env(8994, 8995, {local});
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(4);
+
+    RawstorObjectSpec spec{};
+    spec.size = 2 * (512ull << 10);
+    spec.chunk_size = 512ull << 10;
+    spec.width = 1;
+    spec.failure_domain = RAWSTOR_OBJ_DOMAIN_OST;
+    // An object whose first chunk is on the OST and its second in `dir`.
+    std::string target;
+    std::string first;
+    for (int i = 0; i < 64 && first.empty(); ++i) {
+        RawstdUUID id;
+        ASSERT_EQ(rawstd_uuid7_init(&id), 0);
+        RawstdUUIDString uuid;
+        rawstd_uuid_to_string(&id, &uuid);
+        target = object_target(env, uuid);
+        ASSERT_EQ(target_create(*queue, target, spec), 0);
+        auto slot =
+            run(*queue,
+                rawstor::Slot::create(*queue, rawstd::URI(env.location())));
+        const std::vector<rawstd::URI> copies =
+            run(*queue, slot->resolve_targets(id));
+        run(*queue, slot->close());
+        ASSERT_EQ(copies.size(), 2u);
+        if (copies[0].scheme() == "ost" && copies[1].scheme() == "file") {
+            first = copies[0].str();
+        } else {
+            ASSERT_EQ(target_remove(*queue, target), 0);
+        }
+    }
+    ASSERT_FALSE(first.empty());
+    ASSERT_EQ(target_remove(*queue, first), 0);
+
+    // No file of the second copy can be unlinked: a directory is in its place.
+    std::vector<std::filesystem::path> files;
+    for (const auto& entry :
+         std::filesystem::recursive_directory_iterator(dir.path())) {
+        if (entry.is_regular_file()) {
+            files.push_back(entry.path());
+        }
+    }
+    ASSERT_FALSE(files.empty());
+    for (const std::filesystem::path& file : files) {
+        std::filesystem::remove(file);
+        std::filesystem::create_directory(file);
+    }
+
+    const ssize_t removed = target_remove(*queue, target);
+    EXPECT_LT(removed, 0);
+    EXPECT_NE(removed, -ENOENT);
+}
+
 TEST(ObjectResizeTest, shrink_is_einval) {
     rawstor::tests::ObjectEnv env(8780, 8781);
     std::string target =
