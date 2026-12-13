@@ -1,9 +1,17 @@
 // The operations on an object and the plans of its chunks on the wire of
 // rawstor-mds (include/rawstor/protocol.h), against a real server.
 
+#include "object.hpp"
 #include "object_env.hpp"
+#include "rawio_sync.hpp"
+#include "target.hpp"
+
+#include <rawio/queue.hpp>
 
 #include <rawstor/protocol.h>
+#include <rawstor/target.h>
+
+#include <rawstd/uri.hpp>
 
 #include <rawstd/gpp.hpp>
 #include <rawstd/uuid.h>
@@ -16,6 +24,9 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <memory>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include <cerrno>
@@ -118,6 +129,45 @@ op(const uint8_t (&id)[16], const RawstdUUID& argument = {}, uint64_t val = 0) {
     return ret;
 }
 
+template <typename T>
+T run(rawio::Queue& queue, rawstd::Task<T> task) {
+    while (!task.done()) {
+        queue.wait();
+    }
+    return task.get();
+}
+
+void write(
+    rawio::Queue& queue, const std::string& target, const std::string& data
+) {
+    rawstor::Target t(rawstd::URI::uriv(target.c_str()));
+    auto object = run(queue, t.open(queue, 0));
+    EXPECT_EQ(
+        run(queue, object->pwrite(data.data(), data.size(), 0, true)),
+        data.size()
+    );
+    run(queue, object->close());
+}
+
+std::string read(rawio::Queue& queue, const std::string& target) {
+    rawstor::Target t(rawstd::URI::uriv(target.c_str()));
+    auto object = run(queue, t.open(queue, RAWSTOR_READONLY));
+    std::string ret(6, '\0');
+    EXPECT_EQ(run(queue, object->pread(ret.data(), ret.size(), 0)), ret.size());
+    run(queue, object->close());
+    return ret;
+}
+
+// `target` names the version to make.
+ssize_t create_version(rawio::Queue& queue, const std::string& target) {
+    char buf[4096];
+    return rawstor::tests::sync_run(&queue, [&](auto cb, void* data) {
+        return rawstor_target_create_version(
+            &queue, target.c_str(), nullptr, buf, sizeof(buf), cb, data
+        );
+    });
+}
+
 // A one-chunk object with one copy, on the OST `from`, and a second OST `to`
 // its copy can move to.
 class PlanWireTest : public ::testing::Test {
@@ -161,6 +211,16 @@ protected:
         EXPECT_GE(_mds.request(RAWSTOR_CMD_OBJ_CREATE, create).res, 0);
 
         // The OST the placement chose is the one to move from.
+        _from = layout_ost();
+        if (rawstd_uuid_cmp(&_from, &_to) == 0) {
+            rawstd_uuid_from_string(
+                &_to, "018f4e2a-0000-7000-8000-000000000001"
+            );
+        }
+    }
+
+    // The OST of the only copy of the object `_id`.
+    RawstdUUID layout_ost() {
         RawstorFrameBasicPayload resolve{};
         memcpy(resolve.object_id, _id, sizeof(resolve.object_id));
         const Response layout =
@@ -168,16 +228,13 @@ protected:
         const size_t slot = sizeof(RawstorFrameObjDescriptorPayload) +
                             sizeof(RawstorFrameObjChunkEntry);
         EXPECT_GE(layout.data.size(), slot + sizeof(RawstorFrameObjChunkSlot));
+        RawstdUUID ret{};
         if (layout.data.size() >= slot + sizeof(RawstorFrameObjChunkSlot)) {
             RawstorFrameObjChunkSlot record;
             memcpy(&record, layout.data.data() + slot, sizeof(record));
-            memcpy(_from.bytes, record.ost_id, sizeof(_from.bytes));
+            memcpy(ret.bytes, record.ost_id, sizeof(ret.bytes));
         }
-        if (rawstd_uuid_cmp(&_from, &_to) == 0) {
-            rawstd_uuid_from_string(
-                &_to, "018f4e2a-0000-7000-8000-000000000001"
-            );
-        }
+        return ret;
     }
 
     RawstorFrameObjOperationPayload migration() {
@@ -227,6 +284,59 @@ protected:
         return ret;
     }
 };
+
+// A version the MDS refuses leaves no copy behind: the same version made again
+// holds what the object holds then.
+TEST_F(PlanWireTest, a_refused_version_is_copied_anew) {
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(4);
+    RawstorObjectSpec spec{};
+    spec.size = chunk_size;
+    spec.chunk_size = chunk_size;
+    spec.width = 1;
+    spec.failure_domain = RAWSTOR_OBJ_DOMAIN_OST;
+
+    // An object with its copy on the OST that is there.
+    std::string target;
+    RawstdUUID id{};
+    ssize_t res = -ECONNREFUSED;
+    for (int i = 0; i < 64 && res < 0; ++i) {
+        id = make_id();
+        RawstdUUIDString uuid;
+        rawstd_uuid_to_string(&id, &uuid);
+        target = _env.location() + "/" + uuid;
+        res = rawstor::tests::sync_run(queue.get(), [&](auto cb, void* data) {
+            return rawstor_target_create(
+                queue.get(), target.c_str(), &spec, cb, data
+            );
+        });
+    }
+    ASSERT_EQ(res, 0);
+    copy(id, _id);
+    _from = layout_ost();
+    _to = second_ost().id;
+
+    const RawstorFrameObjOperationPayload ask = migration();
+    ASSERT_GT(start(ask).res, 0);
+    const auto plan = create_plan(ask.operation_id, make_id())
+                          .as<RawstorFrameObjPlanPayload>();
+
+    RawstdUUIDString version;
+    const RawstdUUID version_id = make_id();
+    rawstd_uuid_to_string(&version_id, &version);
+    const std::string version_target = target + "/" + version;
+
+    write(*queue, target, "before");
+    EXPECT_EQ(create_version(*queue, version_target), -EBUSY);
+
+    write(*queue, target, "after!");
+    ASSERT_GE(
+        plan_step(RAWSTOR_CMD_OBJ_PLAN_ABORT, plan.plan_id, plan.generation)
+            .res,
+        0
+    );
+    ASSERT_GT(create_version(*queue, version_target), 0);
+    EXPECT_EQ(read(*queue, version_target), "after!");
+}
 
 TEST_F(PlanWireTest, a_migration_runs_to_the_end) {
     const RawstorFrameObjOperationPayload ask = migration();

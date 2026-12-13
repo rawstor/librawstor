@@ -1171,11 +1171,11 @@ rawstd::Task<void> Backend::create_version(
         }
     }
 
+    std::vector<mds::WireVersionMember> members;
+    std::vector<Target> made;
     if (!error) {
         try {
-            co_await _create_version_frozen(
-                idempotency_key, id, version_id, layout
-            );
+            co_await _copy_version(version_id, layout, members, made);
         } catch (...) {
             error = std::current_exception();
         }
@@ -1193,41 +1193,62 @@ rawstd::Task<void> Backend::create_version(
             }
         }
     }
+    /*
+     * A THAW that did not succeed -- the lease ran out (ESTALE), or the
+     * member could not be asked at all -- leaves it unknown whether writes
+     * were let through before every copy existed: not a consistent point.
+     */
+    if (!error) {
+        error = thaw_error;
+    }
 
-    if (error) {
-        std::rethrow_exception(error);
-    }
-    if (thaw_error) {
-        /*
-         * A THAW that did not succeed -- the lease ran out (ESTALE), or the
-         * member could not be asked at all -- leaves it unknown whether
-         * writes were let through before every copy existed: not a
-         * verified consistent point. Unregister it and report the failure.
-         */
+    // Registered only now that every member kept the barrier to the end. The
+    // MDS refuses it if a chunk's members changed since they were resolved.
+    if (!error) {
         try {
-            RawstdUUID key;
-            if (rawstd_uuid7_init(&key) == 0) {
-                co_await _remove_version(key, id, version_id);
+            co_await _obj_commit_version(
+                idempotency_key, id, version_id, members
+            );
+        } catch (const std::system_error& e) {
+            const int code = e.code().value();
+            if (code != EBUSY && code != ESTALE && code != EINVAL &&
+                code != ENOENT) {
+                // The version may have been registered.
+                throw;
             }
-        } catch (const std::exception& e) {
-            rawstd_error("Version rollback: %s\n", e.what());
+            error = std::current_exception();
         }
-        std::rethrow_exception(thaw_error);
     }
+
+    if (!error) {
+        co_return;
+    }
+
+    /*
+     * The version is not registered, so the copies this call made go: a retry
+     * would take them for copies of its own. Best effort; what stays is left
+     * for the reconstruct scan.
+     */
+    for (const Target& t : made) {
+        try {
+            co_await t.remove(_queue);
+        } catch (const std::exception& e) {
+            rawstd_error("Version cleanup: %s\n", e.what());
+        }
+    }
+    std::rethrow_exception(error);
 }
 
-rawstd::Task<void> Backend::_create_version_frozen(
-    const RawstdUUID& idempotency_key, const RawstdUUID& id,
-    const RawstdUUID& version_id, const WireLayout& layout
+rawstd::Task<void> Backend::_copy_version(
+    const RawstdUUID& version_id, const WireLayout& layout,
+    std::vector<mds::WireVersionMember>& members, std::vector<Target>& made
 ) {
-
     /*
      * Chunks are CoW'd in descending index order (docs/mds.md): a crash
      * midway always leaves a hole at the low indices, so the reconstruct
      * scan can never mistake a partial leftover for a complete
      * (legitimately shorter, pre-resize) version.
      */
-    std::vector<mds::WireVersionMember> members;
     for (uint64_t i = layout.chunks.size(); i-- > 0;) {
         bool any = false;
         std::exception_ptr last_error;
@@ -1246,6 +1267,7 @@ rawstd::Task<void> Backend::_create_version_frozen(
                 // object, this class's own doc comment).
                 try {
                     co_await t.create_version(_queue, /*frozen=*/true);
+                    made.push_back(std::move(t));
                 } catch (const std::system_error& e) {
                     // Taken by an earlier attempt of this same call:
                     // version_id is unique to it.
@@ -1288,8 +1310,6 @@ rawstd::Task<void> Backend::_create_version_frozen(
             RAWSTD_THROW_SYSTEM_ERROR(EIO);
         }
     }
-
-    co_await _obj_commit_version(idempotency_key, id, version_id, members);
 }
 
 // Fan-out destroy of a previously committed version -- the `version_id`
