@@ -1242,6 +1242,13 @@ TEST_F(ObjectStoreTest, a_given_up_version_is_not_committed) {
         }),
         ECANCELED
     );
+    // The id is no version.
+    EXPECT_TRUE(store.list_versions(id).empty());
+    EXPECT_EQ(errno_of([&] { store.open(id, given_up); }), ENOENT);
+    EXPECT_EQ(
+        errno_of([&] { store.remove_version(RawstdUUID{}, id, given_up); }),
+        ENOENT
+    );
 
     const RawstdUUID registered = make_id();
     store.commit_version(RawstdUUID{}, id, registered, members);

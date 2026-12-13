@@ -69,7 +69,12 @@ constexpr const char* SCHEMA =
     "  failure_domain INTEGER NOT NULL,"
     "  stripe_width INTEGER NOT NULL,"
     "  placement_seed INTEGER NOT NULL,"
-    "  revision INTEGER NOT NULL"
+    "  revision INTEGER NOT NULL,"
+    /*
+     * A version id given up: the row only keeps the id from being committed,
+     * and is no version.
+     */
+    "  deleted INTEGER NOT NULL DEFAULT 0"
     ");"
     /*
      * The immutable membership records of the live chunks (docs/migration.md,
@@ -171,12 +176,6 @@ constexpr const char* SCHEMA =
     "  added INTEGER NOT NULL,"
     "  released INTEGER NOT NULL DEFAULT 0,"
     "  PRIMARY KEY (plan_id, ost_id)"
-    ") WITHOUT ROWID;"
-    /* Version ids no commit is accepted for any more. */
-    "CREATE TABLE IF NOT EXISTS given_up_versions ("
-    " object_id BLOB NOT NULL REFERENCES objects(id) ON DELETE CASCADE,"
-    " version_id BLOB NOT NULL,"
-    " PRIMARY KEY (object_id, version_id)"
     ") WITHOUT ROWID;"
     "CREATE TABLE IF NOT EXISTS removed_owners ("
     " idempotency_key BLOB PRIMARY KEY REFERENCES "
@@ -613,7 +612,7 @@ ObjectStore::_descriptor(const RawstdUUID& id, const RawstdUUID& version_id) {
     auto select = _db->prepare(
         "SELECT logical_size, chunk_size, width, failure_domain,"
         " stripe_width, placement_seed, revision"
-        " FROM objects WHERE id = ?"
+        " FROM objects WHERE id = ? AND NOT deleted"
         " AND CASE WHEN ? THEN origin_id IS NULL ELSE origin_id = ? END;"
     );
     select->bind_blob(1, row_id.bytes, sizeof(row_id.bytes))
@@ -3191,8 +3190,9 @@ ObjectStore::remove(const RawstdUUID& idempotency_key, const RawstdUUID& id) {
 
     {
         /* An object with versions must not silently disappear. */
-        auto busy =
-            _db->prepare("SELECT 1 FROM objects WHERE origin_id = ? LIMIT 1;");
+        auto busy = _db->prepare(
+            "SELECT 1 FROM objects WHERE origin_id = ? AND NOT deleted LIMIT 1;"
+        );
         busy->bind_blob(1, id.bytes, sizeof(id.bytes));
         if (busy->step()) {
             rawstd_error("Object has versions; remove them first\n");
@@ -3204,8 +3204,11 @@ ObjectStore::remove(const RawstdUUID& idempotency_key, const RawstdUUID& id) {
     ObjectLayout ret = _open_layout(id, {});
     RawstdUUID owner = existing_owner(*_db, id);
 
-    {
-        auto del = _db->prepare("DELETE FROM objects WHERE id = ?;");
+    // The given up version ids go first: a row referencing the object keeps it.
+    for (const char* sql :
+         {"DELETE FROM objects WHERE origin_id = ?;",
+          "DELETE FROM objects WHERE id = ?;"}) {
+        auto del = _db->prepare(sql);
         del->bind_blob(1, id.bytes, sizeof(id.bytes)).step();
     }
 
@@ -3233,8 +3236,10 @@ std::vector<RawstdUUID> ObjectStore::list_versions(const RawstdUUID& id) {
     Transaction tx(*_db, db::TransactionMode::read);
     _descriptor(id);
 
-    auto select =
-        _db->prepare("SELECT id FROM objects WHERE origin_id = ? ORDER BY id;");
+    auto select = _db->prepare(
+        "SELECT id FROM objects WHERE origin_id = ? AND NOT deleted"
+        " ORDER BY id;"
+    );
     select->bind_blob(1, id.bytes, sizeof(id.bytes));
     std::vector<RawstdUUID> ret;
     while (select->step()) {
@@ -3255,17 +3260,21 @@ void ObjectStore::give_up_version(
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
     _descriptor(id);
-    auto registered = _db->prepare("SELECT 1 FROM objects WHERE id = ?;");
+    auto registered =
+        _db->prepare("SELECT 1 FROM objects WHERE id = ? AND NOT deleted;");
     registered->bind_blob(1, version_id.bytes, sizeof(version_id.bytes));
     if (registered->step()) {
         RAWSTD_THROW_SYSTEM_ERROR(EEXIST);
     }
     auto insert = _db->prepare(
-        "INSERT OR IGNORE INTO given_up_versions (object_id, version_id)"
-        " VALUES (?, ?);"
+        "INSERT OR IGNORE INTO objects"
+        " (id, origin_id, account_id, logical_size, chunk_size, width,"
+        " failure_domain, stripe_width, placement_seed, revision, deleted)"
+        " SELECT ?, id, account_id, 0, chunk_size, width, failure_domain,"
+        " stripe_width, placement_seed, 0, 1 FROM objects WHERE id = ?;"
     );
-    insert->bind_blob(1, id.bytes, sizeof(id.bytes))
-        .bind_blob(2, version_id.bytes, sizeof(version_id.bytes))
+    insert->bind_blob(1, version_id.bytes, sizeof(version_id.bytes))
+        .bind_blob(2, id.bytes, sizeof(id.bytes))
         .step();
     tx.commit();
 }
@@ -3283,12 +3292,9 @@ uint64_t ObjectStore::commit_version(
     }
 
     {
-        auto given_up = _db->prepare(
-            "SELECT 1 FROM given_up_versions"
-            " WHERE object_id = ? AND version_id = ?;"
-        );
-        given_up->bind_blob(1, id.bytes, sizeof(id.bytes))
-            .bind_blob(2, version_id.bytes, sizeof(version_id.bytes));
+        auto given_up =
+            _db->prepare("SELECT 1 FROM objects WHERE id = ? AND deleted;");
+        given_up->bind_blob(1, version_id.bytes, sizeof(version_id.bytes));
         if (given_up->step()) {
             RAWSTD_THROW_SYSTEM_ERROR(ECANCELED);
         }
