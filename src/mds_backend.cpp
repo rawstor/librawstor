@@ -1290,7 +1290,12 @@ Backend::_give_up_version(const RawstdUUID& id, const RawstdUUID& version_id) {
         } catch (...) {
             error = std::current_exception();
         }
-        co_await backend->close();
+        // The answer stands whatever becomes of the connection.
+        try {
+            co_await backend->close();
+        } catch (const std::system_error& e) {
+            rawstd_error("Version give up: %s\n", e.what());
+        }
         if (error) {
             std::rethrow_exception(error);
         }
