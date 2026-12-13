@@ -3465,10 +3465,12 @@ TEST_F(ReconfigurationTest, a_retry_does_not_answer_with_what_came_after) {
     );
     store.reconfigure_settle(make_id(), plan.plan_id, 3);
 
-    Reconfiguration replay =
-        store.reconfigure_begin(begin_key, id, 0, op_of(store, id), first);
-    EXPECT_TRUE(same(replay.plan_id, plan.plan_id));
-    EXPECT_EQ(replay.state, ReconfigurationState::settled);
+    EXPECT_EQ(
+        errno_of([&] {
+            store.reconfigure_begin(begin_key, id, 0, op_of(store, id), first);
+        }),
+        ESTALE
+    );
 }
 
 // A copy taken on a member that a plan has taken out since is not registered.
@@ -3588,6 +3590,53 @@ TEST_F(ReconfigurationTest, a_claim_of_an_earlier_generation_is_not_repeated) {
         errno_of([&] { store.reconfigure_claim(key, plan.plan_id, first); }),
         ESTALE
     );
+}
+
+// A begin answered under one generation does not hand out a later one, neither
+// to the one that made the plan nor to the one that found it.
+TEST_F(ReconfigurationTest, a_begin_of_an_earlier_generation_is_not_repeated) {
+    Opts opts;
+    opts.plan_lease = 0;
+    ObjectStore& store = make_hosts_store(4, opts);
+    RawstdUUID id = make_object(store, 1);
+    const Operation grow = store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationType::mirrors, 2)
+    );
+    const RawstdUUID first = make_id();
+    const RawstdUUID second = make_id();
+    const RawstdUUID made = make_id();
+    const RawstdUUID found = make_id();
+    const Reconfiguration plan =
+        store.reconfigure_begin(made, id, 0, grow.id, first);
+    store.reconfigure_begin(found, id, 0, grow.id, second);
+    EXPECT_EQ(
+        store.reconfigure_begin(made, id, 0, grow.id, first).generation, 1u
+    );
+
+    store.reconfigure_claim(make_id(), plan.plan_id, second);
+    store.reconfigure_claim(make_id(), plan.plan_id, first);
+    EXPECT_EQ(
+        errno_of([&] { store.reconfigure_begin(made, id, 0, grow.id, first); }),
+        ESTALE
+    );
+    EXPECT_EQ(
+        errno_of([&] {
+            store.reconfigure_begin(found, id, 0, grow.id, second);
+        }),
+        ESTALE
+    );
+
+    // Under its own generation the reply is repeated after the plan ended.
+    const RawstdUUID again = make_id();
+    EXPECT_EQ(
+        store.reconfigure_begin(again, id, 0, grow.id, first).generation, 3u
+    );
+    store.reconfigure_finalize(make_id(), plan.plan_id, 3);
+    store.reconfigure_settle(make_id(), plan.plan_id, 3);
+    const Reconfiguration ended =
+        store.reconfigure_begin(again, id, 0, grow.id, first);
+    EXPECT_TRUE(same(ended.plan_id, plan.plan_id));
+    EXPECT_EQ(ended.state, ReconfigurationState::settled);
 }
 
 // Reconstruct knows nothing of a plan of the database it replaces.

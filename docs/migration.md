@@ -863,7 +863,7 @@ reconstructed one are the same to this rule
 | Step | Lost reply, same call | Repeated by a later run or an old owner |
 |---|---|---|
 | `OBJ_OPERATION_START` | replay | The operation id is generated once per command; a later run with a new id gets the running operation if it asks for the same, `-EBUSY` otherwise |
-| `OBJ_RECONFIGURE_BEGIN` | replay; the reply carries the plan, its placement, `plan_id` and generation, which the caller needs to go on | The chunk has a plan: the caller gets it to claim, never a second placement |
+| `OBJ_RECONFIGURE_BEGIN` | replay; the reply carries the plan, its placement, `plan_id` and generation, which the caller needs to go on. `-ESTALE` once the plan has another generation | The chunk has a plan: the caller gets it to claim, never a second placement |
 | `OBJ_RECONFIGURE_CLAIM` | replay | The current owner claiming again gets its own generation back; another owner while the lease holds gets `-EBUSY` |
 | `OBJ_RECONFIGURE_RENEW` | sets the lease again | `-ESTALE` for an older generation |
 | `ALLOCATE` of an added member | `EEXIST`, and the new record names this plan: done (as for *resize*) | `EEXIST` with a record of **another plan** (the physical name `<id>/<offset>` is the same on a location a plan used before): the caller stops on that chunk without touching the copy, and the MDS decides what it is. A plan it finished or aborted left it: it is released with that plan's id (below) and allocated again, so a leftover is never adopted as a blank copy. A plan it is running, or one it does not know, is not released by this one: this plan is over, or the copy is kept and reported as described below under *A copy of an unknown plan* (`file://`: by the operator) |

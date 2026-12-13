@@ -1493,18 +1493,23 @@ Reconfiguration ObjectStore::reconfigure_begin(
             *_db, idempotency_key, MutationType::reconfigure_begin, object
         )) {
         // The plan this key was answered with, whatever became of it, unless
-        // the object has another operation by now.
+        // the object has another operation or the plan another generation by
+        // now: the reply carries the generation its caller may act under.
         const std::optional<Operation> current = load_operation(*_db, object);
         if (current && rawstd_uuid_cmp(&current->id, &operation_id) != 0) {
             RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
         }
+        ResultReader result(*recorded);
         const std::optional<Reconfiguration> plan =
-            load_plan(*_db, ResultReader(*recorded).get<RawstdUUID>());
+            load_plan(*_db, result.get<RawstdUUID>());
         if (!plan) {
             RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
         }
         if (plan->offset != offset) {
             RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+        }
+        if (plan->generation != result.get<uint64_t>()) {
+            RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
         }
         return *plan;
     }
@@ -1528,7 +1533,10 @@ Reconfiguration ObjectStore::reconfigure_begin(
             load_chunk_plan(*_db, object, offset)) {
         record_mutation(
             *_db, idempotency_key, MutationType::reconfigure_begin, object,
-            ResultWriter().put(current->plan_id).data()
+            ResultWriter()
+                .put(current->plan_id)
+                .put(static_cast<uint64_t>(current->generation))
+                .data()
         );
         tx.commit();
         return *current;
@@ -1839,7 +1847,10 @@ Reconfiguration ObjectStore::reconfigure_begin(
 
     record_mutation(
         *_db, idempotency_key, MutationType::reconfigure_begin, object,
-        ResultWriter().put(plan.plan_id).data()
+        ResultWriter()
+            .put(plan.plan_id)
+            .put(static_cast<uint64_t>(plan.generation))
+            .data()
     );
     tx.commit();
     return plan;

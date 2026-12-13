@@ -543,7 +543,8 @@ public:
      * stay. Persists the plan with the add, joint, settled and abort
      * membership records before it replies. A chunk that has a plan in
      * flight answers with it, placing nothing again, and a repeat of
-     * `idempotency_key` with the plan it was answered with. ENOENT for an
+     * `idempotency_key` with the plan it was answered with, ESTALE once that
+     * plan has another generation. ENOENT for an
      * unknown object, chunk or operation, ECANCELED unless the operation is
      * running, ESTALE when the object has another one, ENODATA when the chunk
      * has nothing to change, EBUSY when a member that would leave holds a
