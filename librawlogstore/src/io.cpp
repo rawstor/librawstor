@@ -13,6 +13,7 @@ namespace rawlog {
 bool Store::Impl::discard(uint32_t obj_id, uint32_t lba_au, uint16_t len_aus) {
     if (len_aus == 0)
         return false;
+    wait_if_compact_quiesced();
     WriteGuard lk(mu_);
     if (faulted())
         return false;
@@ -54,6 +55,7 @@ bool Store::Impl::write(
     };
 
     for (;;) {
+        wait_if_compact_quiesced();
         const auto generation =
             staging_generation_.load(std::memory_order_acquire);
         const uint8_t sidx = generation & 1;
@@ -253,13 +255,14 @@ bool Store::Impl::lookup_staged_slot(uint32_t pba, uint8_t* dst) const {
 }
 
 bool Store::Impl::read(
-    uint32_t obj_id, uint32_t lba_au, void* buf, uint16_t len_aus
+    uint32_t obj_id, uint32_t lba_au, void* buf, uint16_t len_aus,
+    uint64_t snap_gen
 ) {
     SyncAsyncQueueAdapter q(dev_);
     bool ok = false;
     read_async_impl(
         &q, obj_id, lba_au, buf, len_aus,
-        [&](IoResult r) { ok = static_cast<bool>(r); },
+        [&](IoResult r) { ok = static_cast<bool>(r); }, snap_gen,
         /*track_async_reader=*/false
     );
     return ok;
@@ -267,14 +270,15 @@ bool Store::Impl::read(
 
 void Store::Impl::read_async(
     AsyncIoQueue* q, uint32_t obj_id, uint32_t lba_au, void* buf,
-    uint16_t len_aus, std::function<void(IoResult)> cb
+    uint16_t len_aus, std::function<void(IoResult)> cb, uint64_t snap_gen
 ) {
-    read_async_impl(q, obj_id, lba_au, buf, len_aus, std::move(cb));
+    read_async_impl(q, obj_id, lba_au, buf, len_aus, std::move(cb), snap_gen);
 }
 
 void Store::Impl::read_async_impl(
     AsyncIoQueue* q, uint32_t obj_id, uint32_t lba_au, void* buf,
-    uint16_t len_aus, std::function<void(IoResult)> cb, bool track_async_reader
+    uint16_t len_aus, std::function<void(IoResult)> cb, uint64_t snap_gen,
+    bool track_async_reader
 ) {
     if (faulted() || !q || len_aus == 0) {
         cb({EIO});
@@ -320,7 +324,7 @@ void Store::Impl::read_async_impl(
     {
         ReadGuard lk(mu_);
         auto it = objects_.find(obj_id);
-        if (it == objects_.end()) {
+        if (it == objects_.end() || !it->second.has_generation(snap_gen)) {
             error = ENOENT;
         } else if (!it->second.contains(lba_au, len_aus)) {
             error = EIO;
@@ -333,7 +337,7 @@ void Store::Impl::read_async_impl(
                        staging_[1].find_pba(pba) != nullptr;
             };
             auto resolve_pba = [&](uint32_t lba) {
-                return obj.resolve_pba(lba);
+                return obj.resolve_pba(lba, snap_gen);
             };
 
             uint16_t i = 0;

@@ -10,7 +10,7 @@ Legend: ✅ implemented · 🟡 partial · ❌ not implemented yet. *Stage* refe
 | On-disk format types (`RAWLOGS1`), `IoUringDevice` (`O_DIRECT`, `flock`), `AdaptiveMap` | 2 | ✅ | `librawlogstore/include/rawlogstore/{types,block_device,adaptive_map}.hpp`, `librawlogstore/src/{block_device,adaptive_map}.cpp` |
 | Bounded TLA+ recovery and snapshot models + TLC workflow | 3 | ✅ | `spec/RawLogStore*.tla`, `.github/workflows/logstore-tla.yml` |
 | `Store` core engine: staging, group commit, quarantine, crash recovery | 4a | ✅ | `librawlogstore/src/{store,io,flush,recovery}.cpp`; `librawlogstore/tests/test_all` |
-| O(1) snapshots (`HistoryPool`, deadlists) and incremental metadata compaction | 4b | ❌ | `librawlogstore/src/{snapshot,compaction}.cpp`; `librawlogstore/tests/test_all` |
+| O(1) snapshots (`HistoryPool`, deadlists) and incremental metadata compaction | 4b | ✅ | `librawlogstore/src/{snapshot,compaction}.cpp`; `librawlogstore/tests/test_all` |
 | Sub-AU coalescing, 2-phase EC primitives, fast paths & `RawioQueueAdapter` | 4c | ❌ | `librawlogstore/src/{io,transaction}.cpp`, `librawlogstore/include/rawlogstore/rawio_adapter.hpp`; `librawlogstore/tests/test_all` |
 | `raw://` backend, `RawioQueueAdapter`, zero-alloc read/write fast paths, OST integration | 5 | ❌ | `src/raw_backend.{hpp,cpp}`, `librawlogstore/include/rawlogstore/rawio_adapter.hpp`, `ost/src/main.cpp`; `RawBackendTest.*` |
 

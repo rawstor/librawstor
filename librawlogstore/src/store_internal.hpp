@@ -104,22 +104,269 @@ struct Store::Impl {
     // Unmap / TRIM logical range
     bool discard(uint32_t obj_id, uint32_t lba_au, uint16_t len_aus);
 
-    // Single read from live mapping
-    bool read(uint32_t obj_id, uint32_t lba_au, void* buf, uint16_t len_aus);
+    // Single read from live (snap_gen == kGenInfinity) or from a specific RO
+    // snapshot
+    bool read(
+        uint32_t obj_id, uint32_t lba_au, void* buf, uint16_t len_aus,
+        uint64_t snap_gen = kGenInfinity
+    );
 
     // Non-blocking async read onto caller's AsyncIoQueue
     void read_async(
         AsyncIoQueue* q, uint32_t obj_id, uint32_t lba_au, void* buf,
-        uint16_t len_aus, std::function<void(IoResult)> cb
+        uint16_t len_aus, std::function<void(IoResult)> cb,
+        uint64_t snap_gen = kGenInfinity
     );
+
+    // Linear RO snapshots (O(1) create, ZFS-style birth_gen/death_gen +
+    // deadlist delete)
+    bool create_snapshot(uint32_t obj_id, uint64_t& out_snap_gen);
+    bool delete_snapshot(uint32_t obj_id, uint64_t snap_gen);
+    std::vector<uint64_t> list_snapshots(uint32_t obj_id) const;
 
     bool faulted() const { return faulted_.load(std::memory_order_acquire); }
 
     bool flush();
     void flush_async(AsyncIoQueue* q, std::function<void(bool ok)> cb);
 
+    // Explicit incremental meta-log compaction (also triggered automatically on
+    // flush)
+    bool compact_meta_log();
+
     const StoreFormatConfig& config() const { return cfg_; }
     StoreStats stats() const;
+
+    // Flat slab pool for snapshot history, with no per-entry allocation.
+    class HistoryPool {
+    public:
+        static constexpr uint32_t kInvalidNode = 0xFFFFFFFFu;
+        static constexpr uint32_t kEmptyLba = 0xFFFFFFFFu;
+
+        struct Node {
+            uint32_t pba = kInvalidPba;
+            uint32_t next = kInvalidNode;
+            uint32_t birth_gen = 0;
+            uint32_t death_gen = 0;
+        };
+        static_assert(sizeof(Node) == 16);
+
+        struct Bucket {
+            uint32_t lba = kEmptyLba;
+            uint32_t head = kInvalidNode;
+        };
+        static_assert(sizeof(Bucket) == 8);
+
+        void insert(
+            uint32_t lba, uint32_t pba, uint32_t birth_gen, uint32_t death_gen,
+            bool dedup = false
+        ) {
+            if (buckets_.empty() || (bucket_used_ + 1) * 2 >= buckets_.size()) {
+                rehash(buckets_.empty() ? 64 : buckets_.size() * 2);
+            }
+            uint32_t mask = static_cast<uint32_t>(buckets_.size() - 1);
+            uint32_t idx = hash_lba(lba) & mask;
+            while (buckets_[idx].lba != kEmptyLba && buckets_[idx].lba != lba) {
+                idx = (idx + 1) & mask;
+            }
+            if (buckets_[idx].lba == kEmptyLba) {
+                buckets_[idx].lba = lba;
+                buckets_[idx].head = kInvalidNode;
+                bucket_used_++;
+            } else if (dedup) {
+                bool found = false;
+                uint32_t cur = buckets_[idx].head;
+                while (cur != kInvalidNode) {
+                    auto& n = nodes_[cur];
+                    if (n.pba == pba && found) {
+                        n.death_gen = n.birth_gen;
+                    } else if (n.pba == pba) {
+                        n.birth_gen = birth_gen;
+                        n.death_gen = death_gen;
+                        found = true;
+                    } else if (n.birth_gen < death_gen &&
+                               birth_gen < n.death_gen) {
+                        n.death_gen = std::max(n.birth_gen, birth_gen);
+                    }
+                    cur = n.next;
+                }
+                if (found)
+                    return;
+            }
+            uint32_t nid = alloc_node();
+            nodes_[nid] = {pba, buckets_[idx].head, birth_gen, death_gen};
+            buckets_[idx].head = nid;
+            entry_count_++;
+        }
+
+        uint32_t lookup(uint32_t lba, uint64_t snap_gen) const {
+            if (bucket_used_ == 0)
+                return kInvalidPba;
+            uint32_t idx = find_bucket(lba);
+            if (idx == kInvalidNode)
+                return kInvalidPba;
+            uint32_t cur = buckets_[idx].head;
+            while (cur != kInvalidNode) {
+                const auto& n = nodes_[cur];
+                if (n.birth_gen <= snap_gen && snap_gen < n.death_gen) {
+                    return n.pba;
+                }
+                cur = n.next;
+            }
+            return kInvalidPba;
+        }
+
+        bool find_pba(
+            uint32_t lba, uint32_t pba, uint32_t& out_birth, uint32_t& out_death
+        ) const {
+            if (bucket_used_ == 0)
+                return false;
+            uint32_t idx = find_bucket(lba);
+            if (idx == kInvalidNode)
+                return false;
+            uint32_t cur = buckets_[idx].head;
+            while (cur != kInvalidNode) {
+                const auto& n = nodes_[cur];
+                if (n.pba == pba) {
+                    out_birth = n.birth_gen;
+                    out_death = n.death_gen;
+                    return true;
+                }
+                cur = n.next;
+            }
+            return false;
+        }
+
+        bool erase(
+            uint32_t lba, uint32_t pba, uint32_t birth_gen, uint32_t death_gen
+        ) {
+            if (bucket_used_ == 0)
+                return false;
+            uint32_t mask = static_cast<uint32_t>(buckets_.size() - 1);
+            uint32_t idx = find_bucket(lba);
+            if (idx == kInvalidNode)
+                return false;
+
+            uint32_t prev = kInvalidNode;
+            uint32_t cur = buckets_[idx].head;
+            while (cur != kInvalidNode) {
+                const auto& n = nodes_[cur];
+                if (n.pba == pba && n.birth_gen == birth_gen &&
+                    n.death_gen == death_gen) {
+                    if (prev == kInvalidNode) {
+                        buckets_[idx].head = n.next;
+                    } else {
+                        nodes_[prev].next = n.next;
+                    }
+                    free_node(cur);
+                    entry_count_--;
+                    if (buckets_[idx].head == kInvalidNode) {
+                        erase_bucket_backward_shift(idx, mask);
+                        bucket_used_--;
+                    }
+                    return true;
+                }
+                prev = cur;
+                cur = n.next;
+            }
+            return false;
+        }
+
+        template <typename Fn>
+        void for_each(Fn&& cb) const {
+            for (const auto& b : buckets_) {
+                if (b.lba == kEmptyLba)
+                    continue;
+                uint32_t cur = b.head;
+                while (cur != kInvalidNode) {
+                    const auto& n = nodes_[cur];
+                    cb(b.lba, n.pba, n.birth_gen, n.death_gen);
+                    cur = n.next;
+                }
+            }
+        }
+
+        uint64_t size() const { return entry_count_; }
+        uint64_t ram_bytes() const {
+            return buckets_.capacity() * sizeof(Bucket) +
+                   nodes_.capacity() * sizeof(Node);
+        }
+
+    private:
+        static uint32_t hash_lba(uint32_t lba) {
+            uint32_t x = lba * 0x9E3779B1u;
+            return x ^ (x >> 16);
+        }
+
+        uint32_t find_bucket(uint32_t lba) const {
+            uint32_t mask = static_cast<uint32_t>(buckets_.size() - 1);
+            uint32_t idx = hash_lba(lba) & mask;
+            while (buckets_[idx].lba != kEmptyLba) {
+                if (buckets_[idx].lba == lba)
+                    return idx;
+                idx = (idx + 1) & mask;
+            }
+            return kInvalidNode;
+        }
+
+        void rehash(size_t new_cap) {
+            std::vector<Bucket> nb(new_cap, Bucket{});
+            uint32_t mask = static_cast<uint32_t>(new_cap - 1);
+            for (const auto& b : buckets_) {
+                if (b.lba == kEmptyLba)
+                    continue;
+                uint32_t idx = hash_lba(b.lba) & mask;
+                while (nb[idx].lba != kEmptyLba)
+                    idx = (idx + 1) & mask;
+                nb[idx] = b;
+            }
+            buckets_ = std::move(nb);
+        }
+
+        void erase_bucket_backward_shift(uint32_t hole, uint32_t mask) {
+            uint32_t cur = (hole + 1) & mask;
+            while (buckets_[cur].lba != kEmptyLba) {
+                uint32_t ideal = hash_lba(buckets_[cur].lba) & mask;
+                bool move = (hole <= cur) ? (ideal <= hole || ideal > cur)
+                                          : (ideal <= hole && ideal > cur);
+                if (move) {
+                    buckets_[hole] = buckets_[cur];
+                    hole = cur;
+                }
+                cur = (cur + 1) & mask;
+            }
+            buckets_[hole] = Bucket{};
+        }
+
+        uint32_t alloc_node() {
+            if (free_head_ != kInvalidNode) {
+                uint32_t id = free_head_;
+                free_head_ = nodes_[id].next;
+                return id;
+            }
+            uint32_t id = static_cast<uint32_t>(nodes_.size());
+            nodes_.push_back(Node{});
+            return id;
+        }
+
+        void free_node(uint32_t id) {
+            nodes_[id].next = free_head_;
+            free_head_ = id;
+        }
+
+        std::vector<Bucket> buckets_;
+        std::vector<Node> nodes_;
+        uint32_t free_head_ = kInvalidNode;
+        size_t bucket_used_ = 0;
+        uint64_t entry_count_ = 0;
+    };
+
+    struct DeadlistEntry {
+        uint32_t lba_au = 0;
+        uint32_t pba_au = 0;
+        uint32_t birth_gen = 0;
+        uint32_t death_gen = 0;
+    };
+    static_assert(sizeof(DeadlistEntry) == 16);
 
     struct ObjectState {
         uint32_t id = 0;
@@ -130,9 +377,26 @@ struct Store::Impl {
             return count && lba < live.size_aus() &&
                    count <= live.size_aus() - lba;
         }
-        uint32_t resolve_pba(uint32_t lba) const {
-            return live.lookup(lba).pba;
+        bool has_generation(uint64_t gen) const {
+            return gen == kGenInfinity ||
+                   std::binary_search(
+                       alive_snaps.begin(), alive_snaps.end(), gen
+                   );
         }
+        uint32_t resolve_pba(uint32_t lba, uint64_t gen) const {
+            auto current = live.lookup(lba);
+            if (gen == kGenInfinity ||
+                (current.pba != kInvalidPba && current.birth_gen <= gen))
+                return current.pba;
+            return history.lookup(lba, gen);
+        }
+        uint64_t compact_bytes() const {
+            return live.compact_bytes() + history.size() * sizeof(MetaRecord);
+        }
+        std::vector<uint32_t> alive_snaps; // strictly ascending
+        HistoryPool history;
+        std::unordered_map<uint32_t, std::vector<DeadlistEntry>>
+            deadlists; // keyed by snap_gen
         std::vector<uint8_t>
             meta_blob; // per-chunk META (state, ballots, owner, EC params)
     };
@@ -316,6 +580,13 @@ struct Store::Impl {
         bool track_quarantine, uint8_t staging_idx
     );
 
+    struct FilteredMetaSeg {
+        std::vector<MetaRecord> coalesced_recs;
+        std::vector<CompactDenseRegion> keep_dense;
+        std::vector<PendingObjMeta> keep_obj_metas;
+        bool skipped_dirty = false;
+        bool corrupt = false;
+    };
     struct MetaLogCheckpoint {
         size_t chain_size = 0;
         uint32_t head_off = 0;
@@ -335,19 +606,42 @@ struct Store::Impl {
 
     void read_async_impl(
         AsyncIoQueue* q, uint32_t obj_id, uint32_t lba_au, void* buf,
-        uint16_t len_aus, std::function<void(IoResult)> cb,
+        uint16_t len_aus, std::function<void(IoResult)> cb, uint64_t snap_gen,
         bool track_async_reader = true
     );
     bool submit_pending_io(
         bool do_fsync, uint64_t want_seq = 0, bool reclaim_quarantine = false
     );
-    rawstd::Task<bool>
-    flush_wave(AsyncIoQueue* q, bool do_fsync, uint64_t& done_seq);
+    rawstd::Task<bool> flush_wave(
+        AsyncIoQueue* q, bool do_fsync, uint64_t& done_seq,
+        bool allow_auto_compact
+    );
+    inline void wait_if_compact_quiesced() {
+        if (__builtin_expect(
+                !compact_quiesce_.load(std::memory_order_relaxed), 1
+            ))
+            return;
+        wait_compact_quiesce_slow();
+    }
+    void wait_compact_quiesce_slow();
     bool enqueue_meta_batch(
         uint32_t flags, const void* payload, uint32_t payload_bytes,
         uint32_t record_count, std::vector<AlignedBuffer>& owned_bufs,
         std::vector<IoRequest>& reqs, uint64_t& out_batch_lsn
     );
+    FilteredMetaSeg
+    parse_and_filter_meta_seg(const uint8_t* seg_data, uint64_t start_lsn);
+    struct AsyncQuiesceGuard {
+        explicit AsyncQuiesceGuard(Impl* s) : store(s) {}
+        Impl* store;
+        ~AsyncQuiesceGuard();
+    };
+    rawstd::Task<bool> compact_oldest_meta_seg(
+        AsyncIoQueue* q, bool force_quiesce = false,
+        bool* out_skipped_dirty = nullptr
+    );
+    bool should_auto_compact() const;
+    bool should_force_compact_quiesce() const;
     bool has_pending_quarantine() const;
     bool write_superblock();
     bool write_recovery_barrier();
@@ -430,6 +724,7 @@ struct Store::Impl {
     uint64_t quarantined_aus_ = 0;
 
     // RAM metadata state
+    uint64_t compact_bytes_ = 0;
     std::unordered_map<uint32_t, ObjectState> objects_;
 
     // Double-buffered RAM write staging (4 KiB-aligned for O_DIRECT / io_uring)
@@ -459,6 +754,12 @@ struct Store::Impl {
     AsyncIoQueue* active_flush_q_ = nullptr;
     std::thread::id active_flush_thread_{};
     std::vector<AsyncFlushWaiter> async_flush_waiters_;
+
+    // Brief write-quiesce gate used ONLY when urgent compaction must drain
+    // active staging.
+    alignas(64) std::atomic<bool> compact_quiesce_{false};
+    alignas(64) std::mutex quiesce_mu_;
+    std::condition_variable quiesce_cv_;
 
     struct LaneReleaseGuard {
         Impl* s;
@@ -554,6 +855,7 @@ inline uint64_t compute_batch_hash(
 struct DecodedMetaBatch {
     MetaBatchHeader hdr{};
     const MetaRecord* recs = nullptr;
+    const CompactDenseRegion* dense = nullptr;
     ObjMetaHeader obj_meta{};
     const uint8_t* obj_meta_blob = nullptr;
 };
@@ -582,6 +884,14 @@ inline bool decode_meta_batch(
         payload_bytes =
             static_cast<size_t>(out.hdr.record_count) * sizeof(MetaRecord);
         out.recs = reinterpret_cast<const MetaRecord*>(payload);
+    } else if (out.hdr.flags == kBatchFlagDenseRegion) {
+        if (out.hdr.record_count >
+            payload_capacity / sizeof(CompactDenseRegion)) {
+            return false;
+        }
+        payload_bytes = static_cast<size_t>(out.hdr.record_count) *
+                        sizeof(CompactDenseRegion);
+        out.dense = reinterpret_cast<const CompactDenseRegion*>(payload);
     } else if (out.hdr.flags == kBatchFlagObjMeta) {
         if (payload_capacity < sizeof(ObjMetaHeader)) {
             return false;

@@ -196,7 +196,7 @@ bool Store::Impl::submit_pending_io(
     uint64_t done_seq = flushed_seq_.load(std::memory_order_acquire);
     LaneReleaseGuard lane_guard{this, ok, done_seq, do_fsync};
     SyncAsyncQueueAdapter q(dev_);
-    auto task = flush_wave(&q, do_fsync, done_seq);
+    auto task = flush_wave(&q, do_fsync, done_seq, /*allow_auto_compact=*/true);
     if (!task.done())
         std::terminate();
     try {
@@ -207,10 +207,14 @@ bool Store::Impl::submit_pending_io(
     return ok;
 }
 
-rawstd::Task<bool>
-Store::Impl::flush_wave(AsyncIoQueue* q, bool do_fsync, uint64_t& done_seq) {
+rawstd::Task<bool> Store::Impl::flush_wave(
+    AsyncIoQueue* q, bool do_fsync, uint64_t& done_seq, bool allow_auto_compact
+) {
     if (faulted())
         co_return false;
+    if (!do_fsync && allow_auto_compact && meta_chain_.size() >= 3) {
+        do_fsync = true;
+    }
 
     for (;;) {
         uint8_t flushing_idx = 0;
@@ -453,6 +457,10 @@ Store::Impl::flush_wave(AsyncIoQueue* q, bool do_fsync, uint64_t& done_seq) {
         if (more_staged_after_retry)
             continue;
 
+        if (do_fsync && allow_auto_compact && should_auto_compact()) {
+            if (!co_await compact_oldest_meta_seg(q))
+                co_return false;
+        }
         co_return true;
     }
 }
@@ -653,7 +661,9 @@ rawstd::DetachedTask Store::Impl::run_async_flush_wave(
     uint64_t done_seq = flushed_seq_.load(std::memory_order_acquire);
     bool ok = false;
     try {
-        ok = co_await flush_wave(q, do_fsync, done_seq);
+        ok = co_await flush_wave(
+            q, do_fsync, done_seq, /*allow_auto_compact=*/true
+        );
     } catch (...) {
         ok = false;
     }

@@ -64,14 +64,25 @@ public:
     // Unmap / TRIM logical range
     bool discard(uint32_t obj_id, uint32_t lba_au, uint16_t len_aus);
 
-    // Single read from live mapping
-    bool read(uint32_t obj_id, uint32_t lba_au, void* buf, uint16_t len_aus);
+    // Single read from live (snap_gen == kGenInfinity) or from a specific RO
+    // snapshot
+    bool read(
+        uint32_t obj_id, uint32_t lba_au, void* buf, uint16_t len_aus,
+        uint64_t snap_gen = kGenInfinity
+    );
 
     // Non-blocking async read onto caller's AsyncIoQueue
     void read_async(
         AsyncIoQueue* q, uint32_t obj_id, uint32_t lba_au, void* buf,
-        uint16_t len_aus, std::function<void(IoResult)> cb
+        uint16_t len_aus, std::function<void(IoResult)> cb,
+        uint64_t snap_gen = kGenInfinity
     );
+
+    // Linear RO snapshots (O(1) create, ZFS-style birth_gen/death_gen +
+    // deadlist delete)
+    bool create_snapshot(uint32_t obj_id, uint64_t& out_snap_gen);
+    bool delete_snapshot(uint32_t obj_id, uint64_t snap_gen);
+    std::vector<uint64_t> list_snapshots(uint32_t obj_id) const;
 
     // A failed device write or barrier permanently stops mutations on this
     // instance. Only reopening the device can establish a new recovery point.
@@ -85,6 +96,10 @@ public:
     // flush leader's thread, so queue-bound continuations must marshal
     // themselves back onto their own event loop.
     void flush_async(AsyncIoQueue* q, std::function<void(bool ok)> cb);
+
+    // Explicit incremental meta-log compaction (also triggered automatically on
+    // flush)
+    bool compact_meta_log();
 
     const StoreFormatConfig& config() const;
     StoreStats stats() const;
