@@ -1256,6 +1256,17 @@ TEST_F(ObjectStoreTest, a_given_up_version_is_not_committed) {
     EXPECT_EQ(
         errno_of([&] { store.give_up_version(make_id(), given_up); }), ENOENT
     );
+    // Another object's id, or its own, is not this one's to give up.
+    const RawstdUUID other = make_id();
+    store.create(
+        RawstdUUID{}, RawstdUUID{}, other, chunk_size, chunk_size,
+        make_policy(1)
+    );
+    for (const RawstdUUID& taken : {id, other, given_up, registered}) {
+        EXPECT_EQ(
+            errno_of([&] { store.give_up_version(other, taken); }), EINVAL
+        );
+    }
     // What was given up goes with the object.
     store.remove_version(RawstdUUID{}, id, registered);
     store.remove(RawstdUUID{}, id);

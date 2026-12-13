@@ -495,7 +495,8 @@ public:
      * No commit of `version_id` is accepted from here on (ECANCELED), so that
      * whatever copies a failed creation of it left may be destroyed: none of
      * them is, or can become, a registered version. EEXIST for a registered
-     * one, ENOENT for an unknown object, EINVAL for a nil `version_id`.
+     * one, ENOENT for an unknown object, EINVAL for a nil `version_id` or one
+     * that names an object or belongs to another.
      */
     void give_up_version(const RawstdUUID& id, const RawstdUUID& version_id);
 

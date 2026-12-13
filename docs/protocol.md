@@ -1024,7 +1024,8 @@ otherwise). `OBJ_REMOVE_VERSION` replies with the same records, their revisions
 nil (the copies to destroy). With `val` = 1 it gives up a
 version id that is not registered: no commit of it is accepted any more
 (`-ECANCELED`), and the reply has no records; `-EEXIST` for a registered one,
-which stays.
+which stays, and `-EINVAL` for an id that names an object or belongs to
+another object.
 
 ```text
      +0         +1         +2         +3         +4         +5         +6         +7

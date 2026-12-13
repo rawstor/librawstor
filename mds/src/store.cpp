@@ -3260,14 +3260,24 @@ void ObjectStore::give_up_version(
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
     _descriptor(id);
-    auto registered =
-        _db->prepare("SELECT 1 FROM objects WHERE id = ? AND NOT deleted;");
-    registered->bind_blob(1, version_id.bytes, sizeof(version_id.bytes));
-    if (registered->step()) {
-        RAWSTD_THROW_SYSTEM_ERROR(EEXIST);
+    auto taken = _db->prepare(
+        "SELECT origin_id = ?, deleted FROM objects WHERE id = ?;"
+    );
+    taken->bind_blob(1, id.bytes, sizeof(id.bytes))
+        .bind_blob(2, version_id.bytes, sizeof(version_id.bytes));
+    if (taken->step()) {
+        // An object, or what another object holds, is neither a version of
+        // this one nor given up for it.
+        if (!taken->column_int64(0)) {
+            RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+        }
+        if (!taken->column_int64(1)) {
+            RAWSTD_THROW_SYSTEM_ERROR(EEXIST);
+        }
+        return;
     }
     auto insert = _db->prepare(
-        "INSERT OR IGNORE INTO objects"
+        "INSERT INTO objects"
         " (id, origin_id, account_id, logical_size, chunk_size, width,"
         " failure_domain, stripe_width, placement_seed, revision, deleted)"
         " SELECT ?, id, account_id, 0, chunk_size, width, failure_domain,"
