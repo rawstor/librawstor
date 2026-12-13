@@ -149,7 +149,7 @@ role), `0x01..0x1f` data (OST), `0x20..0x3f` metadata shared by OST and MDS,
 | `0x52` | `OBJ_PLAN_PUBLISH` | MDS | ObjOp (`id` = the plan, `val` = generation) | ObjPlan |
 | `0x53` | `OBJ_PLAN_CLOSE` | MDS | ObjOp (`id` = the plan, `val` = generation) | ObjPlan |
 | `0x54` | `OBJ_PLAN_ABORT` | MDS | ObjOp (`id` = the plan, `val` = generation) | ObjPlan |
-| `0x55` | `OBJ_PLAN_RELEASES` | MDS | ObjOp (`id` = the plan) | `ost_id` records |
+| `0x55` | `OBJ_PLAN_RELEASES` | MDS | ObjOp (`id` = the object) | ObjRelease records |
 | `0x56` | `OBJ_PLAN_RELEASED` | MDS | ObjOp (`id` = the plan, `version_id` = the OST) | — |
 
 Ids (`object_id`, `version_id`, `ost_id`, ...) are 16-byte UUIDs; a nil
@@ -1165,10 +1165,14 @@ plan name it in ObjOp's `id`: `CLAIM` takes it over once its lease has run out
 (`-EBUSY` before that), `RENEW` extends the lease and tells the operation's
 state, `PUBLISH`, `CLOSE` and `ABORT` move the plan on, all four with the
 owner's `generation` (`-ESTALE` for an older one). The membership records a
-plan names are read by `RESOLVE_MEMBERSHIP`. `RELEASES` answers with the
-16-byte `ost_id` of every copy the plan leaves to be released -- the replaced
-ones of a closed plan, the added ones of an aborted one -- and `RELEASED`
-records that one of them is gone. An unknown plan is `-ENOENT`.
+plan names are read by `RESOLVE_MEMBERSHIP`. `RELEASED` records that a copy
+the plan leaves behind -- a replaced one of a closed plan, an added one of an
+aborted one -- is gone. An unknown plan is `-ENOENT`.
+
+`OBJ_PLAN_RELEASES` names the object, not a plan: it answers with an ObjRelease
+record for every such copy of the object's chunks that is not released yet, so
+that an executor needs no plan id to finish what another one left. The records
+of a removed object stay, for an administrator: it has no owner any more.
 
 ### ObjOperation — 83 bytes
 
@@ -1325,6 +1329,31 @@ revisions of the membership record it starts from and of those of the change.
      +---------------------------------------------------------------------------------------+
 160  | state |
      +-------+
+```
+
+### ObjRelease — 40 bytes
+
+A copy `OBJ_PLAN_RELEASES` reports: the plan that left it behind, the OST it is
+on and the chunk's `offset`.
+
+```text
+     +0         +1         +2         +3         +4         +5         +6         +7
+     +---------------------------------------------------------------------------------------+
+  0  |                                                                                       |
+     |                                  uint8_t plan_id[16]                                  |
+     |                                                                                       |
+  8  |                                                                                       |
+     |                                                                                       |
+     +---------------------------------------------------------------------------------------+
+ 16  |                                                                                       |
+     |                                  uint8_t ost_id[16]                                   |
+     |                                                                                       |
+ 24  |                                                                                       |
+     |                                                                                       |
+     +---------------------------------------------------------------------------------------+
+ 32  |                                    uint64_t offset                                    |
+     |                                                                                       |
+     +---------------------------------------------------------------------------------------+
 ```
 
 ### ObjRenewed — 1 byte

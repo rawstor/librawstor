@@ -161,6 +161,13 @@ struct Plan {
     RawstdUUID abort{};
 };
 
+/* A copy an ended plan leaves behind and nobody released yet. */
+struct PendingRelease {
+    RawstdUUID plan_id{};
+    uint64_t offset = 0;
+    RawstdUUID ost{};
+};
+
 /* One live member the layout places on an OST: a chunk of an object. */
 struct Member {
     RawstdUUID id;
@@ -611,12 +618,12 @@ public:
     );
 
     /*
-     * The OSTs whose copy of the chunk an ended plan leaves behind, to be
+     * The copies the ended plans of the object's chunks leave behind, to be
      * released: the members that left a closed plan, the ones added by an
-     * aborted one. None for a plan still in flight. ENOENT for an unknown
-     * plan.
+     * aborted one. By chunk and plan; none for an unknown object, and those of
+     * a removed one stay.
      */
-    std::vector<RawstdUUID> plan_releases(const RawstdUUID& plan_id);
+    std::vector<PendingRelease> pending_releases(const RawstdUUID& object);
 
     /* Records that the copy on `ost` was released; a repeat does nothing. */
     void plan_released(const RawstdUUID& plan_id, const RawstdUUID& ost);

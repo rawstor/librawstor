@@ -43,6 +43,7 @@ using rawstor::mdsserver::Operation;
 using rawstor::mdsserver::OperationState;
 using rawstor::mdsserver::OperationType;
 using rawstor::mdsserver::Opts;
+using rawstor::mdsserver::PendingRelease;
 using rawstor::mdsserver::PlacementPolicy;
 using rawstor::mdsserver::Plan;
 using rawstor::mdsserver::PlanState;
@@ -2676,6 +2677,20 @@ protected:
     static bool same(const RawstdUUID& a, const RawstdUUID& b) {
         return rawstd_uuid_cmp(&a, &b) == 0;
     }
+
+    // The OSTs `plan` still leaves a copy on to be released.
+    static std::vector<RawstdUUID>
+    releases_of(ObjectStore& store, const Plan& plan) {
+        std::vector<RawstdUUID> ret;
+        for (const PendingRelease& release :
+             store.pending_releases(plan.object)) {
+            if (same(release.plan_id, plan.plan_id)) {
+                EXPECT_EQ(release.offset, plan.offset);
+                ret.push_back(release.ost);
+            }
+        }
+        return ret;
+    }
 };
 
 } // namespace
@@ -3069,7 +3084,7 @@ TEST_F(PlanTest, a_plan_that_commits_publishes_its_settled_record) {
     const RawstdUUID b = store.membership(id, 0, plan.settled).slots[0].ost_id;
 
     // Nothing is released while the plan is in flight.
-    EXPECT_TRUE(store.plan_releases(plan.plan_id).empty());
+    EXPECT_TRUE(releases_of(store, plan).empty());
 
     RawstdUUID key = make_id();
     EXPECT_EQ(
@@ -3120,11 +3135,11 @@ TEST_F(PlanTest, a_plan_that_commits_publishes_its_settled_record) {
     );
 
     // The copy that left is what is released, until it is.
-    std::vector<RawstdUUID> releases = store.plan_releases(plan.plan_id);
+    std::vector<RawstdUUID> releases = releases_of(store, plan);
     ASSERT_EQ(releases.size(), 1u);
     EXPECT_TRUE(same(releases[0], a));
     store.plan_released(plan.plan_id, a);
-    EXPECT_TRUE(store.plan_releases(plan.plan_id).empty());
+    EXPECT_TRUE(releases_of(store, plan).empty());
 
     // The chunk has no plan any more: the operation, still running, finds
     // nothing left on the OST it moves from.
@@ -3172,7 +3187,7 @@ TEST_F(PlanTest, a_plan_that_aborts_keeps_the_members_it_had) {
         EXPECT_EQ(errno_of([&] { store.membership(id, 0, retired); }), ESTALE);
     }
 
-    std::vector<RawstdUUID> releases = store.plan_releases(plan.plan_id);
+    std::vector<RawstdUUID> releases = releases_of(store, plan);
     ASSERT_EQ(releases.size(), 1u);
     EXPECT_TRUE(same(releases[0], b));
 }
@@ -3321,7 +3336,7 @@ TEST_F(PlanTest, a_pending_release_outlives_the_plan_and_object) {
 
     store.operation_finish(RawstdUUID{}, id, named.id);
     store.remove(RawstdUUID{}, id);
-    std::vector<RawstdUUID> releases = store.plan_releases(aborted.plan_id);
+    std::vector<RawstdUUID> releases = releases_of(store, aborted);
     ASSERT_EQ(releases.size(), 1u);
     EXPECT_TRUE(same(releases[0], b));
 

@@ -214,13 +214,15 @@ protected:
         return _mds.request(cmd, op(plan_id, {}, generation));
     }
 
-    std::vector<RawstdUUID> releases(const uint8_t (&plan_id)[16]) {
+    std::vector<RawstorFrameObjReleasePayload> releases() {
         const Response response =
-            _mds.request(RAWSTOR_CMD_OBJ_PLAN_RELEASES, op(plan_id));
+            _mds.request(RAWSTOR_CMD_OBJ_PLAN_RELEASES, op(_id));
         EXPECT_GE(response.res, 0);
-        std::vector<RawstdUUID> ret(response.data.size() / 16);
-        for (size_t i = 0; i < ret.size(); ++i) {
-            memcpy(ret[i].bytes, response.data.data() + i * 16, 16);
+        std::vector<RawstorFrameObjReleasePayload> ret(
+            response.data.size() / sizeof(RawstorFrameObjReleasePayload)
+        );
+        if (!ret.empty()) {
+            memcpy(ret.data(), response.data.data(), response.data.size());
         }
         return ret;
     }
@@ -275,15 +277,17 @@ TEST_F(PlanWireTest, a_migration_runs_to_the_end) {
     );
     EXPECT_GT(_mds.request(RAWSTOR_CMD_RESOLVE_MEMBERSHIP, membership).res, 0);
 
-    std::vector<RawstdUUID> leftover = releases(plan.plan_id);
+    std::vector<RawstorFrameObjReleasePayload> leftover = releases();
     ASSERT_EQ(leftover.size(), 1u);
-    EXPECT_EQ(rawstd_uuid_cmp(&leftover[0], &_from), 0);
+    EXPECT_EQ(memcmp(leftover[0].plan_id, plan.plan_id, 16), 0);
+    EXPECT_EQ(memcmp(leftover[0].ost_id, _from.bytes, 16), 0);
+    EXPECT_EQ(leftover[0].offset, 0u);
     EXPECT_EQ(
         _mds.request(RAWSTOR_CMD_OBJ_PLAN_RELEASED, op(plan.plan_id, _from))
             .res,
         0
     );
-    EXPECT_TRUE(releases(plan.plan_id).empty());
+    EXPECT_TRUE(releases().empty());
 
     RawstdUUID operation_id;
     memcpy(operation_id.bytes, ask.operation_id, 16);
@@ -327,9 +331,12 @@ TEST_F(PlanWireTest, an_aborted_plan_gives_up_the_new_copy) {
     EXPECT_EQ(
         aborted.as<RawstorFrameObjPlanPayload>().state, RAWSTOR_OBJ_PLAN_ABORTED
     );
-    std::vector<RawstdUUID> leftover = releases(plan.plan_id);
+    // Found by the object alone, even once it is removed.
+    EXPECT_GT(_mds.request(RAWSTOR_CMD_OBJ_REMOVE, op(_id)).res, 0);
+    const std::vector<RawstorFrameObjReleasePayload> leftover = releases();
     ASSERT_EQ(leftover.size(), 1u);
-    EXPECT_EQ(rawstd_uuid_cmp(&leftover[0], &_to), 0);
+    EXPECT_EQ(memcmp(leftover[0].plan_id, plan.plan_id, 16), 0);
+    EXPECT_EQ(memcmp(leftover[0].ost_id, _to.bytes, 16), 0);
 }
 
 // A refusal is a response: the connection goes on.
@@ -341,7 +348,7 @@ TEST_F(PlanWireTest, refusals_leave_the_connection_usable) {
     uint8_t unknown[16];
     copy(make_id(), unknown);
     EXPECT_EQ(
-        _mds.request(RAWSTOR_CMD_OBJ_PLAN_RELEASES, op(unknown)).res, -ENOENT
+        _mds.request(RAWSTOR_CMD_OBJ_PLAN_CLAIM, op(unknown)).res, -ENOENT
     );
 
     const RawstorFrameObjOperationPayload real = migration();

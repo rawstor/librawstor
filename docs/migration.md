@@ -655,8 +655,8 @@ these primitives into the following operation protocol and production plans:
   the object descriptor version),
   `OBJ_PLAN_CLOSE` (the members of the change are the chunk's only
   ones), `OBJ_PLAN_ABORT` (drops a plan whose abort was decided in the
-  register), `OBJ_PLAN_RELEASES` and `_RELEASED` (the copies the plan
-  leaves to be released, and each one gone). Every request that moves a plan on
+  register), `OBJ_PLAN_RELEASES` (the copies the object's ended
+  plans leave to be released) and `OBJ_PLAN_RELEASED` (one of them is gone). Every request that moves a plan on
   carries its `generation`; an older one
   is refused `-ESTALE`. All are idempotent
   ([Idempotent mutations](mds.md#idempotent-mutations)). A chunk plan in flight

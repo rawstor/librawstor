@@ -236,8 +236,8 @@ extern "C" {
  * RawstorFrameObjOpPayload with id = the plan: CLAIM (version_id = the new
  * owner), PUBLISH, CLOSE and ABORT (val = the generation) answer with the
  * plan; RENEW (val = the generation) with RawstorFrameObjRenewedPayload;
- * RELEASES with `res` bytes of the 16-byte ost_id of every copy still to be
- * released; RELEASED (version_id = the OST) with nothing.
+ * RELEASED (version_id = the OST) with nothing. RELEASES, with id = the object,
+ * answers with `res` bytes of RawstorFrameObjReleasePayload records.
  */
 #define RAWSTOR_CMD_OBJ_OPERATION_START 0x4c
 #define RAWSTOR_CMD_OBJ_OPERATION_ABORT 0x4d
@@ -957,6 +957,16 @@ struct RawstorFrameObjPlanPayload {
     uint8_t state; /* RAWSTOR_OBJ_PLAN_CREATED and others */
 } RAWSTOR_PACKED;
 
+/*
+ * One copy still to be released, of those PLAN_RELEASES answers with: the plan
+ * that left it, its chunk and the OST it is on.
+ */
+struct RawstorFrameObjReleasePayload {
+    uint8_t plan_id[16];
+    uint8_t ost_id[16];
+    uint64_t offset;
+} RAWSTOR_PACKED;
+
 /* PLAN_RENEW response payload. */
 struct RawstorFrameObjRenewedPayload {
     uint8_t operation_state; /* RAWSTOR_OBJ_OPERATION_RUNNING and others */
@@ -1169,6 +1179,7 @@ RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjOperationPayload, 83);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjPlanCreatePayload, 72);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjPlanPayload, 161);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjRenewedPayload, 1);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjReleasePayload, 40);
 
 #ifdef __cplusplus
 }

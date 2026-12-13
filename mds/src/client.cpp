@@ -197,7 +197,8 @@ std::vector<unsigned char> encode_plan(const rawstor::mdsserver::Plan& plan) {
 // object.
 bool names_plan(RawstorCommandType cmd) {
     return cmd != RAWSTOR_CMD_OBJ_OPERATION_ABORT &&
-           cmd != RAWSTOR_CMD_OBJ_OPERATION_FINISH;
+           cmd != RAWSTOR_CMD_OBJ_OPERATION_FINISH &&
+           cmd != RAWSTOR_CMD_OBJ_PLAN_RELEASES;
 }
 
 // Serves a request about an operation or a plan that rides
@@ -232,8 +233,12 @@ std::vector<unsigned char> serve_change(
         return encode_plan(store.plan_abort(key, id, payload.val));
     case RAWSTOR_CMD_OBJ_PLAN_RELEASES: {
         std::vector<unsigned char> data;
-        for (const RawstdUUID& ost : store.plan_releases(id)) {
-            append(data, ost.bytes, sizeof(ost.bytes));
+        for (const auto& release : store.pending_releases(id)) {
+            RawstorFrameObjReleasePayload out{};
+            memcpy(out.plan_id, release.plan_id.bytes, sizeof(out.plan_id));
+            memcpy(out.ost_id, release.ost.bytes, sizeof(out.ost_id));
+            out.offset = release.offset;
+            append(data, &out, sizeof(out));
         }
         return data;
     }

@@ -2063,27 +2063,23 @@ Plan ObjectStore::plan_abort(
     return *plan;
 }
 
-std::vector<RawstdUUID> ObjectStore::plan_releases(const RawstdUUID& plan_id) {
+std::vector<PendingRelease>
+ObjectStore::pending_releases(const RawstdUUID& object) {
     std::lock_guard<std::recursive_mutex> guard(_mutex);
-    std::optional<Plan> plan = load_plan(*_db, plan_id);
-    if (!plan) {
-        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
-    }
-    std::vector<RawstdUUID> ret;
-    if (plan->state != PlanState::closed && plan->state != PlanState::aborted) {
-        return ret;
-    }
     auto select = _db->prepare(
-        "SELECT ost_id FROM plan_changes"
-        " WHERE plan_id = ? AND added = ? AND NOT released"
-        " ORDER BY ost_id;"
+        "SELECT r.plan_id, r.offset, c.ost_id FROM plan_changes c"
+        " JOIN plans r ON r.plan_id = c.plan_id"
+        " WHERE r.object_id = ? AND " SQL_RELEASE_PENDING
+        " ORDER BY r.offset, r.plan_id, c.ost_id;"
     );
-    select->bind_blob(1, plan_id.bytes, sizeof(plan_id.bytes))
-        .bind_int64(2, plan->state == PlanState::aborted ? 1 : 0);
+    select->bind_blob(1, object.bytes, sizeof(object.bytes));
+    std::vector<PendingRelease> ret;
     while (select->step()) {
-        RawstdUUID ost;
-        select->column_uuid(0, &ost);
-        ret.push_back(ost);
+        PendingRelease release;
+        select->column_uuid(0, &release.plan_id);
+        release.offset = select->column_int64(1);
+        select->column_uuid(2, &release.ost);
+        ret.push_back(release);
     }
     return ret;
 }
