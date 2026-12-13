@@ -12,7 +12,8 @@ AM_CXXFLAGS = $(GENERIC_CXXFLAGS) \
               -I$(top_srcdir)/librawtls/tests \
               $(OPENSSL_CFLAGS) \
               -I$(top_srcdir)/include \
-              -I$(top_srcdir)/src
+              -I$(top_srcdir)/src \
+              -I$(top_srcdir)/ost/include
 
 AM_LDFLAGS = $(ASAN_LDFLAGS) $(COVERAGE_LDFLAGS) -pthread \
              $(OPENSSL_LIBS) \
@@ -56,11 +57,15 @@ test_all_SOURCES = main.cpp \
                    test_rate_pacer.cpp \
                    test_target.cpp
 
+if WITH_LIBXXHASH
+AM_CXXFLAGS += -I$(top_srcdir)/librawlogstore/include
+test_all_SOURCES += test_raw_backend.cpp
+endif
+
 # Object::create_version()/version_remove()'s real MDS+OST wire path
 # needs a live rawstor::mdsserver::Server + rawstor::ostserver::Server pair
 # (object_env.*).
 AM_CXXFLAGS += -pthread \
-               -I$(top_srcdir)/ost/include \
                -I$(top_srcdir)/mds/include \
                $(SQLITE3_CFLAGS)
 AM_LDFLAGS += -pthread
