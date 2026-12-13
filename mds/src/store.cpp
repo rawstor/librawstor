@@ -3285,19 +3285,20 @@ uint64_t ObjectStore::commit_version(
         }
     }
 
-    // A copy is registered on the members its chunk has now: the OST of one
-    // that left is due to release the chunk. No plan is in flight here, so the
-    // published record names them all.
+    // A copy is registered only under the published record it was taken under:
+    // a member that left since has released the chunk, even if it is back.
     {
         auto member = _db->prepare(
             "SELECT 1 FROM slots s WHERE s.object_id = ? AND s.offset = ?"
-            " AND s.ost_id = ? AND " SQL_IN_LAYOUT " LIMIT 1;"
+            " AND s.ost_id = ? AND s.revision = ? AND " SQL_IN_LAYOUT
+            " LIMIT 1;"
         );
         for (const VersionMember& m : members) {
             member->reset();
             member->bind_blob(1, id.bytes, sizeof(id.bytes))
                 .bind_int64(2, m.logical_index * descriptor.chunk_size)
-                .bind_blob(3, m.ost_id.bytes, sizeof(m.ost_id.bytes));
+                .bind_blob(3, m.ost_id.bytes, sizeof(m.ost_id.bytes))
+                .bind_blob(4, m.revision.bytes, sizeof(m.revision.bytes));
             if (!member->step()) {
                 rawstd_error("A version member is not in its chunk\n");
                 RAWSTD_THROW_SYSTEM_ERROR(ESTALE);

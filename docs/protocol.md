@@ -1018,8 +1018,10 @@ during a joint change. A version's members have neither.
 ### ObjCommitVersion — 52 bytes, then members
 
 Registers a version: `nmembers` ObjVersionMember records follow, one per
-chunk copy that holds it, each a member its chunk has (`-ESTALE` otherwise). `OBJ_REMOVE_VERSION` replies with the same records (the
-copies to destroy).
+chunk copy that holds it, with the revision of the chunk's membership record it
+was taken under, which has to be the published one still (`-ESTALE`
+otherwise). `OBJ_REMOVE_VERSION` replies with the same records, their revisions
+nil (the copies to destroy).
 
 ```text
      +0         +1         +2         +3         +4         +5         +6         +7
@@ -1047,7 +1049,7 @@ copies to destroy).
      +-------------------------------------------+
 ```
 
-ObjVersionMember — 24 bytes:
+ObjVersionMember — 40 bytes:
 
 ```text
      +0         +1         +2         +3         +4         +5         +6         +7
@@ -1059,6 +1061,12 @@ ObjVersionMember — 24 bytes:
      |                                  uint8_t ost_id[16]                                   |
      |                                                                                       |
  16  |                                                                                       |
+     |                                                                                       |
+     +---------------------------------------------------------------------------------------+
+ 24  |                                                                                       |
+     |                                 uint8_t revision[16]                                  |
+     |                                                                                       |
+ 32  |                                                                                       |
      |                                                                                       |
      +---------------------------------------------------------------------------------------+
 ```

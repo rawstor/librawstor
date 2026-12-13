@@ -556,6 +556,7 @@ rawstd::Task<uint64_t> Backend::_obj_commit_version(
         RawstorFrameObjVersionMemberPayload wire_member{};
         wire_member.logical_index = m.logical_index;
         uuid_to_bytes(m.ost_id, wire_member.ost_id);
+        uuid_to_bytes(m.revision, wire_member.revision);
         size_t off = request.size();
         request.resize(off + sizeof(wire_member));
         memcpy(request.data() + off, &wire_member, sizeof(wire_member));
@@ -1252,7 +1253,11 @@ rawstd::Task<void> Backend::_create_version_frozen(
                         throw;
                     }
                 }
-                members.push_back(mds::WireVersionMember{i, slot.ost_id});
+                members.push_back(
+                    mds::WireVersionMember{
+                        i, slot.ost_id, layout.memberships[i].revision
+                    }
+                );
                 any = true;
             } catch (const std::exception& e) {
                 rawstd_error(

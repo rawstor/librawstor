@@ -69,6 +69,8 @@ struct WireResized {
 struct WireVersionMember {
     uint64_t logical_index;
     RawstdUUID ost_id;
+    /* The chunk's membership record the copy was taken under. */
+    RawstdUUID revision{};
 };
 
 /*

@@ -881,6 +881,9 @@ struct RawstorFrameObjCommitVersionPayload {
 struct RawstorFrameObjVersionMemberPayload {
     uint64_t logical_index;
     uint8_t ost_id[16];
+    /* The chunk's membership record the copy was taken under; nil in an
+     * OBJ_REMOVE_VERSION response. */
+    uint8_t revision[16];
 } RAWSTOR_PACKED;
 
 /* OBJ_COMMIT_VERSION response payload. */
@@ -1174,7 +1177,7 @@ RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjChunkEntry, 34);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjChunkSlot, 21);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameResolveMembershipPayload, 40);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjCommitVersionPayload, 52);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjVersionMemberPayload, 24);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjVersionMemberPayload, 40);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjOperationPayload, 83);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjPlanCreatePayload, 72);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjPlanPayload, 161);

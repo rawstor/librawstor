@@ -970,6 +970,7 @@ rawstd::Task<void> Client::_dispatch(
                     VersionMember{
                         .logical_index = m.logical_index,
                         .ost_id = uuid_of(m.ost_id),
+                        .revision = uuid_of(m.revision),
                     }
                 );
             }

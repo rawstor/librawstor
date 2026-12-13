@@ -142,6 +142,16 @@ int errno_of(const std::function<void()>& call) {
     return 0;
 }
 
+// The copy of chunk `index` on `ost`, under the membership published now.
+VersionMember copy_of(
+    ObjectStore& store, const RawstdUUID& id, uint64_t index,
+    const RawstdUUID& ost
+) {
+    return VersionMember{
+        index, ost, store.open(id, RawstdUUID{}).memberships.at(index).revision
+    };
+}
+
 class ObjectStoreTest : public testing::Test {
 protected:
     rawstor::mdsserver::tests::TmpDir dir;
@@ -748,7 +758,9 @@ TEST_F(ObjectStoreTest, versions_replay_repeated_idempotency_key) {
         RawstdUUID{}, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
     );
     ObjectLayout layout = store.open(id, RawstdUUID{});
-    std::vector<VersionMember> members{{0, layout.chunks[0][0].ost_id}};
+    std::vector<VersionMember> members{
+        copy_of(store, id, 0, layout.chunks[0][0].ost_id)
+    };
 
     RawstdUUID commit_op = make_id();
     uint64_t first = store.commit_version(commit_op, id, version_id, members);
@@ -872,7 +884,7 @@ TEST_F(ObjectStoreTest, remove_rejects_while_version_exists) {
     std::vector<VersionMember> members;
     for (size_t index = 0; index < layout.chunks.size(); ++index) {
         for (const auto& slot : layout.chunks[index]) {
-            members.push_back(VersionMember{index, slot.ost_id});
+            members.push_back(copy_of(store, id, index, slot.ost_id));
         }
     }
     store.commit_version(RawstdUUID{}, id, version_id, members);
@@ -897,7 +909,7 @@ TEST_F(ObjectStoreTest, commit_version_and_open_round_trip) {
     std::vector<VersionMember> members;
     for (size_t index = 0; index < live.chunks.size(); ++index) {
         for (const auto& slot : live.chunks[index]) {
-            members.push_back(VersionMember{index, slot.ost_id});
+            members.push_back(copy_of(store, id, index, slot.ost_id));
         }
     }
     uint64_t revision =
@@ -931,7 +943,9 @@ TEST_F(ObjectStoreTest, a_version_layout_has_no_membership) {
     RawstdUUID version_id = make_id();
     std::vector<VersionMember> members;
     for (size_t index = 0; index < live.chunks.size(); ++index) {
-        members.push_back(VersionMember{index, live.chunks[index][0].ost_id});
+        members.push_back(
+            copy_of(store, id, index, live.chunks[index][0].ost_id)
+        );
     }
     store.commit_version(RawstdUUID{}, id, version_id, members);
 
@@ -1045,7 +1059,8 @@ TEST_F(ObjectStoreTest, an_object_with_a_version_is_listed_once_on_a_location) {
     const std::string location = location_of(store, ost);
 
     store.commit_version(
-        make_id(), id, make_id(), std::vector<VersionMember>{{0, ost}}
+        make_id(), id, make_id(),
+        std::vector<VersionMember>{copy_of(store, id, 0, ost)}
     );
     ASSERT_EQ(list_on(store, location, 0).size(), 1u);
     EXPECT_EQ(rawstd_uuid_cmp(&list_on(store, location, 0)[0], &id), 0);
@@ -1073,7 +1088,7 @@ TEST_F(ObjectStoreTest, list_versions_oldest_first) {
     ObjectLayout live = store.open(id, RawstdUUID{});
     std::vector<VersionMember> members;
     for (const auto& slot : live.chunks[0]) {
-        members.push_back(VersionMember{0, slot.ost_id});
+        members.push_back(copy_of(store, id, 0, slot.ost_id));
     }
 
     EXPECT_TRUE(store.list_versions(id).empty());
@@ -1107,17 +1122,23 @@ TEST_F(ObjectStoreTest, objects_and_versions_share_global_ids) {
     }
     const auto first_ost = store.open(first, {}).chunks[0][0].ost_id;
     const auto second_ost = store.open(second, {}).chunks[0][0].ost_id;
-    store.commit_version({}, first, version, {{0, first_ost}});
+    store.commit_version(
+        {}, first, version, {copy_of(store, first, 0, first_ost)}
+    );
 
     EXPECT_EQ(
         errno_of([&] {
-            store.commit_version({}, second, version, {{0, second_ost}});
+            store.commit_version(
+                {}, second, version, {copy_of(store, second, 0, second_ost)}
+            );
         }),
         EEXIST
     );
     EXPECT_EQ(
         errno_of([&] {
-            store.commit_version({}, first, second, {{0, first_ost}});
+            store.commit_version(
+                {}, first, second, {copy_of(store, first, 0, first_ost)}
+            );
         }),
         EEXIST
     );
@@ -1169,7 +1190,7 @@ TEST_F(ObjectStoreTest, commit_version_rejects_uncovered_chunk) {
 
     // Only chunk 0's own member -- chunk 1 is left uncovered.
     std::vector<VersionMember> members{
-        VersionMember{0, live.chunks[0][0].ost_id},
+        copy_of(store, id, 0, live.chunks[0][0].ost_id),
     };
 
     EXPECT_THROW(
@@ -1188,7 +1209,7 @@ TEST_F(ObjectStoreTest, commit_version_freezes_size_across_a_later_resize) {
     RawstdUUID version_id = make_id();
     uint64_t revision = store.commit_version(
         RawstdUUID{}, id, version_id,
-        {VersionMember{0, live.chunks[0][0].ost_id}}
+        {copy_of(store, id, 0, live.chunks[0][0].ost_id)}
     );
 
     store.resize(RawstdUUID{}, id, 3 * chunk_size);
@@ -1211,7 +1232,7 @@ TEST_F(ObjectStoreTest, remove_version_returns_members_and_unregisters) {
     RawstdUUID version_id = make_id();
     RawstdUUID ost_id = live.chunks[0][0].ost_id;
     store.commit_version(
-        RawstdUUID{}, id, version_id, {VersionMember{0, ost_id}}
+        RawstdUUID{}, id, version_id, {copy_of(store, id, 0, ost_id)}
     );
 
     std::vector<VersionMember> removed =
@@ -1346,7 +1367,9 @@ TEST_F(ObjectStoreTest, reconstruct_replaces_every_existing_object) {
 
     RawstdUUID stale_version = make_id();
     auto stale_ost = store.open(stale_id, {}).chunks[0][0].ost_id;
-    store.commit_version({}, stale_id, stale_version, {{0, stale_ost}});
+    store.commit_version(
+        {}, stale_id, stale_version, {copy_of(store, stale_id, 0, stale_ost)}
+    );
 
     RawstdUUID rebuilt_id = make_id();
     std::vector<ScanRecord> records{
@@ -1803,7 +1826,7 @@ TEST_F(ObjectStoreTest, an_object_is_transferred_to_another_account) {
 
     auto ost = store.open(id, {}).chunks[0][0].ost_id;
     auto version_id = make_id();
-    store.commit_version({}, id, version_id, {{0, ost}});
+    store.commit_version({}, id, version_id, {copy_of(store, id, 0, ost)});
 
     store.transfer(RawstdUUID{}, id, other);
     // Idempotent.
@@ -3313,7 +3336,9 @@ TEST_F(PlanTest, a_member_that_holds_a_version_does_not_leave) {
     ObjectStore& store = make_hosts_store(4);
     RawstdUUID id = make_object(store, 1);
     const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
-    store.commit_version(RawstdUUID{}, id, make_id(), {VersionMember{0, a}});
+    store.commit_version(
+        RawstdUUID{}, id, make_id(), {copy_of(store, id, 0, a)}
+    );
     const Operation move = store.operation_start(
         RawstdUUID{}, operation_on(id, OperationType::migrate, 0, a)
     );
@@ -3563,12 +3588,38 @@ TEST_F(PlanTest, a_version_is_not_registered_on_a_member_that_left) {
     auto commit = [&](const RawstdUUID& member) {
         return errno_of([&] {
             store.commit_version(
-                RawstdUUID{}, id, make_id(), {VersionMember{0, member}}
+                RawstdUUID{}, id, make_id(), {copy_of(store, id, 0, member)}
             );
         });
     };
     EXPECT_EQ(commit(a), ESTALE);
     EXPECT_EQ(commit(b), 0);
+}
+
+// A copy is of the membership it was taken under, even on a member that has
+// not left: one that left and came back would not hold it any more.
+TEST_F(PlanTest, a_copy_of_a_replaced_membership_is_not_registered) {
+    ObjectStore& store = make_hosts_store(4);
+    RawstdUUID id = make_object(store, 1);
+    const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
+    const VersionMember before = copy_of(store, id, 0, a);
+    const Operation grow = store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationType::mirrors, 2)
+    );
+    const Plan plan =
+        store.plan_create(RawstdUUID{}, id, 0, grow.id, make_id());
+    store.plan_publish(make_id(), plan.plan_id, 1);
+    store.plan_close(make_id(), plan.plan_id, 1);
+
+    EXPECT_EQ(
+        errno_of([&] {
+            store.commit_version(RawstdUUID{}, id, make_id(), {before});
+        }),
+        ESTALE
+    );
+    store.commit_version(
+        RawstdUUID{}, id, make_id(), {copy_of(store, id, 0, a)}
+    );
 }
 
 // The removal of an object takes its versions first: refused at the first one,
@@ -3578,7 +3629,7 @@ TEST_F(PlanTest, a_version_is_not_removed_while_a_plan_is_in_flight) {
     RawstdUUID id = make_object(store, 1);
     const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
     const RawstdUUID version = make_id();
-    store.commit_version(RawstdUUID{}, id, version, {VersionMember{0, a}});
+    store.commit_version(RawstdUUID{}, id, version, {copy_of(store, id, 0, a)});
     const Operation grow = store.operation_start(
         RawstdUUID{}, operation_on(id, OperationType::mirrors, 2)
     );

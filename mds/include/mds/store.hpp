@@ -174,10 +174,12 @@ struct Member {
     uint64_t offset;
 };
 
-/* One chunk copy holding a version. */
+/* One chunk copy holding a version. `revision` is the chunk's membership
+ * record the copy was taken under, and nil for a registered one. */
 struct VersionMember {
     uint64_t logical_index;
     RawstdUUID ost_id;
+    RawstdUUID revision{};
 };
 
 /*
