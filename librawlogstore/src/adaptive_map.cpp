@@ -503,28 +503,18 @@ bool AdaptiveMap::export_dense_region(
     return true;
 }
 
-void AdaptiveMap::import_dense_region(const CompactDenseRegion& in) {
+bool AdaptiveMap::import_dense_region(const CompactDenseRegion& in) {
     // OBJ_CREATE carries the exact size and can follow this region during
     // replay. Trailing holes in a dense leaf do not extend the object.
     const uint64_t base = uint64_t(in.reg_idx) * kRegionAus;
-    if (base + kRegionAus > size_aus_) {
-        uint32_t end = kRegionAus;
-        while (end && in.pba[end - 1] == kInvalidPba)
-            --end;
-        if (end && base + end > size_aus_)
-            resize_aus(static_cast<uint32_t>(base + end));
-    }
-    auto& reg = get_or_create_region(in.reg_idx);
-    const auto previous = reg.compact_bytes();
-    if (!reg.dense) {
-        reg.extents.clear();
-        reg.extents.shrink_to_fit();
-        reg.dense = std::make_unique<DenseLeaf>();
-    }
-    compact_bytes_ += reg.compact_bytes() - previous;
-    std::memcpy(reg.dense->pba, in.pba, sizeof(reg.dense->pba));
-    reg.dense->delta_gen.reset();
-    reg.dense->wide_gen.reset();
+    uint32_t end = kRegionAus;
+    while (end && in.pba[end - 1] == kInvalidPba)
+        --end;
+    if (end && base + end > UINT32_MAX)
+        return false;
+
+    auto leaf = std::make_unique<DenseLeaf>();
+    std::memcpy(leaf->pba, in.pba, sizeof(leaf->pba));
     if (in.has_birth_gen) {
         uint32_t min_g = UINT32_MAX;
         bool any_live = false;
@@ -535,15 +525,27 @@ void AdaptiveMap::import_dense_region(const CompactDenseRegion& in) {
                 any_live = true;
             }
         }
-        reg.dense->base_gen = any_live ? min_g : 0;
+        leaf->base_gen = any_live ? min_g : 0;
         for (uint16_t i = 0; i < kRegionAus; ++i) {
             if (in.pba[i] != kInvalidPba) {
-                reg.dense->set_gen(i, in.birth_gen[i]);
+                leaf->set_gen(i, in.birth_gen[i]);
             }
         }
     } else {
-        reg.dense->base_gen = 0;
+        leaf->base_gen = 0;
     }
+
+    if (end && base + end > size_aus_)
+        resize_aus(static_cast<uint32_t>(base + end));
+    auto& reg = get_or_create_region(in.reg_idx);
+    const auto previous = reg.compact_bytes();
+    if (!reg.dense) {
+        reg.extents.clear();
+        reg.extents.shrink_to_fit();
+    }
+    reg.dense = std::move(leaf);
+    compact_bytes_ += reg.compact_bytes() - previous;
+    return true;
 }
 
 void AdaptiveMap::collapse_birth_gen(uint32_t uniform_gen) {

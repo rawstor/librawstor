@@ -30,20 +30,14 @@ public:
     void pread(
         uint64_t offset, void* buf, size_t len, std::function<void(int err)> cb
     ) override {
-        run_io(
-            queue_->pread(fd_, buf, len, static_cast<off_t>(offset)), len,
-            std::move(cb)
-        );
+        run_pread(queue_, fd_, offset, buf, len, std::move(cb));
     }
 
     void pwrite(
         uint64_t offset, const void* buf, size_t len,
         std::function<void(int err)> cb
     ) override {
-        run_io(
-            queue_->pwrite(fd_, buf, len, static_cast<off_t>(offset), false),
-            len, std::move(cb)
-        );
+        run_pwrite(queue_, fd_, offset, buf, len, std::move(cb));
     }
 
     void submit_batch(
@@ -169,14 +163,34 @@ private:
         state->polling = false;
     }
 
-    static DetachedCoro run_io(
-        rawio::Awaitable<size_t> aw, size_t expected_len,
+    static DetachedCoro run_pread(
+        rawio::Queue* queue, int fd, uint64_t offset, void* buf, size_t len,
         std::function<void(int)> cb
     ) {
         int err = 0;
         try {
-            size_t n = co_await aw;
-            if (n != expected_len)
+            size_t n =
+                co_await queue->pread(fd, buf, len, static_cast<off_t>(offset));
+            if (n != len)
+                err = -EIO;
+        } catch (const std::system_error& e) {
+            int code = e.code().value();
+            err = (code > 0) ? -code : (code != 0 ? code : -EIO);
+        }
+        if (cb)
+            cb(err);
+    }
+
+    static DetachedCoro run_pwrite(
+        rawio::Queue* queue, int fd, uint64_t offset, const void* buf,
+        size_t len, std::function<void(int)> cb
+    ) {
+        int err = 0;
+        try {
+            size_t n = co_await queue->pwrite(
+                fd, buf, len, static_cast<off_t>(offset), false
+            );
+            if (n != len)
                 err = -EIO;
         } catch (const std::system_error& e) {
             int code = e.code().value();

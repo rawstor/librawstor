@@ -379,13 +379,14 @@ void Store::Impl::drain_quarantine(bool wait_for_readers) {
         quarantine_.front().free_after_lsn > reusable_lsn_)
         return;
 
-    if (active_disk_readers_.load(std::memory_order_acquire) > 0) {
-        if (!wait_for_readers ||
-            active_async_readers_.load(std::memory_order_acquire) > 0) {
+    uint64_t readers = active_readers_.load(std::memory_order_acquire);
+    if ((readers & 0xFFFFFFFFULL) > 0) {
+        if (!wait_for_readers || (readers >> 32) > 0) {
             return;
         }
-        while (active_disk_readers_.load(std::memory_order_acquire) > 0) {
-            if (active_async_readers_.load(std::memory_order_acquire) > 0)
+        while ((readers = active_readers_.load(std::memory_order_acquire)) !=
+               0) {
+            if ((readers >> 32) > 0)
                 return;
             std::this_thread::yield();
         }
@@ -419,8 +420,10 @@ bool Store::Impl::alloc_aus_locked(uint16_t want_aus, SmallRuns& out_runs) {
 
     while (rem > 0) {
         // 1. O(1) Append mode in active_seg_ if cursor has clean free space
-        // (and not a META seg)
-        if (active_cursor_ < cfg_.seg_aus && !segments_[active_seg_].is_meta) {
+        // (and not a META seg, and keeping reclaimed segments in META reserve)
+        if (active_cursor_ < cfg_.seg_aus && !segments_[active_seg_].is_meta &&
+            (segments_[active_seg_].live_aus > 0 ||
+             free_seg_count_ > kReservedMetaFreeSegs)) {
             uint32_t base_pba = active_seg_ * cfg_.seg_aus + active_cursor_;
             uint16_t run_len = 0;
             uint16_t limit = static_cast<uint16_t>(
@@ -760,6 +763,11 @@ void Store::write_bytes_async(
 ) {
     impl_->write_bytes_async(q, obj_id, byte_off, buf, len, std::move(cb));
 }
+std::optional<WriteResult> Store::try_write_bytes(
+    uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len
+) {
+    return impl_->try_write_bytes(obj_id, byte_off, buf, len);
+}
 void Store::read_bytes_async(
     AsyncIoQueue* q, uint32_t obj_id, uint64_t byte_off, void* buf, size_t len,
     std::function<void(IoResult)> cb, uint64_t snap_gen
@@ -767,6 +775,55 @@ void Store::read_bytes_async(
     impl_->read_bytes_async(
         q, obj_id, byte_off, buf, len, std::move(cb), snap_gen
     );
+}
+Store::DirectReadPlan::DirectReadPlan(DirectReadPlan&& o) noexcept :
+    status(o.status),
+    error(o.error),
+    disk_off(o.disk_off),
+    bytes(o.bytes),
+    owner_(o.owner_) {
+    o.owner_ = nullptr;
+    o.status = Status::Fallback;
+}
+Store::DirectReadPlan&
+Store::DirectReadPlan::operator=(DirectReadPlan&& o) noexcept {
+    if (this != &o) {
+        if (owner_) {
+            owner_->unpin_reader(/*async_reader=*/true);
+        }
+        status = o.status;
+        error = o.error;
+        disk_off = o.disk_off;
+        bytes = o.bytes;
+        owner_ = o.owner_;
+        o.owner_ = nullptr;
+        o.status = Status::Fallback;
+    }
+    return *this;
+}
+Store::DirectReadPlan::~DirectReadPlan() {
+    if (owner_) {
+        owner_->unpin_reader(/*async_reader=*/true);
+        owner_ = nullptr;
+    }
+}
+IoResult Store::DirectReadPlan::finish(bool io_ok) noexcept {
+    Store::Impl* owner = owner_;
+    if (!owner) {
+        return {io_ok ? 0 : EIO};
+    }
+    owner_ = nullptr;
+    owner->unpin_reader(/*async_reader=*/true);
+    bool ok = io_ok && !owner->faulted();
+    if (ok) {
+        owner->reads_total_.fetch_add(1, std::memory_order_relaxed);
+    }
+    return {ok ? 0 : EIO};
+}
+Store::DirectReadPlan Store::begin_direct_read(
+    uint32_t obj_id, uint64_t byte_off, void* buf, size_t len, uint64_t snap_gen
+) {
+    return impl_->begin_direct_read(obj_id, byte_off, buf, len, snap_gen);
 }
 bool Store::discard(uint32_t obj_id, uint32_t lba_au, uint16_t len_aus) {
     return impl_->discard(obj_id, lba_au, len_aus);

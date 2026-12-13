@@ -67,7 +67,7 @@ public:
     bool export_dense_region(
         uint32_t obj_id, uint32_t reg_idx, CompactDenseRegion& out
     ) const;
-    void import_dense_region(const CompactDenseRegion& in);
+    bool import_dense_region(const CompactDenseRegion& in);
 
     // Releases per-AU birth_gen arrays across all dense leaves when no live
     // snapshots remain.

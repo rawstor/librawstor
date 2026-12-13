@@ -619,7 +619,10 @@ bool Store::Impl::enqueue_meta_batch(
             {IoRequest::Op::WRITE, seg_to_disk_offset(cur_seg) + meta_head_off_,
              kBlockAlign, lbuf.ptr}
         );
-        meta_chain_.push_back({new_seg, link_lsn + 1});
+        {
+            WriteGuard lk(mu_);
+            meta_chain_.push_back({new_seg, link_lsn + 1});
+        }
         meta_head_off_ = 0;
         cur_seg = new_seg;
     }

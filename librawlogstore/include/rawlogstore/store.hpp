@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace rawlog {
@@ -83,6 +84,12 @@ public:
         AsyncIoQueue* q, uint32_t obj_id, uint64_t byte_off, const void* buf,
         size_t len, std::function<void(WriteResult)> cb
     );
+    // Non-blocking fast path for aligned writes that fit in the current staging
+    // buffer without flushing. Returns std::nullopt when async staging/flush is
+    // needed (caller should invoke write_bytes_async).
+    std::optional<WriteResult> try_write_bytes(
+        uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len
+    );
     void read_bytes_async(
         AsyncIoQueue* q, uint32_t obj_id, uint64_t byte_off, void* buf,
         size_t len, std::function<void(IoResult)> cb,
@@ -105,6 +112,45 @@ public:
     void read_async(
         AsyncIoQueue* q, uint32_t obj_id, uint32_t lba_au, void* buf,
         uint16_t len_aus, std::function<void(IoResult)> cb,
+        uint64_t snap_gen = kGenInfinity
+    );
+
+    struct Impl;
+
+    // Zero-allocation fast-path plan for callers that drive device I/O directly
+    // (e.g., raw::Backend over rawio::Queue). Holds the reader pin via RAII so
+    // quarantined PBAs cannot be reused until finish() or destruction.
+    // The Store must outlive any live DirectReadPlan.
+    struct DirectReadPlan {
+        enum class Status : uint8_t {
+            Done = 0,
+            DiskRead,
+            Fallback,
+            Error,
+        };
+        Status status = Status::Fallback;
+        int error = 0;
+        uint64_t disk_off = 0;
+        uint32_t bytes = 0;
+
+        DirectReadPlan() = default;
+        DirectReadPlan(const DirectReadPlan&) = delete;
+        DirectReadPlan& operator=(const DirectReadPlan&) = delete;
+        DirectReadPlan(DirectReadPlan&& o) noexcept;
+        DirectReadPlan& operator=(DirectReadPlan&& o) noexcept;
+        ~DirectReadPlan();
+
+        // Release the reader pin and validate store health after disk I/O.
+        IoResult finish(bool io_ok) noexcept;
+
+    private:
+        friend class Store;
+        friend struct Store::Impl;
+        Store::Impl* owner_ = nullptr;
+    };
+
+    DirectReadPlan begin_direct_read(
+        uint32_t obj_id, uint64_t byte_off, void* buf, size_t len,
         uint64_t snap_gen = kGenInfinity
     );
 
@@ -154,8 +200,6 @@ public:
 
     const StoreFormatConfig& config() const;
     StoreStats stats() const;
-
-    struct Impl;
 
 private:
     std::unique_ptr<Impl> impl_;

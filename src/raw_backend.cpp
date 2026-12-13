@@ -255,8 +255,9 @@ RawOpenOpts parse_query_opts(const std::string& query) {
                 }
                 opts.au_size = static_cast<uint32_t>(au);
             } else if (k == "seg_aus") {
-                uint64_t sa = std::stoull(v);
-                if (sa == 0 || sa > 65536 || sa % 64 != 0)
+                size_t idx = 0;
+                uint64_t sa = std::stoull(v, &idx);
+                if (idx != v.size() || sa == 0 || sa > 65536 || sa % 64 != 0)
                     RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
                 opts.seg_aus = static_cast<uint32_t>(sa);
             } else if (k == "direct") {
@@ -271,10 +272,10 @@ RawOpenOpts parse_query_opts(const std::string& query) {
 }
 
 // Lock-free C++20 awaitable bridging callback-based rawlog::Store async ops
-// onto rawio::Queue
-template <class Result>
+// onto rawio::Queue without heap-allocating the starter functor.
+template <class Result, class Starter>
 struct CallbackAwaitable {
-    std::function<void(std::function<void(Result)>)> starter;
+    Starter starter;
     Result result{};
     std::atomic<int> state{0};
 
@@ -292,6 +293,11 @@ struct CallbackAwaitable {
 
     Result await_resume() const noexcept { return result; }
 };
+
+template <class Result, class Starter>
+CallbackAwaitable<Result, Starter> make_callback_awaitable(Starter starter) {
+    return {std::move(starter), Result{}, {0}};
+}
 
 std::mutex g_registry_mu;
 std::unordered_map<std::string, std::weak_ptr<StoreHandle>> g_registry;
@@ -387,6 +393,9 @@ Backend::Backend(Private p, rawio::Queue& queue, const rawstd::URI& location) :
 Backend::~Backend() = default;
 
 rawstd::Task<void> Backend::_connect() {
+    if (!location().authority().empty()) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
     const auto& path = location().path().str();
     if (path.empty()) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
@@ -400,7 +409,7 @@ rawstd::Task<void> Backend::_connect() {
 }
 
 rawstd::Task<void> Backend::_flush_async() {
-    CallbackAwaitable<int> aw{[this](std::function<void(int)> cb) {
+    auto aw = make_callback_awaitable<int>([this](std::function<void(int)> cb) {
         auto completion = _io_adapter->make_completion(std::move(cb));
         try {
             _handle->store->flush_async(
@@ -411,7 +420,7 @@ rawstd::Task<void> Backend::_flush_async() {
             // Retire the registered poll through its normal completion path.
             completion->complete(-EIO);
         }
-    }};
+    });
     if (int err = co_await aw)
         RAWSTD_THROW_SYSTEM_ERROR(-err);
     _handle->require_healthy();
@@ -421,7 +430,7 @@ rawstd::Task<void> Backend::_flush_async() {
 rawstd::Task<void> Backend::_read_bytes_async(
     uint64_t offset, void* buf, size_t len, uint64_t snap_gen
 ) {
-    CallbackAwaitable<rawlog::IoResult> aw{
+    auto aw = make_callback_awaitable<rawlog::IoResult>(
         [this, offset, buf, len,
          snap_gen](std::function<void(rawlog::IoResult)> cb) {
             _handle->store->read_bytes_async(
@@ -429,7 +438,7 @@ rawstd::Task<void> Backend::_read_bytes_async(
                 std::move(cb), snap_gen
             );
         }
-    };
+    );
     if (auto result = co_await aw; !result) {
         RAWSTD_THROW_SYSTEM_ERROR(result.error);
     }
@@ -726,10 +735,9 @@ rawstd::Task<void> Backend::create(
         auto it = _handle->pending_creates.find(key);
         if (it != _handle->pending_creates.end() &&
             it->second.obj_id == obj_id) {
-            ChunkEntry ce = std::move(it->second);
-            ce.create_wake.reset();
-            _handle->chunks.emplace(key, std::move(ce));
-            _handle->pending_creates.erase(it);
+            auto node = _handle->pending_creates.extract(it);
+            node.mapped().create_wake.reset();
+            _handle->chunks.insert(std::move(node));
         }
     }
     create_wake->signal();
@@ -1151,6 +1159,36 @@ rawstd::Task<size_t> Backend::pread(void* buf, size_t size, uint64_t offset) {
 
     if ((offset % rawlog::kBlockAlign) == 0 &&
         (to_read % rawlog::kBlockAlign) == 0) {
+        auto plan = _handle->store->begin_direct_read(
+            _bound_obj_id, offset, buf, to_read, _bound_snap_gen
+        );
+        using Status = rawlog::Store::DirectReadPlan::Status;
+        if (plan.status == Status::Done) {
+            co_return to_read;
+        }
+        if (plan.status == Status::Error) {
+            RAWSTD_THROW_SYSTEM_ERROR(plan.error);
+        }
+        if (plan.status == Status::DiskRead) {
+            bool io_ok = false;
+            try {
+                size_t n = co_await _queue.pread(
+                    _handle->dev->fd(), buf, plan.bytes,
+                    static_cast<off_t>(plan.disk_off)
+                );
+                io_ok = (n == plan.bytes);
+            } catch (const std::system_error& e) {
+                if (e.code().value() == ECANCELED) {
+                    (void)plan.finish(false);
+                    throw;
+                }
+                io_ok = false;
+            }
+            if (auto res = plan.finish(io_ok); !res) {
+                RAWSTD_THROW_SYSTEM_ERROR(res.error);
+            }
+            co_return to_read;
+        }
         co_await _read_bytes_async(offset, buf, to_read, _bound_snap_gen);
         co_return to_read;
     }
@@ -1199,16 +1237,22 @@ rawstd::Task<size_t> Backend::pwrite(
     rawlog::WriteResult result;
     if ((offset % rawlog::kBlockAlign) == 0 &&
         (size % rawlog::kBlockAlign) == 0) {
-        CallbackAwaitable<rawlog::WriteResult> aw{
-            [this, offset, buf,
-             size](std::function<void(rawlog::WriteResult)> cb) {
-                _handle->store->write_bytes_async(
-                    _io_adapter.get(), _bound_obj_id, offset, buf, size,
-                    std::move(cb)
-                );
-            }
-        };
-        result = co_await aw;
+        if (auto fast = _handle->store->try_write_bytes(
+                _bound_obj_id, offset, buf, size
+            )) {
+            result = *fast;
+        } else {
+            auto aw = make_callback_awaitable<rawlog::WriteResult>(
+                [this, offset, buf,
+                 size](std::function<void(rawlog::WriteResult)> cb) {
+                    _handle->store->write_bytes_async(
+                        _io_adapter.get(), _bound_obj_id, offset, buf, size,
+                        std::move(cb)
+                    );
+                }
+            );
+            result = co_await aw;
+        }
     } else {
         result = _handle->store->write_bytes(_bound_obj_id, offset, buf, size);
     }

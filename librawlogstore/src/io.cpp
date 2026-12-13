@@ -301,7 +301,7 @@ bool Store::Impl::write(
                 return false;
             WriteGuard lk2(mu_);
             drain_quarantine(/*wait_for_readers=*/true);
-            if (active_disk_readers_.load(std::memory_order_acquire) > 0)
+            if (disk_reader_count() > 0)
                 return false;
             continue;
         }
@@ -439,7 +439,7 @@ bool Store::Impl::retry_sync_write_action(WriteAction action) {
             return false;
         WriteGuard lk2(mu_);
         drain_quarantine(/*wait_for_readers=*/true);
-        return active_disk_readers_.load(std::memory_order_acquire) == 0;
+        return disk_reader_count() == 0;
     }
     return false;
 }
@@ -789,6 +789,33 @@ bool Store::Impl::write_bytes_impl(
     return true;
 }
 
+std::optional<WriteResult> Store::Impl::try_write_bytes(
+    uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len
+) {
+    if ((byte_off % kBlockAlign) != 0 || (len % kBlockAlign) != 0) {
+        return WriteResult{EINVAL};
+    }
+    // Only attempt the non-blocking fast path when the entire request fits in
+    // one 4 KiB-AU staging batch and compaction is not quiescing writes.
+    if (cfg_.au_size != kBlockAlign ||
+        len > static_cast<size_t>(staging_slots_) * kBlockAlign ||
+        compact_quiesce_.load(std::memory_order_acquire)) {
+        return std::nullopt;
+    }
+    WriteAction action;
+    size_t completed = 0;
+    if (write_bytes_impl(
+            obj_id, byte_off, buf, len, false, action, &completed
+        )) {
+        return WriteResult{0};
+    }
+    if (action == WriteAction::Error || action == WriteAction::NoSpace) {
+        return WriteResult{action == WriteAction::NoSpace ? ENOSPC : EIO};
+    }
+    assert(completed == 0);
+    return std::nullopt;
+}
+
 void Store::Impl::write_bytes_async(
     AsyncIoQueue* q, uint32_t obj_id, uint64_t byte_off, const void* buf,
     size_t len, std::function<void(WriteResult)> cb
@@ -933,13 +960,14 @@ void Store::Impl::read_bytes_async(
     std::function<void(IoResult)> cb, uint64_t snap_gen
 ) {
     if (faulted() || !q || len == 0 || (byte_off % kBlockAlign) != 0 ||
-        (len % kBlockAlign) != 0 || !valid_byte_range(obj_id, byte_off, len)) {
+        (len % kBlockAlign) != 0) {
         cb({EIO});
         return;
     }
     // Let read_async merge contiguous PBAs and split holes, staging slots and
     // fragmented runs (handles unaligned destinations with bounce buffers).
     if (byte_off % cfg_.au_size == 0 && len % cfg_.au_size == 0 &&
+        byte_off / cfg_.au_size <= UINT32_MAX &&
         len / cfg_.au_size <= UINT16_MAX &&
         (snap_gen != kGenInfinity ||
          sub_au_active_.load(std::memory_order_acquire) == 0)) {
@@ -947,6 +975,10 @@ void Store::Impl::read_bytes_async(
             q, obj_id, static_cast<uint32_t>(byte_off / cfg_.au_size), buf,
             static_cast<uint16_t>(len / cfg_.au_size), std::move(cb), snap_gen
         );
+        return;
+    }
+    if (!valid_byte_range(obj_id, byte_off, len)) {
+        cb({EIO});
         return;
     }
     if (snap_gen == kGenInfinity && len < cfg_.au_size &&
@@ -958,6 +990,95 @@ void Store::Impl::read_bytes_async(
         q, obj_id, byte_off, buf, len, std::move(cb), snap_gen
     );
     rawstd::DetachedTask::rethrow_if_pending();
+}
+
+Store::DirectReadPlan Store::Impl::begin_direct_read(
+    uint32_t obj_id, uint64_t byte_off, void* buf, size_t len, uint64_t snap_gen
+) {
+    Store::DirectReadPlan plan;
+    using Status = Store::DirectReadPlan::Status;
+    if (faulted()) {
+        plan.status = Status::Error;
+        plan.error = EIO;
+        return plan;
+    }
+    if (len == 0 || (byte_off % cfg_.au_size) != 0 ||
+        (len % cfg_.au_size) != 0 ||
+        (reinterpret_cast<uintptr_t>(buf) % kBlockAlign) != 0 ||
+        byte_off / cfg_.au_size > UINT32_MAX ||
+        len / cfg_.au_size > UINT16_MAX || len > (1ULL << 30)) {
+        return plan; // Fallback
+    }
+    if (snap_gen == kGenInfinity &&
+        sub_au_active_.load(std::memory_order_acquire) != 0) {
+        return plan; // Fallback
+    }
+
+    const uint32_t lba_au = static_cast<uint32_t>(byte_off / cfg_.au_size);
+    const uint16_t len_aus = static_cast<uint16_t>(len / cfg_.au_size);
+
+    ReadGuard lk(mu_);
+    if (faulted()) {
+        plan.status = Status::Error;
+        plan.error = EIO;
+        return plan;
+    }
+    auto it = objects_.find(obj_id);
+    if (it == objects_.end() || !it->second.has_generation(snap_gen)) {
+        plan.status = Status::Error;
+        plan.error = ENOENT;
+        return plan;
+    }
+    const auto& obj = it->second;
+    if (!obj.contains(lba_au, len_aus)) {
+        plan.status = Status::Error;
+        plan.error = EIO;
+        return plan;
+    }
+
+    const uint32_t first_pba = obj.resolve_pba(lba_au, snap_gen);
+    if (len_aus == 1) {
+        if (first_pba == kInvalidPba) {
+            std::memset(buf, 0, cfg_.au_size);
+            reads_total_.fetch_add(1, std::memory_order_relaxed);
+            plan.status = Status::Done;
+            return plan;
+        }
+        if (lookup_staged_slot(first_pba, static_cast<uint8_t*>(buf))) {
+            reads_total_.fetch_add(1, std::memory_order_relaxed);
+            plan.status = Status::Done;
+            return plan;
+        }
+        pin_reader(/*async_reader=*/true);
+        plan.status = Status::DiskRead;
+        plan.disk_off = pba_to_disk_offset(first_pba);
+        plan.bytes = cfg_.au_size;
+        plan.owner_ = this;
+        return plan;
+    }
+
+    auto is_in_any_staging = [&](uint32_t pba) -> bool {
+        return staging_[0].find_pba(pba) != nullptr ||
+               staging_[1].find_pba(pba) != nullptr;
+    };
+    if (first_pba == kInvalidPba || is_in_any_staging(first_pba)) {
+        return plan; // Fallback
+    }
+    for (uint16_t i = 1; i < len_aus; ++i) {
+        uint32_t npba = obj.resolve_pba(lba_au + i, snap_gen);
+        if (npba == kInvalidPba ||
+            static_cast<uint64_t>(npba) !=
+                static_cast<uint64_t>(first_pba) + i ||
+            is_in_any_staging(npba)) {
+            return plan; // Fallback
+        }
+    }
+    pin_reader(/*async_reader=*/true);
+    plan.status = Status::DiskRead;
+    plan.disk_off = pba_to_disk_offset(first_pba);
+    plan.bytes = static_cast<uint32_t>(len);
+    plan.owner_ = this;
+    return plan;
 }
 
 rawstd::DetachedTask Store::Impl::run_async_read_bytes(
@@ -1071,11 +1192,7 @@ void Store::Impl::read_async_impl(
         void finish(int err, size_t count = 1) {
             if (!batch.finish(err, count))
                 return;
-            if (async_reader)
-                store->active_async_readers_.fetch_sub(
-                    1, std::memory_order_acq_rel
-                );
-            store->active_disk_readers_.fetch_sub(1, std::memory_order_acq_rel);
+            store->unpin_reader(async_reader);
             bool ok = !batch.failed() && !store->faulted();
             if (ok)
                 store->reads_total_.fetch_add(1, std::memory_order_relaxed);
@@ -1136,7 +1253,10 @@ void Store::Impl::read_async_impl(
                 );
                 while (run < max_run && i + run < len_aus) {
                     uint32_t npba = resolve_pba(lba_au + i + run);
-                    if (npba == pba + run && !is_in_any_staging(npba)) {
+                    if (npba != kInvalidPba &&
+                        static_cast<uint64_t>(npba) ==
+                            static_cast<uint64_t>(pba) + run &&
+                        !is_in_any_staging(npba)) {
                         ++run;
                     } else {
                         break;
@@ -1154,11 +1274,7 @@ void Store::Impl::read_async_impl(
                 st = std::make_shared<AsyncReadState>(
                     this, pieces.size(), std::move(cb), track_async_reader
                 );
-                if (track_async_reader)
-                    active_async_readers_.fetch_add(
-                        1, std::memory_order_acq_rel
-                    );
-                active_disk_readers_.fetch_add(1, std::memory_order_acq_rel);
+                pin_reader(track_async_reader);
             }
         }
     }
@@ -1197,21 +1313,6 @@ void Store::Impl::read_async_impl(
         return;
     }
     st->finish(0);
-}
-
-std::vector<std::unique_lock<RmwMutex>>
-Store::Impl::lock_rmw_range(uint32_t obj_id, uint32_t lba, uint16_t count) {
-    // Acquire each stripe once, in ascending order even on wraparound.
-    const size_t first = rmw_stripe(obj_id, lba);
-    const size_t n = std::min<size_t>(count, kNumRmwLocks);
-    const size_t end = first + n;
-    std::vector<std::unique_lock<RmwMutex>> guards;
-    guards.reserve(n);
-    for (size_t i = kNumRmwLocks; i < end; ++i)
-        guards.emplace_back(rmw_locks_[i - kNumRmwLocks]);
-    for (size_t i = first; i < std::min(end, kNumRmwLocks); ++i)
-        guards.emplace_back(rmw_locks_[i]);
-    return guards;
 }
 
 } // namespace rawlog

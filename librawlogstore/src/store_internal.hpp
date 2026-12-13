@@ -145,9 +145,16 @@ struct Store::Impl {
         AsyncIoQueue* q, uint32_t obj_id, uint64_t byte_off, const void* buf,
         size_t len, std::function<void(WriteResult)> cb
     );
+    std::optional<WriteResult> try_write_bytes(
+        uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len
+    );
     void read_bytes_async(
         AsyncIoQueue* q, uint32_t obj_id, uint64_t byte_off, void* buf,
         size_t len, std::function<void(IoResult)> cb,
+        uint64_t snap_gen = kGenInfinity
+    );
+    Store::DirectReadPlan begin_direct_read(
+        uint32_t obj_id, uint64_t byte_off, void* buf, size_t len,
         uint64_t snap_gen = kGenInfinity
     );
 
@@ -866,8 +873,28 @@ struct Store::Impl {
     // Lock ordering: ALWAYS flush lane ownership BEFORE mu_!
     mutable WriterPrefRwLock mu_;
     std::atomic<bool> faulted_{false};
-    mutable std::atomic<uint32_t> active_disk_readers_{0};
-    mutable std::atomic<uint32_t> active_async_readers_{0};
+    // Low 32 bits: active disk readers. High 32 bits: active async readers.
+    static constexpr uint64_t kDiskReaderBit = 1ULL;
+    static constexpr uint64_t kAsyncReaderBit = 1ULL << 32;
+    mutable std::atomic<uint64_t> active_readers_{0};
+
+    void pin_reader(bool async_reader) const noexcept {
+        active_readers_.fetch_add(
+            async_reader ? (kAsyncReaderBit | kDiskReaderBit) : kDiskReaderBit,
+            std::memory_order_acq_rel
+        );
+    }
+    void unpin_reader(bool async_reader) const noexcept {
+        active_readers_.fetch_sub(
+            async_reader ? (kAsyncReaderBit | kDiskReaderBit) : kDiskReaderBit,
+            std::memory_order_acq_rel
+        );
+    }
+    uint32_t disk_reader_count() const noexcept {
+        return static_cast<uint32_t>(
+            active_readers_.load(std::memory_order_acquire)
+        );
+    }
 
     // Group-commit sequence counters for flush piggybacking
     std::atomic<uint64_t> staged_seq_{0};
@@ -927,8 +954,42 @@ struct Store::Impl {
     static size_t rmw_stripe(uint32_t obj_id, uint32_t lba_au) {
         return (static_cast<size_t>(obj_id) * 31 + lba_au) & (kNumRmwLocks - 1);
     }
-    std::vector<std::unique_lock<RmwMutex>>
-    lock_rmw_range(uint32_t obj_id, uint32_t lba, uint16_t count);
+    struct RmwRangeLock {
+        std::array<RmwMutex, kNumRmwLocks>* locks;
+        size_t first;
+        size_t main_end;
+        size_t wrap_end;
+
+        RmwRangeLock(
+            std::array<RmwMutex, kNumRmwLocks>& arr, size_t start, size_t count
+        ) :
+            locks(&arr),
+            first(start),
+            main_end(
+                std::min(start + std::min(count, kNumRmwLocks), kNumRmwLocks)
+            ),
+            wrap_end(
+                start + std::min(count, kNumRmwLocks) > kNumRmwLocks
+                    ? start + std::min(count, kNumRmwLocks) - kNumRmwLocks
+                    : 0
+            ) {
+            for (size_t i = 0; i < wrap_end; ++i)
+                (*locks)[i].lock();
+            for (size_t i = first; i < main_end; ++i)
+                (*locks)[i].lock();
+        }
+        RmwRangeLock(const RmwRangeLock&) = delete;
+        RmwRangeLock& operator=(const RmwRangeLock&) = delete;
+        ~RmwRangeLock() {
+            for (size_t i = main_end; i > first; --i)
+                (*locks)[i - 1].unlock();
+            for (size_t i = wrap_end; i > 0; --i)
+                (*locks)[i - 1].unlock();
+        }
+    };
+    RmwRangeLock lock_rmw_range(uint32_t obj_id, uint32_t lba, uint16_t count) {
+        return RmwRangeLock(rmw_locks_, rmw_stripe(obj_id, lba), count);
+    }
 
     // Deferred sub-AU write-back coalescing cache (for au_size > 4 KiB, e.g. 64
     // KiB HDD)

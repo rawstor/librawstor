@@ -357,7 +357,8 @@ bool Store::Impl::replay_meta_log(const Superblock& sb) {
                     }
                     it = objects_.emplace(dr.obj_id, std::move(obj)).first;
                 }
-                it->second.live.import_dense_region(dr);
+                if (!it->second.live.import_dense_region(dr))
+                    return false;
             }
         } else if (b.flags == kBatchFlagObjMeta) {
             auto it = objects_.find(b.obj_meta.obj_id);
@@ -396,8 +397,10 @@ bool Store::Impl::replay_meta_log(const Superblock& sb) {
         meta_chain_.push_back({cur_seg, expected_lsn});
         if (!dev_->pread_exact(
                 seg_to_disk_offset(cur_seg), seg_buf.ptr, seg_bytes_
-            ))
+            )) {
+            replay_io_error_ = true;
             return false;
+        }
 
         uint32_t pos = 0;
         uint32_t next_seg = kInvalidSeg;

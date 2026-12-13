@@ -5047,6 +5047,150 @@ void test_invalid_batch_does_not_leave_stale_sqe() {
     std::cout << "[PASS] test_invalid_batch_does_not_leave_stale_sqe\n";
 }
 
+void test_direct_read_plan() {
+    using Status = Store::DirectReadPlan::Status;
+    FailInjectMemDevice dev(16ULL << 20);
+    StoreFormatConfig cfg;
+    cfg.total_bytes = dev.size();
+    cfg.au_size = 4096;
+    cfg.seg_aus = 64;
+    auto store = Store::format(&dev, cfg);
+    assert(store != nullptr);
+    assert(store->create_object(1, 32));
+
+    AlignedBuffer buf(8192, 4096);
+    std::memset(buf.ptr, 0xCC, 8192);
+
+    // 1. Hole -> Done + zeroed buffer.
+    {
+        auto reads_before = store->stats().reads_total;
+        auto plan = store->begin_direct_read(1, 0, buf.ptr, 4096);
+        assert(plan.status == Status::Done);
+        std::vector<uint8_t> zeros(4096, 0);
+        assert(std::memcmp(buf.ptr, zeros.data(), 4096) == 0);
+        assert(store->stats().reads_total == reads_before + 1);
+    }
+
+    // 2. Staged AU -> Done without disk I/O.
+    AlignedBuffer w1(4096, 4096);
+    AlignedBuffer w2(4096, 4096);
+    std::memset(w1.ptr, 0x11, 4096);
+    std::memset(w2.ptr, 0x22, 4096);
+    assert(store->write_bytes(1, 0, w1.ptr, 4096));
+    assert(store->write_bytes(1, 4096, w2.ptr, 4096));
+    {
+        std::memset(buf.ptr, 0, 4096);
+        auto plan = store->begin_direct_read(1, 0, buf.ptr, 4096);
+        assert(plan.status == Status::Done);
+        assert(std::memcmp(buf.ptr, w1.ptr, 4096) == 0);
+    }
+
+    // 3. Flushed contiguous 1-AU and 2-AU -> DiskRead + finish(true).
+    assert(store->flush());
+    {
+        std::memset(buf.ptr, 0, 8192);
+        auto reads_before = store->stats().reads_total;
+        auto plan = store->begin_direct_read(1, 0, buf.ptr, 8192);
+        assert(plan.status == Status::DiskRead);
+        assert(plan.bytes == 8192);
+        assert(dev.pread_exact(plan.disk_off, buf.ptr, plan.bytes));
+        assert(plan.finish(true));
+        assert(std::memcmp(buf.bytes(), w1.ptr, 4096) == 0);
+        assert(std::memcmp(buf.bytes() + 4096, w2.ptr, 4096) == 0);
+        assert(store->stats().reads_total == reads_before + 1);
+    }
+
+    // 4. Unaligned buffer -> Fallback.
+    {
+        auto plan = store->begin_direct_read(1, 0, buf.bytes() + 64, 4096);
+        assert(plan.status == Status::Fallback);
+    }
+
+    // 5. Fragmented 2-AU (overwrite LBA 0 so LBA 0 and LBA 1 are
+    // non-contiguous)
+    //    -> Fallback.
+    AlignedBuffer w3(4096, 4096);
+    std::memset(w3.ptr, 0x33, 4096);
+    assert(store->write_bytes(1, 0, w3.ptr, 4096));
+    assert(store->flush());
+    {
+        auto plan = store->begin_direct_read(1, 0, buf.ptr, 8192);
+        assert(plan.status == Status::Fallback);
+    }
+
+    // 6. Deleted snapshot -> Error(ENOENT).
+    uint64_t snap_gen = 0;
+    assert(store->create_snapshot(1, snap_gen));
+    assert(store->delete_snapshot(1, snap_gen));
+    {
+        auto plan = store->begin_direct_read(1, 0, buf.ptr, 4096, snap_gen);
+        assert(plan.status == Status::Error);
+        assert(plan.error == ENOENT);
+    }
+
+    // 7. Reader pin blocks quarantine drain while alive and unpins via RAII
+    //    on destruction without calling finish().
+    {
+        auto plan = store->begin_direct_read(1, 0, buf.ptr, 4096);
+        assert(plan.status == Status::DiskRead);
+        auto moved = std::move(plan);
+        assert(plan.status == Status::Fallback);
+        assert(moved.status == Status::DiskRead);
+
+        // Overwrite LBA 0 and flush, then write an unrelated AU and flush again
+        // so the old PBA becomes LSN-eligible while the reader pin is still
+        // held -> it must remain quarantined until `moved` is destroyed.
+        assert(store->write_bytes(1, 0, w1.ptr, 4096));
+        assert(store->flush());
+        assert(store->try_write_bytes(1, 12288, w2.ptr, 4096)
+                   .value_or(WriteResult{EIO}));
+        assert(store->flush());
+        assert(store->stats().quarantined_aus > 0);
+        // Destroy `moved` without calling finish() -> RAII unpins.
+    }
+    assert(
+        store->try_write_bytes(1, 8192, w2.ptr, 4096).value_or(WriteResult{EIO})
+    );
+    assert(store->flush());
+    assert(store->stats().quarantined_aus == 0);
+
+    // 8. Store faulted during in-flight DirectReadPlan -> finish(true) returns
+    //    EIO, and subsequent begin_direct_read returns Error(EIO).
+    {
+        auto plan = store->begin_direct_read(1, 0, buf.ptr, 4096);
+        assert(plan.status == Status::DiskRead);
+        dev.fail_flush_number = 1;
+        assert(store->write_bytes(1, 4096, w3.ptr, 4096));
+        assert(!store->flush());
+        assert(store->faulted());
+        auto res = plan.finish(true);
+        assert(!res && res.error == EIO);
+    }
+    {
+        auto plan = store->begin_direct_read(1, 0, buf.ptr, 4096);
+        assert(plan.status == Status::Error);
+        assert(plan.error == EIO);
+    }
+
+    // 9. try_write_bytes() on larger AU (>4 KiB) falls back to async without
+    //    staging a partial prefix or asserting when staging is full.
+    {
+        FailInjectMemDevice dev64(32ULL << 20);
+        StoreFormatConfig cfg64;
+        cfg64.total_bytes = dev64.size();
+        cfg64.au_size = 65536;
+        cfg64.seg_aus = 64;
+        auto s64 = Store::format(&dev64, cfg64);
+        assert(s64 != nullptr);
+        assert(s64->create_object(1, 64));
+        std::vector<uint8_t> big(128 * 1024, 0x5A);
+        auto res = s64->try_write_bytes(1, 4096, big.data(), big.size());
+        assert(!res.has_value());
+    }
+
+    std::cout << "[PASS] test_direct_read_plan\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -5159,6 +5303,7 @@ int main(int argc, char** argv) {
     test_async_read_error_allows_reentry();
     test_aligned_byte_read_batches();
     test_flush_avoids_map_scan();
+    test_direct_read_plan();
     std::cout << "ALL TESTS PASSED!\n";
     return 0;
 }

@@ -140,7 +140,7 @@ bool Store::Impl::prepare_impl(
                     return false;
                 WriteGuard lk2(mu_);
                 drain_quarantine(/*wait_for_readers=*/true);
-                if (active_disk_readers_.load(std::memory_order_acquire) > 0)
+                if (disk_reader_count() > 0)
                     return false;
                 continue;
             }

@@ -181,7 +181,7 @@ At format time, `au_size` selects a power of two from 4 KiB (default) to
 1 MiB. Larger allocation units still provide atomicity only per 4 KiB block.
 The segment size defaults to 4 MiB or 64 allocation units, whichever is
 larger. Set `seg_aus` to a multiple of 64 up to 65536, keeping each segment
-below 4 GiB. Allow room for the aligned superblocks and at least four
+at most 1 GiB. Allow room for the aligned superblocks and at least four
 segments. For example, use `size=512M&au_size=1M` for 1 MiB units.
 
 ### Account
