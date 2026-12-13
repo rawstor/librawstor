@@ -1018,7 +1018,7 @@ during a joint change. A version's members have neither.
 ### ObjCommitVersion — 52 bytes, then members
 
 Registers a version: `nmembers` ObjVersionMember records follow, one per
-chunk copy that holds it. `OBJ_REMOVE_VERSION` replies with the same records (the
+chunk copy that holds it, each a member its chunk has (`-ESTALE` otherwise). `OBJ_REMOVE_VERSION` replies with the same records (the
 copies to destroy).
 
 ```text
@@ -1169,7 +1169,8 @@ state, `PUBLISH`, `CLOSE` and `ABORT` move the plan on, all four with the
 owner's `generation` (`-ESTALE` for an older one). The membership records a
 plan names are read by `RESOLVE_MEMBERSHIP`. `RELEASED` records that a copy
 the plan leaves behind -- a replaced one of a closed plan, an added one of an
-aborted one -- is gone. An unknown plan is `-ENOENT`.
+aborted one -- is gone. An unknown plan is `-ENOENT`, which an ended one with
+nothing left to release becomes a day later.
 
 `OBJ_PLAN_RELEASES` names the object, not a plan: it answers with an ObjRelease
 record for every such copy of the object's chunks that is not released yet, so

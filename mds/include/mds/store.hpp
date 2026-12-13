@@ -485,7 +485,8 @@ public:
      * id (like every object id -- client-generated, single point of
      * generation, see docs/mds.md). Nil is reserved for the live version
      * (EINVAL), and a UUID already used by an object or version returns
-     * EEXIST. Every chunk must be covered (EINVAL). The version stores
+     * EEXIST. Every chunk must be covered (EINVAL), by members it has: ESTALE
+     * for another one. The version stores
      * the descriptor at commit time. Returns the bumped revision.
      */
     uint64_t commit_version(

@@ -115,6 +115,8 @@ constexpr const char* SCHEMA =
     "  result BLOB NOT NULL,"
     "  created_at INTEGER NOT NULL"
     ") WITHOUT ROWID;"
+    "CREATE INDEX IF NOT EXISTS applied_mutations_by_id"
+    " ON applied_mutations(id);"
     /*
      * The operation of an object (docs/migration.md, "MDS side"), at most
      * one: `type`, `from_ost`, `to_ost` and `width` are what it asks for,
@@ -361,7 +363,20 @@ std::optional<std::vector<unsigned char>> replay_mutation(
     return select->column_blob(2);
 }
 
-/* Inside the mutation's own transaction; also drops expired records. */
+/*
+ * The rows of `plan_changes c JOIN plans r` whose copy an ended
+ * plan left behind and nobody released yet: the members that left a closed
+ * plan, the ones an aborted one added.
+ */
+#define SQL_RELEASE_PENDING                                                    \
+    "NOT c.released AND ((r.state = 3 AND c.added = 0)"                        \
+    " OR (r.state = 4 AND c.added = 1))"
+
+/*
+ * Inside the mutation's own transaction; also drops expired records, and the
+ * ended plans that nothing needs any more: no copy left to release and no
+ * record a repeated request could answer with them.
+ */
 void record_mutation(
     Database& db, const RawstdUUID& idempotency_key, MutationType type,
     const RawstdUUID& id, const std::vector<unsigned char>& result
@@ -392,6 +407,15 @@ void record_mutation(
         .bind_blob(4, result.data(), result.size())
         .bind_int64(5, now)
         .step();
+    // Past the insert: the plan this mutation ended has its record.
+    db.prepare(
+          "DELETE FROM plans WHERE state IN (3, 4)"
+          " AND plan_id NOT IN (SELECT id FROM applied_mutations)"
+          " AND plan_id NOT IN (SELECT c.plan_id FROM plan_changes c"
+          " JOIN plans r ON r.plan_id = c.plan_id"
+          " WHERE " SQL_RELEASE_PENDING ");"
+    )
+        ->step();
 }
 
 std::vector<unsigned char>
@@ -1273,15 +1297,6 @@ std::optional<Operation> ObjectStore::operation(const RawstdUUID& object) {
 }
 
 namespace {
-
-/*
- * The rows of `plan_changes c JOIN plans r` whose copy an ended
- * plan left behind and nobody released yet: the members that left a closed
- * plan, the ones an aborted one added.
- */
-#define SQL_RELEASE_PENDING                                                    \
-    "NOT c.released AND ((r.state = 3 AND c.added = 0)"                        \
-    " OR (r.state = 4 AND c.added = 1))"
 
 std::vector<RawstdUUID>
 releases_of_chunk(Database& db, const RawstdUUID& object, uint64_t offset) {
@@ -3247,25 +3262,21 @@ uint64_t ObjectStore::commit_version(
         }
     }
 
-    // A copy taken on a member that a plan has taken out of its chunk since
-    // is not registered: its OST is due to release the chunk.
+    // A copy is registered on the members its chunk has now: the OST of one
+    // that left is due to release the chunk. No plan is in flight here, so the
+    // published record names them all.
     {
-        auto left = _db->prepare(
-            "SELECT 1 FROM plan_changes c"
-            " JOIN plans r ON r.plan_id = c.plan_id"
-            " WHERE r.object_id = ?1 AND r.offset = ?2"
-            " AND c.ost_id = ?3 AND NOT c.added AND r.state = 3"
-            " AND NOT EXISTS (SELECT 1 FROM slots s"
-            " WHERE s.object_id = ?1 AND s.offset = ?2"
-            " AND s.ost_id = ?3 AND " SQL_IN_LAYOUT ") LIMIT 1;"
+        auto member = _db->prepare(
+            "SELECT 1 FROM slots s WHERE s.object_id = ? AND s.offset = ?"
+            " AND s.ost_id = ? AND " SQL_IN_LAYOUT " LIMIT 1;"
         );
         for (const VersionMember& m : members) {
-            left->reset();
-            left->bind_blob(1, id.bytes, sizeof(id.bytes))
+            member->reset();
+            member->bind_blob(1, id.bytes, sizeof(id.bytes))
                 .bind_int64(2, m.logical_index * descriptor.chunk_size)
                 .bind_blob(3, m.ost_id.bytes, sizeof(m.ost_id.bytes));
-            if (left->step()) {
-                rawstd_error("A version member has left its chunk\n");
+            if (!member->step()) {
+                rawstd_error("A version member is not in its chunk\n");
                 RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
             }
         }

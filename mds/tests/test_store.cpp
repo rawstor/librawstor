@@ -1035,46 +1035,22 @@ TEST_F(ObjectStoreTest, list_objects_on_a_location) {
     EXPECT_EQ(listed, ids.size());
 }
 
-TEST_F(ObjectStoreTest, list_objects_on_a_location_counts_version_members) {
+TEST_F(ObjectStoreTest, an_object_with_a_version_is_listed_once_on_a_location) {
     ObjectStore& store = make_store();
     RawstdUUID id = make_id();
     store.create(
         RawstdUUID{}, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
     );
-    ObjectLayout layout = store.open(id, RawstdUUID{});
-    RawstdUUID slot_ost = layout.chunks[0][0].ost_id;
-    // A location that holds no slot of the object, but one of its versions.
-    RawstdUUID other{};
-    auto topology = store.topology();
-    for (const auto& ost : topology->osts()) {
-        if (rawstd_uuid_cmp(&ost.id, &slot_ost) != 0) {
-            other = ost.id;
-            break;
-        }
-    }
-    ASSERT_FALSE(rawstd_uuid_is_nil(&other));
-    const std::string slot_location = location_of(store, slot_ost);
-    const std::string other_location = location_of(store, other);
-    EXPECT_TRUE(list_on(store, other_location, 0).empty());
+    const RawstdUUID ost = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
+    const std::string location = location_of(store, ost);
 
-    RawstdUUID version_id = make_id();
     store.commit_version(
-        make_id(), id, version_id, std::vector<VersionMember>{{0, other}}
+        make_id(), id, make_id(), std::vector<VersionMember>{{0, ost}}
     );
-    ObjectLayout version = store.open(id, version_id);
-    ASSERT_EQ(version.chunks.size(), 1u);
-    ASSERT_EQ(version.chunks[0].size(), 1u);
-    EXPECT_EQ(rawstd_uuid_cmp(&version.chunks[0][0].ost_id, &other), 0);
-    EXPECT_TRUE(store.members_on(other).empty());
-    ASSERT_EQ(list_on(store, other_location, 0).size(), 1u);
-    EXPECT_EQ(rawstd_uuid_cmp(&list_on(store, other_location, 0)[0], &id), 0);
-    EXPECT_EQ(list_on(store, slot_location, 0).size(), 1u);
+    ASSERT_EQ(list_on(store, location, 0).size(), 1u);
+    EXPECT_EQ(rawstd_uuid_cmp(&list_on(store, location, 0)[0], &id), 0);
     // A trailing '/' does not make another location.
-    EXPECT_EQ(list_on(store, slot_location + "/", 0).size(), 1u);
-
-    // Once the version is gone nothing is held there.
-    store.remove_version(make_id(), id, version_id);
-    EXPECT_TRUE(list_on(store, other_location, 0).empty());
+    EXPECT_EQ(list_on(store, location + "/", 0).size(), 1u);
 }
 
 TEST_F(ObjectStoreTest, list_objects_on_an_unknown_location_is_enoent) {
@@ -3457,6 +3433,47 @@ TEST_F(PlanTest, a_retry_does_not_answer_with_what_came_after) {
         }),
         ESTALE
     );
+}
+
+// An ended plan stays while a copy it left is to be released, or while a
+// repeated request may be answered with it; the next mutation drops it then.
+TEST_F(PlanTest, an_ended_plan_nothing_needs_is_dropped) {
+    ObjectStore& store = make_hosts_store(4);
+    RawstdUUID id = make_object(store, 1);
+    const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
+    const Operation move = store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationType::migrate, 0, a)
+    );
+    const Plan plan =
+        store.plan_create(RawstdUUID{}, id, 0, move.id, make_id());
+    store.plan_publish(RawstdUUID{}, plan.plan_id, 1);
+    // Requests without a key leave no record.
+    store.plan_close(RawstdUUID{}, plan.plan_id, 1);
+    // A mutation with a key: the ones that leave records prune.
+    auto mutate = [&] { store.transfer(make_id(), id, make_id()); };
+
+    mutate();
+    EXPECT_TRUE(store.find_plan(plan.plan_id));
+    store.plan_released(plan.plan_id, a);
+    mutate();
+    EXPECT_FALSE(store.find_plan(plan.plan_id));
+    EXPECT_EQ(errno_of([&] { store.plan_released(plan.plan_id, a); }), ENOENT);
+}
+
+TEST_F(PlanTest, an_ended_plan_with_a_record_to_repeat_stays) {
+    ObjectStore& store = make_hosts_store(4);
+    RawstdUUID id = make_object(store, 1);
+    const Operation grow = store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationType::mirrors, 2)
+    );
+    const Plan plan =
+        store.plan_create(RawstdUUID{}, id, 0, grow.id, make_id());
+    store.plan_publish(make_id(), plan.plan_id, 1);
+    const RawstdUUID key = make_id();
+    store.plan_close(key, plan.plan_id, 1);
+
+    store.transfer(make_id(), id, make_id());
+    EXPECT_EQ(store.plan_close(key, plan.plan_id, 1).state, PlanState::closed);
 }
 
 // A copy taken on a member that a plan has taken out since is not registered.
