@@ -49,6 +49,7 @@ nav:
       - Accounts: accounts.md
       - Mirroring: mirroring.md
       - Migration: migration.md
+      - RawLogStore: rawlogstore.md
       - Security: security.md
       - Multi-attach: multiattach.md
       - CASPaxos: caspaxos.md

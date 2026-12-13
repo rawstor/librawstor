@@ -18,6 +18,7 @@ Design:
 - [Security](security.md) -- planned authentication, authorization, TLS, accounts and at-rest encryption, in stages.
 - [Mirroring](mirroring.md) -- N-way mirror failure model and recovery.
 - [Migration](migration.md) -- changing a chunk's members: mirror count, moving a disk between locations, draining a location.
+- [RawLogStore](rawlogstore.md) -- local Redirect-on-Write storage engine with unified DATA/META segment pool and native snapshots.
 - [CASPaxos](caspaxos.md) -- a replicated register without a leader: acceptors and coroutine-based proposers.
 - [Multi-attach](multiattach.md) -- several writer processes of one mirrored object, in stages.
 
