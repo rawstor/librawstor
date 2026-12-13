@@ -28,9 +28,7 @@ numbers its stages separately.
 | `OBJ_COMMIT_VERSION` / `OBJ_REMOVE_VERSION` / `LIST_VERSIONS` | 2 | ✅ | `mds/src/client.cpp`, `src/mds_backend.cpp` |
 | Client-generated `version_id`, CoW in descending chunk order | 2 | ✅ | `src/mds_backend.cpp` |
 | Write barrier across a version: `FREEZE`/`THAW` on every DATA member of every chunk, with a lease | 2 | ✅ | `ost/src/freeze_gate.cpp`, `src/target.cpp`, `src/mds_backend.cpp` |
-| Version confirmation: `PENDING`/`VALID`, `OBJ_CONFIRM_VERSION` | 2 | ❌ | [plan](#confirming-a-version-not-implemented) |
-| Collecting expired `PENDING` versions | 2 | ❌ | [plan](#confirming-a-version-not-implemented) |
-| Native copies marked confirmed, so `--reconstruct` registers only those | 2 | ❌ | [plan](#confirming-a-version-not-implemented) |
+| Native copies marked as registered, so `--reconstruct` registers only those | 2 | ❌ | [plan](#a-version-the-database-lost) |
 | Native CoW: `zfs://` | 2 | ✅ | `src/zfs_backend.cpp` |
 | Native CoW: `lvm://` (classic snapshot) | 2 | ✅ | `src/lvm_backend.cpp` |
 | Native CoW: `lvm://` (thin) | 2 | ❌ | — |
@@ -758,13 +756,13 @@ create_version(id, version_id):
           all chunks before the first CoW)                  token = version_id, lease 30 s)
   OST*:   FREEZE -> new writes wait, admitted ones drain, the member is flushed, then it answers
   OST*:   each IN-SYNC member -> backend CoW (zfs snapshot zvol@s<version_id> / lvcreate -s)
+  client: THAW every member                               (writes resume; ESTALE = lease ran
+                                                           out, the call fails)
   MDS:    OBJ_COMMIT_VERSION -> add objects[version_id] with origin_id = id and the
                              descriptor at commit, and slots for the IN-SYNC set
                              revision++ -- EEXIST for any UUID already in objects,
-                             EINVAL for a nil version_id (reserved for the live version)
-  client: THAW every member                               (writes resume; ESTALE = lease ran
-                                                           out, the version is removed again
-                                                           and the call fails)
+                             EINVAL for a nil version_id (reserved for the live version),
+                             ESTALE once a chunk's members changed since they were resolved
   read:   client SET_OBJECT(id, version_id) -> OST serves that version
 ```
 
@@ -782,10 +780,10 @@ sequenceDiagram
     B-->>C: frozen
     C->>A: CREATE_VERSION(version_id): native CoW
     C->>B: CREATE_VERSION(version_id): native CoW
-    C->>M: OBJ_COMMIT_VERSION(id, version_id, members = {a, b})
-    M-->>C: revision++
     C->>A: THAW(version_id)
     C->>B: THAW(version_id)
+    C->>M: OBJ_COMMIT_VERSION(id, version_id, members = {a, b})
+    M-->>C: revision++
     Note over C,M: later: SET_OBJECT(id, version_id) reads that version
 ```
 
@@ -817,8 +815,8 @@ of one member may be connected to any of them.
   is not a consistent point.
 - **The lease length** of a whole object is 30 s plus 2 s per chunk (the CoW
   of the chunks runs one after another), at most the server's 10 min cap; an
-  object so large that its CoW outlasts that fails with `-ESTALE` and its
-  version is removed (renewing the lease in flight is not implemented).
+  object so large that its CoW outlasts that fails with `-ESTALE` and registers
+  no version (renewing the lease in flight is not implemented).
 - **The lease** is what keeps a holder that died between `FREEZE` and `THAW`
   from stopping the writers for good: when it runs out the member thaws by
   itself, and the late `THAW` reports it.
@@ -829,12 +827,28 @@ of one member may be connected to any of them.
   meanwhile — and only then starts the descending-index CoW, so the version is
   one point in time across the object and not one per chunk (a write acked on
   chunk 1 before a write to chunk 0 is in the version only if the
-  second one is too). It thaws after `OBJ_COMMIT_VERSION`, on failure too. A
-  `THAW` that does not succeed -- `-ESTALE` (the lease ran out) or any other
+  second one is too). It thaws once every copy is made, on failure too, and
+  registers the version with `OBJ_COMMIT_VERSION` only after every `THAW`
+  succeeded: a `THAW` answering `-ESTALE` (the lease ran out) or any other
   error (the member could not be asked, so it is unknown whether the lease
-  held) -- leaves the version unverified: it removes the version it just
-  registered and fails with that error. A failed freeze of any member thaws
-  the ones already frozen and fails the version before anything is CoW'd.
+  held) fails the version. A failed freeze of any member thaws the ones
+  already frozen and fails the version before anything is CoW'd.
+- **The members may change after they are resolved.** The commit names the
+  membership record each copy was taken under, and the MDS refuses it
+  (`-ESTALE`) once another one is published: a member added since holds no
+  copy, and one that left and came back no longer does.
+- **A version that is not registered leaves no copies.** When copying or a
+  `THAW` fails, the MDS refuses the commit, or its answer is lost, the client
+  asks the MDS, on a connection of its own, to give the version id up
+  (`OBJ_REMOVE_VERSION`, `val` = 1). The MDS does so only for an unregistered
+  one, and accepts no commit of it afterwards, so no other call under that id
+  -- a concurrent one, or a repeat -- can register what is then destroyed. A
+  registered one is answered with `-EEXIST` and keeps its copies: a call whose
+  commit was not answered has then succeeded. Copies are destroyed only on
+  that answer; without one -- the MDS cannot be reached, or does not show the
+  object to the caller -- they stay. The call fails for good (`-ECANCELED`
+  where the cause could pass), and another version id is the way to try again;
+  the version list says whether a commit of unknown outcome went through.
 - **A bare `CREATE_VERSION`** (no `FREEZE` before it, e.g. an older client)
   takes the same barrier itself for the length of the call, so the OST never
   snapshots under a write either way; only the cross-member and cross-chunk
@@ -850,39 +864,14 @@ of one member may be connected to any of them.
   writes. Serve such a zvol through `rawstor-ost` (an `ost://` location backed
   by `zfs://`) to get the barrier, or stop the writers first.
 
-### Confirming a version (not implemented)
+### A version the database lost
 
-A version is registered by `OBJ_COMMIT_VERSION` *before* the members are
-thawed, so a version whose barrier turns out not to have held is registered for
-a moment and then removed again. That removal is best effort: if it fails (the
-MDS is unreachable, the caller dies), the version stays registered although it
-is not one consistent point in time, and nothing tells it from a good one.
-
-The plan closes this with a state on the version, so that a version is only
-visible once the orchestrator has verified its barrier:
-
-- **`PENDING` / `VALID`.** `OBJ_COMMIT_VERSION` registers the version as
-  `PENDING`: `rawstor version list`, `SET_OBJECT` of its `version_id` and `RESOLVE_OBJECT`
-  do not see it. After every member answered `THAW` successfully the
-  orchestrator sends `OBJ_CONFIRM_VERSION` (idempotent, like the other
-  mutations) and the version becomes `VALID`. A `THAW` that failed or answered
-  `-ESTALE` leaves it `PENDING`; the orchestrator removes it at once if it can.
-- **Collecting `PENDING`.** A `PENDING` version older than a threshold above
-  the longest lease (the OST caps one at 10 min; the plan uses 15 min) is
-  garbage, whoever left it: a dead orchestrator, a failed rollback, a barrier
-  that did not hold. Collecting it means unregistering it on the MDS and
-  destroying its native copies on the members, as `OBJ_REMOVE_VERSION` and the
-  fan-out destroy already do. The MDS does not talk to OSTs for data, so the
-  executor is the client: every `rawstor version create`, and a `rawstor` command for
-  the purpose, sweep the expired `PENDING` versions they find. Having the MDS
-  do the destroy itself is the alternative, and changes what the MDS is.
-- **Reconstruct.** `--reconstruct` rebuilds the version records from the OSTs
-  when the MDS database is gone, and cannot tell a version whose barrier held
-  from one whose lease ran out. After `OBJ_CONFIRM_VERSION` the orchestrator
-  marks each native copy (a user property on the ZFS snapshot, next to
-  `snapdev`) as confirmed, and the scan registers only the marked ones. A crash
-  between the confirmation on the MDS and the marks leaves a valid version
-  unmarked: reconstruct then leaves it out, which is the safe side.
+The MDS registers only versions whose barrier held. `--reconstruct`, which
+rebuilds the version records from the OSTs, cannot tell those from copies that
+a failed or abandoned `rawstor version create` left behind: one that died before
+it removed them, or could not reach a member to do it. Telling them apart takes
+a mark on each native copy, written once the version is registered (not
+implemented).
 
 - **`version` in chunk identity = `version_id`** (nil = live). One namespace, no
   separate counter.

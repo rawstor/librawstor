@@ -20,6 +20,8 @@
 #include <cstdint>
 
 namespace rawstor {
+
+class Target;
 namespace mds {
 
 struct WireSlot {
@@ -69,6 +71,8 @@ struct WireResized {
 struct WireVersionMember {
     uint64_t logical_index;
     RawstdUUID ost_id;
+    /* The chunk's membership record the copy was taken under. */
+    RawstdUUID revision{};
 };
 
 /*
@@ -131,19 +135,26 @@ private:
     rawstd::Task<std::vector<RawstdUUID>>
     _obj_list_versions(const RawstdUUID& id);
 
-    /* Unregisters and returns the member set for the fan-out destroy. */
+    /* Unregisters and returns the member set for the fan-out destroy. With
+     * `give_up`, only burns an unregistered `version_id` (EEXIST for a
+     * registered one). */
     rawstd::Task<std::vector<WireVersionMember>> _obj_remove_version(
         const RawstdUUID& idempotency_key, const RawstdUUID& id,
-        const RawstdUUID& version_id
+        const RawstdUUID& version_id, bool give_up = false
     );
+
+    // Has the MDS give `version_id` up: 0 once it has, or the errno it was not
+    // done with, EEXIST for a registered one.
+    rawstd::Task<int>
+    _give_up_version(const RawstdUUID& id, const RawstdUUID& version_id);
 
     rawstd::Task<void> _connect() override;
 
-    // create_version() below with every member's write barrier already held
-    // by the caller: the CoW of each chunk, then the commit.
-    rawstd::Task<void> _create_version_frozen(
-        const RawstdUUID& idempotency_key, const RawstdUUID& id,
-        const RawstdUUID& version_id, const WireLayout& layout
+    // The CoW of each chunk for create_version() below, which holds every
+    // member's write barrier: fills `members` with the copies there are.
+    rawstd::Task<void> _copy_version(
+        const RawstdUUID& version_id, const WireLayout& layout,
+        std::vector<mds::WireVersionMember>& members
     );
 
     // Shared by remove_version() below.
@@ -241,19 +252,21 @@ public:
     // logical index, so a crash midway always leaves a hole at the low
     // indices -- the reconstruct scan tells that apart from a
     // legitimately shorter, pre-resize version), then registers the
-    // surviving membership. v1 caveat (see the design doc): assumes no
-    // concurrent writer -- see below. `offset`
+    // surviving membership under the revisions it was resolved with. v1 caveat
+    // (see the design doc): assumes no concurrent writer -- see below. `offset`
     // is always 0, same reason as resize() above.
     //
     // The write barrier: before any chunk is touched, every DATA member of
     // every chunk is frozen (RAWSTOR_CMD_FREEZE, Target::freeze()) with the
     // version id as the holder's token -- new writes wait, admitted ones are
-    // drained and flushed -- and they are thawed once the version is
-    // committed (or the attempt failed). All chunks are frozen before the
-    // first one is CoW'd, so the version is one point in time across the
-    // object, not one per chunk. If a freeze lease ran out meanwhile (THAW
-    // answers ESTALE) the version is not such a point: it is removed again
-    // and the call fails.
+    // drained and flushed -- and they are thawed once every copy is made (or
+    // the attempt failed). All chunks are frozen before the first one is
+    // CoW'd, so the version is one point in time across the object, not one
+    // per chunk. It is registered only after every THAW succeeded: a freeze
+    // lease that ran out (ESTALE) leaves no such point. A version that does
+    // not get registered, for that or because the MDS refuses it, has its id
+    // given up and its copies removed; the call fails for good, with ECANCELED
+    // where the cause could have passed.
     rawstd::Task<void> create_version(
         const RawstdUUID& idempotency_key, const RawstdUUID& id,
         uint64_t offset, const RawstdUUID& version_id

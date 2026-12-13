@@ -72,10 +72,9 @@ deciding how to deploy.
   or stop the writers first. See [MDS design](mds.md).
 - **Very large objects can outlast the lease.** The barrier lease is capped
   at 10 minutes and is not renewed in flight; an object whose copy-on-write
-  takes longer fails with `-ESTALE` and its version is removed.
+  takes longer fails with `-ESTALE` and registers no version.
 - **No thin LVM backend.** `lvm://` versions are classic snapshots.
-- **Confirming a version** after the fact is not implemented, and a
-  reconstruct of the chunk layout skips version records.
+- **A reconstruct of the chunk layout skips version records.**
 
 ## Front ends
 

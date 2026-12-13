@@ -220,6 +220,14 @@ rawstd::URI chunk_slot_target(
     return ret.with_param("rev", revision_string);
 }
 
+RawstdUUID draw_key() {
+    RawstdUUID ret;
+    if (rawstd_uuid7_init(&ret) != 0) {
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
+    return ret;
+}
+
 // Every real member's own bare location of the chunk at `index` -- for
 // Backend::meta() below, unlike chunk_targets() below
 // (identity-bearing target URIs, for the client-facing multi-chunk
@@ -556,6 +564,7 @@ rawstd::Task<uint64_t> Backend::_obj_commit_version(
         RawstorFrameObjVersionMemberPayload wire_member{};
         wire_member.logical_index = m.logical_index;
         uuid_to_bytes(m.ost_id, wire_member.ost_id);
+        uuid_to_bytes(m.revision, wire_member.revision);
         size_t off = request.size();
         request.resize(off + sizeof(wire_member));
         memcpy(request.data() + off, &wire_member, sizeof(wire_member));
@@ -604,7 +613,7 @@ Backend::_obj_list_versions(const RawstdUUID& id) {
 
 rawstd::Task<std::vector<WireVersionMember>> Backend::_obj_remove_version(
     const RawstdUUID& idempotency_key, const RawstdUUID& id,
-    const RawstdUUID& version_id
+    const RawstdUUID& version_id, bool give_up
 ) {
     RawstorFrameObjOp request{
         .head =
@@ -614,7 +623,10 @@ rawstd::Task<std::vector<WireVersionMember>> Backend::_obj_remove_version(
                 .cid = 0,
             },
         .payload = {
-            .id = {}, .idempotency_key = {}, .version_id = {}, .val = 0
+            .id = {},
+            .idempotency_key = {},
+            .version_id = {},
+            .val = give_up ? 1u : 0u
         },
     };
     uuid_to_bytes(id, request.payload.id);
@@ -1170,11 +1182,11 @@ rawstd::Task<void> Backend::create_version(
         }
     }
 
+    std::vector<mds::WireVersionMember> members;
+    bool copying = !error;
     if (!error) {
         try {
-            co_await _create_version_frozen(
-                idempotency_key, id, version_id, layout
-            );
+            co_await _copy_version(version_id, layout, members);
         } catch (...) {
             error = std::current_exception();
         }
@@ -1192,41 +1204,120 @@ rawstd::Task<void> Backend::create_version(
             }
         }
     }
+    /*
+     * A THAW that did not succeed -- the lease ran out (ESTALE), or the
+     * member could not be asked at all -- leaves it unknown whether writes
+     * were let through before every copy existed: not a consistent point.
+     */
+    if (!error) {
+        error = thaw_error;
+    }
 
-    if (error) {
+    // Registered only now that every member kept the barrier to the end. The
+    // MDS refuses it if a chunk's members changed since they were resolved.
+    bool unknown = false;
+    if (!error) {
+        try {
+            co_await _obj_commit_version(
+                idempotency_key, id, version_id, members
+            );
+        } catch (const std::system_error& e) {
+            const int code = e.code().value();
+            unknown = code != EBUSY && code != ESTALE && code != EINVAL &&
+                      code != ENOENT && code != EEXIST && code != ECANCELED;
+            error = std::current_exception();
+        }
+    }
+
+    if (!error) {
+        co_return;
+    }
+    // Nothing was copied: the call may be repeated as it is.
+    if (!copying) {
         std::rethrow_exception(error);
     }
-    if (thaw_error) {
-        /*
-         * A THAW that did not succeed -- the lease ran out (ESTALE), or the
-         * member could not be asked at all -- leaves it unknown whether
-         * writes were let through before every copy existed: not a
-         * verified consistent point. Unregister it and report the failure.
-         */
-        try {
-            RawstdUUID key;
-            if (rawstd_uuid7_init(&key) == 0) {
-                co_await _remove_version(key, id, version_id);
-            }
-        } catch (const std::exception& e) {
-            rawstd_error("Version rollback: %s\n", e.what());
+
+    /*
+     * Another attempt under this version id could take these copies for its
+     * own, or have registered them. So the MDS is asked to give the id up,
+     * which it does for an unregistered one only, and then no copy of it is
+     * anyone's. That also settles a commit whose outcome is unknown. Without
+     * that answer the copies stay, for the reconstruct scan.
+     */
+    const int answer = co_await _give_up_version(id, version_id);
+    if (answer == EEXIST) {
+        // Registered: by this call, if its commit was not answered.
+        if (unknown) {
+            co_return;
         }
-        std::rethrow_exception(thaw_error);
+        RAWSTD_THROW_SYSTEM_ERROR(EEXIST);
     }
+    if (answer == 0) {
+        for (const Target& t : barrier) {
+            try {
+                co_await t.remove(_queue);
+            } catch (const std::system_error& e) {
+                if (e.code().value() != ENOENT) {
+                    rawstd_error("Version cleanup: %s\n", e.what());
+                }
+            }
+        }
+    }
+
+    // Permanent: the same version id is not to be tried again.
+    try {
+        std::rethrow_exception(error);
+    } catch (const std::system_error& e) {
+        if (is_permanent_backend_error(e.code().value())) {
+            throw;
+        }
+        rawstd_error("Version create: %s\n", e.what());
+    }
+    RAWSTD_THROW_SYSTEM_ERROR(ECANCELED);
 }
 
-rawstd::Task<void> Backend::_create_version_frozen(
-    const RawstdUUID& idempotency_key, const RawstdUUID& id,
-    const RawstdUUID& version_id, const WireLayout& layout
-) {
+rawstd::Task<int>
+Backend::_give_up_version(const RawstdUUID& id, const RawstdUUID& version_id) {
+    try {
+        // A connection of its own: the one in use may be what failed.
+        std::shared_ptr<rawstor::Backend> backend =
+            co_await rawstor::Backend::create(_queue, location());
+        std::exception_ptr error;
+        try {
+            co_await static_cast<Backend&>(*backend)._obj_remove_version(
+                draw_key(), id, version_id, /*give_up=*/true
+            );
+        } catch (...) {
+            error = std::current_exception();
+        }
+        // The answer stands whatever becomes of the connection.
+        try {
+            co_await backend->close();
+        } catch (const std::system_error& e) {
+            rawstd_error("Version give up: %s\n", e.what());
+        }
+        if (error) {
+            std::rethrow_exception(error);
+        }
+    } catch (const std::system_error& e) {
+        if (e.code().value() != EEXIST) {
+            rawstd_error("Version give up: %s\n", e.what());
+        }
+        co_return e.code().value();
+    }
+    co_return 0;
+}
 
+rawstd::Task<void> Backend::_copy_version(
+    const RawstdUUID& version_id, const WireLayout& layout,
+    std::vector<mds::WireVersionMember>& members
+) {
     /*
      * Chunks are CoW'd in descending index order (docs/mds.md): a crash
      * midway always leaves a hole at the low indices, so the reconstruct
      * scan can never mistake a partial leftover for a complete
      * (legitimately shorter, pre-resize) version.
      */
-    std::vector<mds::WireVersionMember> members;
     for (uint64_t i = layout.chunks.size(); i-- > 0;) {
         bool any = false;
         std::exception_ptr last_error;
@@ -1252,7 +1343,11 @@ rawstd::Task<void> Backend::_create_version_frozen(
                         throw;
                     }
                 }
-                members.push_back(mds::WireVersionMember{i, slot.ost_id});
+                members.push_back(
+                    mds::WireVersionMember{
+                        i, slot.ost_id, layout.memberships[i].revision
+                    }
+                );
                 any = true;
             } catch (const std::exception& e) {
                 rawstd_error(
@@ -1283,8 +1378,6 @@ rawstd::Task<void> Backend::_create_version_frozen(
             RAWSTD_THROW_SYSTEM_ERROR(EIO);
         }
     }
-
-    co_await _obj_commit_version(idempotency_key, id, version_id, members);
 }
 
 // Fan-out destroy of a previously committed version -- the `version_id`
