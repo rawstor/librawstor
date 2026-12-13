@@ -167,6 +167,8 @@ encode_operation(const rawstor::mdsserver::Operation& operation) {
     out.type = static_cast<uint8_t>(operation.type);
     out.state = static_cast<uint8_t>(operation.state);
     out.width = static_cast<uint8_t>(operation.width);
+    out.size = operation.size;
+    memcpy(out.account_id, operation.account.bytes, sizeof(out.account_id));
     std::vector<unsigned char> data;
     append(data, &out, sizeof(out));
     return data;
@@ -700,7 +702,8 @@ rawstd::Task<void> Client::_dispatch(
                 uuid_of(payload.object_id), {}
             );
             ObjectLayout layout = store.open(
-                uuid_of(payload.object_id), uuid_of(payload.version_id)
+                uuid_of(payload.object_id), uuid_of(payload.version_id),
+                payload.val != 0
             );
             data = encode_object_layout(*store.topology(), layout);
         } catch (const std::system_error& e) {
@@ -870,36 +873,6 @@ rawstd::Task<void> Client::_dispatch(
         }
         break;
     }
-    case RAWSTOR_CMD_OBJ_RESIZE: {
-        RawstorFrameObjOpPayload payload;
-        co_await recv_all(stream, &payload, sizeof(payload));
-        int32_t res = 0;
-        RawstorFrameObjResizedPayload out{};
-        try {
-            auto access = store.authorize(
-                client->_transport->peer(), head.cmd, uuid_of(payload.id), {}
-            );
-            ResizeResult result = store.resize(
-                uuid_of(payload.idempotency_key), uuid_of(payload.id),
-                payload.val
-            );
-            out.revision = result.revision;
-            out.old_nchunks = static_cast<uint32_t>(result.old_nchunks);
-            memcpy(
-                out.account_id, result.account.bytes, sizeof(out.account_id)
-            );
-        } catch (const std::system_error& e) {
-            res = -e.code().value();
-        }
-        if (res < 0) {
-            co_await client->_send_response(head.cmd, head.cid, res);
-        } else {
-            co_await client->_send_response(
-                head.cmd, head.cid, sizeof(out), &out, sizeof(out)
-            );
-        }
-        break;
-    }
     case RAWSTOR_CMD_OBJ_REMOVE: {
         RawstorFrameObjOpPayload payload;
         co_await recv_all(stream, &payload, sizeof(payload));
@@ -1054,6 +1027,7 @@ rawstd::Task<void> Client::_dispatch(
             ask.to = uuid_of(payload.to_ost);
             ask.type = static_cast<OperationType>(payload.type);
             ask.width = payload.width;
+            ask.size = payload.size;
             data = encode_operation(
                 store.operation_start(uuid_of(payload.idempotency_key), ask)
             );

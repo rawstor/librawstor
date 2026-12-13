@@ -517,15 +517,14 @@ The witness follows the parity of the width: 2 → 3 replaces the witness by a
 data copy in one change, 3 → 2 does the reverse, 1 → 2 adds a copy and a witness,
 2 → 1 removes both.
 
-### Resize is not an operation
+### Resize
 
-A resize is a change of the object too, carried out chunk by chunk: the MDS
-records the new layout, then the client allocates the volumes of the new
-chunks. It is not recorded in `operations`, so the MDS does not know whether
-the client finished it. A resize whose client died leaves chunks without
-volumes, and a plan for such a chunk cannot complete until the resize is
-repeated. Making a resize an operation of its own closes this, as the object
-would take no other change until that operation is done; it is not implemented.
+`rawstor object resize` is an operation too: the MDS places the new chunks at
+its start and publishes the new size at its finish, so every chunk inside the
+size has its copies, and a plan never meets one without them. It changes no
+member, so it has no plans; the client that asks for it carries it out
+([MDS design](mds.md#resize)). Both the owner of the object and an
+administrator may start it.
 
 ### Migrating a disk
 

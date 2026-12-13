@@ -1129,6 +1129,58 @@ TEST(ObjectResizeTest, an_existing_copy_takes_the_owner_the_mds_has) {
     run(*queue, rawstor::Target({rawstd::URI(mds, id)}).remove(*queue));
 }
 
+// A resize that cannot make a copy of a new chunk gives up: the object keeps
+// its size and takes another resize.
+TEST(ObjectResizeTest, a_resize_that_cannot_place_a_copy_is_abandoned) {
+    rawstor::mdsserver::TopologyOST gone{};
+    ASSERT_EQ(
+        rawstd_uuid_from_string(
+            &gone.id, "018f4e2a-0000-7000-8000-000000000009"
+        ),
+        0
+    );
+    gone.location = "ost://127.0.0.1:1";
+    gone.weight = 100;
+    gone.path[0] = "dc1";
+    gone.path[1] = "row1";
+    gone.path[2] = "rack1";
+    gone.path[3] = "host2";
+    rawstor::tests::ObjectEnv env(8992, 8993, {gone});
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(4);
+
+    RawstorObjectSpec spec{};
+    spec.size = 512ull << 10;
+    spec.chunk_size = spec.size;
+    spec.width = 1;
+    spec.failure_domain = RAWSTOR_OBJ_DOMAIN_OST;
+    // An object whose one copy is on the OST that is there.
+    std::string target;
+    ssize_t res = -ECONNREFUSED;
+    for (int i = 0; i < 64 && res < 0; ++i) {
+        RawstdUUID id;
+        ASSERT_EQ(rawstd_uuid7_init(&id), 0);
+        RawstdUUIDString uuid;
+        rawstd_uuid_to_string(&id, &uuid);
+        target = object_target(env, uuid);
+        res = target_create(*queue, target, spec);
+    }
+    ASSERT_EQ(res, 0);
+
+    // Enough chunks for one to be placed on the OST that is not.
+    for (uint64_t chunks : {32, 16}) {
+        const ssize_t grown =
+            object_resize(*queue, target, chunks * spec.chunk_size);
+        EXPECT_LT(grown, 0);
+        EXPECT_NE(grown, -EBUSY);
+    }
+
+    RawstorObjectSpec read_spec{};
+    ASSERT_EQ(target_spec(*queue, target, &read_spec), 0);
+    EXPECT_EQ(read_spec.size, spec.size);
+
+    EXPECT_EQ(target_remove(*queue, target), 0);
+}
+
 // A transfer through an MDS moves the object, in the MDS and in every chunk
 // on the OSTs.
 TEST(ObjectAccountTest, a_transfer_moves_the_object_and_its_chunks) {
@@ -1263,13 +1315,11 @@ TEST(ObjectCreateTest, size_not_chunk_multiple_is_einval) {
     EXPECT_EQ(target_create(*queue, target, spec), -EINVAL);
 }
 
-// A resize whose reply got lost is retried with the same idempotency_key
-// (docs/mds.md, "Idempotent mutations"): the MDS has already grown the map,
-// so the retry must still materialize the new chunks it reserved --
-// not see a map that already has them and create none. The "lost" first
-// attempt is an OBJ_RESIZE sent through the wire transport, whose
-// reply is simply dropped.
-TEST(ObjectResizeTest, retried_after_lost_reply_materializes_new_chunks) {
+// A resize whose client went away after the MDS had placed the new chunks is
+// finished by any later one of the same size: it joins the operation and makes
+// the copies. The interrupted one is an OBJ_OPERATION_START sent through the
+// wire transport and left at that.
+TEST(ObjectResizeTest, an_interrupted_resize_is_finished_by_a_repeat) {
     rawstor::tests::ObjectEnv env(8800, 8801);
     const char* uuid = "018f4e2a-3000-7000-8000-000000000030";
     std::string target = object_target(env, uuid);
@@ -1282,8 +1332,6 @@ TEST(ObjectResizeTest, retried_after_lost_reply_materializes_new_chunks) {
 
     RawstdUUID id;
     ASSERT_EQ(rawstd_uuid_from_string(&id, uuid), 0);
-    RawstdUUID idempotency_key;
-    ASSERT_EQ(rawstd_uuid7_init(&idempotency_key), 0);
     uint64_t new_size = 2 * spec.size;
 
     {
@@ -1293,42 +1341,45 @@ TEST(ObjectResizeTest, retried_after_lost_reply_materializes_new_chunks) {
         auto transport =
             std::dynamic_pointer_cast<rawstor::wire::Backend>(backend);
         ASSERT_NE(transport, nullptr);
-        RawstorFrameObjOp request{
+        RawstorFrameObjOperation request{
             .head =
                 {.magic = RAWSTOR_MAGIC,
-                 .cmd = RAWSTOR_CMD_OBJ_RESIZE,
+                 .cmd = RAWSTOR_CMD_OBJ_OPERATION_START,
                  .cid = 0},
-            .payload = {
-                .id = {},
-                .idempotency_key = {},
-                .version_id = {},
-                .val = new_size
-            },
+            .payload = {},
         };
+        RawstdUUID operation_id;
+        ASSERT_EQ(rawstd_uuid7_init(&operation_id), 0);
         memcpy(request.payload.id, id.bytes, sizeof(request.payload.id));
         memcpy(
-            request.payload.idempotency_key, idempotency_key.bytes,
+            request.payload.idempotency_key, operation_id.bytes,
             sizeof(request.payload.idempotency_key)
         );
+        memcpy(
+            request.payload.operation_id, operation_id.bytes,
+            sizeof(request.payload.operation_id)
+        );
+        request.payload.type = RAWSTOR_OBJ_OPERATION_RESIZE;
+        request.payload.size = new_size;
         auto response =
-            run(*queue, transport->exchange(
-                            &request, sizeof(request), RAWSTOR_CMD_OBJ_RESIZE,
-                            sizeof(RawstorFrameObjResizedPayload)
-                        ));
-        ASSERT_EQ(response.size(), sizeof(RawstorFrameObjResizedPayload));
+            run(*queue,
+                transport->exchange(
+                    &request, sizeof(request), RAWSTOR_CMD_OBJ_OPERATION_START,
+                    sizeof(RawstorFrameObjOperationPayload)
+                ));
+        ASSERT_EQ(response.size(), sizeof(RawstorFrameObjOperationPayload));
         run(*queue, backend->close());
     }
 
-    std::shared_ptr<rawstor::Backend> backend =
-        run(*queue,
-            rawstor::Backend::create(*queue, rawstd::URI(env.location())));
-    run(*queue, backend->resize(idempotency_key, id, 0, new_size));
-    // Retried once more after every new copy already exists: each one's
-    // create() now answers EEXIST, which a retry counts as already done.
-    run(*queue, backend->resize(idempotency_key, id, 0, new_size));
-    run(*queue, backend->close());
-
+    // Not grown yet: the new chunks have no copies.
     RawstorObjectSpec read_spec{};
+    ASSERT_EQ(target_spec(*queue, target, &read_spec), 0);
+    EXPECT_EQ(read_spec.size, spec.size);
+
+    ASSERT_EQ(object_resize(*queue, target, new_size), 0);
+    // Once more after it is done: nothing to add.
+    ASSERT_EQ(object_resize(*queue, target, new_size), 0);
+
     ASSERT_EQ(target_spec(*queue, target, &read_spec), 0);
     EXPECT_EQ(read_spec.size, new_size);
 

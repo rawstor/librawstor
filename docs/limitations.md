@@ -46,6 +46,9 @@ deciding how to deploy.
   moved when an OST is added, or when an OST changes its failure domain.
 - **Grow-only resize.** `rawstor object resize` can grow an object by whole chunks;
   shrinking is refused.
+- **An interrupted resize holds the object.** Until a resize of the same size
+  finishes it, another resize, an ownership transfer and a change of members are
+  refused with `-EBUSY`.
 - **`--insecure` has no authentication.** A service run with `--insecure`
   speaks plaintext and serves anyone who can reach its port; without it every
   port requires mTLS ([Security](security.md)). Run insecure services on a

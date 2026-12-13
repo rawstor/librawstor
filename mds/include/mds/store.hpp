@@ -97,23 +97,18 @@ struct ScanRecord {
 };
 
 /*
- * What resize() did: the new revision, the chunk count it grew from and the
- * owner of the object now.
- */
-struct ResizeResult {
-    uint64_t revision;
-    uint64_t old_nchunks;
-    RawstdUUID account;
-};
-
-/*
  * What an object's operation asks for (docs/migration.md, "MDS side"):
  * `migrate` replaces the slots on the entry `from` by ones on `to`, placed
  * when `to` is nil; `mirrors` makes every chunk `width` DATA copies wide;
  * `drain` migrates every slot off the entry `from`. Unused fields are nil
  * or 0.
  */
-enum class OperationType : unsigned { migrate = 1, mirrors = 2, drain = 3 };
+enum class OperationType : unsigned {
+    migrate = 1,
+    mirrors = 2,
+    drain = 3,
+    resize = 4,
+};
 
 enum class OperationState : unsigned { running = 1, aborting = 2, done = 3 };
 
@@ -128,7 +123,10 @@ struct Operation {
     RawstdUUID from{};
     RawstdUUID to{};
     unsigned width = 0;
+    uint64_t size = 0;
     OperationState state = OperationState::running;
+    /* The owner of the object, not part of what is asked. */
+    RawstdUUID account{};
 };
 
 enum class PlanState : unsigned {
@@ -249,8 +247,10 @@ private:
     );
     ObjectDescriptor
     _descriptor(const RawstdUUID& id, const RawstdUUID& version_id = {});
-    ObjectLayout
-    _open_layout(const RawstdUUID& id, const RawstdUUID& version_id);
+    ObjectLayout _open_layout(
+        const RawstdUUID& id, const RawstdUUID& version_id,
+        bool resizing = false
+    );
     // The caller holds _mutex and a transaction.
     MembershipRecord
     _record(const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision);
@@ -454,7 +454,10 @@ public:
      * A non-nil version_id opens the registered version view: the logical
      * size frozen at commit, chunks routed to the recorded members only.
      */
-    ObjectLayout open(const RawstdUUID& id, const RawstdUUID& version_id);
+    ObjectLayout open(
+        const RawstdUUID& id, const RawstdUUID& version_id,
+        bool resizing = false
+    );
 
     /*
      * The membership record of the live chunk at `offset` of `id` by its
@@ -464,12 +467,6 @@ public:
      */
     MembershipRecord membership(
         const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision
-    );
-
-    /* Grow-only in v1. EBUSY while the object has an operation not done. */
-    ResizeResult resize(
-        const RawstdUUID& idempotency_key, const RawstdUUID& id,
-        uint64_t new_size
     );
 
     /*

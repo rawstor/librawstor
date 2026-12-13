@@ -436,8 +436,9 @@ rawstd::Task<uint64_t> Backend::_obj_create(
     co_return out.revision;
 }
 
-rawstd::Task<WireLayout>
-Backend::_resolve_object(const RawstdUUID& id, const RawstdUUID& version_id) {
+rawstd::Task<WireLayout> Backend::_resolve_object(
+    const RawstdUUID& id, const RawstdUUID& version_id, bool resizing
+) {
     RawstorFrameBasic request{
         .head =
             {
@@ -445,7 +446,12 @@ Backend::_resolve_object(const RawstdUUID& id, const RawstdUUID& version_id) {
                 .cmd = RAWSTOR_CMD_RESOLVE_OBJECT,
                 .cid = 0,
             },
-        .payload = {.object_id = {}, .offset = 0, .version_id = {}, .val = 0},
+        .payload = {
+            .object_id = {},
+            .offset = 0,
+            .version_id = {},
+            .val = resizing ? 1u : 0u
+        },
     };
     uuid_to_bytes(id, request.payload.object_id);
     uuid_to_bytes(version_id, request.payload.version_id);
@@ -486,37 +492,58 @@ rawstd::Task<WireChunkMembership> Backend::resolve_membership(
     co_return ret;
 }
 
-rawstd::Task<WireResized> Backend::_obj_resize(
-    const RawstdUUID& idempotency_key, const RawstdUUID& id, uint64_t new_size
+rawstd::Task<RawstorFrameObjOperationPayload> Backend::_obj_resize_start(
+    const RawstdUUID& id, const RawstdUUID& operation_id, uint64_t new_size
 ) {
-    RawstorFrameObjOp request{
+    RawstorFrameObjOperation request{
         .head =
             {
                 .magic = RAWSTOR_MAGIC,
-                .cmd = RAWSTOR_CMD_OBJ_RESIZE,
+                .cmd = RAWSTOR_CMD_OBJ_OPERATION_START,
                 .cid = 0,
             },
+        .payload = {},
+    };
+    uuid_to_bytes(id, request.payload.id);
+    uuid_to_bytes(draw_key(), request.payload.idempotency_key);
+    uuid_to_bytes(operation_id, request.payload.operation_id);
+    request.payload.type = RAWSTOR_OBJ_OPERATION_RESIZE;
+    request.payload.size = new_size;
+
+    std::vector<unsigned char> data = co_await exchange(
+        &request, sizeof(request), RAWSTOR_CMD_OBJ_OPERATION_START,
+        sizeof(RawstorFrameObjOperationPayload)
+    );
+    if (data.size() != sizeof(RawstorFrameObjOperationPayload)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+    }
+    RawstorFrameObjOperationPayload out;
+    memcpy(&out, data.data(), sizeof(out));
+    co_return out;
+}
+
+rawstd::Task<RawstorFrameObjOperationPayload> Backend::_obj_operation_step(
+    RawstorCommandType cmd, const RawstdUUID& id, const RawstdUUID& operation_id
+) {
+    RawstorFrameObjOp request{
+        .head = {.magic = RAWSTOR_MAGIC, .cmd = cmd, .cid = 0},
         .payload = {
-            .id = {}, .idempotency_key = {}, .version_id = {}, .val = new_size
+            .id = {}, .idempotency_key = {}, .version_id = {}, .val = 0
         },
     };
     uuid_to_bytes(id, request.payload.id);
-    uuid_to_bytes(idempotency_key, request.payload.idempotency_key);
+    uuid_to_bytes(draw_key(), request.payload.idempotency_key);
+    uuid_to_bytes(operation_id, request.payload.version_id);
 
     std::vector<unsigned char> data = co_await exchange(
-        &request, sizeof(request), RAWSTOR_CMD_OBJ_RESIZE,
-        sizeof(RawstorFrameObjResizedPayload)
+        &request, sizeof(request), cmd, sizeof(RawstorFrameObjOperationPayload)
     );
-    if (data.size() != sizeof(RawstorFrameObjResizedPayload)) {
+    if (data.size() != sizeof(RawstorFrameObjOperationPayload)) {
         RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
     }
-    RawstorFrameObjResizedPayload out;
+    RawstorFrameObjOperationPayload out;
     memcpy(&out, data.data(), sizeof(out));
-    WireResized ret{
-        .revision = out.revision, .old_nchunks = out.old_nchunks, .owner = {}
-    };
-    memcpy(ret.owner.bytes, out.account_id, sizeof(ret.owner.bytes));
-    co_return ret;
+    co_return out;
 }
 
 rawstd::Task<WireLayout>
@@ -927,45 +954,125 @@ rawstd::Task<void> Backend::resize(
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
 
-    // Replayed by idempotency_key on a retry: `resized.old_nchunks` is always
-    // the count this resize grew from, even when the MDS already applied it.
-    mds::WireResized resized =
-        co_await _obj_resize(idempotency_key, id, new_size);
+    const RawstdUUID own_id =
+        rawstd_uuid_is_nil(&idempotency_key) ? draw_key() : idempotency_key;
 
-    /* Re-fetch: the layout now has whatever new chunks the MDS reserved. */
+    // The second round follows one that finished an abort left half done.
+    for (int round = 0; round < 2; ++round) {
+        RawstorFrameObjOperationPayload operation =
+            co_await _obj_resize_start(id, own_id, new_size);
+        const RawstdUUID operation_id = uuid_from_bytes(operation.operation_id);
+
+        // Resolved while the operation holds the object, so that the chunks
+        // between the two are the ones it adds.
+        WireLayout current = co_await _resolve_object(id, RawstdUUID{});
+        WireLayout reserved = co_await _resolve_object(id, RawstdUUID{}, true);
+        const uint64_t first = current.chunks.size();
+
+        if (operation.state == RAWSTOR_OBJ_OPERATION_ABORTING) {
+            co_await _abandon_resize(id, operation_id, reserved, first);
+            continue;
+        }
+
+        std::exception_ptr error;
+        try {
+            co_await _materialize_chunks(
+                reserved, first, uuid_from_bytes(operation.account_id),
+                operation_id
+            );
+        } catch (...) {
+            error = std::current_exception();
+        }
+        if (error) {
+            // The resize does not happen: the object takes other changes
+            // again, and a repeat places the chunks anew.
+            try {
+                co_await _abandon_resize(id, operation_id, reserved, first);
+            } catch (const std::exception& e) {
+                rawstd_error("Resize abort: %s\n", e.what());
+            }
+            std::rethrow_exception(error);
+        }
+
+        try {
+            co_await _obj_operation_step(
+                RAWSTOR_CMD_OBJ_OPERATION_FINISH, id, operation_id
+            );
+        } catch (const std::system_error& e) {
+            // Another operation follows ours: the size below tells what
+            // came of it.
+            if (e.code().value() != ESTALE) {
+                throw;
+            }
+        }
+        break;
+    }
+
+    // The size says whether the chunks were published, whoever finished.
     WireLayout after = co_await _resolve_object(id, RawstdUUID{});
+    if (after.logical_size < new_size) {
+        RAWSTD_THROW_SYSTEM_ERROR(ECANCELED);
+    }
+}
 
-    /* The new chunks belong to the object's own owner, as the MDS has it. */
-    RawstdUUID owner = resized.owner;
-
-    // The chunks this resize added. A grow that ran meanwhile added the ones
-    // after them, and it materializes, repairs and initializes those
-    // itself.
-    const uint64_t added_end =
-        std::min<uint64_t>(after.chunks.size(), new_size / before.chunk_size);
+rawstd::Task<void> Backend::_materialize_chunks(
+    const WireLayout& reserved, uint64_t first, const RawstdUUID& owner,
+    const RawstdUUID& operation_id
+) {
+    const uint64_t end = reserved.chunks.size();
+    if (first >= end) {
+        co_return;
+    }
 
     /*
-     * Materialize the new chunks, one copy at a time: a copy that already
-     * exists was made by an earlier attempt of this same resize, so a
-     * retry only fills in what's still missing. No rollback -- the new
-     * chunks are in the layout either way, and retrying the same
-     * idempotency_key finishes the job.
+     * One copy at a time. A copy that is there already is this chunk's when an
+     * earlier attempt of the same operation made it; one of a given up resize
+     * has another owner or names another membership, and is made anew.
      */
-    bool existing = false;
-    for (uint64_t i = resized.old_nchunks; i < added_end; ++i) {
-        for (const auto& member : after.chunks[i]) {
+    for (uint64_t i = first; i < end; ++i) {
+        const uint64_t offset = i * reserved.chunk_size;
+        const RawstdUUID& revision = reserved.memberships[i].revision;
+        for (const auto& member : reserved.chunks[i]) {
             auto slot = co_await Slot::create(_queue, slot_location(member));
             std::exception_ptr error;
             try {
-                co_await slot->create(
-                    after.id, i * after.chunk_size, chunk_spec(after),
-                    member.member_role, owner
-                );
-            } catch (const std::system_error& e) {
-                if (e.code().value() == EEXIST) {
+                bool existing = false;
+                try {
+                    co_await slot->create(
+                        reserved.id, offset, chunk_spec(reserved),
+                        member.member_role, owner
+                    );
+                } catch (const std::system_error& e) {
+                    if (e.code().value() != EEXIST) {
+                        throw;
+                    }
                     existing = true;
-                } else {
-                    error = std::current_exception();
+                }
+                if (existing) {
+                    auto metas = co_await slot->meta(reserved.id, offset);
+                    bool ours = !metas.empty();
+                    if (ours) {
+                        const RawstorObjectMeta& meta = metas.front();
+                        const RawstdUUID recorded =
+                            uuid_from_bytes(meta.config.revision);
+                        ours = memcmp(
+                                   meta.account_id, owner.bytes,
+                                   sizeof(owner.bytes)
+                               ) == 0 &&
+                               (rawstd_uuid_is_nil(&recorded) ||
+                                rawstd_uuid_cmp(&recorded, &revision) == 0);
+                    }
+                    // A published chunk is never made anew: another
+                    // finish of this operation may have got there first.
+                    if (!ours &&
+                        (co_await _resolve_object(reserved.id, RawstdUUID{}))
+                                .logical_size <= offset) {
+                        co_await slot->remove(reserved.id, offset);
+                        co_await slot->create(
+                            reserved.id, offset, chunk_spec(reserved),
+                            member.member_role, owner
+                        );
+                    }
                 }
             } catch (...) {
                 error = std::current_exception();
@@ -977,46 +1084,47 @@ rawstd::Task<void> Backend::resize(
         }
     }
 
-    // The new chunks' registers start at their membership records. A retry
-    // of this resize writes the same first value (the generation comes from
-    // its idempotency key), and a register a writer has meanwhile started is
-    // left to it. Only this resize's chunks are initialized, so no chunk has
-    // two initializers with different generations.
-    if (resized.old_nchunks < added_end) {
-        std::vector<rawstd::URI> uris;
-        for (uint64_t i = resized.old_nchunks; i < added_end; ++i) {
-            std::vector<rawstd::URI> chunk = chunk_targets(after, i);
-            uris.insert(uris.end(), chunk.begin(), chunk.end());
-        }
-        co_await Target(uris).initialize(
-            _queue, chunk_memberships(after, resized.old_nchunks, added_end),
-            resize_generation(idempotency_key)
+    // The registers start at the membership records. Every attempt of the
+    // operation writes the same first value (the generation comes from its
+    // id), and a register a writer has meanwhile started is left to it.
+    std::vector<rawstd::URI> uris;
+    for (uint64_t i = first; i < end; ++i) {
+        std::vector<rawstd::URI> chunk = chunk_targets(reserved, i);
+        uris.insert(uris.end(), chunk.begin(), chunk.end());
+    }
+    co_await Target(uris).initialize(
+        _queue, chunk_memberships(reserved, first, end),
+        resize_generation(operation_id)
+    );
+}
+
+rawstd::Task<void> Backend::_abandon_resize(
+    const RawstdUUID& id, const RawstdUUID& operation_id,
+    const WireLayout& reserved, uint64_t first
+) {
+    // Once aborting, no finish publishes these chunks.
+    const RawstorFrameObjOperationPayload operation =
+        co_await _obj_operation_step(
+            RAWSTOR_CMD_OBJ_OPERATION_ABORT, id, operation_id
         );
+    if (operation.state != RAWSTOR_OBJ_OPERATION_ABORTING) {
+        co_return;
     }
 
-    // A transfer meanwhile writes the members of the chunks it finds in the
-    // layout, and these were not there yet, or did not exist. So the owner is
-    // asked again after they are created (the same OBJ_RESIZE, which applies
-    // nothing and reports the owner as it is then), and the new chunks follow
-    // it until the owner is the one they were written with. A copy an earlier
-    // attempt of this resize made carries the owner that attempt had, which a
-    // transfer since then may have changed, so it is checked once against the
-    // owner as it is then: only a copy of another owner is written.
-    bool check = existing;
-    const unsigned int max_rounds = 16;
-    for (unsigned int round = 0; round < max_rounds; ++round) {
-        mds::WireResized again =
-            co_await _obj_resize(idempotency_key, id, new_size);
-        if (rawstd_uuid_cmp(&again.owner, &owner) == 0 && !check) {
-            co_return;
+    // Best effort: a copy that cannot be reached is left behind.
+    for (uint64_t i = first; i < reserved.chunks.size(); ++i) {
+        try {
+            co_await Target(chunk_targets(reserved, i)).remove(_queue);
+        } catch (const std::system_error& e) {
+            if (e.code().value() != ENOENT) {
+                rawstd_error("Resize abort: %s\n", e.what());
+            }
         }
-        owner = again.owner;
-        check = false;
-        co_await _set_members_owner(
-            after, resized.old_nchunks, added_end, owner, true
-        );
     }
-    RAWSTD_THROW_SYSTEM_ERROR(EAGAIN);
+
+    co_await _obj_operation_step(
+        RAWSTOR_CMD_OBJ_OPERATION_FINISH, id, operation_id
+    );
 }
 
 // OBJ_TRANSFER: the owner the object has when the MDS answers. Sent again with
