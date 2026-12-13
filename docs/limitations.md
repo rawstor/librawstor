@@ -66,6 +66,10 @@ deciding how to deploy.
   tries its IPv4 addresses before its IPv6 addresses.
 - **Client-local locations are single-host.** A client-local location such as
   `file://` only makes sense on a single host.
+- **A copy a given up resize could not reach can block a new owner.** If the
+  object is then transferred, the new owner's resize may place a chunk where
+  that copy lies and be answered `-ENOENT` for it, every time. An
+  administrator's resize takes the copy over.
 
 ## Versions
 

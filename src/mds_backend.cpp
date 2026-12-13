@@ -968,6 +968,19 @@ rawstd::Task<void> Backend::resize(
         WireLayout current = co_await _resolve_object(id, RawstdUUID{});
         WireLayout reserved = co_await _resolve_object(id, RawstdUUID{}, true);
         const uint64_t first = current.chunks.size();
+        // The reservation answered is the one the object has now, which is
+        // another operation's if ours is over: nothing of it is ours to make.
+        for (uint64_t i = first; i < reserved.chunks.size(); ++i) {
+            if (rawstd_uuid_cmp(
+                    &reserved.memberships[i].plan_id, &operation_id
+                ) != 0) {
+                reserved.chunks.resize(first);
+                break;
+            }
+        }
+        if (reserved.chunks.size() == first) {
+            break;
+        }
 
         if (operation.state == RAWSTOR_OBJ_OPERATION_ABORTING) {
             co_await _abandon_resize(id, operation_id, reserved, first);

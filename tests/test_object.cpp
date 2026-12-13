@@ -1168,7 +1168,7 @@ TEST(ObjectResizeTest, a_resize_that_cannot_place_a_copy_is_abandoned) {
     ASSERT_EQ(res, 0);
 
     // Enough chunks for one to be placed on the OST that is not.
-    for (uint64_t chunks : {32, 16}) {
+    for (uint64_t chunks : {33, 32}) {
         const ssize_t grown =
             object_resize(*queue, target, chunks * spec.chunk_size);
         EXPECT_LT(grown, 0);
