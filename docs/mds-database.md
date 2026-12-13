@@ -115,9 +115,9 @@ the one an abort decides (`abort`). Closing or aborting a plan deletes the
 records that are no longer published, so an ended plan may name records that
 are gone. A plan is not tied to its object by a foreign key: removing the
 object keeps its plans, and with them what is still to be released.
-An ended plan with nothing left to release is removed, with its changes, by a
-later mutation once no `applied_mutations` record names it, so that a repeated
-request still finds it for as long as it is remembered.
+`ended_at` is when the plan was closed or aborted, in seconds since the epoch.
+A day later, as long as an `applied_mutations` record lives, a plan with nothing
+left to release is removed with its changes, by the next plan creation.
 Reconstruct removes all of them: it does not know the database they came from,
 and a copy one of them was to release may be a member again.
 
@@ -158,6 +158,7 @@ classDiagram
       joint_revision
       settled_revision
       abort_revision
+      ended_at
     }
     class plan_changes {
       plan_id PK
@@ -218,8 +219,7 @@ The `account_id` columns store owner UUIDs; the nil UUID is an account like
 any other.
 `applied_mutations.result` holds the encoded result of the operation.
 When recording a new result, MDS uses `created_at` to remove replay
-records older than 24 hours. `applied_mutations_by_id` finds the records of a
-plan.
+records older than 24 hours.
 
 ## SQLite storage
 

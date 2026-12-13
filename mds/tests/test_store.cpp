@@ -2680,6 +2680,27 @@ protected:
         return ret;
     }
 
+    void age_ended_plans() {
+        const std::string path = (dir.path() / "mds.db").string();
+        sqlite3* db = nullptr;
+        ASSERT_EQ(
+            sqlite3_open_v2(path.c_str(), &db, SQLITE_OPEN_READWRITE, nullptr),
+            SQLITE_OK
+        );
+        std::unique_ptr<sqlite3, decltype(&sqlite3_close)> writer(
+            db, sqlite3_close
+        );
+        ASSERT_EQ(
+            sqlite3_exec(
+                db,
+                "UPDATE plans SET ended_at = ended_at - 86401"
+                " WHERE ended_at != 0;",
+                nullptr, nullptr, nullptr
+            ),
+            SQLITE_OK
+        );
+    }
+
     static bool same(const RawstdUUID& a, const RawstdUUID& b) {
         return rawstd_uuid_cmp(&a, &b) == 0;
     }
@@ -3480,45 +3501,42 @@ TEST_F(PlanTest, only_a_copy_an_ended_plan_leaves_is_released) {
     EXPECT_TRUE(same(releases[0], a));
 }
 
-// An ended plan stays while a copy it left is to be released, or while a
-// repeated request may be answered with it; the next mutation drops it then.
-TEST_F(PlanTest, an_ended_plan_nothing_needs_is_dropped) {
+// An ended plan goes a day after it ended, unless it still has a copy to be
+// released; until then a repeated request is answered with it, keys or not.
+TEST_F(PlanTest, an_old_ended_plan_with_nothing_left_is_dropped) {
     ObjectStore& store = make_hosts_store(4);
     RawstdUUID id = make_object(store, 1);
     const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
     const Operation move = store.operation_start(
         RawstdUUID{}, operation_on(id, OperationType::migrate, 0, a)
     );
-    const Plan plan =
-        store.plan_create(RawstdUUID{}, id, 0, move.id, make_id());
+    const RawstdUUID key = make_id();
+    const RawstdUUID owner = make_id();
+    const Plan plan = store.plan_create(key, id, 0, move.id, owner);
     store.plan_publish(RawstdUUID{}, plan.plan_id, 1);
-    // Requests without a key leave no record.
     store.plan_close(RawstdUUID{}, plan.plan_id, 1);
-    // A mutation with a key: the ones that leave records prune.
-    auto mutate = [&] { store.transfer(make_id(), id, make_id()); };
+    // A plan made anew is what drops the old ones.
+    auto create_another = [&] {
+        RawstdUUID other = make_object(store, 1);
+        const Operation grow = store.operation_start(
+            RawstdUUID{}, operation_on(other, OperationType::mirrors, 2)
+        );
+        store.plan_create(RawstdUUID{}, other, 0, grow.id, make_id());
+    };
 
-    mutate();
+    create_another();
+    EXPECT_EQ(
+        store.plan_create(key, id, 0, move.id, owner).state, PlanState::closed
+    );
+
+    age_ended_plans();
+    create_another();
     EXPECT_TRUE(store.find_plan(plan.plan_id));
+
     store.plan_released(plan.plan_id, a);
-    mutate();
+    create_another();
     EXPECT_FALSE(store.find_plan(plan.plan_id));
     EXPECT_EQ(errno_of([&] { store.plan_released(plan.plan_id, a); }), ENOENT);
-}
-
-TEST_F(PlanTest, an_ended_plan_with_a_record_to_repeat_stays) {
-    ObjectStore& store = make_hosts_store(4);
-    RawstdUUID id = make_object(store, 1);
-    const Operation grow = store.operation_start(
-        RawstdUUID{}, operation_on(id, OperationType::mirrors, 2)
-    );
-    const Plan plan =
-        store.plan_create(RawstdUUID{}, id, 0, grow.id, make_id());
-    store.plan_publish(make_id(), plan.plan_id, 1);
-    const RawstdUUID key = make_id();
-    store.plan_close(key, plan.plan_id, 1);
-
-    store.transfer(make_id(), id, make_id());
-    EXPECT_EQ(store.plan_close(key, plan.plan_id, 1).state, PlanState::closed);
 }
 
 // A copy taken on a member that a plan has taken out since is not registered.

@@ -115,8 +115,6 @@ constexpr const char* SCHEMA =
     "  result BLOB NOT NULL,"
     "  created_at INTEGER NOT NULL"
     ") WITHOUT ROWID;"
-    "CREATE INDEX IF NOT EXISTS applied_mutations_by_id"
-    " ON applied_mutations(id);"
     /*
      * The operation of an object (docs/migration.md, "MDS side"), at most
      * one: `type`, `from_ost`, `to_ost` and `width` are what it asks for,
@@ -154,7 +152,9 @@ constexpr const char* SCHEMA =
     "  add_revision BLOB NOT NULL,"
     "  joint_revision BLOB NOT NULL,"
     "  settled_revision BLOB NOT NULL,"
-    "  abort_revision BLOB NOT NULL"
+    "  abort_revision BLOB NOT NULL,"
+    /* When the plan was closed or aborted, in seconds; 0 while in flight. */
+    "  ended_at INTEGER NOT NULL DEFAULT 0"
     ") WITHOUT ROWID;"
     "CREATE UNIQUE INDEX IF NOT EXISTS plans_in_flight"
     " ON plans(object_id, offset) WHERE state IN (1, 2);"
@@ -363,20 +363,7 @@ std::optional<std::vector<unsigned char>> replay_mutation(
     return select->column_blob(2);
 }
 
-/*
- * The rows of `plan_changes c JOIN plans r` whose copy an ended
- * plan left behind and nobody released yet: the members that left a closed
- * plan, the ones an aborted one added.
- */
-#define SQL_RELEASE_PENDING                                                    \
-    "NOT c.released AND ((r.state = 3 AND c.added = 0)"                        \
-    " OR (r.state = 4 AND c.added = 1))"
-
-/*
- * Inside the mutation's own transaction; also drops expired records, and the
- * ended plans that nothing needs any more: no copy left to release and no
- * record a repeated request could answer with them.
- */
+/* Inside the mutation's own transaction; also drops expired records. */
 void record_mutation(
     Database& db, const RawstdUUID& idempotency_key, MutationType type,
     const RawstdUUID& id, const std::vector<unsigned char>& result
@@ -407,15 +394,6 @@ void record_mutation(
         .bind_blob(4, result.data(), result.size())
         .bind_int64(5, now)
         .step();
-    // Past the insert: the plan this mutation ended has its record.
-    db.prepare(
-          "DELETE FROM plans WHERE state IN (3, 4)"
-          " AND plan_id NOT IN (SELECT id FROM applied_mutations)"
-          " AND plan_id NOT IN (SELECT c.plan_id FROM plan_changes c"
-          " JOIN plans r ON r.plan_id = c.plan_id"
-          " WHERE " SQL_RELEASE_PENDING ");"
-    )
-        ->step();
 }
 
 std::vector<unsigned char>
@@ -1298,6 +1276,15 @@ std::optional<Operation> ObjectStore::operation(const RawstdUUID& object) {
 
 namespace {
 
+/*
+ * The rows of `plan_changes c JOIN plans r` whose copy an ended
+ * plan left behind and nobody released yet: the members that left a closed
+ * plan, the ones an aborted one added.
+ */
+#define SQL_RELEASE_PENDING                                                    \
+    "NOT c.released AND ((r.state = 3 AND c.added = 0)"                        \
+    " OR (r.state = 4 AND c.added = 1))"
+
 std::vector<RawstdUUID>
 releases_of_chunk(Database& db, const RawstdUUID& object, uint64_t offset) {
     auto select = db.prepare(
@@ -1533,9 +1520,32 @@ void publish(
 }
 
 void set_plan_state(Database& db, const RawstdUUID& plan_id, PlanState state) {
-    auto update = db.prepare("UPDATE plans SET state = ? WHERE plan_id = ?;");
+    const bool ended =
+        state == PlanState::closed || state == PlanState::aborted;
+    auto update = db.prepare(
+        "UPDATE plans SET state = ?, ended_at = ? WHERE plan_id = ?;"
+    );
     update->bind_int64(1, static_cast<uint64_t>(state))
-        .bind_blob(2, plan_id.bytes, sizeof(plan_id.bytes))
+        .bind_int64(2, ended ? static_cast<uint64_t>(time(nullptr)) : 0)
+        .bind_blob(3, plan_id.bytes, sizeof(plan_id.bytes))
+        .step();
+}
+
+// Drops the plans that ended too long ago for any record of a request to name
+// them, and left nothing to be released.
+void drop_old_plans(Database& db) {
+    const uint64_t now = static_cast<uint64_t>(time(nullptr));
+    auto drop = db.prepare(
+        "DELETE FROM plans WHERE state IN (3, 4) AND ended_at < ?"
+        " AND plan_id NOT IN (SELECT c.plan_id FROM plan_changes c"
+        " JOIN plans r ON r.plan_id = c.plan_id"
+        " WHERE " SQL_RELEASE_PENDING ");"
+    );
+    drop->bind_int64(
+            1, now > mutation_record_ttl_seconds
+                   ? now - mutation_record_ttl_seconds
+                   : 0
+    )
         .step();
 }
 
@@ -1571,6 +1581,9 @@ Plan ObjectStore::plan_create(
         }
         return *plan;
     }
+
+    // Here, where the plans grow in number.
+    drop_old_plans(*_db);
 
     const ObjectDescriptor descriptor = _descriptor(object);
     if (offset % descriptor.chunk_size != 0 ||
