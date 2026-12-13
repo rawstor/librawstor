@@ -18,7 +18,7 @@ if WITH_LIBURING
 endif
 
 
-test_all_SOURCES = test_primitives.cpp test_devices.cpp test_devices.hpp
+test_all_SOURCES = test_store.cpp test_devices.cpp test_devices.hpp
 test_all_CXXFLAGS = $(AM_CXXFLAGS) -DRAWLOG_TESTING
 test_all_LDADD = $(top_builddir)/librawlogstore/src/librawlogstore_test.la \
                  $(top_builddir)/librawio/src/librawio.la \
