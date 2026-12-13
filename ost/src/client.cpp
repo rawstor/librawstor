@@ -28,10 +28,13 @@
 #include <sys/socket.h>
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <chrono>
 #include <ctime>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <vector>
 
@@ -40,6 +43,93 @@
 #include <cstring>
 
 namespace {
+// 4 KiB-aligned power-of-two buffer pool for OST read/write payloads.
+// Eliminates per-request zero-fill and mmap/munmap page faults on large I/O.
+class IoBufferPool {
+private:
+    static constexpr unsigned kMinShift = 12; // 4 KiB
+    static constexpr unsigned kMaxShift = 21; // 2 MiB
+    static constexpr size_t kMinSize = size_t{1} << kMinShift;
+    static constexpr size_t kMaxSize = size_t{1} << kMaxShift;
+    static constexpr size_t kNumClasses = kMaxShift - kMinShift + 1;
+    static constexpr size_t kMaxPoolBytes = size_t{64} << 20;
+
+    std::mutex _mu;
+    std::array<std::vector<unsigned char*>, kNumClasses> _buckets;
+    size_t _cached_bytes = 0;
+
+public:
+    ~IoBufferPool() {
+        for (auto& bucket : _buckets) {
+            for (unsigned char* p : bucket) {
+                std::free(p);
+            }
+            bucket.clear();
+        }
+    }
+
+    static size_t round_capacity(size_t n) noexcept {
+        if (n == 0) {
+            return 0;
+        }
+        if (n <= kMinSize) {
+            return kMinSize;
+        }
+        if (n <= kMaxSize) {
+            return std::bit_ceil(n);
+        }
+        return n;
+    }
+
+    unsigned char* acquire(size_t cap) {
+        if (cap == 0) {
+            return nullptr;
+        }
+        if (cap <= kMaxSize) {
+            size_t cls = static_cast<size_t>(std::countr_zero(cap)) - kMinShift;
+            std::lock_guard<std::mutex> lock(_mu);
+            auto& bucket = _buckets[cls];
+            if (!bucket.empty()) {
+                unsigned char* p = bucket.back();
+                bucket.pop_back();
+                _cached_bytes -= cap;
+                return p;
+            }
+        }
+        void* raw_ptr = nullptr;
+        int rc = ::posix_memalign(&raw_ptr, 4096, cap);
+        if (rc != 0) {
+            RAWSTD_THROW_SYSTEM_ERROR(rc);
+        }
+        return static_cast<unsigned char*>(raw_ptr);
+    }
+
+    void release(unsigned char* p, size_t cap) noexcept {
+        if (p == nullptr) {
+            return;
+        }
+        if (cap >= kMinSize && cap <= kMaxSize && std::has_single_bit(cap)) {
+            size_t cls = static_cast<size_t>(std::countr_zero(cap)) - kMinShift;
+            std::lock_guard<std::mutex> lock(_mu);
+            if (_cached_bytes + cap <= kMaxPoolBytes) {
+                try {
+                    _buckets[cls].push_back(p);
+                    _cached_bytes += cap;
+                    return;
+                } catch (...) {
+                    // Fall through to free() on allocation failure.
+                }
+            }
+        }
+        std::free(p);
+    }
+};
+
+IoBufferPool& io_buffer_pool() {
+    static IoBufferPool pool;
+    return pool;
+}
+
 // A transfer invalidates cached ownership on every worker.
 std::atomic<uint64_t> ownership_generation{1};
 
@@ -943,7 +1033,7 @@ rawstd::DetachedTask Client::_recv_pump(std::weak_ptr<Client> weak, int fd) {
                 // nothing here needs to pause the recv while a write
                 // waits for a dispatch slot: _write() below only
                 // dispatches, never awaits.
-                std::vector<unsigned char> write_data(io.len);
+                IoBuffer write_data(io.len);
                 if (io.len > 0) {
                     co_await recv_frame(
                         stream, write_data.data(), io.len, fd, "request data"
@@ -961,12 +1051,7 @@ rawstd::DetachedTask Client::_recv_pump(std::weak_ptr<Client> weak, int fd) {
                     );
                     break;
                 }
-                _write(
-                    weak, head, io,
-                    std::make_shared<std::vector<unsigned char>>(
-                        std::move(write_data)
-                    )
-                );
+                _write(weak, head, io, std::move(write_data));
                 rawstd::DetachedTask::rethrow_if_pending();
                 break;
             }
@@ -2072,7 +2157,7 @@ rawstd::DetachedTask Client::_read(
     auto target = client->_io_target();
     client.reset();
 
-    std::vector<unsigned char> data;
+    IoBuffer data;
     size_t result = 0;
     int error = 0;
     try {
@@ -2082,7 +2167,7 @@ rawstd::DetachedTask Client::_read(
         if (payload.len > (1ULL << 26)) {
             RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
         }
-        data.resize(payload.len);
+        data = IoBuffer(payload.len);
         result = co_await _execute_io(target, head.cmd, payload, data.data());
     } catch (const std::system_error& e) {
         error = e.code().value();
@@ -2090,7 +2175,7 @@ rawstd::DetachedTask Client::_read(
     if (error) {
         rawstd_warning("%s\n", strerror(error));
     }
-    data.resize(error ? 0 : result);
+    size_t reply_len = error ? 0 : result;
 
     client = weak.lock();
     if (client == nullptr) {
@@ -2101,7 +2186,8 @@ rawstd::DetachedTask Client::_read(
         co_await client->_send_response(
             RAWSTOR_CMD_READ, head.cid,
             error ? -error : static_cast<int32_t>(result),
-            error ? 0 : rawstd_hash_scalar(data.data(), data.size()), data
+            error ? 0 : rawstd_hash_scalar(data.data(), reply_len), data.data(),
+            reply_len
         );
     } catch (const std::exception& e) {
         rawstd_error("%s\n", e.what());
@@ -2112,10 +2198,48 @@ rawstd::DetachedTask Client::_read(
     }
 }
 
+Client::IoBuffer::IoBuffer(size_t n) :
+    ptr(nullptr),
+    size(n),
+    capacity(IoBufferPool::round_capacity(n)) {
+    if (capacity > 0) {
+        ptr = io_buffer_pool().acquire(capacity);
+    }
+}
+
+Client::IoBuffer::~IoBuffer() {
+    if (ptr != nullptr) {
+        io_buffer_pool().release(ptr, capacity);
+    }
+}
+
+Client::IoBuffer::IoBuffer(IoBuffer&& other) noexcept :
+    ptr(other.ptr),
+    size(other.size),
+    capacity(other.capacity) {
+    other.ptr = nullptr;
+    other.size = 0;
+    other.capacity = 0;
+}
+
+Client::IoBuffer& Client::IoBuffer::operator=(IoBuffer&& other) noexcept {
+    if (this != &other) {
+        if (ptr != nullptr) {
+            io_buffer_pool().release(ptr, capacity);
+        }
+        ptr = other.ptr;
+        size = other.size;
+        capacity = other.capacity;
+        other.ptr = nullptr;
+        other.size = 0;
+        other.capacity = 0;
+    }
+    return *this;
+}
+
 rawstd::DetachedTask Client::_write(
     std::weak_ptr<Client> weak, RawstorFrameHead head,
-    RawstorFrameIOPayload payload,
-    std::shared_ptr<std::vector<unsigned char>> data
+    RawstorFrameIOPayload payload, IoBuffer data
 ) {
     std::shared_ptr<Client> client = weak.lock();
     if (client == nullptr) {
@@ -2124,6 +2248,7 @@ rawstd::DetachedTask Client::_write(
 
     auto target = client->_io_target();
     client.reset();
+
     size_t result = 0;
     int error = 0;
     uint64_t hash = 0;
@@ -2131,11 +2256,11 @@ rawstd::DetachedTask Client::_write(
         if (!target.slot) {
             RAWSTD_THROW_SYSTEM_ERROR(EBADF);
         }
-        hash = rawstd_hash_scalar(data->data(), data->size());
+        hash = rawstd_hash_scalar(data.data(), data.length());
         if (hash != payload.hash) {
             RAWSTD_THROW_SYSTEM_ERROR(EBADMSG);
         }
-        result = co_await _execute_io(target, head.cmd, payload, data->data());
+        result = co_await _execute_io(target, head.cmd, payload, data.data());
     } catch (const std::system_error& e) {
         error = e.code().value();
         rawstd_warning("WRITE: %s\n", strerror(error));
@@ -2396,7 +2521,7 @@ rawstd::Task<void> Client::_send_response(
 
 rawstd::Task<void> Client::_send_response(
     const RawstorCommandType& type, uint16_t cid, int32_t result, uint64_t hash,
-    const std::vector<unsigned char>& data
+    const void* data, size_t size
 ) {
     RawstorFrameResponse response{
         .head =
@@ -2417,8 +2542,8 @@ rawstd::Task<void> Client::_send_response(
             .iov_len = sizeof(response),
         },
         {
-            .iov_base = const_cast<unsigned char*>(data.data()),
-            .iov_len = data.size(),
+            .iov_base = const_cast<void*>(data),
+            .iov_len = size,
         },
     };
 
@@ -2426,19 +2551,24 @@ rawstd::Task<void> Client::_send_response(
         .msg_name = nullptr,
         .msg_namelen = 0,
         .msg_iov = iov,
-        .msg_iovlen = static_cast<decltype(msghdr::msg_iovlen)>(
-            sizeof(iov) / sizeof(iov[0])
-        ),
+        .msg_iovlen = static_cast<decltype(msghdr::msg_iovlen)>(size ? 2 : 1),
         .msg_control = nullptr,
         .msg_controllen = 0,
         .msg_flags = 0,
     };
 
     size_t sent = co_await _transport->sendmsg(&msg, RAWSTD_MSG_NOSIGNAL);
-    int error = validate_result(_fd, sizeof(response) + data.size(), sent);
+    int error = validate_result(_fd, sizeof(response) + size, sent);
     if (error) {
         RAWSTD_THROW_SYSTEM_ERROR(error);
     }
+}
+
+rawstd::Task<void> Client::_send_response(
+    const RawstorCommandType& type, uint16_t cid, int32_t result, uint64_t hash,
+    const std::vector<unsigned char>& data
+) {
+    co_await _send_response(type, cid, result, hash, data.data(), data.size());
 }
 
 } // namespace ostserver

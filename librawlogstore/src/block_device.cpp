@@ -23,7 +23,27 @@ namespace rawlog {
 
 namespace {
 
-int open_path_no_symlinks(const std::string& path, int flags, mode_t mode) {
+int open_device_at(int dir_fd, const char* name, int flags) {
+#ifdef __linux__
+    // flock locks the node inode. O_EXCL without O_CREAT claims the block
+    // device itself, including other nodes with the same device number.
+    flags |= O_EXCL;
+    int fd = ::openat(dir_fd, name, flags);
+    if (fd >= 0 || errno != ENOENT)
+        return fd;
+
+    // Only create a new regular file. If a node appeared in the meantime,
+    // reopen it with the same exclusive claim as any other existing device.
+    fd = ::openat(dir_fd, name, flags | O_CREAT, 0600);
+    if (fd < 0 && errno == EEXIST)
+        return ::openat(dir_fd, name, flags);
+    return fd;
+#else
+    return ::openat(dir_fd, name, flags | O_CREAT, 0600);
+#endif
+}
+
+int open_path_no_symlinks(const std::string& path, int flags) {
 #ifdef O_PATH
     constexpr int parent_flags = O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
 #else
@@ -58,7 +78,7 @@ int open_path_no_symlinks(const std::string& path, int flags, mode_t mode) {
         bool last = end == std::string::npos;
         component.assign(path, pos, end - pos);
         int fd =
-            last ? ::openat(dir_fd, component.c_str(), flags | O_CLOEXEC, mode)
+            last ? open_device_at(dir_fd, component.c_str(), flags | O_CLOEXEC)
                  : ::openat(dir_fd, component.c_str(), parent_flags);
         if (fd < 0)
             break;
@@ -132,24 +152,25 @@ RawDevice::RawDevice(
 ) :
     size_bytes_(size_bytes),
     direct_io_(direct_io) {
-    int flags = O_RDWR | O_CREAT | O_NOFOLLOW;
+    int flags = O_RDWR | O_NOFOLLOW;
 #ifdef O_DIRECT
     if (direct_io)
         flags |= O_DIRECT;
 #else
     direct_io_ = false;
 #endif
-    fd_ = open_path_no_symlinks(path, flags, 0600);
+    fd_ = open_path_no_symlinks(path, flags);
 #ifdef O_DIRECT
     if (fd_ < 0 && direct_io && (errno == EINVAL || errno == EOPNOTSUPP)) {
         // Fallback for filesystems like tmpfs that reject O_DIRECT
         direct_io_ = false;
-        fd_ = open_path_no_symlinks(path, O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
+        fd_ = open_path_no_symlinks(path, O_RDWR | O_NOFOLLOW);
     }
 #endif
     if (fd_ < 0) {
-        throw std::runtime_error(
-            "RawDevice: open failed for " + path + ": " + std::strerror(errno)
+        const int err = errno;
+        throw std::system_error(
+            err, std::generic_category(), "RawDevice: open failed for " + path
         );
     }
 

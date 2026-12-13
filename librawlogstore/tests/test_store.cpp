@@ -21,6 +21,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <system_error>
 #include <thread>
 #include <unistd.h>
@@ -3325,6 +3326,39 @@ void test_sub_au_512k_no_corruption() {
     std::cout << "[PASS] test_sub_au_512k_no_corruption\n";
 }
 
+#ifdef __linux__
+// Opt in with a directory containing two distinct block nodes named a and b
+// for one disposable loop device. No formatting or writes are needed.
+void test_exclusive_device_aliases() {
+    const char* dir = std::getenv("RAWLOGSTORE_TEST_BLOCK_ALIAS_DIR");
+    if (!dir)
+        return;
+    const std::string a = std::string(dir) + "/a";
+    const std::string b = std::string(dir) + "/b";
+    struct stat left{}, right{};
+    assert(::lstat(a.c_str(), &left) == 0);
+    assert(::lstat(b.c_str(), &right) == 0);
+    assert(S_ISBLK(left.st_mode) && S_ISBLK(right.st_mode));
+    assert(left.st_rdev == right.st_rdev);
+    assert(left.st_dev != right.st_dev || left.st_ino != right.st_ino);
+
+    for (bool direct : {false, true}) {
+        {
+            RawDevice first(a, 0, direct);
+            try {
+                RawDevice second(b, 0, direct);
+                assert(false && "duplicate block device claim succeeded");
+            } catch (const std::system_error& e) {
+                assert(e.code().value() == EBUSY);
+            }
+        }
+        RawDevice reopened(b, 0, direct);
+        assert(!reopened.regular_file());
+    }
+    std::cout << "[PASS] test_exclusive_device_aliases\n";
+}
+#endif
+
 void test_exclusive_device_flock() {
     TestTempDir temp_dir;
     const std::string path = temp_dir.file("store.img");
@@ -5645,6 +5679,9 @@ int main(int argc, char** argv) {
     test_cached_sub_au_read_without_io();
     test_sub_au_512k_no_corruption();
     test_exclusive_device_flock();
+#ifdef __linux__
+    test_exclusive_device_aliases();
+#endif
     test_obj_meta_preserved_after_create_compacted();
     test_sub_au_drain_race_and_error_retry_and_quarantine();
     test_async_sub_au_drain_allows_same_loop_write();

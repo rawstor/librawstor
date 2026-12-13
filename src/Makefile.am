@@ -19,6 +19,7 @@ AM_CXXFLAGS = $(GENERIC_CXXFLAGS) \
               -I$(top_srcdir)/librawio/include \
               -I$(top_srcdir)/librawthread/include \
               -I$(top_srcdir)/librawtls/include \
+              -I$(top_srcdir)/librawlogstore/include \
               -I$(top_srcdir)/include \
               -I$(top_srcdir)/src/3rdparty
 
@@ -110,6 +111,12 @@ librawstor_la_LIBADD = $(top_builddir)/librawthread/src/librawthread.la \
 
 if WITH_RDMA
 librawstor_la_LIBADD += $(top_builddir)/librawrdma/src/librawrdma.la
+endif
+
+if WITH_LIBXXHASH
+    librawstor_la_SOURCES += raw_backend.cpp \
+                             raw_backend.hpp
+    librawstor_la_LIBADD += $(top_builddir)/librawlogstore/src/librawlogstore.la
 endif
 
 
