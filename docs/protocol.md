@@ -134,7 +134,7 @@ role), `0x01..0x1f` data (OST), `0x20..0x3f` metadata shared by OST and MDS,
 | `0x42` | `OBJ_RESIZE` | MDS | ObjOp (`val` = new size) | ObjResized |
 | `0x43` | `OBJ_REMOVE` | MDS | ObjOp | ObjDescriptor + chunks (the removed layout) |
 | `0x45` | `OBJ_COMMIT_VERSION` | MDS | ObjCommitVersion + members | ObjVersionCommitted |
-| `0x46` | `OBJ_REMOVE_VERSION` | MDS | ObjOp (`version_id`) | ObjVersionMember records |
+| `0x46` | `OBJ_REMOVE_VERSION` | MDS | ObjOp (`version_id`, `val` = give up) | ObjVersionMember records |
 | `0x47` | Reserved | — | — | — |
 | `0x48` | Reserved | — | — | — |
 | `0x49` | `OBJ_TRANSFER` | MDS | ObjOp (`version_id` = the new owner) | ObjTransferred |
@@ -1018,8 +1018,14 @@ during a joint change. A version's members have neither.
 ### ObjCommitVersion — 52 bytes, then members
 
 Registers a version: `nmembers` ObjVersionMember records follow, one per
-chunk copy that holds it, each a member its chunk has (`-ESTALE` otherwise). `OBJ_REMOVE_VERSION` replies with the same records (the
-copies to destroy).
+chunk copy that holds it, with the revision of the chunk's membership record it
+was taken under, which has to be the published one still (`-ESTALE`
+otherwise). `OBJ_REMOVE_VERSION` replies with the same records, their revisions
+nil (the copies to destroy). With `val` = 1 it gives up a
+version id that is not registered: no commit of it is accepted any more
+(`-ECANCELED`), and the reply has no records; `-EEXIST` for a registered one,
+which stays, and `-EINVAL` for an id that names an object or belongs to
+another object.
 
 ```text
      +0         +1         +2         +3         +4         +5         +6         +7
@@ -1047,7 +1053,7 @@ copies to destroy).
      +-------------------------------------------+
 ```
 
-ObjVersionMember — 24 bytes:
+ObjVersionMember — 40 bytes:
 
 ```text
      +0         +1         +2         +3         +4         +5         +6         +7
@@ -1059,6 +1065,12 @@ ObjVersionMember — 24 bytes:
      |                                  uint8_t ost_id[16]                                   |
      |                                                                                       |
  16  |                                                                                       |
+     |                                                                                       |
+     +---------------------------------------------------------------------------------------+
+ 24  |                                                                                       |
+     |                                 uint8_t revision[16]                                  |
+     |                                                                                       |
+ 32  |                                                                                       |
      |                                                                                       |
      +---------------------------------------------------------------------------------------+
 ```
