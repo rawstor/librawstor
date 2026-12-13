@@ -3435,6 +3435,28 @@ TEST_F(PlanTest, a_retry_does_not_answer_with_what_came_after) {
     );
 }
 
+// The executor that takes over an aborted operation gets the plans to abort,
+// and no new one.
+TEST_F(PlanTest, an_aborting_operation_answers_with_the_plan_of_a_chunk) {
+    ObjectStore& store = make_hosts_store(4);
+    RawstdUUID id = make_object(store, 1, 2);
+    const Operation grow = store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationType::mirrors, 2)
+    );
+    const Plan plan =
+        store.plan_create(RawstdUUID{}, id, 0, grow.id, make_id());
+    store.operation_abort(make_id(), id, grow.id);
+
+    const Plan found = store.plan_create(make_id(), id, 0, grow.id, make_id());
+    EXPECT_TRUE(same(found.plan_id, plan.plan_id));
+    EXPECT_EQ(
+        errno_of([&] {
+            store.plan_create(make_id(), id, chunk_size, grow.id, make_id());
+        }),
+        ECANCELED
+    );
+}
+
 // A release is of a copy an ended plan leaves: one acknowledged earlier, or for
 // the other side of the change, hides nothing.
 TEST_F(PlanTest, only_a_copy_an_ended_plan_leaves_is_released) {

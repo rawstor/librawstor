@@ -1162,7 +1162,8 @@ it too; `_FINISH` is
 `-EBUSY` while a plan is in flight, and `-EINVAL` for a running `MIRRORS` that
 not every chunk has the width of yet.
 
-`OBJ_PLAN_CREATE` answers with the chunk's new plan. The requests about a
+`OBJ_PLAN_CREATE` answers with the chunk's new plan, or with the one it has,
+in an aborting operation too; `-ECANCELED` for a chunk with none then. The requests about a
 plan name it in ObjOp's `id`: `CLAIM` takes it over once its lease has run out
 (`-EBUSY` before that), `RENEW` extends the lease and tells the operation's
 state, `PUBLISH`, `CLOSE` and `ABORT` move the plan on, all four with the

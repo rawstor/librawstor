@@ -647,7 +647,8 @@ these primitives into the following operation protocol and production plans:
   in flight). A request about an operation names its id and is refused `-ESTALE` once
   the object has another one;
 - `OBJ_PLAN_CREATE` (names the operation; places, records, and gives the
-  plan to the caller),
+  plan to the caller, or answers with the one the chunk has, in an `aborting`
+  operation too, so that whoever takes over can abort it),
   `OBJ_PLAN_CLAIM` (takes over a plan whose lease ran out, `generation++`),
   `OBJ_PLAN_RENEW` (extends the lease; answers the operation's state, so
   an executor learns of an abort), `OBJ_PLAN_PUBLISH` (publish the

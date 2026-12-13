@@ -1584,9 +1584,8 @@ Plan ObjectStore::plan_create(
     if (rawstd_uuid_cmp(&operation->id, &operation_id) != 0) {
         RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
     }
-    if (operation->state != OperationState::running) {
-        RAWSTD_THROW_SYSTEM_ERROR(ECANCELED);
-    }
+    // Answered in an aborting operation too: the plan is there to be aborted,
+    // and this is how an executor that did not make it learns of it.
     if (std::optional<Plan> current = load_chunk_plan(*_db, object, offset)) {
         record_mutation(
             *_db, idempotency_key, MutationType::plan_create, object,
@@ -1597,6 +1596,9 @@ Plan ObjectStore::plan_create(
         );
         tx.commit();
         return *current;
+    }
+    if (operation->state != OperationState::running) {
+        RAWSTD_THROW_SYSTEM_ERROR(ECANCELED);
     }
 
     const RawstdUUID published = published_revision(*_db, object, offset);
