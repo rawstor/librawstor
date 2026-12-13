@@ -294,33 +294,26 @@ TEST(RegistrationTest, a_membership_is_resolved_by_its_revision) {
     // Nor is there a chunk past the end of the object.
     EXPECT_EQ(code(id, 2 * chunk_size, layout.memberships[1].revision), ENOENT);
 
-    // The same record as the voters of the members it lists: one config
-    // each, the settled voter set and the member's own bit.
-    auto voters = run(mds_backend->resolve_voters(
-        id, chunk_size, layout.memberships[1].revision, {rawstd::URI(location)}
+    // The same record with its members named: their locations, how many hold
+    // data and the config of each, the settled voter set and its own bit.
+    auto members = run(mds_backend->resolve_members(
+        id, chunk_size, layout.memberships[1].revision
     ));
-    ASSERT_EQ(voters.size(), 1u);
-    EXPECT_EQ(voters[0].phase, RAWSTOR_OBJECT_PHASE_SETTLED);
+    ASSERT_EQ(members.locations.size(), 1u);
+    EXPECT_EQ(members.locations[0].str(), location);
+    EXPECT_EQ(members.data_members, 1u);
+    ASSERT_EQ(members.leaving.size(), 1u);
+    EXPECT_FALSE(members.leaving[0]);
+    ASSERT_EQ(members.configs.size(), 1u);
+    EXPECT_EQ(members.configs[0].phase, RAWSTOR_OBJECT_PHASE_SETTLED);
     EXPECT_EQ(
         memcmp(
-            voters[0].revision, &layout.memberships[1].revision,
-            sizeof(voters[0].revision)
+            members.configs[0].revision, &layout.memberships[1].revision,
+            sizeof(members.configs[0].revision)
         ),
         0
     );
-    EXPECT_EQ(voters[0].source.data, 1u);
-    EXPECT_EQ(voters[0].source.witnesses, 0u);
-    EXPECT_EQ(voters[0].source.member, 1u);
-
-    // Members the record does not list are not its members.
-    int other = 0;
-    try {
-        run(mds_backend->resolve_voters(
-            id, chunk_size, layout.memberships[1].revision,
-            {rawstd::URI("ost://127.0.0.1:2")}
-        ));
-    } catch (const std::system_error& e) {
-        other = e.code().value();
-    }
-    EXPECT_EQ(other, EINVAL);
+    EXPECT_EQ(members.configs[0].source.data, 1u);
+    EXPECT_EQ(members.configs[0].source.witnesses, 0u);
+    EXPECT_EQ(members.configs[0].source.member, 1u);
 }

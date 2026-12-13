@@ -36,6 +36,20 @@ struct ChunkGroup {
     RawstdUUID account;
 };
 
+// One membership of a chunk as its placement authority records it, slot by
+// slot: the data members first, the witnesses after them.
+struct ChunkMembership {
+    std::vector<rawstd::URI> locations;
+    size_t data_members = 0;
+    // Set for a member that only the previous voters of a joint membership
+    // hold: it answers the register and takes no data.
+    std::vector<bool> leaving;
+    // The record of each member: the revision, the phase and the plan. Of a
+    // settled membership each also names the voters (`source`, `member` set
+    // when that member is one); another phase leaves the voter sets empty.
+    std::vector<RawstorObjectConfig> configs;
+};
+
 class Backend : public std::enable_shared_from_this<Backend> {
 private:
     rawstd::URI _location;
@@ -248,17 +262,10 @@ public:
     resolve_targets(const RawstdUUID& id, const RawstdUUID& version_id = {});
 
     // The membership of the live chunk at `offset` of `id` by its exact
-    // `revision`, as the record each of `members` (the chunk's own
-    // locations, in order) holds of it: one RawstorObjectConfig per
-    // member, naming the revision, the phase and the plan. Of a settled
-    // membership each also names the voters (`source`, `member` set when
-    // that member is one); another phase leaves the voter sets empty.
-    // ESTALE for a revision the chunk does not have, EINVAL when the
-    // record lists other members. Only a placement authority has records
-    // to give; default: ENOTSUP.
-    virtual rawstd::Task<std::vector<RawstorObjectConfig>> resolve_voters(
-        const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision,
-        const std::vector<rawstd::URI>& members
+    // `revision`. ESTALE for a revision the chunk does not have. Only a
+    // placement authority has records to give; default: ENOTSUP.
+    virtual rawstd::Task<ChunkMembership> resolve_members(
+        const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision
     );
 
     // The two requests of the chunk's configuration register

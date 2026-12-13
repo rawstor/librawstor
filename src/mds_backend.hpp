@@ -198,11 +198,9 @@ public:
         const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision
     );
 
-    // resolve_membership() as the voters of `members` (Backend's own doc
-    // comment).
-    rawstd::Task<std::vector<RawstorObjectConfig>> resolve_voters(
-        const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision,
-        const std::vector<rawstd::URI>& members
+    // resolve_membership() with the members named by their locations.
+    rawstd::Task<ChunkMembership> resolve_members(
+        const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision
     ) override;
 
     // Makes `owner` the owner of the whole object: the MDS first, then every

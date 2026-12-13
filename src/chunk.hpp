@@ -24,6 +24,7 @@
 namespace rawstor {
 
 class RatePacer;
+struct ChunkMembership;
 class Slot;
 class MirrorConfig;
 
@@ -132,13 +133,11 @@ private:
     // Throws EIO, and pauses acknowledgements, unless the members this
     // Chunk writes to are the ones `v` names.
     rawstd::Task<void> _follow(const MirrorConfig& v);
-    // The membership `revision` of the chunk as its members `members`
-    // hold it (Backend::resolve_voters()), asked of `mds` through a
-    // connection of its own that lasts for the call.
-    static rawstd::Task<std::vector<RawstorObjectConfig>> _resolve_voters(
+    // The membership `revision` of the chunk as `mds` records it, asked
+    // through a connection of its own that lasts for the call.
+    static rawstd::Task<ChunkMembership> _resolve_members(
         rawio::Queue& queue, const rawstd::URI& mds, const RawstdUUID& id,
-        uint64_t offset, const RawstdUUID& revision,
-        const std::vector<rawstd::URI>& members
+        uint64_t offset, const RawstdUUID& revision
     );
     // The record of the member at `index` that counts for the membership
     // `config` names: the published record when it names that very set
@@ -320,6 +319,11 @@ private:
     // voters of the chunk's membership: a majority of the voters, and of the
     // new ones too while the change is joint.
     bool _below_write_quorum(const std::vector<bool>& votes) const;
+
+    // The members that count for the writes taken now: the in-sync ones, and
+    // a reached member that is leaving, which takes no data and stands for
+    // the previous voters it is one of.
+    std::vector<bool> _quorum_members() const;
 
     // `request` as the copy at `index` records it: the membership of the
     // value with this copy's own `member` bits.
@@ -534,6 +538,11 @@ private:
     };
 
 public:
+    // A chunk of an `mds` object whose members' registers name another
+    // membership than the `published` one is opened on the members of that
+    // membership instead, as the MDS records it; `followed` counts how many
+    // times that happened already.
+    //
     // Connects every reachable backend in `locations` (all mirrors of the
     // one chunk `id`/`offset` names -- bare addresses, with no identity
     // of their own: the caller already knows `id`/`offset`/`version_id`, so
@@ -562,7 +571,7 @@ public:
         const RawstdUUID& id, uint64_t offset, int flags,
         const RawstdUUID& version_id,
         std::optional<rawstd::URI> mds = std::nullopt,
-        const RawstdUUID& published = {}
+        const RawstdUUID& published = {}, unsigned int followed = 0
     );
 
     Chunk(

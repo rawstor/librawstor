@@ -2050,9 +2050,8 @@ Slot::resolve_targets(const RawstdUUID& id, const RawstdUUID& version_id) {
     }
 }
 
-rawstd::Task<std::vector<RawstorObjectConfig>> Slot::resolve_voters(
-    const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision,
-    const std::vector<rawstd::URI>& members
+rawstd::Task<ChunkMembership> Slot::resolve_members(
+    const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision
 ) {
     const char* func_name = __FUNCTION__;
     rawstd::TraceEvent trace_event =
@@ -2060,9 +2059,9 @@ rawstd::Task<std::vector<RawstorObjectConfig>> Slot::resolve_voters(
     rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
 
     try {
-        std::vector<RawstorObjectConfig> result = co_await _with_retry(
-            func_name, trace_event, &Backend::resolve_voters, id, offset,
-            revision, members
+        ChunkMembership result = co_await _with_retry(
+            func_name, trace_event, &Backend::resolve_members, id, offset,
+            revision
         );
         _finish(t_call);
         co_return result;

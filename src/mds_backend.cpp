@@ -1686,44 +1686,49 @@ Backend::resolve_targets(const RawstdUUID& id, const RawstdUUID& version_id) {
     co_return build_target_uris(layout, version_id);
 }
 
-rawstd::Task<std::vector<RawstorObjectConfig>> Backend::resolve_voters(
-    const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision,
-    const std::vector<rawstd::URI>& members
+rawstd::Task<ChunkMembership> Backend::resolve_members(
+    const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision
 ) {
     WireChunkMembership record =
         co_await resolve_membership(id, offset, revision);
-    if (record.slots.size() != members.size()) {
-        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
-    }
-    for (size_t i = 0; i < members.size(); ++i) {
-        if (record.slots[i].location.empty() ||
-            slot_location(record.slots[i]).str() != members[i].str()) {
-            RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
-        }
-    }
 
     RawstorObjectConfig base{};
     memcpy(base.revision, &record.membership.revision, sizeof(base.revision));
     base.phase = record.membership.phase;
     memcpy(base.plan_id, &record.membership.plan_id, sizeof(base.plan_id));
-    std::vector<RawstorObjectConfig> ret(members.size(), base);
-    if (base.phase != RAWSTOR_OBJECT_PHASE_SETTLED) {
-        co_return ret;
-    }
+    const bool joint = base.phase == RAWSTOR_OBJECT_PHASE_JOINT;
+
+    ChunkMembership ret;
     RawstorObjectVoterSet set{};
     memcpy(set.revision, base.revision, sizeof(set.revision));
     for (const WireSlot& slot : record.slots) {
+        const bool witness = slot.member_role == RAWSTOR_MEMBER_WITNESS;
+        // A location the MDS cannot name is no member to connect to.
+        if (slot.location.empty()) {
+            RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+        }
+        // Data members come first.
+        if (!witness && ret.data_members != ret.locations.size()) {
+            RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+        }
+        ret.data_members += !witness;
+        ret.locations.push_back(slot_location(slot));
+        ret.leaving.push_back(joint && slot.prev_voter && !slot.voter);
         if (slot.voter) {
-            if (slot.member_role == RAWSTOR_MEMBER_WITNESS) {
+            if (witness) {
                 ++set.witnesses;
             } else {
                 ++set.data;
             }
         }
     }
-    for (size_t i = 0; i < ret.size(); ++i) {
-        ret[i].source = set;
-        ret[i].source.member = record.slots[i].voter ? 1 : 0;
+    ret.configs.assign(record.slots.size(), base);
+    if (base.phase != RAWSTOR_OBJECT_PHASE_SETTLED) {
+        co_return ret;
+    }
+    for (size_t i = 0; i < ret.configs.size(); ++i) {
+        ret.configs[i].source = set;
+        ret.configs[i].source.member = record.slots[i].voter ? 1 : 0;
     }
     co_return ret;
 }
