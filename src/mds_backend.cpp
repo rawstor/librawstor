@@ -1215,6 +1215,7 @@ rawstd::Task<void> Backend::create_version(
 
     // Registered only now that every member kept the barrier to the end. The
     // MDS refuses it if a chunk's members changed since they were resolved.
+    bool unknown = false;
     if (!error) {
         try {
             co_await _obj_commit_version(
@@ -1222,11 +1223,8 @@ rawstd::Task<void> Backend::create_version(
             );
         } catch (const std::system_error& e) {
             const int code = e.code().value();
-            if (code != EBUSY && code != ESTALE && code != EINVAL &&
-                code != ENOENT) {
-                // The version may have been registered.
-                throw;
-            }
+            unknown = code != EBUSY && code != ESTALE && code != EINVAL &&
+                      code != ENOENT && code != EEXIST && code != ECANCELED;
             error = std::current_exception();
         }
     }
@@ -1243,26 +1241,18 @@ rawstd::Task<void> Backend::create_version(
      * Another attempt under this version id could take these copies for its
      * own, or have registered them. So the MDS is asked to give the id up,
      * which it does for an unregistered one only, and then no copy of it is
-     * anyone's. Best effort; what stays is left for the reconstruct scan.
+     * anyone's. That also settles a commit whose outcome is unknown. Without
+     * that answer the copies stay, for the reconstruct scan.
      */
-    bool given_up = false;
-    bool registered = false;
-    try {
-        co_await _obj_remove_version(
-            draw_key(), id, version_id, /*give_up=*/true
-        );
-        given_up = true;
-    } catch (const std::system_error& e) {
-        registered = e.code().value() == EEXIST;
-        given_up = e.code().value() == ENOENT;
-        if (!registered && !given_up) {
-            rawstd_error("Version give up: %s\n", e.what());
+    const int answer = co_await _give_up_version(id, version_id);
+    if (answer == EEXIST) {
+        // Registered: by this call, if its commit was not answered.
+        if (unknown) {
+            co_return;
         }
-    }
-    if (registered) {
         RAWSTD_THROW_SYSTEM_ERROR(EEXIST);
     }
-    if (given_up) {
+    if (answer == 0) {
         for (const Target& t : barrier) {
             try {
                 co_await t.remove(_queue);
@@ -1284,6 +1274,33 @@ rawstd::Task<void> Backend::create_version(
         rawstd_error("Version create: %s\n", e.what());
     }
     RAWSTD_THROW_SYSTEM_ERROR(ECANCELED);
+}
+
+rawstd::Task<int>
+Backend::_give_up_version(const RawstdUUID& id, const RawstdUUID& version_id) {
+    try {
+        // A connection of its own: the one in use may be what failed.
+        std::shared_ptr<rawstor::Backend> backend =
+            co_await rawstor::Backend::create(_queue, location());
+        std::exception_ptr error;
+        try {
+            co_await static_cast<Backend&>(*backend)._obj_remove_version(
+                draw_key(), id, version_id, /*give_up=*/true
+            );
+        } catch (...) {
+            error = std::current_exception();
+        }
+        co_await backend->close();
+        if (error) {
+            std::rethrow_exception(error);
+        }
+    } catch (const std::system_error& e) {
+        if (e.code().value() != EEXIST) {
+            rawstd_error("Version give up: %s\n", e.what());
+        }
+        co_return e.code().value();
+    }
+    co_return 0;
 }
 
 rawstd::Task<void> Backend::_copy_version(

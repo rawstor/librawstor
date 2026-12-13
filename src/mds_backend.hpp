@@ -143,6 +143,11 @@ private:
         const RawstdUUID& version_id, bool give_up = false
     );
 
+    // Has the MDS give `version_id` up: 0 once it has, or the errno it was not
+    // done with, EEXIST for a registered one.
+    rawstd::Task<int>
+    _give_up_version(const RawstdUUID& id, const RawstdUUID& version_id);
+
     rawstd::Task<void> _connect() override;
 
     // The CoW of each chunk for create_version() below, which holds every

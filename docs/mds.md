@@ -838,14 +838,17 @@ of one member may be connected to any of them.
   (`-ESTALE`) once another one is published: a member added since holds no
   copy, and one that left and came back no longer does.
 - **A version that is not registered leaves no copies.** When copying or a
-  `THAW` fails, or the MDS refuses the commit, the client asks the MDS to give
-  the version id up (`OBJ_REMOVE_VERSION`, `val` = 1). The MDS does so only for
-  an unregistered one, and accepts no commit of it afterwards, so no other call
-  under that id -- a concurrent one, or a repeat -- can register what is then
-  destroyed; a registered one is answered with `-EEXIST` and keeps its copies.
-  The call fails for good (`-ECANCELED` where the cause could pass), and
-  another version id is the way to try again. A commit whose outcome is unknown
-  leaves the copies, for the retry to find.
+  `THAW` fails, the MDS refuses the commit, or its answer is lost, the client
+  asks the MDS, on a connection of its own, to give the version id up
+  (`OBJ_REMOVE_VERSION`, `val` = 1). The MDS does so only for an unregistered
+  one, and accepts no commit of it afterwards, so no other call under that id
+  -- a concurrent one, or a repeat -- can register what is then destroyed. A
+  registered one is answered with `-EEXIST` and keeps its copies: a call whose
+  commit was not answered has then succeeded. Copies are destroyed only on
+  that answer; without one -- the MDS cannot be reached, or does not show the
+  object to the caller -- they stay. The call fails for good (`-ECANCELED`
+  where the cause could pass), and another version id is the way to try again;
+  the version list says whether a commit of unknown outcome went through.
 - **A bare `CREATE_VERSION`** (no `FREEZE` before it, e.g. an older client)
   takes the same barrier itself for the length of the call, so the OST never
   snapshots under a write either way; only the cross-member and cross-chunk

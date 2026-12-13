@@ -1167,9 +1167,10 @@ int rawstor_target_version_id(
  *                   backend has no CoW --
  *                   file://, classic LVM -- no fallback copies are made
  *                   behind the caller's back; @c -EIO if no chunk member
- *                   survived; @c -ECANCELED or another error that
- *                   leaves the version id given up: take another one --
- *                   mds:// target only).
+ *                   survived; @c -ECANCELED, or another error that is
+ *                   not worth repeating: take another version id, and see
+ *                   rawstor_target_versions() for whether this one was
+ *                   registered -- mds:// target only).
  *                 - @p data is the same pointer passed as @p data below.
  * @param data     User-defined context pointer passed unchanged to @p cb.
  *
