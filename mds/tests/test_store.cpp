@@ -1995,8 +1995,9 @@ TEST_F(
     });
     peer.permissions({RAWSTOR_ROLE_MANAGER, {}});
     error(EACCES, [&] { store.authorize(&peer, RAWSTOR_CMD_OBJ_TRANSFER); });
-    // The commands of operations and plans take what a resize takes.
-    for (RawstorCommandType command = RAWSTOR_CMD_OBJ_OPERATION_START;
+    // The commands of operations and plans take what a resize takes; an account
+    // starts no operation but a change of the number of mirrors.
+    for (RawstorCommandType command = RAWSTOR_CMD_OBJ_OPERATION_ABORT;
          command <= RAWSTOR_CMD_OBJ_PLAN_RELEASED; ++command) {
         SCOPED_TRACE(command);
         EXPECT_EQ(
@@ -2008,6 +2009,35 @@ TEST_F(
         error(EACCES, [&] { store.authorize(&peer, command, object); });
         peer.permissions({RAWSTOR_ROLE_MANAGER, {}});
     }
+    auto start = [&](std::optional<OperationType> type) {
+        store.authorize(
+            &peer, RAWSTOR_CMD_OBJ_OPERATION_START, object, std::nullopt, {},
+            type
+        );
+    };
+    start(OperationType::mirrors);
+    error(EACCES, [&] { start(OperationType::migrate); });
+    error(EACCES, [&] { start(OperationType::drain); });
+    error(EACCES, [&] { start(std::nullopt); });
+    // The migration an administrator started is not the owner's to abort or
+    // finish.
+    const RawstdUUID slot_ost =
+        store.open(object, RawstdUUID{}).chunks[0][0].ost_id;
+    Operation move;
+    move.id = make_id();
+    move.object = object;
+    move.type = OperationType::migrate;
+    move.from = slot_ost;
+    store.operation_start(RawstdUUID{}, move);
+    for (RawstorCommandType command :
+         {RAWSTOR_CMD_OBJ_OPERATION_ABORT, RAWSTOR_CMD_OBJ_OPERATION_FINISH}) {
+        SCOPED_TRACE(command);
+        error(EACCES, [&] { store.authorize(&peer, command, object); });
+    }
+    EXPECT_EQ(
+        store.authorize(&peer, RAWSTOR_CMD_OBJ_PLAN_CREATE, object).permissions,
+        RAWSTOR_PERM_ALL
+    );
     EXPECT_EQ(
         store.authorize(&peer, RAWSTOR_CMD_OBJ_REMOVE, object).permissions,
         RAWSTOR_PERM_ALL

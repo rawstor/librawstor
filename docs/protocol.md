@@ -1156,7 +1156,9 @@ executor drives.
 
 `OBJ_OPERATION_START` answers with the object's operation: the one it started,
 or the one the object has when that asks for the same; `-EBUSY` for another
-one. `OBJ_OPERATION_ABORT` and `_FINISH` answer with it too; `_FINISH` is
+one. A migration and a drain are started, aborted and finished by an
+administrator only (`-EACCES`). `OBJ_OPERATION_ABORT` and `_FINISH` answer with
+it too; `_FINISH` is
 `-EBUSY` while a plan is in flight, and `-EINVAL` for a running `MIRRORS` that
 not every chunk has the width of yet.
 

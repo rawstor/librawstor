@@ -807,7 +807,8 @@ static RawstdUUID existing_owner(Database& db, const RawstdUUID& id) {
 ObjectStore::Access ObjectStore::authorize(
     const rawtls::SpiffeId* peer, RawstorCommandType command,
     const RawstdUUID& object, const std::optional<RawstdUUID>& account,
-    const RawstdUUID& mutation
+    const RawstdUUID& mutation,
+    const std::optional<OperationType>& operation_type
 ) {
     Access result{
         std::unique_lock<std::recursive_mutex>(_mutex), RAWSTOR_PERM_ALL, {}
@@ -967,6 +968,18 @@ ObjectStore::Access ObjectStore::authorize(
     }
     if (!result.permissions || (required && !(result.permissions & required))) {
         RAWSTD_THROW_SYSTEM_ERROR(EACCES);
+    }
+    // Choosing locations is the provider administrator's.
+    if (command == RAWSTOR_CMD_OBJ_OPERATION_START &&
+        operation_type != OperationType::mirrors) {
+        RAWSTD_THROW_SYSTEM_ERROR(EACCES);
+    }
+    if (command == RAWSTOR_CMD_OBJ_OPERATION_ABORT ||
+        command == RAWSTOR_CMD_OBJ_OPERATION_FINISH) {
+        const std::optional<Operation> current = operation(object);
+        if (current && current->type != OperationType::mirrors) {
+            RAWSTD_THROW_SYSTEM_ERROR(EACCES);
+        }
     }
     return result;
 }

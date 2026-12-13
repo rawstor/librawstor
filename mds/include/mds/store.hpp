@@ -266,11 +266,15 @@ public:
         std::optional<RawstdUUID> account;
     };
     // Holds ownership state stable through the synchronous operation.
+    // `operation_type` is what OBJ_OPERATION_START asks for: an account may ask
+    // only for a change of the number of mirrors, and may abort or finish no
+    // other one, as a migration and a drain choose locations.
     Access authorize(
         const rawtls::SpiffeId* peer, RawstorCommandType command,
         const RawstdUUID& object = {},
         const std::optional<RawstdUUID>& account = std::nullopt,
-        const RawstdUUID& mutation = {}
+        const RawstdUUID& mutation = {},
+        const std::optional<OperationType>& operation_type = std::nullopt
     );
 
     Access authorize_witness(

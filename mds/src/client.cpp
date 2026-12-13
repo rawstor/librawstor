@@ -1036,7 +1036,8 @@ rawstd::Task<void> Client::_dispatch(
         std::vector<unsigned char> data;
         try {
             auto access = store.authorize(
-                client->_transport->peer(), head.cmd, uuid_of(payload.id), {}
+                client->_transport->peer(), head.cmd, uuid_of(payload.id), {},
+                {}, static_cast<OperationType>(payload.type)
             );
             Operation ask;
             ask.object = uuid_of(payload.id);
