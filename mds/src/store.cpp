@@ -1136,6 +1136,13 @@ Operation ObjectStore::operation_start(
     const ObjectDescriptor descriptor = _descriptor(ask.object);
 
     Operation ret = ask;
+    // Nothing to add: no operation to run, or for anything to wait on.
+    if (ask.type == OperationType::resize &&
+        ask.size == descriptor.logical_size) {
+        ret.state = OperationState::done;
+        ret.account = existing_owner(*_db, ask.object);
+        return ret;
+    }
     ret.state = OperationState::running;
     if (std::optional<Operation> current = load_operation(*_db, ask.object);
         current && current->state != OperationState::done) {

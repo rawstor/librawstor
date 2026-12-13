@@ -1159,6 +1159,8 @@ administrator only (`-EACCES`). `OBJ_OPERATION_ABORT` and `_FINISH` answer with
 it too; `_FINISH` is
 `-EBUSY` while a plan is in flight, and `-EINVAL` for a running `MIRRORS` that
 not every chunk has the width of yet.
+A `RESIZE` to the size the object has is answered with `state` done and starts
+nothing.
 
 `OBJ_PLAN_CREATE` answers with the chunk's new plan, or with the one it has,
 in an aborting operation too; `-ECANCELED` for a chunk with none then. The requests about a

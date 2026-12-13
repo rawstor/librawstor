@@ -953,12 +953,6 @@ rawstd::Task<void> Backend::resize(
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
 
-    // Nothing to add, whatever else the object is in the middle of: what a
-    // repeat of a finished resize finds.
-    if (before.logical_size == new_size) {
-        co_return;
-    }
-
     // The second round follows one that finished an abort left half done.
     for (int round = 0; round < 2; ++round) {
         // An id of its own for every start: the copies a given up operation
@@ -966,6 +960,10 @@ rawstd::Task<void> Backend::resize(
         RawstorFrameObjOperationPayload operation =
             co_await _obj_resize_start(id, draw_key(), new_size);
         const RawstdUUID operation_id = uuid_from_bytes(operation.operation_id);
+        // The object has that size already.
+        if (operation.state == RAWSTOR_OBJ_OPERATION_DONE) {
+            break;
+        }
 
         // Resolved while the operation holds the object, so that the chunks
         // between the two are the ones it adds.
@@ -974,15 +972,13 @@ rawstd::Task<void> Backend::resize(
         const uint64_t first = current.chunks.size();
         // The reservation answered is the one the object has now, which is
         // another operation's if ours is over: nothing of it is ours to make.
-        for (uint64_t i = first; i < reserved.chunks.size(); ++i) {
-            if (rawstd_uuid_cmp(
-                    &reserved.memberships[i].plan_id, &operation_id
-                ) != 0) {
-                reserved.chunks.resize(first);
-                break;
-            }
+        bool ours = true;
+        for (uint64_t i = first; i < reserved.chunks.size() && ours; ++i) {
+            ours = rawstd_uuid_cmp(
+                       &reserved.memberships[i].plan_id, &operation_id
+                   ) == 0;
         }
-        if (reserved.chunks.size() == first) {
+        if (!ours) {
             break;
         }
 

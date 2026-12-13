@@ -493,8 +493,9 @@ sequenceDiagram
   own plan's behalf and made anew, after the reserved layout is read again
   and still names the operation -- so that plan is one that published
   nothing.
-- A resize to the size the object already has succeeds without an
-  operation.
+- A resize to the size the object already has is answered `done` at its
+  start: there is no operation to run or to wait for, whatever else the object
+  is in the middle of.
 - The owner does not change while the operation runs (`OBJ_TRANSFER` is
   `-EBUSY`), and a removal takes the reserved chunks with it.
 

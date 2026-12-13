@@ -754,6 +754,30 @@ TEST_F(ObjectStoreTest, a_resize_is_published_by_its_finish) {
     );
 }
 
+// A resize that adds nothing leaves no operation behind for the next to wait
+// on.
+TEST_F(ObjectStoreTest, a_resize_to_the_same_size_starts_nothing) {
+    ObjectStore& store = make_store();
+    RawstdUUID id = make_id();
+    store.create(
+        RawstdUUID{}, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
+    );
+
+    EXPECT_EQ(
+        store.operation_start(make_id(), resize_of(id, chunk_size)).state,
+        OperationState::done
+    );
+    EXPECT_EQ(
+        store.operation_start(make_id(), resize_of(id, 2 * chunk_size)).state,
+        OperationState::running
+    );
+    // Nor does it disturb, or wait for, the one that runs.
+    EXPECT_EQ(
+        store.operation_start(make_id(), resize_of(id, chunk_size)).state,
+        OperationState::done
+    );
+}
+
 TEST_F(ObjectStoreTest, an_aborted_resize_leaves_the_size) {
     ObjectStore& store = make_store();
     RawstdUUID id = make_id();
