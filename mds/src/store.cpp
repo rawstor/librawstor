@@ -1531,12 +1531,14 @@ void set_plan_state(Database& db, const RawstdUUID& plan_id, PlanState state) {
         .step();
 }
 
-// Drops the plans that ended too long ago for any record of a request to name
-// them, and left nothing to be released.
+// Drops the plans that ended long ago and left nothing to be released. The age
+// covers a request without a key and the record of a plan_create(), which names
+// its object; the records naming a plan, a repeat made long after its end.
 void drop_old_plans(Database& db) {
     const uint64_t now = static_cast<uint64_t>(time(nullptr));
     auto drop = db.prepare(
         "DELETE FROM plans WHERE state IN (3, 4) AND ended_at < ?"
+        " AND plan_id NOT IN (SELECT id FROM applied_mutations)"
         " AND plan_id NOT IN (SELECT c.plan_id FROM plan_changes c"
         " JOIN plans r ON r.plan_id = c.plan_id"
         " WHERE " SQL_RELEASE_PENDING ");"

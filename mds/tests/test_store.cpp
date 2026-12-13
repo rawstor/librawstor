@@ -2680,7 +2680,7 @@ protected:
         return ret;
     }
 
-    void age_ended_plans() {
+    void execute(const char* sql) {
         const std::string path = (dir.path() / "mds.db").string();
         sqlite3* db = nullptr;
         ASSERT_EQ(
@@ -2690,16 +2690,18 @@ protected:
         std::unique_ptr<sqlite3, decltype(&sqlite3_close)> writer(
             db, sqlite3_close
         );
-        ASSERT_EQ(
-            sqlite3_exec(
-                db,
-                "UPDATE plans SET ended_at = ended_at - 86401"
-                " WHERE ended_at != 0;",
-                nullptr, nullptr, nullptr
-            ),
-            SQLITE_OK
+        ASSERT_EQ(sqlite3_exec(db, sql, nullptr, nullptr, nullptr), SQLITE_OK);
+    }
+
+    void age_ended_plans() {
+        execute(
+            "UPDATE plans SET ended_at = ended_at - 86401"
+            " WHERE ended_at != 0;"
         );
     }
+
+    // What expiry does to the idempotency records.
+    void forget_requests() { execute("DELETE FROM applied_mutations;"); }
 
     static bool same(const RawstdUUID& a, const RawstdUUID& b) {
         return rawstd_uuid_cmp(&a, &b) == 0;
@@ -3534,6 +3536,12 @@ TEST_F(PlanTest, an_old_ended_plan_with_nothing_left_is_dropped) {
     EXPECT_TRUE(store.find_plan(plan.plan_id));
 
     store.plan_released(plan.plan_id, a);
+    // A repeat reported long after the end is remembered like any request.
+    const RawstdUUID late = make_id();
+    store.plan_close(late, plan.plan_id, 1);
+    create_another();
+    EXPECT_EQ(store.plan_close(late, plan.plan_id, 1).state, PlanState::closed);
+    forget_requests();
     create_another();
     EXPECT_FALSE(store.find_plan(plan.plan_id));
     EXPECT_EQ(errno_of([&] { store.plan_released(plan.plan_id, a); }), ENOENT);

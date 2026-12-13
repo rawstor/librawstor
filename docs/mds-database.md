@@ -117,7 +117,8 @@ are gone. A plan is not tied to its object by a foreign key: removing the
 object keeps its plans, and with them what is still to be released.
 `ended_at` is when the plan was closed or aborted, in seconds since the epoch.
 A day later, as long as an `applied_mutations` record lives, a plan with nothing
-left to release is removed with its changes, by the next plan creation.
+left to release and no record naming it is removed with its changes, by the next
+plan creation.
 Reconstruct removes all of them: it does not know the database they came from,
 and a copy one of them was to release may be a member again.
 
