@@ -985,6 +985,10 @@ rawstd::Task<T> Slot::_with_retry(
                 );
             }
 
+            // Reopening the same failed store cannot complete this I/O.
+            if (error == EIO && be->device_faulted()) {
+                throw;
+            }
             if (is_permanent_backend_error(error)) {
                 // A cancellation was asked for: nothing to report.
                 if (error != ECANCELED) {
@@ -1013,6 +1017,12 @@ rawstd::Task<T> Slot::_with_retry(
                     func_name, be->str().c_str(), std::strerror(error), attempt,
                     rawstor_opts_io_attempts()
                 );
+                // Keep a live session after a server-side I/O error. Closing
+                // it here would turn the next request into ECONNRESET even
+                // when the server could still report the device failure.
+                if (error == EIO && be->receiving_replies()) {
+                    throw;
+                }
                 // Not thrown here: `be` is presumed broken exactly like any
                 // other retryable failure and still needs closing below,
                 // or it leaks its recv-multishot registration -- but

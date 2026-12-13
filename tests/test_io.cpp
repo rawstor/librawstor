@@ -714,6 +714,47 @@ TEST(OstIOTest, write_error) {
     EXPECT_THROW(object.write(ping.data(), ping.length()), std::system_error);
 }
 
+TEST(OstIOTest, exhausted_eio_preserves_live_session) {
+    RawstorOpts opts{};
+    opts.io_attempts = 1;
+    rawstor_opts_initialize(&opts);
+    struct Restore {
+        ~Restore() { rawstor_opts_initialize(nullptr); }
+    } restore;
+
+    rawstor::tests::Server server(8753, 256);
+    auto queue = rawio::Queue::create(16);
+    auto run = [&queue]<typename T>(rawstd::Task<T> t) -> T {
+        while (!t.done()) {
+            queue->wait_timeout(rawstor_opts_tcp_user_timeout());
+        }
+        return t.get();
+    };
+    RawstdUUID id{};
+    ASSERT_EQ(
+        rawstd_uuid_from_string(&id, "00000000-0000-7000-8000-000000000000"), 0
+    );
+    {
+        rawstor::tests::Session s(server);
+        s.cmd_meta(RAWSTOR_MAGIC, 0, -EIO, clean_meta_1mb);
+        s.cmd_meta(RAWSTOR_MAGIC, 1, -EIO, clean_meta_1mb);
+        s.cmd_meta(RAWSTOR_MAGIC, 2, 0, clean_meta_1mb);
+    }
+
+    auto slot =
+        run(rawstor::Slot::create(*queue, rawstd::URI("ost://127.0.0.1:8753")));
+    for (int i = 0; i < 2; ++i) {
+        try {
+            run(slot->meta(id, 0));
+            ADD_FAILURE() << "meta() succeeded";
+        } catch (const std::system_error& e) {
+            EXPECT_EQ(e.code().value(), EIO);
+        }
+    }
+    EXPECT_EQ(run(slot->meta(id, 0)).size(), 1u);
+    run(slot->close());
+}
+
 // A refusal for lack of rights is not retried either: one session sees the
 // whole of it, as with ENOENT above.
 static void expect_write_refused_without_retry(int error) {

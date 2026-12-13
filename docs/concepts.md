@@ -6,7 +6,7 @@ Legend: ✅ implemented · 🟡 partial · ❌ not implemented yet.
 
 | Feature | Status | Where |
 |---|---|---|
-| `ost://`, `file://`, `lvm://`, `zfs://`, `mds://` schemes | ✅ | `src/backend.cpp`, `src/*_backend.cpp` |
+| `ost://`, `file://`, `lvm://`, `zfs://`, `raw://`, `mds://` schemes | ✅ | `src/backend.cpp`, `src/*_backend.cpp` |
 | Comma-separated location/target lists, duplicate URIs rejected | ✅ | `src/location.cpp`, `src/target.cpp` |
 | `\,` escaping inside a URI | ✅ | `librawstd/src/uri.cpp` |
 | Mirroring policy (`ost://a,ost://b`) | ✅ | `src/chunk.cpp`, see [Mirroring](mirroring.md) |
@@ -19,6 +19,7 @@ Legend: ✅ implemented · 🟡 partial · ❌ not implemented yet.
 | Per-slot native CoW version: `zfs://` | ✅ | `src/zfs_backend.cpp` |
 | Per-slot native CoW version: `ost://` (relayed to the server's backend) | ✅ | `src/wire_backend.cpp` |
 | Per-slot native CoW version: `lvm://` | ✅ | classic (non-thin) snapshot LV, COW area sized to the whole origin |
+| Per-slot native CoW version: `raw://` | ✅ | `src/raw_backend.cpp` |
 | Per-slot version: `file://` | ✅ | fake snapshot: a full copy of `data` (no CoW) |
 
 ## Overview
@@ -153,7 +154,7 @@ A **location** specifies the address of a backend data store (or a list
 of backends). It is expressed as a comma-separated list of URIs. The URI
 format follows the standard scheme `<scheme>://<endpoint>`.
 
-Currently, five URI schemes are supported:
+Currently, six URI schemes are supported:
 
 | Scheme | Description |
 |--------|-------------|
@@ -161,6 +162,7 @@ Currently, five URI schemes are supported:
 | `file` | Local filesystem backend (a folder path) |
 | `lvm`  | Local LVM volume group backend |
 | `zfs`  | Local ZFS pool backend |
+| `raw`  | Local log-structured store in a regular file or block device (see [DESIGN.md](https://github.com/rawstor/librawstor/blob/main/librawlogstore/DESIGN.md)) |
 | `mds`  | Metadata server addressing a whole chunked, possibly multi-copy object rather than a single physical store (see [mds.md](mds.md)) |
 
 ### Single backend examples
@@ -168,6 +170,19 @@ Currently, five URI schemes are supported:
 - `ost://<host>:<port>` – an OST server at the given host and port.
 - `ost://[2001:db8::1]:7777` and `mds://[2001:db8::2]:7776` – remote servers with bracketed IPv6 addresses.
 - `file://<path_to_folder>` – a folder on the local filesystem.
+- `raw://<path_to_store>?size=1T&au_size=64k&seg_aus=64` – a log-structured store; an absolute path starts with three slashes, for example `raw:///var/lib/rawstor/store.img`.
+
+`raw://` requires io_uring and xxhash. Set `direct=0` to disable `O_DIRECT`.
+A new regular file defaults to 64 MiB. The `size` option accepts `k`, `m`, `g`
+or `t` suffixes. Opening an existing store preserves its size and uses the
+geometry in its superblock. Format v1 rejects earlier experimental images.
+
+At format time, `au_size` selects a power of two from 4 KiB (default) to
+1 MiB. Larger allocation units still provide atomicity only per 4 KiB block.
+The segment size defaults to 4 MiB or 64 allocation units, whichever is
+larger. Set `seg_aus` to a multiple of 64 up to 65536, keeping each segment
+below 4 GiB. Allow room for the aligned superblocks and at least four
+segments. For example, use `size=512M&au_size=1M` for 1 MiB units.
 
 ### Account
 
