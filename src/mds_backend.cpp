@@ -395,8 +395,11 @@ build_target_uris(const WireLayout& layout, const RawstdUUID& version_id) {
 // Removes the one copy `uri` names, or finds it gone already. Each on its own:
 // that one copy is gone says nothing about another.
 rawstd::Task<void> remove_copy(rawio::Queue& queue, const rawstd::URI& uri) {
+    // Named: GCC 11 fails on a braced list in a temporary of a co_await.
+    const std::vector<rawstd::URI> uris(1, uri);
+    const rawstor::Target copy(uris);
     try {
-        co_await rawstor::Target(std::vector<rawstd::URI>{uri}).remove(queue);
+        co_await copy.remove(queue);
     } catch (const std::system_error& e) {
         if (e.code().value() != ENOENT) {
             throw;
