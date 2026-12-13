@@ -67,30 +67,48 @@ void Store::Impl::apply_live_discard(
 }
 
 bool Store::Impl::create_snapshot(uint32_t obj_id, uint64_t& out_snap_gen) {
-    wait_if_compact_quiesced();
-    WriteGuard lk(mu_);
-    if (faulted())
-        return false;
-    auto it = objects_.find(obj_id);
-    if (it == objects_.end())
-        return false;
-    auto& obj = it->second;
-    if (obj.cur_gen >= UINT32_MAX)
-        return false;
+    for (;;) {
+        if (!flush_sub_au_cache())
+            return false;
+        wait_if_compact_quiesced();
+        WriteGuard lk(mu_);
+        if (faulted())
+            return false;
+        bool has_dirty = false;
+        {
+            std::lock_guard<std::mutex> slk(sub_au_mu_);
+            for (const auto& kv : sub_au_cache_) {
+                if (static_cast<uint32_t>(kv.first >> 32) == obj_id) {
+                    has_dirty = true;
+                    break;
+                }
+            }
+        }
+        if (has_dirty) {
+            lk.unlock();
+            continue;
+        }
+        auto it = objects_.find(obj_id);
+        if (it == objects_.end())
+            return false;
+        auto& obj = it->second;
+        if (obj.cur_gen >= UINT32_MAX)
+            return false;
 
-    uint32_t snap_gen = obj.cur_gen;
-    obj.alive_snaps.push_back(snap_gen);
-    obj.cur_gen++;
-    out_snap_gen = snap_gen;
+        uint32_t snap_gen = obj.cur_gen;
+        obj.alive_snaps.push_back(snap_gen);
+        obj.cur_gen++;
+        out_snap_gen = snap_gen;
 
-    MetaRecord rec{};
-    rec.op = static_cast<uint8_t>(MetaOp::SNAP_CREATE);
-    rec.obj_id = obj_id;
-    rec.aux0 = snap_gen;
-    auto& stg = staging_[active_staging_];
-    stg.meta.push_back(rec);
-    record_staged_seq_locked(stg);
-    return true;
+        MetaRecord rec{};
+        rec.op = static_cast<uint8_t>(MetaOp::SNAP_CREATE);
+        rec.obj_id = obj_id;
+        rec.aux0 = snap_gen;
+        auto& stg = staging_[active_staging_];
+        stg.meta.push_back(rec);
+        record_staged_seq_locked(stg);
+        return true;
+    }
 }
 
 bool Store::Impl::delete_snapshot(uint32_t obj_id, uint64_t snap_gen) {

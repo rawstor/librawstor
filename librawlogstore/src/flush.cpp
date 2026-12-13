@@ -97,7 +97,10 @@ void Store::Impl::release_flush_lane(
         for (auto& w : async_flush_waiters_) {
             bool seq_done =
                 !w.do_fsync || (did_fsync && w.want_seq <= done_seq);
-            if (!last_ok || seq_done) {
+            bool drain_done =
+                !w.drain_sub_au ||
+                sub_au_active_.load(std::memory_order_acquire) == 0;
+            if (!last_ok || (seq_done && drain_done)) {
                 ready.push_back(std::move(w.cb));
                 if (w.start_next)
                     cancel_wakeups.push_back(std::move(w.start_next));
@@ -244,8 +247,9 @@ rawstd::Task<bool> Store::Impl::flush_wave(
                     flushing_idx = active_staging_;
                     active_staging_ ^= 1;
                     staging_[active_staging_].slot_cursor.store(
-                        0, std::memory_order_relaxed
+                        next_reserved_slots_, std::memory_order_relaxed
                     );
+                    next_reserved_slots_ = 0;
                     staging_generation_.fetch_add(1, std::memory_order_release);
                 }
             }
@@ -466,6 +470,8 @@ rawstd::Task<bool> Store::Impl::flush_wave(
 }
 
 bool Store::Impl::flush() {
+    if (!flush_sub_au_cache())
+        return false;
     uint64_t want_seq = staged_seq_.load(std::memory_order_acquire);
     return submit_pending_io(/*do_fsync=*/true, want_seq);
 }
@@ -478,21 +484,24 @@ void Store::Impl::flush_async(
         return;
     }
     uint64_t want_seq = staged_seq_.load(std::memory_order_acquire);
-    if (want_seq > 0 &&
+    if (sub_au_active_.load(std::memory_order_acquire) == 0 && want_seq > 0 &&
         flushed_seq_.load(std::memory_order_acquire) >= want_seq) {
         cb(true);
         return;
     }
-    submit_async(q, /*do_fsync=*/true, want_seq, std::move(cb));
+    submit_async(
+        q, /*do_fsync=*/true, /*drain_sub_au=*/true, want_seq, std::move(cb)
+    );
 }
 
 void Store::Impl::submit_async(
-    AsyncIoQueue* q, bool do_fsync, uint64_t want_seq,
+    AsyncIoQueue* q, bool do_fsync, bool drain_sub_au, uint64_t want_seq,
     std::function<void(bool)> cb
 ) {
     struct NextWave {
         AsyncIoQueue* q;
         bool do_fsync;
+        bool drain_sub_au;
         std::function<void(bool)> cb;
     };
 
@@ -501,7 +510,9 @@ void Store::Impl::submit_async(
     std::shared_ptr<AsyncCompletion> start_next;
     for (;;) {
         std::unique_lock<std::mutex> lk(flush_lane_mu_);
-        if (do_fsync && want_seq > 0 &&
+        if (do_fsync && drain_sub_au &&
+            sub_au_active_.load(std::memory_order_acquire) == 0 &&
+            want_seq > 0 &&
             flushed_seq_.load(std::memory_order_acquire) >= want_seq) {
             already_flushed = true;
             break;
@@ -509,13 +520,14 @@ void Store::Impl::submit_async(
         if (flush_in_progress_) {
             if (!start_next) {
                 lk.unlock();
-                next_wave =
-                    std::make_shared<NextWave>(NextWave{q, do_fsync, nullptr});
+                next_wave = std::make_shared<NextWave>(
+                    NextWave{q, do_fsync, drain_sub_au, nullptr}
+                );
                 start_next = q->make_completion([this, next_wave](int err) {
                     if (err == 0) {
                         start_async_flush_wave(
                             next_wave->q, next_wave->do_fsync,
-                            std::move(next_wave->cb)
+                            next_wave->drain_sub_au, std::move(next_wave->cb)
                         );
                     }
                 });
@@ -527,6 +539,7 @@ void Store::Impl::submit_async(
             // on q's own loop and consumes next_wave->cb.
             async_flush_waiters_.push_back(
                 {want_seq, q, std::this_thread::get_id(), do_fsync,
+                 drain_sub_au,
                  [next_wave](bool ok) {
                      auto fn = std::move(next_wave->cb);
                      if (fn)
@@ -551,7 +564,7 @@ void Store::Impl::submit_async(
         cb(!faulted());
         return;
     }
-    start_async_flush_wave(q, do_fsync, std::move(cb));
+    start_async_flush_wave(q, do_fsync, drain_sub_au, std::move(cb));
 }
 
 bool Store::Impl::enqueue_meta_batch(
@@ -656,14 +669,21 @@ bool Store::Impl::enqueue_meta_batch(
 }
 
 rawstd::DetachedTask Store::Impl::run_async_flush_wave(
-    AsyncIoQueue* q, bool do_fsync, std::function<void(bool)> cb
+    AsyncIoQueue* q, bool do_fsync, bool drain_sub_au,
+    std::function<void(bool)> cb
 ) {
     uint64_t done_seq = flushed_seq_.load(std::memory_order_acquire);
     bool ok = false;
     try {
-        ok = co_await flush_wave(
-            q, do_fsync, done_seq, /*allow_auto_compact=*/true
-        );
+        ok = true;
+        if (drain_sub_au) {
+            ok = co_await flush_sub_au_cache_async(q);
+        }
+        if (ok) {
+            ok = co_await flush_wave(
+                q, do_fsync, done_seq, /*allow_auto_compact=*/true
+            );
+        }
     } catch (...) {
         ok = false;
     }
@@ -671,9 +691,10 @@ rawstd::DetachedTask Store::Impl::run_async_flush_wave(
 }
 
 void Store::Impl::start_async_flush_wave(
-    AsyncIoQueue* q, bool do_fsync, std::function<void(bool)> cb
+    AsyncIoQueue* q, bool do_fsync, bool drain_sub_au,
+    std::function<void(bool)> cb
 ) {
-    (void)run_async_flush_wave(q, do_fsync, std::move(cb));
+    (void)run_async_flush_wave(q, do_fsync, drain_sub_au, std::move(cb));
     rawstd::DetachedTask::rethrow_if_pending();
 }
 

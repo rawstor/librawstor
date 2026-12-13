@@ -20,19 +20,22 @@ librawlogstore_common_sources = $(top_srcdir)/librawlogstore/include/rawlogstore
                                 $(top_srcdir)/librawlogstore/include/rawlogstore/block_device.hpp \
                                 $(top_srcdir)/librawlogstore/include/rawlogstore/adaptive_map.hpp \
                                 $(top_srcdir)/librawlogstore/include/rawlogstore/store.hpp \
-                                io_batch.hpp \
+                                $(top_srcdir)/librawlogstore/include/rawlogstore/rawio_adapter.hpp \
                                 block_device.cpp \
                                 adaptive_map.cpp \
+                                io_batch.hpp \
                                 store_internal.hpp \
                                 store.cpp \
                                 io.cpp \
                                 flush.cpp \
                                 compaction.cpp \
                                 recovery.cpp \
+                                transaction.cpp \
                                 snapshot.cpp
 
 librawlogstore_la_SOURCES = $(librawlogstore_common_sources)
 librawlogstore_test_la_SOURCES = $(librawlogstore_common_sources) \
+                                 test_hooks.cpp \
                                  test_hooks.hpp
 librawlogstore_test_la_CXXFLAGS = $(AM_CXXFLAGS) -DRAWLOG_TESTING
 

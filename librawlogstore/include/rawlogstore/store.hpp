@@ -7,9 +7,19 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace rawlog {
+
+struct PendingTxExtent {
+    uint32_t obj_id = 0;
+    uint32_t lba_au = 0;
+    uint32_t pba_au = 0;
+    uint16_t len_aus = 0;
+    uint64_t data_hash = 0;
+    uint64_t ordinal = 0;
+};
 
 enum class OpenStatus : uint8_t {
     Ok = 0,
@@ -57,11 +67,37 @@ public:
     bool is_flushed(uint64_t sequence) const;
     bool get_object_meta(uint32_t obj_id, std::vector<uint8_t>& out) const;
 
-    // AU-addressed redirect-on-write write (buffered in staging until flush)
-    bool
-    write(uint32_t obj_id, uint32_t lba_au, const void* buf, uint16_t len_aus);
+    // Byte-addressed write with atomic read-modify-write for unaligned ranges
+    // and deferred sub-AU coalescing (e.g. 4 KiB on 64 KiB HDD).
+    // With 4 KiB AUs, aligned writes up to 4 MiB are staged as one unit
+    // and replayed in one metadata batch. Larger writes can leave a prefix.
+    // Success means buffered. A failed flush does not roll back the write.
+    WriteResult write_bytes(
+        uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len
+    );
+    // Byte-addressed read from 4 KiB-aligned ranges.
+    bool read_bytes(
+        uint32_t obj_id, uint64_t byte_off, void* buf, size_t len,
+        uint64_t snap_gen = kGenInfinity
+    );
+    void write_bytes_async(
+        AsyncIoQueue* q, uint32_t obj_id, uint64_t byte_off, const void* buf,
+        size_t len, std::function<void(WriteResult)> cb
+    );
+    // Non-blocking fast path for aligned writes that fit in the current staging
+    // buffer without flushing. Returns std::nullopt when async staging/flush is
+    // needed (caller should invoke write_bytes_async).
+    std::optional<WriteResult> try_write_bytes(
+        uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len
+    );
+    void read_bytes_async(
+        AsyncIoQueue* q, uint32_t obj_id, uint64_t byte_off, void* buf,
+        size_t len, std::function<void(IoResult)> cb,
+        uint64_t snap_gen = kGenInfinity
+    );
 
-    // Unmap / TRIM logical range
+    // Unmap / TRIM logical range (frees physical AUs or preserves in active
+    // snapshot history)
     bool discard(uint32_t obj_id, uint32_t lba_au, uint16_t len_aus);
 
     // Single read from live (snap_gen == kGenInfinity) or from a specific RO
@@ -71,12 +107,73 @@ public:
         uint64_t snap_gen = kGenInfinity
     );
 
-    // Non-blocking async read onto caller's AsyncIoQueue
+    // Non-blocking async read onto caller's AsyncIoQueue (plugs directly into
+    // rawstor-ost rawio::Queue)
     void read_async(
         AsyncIoQueue* q, uint32_t obj_id, uint32_t lba_au, void* buf,
         uint16_t len_aus, std::function<void(IoResult)> cb,
         uint64_t snap_gen = kGenInfinity
     );
+
+    struct Impl;
+
+    // Zero-allocation fast-path plan for callers that drive device I/O directly
+    // (e.g., raw::Backend over rawio::Queue). Holds the reader pin via RAII so
+    // quarantined PBAs cannot be reused until finish() or destruction.
+    // The Store must outlive any live DirectReadPlan.
+    struct DirectReadPlan {
+        enum class Status : uint8_t {
+            Done = 0,
+            DiskRead,
+            Fallback,
+            Error,
+        };
+        Status status = Status::Fallback;
+        int error = 0;
+        uint64_t disk_off = 0;
+        uint32_t bytes = 0;
+
+        DirectReadPlan() = default;
+        DirectReadPlan(const DirectReadPlan&) = delete;
+        DirectReadPlan& operator=(const DirectReadPlan&) = delete;
+        DirectReadPlan(DirectReadPlan&& o) noexcept;
+        DirectReadPlan& operator=(DirectReadPlan&& o) noexcept;
+        ~DirectReadPlan();
+
+        // Release the reader pin and validate store health after disk I/O.
+        IoResult finish(bool io_ok) noexcept;
+
+    private:
+        friend class Store;
+        friend struct Store::Impl;
+        Store::Impl* owner_ = nullptr;
+    };
+
+    DirectReadPlan begin_direct_read(
+        uint32_t obj_id, uint64_t byte_off, void* buf, size_t len,
+        uint64_t snap_gen = kGenInfinity
+    );
+
+    // 2-phase staged writes & EC RMW primitives (write-hole-free, multi-attach
+    // safe)
+    bool prepare(
+        uint64_t tx_id, uint32_t obj_id, uint32_t lba_au, const void* buf,
+        uint16_t len_aus
+    );
+    bool swap_write(
+        uint64_t tx_id, uint32_t obj_id, uint32_t lba_au, const void* new_buf,
+        uint16_t len_aus, void* out_delta_buf
+    );
+    bool xor_apply(
+        uint64_t tx_id, uint32_t obj_id, uint32_t lba_au, const void* delta_buf,
+        uint16_t len_aus
+    );
+    bool commit(uint64_t tx_id);
+    bool abort(uint64_t tx_id);
+
+    // Inspect uncommitted prepared transactions (e.g., after crash recovery for
+    // EC_PENDING)
+    std::vector<uint64_t> list_pending_txs() const;
 
     // Linear RO snapshots (O(1) create, ZFS-style birth_gen/death_gen +
     // deadlist delete)
@@ -103,8 +200,6 @@ public:
 
     const StoreFormatConfig& config() const;
     StoreStats stats() const;
-
-    struct Impl;
 
 private:
     std::unique_ptr<Impl> impl_;

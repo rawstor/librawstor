@@ -159,6 +159,7 @@ Store::Impl::FilteredMetaSeg Store::Impl::parse_and_filter_meta_seg(
     std::unordered_set<uint32_t> emitted_obj_metas;
     std::unordered_set<uint64_t> emitted_snaps; // (obj_id << 32) | snap_gen
     std::unordered_set<uint64_t> emitted_hist;  // (obj_id << 32) | pba
+    std::unordered_set<uint32_t> emitted_prepares;
 
     {
         ReadGuard lk(mu_);
@@ -302,6 +303,34 @@ Store::Impl::FilteredMetaSeg Store::Impl::parse_and_filter_meta_seg(
                 }
                 break;
             }
+            case MetaOp::PREPARE: {
+                auto tit = pending_txs_.find(rec.aux0);
+                if (tit != pending_txs_.end()) {
+                    // Rotation can put older extents after newer ones.
+                    auto candidates = std::ranges::equal_range(
+                        tit->second, rec.aux1, {}, &PendingTxExtent::ordinal
+                    );
+                    auto it =
+                        std::ranges::find_if(candidates, [&](const auto& e) {
+                            return e.obj_id == rec.obj_id &&
+                                   e.lba_au == rec.lba_au &&
+                                   e.pba_au == rec.pba_au &&
+                                   e.len_aus == rec.len_aus;
+                        });
+                    if (it != candidates.end()) {
+                        if (emitted_prepares.insert(rec.pba_au).second) {
+                            MetaRecord pr = rec;
+                            pr.flags = 1;
+                            pr.data_hash = it->data_hash;
+                            keep_recs.push_back(pr);
+                        }
+                        break;
+                    }
+                }
+                // A later transaction can reuse a committed transaction's ID.
+                // Its predecessor may still own live or snapshot blocks.
+                [[fallthrough]];
+            }
             case MetaOp::PUT:
             case MetaOp::COMPACT_LIVE: {
                 auto oit = objects_.find(rec.obj_id);
@@ -312,6 +341,21 @@ Store::Impl::FilteredMetaSeg Store::Impl::parse_and_filter_meta_seg(
                     const auto lba = rec.lba_au + i;
                     const auto pba = rec.pba_au + i;
                     check_pba_in_live_or_hist(obj, lba, pba);
+                    // If only PREPARE rotates out, the surviving COMMIT
+                    // cannot retire a PUT from a later segment. Preserve
+                    // the version it displaced, including for dense maps.
+                    if (op != MetaOp::PREPARE || !obj.history.size())
+                        continue;
+                    auto live = obj.live.lookup(lba);
+                    uint32_t birth = live.birth_gen, death;
+                    if (live.pba != pba &&
+                        !obj.history.find_pba(lba, pba, birth, death))
+                        continue;
+                    if (birth) {
+                        auto prior = obj.history.lookup(lba, birth - 1);
+                        if (prior != kInvalidPba)
+                            check_pba_in_live_or_hist(obj, lba, prior);
+                    }
                 }
                 break;
             }
@@ -322,7 +366,6 @@ Store::Impl::FilteredMetaSeg Store::Impl::parse_and_filter_meta_seg(
                 check_pba_in_live_or_hist(oit->second, rec.lba_au, rec.pba_au);
                 break;
             }
-            case MetaOp::PREPARE:
             case MetaOp::COMMIT:
             case MetaOp::ABORT:
             case MetaOp::SNAP_DELETE:
