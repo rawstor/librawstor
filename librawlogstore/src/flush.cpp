@@ -188,7 +188,7 @@ bool Store::Impl::submit_pending_io(
     uint64_t done_seq = flushed_seq_.load(std::memory_order_acquire);
     LaneReleaseGuard lane_guard{this, ok, done_seq, do_fsync};
     SyncAsyncQueueAdapter q(dev_);
-    auto task = flush_wave(&q, do_fsync, done_seq);
+    auto task = flush_wave(&q, do_fsync, done_seq, /*allow_auto_compact=*/true);
     if (!task.done())
         std::terminate();
     try {
@@ -199,10 +199,14 @@ bool Store::Impl::submit_pending_io(
     return ok;
 }
 
-rawstd::Task<bool>
-Store::Impl::flush_wave(AsyncIoQueue* q, bool do_fsync, uint64_t& done_seq) {
+rawstd::Task<bool> Store::Impl::flush_wave(
+    AsyncIoQueue* q, bool do_fsync, uint64_t& done_seq, bool allow_auto_compact
+) {
     if (faulted())
         co_return false;
+    if (!do_fsync && allow_auto_compact && meta_chain_.size() >= 3) {
+        do_fsync = true;
+    }
 
     for (;;) {
         uint8_t flushing_idx = 0;
@@ -409,6 +413,13 @@ Store::Impl::flush_wave(AsyncIoQueue* q, bool do_fsync, uint64_t& done_seq) {
                 assign_quarantine_lsn(flushing_idx, batch_lsn);
             }
 
+            // Preserve normal submit cadence unless this rollover spent
+            // the reserve. Reclaim it before accepting another wave.
+            if (!do_fsync && allow_auto_compact && !link_req_indices.empty()) {
+                ReadGuard lk(mu_);
+                do_fsync = free_seg_count_ < kReservedMetaFreeSegs;
+            }
+
             if (post_open_rollover_fence_ && !link_req_indices.empty()) {
                 // When Store::open() skipped write_recovery_barrier(), a
                 // pre-reboot torn rollover could have left a batch at the same
@@ -510,6 +521,21 @@ Store::Impl::flush_wave(AsyncIoQueue* q, bool do_fsync, uint64_t& done_seq) {
         if (more_staged_after_retry)
             continue;
 
+        if (do_fsync && allow_auto_compact &&
+            (meta_chain_.size() >= 3 || meta_chain_.size() > cp.chain_size)) {
+            // Bound work by the original closed segments. Stop when a
+            // rotation no longer reduces the occupied journal space.
+            const bool rolled_over = meta_chain_.size() > cp.chain_size;
+            for (size_t left = meta_chain_.size() - 1;
+                 left && should_auto_compact(rolled_over); --left) {
+                const auto before =
+                    std::pair{meta_chain_.size(), meta_head_off_};
+                if (!co_await compact_oldest_meta_seg(q))
+                    co_return false;
+                if (std::pair{meta_chain_.size(), meta_head_off_} >= before)
+                    break;
+            }
+        }
         co_return true;
     }
 }
@@ -710,7 +736,9 @@ rawstd::DetachedTask Store::Impl::run_async_flush_wave(
     uint64_t done_seq = flushed_seq_.load(std::memory_order_acquire);
     bool ok = false;
     try {
-        ok = co_await flush_wave(q, do_fsync, done_seq);
+        ok = co_await flush_wave(
+            q, do_fsync, done_seq, /*allow_auto_compact=*/true
+        );
     } catch (...) {
         ok = false;
     }
