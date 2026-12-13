@@ -24,7 +24,11 @@ Opts Opts::from_env() {
         "RAWSTOR_MDS_OPTS_INFO_REFRESH_DELAY", opts.info_refresh_delay, 0,
         UINT_MAX, &opts.info_refresh_delay
     );
-    if (heartbeat != 0 || interval != 0 || refresh != 0) {
+    int lease = rawstd_env_uint(
+        "RAWSTOR_MDS_OPTS_PLAN_LEASE", opts.plan_lease, 0, UINT_MAX,
+        &opts.plan_lease
+    );
+    if (heartbeat != 0 || interval != 0 || refresh != 0 || lease != 0) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
     return opts;
