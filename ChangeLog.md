@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Clients and servers support IPv6 for OST and MDS connections, using bracketed IPv6 addresses in locations and `--bind`.
+- The new `raw://` backend stores chunks in a local log-structured file or block device, with native snapshots, discard, asynchronous I/O and crash recovery.
 
 ### Changed
 
@@ -26,8 +27,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- After a device write or sync failure, `raw://` rejects all client operations with `EIO` until all handles close and the store reopens.
 - A mirrored object whose data members all die while a witness decides an exclusion opens again once they are back, instead of every data member being judged older than the witness.
 - CLI help and usage errors are reported before TLS initialization.
+- Raw stores use a fresh journal checksum seed on each format to prevent replay of stale entries.
+- The raw backend reconciles interrupted chunk and version updates on open so unreachable snapshots no longer retain data.
 - Closing a mirrored object whose members all died returns within one retry budget instead of minutes.
 - A chunk without writes in flight excludes a dead mirror member within one retry budget of the failure instead of one more.
 - A mirror member left behind further than the sync ID history reaches is resynced instead of the open being refused as a split brain.

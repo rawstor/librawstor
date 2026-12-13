@@ -215,6 +215,8 @@ make_meta_cache(const char* location, unsigned int ttl_ms) {
         return nullptr;
     }
     const std::string& scheme = uris.front().scheme();
+    // A raw store can fault or close while the server is still running.
+    // Its catalog must be queried through the current store handle.
     if (scheme != "file" && scheme != "lvm" && scheme != "zfs") {
         return nullptr;
     }
