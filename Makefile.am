@@ -129,3 +129,15 @@ test: all
 
 .PHONY: test
 endif
+EXTRA_DIST += \
+	.github/tools/check-logstore-tla.sh \
+	spec/RawLogStore.tla \
+	spec/RawLogStore.cfg \
+	spec/RawLogStoreBuggy.cfg \
+	spec/RawLogStoreSkipFence.cfg \
+	spec/RawLogStoreTwoLba.cfg \
+	spec/RawLogStoreVulnerable.cfg \
+	spec/RawLogStoreSnapshots.tla \
+	spec/RawLogStoreSnapshots.cfg \
+	spec/RawLogStoreDropHistory.cfg \
+	spec/RawLogStoreSkipDrain.cfg
