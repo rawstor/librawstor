@@ -912,11 +912,11 @@ struct RawstorFrameObjOperationPayload {
     uint8_t operation_id[16]; /* client-generated */
     uint8_t from_ost[16];
     uint8_t to_ost[16];
+    uint64_t size;
+    uint8_t account_id[16];
     uint8_t type;  /* RAWSTOR_OBJ_OPERATION_MIGRATE and others */
     uint8_t state; /* RAWSTOR_OBJ_OPERATION_RUNNING and others */
     uint8_t width;
-    uint64_t size;
-    uint8_t account_id[16];
 } RAWSTOR_PACKED;
 
 struct RawstorFrameObjOperation {
