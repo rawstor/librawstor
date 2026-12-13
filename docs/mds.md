@@ -485,11 +485,16 @@ sequenceDiagram
   `plan_id`, and so does every copy once initialized. Copies are released only
   by a [bounded release](protocol.md#bounded-release): giving a resize up
   takes its own, and never what a later one has made under the same names.
+- Every `OBJ_OPERATION_START` names a new operation id, so a late release of
+  a given up attempt never matches a later one.
 - A copy found where a new one is to be is kept if its record names the
-  operation, or if it has no record yet and has the chunk's role and geometry
-  (it takes the object's owner). Any other was left by a given up resize: it is
-  released on its own plan's behalf and made anew. A published chunk is never
-  made anew.
+  operation, or if it has no record yet and has the chunk's role, geometry
+  and owner. Any other was left by a given up resize: it is released on its
+  own plan's behalf and made anew, after the reserved layout is read again
+  and still names the operation -- so that plan is one that published
+  nothing.
+- A resize to the size the object already has succeeds without an
+  operation.
 - The owner does not change while the operation runs (`OBJ_TRANSFER` is
   `-EBUSY`), and a removal takes the reserved chunks with it.
 

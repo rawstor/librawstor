@@ -1074,9 +1074,9 @@ TEST(ObjectResizeTest, new_chunks_belong_to_the_owner_of_the_object) {
     run(*queue, rawstor::Target({rawstd::URI(mds, id)}).remove(*queue));
 }
 
-// A chunk copy that exists when a grow materializes its chunk, as one an
-// earlier attempt of the same grow made, takes the owner the MDS has now: the
-// owner that attempt wrote it with may be the one a transfer has replaced.
+// A chunk copy with another owner that exists when a grow materializes its
+// chunk, as one a given up grow left before a transfer, does not keep it: the
+// chunk's copy ends up with the owner the MDS has.
 TEST(ObjectResizeTest, an_existing_copy_takes_the_owner_the_mds_has) {
     rawstor::tests::ObjectEnv env(8932, 8933);
     std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(4);

@@ -321,8 +321,8 @@ rawstd::Task<void> create_one(
  * one generation `sync_id` (a fresh one if 0) and, from `membership` (one
  * entry per member, when given), each member's membership reference and
  * summary. With `taken_ok`, a member whose register another proposer has
- * already started is left as it is, one with a record only if that names the
- * same membership; otherwise its refusal is EIO.
+ * already decided for the same membership is left as it is; otherwise its
+ * refusal is EIO.
  */
 rawstd::Task<void> initialize_members(
     rawio::Queue& queue, const std::vector<rawstd::URI>& members,
@@ -372,13 +372,11 @@ rawstd::Task<void> initialize_members(
                     static_cast<uint8_t>(i), initial_ballot,
                     RawstorObjectBallot{}, config, meta
                 ) &&
-                !(taken_ok && (meta.config.epoch != 0
-                                   ? !membership || memcmp(
-                                                        meta.config.revision,
-                                                        config.revision,
-                                                        sizeof(config.revision)
-                                                    ) == 0
-                                   : meta.promised.counter != 0))) {
+                !(taken_ok && meta.config.epoch != 0 &&
+                  (!membership || memcmp(
+                                      meta.config.revision, config.revision,
+                                      sizeof(config.revision)
+                                  ) == 0))) {
                 RAWSTD_THROW_SYSTEM_ERROR(EIO);
             }
         } catch (...) {

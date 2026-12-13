@@ -70,6 +70,9 @@ deciding how to deploy.
   object is then transferred, the new owner's resize may place a chunk where
   that copy lies and be answered `-ENOENT` for it, every time. An
   administrator's resize takes the copy over.
+- **A half made `file://` copy blocks a resize.** A crash between the creation
+  of a copy's data file and of its metadata leaves a copy that every resize
+  placing a chunk there finds and cannot use, until it is removed by hand.
 
 ## Versions
 

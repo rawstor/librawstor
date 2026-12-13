@@ -932,8 +932,7 @@ rawstd::Task<void> Backend::remove(
 }
 
 rawstd::Task<void> Backend::resize(
-    const RawstdUUID& idempotency_key, const RawstdUUID& id, uint64_t,
-    uint64_t new_size
+    const RawstdUUID&, const RawstdUUID& id, uint64_t, uint64_t new_size
 ) {
     if (new_size == 0) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
@@ -954,13 +953,18 @@ rawstd::Task<void> Backend::resize(
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
 
-    const RawstdUUID own_id =
-        rawstd_uuid_is_nil(&idempotency_key) ? draw_key() : idempotency_key;
+    // Nothing to add, whatever else the object is in the middle of: what a
+    // repeat of a finished resize finds.
+    if (before.logical_size == new_size) {
+        co_return;
+    }
 
     // The second round follows one that finished an abort left half done.
     for (int round = 0; round < 2; ++round) {
+        // An id of its own for every start: the copies a given up operation
+        // may still release name that one, never its successor.
         RawstorFrameObjOperationPayload operation =
-            co_await _obj_resize_start(id, own_id, new_size);
+            co_await _obj_resize_start(id, draw_key(), new_size);
         const RawstdUUID operation_id = uuid_from_bytes(operation.operation_id);
 
         // Resolved while the operation holds the object, so that the chunks
@@ -1040,8 +1044,11 @@ rawstd::Task<void> Backend::_materialize_chunks(
     /*
      * One copy at a time. A copy that is there already is this chunk's when
      * its record names the operation, or when it has no record yet and is what
-     * the chunk takes. Any other was left by a given up resize: it is released
-     * on its own plan's behalf, so that a copy made since stays, and made anew.
+     * the chunk takes, the owner included. Any other was left by a given up
+     * resize: it is released on its own plan's behalf and made anew. The
+     * reservation is read again after the copy: while it is still this
+     * operation's, the plan seen is of one that ended without publishing, so
+     * the release takes no copy that a layout has, however late it arrives.
      */
     for (uint64_t i = first; i < end; ++i) {
         const uint64_t offset = i * reserved.chunk_size;
@@ -1074,21 +1081,25 @@ rawstd::Task<void> Backend::_materialize_chunks(
                         uuid_from_bytes(meta.config.plan_id);
                     const bool ours =
                         recorded && rawstd_uuid_cmp(&plan, &operation_id) == 0;
-                    const bool blank = !recorded &&
-                                       meta.member_role == member.member_role &&
-                                       meta.spec.size == spec.size &&
-                                       meta.spec.width == spec.width;
-                    if (blank &&
+                    const bool blank =
+                        !recorded && meta.member_role == member.member_role &&
+                        meta.spec.size == spec.size &&
+                        meta.spec.width == spec.width &&
                         memcmp(
                             meta.account_id, owner.bytes, sizeof(owner.bytes)
-                        ) != 0) {
-                        co_await slot->set_owner(reserved.id, offset, owner);
-                    }
-                    // A published chunk is never made anew: another finish
-                    // of this operation may have got there first.
-                    if (!ours && !blank &&
-                        (co_await _resolve_object(reserved.id, RawstdUUID{}))
-                                .logical_size <= offset) {
+                        ) == 0;
+                    if (!ours && !blank) {
+                        const WireLayout now = co_await _resolve_object(
+                            reserved.id, RawstdUUID{}, true
+                        );
+                        if (i >= now.memberships.size() ||
+                            rawstd_uuid_cmp(
+                                &now.memberships[i].plan_id, &operation_id
+                            ) != 0) {
+                            // The operation is over: its finish tells how.
+                            co_await slot->close();
+                            co_return;
+                        }
                         // A plan of no copy takes one with no record only.
                         try {
                             co_await slot->release(
