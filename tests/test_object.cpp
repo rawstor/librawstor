@@ -984,7 +984,8 @@ TEST(ObjectResizeTest, every_chunk_starts_at_its_membership_record) {
         EXPECT_EQ(c.epoch, 1u);
         EXPECT_FALSE(rawstor_object_uuid_nil(c.revision));
         EXPECT_EQ(c.phase, RAWSTOR_OBJECT_PHASE_SETTLED);
-        EXPECT_TRUE(rawstor_object_uuid_nil(c.plan_id));
+        // The added chunks name the resize that made them.
+        EXPECT_EQ(rawstor_object_uuid_nil(c.plan_id) != 0, i == 0);
         EXPECT_EQ(memcmp(c.source.revision, c.revision, 16), 0);
         EXPECT_EQ(c.source.data, 1u);
         EXPECT_EQ(c.source.witnesses, 0u);
@@ -1318,7 +1319,8 @@ TEST(ObjectCreateTest, size_not_chunk_multiple_is_einval) {
 // A resize whose client went away after the MDS had placed the new chunks is
 // finished by any later one of the same size: it joins the operation and makes
 // the copies. The interrupted one is an OBJ_OPERATION_START sent through the
-// wire transport and left at that.
+// wire transport and left at that. A copy a given up resize left under a new
+// chunk's name, with another plan in its record, is made anew.
 TEST(ObjectResizeTest, an_interrupted_resize_is_finished_by_a_repeat) {
     rawstor::tests::ObjectEnv env(8800, 8801);
     const char* uuid = "018f4e2a-3000-7000-8000-000000000030";
@@ -1334,6 +1336,8 @@ TEST(ObjectResizeTest, an_interrupted_resize_is_finished_by_a_repeat) {
     ASSERT_EQ(rawstd_uuid_from_string(&id, uuid), 0);
     uint64_t new_size = 2 * spec.size;
 
+    RawstdUUID operation_id;
+    ASSERT_EQ(rawstd_uuid7_init(&operation_id), 0);
     {
         auto backend =
             run(*queue,
@@ -1348,8 +1352,6 @@ TEST(ObjectResizeTest, an_interrupted_resize_is_finished_by_a_repeat) {
                  .cid = 0},
             .payload = {},
         };
-        RawstdUUID operation_id;
-        ASSERT_EQ(rawstd_uuid7_init(&operation_id), 0);
         memcpy(request.payload.id, id.bytes, sizeof(request.payload.id));
         memcpy(
             request.payload.idempotency_key, operation_id.bytes,
@@ -1376,6 +1378,32 @@ TEST(ObjectResizeTest, an_interrupted_resize_is_finished_by_a_repeat) {
     ASSERT_EQ(target_spec(*queue, target, &read_spec), 0);
     EXPECT_EQ(read_spec.size, spec.size);
 
+    {
+        auto slot = run(
+            *queue,
+            rawstor::Slot::create(*queue, rawstd::URI("ost://127.0.0.1:8801"))
+        );
+        RawstorObjectSpec copy = spec;
+        copy.size = spec.chunk_size;
+        run(*queue, slot->create(
+                        id, spec.size, copy, RAWSTOR_MEMBER_DATA,
+                        rawstor::tests::default_owner()
+                    ));
+        RawstdUUID other;
+        ASSERT_EQ(rawstd_uuid7_init(&other), 0);
+        rawstor::tests::Configuration config{};
+        config.config.epoch = 1;
+        memcpy(config.config.revision, other.bytes, 16);
+        memcpy(config.config.source.revision, other.bytes, 16);
+        config.config.source.data = 1;
+        config.config.source.member = 1;
+        memcpy(config.config.plan_id, other.bytes, 16);
+        config.roles = {RAWSTOR_OBJECT_MEMBER_IN_SYNC};
+        run(*queue,
+            rawstor::tests::force_config(*slot, id, spec.size, 0, config));
+        run(*queue, slot->close());
+    }
+
     ASSERT_EQ(object_resize(*queue, target, new_size), 0);
     // Once more after it is done: nothing to add.
     ASSERT_EQ(object_resize(*queue, target, new_size), 0);
@@ -1389,6 +1417,8 @@ TEST(ObjectResizeTest, an_interrupted_resize_is_finished_by_a_repeat) {
         RawstorObjectMeta meta{};
         ASSERT_EQ(target_meta(*queue, target, offset, &meta, 1), 1) << offset;
         EXPECT_EQ(meta.spec.size, spec.chunk_size) << offset;
+        EXPECT_EQ(memcmp(meta.config.plan_id, operation_id.bytes, 16), 0)
+            << offset;
     }
 
     EXPECT_EQ(target_remove(*queue, target), 0);

@@ -134,7 +134,7 @@ WITNESS), state, writer count and register record: `promised`, `accepted`,
 |---|---|
 | `revision` | The UUID of the immutable MDS membership record this value refers to |
 | `phase` | `settled`, `add` or `joint`: how the record's voter sets count |
-| `plan_id`, `plan_gen` | The UUID of the plan that last changed the members, nil for none, and its owner's generation ([Idempotency](#idempotency)) |
+| `plan_id`, `plan_gen` | The UUID of the plan that last changed the members, nil for none, and its owner's generation ([Idempotency](#idempotency)); a chunk a resize added names the resize operation |
 | `source`, `target` | A summary of the record's voter sets, below |
 
 A revision and a plan id are UUIDs the MDS draws. They are unique without

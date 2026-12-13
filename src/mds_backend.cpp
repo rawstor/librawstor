@@ -1025,53 +1025,71 @@ rawstd::Task<void> Backend::_materialize_chunks(
     }
 
     /*
-     * One copy at a time. A copy that is there already is this chunk's when an
-     * earlier attempt of the same operation made it; one of a given up resize
-     * has another owner or names another membership, and is made anew.
+     * One copy at a time. A copy that is there already is this chunk's when
+     * its record names the operation, or when it has no record yet and is what
+     * the chunk takes. Any other was left by a given up resize: it is released
+     * on its own plan's behalf, so that a copy made since stays, and made anew.
      */
     for (uint64_t i = first; i < end; ++i) {
         const uint64_t offset = i * reserved.chunk_size;
-        const RawstdUUID& revision = reserved.memberships[i].revision;
+        const RawstorObjectSpec spec = chunk_spec(reserved);
         for (const auto& member : reserved.chunks[i]) {
             auto slot = co_await Slot::create(_queue, slot_location(member));
             std::exception_ptr error;
             try {
-                bool existing = false;
-                try {
-                    co_await slot->create(
-                        reserved.id, offset, chunk_spec(reserved),
-                        member.member_role, owner
-                    );
-                } catch (const std::system_error& e) {
-                    if (e.code().value() != EEXIST) {
-                        throw;
+                auto create = [&]() -> rawstd::Task<bool> {
+                    try {
+                        co_await slot->create(
+                            reserved.id, offset, spec, member.member_role, owner
+                        );
+                    } catch (const std::system_error& e) {
+                        if (e.code().value() != EEXIST) {
+                            throw;
+                        }
+                        co_return false;
                     }
-                    existing = true;
-                }
-                if (existing) {
+                    co_return true;
+                };
+                if (!co_await create()) {
                     auto metas = co_await slot->meta(reserved.id, offset);
-                    bool ours = !metas.empty();
-                    if (ours) {
-                        const RawstorObjectMeta& meta = metas.front();
-                        const RawstdUUID recorded =
-                            uuid_from_bytes(meta.config.revision);
-                        ours = memcmp(
-                                   meta.account_id, owner.bytes,
-                                   sizeof(owner.bytes)
-                               ) == 0 &&
-                               (rawstd_uuid_is_nil(&recorded) ||
-                                rawstd_uuid_cmp(&recorded, &revision) == 0);
+                    if (metas.empty()) {
+                        RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
                     }
-                    // A published chunk is never made anew: another
-                    // finish of this operation may have got there first.
-                    if (!ours &&
+                    const RawstorObjectMeta& meta = metas.front();
+                    const bool recorded = meta.config.epoch != 0;
+                    const RawstdUUID plan =
+                        uuid_from_bytes(meta.config.plan_id);
+                    const bool ours =
+                        recorded && rawstd_uuid_cmp(&plan, &operation_id) == 0;
+                    const bool blank = !recorded &&
+                                       meta.member_role == member.member_role &&
+                                       meta.spec.size == spec.size &&
+                                       meta.spec.width == spec.width;
+                    if (blank &&
+                        memcmp(
+                            meta.account_id, owner.bytes, sizeof(owner.bytes)
+                        ) != 0) {
+                        co_await slot->set_owner(reserved.id, offset, owner);
+                    }
+                    // A published chunk is never made anew: another finish
+                    // of this operation may have got there first.
+                    if (!ours && !blank &&
                         (co_await _resolve_object(reserved.id, RawstdUUID{}))
                                 .logical_size <= offset) {
-                        co_await slot->remove(reserved.id, offset);
-                        co_await slot->create(
-                            reserved.id, offset, chunk_spec(reserved),
-                            member.member_role, owner
-                        );
+                        // A plan of no copy takes one with no record only.
+                        try {
+                            co_await slot->release(
+                                reserved.id, offset,
+                                recorded ? plan : draw_key()
+                            );
+                        } catch (const std::system_error& e) {
+                            // Gone, or made anew since it was read.
+                            if (e.code().value() != ENOENT &&
+                                e.code().value() != ESTALE) {
+                                throw;
+                            }
+                        }
+                        co_await create();
                     }
                 }
             } catch (...) {
@@ -1111,13 +1129,32 @@ rawstd::Task<void> Backend::_abandon_resize(
         co_return;
     }
 
-    // Best effort: a copy that cannot be reached is left behind.
+    /*
+     * Released on the operation's behalf: what another resize has since made
+     * under the same names stays. Best effort: a copy that cannot be reached
+     * is left behind.
+     */
     for (uint64_t i = first; i < reserved.chunks.size(); ++i) {
-        try {
-            co_await Target(chunk_targets(reserved, i)).remove(_queue);
-        } catch (const std::system_error& e) {
-            if (e.code().value() != ENOENT) {
-                rawstd_error("Resize abort: %s\n", e.what());
+        const uint64_t offset = i * reserved.chunk_size;
+        for (const auto& member : reserved.chunks[i]) {
+            try {
+                auto slot =
+                    co_await Slot::create(_queue, slot_location(member));
+                std::exception_ptr error;
+                try {
+                    co_await slot->release(reserved.id, offset, operation_id);
+                } catch (...) {
+                    error = std::current_exception();
+                }
+                co_await slot->close();
+                if (error) {
+                    std::rethrow_exception(error);
+                }
+            } catch (const std::system_error& e) {
+                const int code = e.code().value();
+                if (code != ENOENT && code != ESTALE) {
+                    rawstd_error("Resize abort: %s\n", e.what());
+                }
             }
         }
     }

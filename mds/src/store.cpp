@@ -216,7 +216,7 @@ void validate_geometry(uint64_t logical_size, uint64_t chunk_size) {
 void publish_settled(
     Database& db, const RawstdUUID& id, uint64_t offset,
     const std::vector<rawstor::mdsserver::PlacementSlot>& slots,
-    unsigned int data_width
+    unsigned int data_width, const RawstdUUID& plan_id
 ) {
     RawstdUUID revision{};
     if (rawstd_uuid7_init(&revision) != 0) {
@@ -226,12 +226,13 @@ void publish_settled(
     auto record = db.prepare(
         "INSERT INTO chunks"
         " (object_id, offset, revision, phase, plan_id, published)"
-        " VALUES (?, ?, ?, ?, zeroblob(16), 1);"
+        " VALUES (?, ?, ?, ?, ?, 1);"
     );
     record->bind_blob(1, id.bytes, sizeof(id.bytes))
         .bind_int64(2, offset)
         .bind_blob(3, revision.bytes, sizeof(revision.bytes))
         .bind_int64(4, RAWSTOR_OBJECT_PHASE_SETTLED)
+        .bind_blob(5, plan_id.bytes, sizeof(plan_id.bytes))
         .step();
 
     auto insert = db.prepare(
@@ -258,7 +259,8 @@ void publish_settled(
 void insert_chunks(
     Database& db, const rawstor::mdsserver::Topology& topology,
     const rawstor::mdsserver::ObjectDescriptor& descriptor,
-    uint64_t first_index, uint64_t end_index
+    uint64_t first_index, uint64_t end_index,
+    const RawstdUUID& plan_id = RawstdUUID{}
 ) {
     for (uint64_t index = first_index; index < end_index; ++index) {
         std::vector<rawstor::mdsserver::PlacementSlot> slots =
@@ -267,7 +269,7 @@ void insert_chunks(
             );
         publish_settled(
             db, descriptor.id, index * descriptor.chunk_size, slots,
-            descriptor.policy.width
+            descriptor.policy.width, plan_id
         );
     }
 }
@@ -1159,7 +1161,7 @@ Operation ObjectStore::operation_start(
             insert_chunks(
                 *_db, _available_topology(), descriptor,
                 nchunks_of(descriptor.logical_size, descriptor.chunk_size),
-                nchunks_of(ask.size, descriptor.chunk_size)
+                nchunks_of(ask.size, descriptor.chunk_size), ask.id
             );
         }
         ret.account = existing_owner(*_db, ask.object);
@@ -3151,7 +3153,8 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
                 slots[slot].ost_id = chunk.ost_ids[slot];
             }
             publish_settled(
-                *_db, id, offset, slots, static_cast<unsigned int>(slots.size())
+                *_db, id, offset, slots,
+                static_cast<unsigned int>(slots.size()), RawstdUUID{}
             );
         }
     }
