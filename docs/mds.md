@@ -490,9 +490,10 @@ sequenceDiagram
 - A copy found where a new one is to be is kept if its record names the
   operation, or if it has no record yet and has the chunk's role, geometry
   and owner. Any other was left by a given up resize: it is released on its
-  own plan's behalf and made anew, after the reserved layout is read again
-  and still names the operation -- so that plan is one that published
-  nothing.
+  own plan's behalf and made anew. That takes the chunk to be read, after
+  the copy, as unpublished and still reserved by the operation: the plan
+  seen in the copy is then one of an operation that published nothing, never
+  a later resize's or a plan of the published chunk.
 - A resize to the size the object already has is answered `done` at its
   start: there is no operation to run or to wait for, whatever else the object
   is in the middle of.

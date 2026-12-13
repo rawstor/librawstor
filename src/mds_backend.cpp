@@ -1041,10 +1041,12 @@ rawstd::Task<void> Backend::_materialize_chunks(
      * One copy at a time. A copy that is there already is this chunk's when
      * its record names the operation, or when it has no record yet and is what
      * the chunk takes, the owner included. Any other was left by a given up
-     * resize: it is released on its own plan's behalf and made anew. The
-     * reservation is read again after the copy: while it is still this
-     * operation's, the plan seen is of one that ended without publishing, so
-     * the release takes no copy that a layout has, however late it arrives.
+     * resize: it is released on its own plan's behalf and made anew. That
+     * takes a chunk seen, after the copy was read, to be unpublished and still
+     * reserved by this operation: no plan of the chunk or of a later resize
+     * has named the copy then, so the plan read is of an operation that
+     * published nothing, and the release takes no copy that a layout has,
+     * however late it arrives.
      */
     for (uint64_t i = first; i < end; ++i) {
         const uint64_t offset = i * reserved.chunk_size;
@@ -1085,14 +1087,18 @@ rawstd::Task<void> Backend::_materialize_chunks(
                             meta.account_id, owner.bytes, sizeof(owner.bytes)
                         ) == 0;
                     if (!ours && !blank) {
+                        const WireLayout published =
+                            co_await _resolve_object(reserved.id, RawstdUUID{});
                         const WireLayout now = co_await _resolve_object(
                             reserved.id, RawstdUUID{}, true
                         );
-                        if (i >= now.memberships.size() ||
+                        if (published.logical_size > offset ||
+                            i >= now.memberships.size() ||
                             rawstd_uuid_cmp(
                                 &now.memberships[i].plan_id, &operation_id
                             ) != 0) {
-                            // The operation is over: its finish tells how.
+                            // Nothing left to make: the finish of the
+                            // operation tells how it ended.
                             co_await slot->close();
                             co_return;
                         }
