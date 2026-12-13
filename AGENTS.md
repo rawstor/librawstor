@@ -150,6 +150,10 @@ After editing `configure.ac` or any `Makefile.am`, regenerate with
   tests. If an internal detail cannot be checked without changing the
   production design for tests, omit that check or test the responsible
   component directly. Avoid timing-dependent probes of implementation details.
+Deterministic race tests may use internal scheduling hooks in a separately
+instrumented library built with `RAWLOG_TESTING`. Hooks must compile to no-ops
+in production and benchmark binaries; do not add runtime callbacks or public
+test interfaces to those binaries.
 
 ```
 make test
@@ -158,8 +162,9 @@ make test
 runs `librawstd`, `librawio`, `librawthread`, `vhost`, and the top-level `tests/` suites
 (and `pyrawstor` if built with Python 3 support), via each subdirectory's
 own `make test` target. Test binaries use GoogleTest and are built as
-`test_all` in each `tests/` directory; run a single test with
-`./tests/test_all --gtest_filter=SuiteName.TestName`.
+`test_all` in each `tests/` directory; run a single GoogleTest case with
+`./tests/test_all --gtest_filter=SuiteName.TestName`. The custom librawlogstore
+runner ignores arguments; run its full suite with `./librawlogstore/tests/test_all`.
 
 CI (`.github/workflows/dist.yml`) additionally runs a `linter` job
 (`.github/tools/commit-messages.sh`: no commit may mention Claude in its
