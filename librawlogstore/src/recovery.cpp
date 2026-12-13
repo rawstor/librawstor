@@ -123,6 +123,66 @@ bool Store::Impl::apply_replay_record(
         }
         break;
     }
+    case MetaOp::SNAP_CREATE: {
+        if (rec.aux0 >= UINT32_MAX)
+            return false;
+        auto& obj = ensure_obj(rec.obj_id, 1);
+        uint32_t sg = static_cast<uint32_t>(rec.aux0);
+        if (std::find(obj.alive_snaps.begin(), obj.alive_snaps.end(), sg) ==
+            obj.alive_snaps.end()) {
+            obj.alive_snaps.push_back(sg);
+            std::sort(obj.alive_snaps.begin(), obj.alive_snaps.end());
+        }
+        if (obj.cur_gen <= sg) {
+            obj.cur_gen = static_cast<uint32_t>(sg + 1);
+        }
+        break;
+    }
+    case MetaOp::SNAP_DELETE: {
+        auto it = objects_.find(rec.obj_id);
+        if (it != objects_.end()) {
+            auto& obj = it->second;
+            uint32_t sg = static_cast<uint32_t>(rec.aux0);
+            auto sit =
+                std::find(obj.alive_snaps.begin(), obj.alive_snaps.end(), sg);
+            if (sit != obj.alive_snaps.end()) {
+                int64_t g_prev = (sit == obj.alive_snaps.begin())
+                                     ? -1
+                                     : static_cast<int64_t>(*(sit - 1));
+                obj.alive_snaps.erase(sit);
+                auto dit = obj.deadlists.find(sg);
+                if (dit != obj.deadlists.end()) {
+                    for (const auto& e : dit->second) {
+                        if (g_prev < 0 || e.birth_gen > g_prev) {
+                            obj.history.erase(
+                                e.lba_au, e.pba_au, e.birth_gen, e.death_gen
+                            );
+                        } else {
+                            obj.deadlists[static_cast<uint32_t>(g_prev)]
+                                .push_back(e);
+                        }
+                    }
+                    obj.deadlists.erase(sg);
+                }
+            }
+        }
+        break;
+    }
+    case MetaOp::COMPACT_LIVE: {
+        auto& obj = ensure_obj(rec.obj_id, rec.lba_au + rec.len_aus);
+        obj.live.set_range(
+            rec.lba_au, rec.len_aus, rec.pba_au,
+            static_cast<uint32_t>(rec.aux0), nullptr
+        );
+        break;
+    }
+    case MetaOp::COMPACT_HIST: {
+        auto& obj = ensure_obj(rec.obj_id, rec.lba_au + 1);
+        uint32_t bgen = static_cast<uint32_t>(rec.aux0);
+        uint32_t dgen = static_cast<uint32_t>(rec.aux1);
+        obj.history.insert(rec.lba_au, rec.pba_au, bgen, dgen, /*dedup=*/true);
+        break;
+    }
     case MetaOp::LINK_NEXT_SEG:
     case MetaOp::OBJ_META:
         break;
@@ -147,6 +207,7 @@ bool Store::Impl::replay_meta_log(const Superblock& sb) {
         uint32_t linked_next_seg = kInvalidSeg;
         bool needs_verification = false;
         std::vector<MetaRecord> recs;
+        std::vector<CompactDenseRegion> dense;
         PendingObjMeta obj_meta;
     };
     std::deque<ParsedBatch> pending;
@@ -168,9 +229,15 @@ bool Store::Impl::replay_meta_log(const Superblock& sb) {
         return true;
     };
     auto retain_record = [&](const MetaRecord& rec) {
-        if (static_cast<MetaOp>(rec.op) == MetaOp::PUT)
+        switch (static_cast<MetaOp>(rec.op)) {
+        case MetaOp::PUT:
+        case MetaOp::COMPACT_LIVE:
             return retain_range(rec.pba_au, rec.len_aus);
-        return true;
+        case MetaOp::COMPACT_HIST:
+            return retain_range(rec.pba_au, 1);
+        default:
+            return true;
+        }
     };
 
     auto apply_front = [&]() {
@@ -180,6 +247,26 @@ bool Store::Impl::replay_meta_log(const Superblock& sb) {
                 if (!retain_record(rec))
                     return false;
                 if (!apply_replay_record(rec, state))
+                    return false;
+            }
+        } else if (b.flags == kBatchFlagDenseRegion) {
+            for (const auto& dr : b.dense) {
+                for (uint32_t pba : dr.pba) {
+                    if (pba != kInvalidPba && !retain_range(pba, 1))
+                        return false;
+                }
+                auto it = objects_.find(dr.obj_id);
+                if (it == objects_.end()) {
+                    ObjectState obj;
+                    obj.id = dr.obj_id;
+                    auto dit = deferred_obj_metas.find(dr.obj_id);
+                    if (dit != deferred_obj_metas.end()) {
+                        obj.meta = std::move(dit->second);
+                        deferred_obj_metas.erase(dit);
+                    }
+                    it = objects_.emplace(dr.obj_id, std::move(obj)).first;
+                }
+                if (!it->second.live.import_dense_region(dr))
                     return false;
             }
         } else if (b.flags == kBatchFlagObjMeta) {
@@ -266,15 +353,23 @@ bool Store::Impl::replay_meta_log(const Superblock& sb) {
             pb.seg_id = cur_seg;
             pb.next_off = pos + batch.hdr.total_bytes;
             pb.flags = batch.hdr.flags;
-            if (batch.hdr.record_count > 0 && pb.flags == kBatchFlagNormal) {
-                pb.recs.assign(batch.recs, batch.recs + batch.hdr.record_count);
-                pb.needs_verification = std::any_of(
-                    pb.recs.begin(), pb.recs.end(), needs_data_hash
-                );
-                if (static_cast<MetaOp>(pb.recs[0].op) ==
-                    MetaOp::LINK_NEXT_SEG) {
-                    next_seg = static_cast<uint32_t>(pb.recs[0].aux0);
-                    pb.linked_next_seg = next_seg;
+            if (batch.hdr.record_count > 0) {
+                if (pb.flags == kBatchFlagNormal) {
+                    pb.recs.assign(
+                        batch.recs, batch.recs + batch.hdr.record_count
+                    );
+                    pb.needs_verification = std::any_of(
+                        pb.recs.begin(), pb.recs.end(), needs_data_hash
+                    );
+                    if (static_cast<MetaOp>(pb.recs[0].op) ==
+                        MetaOp::LINK_NEXT_SEG) {
+                        next_seg = static_cast<uint32_t>(pb.recs[0].aux0);
+                        pb.linked_next_seg = next_seg;
+                    }
+                } else if (pb.flags == kBatchFlagDenseRegion) {
+                    pb.dense.assign(
+                        batch.dense, batch.dense + batch.hdr.record_count
+                    );
                 }
             }
             if (pb.flags == kBatchFlagObjMeta) {
@@ -351,6 +446,26 @@ bool Store::Impl::replay_meta_log(const Superblock& sb) {
         rebuild_segment_buckets();
     }
 
+    // COMPACT_HIST can precede its SNAP_CREATE, so only the final
+    // snapshot set determines whether a version still owns its PBA.
+    for (auto& [_, obj] : objects_) {
+        obj.deadlists.clear();
+        std::vector<DeadlistEntry> obsolete;
+        obj.history.for_each([&](uint32_t lba, uint32_t pba, uint32_t bgen,
+                                 uint32_t dgen) {
+            auto end = std::ranges::lower_bound(obj.alive_snaps, dgen);
+            if (end == obj.alive_snaps.begin() || *std::prev(end) < bgen)
+                obsolete.push_back({lba, pba, bgen, dgen});
+            else
+                obj.deadlists[*std::prev(end)].push_back(
+                    {lba, pba, bgen, dgen}
+                );
+        });
+        for (const auto& e : obsolete)
+            obj.history.erase(e.lba_au, e.pba_au, e.birth_gen, e.death_gen);
+        compact_bytes_ += obj.compact_bytes();
+    }
+
     meta_head_off_ = final_off;
     next_lsn_ = final_lsn;
     durable_lsn_ = (final_lsn > 1) ? (final_lsn - 1) : 0;
@@ -385,6 +500,9 @@ void Store::Impl::rebuild_allocator_from_ram() {
         obj.live.for_each_live([&](uint32_t, uint32_t pba, uint16_t len,
                                    uint32_t) {
             mark_recovered_range(pba, len);
+        });
+        obj.history.for_each([&](uint32_t, uint32_t pba, uint32_t, uint32_t) {
+            mark_recovered_range(pba, 1);
         });
     }
 
