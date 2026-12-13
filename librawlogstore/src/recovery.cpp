@@ -1,0 +1,404 @@
+#include <rawlogstore/store.hpp>
+
+#include "store_internal.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <ranges>
+#include <unordered_set>
+#include <xxhash.h>
+
+namespace rawlog {
+
+using detail::decode_meta_batch;
+using detail::DecodedMetaBatch;
+
+bool Store::Impl::write_recovery_barrier() {
+    const uint64_t recovered_lsn = next_lsn_ - 1;
+    if (!dev_->flush())
+        return false;
+    durable_lsn_ = recovered_lsn;
+    std::vector<AlignedBuffer> owned_bufs;
+    std::vector<IoRequest> reqs;
+    uint64_t barrier_lsn = 0;
+    meta_io_buf_in_reqs_ = false;
+    if (!enqueue_meta_batch(
+            kBatchFlagNormal, nullptr, 0, 0, owned_bufs, reqs, barrier_lsn
+        )) {
+        return false;
+    }
+    if (reqs.size() == 2) {
+        // Rollover emits [link, barrier]. A lost link can leave a valid
+        // batch at the same LSN in the target segment. Persist the new
+        // head before making the link reachable.
+        const auto& head = reqs.back();
+        if (!dev_->pwrite_exact(head.offset, head.buf, head.length) ||
+            !dev_->flush())
+            return false;
+        reqs.pop_back();
+    }
+    if (!dev_->submit_batch(reqs) || !dev_->flush())
+        return false;
+
+    durable_lsn_ = barrier_lsn;
+    reusable_lsn_ = recovered_lsn;
+    return true;
+}
+
+static bool needs_data_hash(const MetaRecord& rec) {
+    return static_cast<MetaOp>(rec.op) == MetaOp::PUT;
+}
+
+Store::Impl::DataVerifyStatus
+Store::Impl::verify_batch_data_hashes(const std::vector<MetaRecord>& recs) {
+    for (const auto& rec : recs) {
+        if (needs_data_hash(rec)) {
+            size_t nbytes = static_cast<size_t>(rec.len_aus) * cfg_.au_size;
+            AlignedBuffer tmp(nbytes, kBlockAlign);
+            if (!dev_->pread_exact(
+                    pba_to_disk_offset(rec.pba_au), tmp.ptr, nbytes
+                ))
+                return DataVerifyStatus::IoError;
+            uint64_t actual = XXH3_64bits(tmp.ptr, nbytes);
+            if (actual != rec.data_hash)
+                return DataVerifyStatus::Mismatch;
+        }
+    }
+    return DataVerifyStatus::Ok;
+}
+
+struct Store::Impl::ReplayState {
+    std::unordered_map<uint32_t, std::vector<uint8_t>> deferred_obj_metas;
+};
+
+bool Store::Impl::apply_replay_record(
+    const MetaRecord& rec, ReplayState& state
+) {
+    auto& deferred_obj_metas = state.deferred_obj_metas;
+    auto ensure_obj = [&](uint32_t obj_id,
+                          uint32_t min_size_aus) -> ObjectState& {
+        auto it = objects_.find(obj_id);
+        if (it == objects_.end()) {
+            ObjectState obj;
+            obj.id = obj_id;
+            obj.cur_gen = 0;
+            obj.live.resize_aus(min_size_aus);
+            auto dit = deferred_obj_metas.find(obj_id);
+            if (dit != deferred_obj_metas.end()) {
+                obj.meta_blob = std::move(dit->second);
+                deferred_obj_metas.erase(dit);
+            }
+            it = objects_.emplace(obj_id, std::move(obj)).first;
+        } else if (min_size_aus > it->second.live.size_aus()) {
+            it->second.live.resize_aus(min_size_aus);
+        }
+        return it->second;
+    };
+
+    auto op = static_cast<MetaOp>(rec.op);
+    switch (op) {
+    case MetaOp::OBJ_CREATE: {
+        auto& obj = ensure_obj(rec.obj_id, static_cast<uint32_t>(rec.aux1));
+        if (rec.aux0 > obj.cur_gen)
+            obj.cur_gen = static_cast<uint32_t>(rec.aux0);
+        break;
+    }
+    case MetaOp::OBJ_DELETE: {
+        objects_.erase(rec.obj_id);
+        deferred_obj_metas.erase(rec.obj_id);
+        break;
+    }
+    case MetaOp::PUT: {
+        auto& obj = ensure_obj(rec.obj_id, rec.lba_au + rec.len_aus);
+        apply_live_overwrite(
+            obj, rec.lba_au, rec.len_aus, rec.pba_au,
+            static_cast<uint32_t>(rec.aux0), false, 0
+        );
+        break;
+    }
+    case MetaOp::DISCARD: {
+        auto it = objects_.find(rec.obj_id);
+        if (it != objects_.end()) {
+            apply_live_discard(it->second, rec.lba_au, rec.len_aus, false, 0);
+        }
+        break;
+    }
+    case MetaOp::LINK_NEXT_SEG:
+    case MetaOp::OBJ_META:
+        break;
+    default:
+        return false;
+    }
+    return true;
+}
+
+bool Store::Impl::replay_meta_log(const Superblock& sb) {
+    recovery_barrier_needed_ = true;
+    replay_io_error_ = false;
+    if (sb.meta_tail_seg >= total_segments_)
+        return false;
+
+    struct ParsedBatch {
+        uint64_t lsn;
+        uint64_t durable_lsn;
+        uint32_t seg_id;
+        uint32_t next_off;
+        uint32_t flags;
+        uint32_t linked_next_seg = kInvalidSeg;
+        bool needs_verification = false;
+        std::vector<MetaRecord> recs;
+        PendingObjMeta obj_meta;
+    };
+    std::deque<ParsedBatch> pending;
+    uint64_t proven_durable = 0;
+    uint64_t last_barrier = 0;
+    uint32_t final_seg = sb.meta_tail_seg;
+    uint32_t final_off = 0;
+    uint64_t final_lsn = sb.meta_tail_lsn;
+
+    ReplayState state;
+    auto& deferred_obj_metas = state.deferred_obj_metas;
+    auto retain_range = [&](uint32_t pba, uint16_t len) {
+        if (static_cast<uint64_t>(pba) + len > total_data_aus_)
+            return false;
+        // Until the recovery barrier is durable, even overwritten or
+        // discarded data may be needed to verify the log on another open.
+        // Reuse the fresh allocator; open() rebuilds it from live state last.
+        mark_recovered_range(pba, len);
+        return true;
+    };
+    auto retain_record = [&](const MetaRecord& rec) {
+        if (static_cast<MetaOp>(rec.op) == MetaOp::PUT)
+            return retain_range(rec.pba_au, rec.len_aus);
+        return true;
+    };
+
+    auto apply_front = [&]() {
+        auto& b = pending.front();
+        if (b.flags == kBatchFlagNormal) {
+            for (const auto& rec : b.recs) {
+                if (!retain_record(rec))
+                    return false;
+                if (!apply_replay_record(rec, state))
+                    return false;
+            }
+        } else if (b.flags == kBatchFlagObjMeta) {
+            auto it = objects_.find(b.obj_meta.obj_id);
+            if (it != objects_.end()) {
+                it->second.meta_blob = std::move(b.obj_meta.blob);
+                deferred_obj_metas.erase(b.obj_meta.obj_id);
+            } else {
+                deferred_obj_metas[b.obj_meta.obj_id] =
+                    std::move(b.obj_meta.blob);
+            }
+        }
+
+        if (b.linked_next_seg != kInvalidSeg) {
+            final_seg = b.linked_next_seg;
+            final_off = 0;
+        } else {
+            final_seg = b.seg_id;
+            final_off = b.next_off;
+        }
+        final_lsn = b.lsn + 1;
+        recovery_barrier_needed_ =
+            !(b.flags == kBatchFlagNormal && b.recs.empty() &&
+              b.durable_lsn + 1 == b.lsn);
+        pending.pop_front();
+        return true;
+    };
+
+    meta_chain_.clear();
+
+    AlignedBuffer seg_buf(seg_bytes_, kBlockAlign);
+    uint32_t cur_seg = sb.meta_tail_seg;
+    uint64_t expected_lsn = sb.meta_tail_lsn;
+    std::unordered_set<uint32_t> visited_segs;
+
+    while (cur_seg < total_segments_ && visited_segs.insert(cur_seg).second) {
+        meta_chain_.push_back({cur_seg, expected_lsn});
+        if (!dev_->pread_exact(
+                seg_to_disk_offset(cur_seg), seg_buf.ptr, seg_bytes_
+            )) {
+            replay_io_error_ = true;
+            return false;
+        }
+
+        uint32_t pos = 0;
+        uint32_t next_seg = kInvalidSeg;
+
+        while (pos + kBlockAlign <= seg_bytes_) {
+            DecodedMetaBatch batch;
+            if (!decode_meta_batch(
+                    seg_buf.bytes(), seg_bytes_, pos, expected_lsn,
+                    journal_seed_, batch
+                )) {
+                // Replay uses point-in-time WAL semantics: an invalid batch
+                // ends the journal, and recovery accepts the valid prefix
+                // without applying any later suffix, even if that suffix
+                // was acknowledged before durable metadata was corrupted.
+                if (cur_seg == sb.meta_tail_seg && pos == 0 &&
+                    sb.meta_tail_lsn > 1) {
+                    return false; // A compacted tail's first batch had to be
+                                  // durable before the superblock selected it.
+                }
+                break;
+            }
+
+            // A zero-record barrier ends its wave with FSYNC. No later
+            // submission can precede that proof. A matching LSN alone
+            // can belong to a discarded suffix after a torn journal.
+            if (batch.hdr.durable_lsn < last_barrier)
+                break;
+            if (batch.hdr.flags == kBatchFlagNormal && !batch.hdr.record_count)
+                last_barrier = batch.hdr.lsn;
+
+            // Earlier proofs may already have released batches without a
+            // data read. A contradictory proof cannot safely be replayed.
+            if (batch.hdr.durable_lsn < proven_durable ||
+                batch.hdr.durable_lsn >= batch.hdr.lsn)
+                return false;
+            proven_durable = batch.hdr.durable_lsn;
+            auto& pb = pending.emplace_back();
+            pb.lsn = batch.hdr.lsn;
+            pb.durable_lsn = batch.hdr.durable_lsn;
+            pb.seg_id = cur_seg;
+            pb.next_off = pos + batch.hdr.total_bytes;
+            pb.flags = batch.hdr.flags;
+            if (batch.hdr.record_count > 0 && pb.flags == kBatchFlagNormal) {
+                pb.recs.assign(batch.recs, batch.recs + batch.hdr.record_count);
+                pb.needs_verification = std::any_of(
+                    pb.recs.begin(), pb.recs.end(), needs_data_hash
+                );
+                if (static_cast<MetaOp>(pb.recs[0].op) ==
+                    MetaOp::LINK_NEXT_SEG) {
+                    next_seg = static_cast<uint32_t>(pb.recs[0].aux0);
+                    pb.linked_next_seg = next_seg;
+                }
+            }
+            if (pb.flags == kBatchFlagObjMeta) {
+                pb.obj_meta.obj_id = batch.obj_meta.obj_id;
+                pb.obj_meta.blob.assign(
+                    batch.obj_meta_blob,
+                    batch.obj_meta_blob + batch.obj_meta.blob_len
+                );
+            }
+
+            // Only a PUT or PREPARE awaiting a durability proof can stop
+            // replay. Preserve everything behind it in journal order.
+            while (!pending.empty()) {
+                const auto& front = pending.front();
+                if (front.lsn > proven_durable && front.needs_verification)
+                    break;
+                if (!apply_front())
+                    return false;
+            }
+            pos += batch.hdr.total_bytes;
+            expected_lsn++;
+            if (next_seg != kInvalidSeg)
+                break;
+        }
+
+        if (next_seg == kInvalidSeg)
+            break;
+        cur_seg = next_seg;
+    }
+
+    // No later header can vouch for the remaining suffix.
+    while (!pending.empty()) {
+        auto status = verify_batch_data_hashes(pending.front().recs);
+        if (status == DataVerifyStatus::IoError) {
+            replay_io_error_ = true;
+            return false;
+        }
+        if (status == DataVerifyStatus::Mismatch) {
+            recovery_barrier_needed_ = true;
+            break;
+        }
+        if (!apply_front())
+            return false;
+    }
+
+    // A torn wave can start immediately after a complete barrier. If
+    // later sectors survived beyond the gap, fence them before reusing
+    // the missing LSN. Inspect only headers in the buffer already read;
+    // never replay these records or follow their links.
+    if (!recovery_barrier_needed_) {
+        for (size_t off = final_off + kBlockAlign; off < seg_bytes_;
+             off += kBlockAlign) {
+            MetaBatchHeader hdr;
+            std::memcpy(&hdr, seg_buf.bytes() + off, sizeof(hdr));
+            if (hdr.magic == kMetaBatchMagic && hdr.lsn > final_lsn &&
+                hdr.durable_lsn >= last_barrier) {
+                recovery_barrier_needed_ = true;
+                break;
+            }
+        }
+    }
+
+    // Trim meta_chain_ to only segments up through final_seg (discard any
+    // unreached tail link)
+    while (meta_chain_.size() > 1 && meta_chain_.back().seg_id != final_seg) {
+        meta_chain_.pop_back();
+    }
+
+    // A recovery barrier can extend the log. Exclude its existing segments
+    // as well as the data retained above from the free segment bucket.
+    if (recovery_barrier_needed_) {
+        for (const auto& entry : meta_chain_)
+            mark_meta_segment(entry.seg_id);
+        rebuild_segment_buckets();
+    }
+
+    meta_head_off_ = final_off;
+    next_lsn_ = final_lsn;
+    durable_lsn_ = (final_lsn > 1) ? (final_lsn - 1) : 0;
+    return true;
+}
+
+void Store::Impl::mark_recovered_range(uint32_t pba_au, uint16_t len_aus) {
+    // AdaptiveMap may merge contiguous PBAs across segment boundaries.
+    for (uint16_t i = 0; i < len_aus; ++i) {
+        uint32_t p = pba_au + i;
+        uint64_t mask = 1ULL << (p & 63);
+        if ((used_bitmap_[p >> 6] & mask) == 0) {
+            used_bitmap_[p >> 6] |= mask;
+            segments_[p / cfg_.seg_aus].live_aus++;
+            --free_aus_;
+        }
+    }
+}
+
+void Store::Impl::rebuild_allocator_from_ram() {
+    std::fill(used_bitmap_.begin(), used_bitmap_.end(), 0ULL);
+    for (auto& s : segments_) {
+        s.live_aus = 0;
+        s.is_meta = false;
+    }
+    free_aus_ = total_data_aus_;
+
+    for (const auto& entry : meta_chain_)
+        mark_meta_segment(entry.seg_id);
+
+    for (const auto& [obj_id, obj] : objects_) {
+        obj.live.for_each_live([&](uint32_t, uint32_t pba, uint16_t len,
+                                   uint32_t) {
+            mark_recovered_range(pba, len);
+        });
+    }
+
+    rebuild_segment_buckets();
+    threaded_seg_ = kInvalidSeg;
+    threaded_word_cursor_ = 0;
+
+    if (free_seg_count_ > kReservedMetaFreeSegs &&
+        (nonempty_bucket_mask_ & 1u)) {
+        active_seg_ = bucket_head_[0];
+        active_cursor_ = 0;
+    } else {
+        active_seg_ = 0;
+        active_cursor_ = cfg_.seg_aus;
+    }
+}
+
+} // namespace rawlog

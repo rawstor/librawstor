@@ -1,0 +1,612 @@
+#pragma once
+
+#include <rawlogstore/adaptive_map.hpp>
+#include <rawlogstore/store.hpp>
+#include <rawlogstore/types.hpp>
+
+#include <rawstd/coro.hpp>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <coroutine>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <pthread.h>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+#include <xxhash.h>
+
+namespace rawlog {
+
+// Writer-preferring RWLock (prevents reader floods from starving writers on
+// Linux/glibc)
+class WriterPrefRwLock {
+public:
+    WriterPrefRwLock() {
+        pthread_rwlockattr_t attr;
+        pthread_rwlockattr_init(&attr);
+        pthread_rwlockattr_setkind_np(
+            &attr, PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP
+        );
+        pthread_rwlock_init(&rw_, &attr);
+        pthread_rwlockattr_destroy(&attr);
+    }
+    ~WriterPrefRwLock() { pthread_rwlock_destroy(&rw_); }
+
+    WriterPrefRwLock(const WriterPrefRwLock&) = delete;
+    WriterPrefRwLock& operator=(const WriterPrefRwLock&) = delete;
+
+    void lock() { pthread_rwlock_wrlock(&rw_); }
+    void unlock() { pthread_rwlock_unlock(&rw_); }
+    void lock_shared() { pthread_rwlock_rdlock(&rw_); }
+    void unlock_shared() { pthread_rwlock_unlock(&rw_); }
+
+private:
+    pthread_rwlock_t rw_{};
+};
+
+struct ReadGuard {
+    WriterPrefRwLock& lk;
+    explicit ReadGuard(WriterPrefRwLock& m) : lk(m) { lk.lock_shared(); }
+    ~ReadGuard() { lk.unlock_shared(); }
+};
+
+struct WriteGuard {
+    WriterPrefRwLock& lk;
+    bool locked = true;
+    explicit WriteGuard(WriterPrefRwLock& m) : lk(m) { lk.lock(); }
+    ~WriteGuard() {
+        if (locked)
+            lk.unlock();
+    }
+    void unlock() {
+        if (locked) {
+            lk.unlock();
+            locked = false;
+        }
+    }
+    void lock() {
+        if (!locked) {
+            lk.lock();
+            locked = true;
+        }
+    }
+};
+
+struct Store::Impl {
+    Impl(BlockDevice* dev, const StoreFormatConfig& cfg);
+
+    // Object / chunk lifecycle & per-chunk metadata blob (stored atomically in
+    // meta-log)
+    bool create_object(uint32_t obj_id, uint32_t size_aus);
+    bool delete_object(uint32_t obj_id, bool require_pristine = false);
+    std::vector<uint32_t> list_objects() const;
+    bool set_object_meta(
+        uint32_t obj_id, const void* data, uint32_t len,
+        uint64_t* sequence = nullptr
+    );
+    bool is_flushed(uint64_t sequence) const {
+        return sequence != 0 &&
+               flushed_seq_.load(std::memory_order_acquire) >= sequence;
+    }
+    bool get_object_meta(uint32_t obj_id, std::vector<uint8_t>& out) const;
+
+    // AU-addressed RoW write
+    bool
+    write(uint32_t obj_id, uint32_t lba_au, const void* buf, uint16_t len_aus);
+
+    // Unmap / TRIM logical range
+    bool discard(uint32_t obj_id, uint32_t lba_au, uint16_t len_aus);
+
+    // Single read from live mapping
+    bool read(uint32_t obj_id, uint32_t lba_au, void* buf, uint16_t len_aus);
+
+    // Non-blocking async read onto caller's AsyncIoQueue
+    void read_async(
+        AsyncIoQueue* q, uint32_t obj_id, uint32_t lba_au, void* buf,
+        uint16_t len_aus, std::function<void(IoResult)> cb
+    );
+
+    bool faulted() const { return faulted_.load(std::memory_order_acquire); }
+
+    bool flush();
+    void flush_async(AsyncIoQueue* q, std::function<void(bool ok)> cb);
+
+    const StoreFormatConfig& config() const { return cfg_; }
+    StoreStats stats() const;
+
+    struct ObjectState {
+        uint32_t id = 0;
+        uint32_t cur_gen = 0;
+        AdaptiveMap live;
+
+        bool contains(uint32_t lba, uint16_t count) const {
+            return count && lba < live.size_aus() &&
+                   count <= live.size_aus() - lba;
+        }
+        uint32_t resolve_pba(uint32_t lba) const {
+            return live.lookup(lba).pba;
+        }
+        std::vector<uint8_t>
+            meta_blob; // per-chunk META (state, ballots, owner, EC params)
+    };
+
+    struct PendingObjMeta {
+        uint32_t obj_id = 0;
+        std::vector<uint8_t> blob;
+    };
+
+    struct PhysRun {
+        uint32_t pba = 0;
+        uint16_t len = 0;
+    };
+
+    // Zero-heap-alloc small vector for allocation runs on the write hot path
+    struct SmallRuns {
+        static constexpr size_t kInline = 8;
+        PhysRun inline_buf[kInline];
+        size_t count = 0;
+        std::vector<PhysRun> overflow;
+
+        void clear() {
+            count = 0;
+            overflow.clear();
+        }
+        void push_back(PhysRun r) {
+            if (count < kInline) {
+                inline_buf[count++] = r;
+            } else {
+                overflow.push_back(r);
+                ++count;
+            }
+        }
+        size_t size() const { return count; }
+        const PhysRun& operator[](size_t i) const {
+            return (i < kInline) ? inline_buf[i] : overflow[i - kInline];
+        }
+    };
+
+    struct QuarantinedRun {
+        uint32_t pba = 0;
+        uint16_t len = 0;
+        uint64_t free_after_lsn = UINT64_MAX;
+        uint8_t staging_idx = 0;
+    };
+
+    struct SegmentInfo {
+        uint32_t live_aus = 0; // includes quarantined AUs until drained; ==
+                               // seg_aus for META segs
+        uint8_t bucket = 0;
+        bool is_meta = false;
+        uint32_t prev = kInvalidSeg;
+        uint32_t next = kInvalidSeg;
+    };
+
+    struct MetaSegEntry {
+        uint32_t seg_id = 0;
+        uint64_t first_lsn = 0;
+    };
+
+    static constexpr uint32_t kInvalidSeg = 0xFFFFFFFFu;
+    static constexpr uint32_t kNumBuckets =
+        17; // 0 = FREE, 1..15 = partial, 16 = FULL/META
+    static constexpr uint32_t kReservedMetaFreeSegs =
+        2; // reserve 2 FREE segs so meta-log never starves
+
+    struct StagingBuffer {
+        static constexpr uint32_t kHashSize =
+            4096; // 4x kMaxStagingSlots (load <= 25%)
+        static constexpr uint32_t kHashMask = kHashSize - 1;
+        static constexpr uint32_t kNoMeta = 0xFFFFFFFFu;
+
+        struct HashEntry {
+            uint32_t pba = kInvalidPba;
+            uint32_t slot = 0;
+            uint32_t meta_idx = kNoMeta;
+        };
+
+        AlignedBuffer buf;
+        uint32_t used = 0;
+        std::atomic<uint32_t> slot_cursor{
+            0
+        }; // lock-free slot reservation for parallel memcpy
+        std::atomic<uint32_t> writers_in_flight{
+            0
+        }; // flush waits for 0 before submitting I/O
+        std::vector<uint32_t> slot_to_pba;
+        std::vector<HashEntry> hash_tab;
+        std::vector<uint16_t> dirty_hash_slots;
+        std::vector<MetaRecord> meta;
+        std::vector<PendingObjMeta> obj_metas;
+        uint64_t max_seq = 0;
+
+        bool is_empty() const {
+            return meta.empty() && used == 0 && obj_metas.empty();
+        }
+
+        StagingBuffer() = default;
+        void init(uint32_t slots, uint32_t au_size) {
+            buf = AlignedBuffer(
+                static_cast<size_t>(slots) * au_size, kBlockAlign
+            );
+            slot_to_pba.assign(slots, kInvalidPba);
+            hash_tab.assign(kHashSize, HashEntry{});
+            dirty_hash_slots.reserve(slots);
+            meta.reserve(slots);
+            used = 0;
+            max_seq = 0;
+            slot_cursor.store(0, std::memory_order_relaxed);
+            writers_in_flight.store(0, std::memory_order_relaxed);
+        }
+        void clear() {
+            for (uint32_t i = 0; i < used; ++i) {
+                slot_to_pba[i] = kInvalidPba;
+            }
+            used = 0;
+            max_seq = 0;
+            slot_cursor.store(0, std::memory_order_relaxed);
+            for (uint16_t idx : dirty_hash_slots) {
+                hash_tab[idx].pba = kInvalidPba;
+            }
+            dirty_hash_slots.clear();
+            meta.clear();
+            obj_metas.clear();
+        }
+        static uint32_t hash_pba(uint32_t pba) {
+            uint32_t x = pba * 0x9E3779B1u;
+            return (x ^ (x >> 16)) & kHashMask;
+        }
+        void insert_pba(uint32_t pba, uint32_t slot, uint32_t meta_idx) {
+            uint32_t idx = hash_pba(pba);
+            while (hash_tab[idx].pba != kInvalidPba &&
+                   hash_tab[idx].pba != pba) {
+                idx = (idx + 1) & kHashMask;
+            }
+            if (hash_tab[idx].pba == kInvalidPba) {
+                dirty_hash_slots.push_back(static_cast<uint16_t>(idx));
+            }
+            hash_tab[idx] = {pba, slot, meta_idx};
+        }
+        const HashEntry* find_pba(uint32_t pba) const {
+            if (used == 0)
+                return nullptr;
+            uint32_t idx = hash_pba(pba);
+            while (hash_tab[idx].pba != kInvalidPba) {
+                if (hash_tab[idx].pba == pba)
+                    return &hash_tab[idx];
+                idx = (idx + 1) & kHashMask;
+            }
+            return nullptr;
+        }
+    };
+
+    // Internal unlocked helpers (caller holds mu_ unless noted)
+    uint64_t pba_to_disk_offset(uint32_t pba_au) const;
+    uint64_t seg_to_disk_offset(uint32_t seg_id) const;
+    uint8_t compute_seg_bucket(uint32_t seg) const;
+    void bucket_insert(uint32_t seg, uint8_t b);
+    void bucket_remove(uint32_t seg);
+    void update_seg_bucket(uint32_t seg);
+    void rebuild_segment_buckets();
+
+    void set_used_bits(uint32_t pba_au, uint16_t len_aus);
+    void clear_used_bits(uint32_t pba_au, uint16_t len_aus);
+    bool is_used_bit(uint32_t pba_au) const;
+
+    bool alloc_aus_locked(uint16_t want_aus, SmallRuns& out_runs);
+    uint32_t alloc_meta_seg_locked();
+    void mark_meta_segment(uint32_t seg);
+    void free_meta_seg_locked(uint32_t seg_id);
+    void quarantine_run(uint32_t pba_au, uint16_t len_aus, uint8_t staging_idx);
+    void assign_quarantine_lsn(uint8_t staging_idx, uint64_t batch_lsn);
+    void drain_quarantine(bool wait_for_readers = false);
+
+    void apply_live_overwrite(
+        ObjectState& obj, uint32_t lba_au, uint16_t len_aus, uint32_t pba_au,
+        uint32_t birth_gen, bool track_quarantine, uint8_t staging_idx
+    );
+    void apply_live_discard(
+        ObjectState& obj, uint32_t lba_au, uint16_t len_aus,
+        bool track_quarantine, uint8_t staging_idx
+    );
+
+    struct MetaLogCheckpoint {
+        size_t chain_size = 0;
+        uint32_t head_off = 0;
+        uint64_t next_lsn = 0;
+    };
+    inline void record_staged_seq_locked(StagingBuffer& stg) {
+        uint64_t seq = staged_seq_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (seq > stg.max_seq)
+            stg.max_seq = seq;
+    }
+    MetaLogCheckpoint save_meta_log_checkpoint() const;
+    void rollback_meta_log_checkpoint(const MetaLogCheckpoint& cp);
+    void collect_staging_data_reqs(
+        StagingBuffer& flushing, std::vector<IoRequest>& reqs
+    ) const;
+    Superblock make_superblock(const MetaSegEntry& tail);
+
+    void read_async_impl(
+        AsyncIoQueue* q, uint32_t obj_id, uint32_t lba_au, void* buf,
+        uint16_t len_aus, std::function<void(IoResult)> cb,
+        bool track_async_reader = true
+    );
+    bool submit_pending_io(
+        bool do_fsync, uint64_t want_seq = 0, bool reclaim_quarantine = false
+    );
+    rawstd::Task<bool>
+    flush_wave(AsyncIoQueue* q, bool do_fsync, uint64_t& done_seq);
+    bool enqueue_meta_batch(
+        uint32_t flags, const void* payload, uint32_t payload_bytes,
+        uint32_t record_count, std::vector<AlignedBuffer>& owned_bufs,
+        std::vector<IoRequest>& reqs, uint64_t& out_batch_lsn
+    );
+    bool has_pending_quarantine() const;
+    bool write_superblock();
+    bool write_recovery_barrier();
+    bool lookup_staged_slot(uint32_t pba, uint8_t* dst) const;
+
+    // Recovery helpers
+    bool replay_meta_log(const Superblock& sb);
+    enum class DataVerifyStatus : uint8_t { Ok, Mismatch, IoError };
+    DataVerifyStatus
+    verify_batch_data_hashes(const std::vector<MetaRecord>& recs);
+    struct ReplayState;
+    bool apply_replay_record(const MetaRecord& rec, ReplayState& state);
+    void mark_recovered_range(uint32_t pba_au, uint16_t len_aus);
+    void rebuild_allocator_from_ram();
+
+    BlockDevice* dev_ = nullptr;
+    StoreFormatConfig cfg_;
+    uint64_t data_offset_ = 8192;
+    uint32_t seg_bytes_ = 0;
+    uint32_t total_segments_ = 0;
+    uint32_t total_data_aus_ = 0;
+
+    // Lock ordering: ALWAYS flush lane ownership BEFORE mu_!
+    mutable WriterPrefRwLock mu_;
+    std::atomic<bool> faulted_{false};
+    // Low 32 bits: active disk readers. High 32 bits: active async readers.
+    static constexpr uint64_t kDiskReaderBit = 1ULL;
+    static constexpr uint64_t kAsyncReaderBit = 1ULL << 32;
+    mutable std::atomic<uint64_t> active_readers_{0};
+
+    void pin_reader(bool async_reader) const noexcept {
+        active_readers_.fetch_add(
+            async_reader ? (kAsyncReaderBit | kDiskReaderBit) : kDiskReaderBit,
+            std::memory_order_acq_rel
+        );
+    }
+    void unpin_reader(bool async_reader) const noexcept {
+        active_readers_.fetch_sub(
+            async_reader ? (kAsyncReaderBit | kDiskReaderBit) : kDiskReaderBit,
+            std::memory_order_acq_rel
+        );
+    }
+    uint32_t disk_reader_count() const noexcept {
+        return static_cast<uint32_t>(
+            active_readers_.load(std::memory_order_acquire)
+        );
+    }
+
+    // Group-commit sequence counters for flush piggybacking
+    std::atomic<uint64_t> staged_seq_{0};
+    uint64_t written_seq_ = 0;
+    std::atomic<uint64_t> flushed_seq_{0};
+
+    // Superblock & dynamic linked META-segment chain (owned by the flush lane)
+    uint64_t sb_seqno_ = 0;
+    uint64_t journal_seed_ = 0;
+    std::deque<MetaSegEntry>
+        meta_chain_;             // front = meta_tail_seg, back = meta_head_seg
+    uint32_t meta_head_off_ = 0; // byte offset inside meta_chain_.back()
+    uint64_t next_lsn_ = 1;
+    uint64_t durable_lsn_ = 0;
+    bool recovery_barrier_needed_ = true;
+    bool replay_io_error_ = false;
+    // Maximum durable_lsn carried by a metadata batch that is durable itself.
+    uint64_t reusable_lsn_ = 0;
+
+    // O(1) Bucketed Segment Allocator state (rebuilt from meta-log on mount)
+    std::vector<uint64_t> used_bitmap_;
+    std::vector<SegmentInfo> segments_;
+    std::array<uint32_t, kNumBuckets> bucket_head_{};
+    uint32_t nonempty_bucket_mask_ = 0;
+    uint32_t free_seg_count_ = 0;
+    uint32_t active_seg_ = 0;
+    uint32_t active_cursor_ = 0;
+    uint32_t threaded_seg_ = kInvalidSeg;
+    uint32_t threaded_word_cursor_ = 0;
+    uint32_t free_aus_ = 0;
+    std::deque<QuarantinedRun> quarantine_;
+    size_t quarantine_lsn_scan_begin_ = 0;
+    uint64_t quarantined_aus_ = 0;
+
+    // RAM metadata state
+    std::unordered_map<uint32_t, ObjectState> objects_;
+
+    // Double-buffered RAM write staging (4 KiB-aligned for O_DIRECT / io_uring)
+    static constexpr uint32_t kMaxStagingSlots = 1024;
+    static constexpr uint32_t kStagingBytes = 8u << 20;
+    const uint32_t staging_slots_;
+    StagingBuffer staging_[2];
+    uint8_t active_staging_ = 0;
+    std::atomic<uint64_t> staging_generation_{0};
+
+    int8_t retry_flushing_idx_ =
+        -1; // >=0 when a failed flush batch is retained for retry
+
+    // Unified flush-lane coordinator (serializes sync flush() and non-blocking
+    // flush_async() without holding a mutex across async I/O)
+    struct AsyncFlushWaiter {
+        uint64_t want_seq = 0;
+        AsyncIoQueue* q = nullptr;
+        std::thread::id thread_id{};
+        bool do_fsync = true;
+        std::function<void(bool)> cb;
+        std::shared_ptr<AsyncCompletion> start_next;
+    };
+    std::mutex flush_lane_mu_;
+    std::condition_variable flush_lane_cv_;
+    bool flush_in_progress_ = false;
+    AsyncIoQueue* active_flush_q_ = nullptr;
+    std::thread::id active_flush_thread_{};
+    std::vector<AsyncFlushWaiter> async_flush_waiters_;
+
+    struct LaneReleaseGuard {
+        Impl* s;
+        bool& ok_ref;
+        uint64_t& seq_ref;
+        bool did_fsync;
+        ~LaneReleaseGuard() {
+            s->release_flush_lane(ok_ref, seq_ref, {}, did_fsync);
+        }
+    };
+
+    bool acquire_sync_flush_lane(bool piggyback, uint64_t want_seq);
+    void release_flush_lane(
+        bool last_ok, uint64_t done_seq,
+        std::function<void(bool)> leader_cb = {}, bool did_fsync = true
+    );
+    rawstd::DetachedTask run_async_flush_wave(
+        AsyncIoQueue* q, bool do_fsync, std::function<void(bool)> cb
+    );
+    void submit_async(
+        AsyncIoQueue* q, bool do_fsync, uint64_t want_seq,
+        std::function<void(bool)> cb
+    );
+    void start_async_flush_wave(
+        AsyncIoQueue* q, bool do_fsync, std::function<void(bool)> cb
+    );
+
+    AlignedBuffer meta_io_buf_;
+    bool meta_io_buf_in_reqs_ = false;
+
+    // Telemetry
+    StoreStats stats_;
+    mutable std::atomic<uint64_t> reads_total_{0};
+};
+
+namespace detail {
+
+// Scope this guard to a device write or barrier. Submission can throw
+// before a completion arrives. Either failure leaves persistence uncertain.
+class WriteAttempt {
+public:
+    explicit WriteAttempt(std::atomic<bool>& faulted) : faulted_(faulted) {}
+    ~WriteAttempt() {
+        if (!ok_)
+            faulted_.store(true, std::memory_order_release);
+    }
+    bool finish(bool ok) {
+        ok_ = ok;
+        return ok;
+    }
+
+private:
+    std::atomic<bool>& faulted_;
+    bool ok_ = false;
+};
+
+class AsyncOpAwaitable {
+public:
+    bool await_ready() const noexcept { return done_; }
+    void await_suspend(std::coroutine_handle<> h) noexcept { h_ = h; }
+    int await_resume() const noexcept { return err_; }
+
+    void complete(int err) noexcept {
+        err_ = err;
+        done_ = true;
+        if (h_)
+            h_.resume();
+    }
+
+private:
+    std::coroutine_handle<> h_{};
+    int err_ = 0;
+    bool done_ = false;
+};
+
+inline uint64_t compute_batch_hash(
+    uint64_t seed, const MetaBatchHeader& hdr, const void* payload,
+    size_t payload_bytes
+) {
+    XXH3_state_t* st = XXH3_createState();
+    XXH3_64bits_reset_withSeed(st, seed);
+    MetaBatchHeader tmp = hdr;
+    tmp.header_and_body_hash = 0;
+    XXH3_64bits_update(st, &tmp, sizeof(tmp));
+    if (payload_bytes > 0 && payload) {
+        XXH3_64bits_update(st, payload, payload_bytes);
+    }
+    uint64_t h = XXH3_64bits_digest(st);
+    XXH3_freeState(st);
+    return h;
+}
+
+struct DecodedMetaBatch {
+    MetaBatchHeader hdr{};
+    const MetaRecord* recs = nullptr;
+    ObjMetaHeader obj_meta{};
+    const uint8_t* obj_meta_blob = nullptr;
+};
+
+inline bool decode_meta_batch(
+    const uint8_t* seg_data, uint32_t seg_bytes, uint32_t pos,
+    uint64_t expected_lsn, uint64_t seed, DecodedMetaBatch& out
+) {
+    std::memcpy(&out.hdr, seg_data + pos, sizeof(out.hdr));
+    if (out.hdr.magic != kMetaBatchMagic || out.hdr.lsn != expected_lsn ||
+        out.hdr.total_bytes < kBlockAlign ||
+        (out.hdr.total_bytes % kBlockAlign) != 0 ||
+        out.hdr.total_bytes > seg_bytes - pos) {
+        return false;
+    }
+
+    const size_t payload_offset = pos + sizeof(MetaBatchHeader);
+    const uint8_t* payload = seg_data + payload_offset;
+    const size_t payload_capacity =
+        out.hdr.total_bytes - sizeof(MetaBatchHeader);
+    size_t payload_bytes = 0;
+    if (out.hdr.flags == kBatchFlagNormal) {
+        if (out.hdr.record_count > payload_capacity / sizeof(MetaRecord)) {
+            return false;
+        }
+        payload_bytes =
+            static_cast<size_t>(out.hdr.record_count) * sizeof(MetaRecord);
+        out.recs = reinterpret_cast<const MetaRecord*>(payload);
+    } else if (out.hdr.flags == kBatchFlagObjMeta) {
+        if (payload_capacity < sizeof(ObjMetaHeader)) {
+            return false;
+        }
+        std::memcpy(&out.obj_meta, payload, sizeof(out.obj_meta));
+        if (out.obj_meta.blob_len > payload_capacity - sizeof(ObjMetaHeader)) {
+            return false;
+        }
+        payload_bytes = sizeof(ObjMetaHeader) + out.obj_meta.blob_len;
+        const size_t blob_offset = payload_offset + sizeof(ObjMetaHeader);
+        out.obj_meta_blob = seg_data + blob_offset;
+    } else {
+        return false;
+    }
+
+    return compute_batch_hash(seed, out.hdr, payload, payload_bytes) ==
+           out.hdr.header_and_body_hash;
+}
+
+inline uint32_t max_normal_records_per_batch(uint32_t seg_bytes) {
+    const uint32_t batch_bytes =
+        std::min<uint32_t>(256 * 1024, seg_bytes - 2 * kBlockAlign);
+    return (batch_bytes - static_cast<uint32_t>(sizeof(MetaBatchHeader))) /
+           static_cast<uint32_t>(sizeof(MetaRecord));
+}
+
+} // namespace detail
+} // namespace rawlog
