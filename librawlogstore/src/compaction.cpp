@@ -34,6 +34,36 @@ void Store::Impl::wait_compact_quiesce_slow() {
     });
 }
 
+void Store::Impl::on_writable(AsyncIoQueue* q, std::function<void()> cb) {
+    if (!compact_quiesce_.load(std::memory_order_acquire)) {
+        cb();
+        return;
+    }
+    if (!q) {
+        wait_compact_quiesce_slow();
+        cb();
+        return;
+    }
+    auto shared_cb = std::make_shared<std::function<void()>>(std::move(cb));
+    auto comp = q->make_completion([shared_cb](int) {
+        auto fn = std::move(*shared_cb);
+        if (fn)
+            fn();
+    });
+    bool ready_now = false;
+    {
+        std::lock_guard<std::mutex> lk(quiesce_mu_);
+        if (!compact_quiesce_.load(std::memory_order_acquire)) {
+            ready_now = true;
+        } else {
+            quiesce_waiters_.push_back(comp);
+        }
+    }
+    if (ready_now) {
+        comp->complete(0);
+    }
+}
+
 bool Store::Impl::should_auto_compact(bool rolled_over) const {
     if (meta_chain_.size() < 2)
         return false;
@@ -155,6 +185,7 @@ Store::Impl::FilteredMetaSeg Store::Impl::parse_and_filter_meta_seg(
     std::unordered_set<uint32_t> emitted_obj_metas;
     std::unordered_set<uint64_t> emitted_snaps; // (obj_id << 32) | snap_gen
     std::unordered_set<uint64_t> emitted_hist;  // (obj_id << 32) | pba
+    std::unordered_set<uint32_t> emitted_prepares;
 
     {
         ReadGuard lk(mu_);
@@ -322,6 +353,34 @@ Store::Impl::FilteredMetaSeg Store::Impl::parse_and_filter_meta_seg(
                 }
                 break;
             }
+            case MetaOp::PREPARE: {
+                auto tit = pending_txs_.find(rec.aux0);
+                if (tit != pending_txs_.end()) {
+                    // Rotation can put older extents after newer ones.
+                    auto candidates = std::ranges::equal_range(
+                        tit->second, rec.aux1, {}, &PendingTxExtent::ordinal
+                    );
+                    auto it =
+                        std::ranges::find_if(candidates, [&](const auto& e) {
+                            return e.obj_id == rec.obj_id &&
+                                   e.lba_au == rec.lba_au &&
+                                   e.pba_au == rec.pba_au &&
+                                   e.len_aus == rec.len_aus;
+                        });
+                    if (it != candidates.end()) {
+                        if (emitted_prepares.insert(rec.pba_au).second) {
+                            MetaRecord pr = rec;
+                            pr.flags = 1;
+                            pr.data_hash = it->data_hash;
+                            keep_recs.push_back(pr);
+                        }
+                        break;
+                    }
+                }
+                // A later transaction can reuse a committed transaction's ID.
+                // Its predecessor may still own live or snapshot blocks.
+                [[fallthrough]];
+            }
             case MetaOp::PUT:
             case MetaOp::COMPACT_LIVE: {
                 auto oit = objects_.find(rec.obj_id);
@@ -332,6 +391,21 @@ Store::Impl::FilteredMetaSeg Store::Impl::parse_and_filter_meta_seg(
                     const auto lba = rec.lba_au + i;
                     const auto pba = rec.pba_au + i;
                     check_pba_in_live_or_hist(obj, lba, pba);
+                    // If only PREPARE rotates out, the surviving COMMIT
+                    // cannot retire a PUT from a later segment. Preserve
+                    // the version it displaced, including for dense maps.
+                    if (op != MetaOp::PREPARE || !obj.history.size())
+                        continue;
+                    auto live = obj.live.lookup(lba);
+                    uint32_t birth = live.birth_gen, death;
+                    if (live.pba != pba &&
+                        !obj.history.find_pba(lba, pba, birth, death))
+                        continue;
+                    if (birth) {
+                        auto prior = obj.history.lookup(lba, birth - 1);
+                        if (prior != kInvalidPba)
+                            check_pba_in_live_or_hist(obj, lba, prior);
+                    }
                 }
                 break;
             }
@@ -342,7 +416,6 @@ Store::Impl::FilteredMetaSeg Store::Impl::parse_and_filter_meta_seg(
                 check_pba_in_live_or_hist(oit->second, rec.lba_au, rec.pba_au);
                 break;
             }
-            case MetaOp::PREPARE:
             case MetaOp::COMMIT:
             case MetaOp::ABORT:
             case MetaOp::SNAP_DELETE:
@@ -439,7 +512,10 @@ rawstd::Task<bool> Store::Impl::compact_oldest_meta_seg(
                 *out_skipped_dirty = true;
             co_return true;
         }
-        compact_quiesce_.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> qlk(quiesce_mu_);
+            compact_quiesce_.store(true, std::memory_order_release);
+        }
         quiesce_guard = std::make_unique<AsyncQuiesceGuard>(this);
 
         uint64_t dummy_seq = flushed_seq_.load(std::memory_order_acquire);
@@ -645,11 +721,16 @@ rawstd::Task<bool> Store::Impl::compact_oldest_meta_seg(
 }
 
 Store::Impl::AsyncQuiesceGuard::~AsyncQuiesceGuard() {
+    std::vector<std::shared_ptr<AsyncCompletion>> waiters;
     {
         std::lock_guard<std::mutex> lk(store->quiesce_mu_);
         store->compact_quiesce_.store(false, std::memory_order_release);
+        waiters.swap(store->quiesce_waiters_);
     }
     store->quiesce_cv_.notify_all();
+    for (auto& w : waiters) {
+        w->complete(0);
+    }
 }
 
 } // namespace rawlog
