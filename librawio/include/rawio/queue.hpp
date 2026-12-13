@@ -195,6 +195,10 @@ public:
     virtual void wait() = 0;
 
     virtual void wait_timeout(unsigned int msec) = 0;
+
+    // Best-effort submission without waiting or dispatching completions.
+    // Backends without a submission ring have nothing to flush.
+    virtual void submit_pending() noexcept {}
 };
 
 } // namespace rawio
