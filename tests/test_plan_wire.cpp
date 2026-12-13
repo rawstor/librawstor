@@ -178,11 +178,11 @@ protected:
     RawstdUUID _from{};
     RawstdUUID _to;
 
-    static rawstor::mdsserver::TopologyOST second_ost() {
+    // An OST no server answers for, in a failure domain of its own.
+    static rawstor::mdsserver::TopologyOST
+    absent_ost(const char* id, const char* host) {
         rawstor::mdsserver::TopologyOST ost{};
-        if (rawstd_uuid_from_string(
-                &ost.id, "018f4e2a-0000-7000-8000-000000000002"
-            ) < 0) {
+        if (rawstd_uuid_from_string(&ost.id, id) < 0) {
             RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
         }
         ost.location = "ost://127.0.0.1:1";
@@ -190,12 +190,20 @@ protected:
         ost.path[0] = "dc1";
         ost.path[1] = "row1";
         ost.path[2] = "rack1";
-        ost.path[3] = "host2";
+        ost.path[3] = host;
         return ost;
     }
 
+    static rawstor::mdsserver::TopologyOST second_ost() {
+        return absent_ost("018f4e2a-0000-7000-8000-000000000002", "host2");
+    }
+
     PlanWireTest() :
-        _env(8990, 8991, {second_ost()}),
+        _env(
+            8990, 8991,
+            {second_ost(),
+             absent_ost("018f4e2a-0000-7000-8000-000000000003", "host3")}
+        ),
         _mds(8990),
         _to(second_ost().id) {
         copy(make_id(), _id);
@@ -285,9 +293,9 @@ protected:
     }
 };
 
-// A version the MDS refuses leaves no copy behind: the same version made again
-// holds what the object holds then.
-TEST_F(PlanWireTest, a_refused_version_is_copied_anew) {
+// A version the MDS refuses has its id given up and leaves no copy behind; a
+// registered one keeps its copies when a repeat of it is refused.
+TEST_F(PlanWireTest, a_refused_version_takes_its_own_copies_only) {
     std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(4);
     RawstorObjectSpec spec{};
     spec.size = chunk_size;
@@ -315,18 +323,32 @@ TEST_F(PlanWireTest, a_refused_version_is_copied_anew) {
     _from = layout_ost();
     _to = second_ost().id;
 
-    const RawstorFrameObjOperationPayload ask = migration();
+    auto version_of = [&] {
+        RawstdUUIDString version;
+        const RawstdUUID version_id = make_id();
+        rawstd_uuid_to_string(&version_id, &version);
+        return target + "/" + version;
+    };
+    const std::string registered = version_of();
+    const std::string refused = version_of();
+    const std::string later = version_of();
+
+    write(*queue, target, "before");
+    ASSERT_GT(create_version(*queue, registered), 0);
+
+    // Two more mirrors: the member that holds the version stays.
+    RawstorFrameObjOperationPayload ask = migration();
+    memset(ask.from_ost, 0, sizeof(ask.from_ost));
+    memset(ask.to_ost, 0, sizeof(ask.to_ost));
+    ask.type = RAWSTOR_OBJ_OPERATION_MIRRORS;
+    ask.width = 3;
     ASSERT_GT(start(ask).res, 0);
     const auto plan = create_plan(ask.operation_id, make_id())
                           .as<RawstorFrameObjPlanPayload>();
 
-    RawstdUUIDString version;
-    const RawstdUUID version_id = make_id();
-    rawstd_uuid_to_string(&version_id, &version);
-    const std::string version_target = target + "/" + version;
-
-    write(*queue, target, "before");
-    EXPECT_EQ(create_version(*queue, version_target), -EBUSY);
+    EXPECT_EQ(create_version(*queue, registered), -EEXIST);
+    EXPECT_EQ(read(*queue, registered), "before");
+    EXPECT_EQ(create_version(*queue, refused), -ECANCELED);
 
     write(*queue, target, "after!");
     ASSERT_GE(
@@ -334,8 +356,9 @@ TEST_F(PlanWireTest, a_refused_version_is_copied_anew) {
             .res,
         0
     );
-    ASSERT_GT(create_version(*queue, version_target), 0);
-    EXPECT_EQ(read(*queue, version_target), "after!");
+    EXPECT_EQ(create_version(*queue, refused), -ECANCELED);
+    ASSERT_GT(create_version(*queue, later), 0);
+    EXPECT_EQ(read(*queue, later), "after!");
 }
 
 TEST_F(PlanWireTest, a_migration_runs_to_the_end) {

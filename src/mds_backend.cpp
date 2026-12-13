@@ -220,6 +220,14 @@ rawstd::URI chunk_slot_target(
     return ret.with_param("rev", revision_string);
 }
 
+RawstdUUID draw_key() {
+    RawstdUUID ret;
+    if (rawstd_uuid7_init(&ret) != 0) {
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
+    return ret;
+}
+
 // Every real member's own bare location of the chunk at `index` -- for
 // Backend::meta() below, unlike chunk_targets() below
 // (identity-bearing target URIs, for the client-facing multi-chunk
@@ -605,7 +613,7 @@ Backend::_obj_list_versions(const RawstdUUID& id) {
 
 rawstd::Task<std::vector<WireVersionMember>> Backend::_obj_remove_version(
     const RawstdUUID& idempotency_key, const RawstdUUID& id,
-    const RawstdUUID& version_id
+    const RawstdUUID& version_id, bool give_up
 ) {
     RawstorFrameObjOp request{
         .head =
@@ -615,7 +623,10 @@ rawstd::Task<std::vector<WireVersionMember>> Backend::_obj_remove_version(
                 .cid = 0,
             },
         .payload = {
-            .id = {}, .idempotency_key = {}, .version_id = {}, .val = 0
+            .id = {},
+            .idempotency_key = {},
+            .version_id = {},
+            .val = give_up ? 1u : 0u
         },
     };
     uuid_to_bytes(id, request.payload.id);
@@ -1172,10 +1183,10 @@ rawstd::Task<void> Backend::create_version(
     }
 
     std::vector<mds::WireVersionMember> members;
-    std::vector<Target> made;
+    bool copying = !error;
     if (!error) {
         try {
-            co_await _copy_version(version_id, layout, members, made);
+            co_await _copy_version(version_id, layout, members);
         } catch (...) {
             error = std::current_exception();
         }
@@ -1223,25 +1234,61 @@ rawstd::Task<void> Backend::create_version(
     if (!error) {
         co_return;
     }
+    // Nothing was copied: the call may be repeated as it is.
+    if (!copying) {
+        std::rethrow_exception(error);
+    }
 
     /*
-     * The version is not registered, so the copies this call made go: a retry
-     * would take them for copies of its own. Best effort; what stays is left
-     * for the reconstruct scan.
+     * Another attempt under this version id could take these copies for its
+     * own, or have registered them. So the MDS is asked to give the id up,
+     * which it does for an unregistered one only, and then no copy of it is
+     * anyone's. Best effort; what stays is left for the reconstruct scan.
      */
-    for (const Target& t : made) {
-        try {
-            co_await t.remove(_queue);
-        } catch (const std::exception& e) {
-            rawstd_error("Version cleanup: %s\n", e.what());
+    bool given_up = false;
+    bool registered = false;
+    try {
+        co_await _obj_remove_version(
+            draw_key(), id, version_id, /*give_up=*/true
+        );
+        given_up = true;
+    } catch (const std::system_error& e) {
+        registered = e.code().value() == EEXIST;
+        given_up = e.code().value() == ENOENT;
+        if (!registered && !given_up) {
+            rawstd_error("Version give up: %s\n", e.what());
         }
     }
-    std::rethrow_exception(error);
+    if (registered) {
+        RAWSTD_THROW_SYSTEM_ERROR(EEXIST);
+    }
+    if (given_up) {
+        for (const Target& t : barrier) {
+            try {
+                co_await t.remove(_queue);
+            } catch (const std::system_error& e) {
+                if (e.code().value() != ENOENT) {
+                    rawstd_error("Version cleanup: %s\n", e.what());
+                }
+            }
+        }
+    }
+
+    // Permanent: the same version id is not to be tried again.
+    try {
+        std::rethrow_exception(error);
+    } catch (const std::system_error& e) {
+        if (is_permanent_backend_error(e.code().value())) {
+            throw;
+        }
+        rawstd_error("Version create: %s\n", e.what());
+    }
+    RAWSTD_THROW_SYSTEM_ERROR(ECANCELED);
 }
 
 rawstd::Task<void> Backend::_copy_version(
     const RawstdUUID& version_id, const WireLayout& layout,
-    std::vector<mds::WireVersionMember>& members, std::vector<Target>& made
+    std::vector<mds::WireVersionMember>& members
 ) {
     /*
      * Chunks are CoW'd in descending index order (docs/mds.md): a crash
@@ -1267,7 +1314,6 @@ rawstd::Task<void> Backend::_copy_version(
                 // object, this class's own doc comment).
                 try {
                     co_await t.create_version(_queue, /*frozen=*/true);
-                    made.push_back(std::move(t));
                 } catch (const std::system_error& e) {
                     // Taken by an earlier attempt of this same call:
                     // version_id is unique to it.

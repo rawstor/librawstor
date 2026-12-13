@@ -135,20 +135,21 @@ private:
     rawstd::Task<std::vector<RawstdUUID>>
     _obj_list_versions(const RawstdUUID& id);
 
-    /* Unregisters and returns the member set for the fan-out destroy. */
+    /* Unregisters and returns the member set for the fan-out destroy. With
+     * `give_up`, only burns an unregistered `version_id` (EEXIST for a
+     * registered one). */
     rawstd::Task<std::vector<WireVersionMember>> _obj_remove_version(
         const RawstdUUID& idempotency_key, const RawstdUUID& id,
-        const RawstdUUID& version_id
+        const RawstdUUID& version_id, bool give_up = false
     );
 
     rawstd::Task<void> _connect() override;
 
     // The CoW of each chunk for create_version() below, which holds every
-    // member's write barrier: fills `members` with the copies there are and
-    // `made` with those this call made, on failure too.
+    // member's write barrier: fills `members` with the copies there are.
     rawstd::Task<void> _copy_version(
         const RawstdUUID& version_id, const WireLayout& layout,
-        std::vector<mds::WireVersionMember>& members, std::vector<Target>& made
+        std::vector<mds::WireVersionMember>& members
     );
 
     // Shared by remove_version() below.
@@ -257,9 +258,10 @@ public:
     // the attempt failed). All chunks are frozen before the first one is
     // CoW'd, so the version is one point in time across the object, not one
     // per chunk. It is registered only after every THAW succeeded: a freeze
-    // lease that ran out (ESTALE) leaves no such point, so the call fails
-    // and the copies it made are removed, as they are when the MDS refuses
-    // the version.
+    // lease that ran out (ESTALE) leaves no such point. A version that does
+    // not get registered, for that or because the MDS refuses it, has its id
+    // given up and its copies removed; the call fails for good, with ECANCELED
+    // where the cause could have passed.
     rawstd::Task<void> create_version(
         const RawstdUUID& idempotency_key, const RawstdUUID& id,
         uint64_t offset, const RawstdUUID& version_id

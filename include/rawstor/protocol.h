@@ -869,7 +869,9 @@ struct RawstorFrameResolveMembership {
  * OBJ_REMOVE_VERSION rides RawstorFrameObjOpPayload (id, idempotency_key,
  * version_id = the version to remove); its response payload is `res`
  * RawstorFrameObjVersionMemberPayload records: what was registered, for the
- * fan-out destroy.
+ * fan-out destroy. With `val` = 1 it gives up a version id that is not
+ * registered, so that no commit of it is accepted any more, and answers with
+ * no records; -EEXIST for a registered one, which stays.
  */
 struct RawstorFrameObjCommitVersionPayload {
     uint8_t id[16];

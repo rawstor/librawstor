@@ -999,10 +999,17 @@ rawstd::Task<void> Client::_dispatch(
             auto access = store.authorize(
                 client->_transport->peer(), head.cmd, uuid_of(payload.id), {}
             );
-            std::vector<VersionMember> members = store.remove_version(
-                uuid_of(payload.idempotency_key), uuid_of(payload.id),
-                uuid_of(payload.version_id)
-            );
+            std::vector<VersionMember> members;
+            if (payload.val) {
+                store.give_up_version(
+                    uuid_of(payload.id), uuid_of(payload.version_id)
+                );
+            } else {
+                members = store.remove_version(
+                    uuid_of(payload.idempotency_key), uuid_of(payload.id),
+                    uuid_of(payload.version_id)
+                );
+            }
             data.resize(
                 members.size() * sizeof(RawstorFrameObjVersionMemberPayload)
             );

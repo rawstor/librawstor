@@ -491,6 +491,14 @@ public:
      * for another one. The version stores
      * the descriptor at commit time. Returns the bumped revision.
      */
+    /*
+     * No commit of `version_id` is accepted from here on (ECANCELED), so that
+     * whatever copies a failed creation of it left may be destroyed: none of
+     * them is, or can become, a registered version. EEXIST for a registered
+     * one, ENOENT for an unknown object, EINVAL for a nil `version_id`.
+     */
+    void give_up_version(const RawstdUUID& id, const RawstdUUID& version_id);
+
     uint64_t commit_version(
         const RawstdUUID& idempotency_key, const RawstdUUID& id,
         const RawstdUUID& version_id, const std::vector<VersionMember>& members

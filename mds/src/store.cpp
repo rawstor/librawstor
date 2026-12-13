@@ -172,6 +172,12 @@ constexpr const char* SCHEMA =
     "  released INTEGER NOT NULL DEFAULT 0,"
     "  PRIMARY KEY (plan_id, ost_id)"
     ") WITHOUT ROWID;"
+    /* Version ids no commit is accepted for any more. */
+    "CREATE TABLE IF NOT EXISTS given_up_versions ("
+    " object_id BLOB NOT NULL REFERENCES objects(id) ON DELETE CASCADE,"
+    " version_id BLOB NOT NULL,"
+    " PRIMARY KEY (object_id, version_id)"
+    ") WITHOUT ROWID;"
     "CREATE TABLE IF NOT EXISTS removed_owners ("
     " idempotency_key BLOB PRIMARY KEY REFERENCES "
     "applied_mutations(idempotency_key) ON DELETE CASCADE,"
@@ -3240,6 +3246,30 @@ std::vector<RawstdUUID> ObjectStore::list_versions(const RawstdUUID& id) {
     return ret;
 }
 
+void ObjectStore::give_up_version(
+    const RawstdUUID& id, const RawstdUUID& version_id
+) {
+    std::lock_guard<std::recursive_mutex> lock(_mutex);
+    Transaction tx(*_db);
+    if (rawstd_uuid_is_nil(&version_id)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    _descriptor(id);
+    auto registered = _db->prepare("SELECT 1 FROM objects WHERE id = ?;");
+    registered->bind_blob(1, version_id.bytes, sizeof(version_id.bytes));
+    if (registered->step()) {
+        RAWSTD_THROW_SYSTEM_ERROR(EEXIST);
+    }
+    auto insert = _db->prepare(
+        "INSERT OR IGNORE INTO given_up_versions (object_id, version_id)"
+        " VALUES (?, ?);"
+    );
+    insert->bind_blob(1, id.bytes, sizeof(id.bytes))
+        .bind_blob(2, version_id.bytes, sizeof(version_id.bytes))
+        .step();
+    tx.commit();
+}
+
 uint64_t ObjectStore::commit_version(
     const RawstdUUID& idempotency_key, const RawstdUUID& id,
     const RawstdUUID& version_id, const std::vector<VersionMember>& members
@@ -3250,6 +3280,18 @@ uint64_t ObjectStore::commit_version(
             *_db, idempotency_key, MutationType::commit_version, id
         )) {
         return ResultReader(*recorded).get<uint64_t>();
+    }
+
+    {
+        auto given_up = _db->prepare(
+            "SELECT 1 FROM given_up_versions"
+            " WHERE object_id = ? AND version_id = ?;"
+        );
+        given_up->bind_blob(1, id.bytes, sizeof(id.bytes))
+            .bind_blob(2, version_id.bytes, sizeof(version_id.bytes));
+        if (given_up->step()) {
+            RAWSTD_THROW_SYSTEM_ERROR(ECANCELED);
+        }
     }
 
     if (plan_in_flight(*_db, id)) {

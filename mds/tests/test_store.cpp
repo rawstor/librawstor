@@ -1222,6 +1222,38 @@ TEST_F(ObjectStoreTest, commit_version_freezes_size_across_a_later_resize) {
     EXPECT_EQ(version_layout.chunks.size(), 1u);
 }
 
+// A given up version id is never registered; a registered one is not given up.
+TEST_F(ObjectStoreTest, a_given_up_version_is_not_committed) {
+    ObjectStore& store = make_store();
+    RawstdUUID id = make_id();
+    store.create(
+        RawstdUUID{}, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
+    );
+    const std::vector<VersionMember> members{
+        copy_of(store, id, 0, store.open(id, RawstdUUID{}).chunks[0][0].ost_id)
+    };
+
+    const RawstdUUID given_up = make_id();
+    store.give_up_version(id, given_up);
+    store.give_up_version(id, given_up);
+    EXPECT_EQ(
+        errno_of([&] {
+            store.commit_version(RawstdUUID{}, id, given_up, members);
+        }),
+        ECANCELED
+    );
+
+    const RawstdUUID registered = make_id();
+    store.commit_version(RawstdUUID{}, id, registered, members);
+    EXPECT_EQ(errno_of([&] { store.give_up_version(id, registered); }), EEXIST);
+    EXPECT_EQ(
+        errno_of([&] { store.give_up_version(make_id(), given_up); }), ENOENT
+    );
+    // What was given up goes with the object.
+    store.remove_version(RawstdUUID{}, id, registered);
+    store.remove(RawstdUUID{}, id);
+}
+
 TEST_F(ObjectStoreTest, remove_version_returns_members_and_unregisters) {
     ObjectStore& store = make_store();
     RawstdUUID id = make_id();

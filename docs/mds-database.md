@@ -38,6 +38,7 @@ classDiagram
     objects "1" *-- "*" chunks : object_id, cascade
     objects "1" *-- "*" slots : object_id, cascade
     objects "0..1" -- "*" objects : origin_id, restrict
+    objects "1" *-- "*" given_up_versions : object_id, cascade
     chunks "1" ..> "*" slots : offset, revision
     slots "*" ..> "1" osts : ost_id
     class objects {
@@ -191,6 +192,10 @@ classDiagram
       record
     }
 ```
+
+`given_up_versions` holds the version ids of an object that no commit is
+accepted for: `rawstor-mds` records one before the copies of a failed version
+creation are destroyed.
 
 ## Mutation replay
 
