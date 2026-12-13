@@ -632,7 +632,7 @@ public:
 
     /*
      * Records that the copy on `ost` was released; a repeat does nothing.
-     * ENOENT for an unknown plan.
+     * ENOENT for an unknown plan, EINVAL for one still in flight.
      */
     void plan_released(const RawstdUUID& plan_id, const RawstdUUID& ost);
 

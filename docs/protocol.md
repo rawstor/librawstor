@@ -1169,7 +1169,8 @@ state, `PUBLISH`, `CLOSE` and `ABORT` move the plan on, all four with the
 owner's `generation` (`-ESTALE` for an older one). The membership records a
 plan names are read by `RESOLVE_MEMBERSHIP`. `RELEASED` records that a copy
 the plan leaves behind -- a replaced one of a closed plan, an added one of an
-aborted one -- is gone. An unknown plan is `-ENOENT`, which an ended one with
+aborted one -- is gone. One still in flight is `-EINVAL`. An unknown plan is
+`-ENOENT`, which an ended one with
 nothing left to release becomes a day later.
 
 `OBJ_PLAN_RELEASES` names the object, not a plan: it answers with an ObjRelease

@@ -3435,6 +3435,29 @@ TEST_F(PlanTest, a_retry_does_not_answer_with_what_came_after) {
     );
 }
 
+// A release is of a copy an ended plan leaves: one acknowledged earlier, or for
+// the other side of the change, hides nothing.
+TEST_F(PlanTest, only_a_copy_an_ended_plan_leaves_is_released) {
+    ObjectStore& store = make_hosts_store(4);
+    RawstdUUID id = make_object(store, 1);
+    const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
+    const Operation move = store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationType::migrate, 0, a)
+    );
+    const Plan plan =
+        store.plan_create(RawstdUUID{}, id, 0, move.id, make_id());
+    const RawstdUUID b = store.membership(id, 0, plan.settled).slots[0].ost_id;
+    EXPECT_EQ(errno_of([&] { store.plan_released(plan.plan_id, a); }), EINVAL);
+    EXPECT_EQ(errno_of([&] { store.plan_released(plan.plan_id, b); }), EINVAL);
+
+    store.plan_publish(make_id(), plan.plan_id, 1);
+    store.plan_close(make_id(), plan.plan_id, 1);
+    store.plan_released(plan.plan_id, b);
+    const std::vector<RawstdUUID> releases = releases_of(store, plan);
+    ASSERT_EQ(releases.size(), 1u);
+    EXPECT_TRUE(same(releases[0], a));
+}
+
 // An ended plan stays while a copy it left is to be released, or while a
 // repeated request may be answered with it; the next mutation drops it then.
 TEST_F(PlanTest, an_ended_plan_nothing_needs_is_dropped) {

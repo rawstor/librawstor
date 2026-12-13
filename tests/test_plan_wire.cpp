@@ -257,6 +257,13 @@ TEST_F(PlanWireTest, a_migration_runs_to_the_end) {
         RAWSTOR_OBJ_OPERATION_RUNNING
     );
 
+    // Nothing is released while the plan is in flight.
+    EXPECT_EQ(
+        _mds.request(RAWSTOR_CMD_OBJ_PLAN_RELEASED, op(plan.plan_id, _from))
+            .res,
+        -EINVAL
+    );
+
     const Response published =
         plan_step(RAWSTOR_CMD_OBJ_PLAN_PUBLISH, plan.plan_id, plan.generation);
     EXPECT_EQ(

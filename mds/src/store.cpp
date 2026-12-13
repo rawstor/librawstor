@@ -2117,15 +2117,21 @@ void ObjectStore::plan_released(
 ) {
     std::lock_guard<std::recursive_mutex> guard(_mutex);
     Transaction tx(*_db);
-    if (!load_plan(*_db, plan_id)) {
+    const std::optional<Plan> plan = load_plan(*_db, plan_id);
+    if (!plan) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+    }
+    // Which copies a plan leaves is known by its end only.
+    if (in_flight(*plan)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
     auto update = _db->prepare(
         "UPDATE plan_changes SET released = 1"
-        " WHERE plan_id = ? AND ost_id = ?;"
+        " WHERE plan_id = ? AND ost_id = ? AND added = ?;"
     );
     update->bind_blob(1, plan_id.bytes, sizeof(plan_id.bytes))
         .bind_blob(2, ost.bytes, sizeof(ost.bytes))
+        .bind_int64(3, plan->state == PlanState::aborted ? 1 : 0)
         .step();
     tx.commit();
 }
