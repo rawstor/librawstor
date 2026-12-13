@@ -351,6 +351,10 @@ TEST_F(PlanWireTest, refusals_leave_the_connection_usable) {
         _mds.request(RAWSTOR_CMD_OBJ_PLAN_CLAIM, op(unknown)).res, -ENOENT
     );
 
+    EXPECT_EQ(
+        _mds.request(RAWSTOR_CMD_OBJ_PLAN_RELEASED, op(unknown)).res, -ENOENT
+    );
+
     const RawstorFrameObjOperationPayload real = migration();
     ASSERT_GT(start(real).res, 0);
     const auto plan = create_plan(real.operation_id, make_id())

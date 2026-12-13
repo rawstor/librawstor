@@ -2102,6 +2102,9 @@ void ObjectStore::plan_released(
 ) {
     std::lock_guard<std::recursive_mutex> guard(_mutex);
     Transaction tx(*_db);
+    if (!load_plan(*_db, plan_id)) {
+        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+    }
     auto update = _db->prepare(
         "UPDATE plan_changes SET released = 1"
         " WHERE plan_id = ? AND ost_id = ?;"

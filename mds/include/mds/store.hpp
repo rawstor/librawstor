@@ -629,7 +629,10 @@ public:
      */
     std::vector<PendingRelease> pending_releases(const RawstdUUID& object);
 
-    /* Records that the copy on `ost` was released; a repeat does nothing. */
+    /*
+     * Records that the copy on `ost` was released; a repeat does nothing.
+     * ENOENT for an unknown plan.
+     */
     void plan_released(const RawstdUUID& plan_id, const RawstdUUID& ost);
 
     /* The plan by its id, none for an unknown one. */
