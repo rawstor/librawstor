@@ -227,6 +227,7 @@ public:
 
     Backend(Private p, rawio::Queue& queue, const rawstd::URI& location);
     ~Backend();
+    bool receiving_replies() const noexcept override { return _receiving; }
 
     // The destination's Slot owns the copy state.
     rawstd::Task<void> set_state(
