@@ -131,10 +131,10 @@ struct Operation {
     OperationState state = OperationState::running;
 };
 
-enum class ReconfigurationState : unsigned {
-    begun = 1,
-    finalized = 2,
-    settled = 3,
+enum class PlanState : unsigned {
+    created = 1,
+    published = 2,
+    closed = 3,
     aborted = 4,
 };
 
@@ -146,14 +146,14 @@ enum class ReconfigurationState : unsigned {
  * started from, the add, joint and settled ones of the change, and the one an
  * abort decides. `membership()` resolves each of them.
  */
-struct Reconfiguration {
+struct Plan {
     RawstdUUID plan_id{};
     RawstdUUID object{};
     uint64_t offset = 0;
     RawstdUUID operation{};
     RawstdUUID owner{};
     uint64_t generation = 0;
-    ReconfigurationState state = ReconfigurationState::begun;
+    PlanState state = PlanState::created;
     RawstdUUID source{};
     RawstdUUID add{};
     RawstdUUID joint{};
@@ -552,7 +552,7 @@ public:
      * that is unsatisfiable and for a change that needs more than
      * RAWSTOR_OBJECT_MAX_WIDTH members at once.
      */
-    Reconfiguration reconfigure_begin(
+    Plan plan_create(
         const RawstdUUID& idempotency_key, const RawstdUUID& object,
         uint64_t offset, const RawstdUUID& operation_id, const RawstdUUID& owner
     );
@@ -564,7 +564,7 @@ public:
      * plan, ESTALE for one that is over and for a repeat of a claim whose
      * owner has lost the plan since.
      */
-    Reconfiguration reconfigure_claim(
+    Plan plan_claim(
         const RawstdUUID& idempotency_key, const RawstdUUID& plan_id,
         const RawstdUUID& owner
     );
@@ -574,16 +574,16 @@ public:
      * returns the state of its operation, which is how an executor learns of
      * an abort. ESTALE for another generation or a plan that is over.
      */
-    OperationState
-    reconfigure_renew(const RawstdUUID& plan_id, uint64_t generation);
+    OperationState plan_renew(const RawstdUUID& plan_id, uint64_t generation);
 
     /*
      * Publishes the settled record of the plan as the chunk's membership and
      * advances the object's revision: the change is decided, and opens now
-     * get its members. Repeating it, or after the settle, answers the same;
+     * get its members. Repeating it, or after the plan is closed, answers the
+     * same;
      * ESTALE for another generation, EINVAL for a plan that was aborted.
      */
-    Reconfiguration reconfigure_finalize(
+    Plan plan_publish(
         const RawstdUUID& idempotency_key, const RawstdUUID& plan_id,
         uint64_t generation
     );
@@ -592,9 +592,9 @@ public:
      * Records that the settled membership is decided over the new members and
      * retires the records of the plan and the one the chunk started from: a
      * request for one of them is ESTALE from then on. EINVAL for a plan that
-     * is not finalized yet or was aborted.
+     * is not published yet or was aborted.
      */
-    Reconfiguration reconfigure_settle(
+    Plan plan_close(
         const RawstdUUID& idempotency_key, const RawstdUUID& plan_id,
         uint64_t generation
     );
@@ -602,32 +602,30 @@ public:
     /*
      * Drops the plan whose abort the register decided: the record that
      * decision names becomes the chunk's membership, and the others of the
-     * plan are retired. EINVAL for a plan that is finalized, whose commit the
+     * plan are retired. EINVAL for a plan that is published, whose commit the
      * register may have decided.
      */
-    Reconfiguration reconfigure_abort(
+    Plan plan_abort(
         const RawstdUUID& idempotency_key, const RawstdUUID& plan_id,
         uint64_t generation
     );
 
     /*
      * The OSTs whose copy of the chunk an ended plan leaves behind, to be
-     * released: the members that left a settled plan, the ones added by an
+     * released: the members that left a closed plan, the ones added by an
      * aborted one. None for a plan still in flight. ENOENT for an unknown
      * plan.
      */
-    std::vector<RawstdUUID> reconfiguration_releases(const RawstdUUID& plan_id);
+    std::vector<RawstdUUID> plan_releases(const RawstdUUID& plan_id);
 
     /* Records that the copy on `ost` was released; a repeat does nothing. */
-    void
-    reconfiguration_released(const RawstdUUID& plan_id, const RawstdUUID& ost);
+    void plan_released(const RawstdUUID& plan_id, const RawstdUUID& ost);
 
     /* The plan by its id, none for an unknown one. */
-    std::optional<Reconfiguration> reconfiguration(const RawstdUUID& plan_id);
+    std::optional<Plan> find_plan(const RawstdUUID& plan_id);
 
     /* The chunk's plan in flight, none when it has none. */
-    std::optional<Reconfiguration>
-    reconfiguration(const RawstdUUID& object, uint64_t offset);
+    std::optional<Plan> chunk_plan(const RawstdUUID& object, uint64_t offset);
 
     /*
      * Rebuilds the whole layout from a scan of every OST in the topology

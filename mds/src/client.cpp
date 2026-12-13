@@ -172,8 +172,7 @@ encode_operation(const rawstor::mdsserver::Operation& operation) {
     return data;
 }
 
-std::vector<unsigned char>
-encode_plan(const rawstor::mdsserver::Reconfiguration& plan) {
+std::vector<unsigned char> encode_plan(const rawstor::mdsserver::Plan& plan) {
     RawstorFrameObjPlanPayload out{};
     memcpy(out.plan_id, plan.plan_id.bytes, sizeof(out.plan_id));
     memcpy(out.id, plan.object.bytes, sizeof(out.id));
@@ -215,31 +214,31 @@ std::vector<unsigned char> serve_change(
         return encode_operation(store.operation_abort(key, id, argument));
     case RAWSTOR_CMD_OBJ_OPERATION_FINISH:
         return encode_operation(store.operation_finish(key, id, argument));
-    case RAWSTOR_CMD_OBJ_RECONFIGURE_CLAIM:
-        return encode_plan(store.reconfigure_claim(key, id, argument));
-    case RAWSTOR_CMD_OBJ_RECONFIGURE_RENEW: {
+    case RAWSTOR_CMD_OBJ_PLAN_CLAIM:
+        return encode_plan(store.plan_claim(key, id, argument));
+    case RAWSTOR_CMD_OBJ_PLAN_RENEW: {
         RawstorFrameObjRenewedPayload out{};
         out.operation_state =
-            static_cast<uint8_t>(store.reconfigure_renew(id, payload.val));
+            static_cast<uint8_t>(store.plan_renew(id, payload.val));
         std::vector<unsigned char> data;
         append(data, &out, sizeof(out));
         return data;
     }
-    case RAWSTOR_CMD_OBJ_RECONFIGURE_FINALIZE:
-        return encode_plan(store.reconfigure_finalize(key, id, payload.val));
-    case RAWSTOR_CMD_OBJ_RECONFIGURE_SETTLE:
-        return encode_plan(store.reconfigure_settle(key, id, payload.val));
-    case RAWSTOR_CMD_OBJ_RECONFIGURE_ABORT:
-        return encode_plan(store.reconfigure_abort(key, id, payload.val));
-    case RAWSTOR_CMD_OBJ_RECONFIGURE_RELEASES: {
+    case RAWSTOR_CMD_OBJ_PLAN_PUBLISH:
+        return encode_plan(store.plan_publish(key, id, payload.val));
+    case RAWSTOR_CMD_OBJ_PLAN_CLOSE:
+        return encode_plan(store.plan_close(key, id, payload.val));
+    case RAWSTOR_CMD_OBJ_PLAN_ABORT:
+        return encode_plan(store.plan_abort(key, id, payload.val));
+    case RAWSTOR_CMD_OBJ_PLAN_RELEASES: {
         std::vector<unsigned char> data;
-        for (const RawstdUUID& ost : store.reconfiguration_releases(id)) {
+        for (const RawstdUUID& ost : store.plan_releases(id)) {
             append(data, ost.bytes, sizeof(ost.bytes));
         }
         return data;
     }
-    case RAWSTOR_CMD_OBJ_RECONFIGURE_RELEASED:
-        store.reconfiguration_released(id, argument);
+    case RAWSTOR_CMD_OBJ_PLAN_RELEASED:
+        store.plan_released(id, argument);
         return {};
     default:
         RAWSTD_THROW_SYSTEM_ERROR(ENOSYS);
@@ -1057,8 +1056,8 @@ rawstd::Task<void> Client::_dispatch(
         }
         break;
     }
-    case RAWSTOR_CMD_OBJ_RECONFIGURE_BEGIN: {
-        RawstorFrameObjBeginPayload payload;
+    case RAWSTOR_CMD_OBJ_PLAN_CREATE: {
+        RawstorFrameObjPlanCreatePayload payload;
         co_await recv_all(stream, &payload, sizeof(payload));
         int32_t res = 0;
         std::vector<unsigned char> data;
@@ -1066,7 +1065,7 @@ rawstd::Task<void> Client::_dispatch(
             auto access = store.authorize(
                 client->_transport->peer(), head.cmd, uuid_of(payload.id), {}
             );
-            data = encode_plan(store.reconfigure_begin(
+            data = encode_plan(store.plan_create(
                 uuid_of(payload.idempotency_key), uuid_of(payload.id),
                 payload.offset, uuid_of(payload.operation_id),
                 uuid_of(payload.owner)
@@ -1086,13 +1085,13 @@ rawstd::Task<void> Client::_dispatch(
     }
     case RAWSTOR_CMD_OBJ_OPERATION_ABORT:
     case RAWSTOR_CMD_OBJ_OPERATION_FINISH:
-    case RAWSTOR_CMD_OBJ_RECONFIGURE_CLAIM:
-    case RAWSTOR_CMD_OBJ_RECONFIGURE_RENEW:
-    case RAWSTOR_CMD_OBJ_RECONFIGURE_FINALIZE:
-    case RAWSTOR_CMD_OBJ_RECONFIGURE_SETTLE:
-    case RAWSTOR_CMD_OBJ_RECONFIGURE_ABORT:
-    case RAWSTOR_CMD_OBJ_RECONFIGURE_RELEASES:
-    case RAWSTOR_CMD_OBJ_RECONFIGURE_RELEASED: {
+    case RAWSTOR_CMD_OBJ_PLAN_CLAIM:
+    case RAWSTOR_CMD_OBJ_PLAN_RENEW:
+    case RAWSTOR_CMD_OBJ_PLAN_PUBLISH:
+    case RAWSTOR_CMD_OBJ_PLAN_CLOSE:
+    case RAWSTOR_CMD_OBJ_PLAN_ABORT:
+    case RAWSTOR_CMD_OBJ_PLAN_RELEASES:
+    case RAWSTOR_CMD_OBJ_PLAN_RELEASED: {
         RawstorFrameObjOpPayload payload;
         co_await recv_all(stream, &payload, sizeof(payload));
         int32_t res = 0;
@@ -1102,8 +1101,7 @@ rawstd::Task<void> Client::_dispatch(
             // an unknown plan has none.
             RawstdUUID object = uuid_of(payload.id);
             if (names_plan(head.cmd)) {
-                const std::optional<Reconfiguration> plan =
-                    store.reconfiguration(object);
+                const std::optional<Plan> plan = store.find_plan(object);
                 object = plan ? plan->object : RawstdUUID{};
             }
             auto access = store.authorize(

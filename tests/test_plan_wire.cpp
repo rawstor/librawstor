@@ -120,7 +120,7 @@ op(const uint8_t (&id)[16], const RawstdUUID& argument = {}, uint64_t val = 0) {
 
 // A one-chunk object with one copy, on the OST `from`, and a second OST `to`
 // its copy can move to.
-class ReconfigurationWireTest : public ::testing::Test {
+class PlanWireTest : public ::testing::Test {
 protected:
     rawstor::tests::ObjectEnv _env;
     Connection _mds;
@@ -144,7 +144,7 @@ protected:
         return ost;
     }
 
-    ReconfigurationWireTest() :
+    PlanWireTest() :
         _env(8990, 8991, {second_ost()}),
         _mds(8990),
         _to(second_ost().id) {
@@ -195,15 +195,16 @@ protected:
         return _mds.request(RAWSTOR_CMD_OBJ_OPERATION_START, operation);
     }
 
-    Response begin(const uint8_t (&operation_id)[16], const RawstdUUID& owner) {
-        RawstorFrameObjBeginPayload request{};
+    Response
+    create_plan(const uint8_t (&operation_id)[16], const RawstdUUID& owner) {
+        RawstorFrameObjPlanCreatePayload request{};
         memcpy(request.id, _id, sizeof(request.id));
         copy(make_id(), request.idempotency_key);
         memcpy(
             request.operation_id, operation_id, sizeof(request.operation_id)
         );
         copy(owner, request.owner);
-        return _mds.request(RAWSTOR_CMD_OBJ_RECONFIGURE_BEGIN, request);
+        return _mds.request(RAWSTOR_CMD_OBJ_PLAN_CREATE, request);
     }
 
     Response plan_step(
@@ -215,7 +216,7 @@ protected:
 
     std::vector<RawstdUUID> releases(const uint8_t (&plan_id)[16]) {
         const Response response =
-            _mds.request(RAWSTOR_CMD_OBJ_RECONFIGURE_RELEASES, op(plan_id));
+            _mds.request(RAWSTOR_CMD_OBJ_PLAN_RELEASES, op(plan_id));
         EXPECT_GE(response.res, 0);
         std::vector<RawstdUUID> ret(response.data.size() / 16);
         for (size_t i = 0; i < ret.size(); ++i) {
@@ -225,7 +226,7 @@ protected:
     }
 };
 
-TEST_F(ReconfigurationWireTest, a_migration_runs_to_the_end) {
+TEST_F(PlanWireTest, a_migration_runs_to_the_end) {
     const RawstorFrameObjOperationPayload ask = migration();
     const Response started = start(ask);
     ASSERT_GT(started.res, 0);
@@ -238,35 +239,32 @@ TEST_F(ReconfigurationWireTest, a_migration_runs_to_the_end) {
     EXPECT_EQ(operation.state, RAWSTOR_OBJ_OPERATION_RUNNING);
 
     const RawstdUUID owner = make_id();
-    const Response begun = begin(ask.operation_id, owner);
-    ASSERT_GT(begun.res, 0);
-    const auto plan = begun.as<RawstorFrameObjPlanPayload>();
+    const Response created = create_plan(ask.operation_id, owner);
+    ASSERT_GT(created.res, 0);
+    const auto plan = created.as<RawstorFrameObjPlanPayload>();
     EXPECT_EQ(memcmp(plan.id, _id, 16), 0);
     EXPECT_EQ(memcmp(plan.operation_id, ask.operation_id, 16), 0);
     EXPECT_EQ(memcmp(plan.owner, owner.bytes, 16), 0);
     EXPECT_EQ(plan.offset, 0u);
-    EXPECT_EQ(plan.state, RAWSTOR_OBJ_PLAN_BEGUN);
+    EXPECT_EQ(plan.state, RAWSTOR_OBJ_PLAN_CREATED);
 
-    const Response renewed = plan_step(
-        RAWSTOR_CMD_OBJ_RECONFIGURE_RENEW, plan.plan_id, plan.generation
-    );
+    const Response renewed =
+        plan_step(RAWSTOR_CMD_OBJ_PLAN_RENEW, plan.plan_id, plan.generation);
     EXPECT_EQ(
         renewed.as<RawstorFrameObjRenewedPayload>().operation_state,
         RAWSTOR_OBJ_OPERATION_RUNNING
     );
 
-    const Response finalized = plan_step(
-        RAWSTOR_CMD_OBJ_RECONFIGURE_FINALIZE, plan.plan_id, plan.generation
-    );
+    const Response published =
+        plan_step(RAWSTOR_CMD_OBJ_PLAN_PUBLISH, plan.plan_id, plan.generation);
     EXPECT_EQ(
-        finalized.as<RawstorFrameObjPlanPayload>().state,
-        RAWSTOR_OBJ_PLAN_FINALIZED
+        published.as<RawstorFrameObjPlanPayload>().state,
+        RAWSTOR_OBJ_PLAN_PUBLISHED
     );
-    const Response settled = plan_step(
-        RAWSTOR_CMD_OBJ_RECONFIGURE_SETTLE, plan.plan_id, plan.generation
-    );
+    const Response closed =
+        plan_step(RAWSTOR_CMD_OBJ_PLAN_CLOSE, plan.plan_id, plan.generation);
     EXPECT_EQ(
-        settled.as<RawstorFrameObjPlanPayload>().state, RAWSTOR_OBJ_PLAN_SETTLED
+        closed.as<RawstorFrameObjPlanPayload>().state, RAWSTOR_OBJ_PLAN_CLOSED
     );
 
     // The record the plan published is read by its revision.
@@ -281,9 +279,7 @@ TEST_F(ReconfigurationWireTest, a_migration_runs_to_the_end) {
     ASSERT_EQ(leftover.size(), 1u);
     EXPECT_EQ(rawstd_uuid_cmp(&leftover[0], &_from), 0);
     EXPECT_EQ(
-        _mds.request(
-                RAWSTOR_CMD_OBJ_RECONFIGURE_RELEASED, op(plan.plan_id, _from)
-        )
+        _mds.request(RAWSTOR_CMD_OBJ_PLAN_RELEASED, op(plan.plan_id, _from))
             .res,
         0
     );
@@ -299,24 +295,21 @@ TEST_F(ReconfigurationWireTest, a_migration_runs_to_the_end) {
     );
 }
 
-TEST_F(ReconfigurationWireTest, an_aborted_plan_gives_up_the_new_copy) {
+TEST_F(PlanWireTest, an_aborted_plan_gives_up_the_new_copy) {
     const RawstorFrameObjOperationPayload ask = migration();
     ASSERT_GT(start(ask).res, 0);
     const RawstdUUID owner = make_id();
     const auto plan =
-        begin(ask.operation_id, owner).as<RawstorFrameObjPlanPayload>();
+        create_plan(ask.operation_id, owner).as<RawstorFrameObjPlanPayload>();
 
     // The lease is the first owner's: another one is told to wait.
     EXPECT_EQ(
-        _mds.request(
-                RAWSTOR_CMD_OBJ_RECONFIGURE_CLAIM, op(plan.plan_id, make_id())
-        )
+        _mds.request(RAWSTOR_CMD_OBJ_PLAN_CLAIM, op(plan.plan_id, make_id()))
             .res,
         -EBUSY
     );
-    const Response claimed = _mds.request(
-        RAWSTOR_CMD_OBJ_RECONFIGURE_CLAIM, op(plan.plan_id, owner)
-    );
+    const Response claimed =
+        _mds.request(RAWSTOR_CMD_OBJ_PLAN_CLAIM, op(plan.plan_id, owner));
     EXPECT_EQ(
         claimed.as<RawstorFrameObjPlanPayload>().generation, plan.generation
     );
@@ -329,9 +322,8 @@ TEST_F(ReconfigurationWireTest, an_aborted_plan_gives_up_the_new_copy) {
         aborting.as<RawstorFrameObjOperationPayload>().state,
         RAWSTOR_OBJ_OPERATION_ABORTING
     );
-    const Response aborted = plan_step(
-        RAWSTOR_CMD_OBJ_RECONFIGURE_ABORT, plan.plan_id, plan.generation
-    );
+    const Response aborted =
+        plan_step(RAWSTOR_CMD_OBJ_PLAN_ABORT, plan.plan_id, plan.generation);
     EXPECT_EQ(
         aborted.as<RawstorFrameObjPlanPayload>().state, RAWSTOR_OBJ_PLAN_ABORTED
     );
@@ -341,7 +333,7 @@ TEST_F(ReconfigurationWireTest, an_aborted_plan_gives_up_the_new_copy) {
 }
 
 // A refusal is a response: the connection goes on.
-TEST_F(ReconfigurationWireTest, refusals_leave_the_connection_usable) {
+TEST_F(PlanWireTest, refusals_leave_the_connection_usable) {
     RawstorFrameObjOperationPayload ask = migration();
     ask.type = 0;
     EXPECT_EQ(start(ask).res, -EINVAL);
@@ -349,26 +341,22 @@ TEST_F(ReconfigurationWireTest, refusals_leave_the_connection_usable) {
     uint8_t unknown[16];
     copy(make_id(), unknown);
     EXPECT_EQ(
-        _mds.request(RAWSTOR_CMD_OBJ_RECONFIGURE_RELEASES, op(unknown)).res,
-        -ENOENT
+        _mds.request(RAWSTOR_CMD_OBJ_PLAN_RELEASES, op(unknown)).res, -ENOENT
     );
 
     const RawstorFrameObjOperationPayload real = migration();
     ASSERT_GT(start(real).res, 0);
-    const auto plan =
-        begin(real.operation_id, make_id()).as<RawstorFrameObjPlanPayload>();
+    const auto plan = create_plan(real.operation_id, make_id())
+                          .as<RawstorFrameObjPlanPayload>();
     EXPECT_EQ(
         plan_step(
-            RAWSTOR_CMD_OBJ_RECONFIGURE_FINALIZE, plan.plan_id,
-            plan.generation + 1
+            RAWSTOR_CMD_OBJ_PLAN_PUBLISH, plan.plan_id, plan.generation + 1
         )
             .res,
         -ESTALE
     );
     EXPECT_GT(
-        plan_step(
-            RAWSTOR_CMD_OBJ_RECONFIGURE_FINALIZE, plan.plan_id, plan.generation
-        )
+        plan_step(RAWSTOR_CMD_OBJ_PLAN_PUBLISH, plan.plan_id, plan.generation)
             .res,
         0
     );

@@ -23,8 +23,8 @@ document's own numbering (see [Implementation stages](#implementation-stages));
 | A running writer takes the members of a changed membership over (a new member list under live I/O) | 1 | ❌ | [Following a change](#how-a-writer-follows-a-change): the members of a chunk are fixed positions of its mirror state, shared by every Chunk of the process, so a changed list needs a new mirror state and a switch of all of them |
 | A running writer reaches the MDS after the MDS moved | 1 | ❌ | [Following a change](#how-a-writer-follows-a-change): a writer keeps the address it was opened with and has no other |
 | Placement of added slots in failure domains the kept members are not in | 2 | ✅ | `place_chunk()` with the members it keeps (`mds/src/placement.cpp`); `PlacementTest`; [MDS side](#mds-side) |
-| MDS operation and plan records, ownership leases | 2 | ✅ | `ObjectStore::operation_*`, `reconfigure_*` (`mds/src/store.cpp`); `ReconfigurationTest`; [MDS side](#mds-side) |
-| `OBJ_OPERATION_*`, `OBJ_RECONFIGURE_*` on the wire | 2 | ✅ | `mds/src/client.cpp`; `ReconfigurationWireTest`; [protocol](protocol.md#operations-and-plans). No client calls them yet |
+| MDS operation and plan records, ownership leases | 2 | ✅ | `ObjectStore::operation_*`, `plan_*` (`mds/src/store.cpp`); `PlanTest`; [MDS side](#mds-side) |
+| `OBJ_OPERATION_*`, `OBJ_PLAN_*` on the wire | 2 | ✅ | `mds/src/client.cpp`; `PlanWireTest`; [protocol](protocol.md#operations-and-plans). No client calls them yet |
 | Executor and CLI: `rawstor object migrate`, `rawstor object mirrors` | 3 | ❌ | [Executor](#executor) |
 | `rawstor location drain`, drain status in `rawstor location info`; replacing a dead location's slots | 4 | ❌ | [Draining a location](#draining-a-location) |
 | Versions copied to a new member | 5 | ❌ | [Versions](#versions) |
@@ -148,7 +148,7 @@ Each of `source` and `target` is `{set, data, witnesses, member}`:
 
 - `set` names the voter set: the revision that first made it count. The
   record a managed chunk is created with names its own revision; a target set
-  is named by the joint revision the MDS draws for it at begin. A set keeps its
+  is named by the joint revision the MDS draws for it when it creates the plan. A set keeps its
   name in every later value that carries it, reconstruct's included, so slots
   that last accepted values from before a reconstruct still count towards one
   set.
@@ -278,7 +278,7 @@ sequenceDiagram
     participant M as rawstor-mds
     participant S as chunk voters
     participant L as added members
-    X->>M: OBJ_RECONFIGURE_BEGIN: persist layouts and immutable memberships
+    X->>M: OBJ_PLAN_CREATE: persist layouts and immutable memberships
     X->>L: ALLOCATE (blank)
     opt the chunk has versions
         X->>L: copy versions, oldest first, each snapshotted
@@ -289,13 +289,13 @@ sequenceDiagram
     X->>L: accept commit on every added member first
     X->>S: accept same commit on S, require majorities of S and S'
     Note over S: members of S \ S' that accept it are fenced
-    X->>M: OBJ_RECONFIGURE_FINALIZE: layout = S', leaving members out of version records
+    X->>M: OBJ_PLAN_PUBLISH: layout = S', leaving members out of version records
     X->>S: decide settled membership on S'   [majority of S']
-    X->>M: record settle, retire this chunk's old and transition layouts
+    X->>M: close the plan, retire this chunk's old and transition layouts
     X->>S: RELEASE the members that left
 ```
 
-1. **Begin.** The MDS places the added slots and persists the plan with the
+1. **Create.** The MDS places the added slots and persists the plan with the
    new layouts and all membership records needed by add, joint commit, settle
    and abort before replying. Ordinary opens still get the published
    layout (see [Resolving slots](#resolving-slots-during-a-change)).
@@ -331,19 +331,20 @@ sequenceDiagram
    conditional decision of `S` that drops the added members or, if the commit is
    found in its majority, completes it instead
    ([Completing a commit](#completing-a-commit)).
-6. **Finalize.** In one MDS transaction the chunk's layout becomes `S'` and the
+6. **Publish.** In one MDS transaction the chunk's layout becomes `S'` and the
    leaving members are removed from the records of the chunk's versions (which
    by then name the added members instead, [Versions](#versions)).
-7. **Settle.** A decision of `S'` alone selects the settled membership revision,
+7. **Close.** A decision of `S'` alone selects the settled membership revision,
    whose record has no `prev_voters` or leaving members. Once the executor
-   reports that decision, the MDS records settle and retires the chunk's old and transition layouts in
-   one transaction. If the executor dies before reporting settle, its
-   successor can read the settled value and repeat the report. The plan keeps
+   reports that decision, the MDS closes the plan and retires the chunk's old
+   and transition layouts in one transaction. If the executor dies before
+   reporting it, its successor can read the settled value and repeat the
+   report. The plan keeps
    the information needed to release the leaving volumes.
 8. **Release.** The volumes of the members that left, versions included, are
    destroyed, later and without hurry.
 
-The published layout switches once, at finalize. Until then it lists `S`, afterwards
+The published layout switches once, at publish. Until then it lists `S`, afterwards
 `S'`; since the commit was accepted by majorities of both, an open that reads
 the members the layout lists reaches a member holding the newest value either way.
 `RESOLVE_MEMBERSHIP` returns [one list of slot addresses](#resolving-slots-during-a-change)
@@ -483,8 +484,8 @@ a matching cached membership without contacting MDS.
 |---|---|
 | Executor dies before the commit | Its resync lease runs out; another writer excludes the added members, which stay non-voters. Its plan lease runs out; the same command resumes the plan (the resync starts over, F8) or `--abort` drops it ([Stuck and repeated runs](#stuck-and-repeated-runs)) |
 | Executor dies while sending the commit | Only added members hold it: void, `S` goes on. A member of `S` holds it: every added member does too, and the next reader that meets it completes it ([Completing a commit](#completing-a-commit)) |
-| Executor dies after the commit, before finalize or settle | The register has `S'`; writers already run on it. Resuming finds the commit in the value, finalizes and settles |
-| MDS unreachable | Begin and finalize wait. Writers are affected only if they need to resolve an unknown membership revision |
+| Executor dies after the commit, before publish or close | The register has `S'`; writers already run on it. Resuming finds the commit in the value, publishes and closes the plan |
+| MDS unreachable | Plan creation and publish wait. Writers are affected only if they need to resolve an unknown membership revision |
 | An added member fails while filling | Excluded like any member, still a non-voter: `S` keeps serving. The resync restarts when it returns, or the plan is aborted |
 | A member of `S` fails | Ordinary decisions of `S`. The commit needs a majority of `S` without it; with `S = {A}`, losing `A` loses the data, a change or not |
 | The resync source fails | The owner aborts; another in-sync member is the source, or the plan waits |
@@ -611,11 +612,11 @@ those locations.
   natively as `s<version_id>`, then written with the next version, and so on.
   Versions are immutable, so no barrier is needed. Each copied version is added
   to `versions[version_id].members` as it is done (a reader may use it from
-  then on). The finalize removes the leaving members from those records in the
+  then on). Publishing removes the leaving members from those records in the
   same transaction that moves the layout, so no record names a member that is
   about to be released; the release comes after it, and a crash in between
   leaves volumes no record refers to, garbage to collect. Drain status counts
-  version records, so it reaches 0 only after the finalize.
+  version records, so it reaches 0 only after the publish.
 
 The copy writes whole versions, not differences, and the live resync after it
 rewrites every block again. On `zfs://` that breaks block sharing between the
@@ -635,7 +636,7 @@ these primitives into the following operation protocol and production plans:
   (client-generated), what it asks for (`migrate --from L [--to D]`,
   `mirrors N`, or the drain of `L`), its state (`running`, `aborting`, `done`)
   and the chunks it failed on with their last error;
-- a `reconfigurations` table, one row per chunk in flight: the operation, the
+- a `plans` table, one row per chunk in flight: the operation, the
   chunk index, source, transition and final layout revisions, the phase, and its
   ownership: `owner` (a random id an executor draws once per run), `lease_until`
   and `generation`; written in the same transaction as the mutation, like
@@ -645,16 +646,16 @@ these primitives into the following operation protocol and production plans:
   (state `aborting`), `OBJ_OPERATION_FINISH` (state `done`: with no plan
   in flight). A request about an operation names its id and is refused `-ESTALE` once
   the object has another one;
-- `OBJ_RECONFIGURE_BEGIN` (names the operation; places, records, and gives the
+- `OBJ_PLAN_CREATE` (names the operation; places, records, and gives the
   plan to the caller),
-  `OBJ_RECONFIGURE_CLAIM` (takes over a plan whose lease ran out, `generation++`),
-  `OBJ_RECONFIGURE_RENEW` (extends the lease; answers the operation's state, so
-  an executor learns of an abort), `OBJ_RECONFIGURE_FINALIZE` (publish the
+  `OBJ_PLAN_CLAIM` (takes over a plan whose lease ran out, `generation++`),
+  `OBJ_PLAN_RENEW` (extends the lease; answers the operation's state, so
+  an executor learns of an abort), `OBJ_PLAN_PUBLISH` (publish the
   recorded final layout, update the chunk's snapshot member records and advance
   the object descriptor version),
-  `OBJ_RECONFIGURE_SETTLE` (the members of the change are the chunk's only
-  ones), `OBJ_RECONFIGURE_ABORT` (drops a plan whose abort was decided in the
-  register), `OBJ_RECONFIGURE_RELEASES` and `_RELEASED` (the copies the plan
+  `OBJ_PLAN_CLOSE` (the members of the change are the chunk's only
+  ones), `OBJ_PLAN_ABORT` (drops a plan whose abort was decided in the
+  register), `OBJ_PLAN_RELEASES` and `_RELEASED` (the copies the plan
   leaves to be released, and each one gone). Every request that moves a plan on
   carries its `generation`; an older one
   is refused `-ESTALE`. All are idempotent
@@ -663,7 +664,7 @@ these primitives into the following operation protocol and production plans:
   meet a half-changed chunk on the MDS side. A resize is refused for as long as
   the object has an operation that is not `done`;
 - immutable membership records keyed by object, chunk and revision,
-  containing ordered layouts and voter sets. Begin persists source,
+  containing ordered layouts and voter sets. Plan creation persists source,
   add, joint, settled and abort bindings before any corresponding register
   accept. These records and the membership-aware `RESOLVE_OBJECT` are stage-1
   prerequisites; stage 2 adds production placement and operation ownership;
@@ -693,18 +694,18 @@ For 2 → 3 mirrors, an example is:
 
 | After | Ordinary open | Accepted revision | Ordered targets | Current / previous voters |
 |---|---|---|---|---|
-| Begin and allocation | 40 | 40 | A, B, W | A, B, W / none |
+| Create and allocation | 40 | 40 | A, B, W | A, B, W / none |
 | Add and fill | 40 | 41 | A, B, C, W | A, B, W / none; C is syncing |
 | Commit | 40 | 42 | A, B, C, W | A, B, C / A, B, W |
-| Finalize | 43 | 42 | A, B, C, W | A, B, C / A, B, W |
-| Settle | 43 | 43 | A, B, C | A, B, C / none |
+| Publish | 43 | 42 | A, B, C, W | A, B, C / A, B, W |
+| Close | 43 | 43 | A, B, C | A, B, C / none |
 
 Add and joint revisions differ although their targets are identical. Epoch
-advances independently. Finalize publishes the settled record for bootstrap,
+advances independently. Publish makes the settled record the one of bootstrap,
 but clients still read the register and complete any joint value encountered.
 Publication alone never permits skipping a register round.
 
-Settle/abort reporting retires unused records atomically with plan progress.
+Close/abort reporting retires unused records atomically with plan progress.
 Requests for a retired revision return `-ESTALE`; clients bootstrap from the
 published record and reread the register. Cleanup is per chunk; plans retain
 release targets and snapshots retain their own slots. A reconstructed MDS
@@ -781,7 +782,7 @@ majority of the target and survives. A witness that lived in the lost
 database is reattached empty through the register.
 
 **Aliasing.** Reconstruct needs no number of the old database: revisions and
-plan ids are UUIDs, so the new MDS cannot draw one the old one did. A plan begun
+plan ids are UUIDs, so the new MDS cannot draw one the old one did. A plan created
 there that never reached a slot leaves nothing to scan. An old executor of such
 a plan is refused ([Idempotency](#idempotency)): its decisions name a source
 set that no value of the new database carries once reconstruct has decided, its
@@ -843,7 +844,7 @@ Two different things repeat, and each has its own guard:
   in the register value and the members' records. An idempotency key expires after a
   day; a drain may last longer, and its steps never rely on one across runs.
 
-`plan_id` is a UUID the MDS draws at `OBJ_RECONFIGURE_BEGIN`; `plan_gen` is the
+`plan_id` is a UUID the MDS draws at `OBJ_PLAN_CREATE`; `plan_gen` is the
 plan's `generation`, raised by every claim. A plan is identified by its
 `plan_id`, and begins from the settled voter set `S` the chunk has. Plans are
 told apart by equality, never by order: a decision carries its `plan_id`,
@@ -867,16 +868,16 @@ reconstructed one are the same to this rule
 | Step | Lost reply, same call | Repeated by a later run or an old owner |
 |---|---|---|
 | `OBJ_OPERATION_START` | replay | The operation id is generated once per command; a later run with a new id gets the running operation if it asks for the same, `-EBUSY` otherwise |
-| `OBJ_RECONFIGURE_BEGIN` | replay; the reply carries the plan, its placement, `plan_id` and generation, which the caller needs to go on. `-ESTALE` once the plan has another generation | The chunk has a plan: the caller gets it to claim, never a second placement |
-| `OBJ_RECONFIGURE_CLAIM` | replay | The current owner claiming again gets its own generation back; another owner while the lease holds gets `-EBUSY` |
-| `OBJ_RECONFIGURE_RENEW` | sets the lease again | `-ESTALE` for an older generation |
+| `OBJ_PLAN_CREATE` | replay; the reply carries the plan, its placement, `plan_id` and generation, which the caller needs to go on. `-ESTALE` once the plan has another generation | The chunk has a plan: the caller gets it to claim, never a second placement |
+| `OBJ_PLAN_CLAIM` | replay | The current owner claiming again gets its own generation back; another owner while the lease holds gets `-EBUSY` |
+| `OBJ_PLAN_RENEW` | sets the lease again | `-ESTALE` for an older generation |
 | `ALLOCATE` of an added member | `EEXIST`, and the new record names this plan: done (as for *resize*) | `EEXIST` with a record of **another plan** (the physical name `<id>/<offset>` is the same on a location a plan used before): the caller stops on that chunk without touching the copy, and the MDS decides what it is. A plan it finished or aborted left it: it is released with that plan's id (below) and allocated again, so a leftover is never adopted as a blank copy. A plan it is running, or one it does not know, is not released by this one: this plan is over, or the copy is kept and reported as described below under *A copy of an unknown plan* (`file://`: by the operator) |
 | Version copy | a version whose snapshot `s<version_id>` exists is done; the content written before it is redone | same; versions are immutable, so a snapshot of a version id has its content whoever took it |
 | Add, commit, settle, abort decisions | the register request is idempotent | the table above |
 | Fill | restarts from scratch (F8) | same, under the new resync owner |
-| `OBJ_RECONFIGURE_FINALIZE` | replay | A finalized plan answers success; an aborted one `-EINVAL` |
-| `OBJ_RECONFIGURE_ABORT` | replay | A finalized plan answers `-EINVAL`: the register decided the commit, and the caller has missed it |
-| Version records (finalize) | in the finalize's transaction | adding and removing a member of a version record are set operations |
+| `OBJ_PLAN_PUBLISH` | replay | A published plan answers success; an aborted one `-EINVAL` |
+| `OBJ_PLAN_ABORT` | replay | A published plan answers `-EINVAL`: the register decided the commit, and the caller has missed it |
+| Version records (publish) | in the publish's transaction | adding and removing a member of a version record are set operations |
 | `RELEASE` of a leaving member or a leftover | `ENOENT`: done | see below |
 
 **A release must not destroy a copy of a newer plan.** Two cases lead there. A
@@ -951,8 +952,8 @@ The register keeps the change safe whoever runs it; the MDS records keep it
 orderly: one operation per object, one owner per chunk plan at a time.
 
 **Ownership.** An executor draws a random id per run. It takes a chunk's plan by
-`OBJ_RECONFIGURE_BEGIN` or, when the plan's lease ran out, by
-`OBJ_RECONFIGURE_CLAIM`, which raises the plan's `generation`; it renews the
+`OBJ_PLAN_CREATE` or, when the plan's lease ran out, by
+`OBJ_PLAN_CLAIM`, which raises the plan's `generation`; it renews the
 lease (60 s, renewed every 20 s) while it works on the chunk. The plan's owner is
 also the resync owner in the register; a new owner takes the resync over only
 after the register's own lease of the previous one ran out
@@ -972,11 +973,11 @@ intact, an unattended plan stays pending until an executor resumes or aborts it.
 | The same command after the first finished | Nothing to do: no chunk has a slot on `--from`, or every chunk has width `N`. Exit 0 |
 | Another operation on the object (`--to C` while `--to B` runs, `mirrors 3` while `mirrors 2` runs) | `-EBUSY`, naming the running operation. It is aborted first, or waited for |
 | A run that ends with chunks it could not change | A `mirrors` operation is aborted and finished, leaving `width` as it was; `migrate` and `drain` are finished. Either way the object takes a resize again |
-| `--abort` | State `aborting`; executors learn it at their next renewal. A chunk not yet committed is aborted (the conditional decision, then `OBJ_RECONFIGURE_ABORT`, then the added members' volumes are released); a committed one is finished, as it cannot be undone. The object is left with some chunks moved; moving them back is another `migrate` |
+| `--abort` | State `aborting`; executors learn it at their next renewal. A chunk not yet committed is aborted (the conditional decision, then `OBJ_PLAN_ABORT`, then the added members' volumes are released); a committed one is finished, as it cannot be undone. The object is left with some chunks moved; moving them back is another `migrate` |
 | A drain of `L` reaching an object whose operation removes `L` (`migrate --from L`) | Counts it as covered and goes on: the operation empties `L` |
 | A drain of `L` reaching an object with another operation | Skips it, reports it, and comes back to it on its next pass |
 | Two drains of one location | The same command twice: they join |
-| Version, removal of the object | `-EBUSY` while one of its chunk plans is in flight (begun, not settled); allowed between chunks. A scheduled snapshot retries |
+| Version, removal of the object | `-EBUSY` while one of its chunk plans is in flight (created, not closed); allowed between chunks. A scheduled snapshot retries |
 | Resize of the object | `-EBUSY` until the operation is `done` |
 
 ### When a run gets stuck
@@ -986,10 +987,10 @@ intact, an unattended plan stays pending until an executor resumes or aborts it.
 | Executor killed, host lost | Writers go on (the added members stay non-voters, excluded once the resync lease runs out). The object refuses version and removal while its plan is in flight, and resize until the operation is done | `rawstor object chunks` shows the plan and its lapsed owner. Run the command again, or `--abort` |
 | Executor hung (stopped process, blocked I/O) | Its renewals stop: the same as killed for everyone else. When it wakes up it is refused (`-ESTALE`) and exits | As above |
 | The fill never completes (the added member keeps failing; `-ENOBUFS` under random writes, [Executor](#executor)) | The executor counts attempts per chunk; after `--attempts` (3 by default) it aborts that chunk's plan, records the error in the operation and goes on with the next chunk | The command ends with the failed chunks listed and a nonzero exit; the object is not blocked by them |
-| No location satisfies the placement | `OBJ_RECONFIGURE_BEGIN` fails for that chunk; recorded the same way | Add capacity or relax the operation (`--to`, the failure domain), run again |
+| No location satisfies the placement | `OBJ_PLAN_CREATE` fails for that chunk; recorded the same way | Add capacity or relax the operation (`--to`, the failure domain), run again |
 | An added member does not accept the commit | The executor sends nothing to `S`, the commit is void; it retries, then counts it as a failed attempt | As for a failing fill |
-| `S'` loses its majority after the commit | The chunk is not writable, as after any lost majority; the plan stays committed and cannot be aborted | Bring the members back; the run resumes and finalizes |
-| The MDS is unreachable | Begin, claim, renewal and finalize wait with backoff. A lease is counted by the MDS and survives its restart, so an executor that could not renew during an outage may find its plans claimed when the MDS is back | Nothing; the run goes on, or another one has taken over |
+| `S'` loses its majority after the commit | The chunk is not writable, as after any lost majority; the plan stays committed and cannot be aborted | Bring the members back; the run resumes and publishes |
+| The MDS is unreachable | Plan creation, claim, renewal and publish wait with backoff. A lease is counted by the MDS and survives its restart, so an executor that could not renew during an outage may find its plans claimed when the MDS is back | Nothing; the run goes on, or another one has taken over |
 | A leaving location cannot be released (dead, unreachable) | The plan stays in `releasing` and is retried by later runs; the layout and the version records no longer name it, so drain status is 0 and the entry can leave the topology | Nothing, or remove the entry: its volume is garbage on a location that is gone |
 | An `ALLOCATE` meets a copy of another plan | The executor stops on that chunk without touching the copy and records the error in the operation. On an OST the MDS binds the copy back or releases it after its member digest reports it ([A copy of an unknown plan](#idempotency)), and a later run goes on | On a `file://` location, or a copy the MDS keeps and reports: check the copy, bind it back or remove it with an unbounded `RELEASE`, run again |
 | Settle fails (`S'` briefly short of a majority) | Retried. Until it succeeds every decision needs both majorities ([Completing a commit](#completing-a-commit)) | Nothing |
@@ -1007,7 +1008,7 @@ know what they break, and test stands know what to rebuild.
 | Wire: `RELEASE` | Carries a `plan_id` bound, nil meaning none | Existing callers send nil | Existing behavior for unbounded removal |
 | Wire: epoch 0 | Already refused by a member with a recorded epoch | Clients omitting epoch | Reconfiguration refuses slots without a register |
 | Wire: `RESOLVE_OBJECT`, `RESOLVE_MEMBERSHIP` | The published membership for bootstrap, and an exact lookup by object, chunk and revision; each returns targets, voter sets and phase | Clients/MDS using different reply layouts | Land with durable membership records in stage 1 |
-| Wire: new opcodes | `OBJ_OPERATION_*`, `OBJ_RECONFIGURE_*` | Old servers answer `-ENOSYS` | Stage 2 orchestration |
+| Wire: new opcodes | `OBJ_OPERATION_*`, `OBJ_PLAN_*` | Old servers answer `-ENOSYS` | Stage 2 orchestration |
 | Record on members | Revision reference, plan guards and the summary; retain local role, allocation kind, common register fields and ballots. The same `META_FORMAT_VERSION` 1 in the `file://` meta file, the LVM tag and the ZFS property alike, with the fields added | A record written before the change is unreadable, and an old binary cannot read a new one | None: there are no live installations, and test stands recreate their objects |
 | Record size | Fixed: a revision, a phase, a plan id, two set names of a revision each, four sizes and two bits; validate `META_MAX_SIZE` on every backend | No 16-slot mask or 15-member at-rest limit | Check transition sizes against client/MDS protocol limits |
 | MDS database | Immutable membership bindings, retained layouts, publication and retirement state in stage 1; ownership and operation tables in stage 2 | Requires a new schema version | Reconstruct rebuilds the published membership from the slots |
@@ -1038,7 +1039,7 @@ and the objects of a test stand are replaced together.
   old ones. Account quotas are separate, not yet designed work
   ([Security](security.md)); when they exist, the added members count against
   the owner and a change that would exceed the quota is refused before
-  `OBJ_RECONFIGURE_BEGIN`.
+  `OBJ_PLAN_CREATE`.
 
 ## Tests
 
@@ -1063,7 +1064,7 @@ Each stage is tested at the layer it adds, through existing interfaces:
   A missing voter keeps the denominator. The commit waits for a staying
   member without the add value. A writer and an executor kept running across
   reconstruct get `-ESTALE`. Lose the database during fill: reconstruct
-  aborts, by the `add` phase. Lose it after begin, before any slot names the
+  aborts, by the `add` phase. Lose it after the plan is created, before any slot names the
   plan: the old executor's decisions find no set of its plan, its MDS requests
   name a plan the new MDS does not have, and its `RELEASE` names a plan no copy
   records. Kill reconstruct after
@@ -1080,9 +1081,9 @@ Each stage is tested at the layer it adds, through existing interfaces:
   is kept and reported;
 - stage 2: added-slot placement respects kept failure domains and K=1 locality;
   plan rows, ownership generations, idempotency, one operation per object,
-  `-EBUSY` rules, publication and settle/abort retirement. Test online open
-  between begin/add and finalize/settle, old revisions after another chunk
-  advances the counter, and a repeated settle report. With the database
+  `-EBUSY` rules, publication and close/abort retirement. Test online open
+  between create/add and publish/close, old revisions after another chunk
+  advances the counter, and a repeated close report. With the database
   intact, exercise both-quorum completion. With it lost, reconstruct and run
   the command again; it starts a new plan from where the chunk ended;
 - stage 3 also: every step repeated after a lost reply and by a second run; a
@@ -1112,7 +1113,7 @@ Each stage is tested at the layer it adds, through existing interfaces:
    database. Upgrade servers before clients.
 2. **MDS plans.** Add ownership leases, generations, placement and operation
    commands around stage-1 membership records. Include atomic publication,
-   settle/abort retirement and `-EBUSY` rules.
+   close/abort retirement and `-EBUSY` rules.
 3. **Executor and CLI.** `rawstor object migrate`, `rawstor object mirrors`,
    join and resume, `--abort`, `--attempts`, per-chunk progress.
 4. **Drain.** `rawstor location drain` (with `--dead`) and its status in

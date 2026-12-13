@@ -230,11 +230,11 @@ extern "C" {
  * OPERATION_FINISH answer with it too and ride RawstorFrameObjOpPayload
  * (version_id = the operation).
  *
- * RECONFIGURE_BEGIN takes RawstorFrameObjBegin and answers with the chunk's
+ * PLAN_CREATE takes RawstorFrameObjPlanCreate and answers with the chunk's
  * plan, a RawstorFrameObjPlanPayload, whose membership records
  * RESOLVE_MEMBERSHIP resolves. The requests about a plan ride
  * RawstorFrameObjOpPayload with id = the plan: CLAIM (version_id = the new
- * owner), FINALIZE, SETTLE and ABORT (val = the generation) answer with the
+ * owner), PUBLISH, CLOSE and ABORT (val = the generation) answer with the
  * plan; RENEW (val = the generation) with RawstorFrameObjRenewedPayload;
  * RELEASES with `res` bytes of the 16-byte ost_id of every copy still to be
  * released; RELEASED (version_id = the OST) with nothing.
@@ -242,14 +242,14 @@ extern "C" {
 #define RAWSTOR_CMD_OBJ_OPERATION_START 0x4c
 #define RAWSTOR_CMD_OBJ_OPERATION_ABORT 0x4d
 #define RAWSTOR_CMD_OBJ_OPERATION_FINISH 0x4e
-#define RAWSTOR_CMD_OBJ_RECONFIGURE_BEGIN 0x4f
-#define RAWSTOR_CMD_OBJ_RECONFIGURE_CLAIM 0x50
-#define RAWSTOR_CMD_OBJ_RECONFIGURE_RENEW 0x51
-#define RAWSTOR_CMD_OBJ_RECONFIGURE_FINALIZE 0x52
-#define RAWSTOR_CMD_OBJ_RECONFIGURE_SETTLE 0x53
-#define RAWSTOR_CMD_OBJ_RECONFIGURE_ABORT 0x54
-#define RAWSTOR_CMD_OBJ_RECONFIGURE_RELEASES 0x55
-#define RAWSTOR_CMD_OBJ_RECONFIGURE_RELEASED 0x56
+#define RAWSTOR_CMD_OBJ_PLAN_CREATE 0x4f
+#define RAWSTOR_CMD_OBJ_PLAN_CLAIM 0x50
+#define RAWSTOR_CMD_OBJ_PLAN_RENEW 0x51
+#define RAWSTOR_CMD_OBJ_PLAN_PUBLISH 0x52
+#define RAWSTOR_CMD_OBJ_PLAN_CLOSE 0x53
+#define RAWSTOR_CMD_OBJ_PLAN_ABORT 0x54
+#define RAWSTOR_CMD_OBJ_PLAN_RELEASES 0x55
+#define RAWSTOR_CMD_OBJ_PLAN_RELEASED 0x56
 
 typedef uint16_t RawstorCommandType;
 
@@ -897,9 +897,9 @@ struct RawstorFrameObjVersionCommittedPayload {
 #define RAWSTOR_OBJ_OPERATION_ABORTING 2
 #define RAWSTOR_OBJ_OPERATION_DONE 3
 
-#define RAWSTOR_OBJ_PLAN_BEGUN 1
-#define RAWSTOR_OBJ_PLAN_FINALIZED 2
-#define RAWSTOR_OBJ_PLAN_SETTLED 3
+#define RAWSTOR_OBJ_PLAN_CREATED 1
+#define RAWSTOR_OBJ_PLAN_PUBLISHED 2
+#define RAWSTOR_OBJ_PLAN_CLOSED 3
 #define RAWSTOR_OBJ_PLAN_ABORTED 4
 
 /*
@@ -924,8 +924,8 @@ struct RawstorFrameObjOperation {
     struct RawstorFrameObjOperationPayload payload;
 } RAWSTOR_PACKED;
 
-/* RECONFIGURE_BEGIN request: the chunk, the operation and the executor. */
-struct RawstorFrameObjBeginPayload {
+/* PLAN_CREATE request: the chunk, the operation and the executor. */
+struct RawstorFrameObjPlanCreatePayload {
     uint8_t id[16];
     uint8_t idempotency_key[16];
     uint8_t operation_id[16];
@@ -933,9 +933,9 @@ struct RawstorFrameObjBeginPayload {
     uint64_t offset;
 } RAWSTOR_PACKED;
 
-struct RawstorFrameObjBegin {
+struct RawstorFrameObjPlanCreate {
     struct RawstorFrameHead head;
-    struct RawstorFrameObjBeginPayload payload;
+    struct RawstorFrameObjPlanCreatePayload payload;
 } RAWSTOR_PACKED;
 
 /*
@@ -954,10 +954,10 @@ struct RawstorFrameObjPlanPayload {
     uint8_t joint_revision[16];
     uint8_t settled_revision[16];
     uint8_t abort_revision[16];
-    uint8_t state; /* RAWSTOR_OBJ_PLAN_BEGUN and others */
+    uint8_t state; /* RAWSTOR_OBJ_PLAN_CREATED and others */
 } RAWSTOR_PACKED;
 
-/* RECONFIGURE_RENEW response payload. */
+/* PLAN_RENEW response payload. */
 struct RawstorFrameObjRenewedPayload {
     uint8_t operation_state; /* RAWSTOR_OBJ_OPERATION_RUNNING and others */
 } RAWSTOR_PACKED;
@@ -1166,7 +1166,7 @@ RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameResolveMembershipPayload, 40);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjCommitVersionPayload, 52);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjVersionMemberPayload, 24);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjOperationPayload, 83);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjBeginPayload, 72);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjPlanCreatePayload, 72);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjPlanPayload, 161);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjRenewedPayload, 1);
 

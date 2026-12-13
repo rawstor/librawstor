@@ -490,7 +490,7 @@ reserved ranges per role:
 0x40..  object (MDS):    OBJ_CREATE, RESOLVE_OBJECT, OBJ_RESIZE, OBJ_REMOVE,
                          OBJ_COMMIT_VERSION, OBJ_REMOVE_VERSION,
                          OBJ_TRANSFER, OST_REGISTER, RESOLVE_MEMBERSHIP,
-                         OBJ_OPERATION_*, OBJ_RECONFIGURE_*
+                         OBJ_OPERATION_*, OBJ_PLAN_*
 ```
 
 - `HANDSHAKE` is the mandatory first request on **every** connection: the
@@ -720,8 +720,8 @@ Ordinary `RESOLVE_OBJECT` returns the published membership for bootstrap; exact
 lookup uses object, chunk and revision; a revision the chunk does not have
 returns `-ESTALE`. A client seeing an uncached revision
 obtains its record before using it. Cached membership supports I/O without
-MDS. Begin durably prepares records before register accepts; finalize publishes
-the settled record, and settle/abort retires unused records. A retired revision
+MDS. Plan creation durably prepares records before register accepts; publish makes the
+settled record the chunk's, and close/abort retires unused records. A retired revision
 returns `-ESTALE`; the client bootstraps from the published membership and
 rereads the register. Publication alone does not establish a decision.
 
