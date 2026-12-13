@@ -17,7 +17,7 @@ struct Opts {
     // How long after an OST creates or removes a member it samples again,
     // so that a client's burst of them is sampled once, after the last.
     unsigned int info_refresh_delay = 5000;
-    // How long a reconfiguration plan belongs to its executor without a
+    // How long a chunk's plan belongs to its executor without a
     // renewal (docs/migration.md, "Stuck and repeated runs").
     unsigned int plan_lease = 60000;
 
