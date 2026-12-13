@@ -10,7 +10,7 @@ copying live data during log compaction.
 Controlling when writes become visible and how they survive a crash also
 lets Rawstor build stronger write guarantees. For erasure coding (EC),
 each OST could stage a new data or parity fragment while keeping the old
-version readable. A coordinator could then use the planned local prepare,
+version readable. A coordinator could then use the local prepare,
 commit and abort operations to resolve the stripe update across OSTs.
 
 The same control could support atomic multi-block writes in a future
@@ -26,11 +26,11 @@ The implementation stages below link to the corresponding PRs.
 | Feature | Stage | Status | Where |
 |---|---|---|---|
 | Non-blocking `submit_pending()` | 1 | ✅ | `librawio/src/uring_queue.cpp`, `librawio/tests/test_basics.cpp` |
-| `RAWLOGS1` format, `IoUringDevice` and `AdaptiveMap` | 2 | ✅ | `librawlogstore/include/rawlogstore/{types,block_device,adaptive_map}.hpp`, `librawlogstore/tests/test_store_core.cpp` |
+| `RAWLOGS1` format, `IoUringDevice` and `AdaptiveMap` | 2 | ✅ | `librawlogstore/include/rawlogstore/{types,block_device,adaptive_map}.hpp`, `librawlogstore/tests/test_store.cpp` |
 | Bounded TLA+ recovery and snapshot models with TLC CI | 3 | ✅ | `spec/RawLogStore*.tla`, `.github/workflows/logstore-tla.yml` |
 | Store lifecycle, allocation, object metadata, discard, group commit and crash recovery | 4a | ✅ | `librawlogstore/src/{store,io,flush,recovery}.cpp` |
 | O(1) snapshot creation and incremental metadata compaction | 4b | ✅ | `librawlogstore/src/{snapshot,compaction}.cpp` |
-| Sub-AU I/O, local two-phase EC primitives, fast paths and queue adapter | 4c | ❌ | `librawlogstore/src/{io,transaction}.cpp`, `librawlogstore/include/rawlogstore/rawio_adapter.hpp` |
+| Sub-AU I/O, local two-phase EC primitives, fast paths and queue adapter | 4c | ✅ | `librawlogstore/src/{io,transaction}.cpp`, `librawlogstore/include/rawlogstore/rawio_adapter.hpp` |
 | `raw://` backend and OST integration | 5 | ❌ | `src/raw_backend.cpp`, `ost/src/main.cpp`, `tests/test_raw_backend.cpp` |
 | Detect a rolled-back `CLEAN` replica with matching `epoch` and `sync_id` | Future | ❌ | [Recovery and mirroring](#recovery-and-mirroring) |
 
@@ -49,7 +49,7 @@ The implementation stages below link to the corresponding PRs.
 
 Standalone C++20 local storage engine for `rawstor-ost` built around **in-RAM hot metadata + compact metadata change log + Threaded Logging without mandatory GC**.
 
-Planned source layout (introduced across Stages 2–4)
+Source layout in `librawlogstore/`
 
 - Format and types: `include/rawlogstore/types.hpp`
 - Block layer (`io_uring`): `include/rawlogstore/block_device.hpp`, `src/block_device.cpp` (test devices in `tests/test_devices.{hpp,cpp}`)
