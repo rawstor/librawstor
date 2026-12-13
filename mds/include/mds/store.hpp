@@ -305,7 +305,12 @@ public:
         const RawstorObjectSpec& spec
     );
     RawstorObjectMeta witness_meta(const RawstdUUID& id, uint64_t offset);
-    void remove_witness(const RawstdUUID& id, uint64_t offset);
+    // With `plan_id`, only a record that names that plan, or has no decision
+    // yet: ESTALE otherwise.
+    void remove_witness(
+        const RawstdUUID& id, uint64_t offset,
+        const std::optional<RawstdUUID>& plan_id = std::nullopt
+    );
 
     /*
      * Makes `account` the owner of the object (docs/accounts.md): ENOENT for an

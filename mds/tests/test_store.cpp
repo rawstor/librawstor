@@ -1621,7 +1621,17 @@ TEST_F(
     EXPECT_EQ(meta.config.sync_history[1], 42u);
 
     EXPECT_EQ(meta.config.role, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    // The record names no plan.
+    EXPECT_EQ(
+        errno_of([&] { store.remove_witness(id, chunk_size, make_id()); }),
+        ESTALE
+    );
     store.remove_witness(id, chunk_size);
+    EXPECT_THROW(store.witness_meta(id, chunk_size), std::system_error);
+
+    // A record with no decision yet goes with any plan.
+    store.create_witness(RawstdUUID{}, id, chunk_size, spec);
+    store.remove_witness(id, chunk_size, make_id());
     EXPECT_THROW(store.witness_meta(id, chunk_size), std::system_error);
 }
 

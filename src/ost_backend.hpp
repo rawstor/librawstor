@@ -41,6 +41,11 @@ public:
         const RawstdUUID& idempotency_key, const RawstdUUID& id, uint64_t offset
     ) override;
 
+    rawstd::Task<void> release(
+        const RawstdUUID& idempotency_key, const RawstdUUID& id,
+        uint64_t offset, const RawstdUUID& plan_id
+    ) override;
+
     rawstd::Task<void> set_owner(
         const RawstdUUID& idempotency_key, const RawstdUUID& id,
         uint64_t offset, const RawstdUUID& owner

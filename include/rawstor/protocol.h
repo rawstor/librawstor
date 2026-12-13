@@ -80,6 +80,9 @@ extern "C" {
  * Removes an object/chunk -- or, if `version_id` is non-nil, one previously
  * created version of it instead (nil-means-live, same convention as
  * SET_OBJECT/RESOLVE_OBJECT) -- rides RawstorFrameBasicPayload.
+ * With `val` = 1 the removal of the live copy is bounded by a plan:
+ * `version_id` holds a plan_id, and the copy is removed only if its record
+ * names that plan or it has no record yet; -ESTALE otherwise.
  */
 #define RAWSTOR_CMD_RELEASE 0x05
 #define RAWSTOR_CMD_LIST 0x06

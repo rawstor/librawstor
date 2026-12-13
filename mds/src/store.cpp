@@ -776,8 +776,19 @@ RawstorObjectMeta ObjectStore::sync_accept(
     return meta;
 }
 
-void ObjectStore::remove_witness(const RawstdUUID& id, uint64_t offset) {
+void ObjectStore::remove_witness(
+    const RawstdUUID& id, uint64_t offset,
+    const std::optional<RawstdUUID>& plan_id
+) {
     std::lock_guard<std::recursive_mutex> guard(_mutex);
+    if (plan_id) {
+        const RawstorObjectConfig config = witness_meta(id, offset).config;
+        if (config.epoch != 0 &&
+            memcmp(config.plan_id, plan_id->bytes, sizeof(plan_id->bytes)) !=
+                0) {
+            RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+        }
+    }
     auto stmt = _db->prepare(
         "DELETE FROM witnesses WHERE object_id=? AND chunk_offset=?"
     );

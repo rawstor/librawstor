@@ -99,6 +99,23 @@ rawstd::Task<void> Backend::set_version(
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
 }
 
+rawstd::Task<void> Backend::release(
+    const RawstdUUID& idempotency_key, const RawstdUUID& id, uint64_t offset,
+    const RawstdUUID& plan_id
+) {
+    const std::vector<RawstorObjectMeta> records =
+        co_await meta(id, offset, RawstdUUID{});
+    if (records.size() != 1) {
+        RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+    }
+    const RawstorObjectConfig& config = records.front().config;
+    if (config.epoch != 0 &&
+        memcmp(config.plan_id, plan_id.bytes, sizeof(plan_id.bytes)) != 0) {
+        RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+    }
+    co_await remove(idempotency_key, id, offset);
+}
+
 rawstd::Task<void> Backend::remove_version(
     const RawstdUUID&, const RawstdUUID&, uint64_t, const RawstdUUID&
 ) {

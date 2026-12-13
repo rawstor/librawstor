@@ -112,7 +112,7 @@ role), `0x01..0x1f` data (OST), `0x20..0x3f` metadata shared by OST and MDS,
 | `0x02` | `WRITE` | OST | IO (`flags`: `SYNC`, `RESYNC`), then `len` bytes of data | — |
 | `0x03` | `DISCARD` | OST | IO | — |
 | `0x04` | `ALLOCATE` | OST / MDS (witness only) | Allocate | — |
-| `0x05` | `RELEASE` | OST / MDS (witness only) | Basic (non-nil `version_id`: that version only) | — |
+| `0x05` | `RELEASE` | OST / MDS (witness only) | Basic (non-nil `version_id`: that version only; `val` = 1: [bounded by a plan](#bounded-release)) | — |
 | `0x06` | `LIST` | OST, MDS | List | List rows |
 | `0x07` | `HANDSHAKE` | all | Handshake | Handshake |
 | `0x08` | `LOCATION_INFO` | OST / MDS | Basic (unused) | `RawstorLocationInfo` |
@@ -210,6 +210,15 @@ MDS's `RESOLVE_OBJECT`. `offset` is the chunk offset of the object `object_id` n
 `CREATE_VERSION`, `META` and `RESOLVE_OBJECT` (nil = live), and is the holder's token
 for `FREEZE`/`THAW`; `val` is command-specific: `FLUSH` carries the writer's
 epoch in it, as IO does, `FREEZE` the lease in milliseconds.
+
+### Bounded release
+
+`RELEASE` with `val` = 1 removes the live copy only on behalf of one plan:
+`version_id` holds a `plan_id`, and the location removes the copy if its
+record names that plan, or has no decision yet (epoch 0) -- such a copy was
+never published. Otherwise it answers `-ESTALE` and keeps the copy. The check
+and the removal run under the lock of the copy's record, so a release that
+arrives late does not destroy the copy a newer plan made under the same name.
 
 `FREEZE`/`THAW` are the write barrier of a consistent version
 ([design](mds.md#the-write-barrier)). `FREEZE` makes the OST hold new `WRITE`,

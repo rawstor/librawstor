@@ -1120,6 +1120,21 @@ rawstd::Task<void> Backend::_wire_remove(
     co_return;
 }
 
+rawstd::Task<void> Backend::_wire_release(
+    const RawstdUUID& id, uint64_t offset, const RawstdUUID& plan_id
+) {
+    try {
+        co_await _basic_request(
+            RAWSTOR_CMD_RELEASE, "release", id, offset, 1, plan_id
+        );
+    } catch (const std::system_error&) {
+        throw;
+    } catch (...) {
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
+    co_return;
+}
+
 rawstd::Task<void> Backend::_wire_set_owner(
     const RawstdUUID& id, uint64_t offset, const RawstdUUID& owner
 ) {

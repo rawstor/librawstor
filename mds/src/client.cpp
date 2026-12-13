@@ -512,8 +512,9 @@ rawstd::Task<void> Client::_dispatch(
                 client->_transport->peer(), head.cmd,
                 uuid_of(payload.object_id), payload.offset, {}
             );
+            const bool bounded = head.cmd == RAWSTOR_CMD_RELEASE && payload.val;
             RawstdUUID version = uuid_of(payload.version_id);
-            if (!rawstd_uuid_is_nil(&version)) {
+            if (!bounded && !rawstd_uuid_is_nil(&version)) {
                 RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
             }
             if (head.cmd == RAWSTOR_CMD_META) {
@@ -526,7 +527,8 @@ rawstd::Task<void> Client::_dispatch(
                 res = sizeof(out);
             } else {
                 store.remove_witness(
-                    uuid_of(payload.object_id), payload.offset
+                    uuid_of(payload.object_id), payload.offset,
+                    bounded ? std::optional<RawstdUUID>(version) : std::nullopt
                 );
             }
         } catch (const std::system_error& e) {
