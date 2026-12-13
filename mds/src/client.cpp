@@ -157,6 +157,99 @@ encode_object_layout(const Topology& topology, const ObjectLayout& layout) {
     return data;
 }
 
+std::vector<unsigned char>
+encode_operation(const rawstor::mdsserver::Operation& operation) {
+    RawstorFrameObjOperationPayload out{};
+    memcpy(out.id, operation.object.bytes, sizeof(out.id));
+    memcpy(out.operation_id, operation.id.bytes, sizeof(out.operation_id));
+    memcpy(out.from_ost, operation.from.bytes, sizeof(out.from_ost));
+    memcpy(out.to_ost, operation.to.bytes, sizeof(out.to_ost));
+    out.type = static_cast<uint8_t>(operation.type);
+    out.state = static_cast<uint8_t>(operation.state);
+    out.width = static_cast<uint8_t>(operation.width);
+    std::vector<unsigned char> data;
+    append(data, &out, sizeof(out));
+    return data;
+}
+
+std::vector<unsigned char> encode_plan(const rawstor::mdsserver::Plan& plan) {
+    RawstorFrameObjPlanPayload out{};
+    memcpy(out.plan_id, plan.plan_id.bytes, sizeof(out.plan_id));
+    memcpy(out.id, plan.object.bytes, sizeof(out.id));
+    memcpy(out.operation_id, plan.operation.bytes, sizeof(out.operation_id));
+    memcpy(out.owner, plan.owner.bytes, sizeof(out.owner));
+    out.offset = plan.offset;
+    out.generation = plan.generation;
+    memcpy(out.source_revision, plan.source.bytes, sizeof(out.source_revision));
+    memcpy(out.add_revision, plan.add.bytes, sizeof(out.add_revision));
+    memcpy(out.joint_revision, plan.joint.bytes, sizeof(out.joint_revision));
+    memcpy(
+        out.settled_revision, plan.settled.bytes, sizeof(out.settled_revision)
+    );
+    memcpy(out.abort_revision, plan.abort.bytes, sizeof(out.abort_revision));
+    out.state = static_cast<uint8_t>(plan.state);
+    std::vector<unsigned char> data;
+    append(data, &out, sizeof(out));
+    return data;
+}
+
+// Whether a request riding RawstorFrameObjOpPayload names a plan, not an
+// object.
+bool names_plan(RawstorCommandType cmd) {
+    return cmd != RAWSTOR_CMD_OBJ_OPERATION_ABORT &&
+           cmd != RAWSTOR_CMD_OBJ_OPERATION_FINISH &&
+           cmd != RAWSTOR_CMD_OBJ_PLAN_RELEASES;
+}
+
+// Serves a request about an operation or a plan that rides
+// RawstorFrameObjOpPayload, and returns the payload of its response.
+std::vector<unsigned char> serve_change(
+    ObjectStore& store, RawstorCommandType cmd,
+    const RawstorFrameObjOpPayload& payload
+) {
+    const RawstdUUID id = uuid_of(payload.id);
+    const RawstdUUID key = uuid_of(payload.idempotency_key);
+    const RawstdUUID argument = uuid_of(payload.version_id);
+    switch (cmd) {
+    case RAWSTOR_CMD_OBJ_OPERATION_ABORT:
+        return encode_operation(store.operation_abort(key, id, argument));
+    case RAWSTOR_CMD_OBJ_OPERATION_FINISH:
+        return encode_operation(store.operation_finish(key, id, argument));
+    case RAWSTOR_CMD_OBJ_PLAN_CLAIM:
+        return encode_plan(store.plan_claim(key, id, argument));
+    case RAWSTOR_CMD_OBJ_PLAN_RENEW: {
+        RawstorFrameObjRenewedPayload out{};
+        out.operation_state =
+            static_cast<uint8_t>(store.plan_renew(id, payload.val));
+        std::vector<unsigned char> data;
+        append(data, &out, sizeof(out));
+        return data;
+    }
+    case RAWSTOR_CMD_OBJ_PLAN_PUBLISH:
+        return encode_plan(store.plan_publish(key, id, payload.val));
+    case RAWSTOR_CMD_OBJ_PLAN_CLOSE:
+        return encode_plan(store.plan_close(key, id, payload.val));
+    case RAWSTOR_CMD_OBJ_PLAN_ABORT:
+        return encode_plan(store.plan_abort(key, id, payload.val));
+    case RAWSTOR_CMD_OBJ_PLAN_RELEASES: {
+        std::vector<unsigned char> data;
+        for (const auto& release : store.pending_releases(id)) {
+            RawstorFrameObjReleasePayload out{};
+            memcpy(out.plan_id, release.plan_id.bytes, sizeof(out.plan_id));
+            memcpy(out.ost_id, release.ost.bytes, sizeof(out.ost_id));
+            out.offset = release.offset;
+            append(data, &out, sizeof(out));
+        }
+        return data;
+    }
+    case RAWSTOR_CMD_OBJ_PLAN_RELEASED:
+        store.plan_released(id, argument);
+        return {};
+    default:
+        RAWSTD_THROW_SYSTEM_ERROR(ENOSYS);
+    }
+}
+
 } // namespace
 
 namespace rawstor {
@@ -923,6 +1016,104 @@ rawstd::Task<void> Client::_dispatch(
                     sizeof(out[i].ost_id)
                 );
             }
+        } catch (const std::system_error& e) {
+            res = -e.code().value();
+        }
+        if (res < 0) {
+            co_await client->_send_response(head.cmd, head.cid, res);
+        } else {
+            co_await client->_send_response(
+                head.cmd, head.cid, static_cast<int32_t>(data.size()),
+                data.data(), data.size()
+            );
+        }
+        break;
+    }
+    case RAWSTOR_CMD_OBJ_OPERATION_START: {
+        RawstorFrameObjOperationPayload payload;
+        co_await recv_all(stream, &payload, sizeof(payload));
+        int32_t res = 0;
+        std::vector<unsigned char> data;
+        try {
+            auto access = store.authorize(
+                client->_transport->peer(), head.cmd, uuid_of(payload.id), {},
+                {}, static_cast<OperationType>(payload.type)
+            );
+            Operation ask;
+            ask.object = uuid_of(payload.id);
+            ask.id = uuid_of(payload.operation_id);
+            ask.from = uuid_of(payload.from_ost);
+            ask.to = uuid_of(payload.to_ost);
+            ask.type = static_cast<OperationType>(payload.type);
+            ask.width = payload.width;
+            data = encode_operation(
+                store.operation_start(uuid_of(payload.idempotency_key), ask)
+            );
+        } catch (const std::system_error& e) {
+            res = -e.code().value();
+        }
+        if (res < 0) {
+            co_await client->_send_response(head.cmd, head.cid, res);
+        } else {
+            co_await client->_send_response(
+                head.cmd, head.cid, static_cast<int32_t>(data.size()),
+                data.data(), data.size()
+            );
+        }
+        break;
+    }
+    case RAWSTOR_CMD_OBJ_PLAN_CREATE: {
+        RawstorFrameObjPlanCreatePayload payload;
+        co_await recv_all(stream, &payload, sizeof(payload));
+        int32_t res = 0;
+        std::vector<unsigned char> data;
+        try {
+            auto access = store.authorize(
+                client->_transport->peer(), head.cmd, uuid_of(payload.id), {}
+            );
+            data = encode_plan(store.plan_create(
+                uuid_of(payload.idempotency_key), uuid_of(payload.id),
+                payload.offset, uuid_of(payload.operation_id),
+                uuid_of(payload.owner)
+            ));
+        } catch (const std::system_error& e) {
+            res = -e.code().value();
+        }
+        if (res < 0) {
+            co_await client->_send_response(head.cmd, head.cid, res);
+        } else {
+            co_await client->_send_response(
+                head.cmd, head.cid, static_cast<int32_t>(data.size()),
+                data.data(), data.size()
+            );
+        }
+        break;
+    }
+    case RAWSTOR_CMD_OBJ_OPERATION_ABORT:
+    case RAWSTOR_CMD_OBJ_OPERATION_FINISH:
+    case RAWSTOR_CMD_OBJ_PLAN_CLAIM:
+    case RAWSTOR_CMD_OBJ_PLAN_RENEW:
+    case RAWSTOR_CMD_OBJ_PLAN_PUBLISH:
+    case RAWSTOR_CMD_OBJ_PLAN_CLOSE:
+    case RAWSTOR_CMD_OBJ_PLAN_ABORT:
+    case RAWSTOR_CMD_OBJ_PLAN_RELEASES:
+    case RAWSTOR_CMD_OBJ_PLAN_RELEASED: {
+        RawstorFrameObjOpPayload payload;
+        co_await recv_all(stream, &payload, sizeof(payload));
+        int32_t res = 0;
+        std::vector<unsigned char> data;
+        try {
+            // A plan's requests are allowed to whoever may manage its object;
+            // an unknown plan has none.
+            RawstdUUID object = uuid_of(payload.id);
+            if (names_plan(head.cmd)) {
+                const std::optional<Plan> plan = store.find_plan(object);
+                object = plan ? plan->object : RawstdUUID{};
+            }
+            auto access = store.authorize(
+                client->_transport->peer(), head.cmd, object, {}
+            );
+            data = serve_change(store, head.cmd, payload);
         } catch (const std::system_error& e) {
             res = -e.code().value();
         }

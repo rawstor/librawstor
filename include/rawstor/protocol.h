@@ -219,6 +219,37 @@ extern "C" {
  * for an unknown object or chunk. An OST answers -ENOSYS.
  */
 #define RAWSTOR_CMD_RESOLVE_MEMBERSHIP 0x4b
+/*
+ * The change of an object's members (docs/migration.md, "MDS side"): an
+ * operation on the object, carried out one chunk at a time by plans, which an
+ * executor drives. An OST answers -ENOSYS to all of them.
+ *
+ * OPERATION_START takes RawstorFrameObjOperation and answers with the object's
+ * operation, a RawstorFrameObjOperationPayload: the one it started, or the one
+ * the object has when that asks for the same. OPERATION_ABORT and
+ * OPERATION_FINISH answer with it too and ride RawstorFrameObjOpPayload
+ * (version_id = the operation).
+ *
+ * PLAN_CREATE takes RawstorFrameObjPlanCreate and answers with the chunk's
+ * plan, a RawstorFrameObjPlanPayload, whose membership records
+ * RESOLVE_MEMBERSHIP resolves. The requests about a plan ride
+ * RawstorFrameObjOpPayload with id = the plan: CLAIM (version_id = the new
+ * owner), PUBLISH, CLOSE and ABORT (val = the generation) answer with the
+ * plan; RENEW (val = the generation) with RawstorFrameObjRenewedPayload;
+ * RELEASED (version_id = the OST) with nothing. RELEASES, with id = the object,
+ * answers with `res` bytes of RawstorFrameObjReleasePayload records.
+ */
+#define RAWSTOR_CMD_OBJ_OPERATION_START 0x4c
+#define RAWSTOR_CMD_OBJ_OPERATION_ABORT 0x4d
+#define RAWSTOR_CMD_OBJ_OPERATION_FINISH 0x4e
+#define RAWSTOR_CMD_OBJ_PLAN_CREATE 0x4f
+#define RAWSTOR_CMD_OBJ_PLAN_CLAIM 0x50
+#define RAWSTOR_CMD_OBJ_PLAN_RENEW 0x51
+#define RAWSTOR_CMD_OBJ_PLAN_PUBLISH 0x52
+#define RAWSTOR_CMD_OBJ_PLAN_CLOSE 0x53
+#define RAWSTOR_CMD_OBJ_PLAN_ABORT 0x54
+#define RAWSTOR_CMD_OBJ_PLAN_RELEASES 0x55
+#define RAWSTOR_CMD_OBJ_PLAN_RELEASED 0x56
 
 typedef uint16_t RawstorCommandType;
 
@@ -857,6 +888,90 @@ struct RawstorFrameObjVersionCommittedPayload {
     uint64_t revision;
 } RAWSTOR_PACKED;
 
+/* What an operation asks for. */
+#define RAWSTOR_OBJ_OPERATION_MIGRATE 1
+#define RAWSTOR_OBJ_OPERATION_MIRRORS 2
+#define RAWSTOR_OBJ_OPERATION_DRAIN 3
+
+#define RAWSTOR_OBJ_OPERATION_RUNNING 1
+#define RAWSTOR_OBJ_OPERATION_ABORTING 2
+#define RAWSTOR_OBJ_OPERATION_DONE 3
+
+#define RAWSTOR_OBJ_PLAN_CREATED 1
+#define RAWSTOR_OBJ_PLAN_PUBLISHED 2
+#define RAWSTOR_OBJ_PLAN_CLOSED 3
+#define RAWSTOR_OBJ_PLAN_ABORTED 4
+
+/*
+ * An object's operation, both as asked for (OPERATION_START, `state` 0) and as
+ * answered (idempotency_key nil). `from_ost` and `to_ost` are the entries of a
+ * MIGRATE or DRAIN and `width` the DATA copies a MIRRORS asks for; what a type
+ * does not use is nil or 0.
+ */
+struct RawstorFrameObjOperationPayload {
+    uint8_t id[16];
+    uint8_t idempotency_key[16];
+    uint8_t operation_id[16]; /* client-generated */
+    uint8_t from_ost[16];
+    uint8_t to_ost[16];
+    uint8_t type;  /* RAWSTOR_OBJ_OPERATION_MIGRATE and others */
+    uint8_t state; /* RAWSTOR_OBJ_OPERATION_RUNNING and others */
+    uint8_t width;
+} RAWSTOR_PACKED;
+
+struct RawstorFrameObjOperation {
+    struct RawstorFrameHead head;
+    struct RawstorFrameObjOperationPayload payload;
+} RAWSTOR_PACKED;
+
+/* PLAN_CREATE request: the chunk, the operation and the executor. */
+struct RawstorFrameObjPlanCreatePayload {
+    uint8_t id[16];
+    uint8_t idempotency_key[16];
+    uint8_t operation_id[16];
+    uint8_t owner[16];
+    uint64_t offset;
+} RAWSTOR_PACKED;
+
+struct RawstorFrameObjPlanCreate {
+    struct RawstorFrameHead head;
+    struct RawstorFrameObjPlanCreatePayload payload;
+} RAWSTOR_PACKED;
+
+/*
+ * A chunk's plan: its owner with the generation of that ownership, and the
+ * revisions of the membership record it starts from and of those of the change.
+ */
+struct RawstorFrameObjPlanPayload {
+    uint8_t plan_id[16];
+    uint8_t id[16];
+    uint8_t operation_id[16];
+    uint8_t owner[16];
+    uint64_t offset;
+    uint64_t generation;
+    uint8_t source_revision[16];
+    uint8_t add_revision[16];
+    uint8_t joint_revision[16];
+    uint8_t settled_revision[16];
+    uint8_t abort_revision[16];
+    uint8_t state; /* RAWSTOR_OBJ_PLAN_CREATED and others */
+} RAWSTOR_PACKED;
+
+/*
+ * One copy still to be released, of those PLAN_RELEASES answers with: the plan
+ * that left it, its chunk and the OST it is on.
+ */
+struct RawstorFrameObjReleasePayload {
+    uint8_t plan_id[16];
+    uint8_t ost_id[16];
+    uint64_t offset;
+} RAWSTOR_PACKED;
+
+/* PLAN_RENEW response payload. */
+struct RawstorFrameObjRenewedPayload {
+    uint8_t operation_state; /* RAWSTOR_OBJ_OPERATION_RUNNING and others */
+} RAWSTOR_PACKED;
+
 /* Conversions copy between wire records and native structures. Fallible
  * conversions return zero on success or a positive errno value; the output
  * is unspecified on failure. They validate representation, not transitions.
@@ -1060,6 +1175,11 @@ RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjChunkSlot, 21);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameResolveMembershipPayload, 40);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjCommitVersionPayload, 52);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjVersionMemberPayload, 24);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjOperationPayload, 83);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjPlanCreatePayload, 72);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjPlanPayload, 161);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjRenewedPayload, 1);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjReleasePayload, 40);
 
 #ifdef __cplusplus
 }
