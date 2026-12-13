@@ -69,7 +69,12 @@ constexpr const char* SCHEMA =
     "  failure_domain INTEGER NOT NULL,"
     "  stripe_width INTEGER NOT NULL,"
     "  placement_seed INTEGER NOT NULL,"
-    "  revision INTEGER NOT NULL"
+    "  revision INTEGER NOT NULL,"
+    /*
+     * A version id given up: the row only keeps the id from being committed,
+     * and is no version.
+     */
+    "  deleted INTEGER NOT NULL DEFAULT 0"
     ");"
     /*
      * The immutable membership records of the live chunks (docs/migration.md,
@@ -607,7 +612,7 @@ ObjectStore::_descriptor(const RawstdUUID& id, const RawstdUUID& version_id) {
     auto select = _db->prepare(
         "SELECT logical_size, chunk_size, width, failure_domain,"
         " stripe_width, placement_seed, revision"
-        " FROM objects WHERE id = ?"
+        " FROM objects WHERE id = ? AND NOT deleted"
         " AND CASE WHEN ? THEN origin_id IS NULL ELSE origin_id = ? END;"
     );
     select->bind_blob(1, row_id.bytes, sizeof(row_id.bytes))
@@ -3185,8 +3190,9 @@ ObjectStore::remove(const RawstdUUID& idempotency_key, const RawstdUUID& id) {
 
     {
         /* An object with versions must not silently disappear. */
-        auto busy =
-            _db->prepare("SELECT 1 FROM objects WHERE origin_id = ? LIMIT 1;");
+        auto busy = _db->prepare(
+            "SELECT 1 FROM objects WHERE origin_id = ? AND NOT deleted LIMIT 1;"
+        );
         busy->bind_blob(1, id.bytes, sizeof(id.bytes));
         if (busy->step()) {
             rawstd_error("Object has versions; remove them first\n");
@@ -3198,8 +3204,11 @@ ObjectStore::remove(const RawstdUUID& idempotency_key, const RawstdUUID& id) {
     ObjectLayout ret = _open_layout(id, {});
     RawstdUUID owner = existing_owner(*_db, id);
 
-    {
-        auto del = _db->prepare("DELETE FROM objects WHERE id = ?;");
+    // The given up version ids go first: a row referencing the object keeps it.
+    for (const char* sql :
+         {"DELETE FROM objects WHERE origin_id = ?;",
+          "DELETE FROM objects WHERE id = ?;"}) {
+        auto del = _db->prepare(sql);
         del->bind_blob(1, id.bytes, sizeof(id.bytes)).step();
     }
 
@@ -3227,8 +3236,10 @@ std::vector<RawstdUUID> ObjectStore::list_versions(const RawstdUUID& id) {
     Transaction tx(*_db, db::TransactionMode::read);
     _descriptor(id);
 
-    auto select =
-        _db->prepare("SELECT id FROM objects WHERE origin_id = ? ORDER BY id;");
+    auto select = _db->prepare(
+        "SELECT id FROM objects WHERE origin_id = ? AND NOT deleted"
+        " ORDER BY id;"
+    );
     select->bind_blob(1, id.bytes, sizeof(id.bytes));
     std::vector<RawstdUUID> ret;
     while (select->step()) {
@@ -3238,6 +3249,44 @@ std::vector<RawstdUUID> ObjectStore::list_versions(const RawstdUUID& id) {
     }
     tx.commit();
     return ret;
+}
+
+void ObjectStore::give_up_version(
+    const RawstdUUID& id, const RawstdUUID& version_id
+) {
+    std::lock_guard<std::recursive_mutex> lock(_mutex);
+    Transaction tx(*_db);
+    if (rawstd_uuid_is_nil(&version_id)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    _descriptor(id);
+    auto taken = _db->prepare(
+        "SELECT origin_id = ?, deleted FROM objects WHERE id = ?;"
+    );
+    taken->bind_blob(1, id.bytes, sizeof(id.bytes))
+        .bind_blob(2, version_id.bytes, sizeof(version_id.bytes));
+    if (taken->step()) {
+        // An object, or what another object holds, is neither a version of
+        // this one nor given up for it.
+        if (!taken->column_int64(0)) {
+            RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+        }
+        if (!taken->column_int64(1)) {
+            RAWSTD_THROW_SYSTEM_ERROR(EEXIST);
+        }
+        return;
+    }
+    auto insert = _db->prepare(
+        "INSERT INTO objects"
+        " (id, origin_id, account_id, logical_size, chunk_size, width,"
+        " failure_domain, stripe_width, placement_seed, revision, deleted)"
+        " SELECT ?, id, account_id, 0, chunk_size, width, failure_domain,"
+        " stripe_width, placement_seed, 0, 1 FROM objects WHERE id = ?;"
+    );
+    insert->bind_blob(1, version_id.bytes, sizeof(version_id.bytes))
+        .bind_blob(2, id.bytes, sizeof(id.bytes))
+        .step();
+    tx.commit();
 }
 
 uint64_t ObjectStore::commit_version(
@@ -3250,6 +3299,15 @@ uint64_t ObjectStore::commit_version(
             *_db, idempotency_key, MutationType::commit_version, id
         )) {
         return ResultReader(*recorded).get<uint64_t>();
+    }
+
+    {
+        auto given_up =
+            _db->prepare("SELECT 1 FROM objects WHERE id = ? AND deleted;");
+        given_up->bind_blob(1, version_id.bytes, sizeof(version_id.bytes));
+        if (given_up->step()) {
+            RAWSTD_THROW_SYSTEM_ERROR(ECANCELED);
+        }
     }
 
     if (plan_in_flight(*_db, id)) {
@@ -3285,19 +3343,20 @@ uint64_t ObjectStore::commit_version(
         }
     }
 
-    // A copy is registered on the members its chunk has now: the OST of one
-    // that left is due to release the chunk. No plan is in flight here, so the
-    // published record names them all.
+    // A copy is registered only under the published record it was taken under:
+    // a member that left since has released the chunk, even if it is back.
     {
         auto member = _db->prepare(
             "SELECT 1 FROM slots s WHERE s.object_id = ? AND s.offset = ?"
-            " AND s.ost_id = ? AND " SQL_IN_LAYOUT " LIMIT 1;"
+            " AND s.ost_id = ? AND s.revision = ? AND " SQL_IN_LAYOUT
+            " LIMIT 1;"
         );
         for (const VersionMember& m : members) {
             member->reset();
             member->bind_blob(1, id.bytes, sizeof(id.bytes))
                 .bind_int64(2, m.logical_index * descriptor.chunk_size)
-                .bind_blob(3, m.ost_id.bytes, sizeof(m.ost_id.bytes));
+                .bind_blob(3, m.ost_id.bytes, sizeof(m.ost_id.bytes))
+                .bind_blob(4, m.revision.bytes, sizeof(m.revision.bytes));
             if (!member->step()) {
                 rawstd_error("A version member is not in its chunk\n");
                 RAWSTD_THROW_SYSTEM_ERROR(ESTALE);

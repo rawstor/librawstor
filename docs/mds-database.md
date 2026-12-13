@@ -13,6 +13,11 @@ A live object has a null `origin_id`. A version uses its version UUID as
 descriptor at commit time. A transfer updates the owner of the live
 object and its versions together.
 
+A row with `deleted` set is no version: it holds a version id that was
+given up, so that no version is committed under it. `rawstor-mds` records
+one before the copies of a failed version creation are destroyed, and
+removes it with the object.
+
 MDS routes objects and versions using `slots`. Each row names a location
 in `osts` for one byte offset, membership revision and slot index. Live
 objects record their placement slots. Versions record the DATA copies that
@@ -51,6 +56,7 @@ classDiagram
       stripe_width
       placement_seed
       revision
+      deleted
     }
     class chunks {
       object_id PK

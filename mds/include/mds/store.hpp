@@ -174,10 +174,12 @@ struct Member {
     uint64_t offset;
 };
 
-/* One chunk copy holding a version. */
+/* One chunk copy holding a version. `revision` is the chunk's membership
+ * record the copy was taken under, and nil for a registered one. */
 struct VersionMember {
     uint64_t logical_index;
     RawstdUUID ost_id;
+    RawstdUUID revision{};
 };
 
 /*
@@ -489,6 +491,15 @@ public:
      * for another one. The version stores
      * the descriptor at commit time. Returns the bumped revision.
      */
+    /*
+     * No commit of `version_id` is accepted from here on (ECANCELED), so that
+     * whatever copies a failed creation of it left may be destroyed: none of
+     * them is, or can become, a registered version. EEXIST for a registered
+     * one, ENOENT for an unknown object, EINVAL for a nil `version_id` or one
+     * that names an object or belongs to another.
+     */
+    void give_up_version(const RawstdUUID& id, const RawstdUUID& version_id);
+
     uint64_t commit_version(
         const RawstdUUID& idempotency_key, const RawstdUUID& id,
         const RawstdUUID& version_id, const std::vector<VersionMember>& members
