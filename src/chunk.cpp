@@ -2320,7 +2320,9 @@ struct Chunk::RegisterTransport {
             ~Answered() { barrier.advance(); }
         } answered{data_answered};
         auto reply = co_await accept_member(index, ballot, value, next);
-        data_accepted += reply.ok;
+        // A leaving member takes no data: the witness does not move on its
+        // vote alone.
+        data_accepted += reply.ok && !chunk._control->leaving(index);
         co_return reply;
     }
 
