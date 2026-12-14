@@ -716,7 +716,7 @@ private:
     bool _valid = false;
     std::atomic<bool> _dirty{false};
     std::atomic<bool> _frozen{false};
-    std::atomic<bool> _unresolved{false};
+    std::atomic<bool> _superseded{false};
     std::vector<std::unique_ptr<rawstd::Fsm<MemberState>>> _states;
     uint64_t _size = 0;
     MirrorConfig _configuration{};
@@ -889,16 +889,16 @@ public:
         return _dirty.load(std::memory_order_acquire);
     }
     bool frozen() const noexcept {
-        return _frozen.load(std::memory_order_acquire) ||
-               _unresolved.load(std::memory_order_acquire);
+        return _frozen.load(std::memory_order_acquire) || superseded();
     }
-    // Set while the membership the register holds is not one this
-    // writer can follow; the quorum's own recovery does not end it.
-    void set_unresolved(bool unresolved) noexcept {
-        _unresolved.store(unresolved, std::memory_order_release);
+    // Set for good once the register holds a membership these Chunks were not
+    // opened on: they take no write from then on, and the chunk is opened
+    // anew, with a control of its own.
+    void set_superseded() noexcept {
+        _superseded.store(true, std::memory_order_release);
     }
-    bool unresolved() const noexcept {
-        return _unresolved.load(std::memory_order_acquire);
+    bool superseded() const noexcept {
+        return _superseded.load(std::memory_order_acquire);
     }
     RawstdUUID revision() {
         std::lock_guard<std::mutex> lock(_mutex);
@@ -1278,7 +1278,7 @@ std::shared_ptr<rawstor::MirrorControl> shared_control(
     };
     std::weak_ptr<rawstor::MirrorControl>& slot = registry[key];
     std::shared_ptr<rawstor::MirrorControl> ret = slot.lock();
-    if (!ret) {
+    if (!ret || ret->superseded()) {
         ret = std::make_shared<rawstor::MirrorControl>(locations);
         slot = ret;
         return ret;
@@ -1709,8 +1709,10 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     // every other one of this process; any other open has one of its own.
     // The transition lock is held across the whole open, so it never reads
     // the members' records halfway through another Chunk's transition.
+    // One copy of an `mds` object is shared too: its membership may move on.
     bool shared = (flags & RAWSTOR_READONLY) == 0 &&
-                  rawstd_uuid_is_nil(&version_id) && locations.size() > 1;
+                  rawstd_uuid_is_nil(&version_id) &&
+                  (locations.size() > 1 || mds);
     // Whether the members' registers may name another membership to open:
     // the live chunk of an `mds` object, opened to be trusted.
     const bool follows = mds && rawstd_uuid_is_nil(&version_id) &&
@@ -2416,6 +2418,9 @@ rawstd::Task<void> Chunk::_decide(
                     (!first && !rawstor_object_same_membership(
                                    &current.config, &value.config, 0
                                ))) {
+                    if (current.config.epoch > c.epoch()) {
+                        _expect_membership(current);
+                    }
                     foreign = current;
                     return std::nullopt;
                 }
@@ -2442,7 +2447,7 @@ rawstd::Task<void> Chunk::_decide(
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
     if (foreign) {
-        co_await _follow(*foreign);
+        _expect_membership(*foreign);
         {
             std::lock_guard<std::mutex> guard(c.mutex());
             _adopt_locked(*foreign);
@@ -2507,7 +2512,11 @@ rawstd::Task<void> Chunk::_adopt() {
     MirrorConfig decided;
     try {
         decided = co_await c.proposer().change(
-            transport, [](const MirrorConfig&) -> std::optional<MirrorConfig> {
+            transport,
+            [&](const MirrorConfig& current) -> std::optional<MirrorConfig> {
+                if (current.config.epoch > c.epoch()) {
+                    _expect_membership(current);
+                }
                 return std::nullopt;
             }
         );
@@ -2519,9 +2528,6 @@ rawstd::Task<void> Chunk::_adopt() {
         c.freeze_locked();
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
-    if (decided.config.epoch > c.epoch_locked()) {
-        co_await _follow(decided);
-    }
     std::lock_guard<std::mutex> guard(c.mutex());
     if (decided.config.epoch > c.epoch_locked()) {
         _adopt_locked(decided);
@@ -2529,60 +2535,32 @@ rawstd::Task<void> Chunk::_adopt() {
 }
 
 /*
- * Checks that this writer's members are the ones the membership `v` names,
- * before the writer takes `v` over: a membership with the same members
- * (only the voters and the phase differ) is followed by the voters the
- * members' own records give; one the MDS cannot show, or one that names
- * other members, is not -- the writer would acknowledge writes to a set
- * that is not the chunk's. It stops acknowledging, as for a lost quorum
- * (EIO), until a later read of the register shows a membership it can
- * follow.
+ * The members of a Chunk stay the ones it was opened on. A register that names
+ * another membership -- other members, or other voters among them -- is not
+ * taken over: the chunk is superseded and the transition refused (EIO), and
+ * whoever holds the Chunk opens the chunk anew.
  */
-rawstd::Task<void> Chunk::_follow(const MirrorConfig& v) {
+void Chunk::_expect_membership(const MirrorConfig& v) {
     MirrorControl& c = *_control;
     RawstdUUID revision;
     memcpy(&revision, v.config.revision, sizeof(revision));
     if (rawstd_uuid_is_nil(&revision)) {
-        co_return;
+        return;
     }
     const RawstdUUID known = c.revision();
     if (rawstd_uuid_cmp(&revision, &known) == 0) {
-        co_return;
+        return;
     }
-
-    bool same = false;
     if (_mds) {
-        try {
-            const mds::WireChunkMembership record =
-                co_await _resolve_membership(
-                    _queue, *_mds, _id, _offset, revision
-                );
-            const std::vector<rawstd::URI> locations = member_locations(record);
-            const size_t data_members = data_slots(record);
-            same = locations.size() == _members.size();
-            for (size_t i = 0; same && i < _members.size(); ++i) {
-                same = locations[i].str() == _members[i].location.str() &&
-                       _members[i].witness == (i >= data_members);
-            }
-            if (same) {
-                std::lock_guard<std::mutex> guard(c.mutex());
-                c.set_leaving_locked(leaving_slots(record));
-            }
-        } catch (const std::system_error& e) {
-            rawstd_warning(
-                "Cannot resolve the chunk's membership: %s\n", e.what()
-            );
-        }
-    }
-    if (!same) {
+        rawstd_info("The chunk's membership changed: it is opened anew\n");
+    } else {
         rawstd_error(
             "The chunk's membership changed and cannot be followed: "
             "writes are not acknowledged\n"
         );
-        c.set_unresolved(true);
-        RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
-    c.set_unresolved(false);
+    c.set_superseded();
+    RAWSTD_THROW_SYSTEM_ERROR(EIO);
 }
 
 rawstd::Task<mds::WireChunkMembership> Chunk::_resolve_membership(
@@ -3052,7 +3030,15 @@ void Chunk::_reconcile_sync_set() {
     c.set_unhealed_locked(unhealed, reference);
 }
 
+bool Chunk::superseded() const noexcept {
+    return _control && _control->superseded();
+}
+
 rawstd::Task<void> Chunk::_with_dirty() {
+    if (superseded()) {
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
+
     if (_members.size() == 1) {
         co_return;
     }
@@ -3061,17 +3047,6 @@ rawstd::Task<void> Chunk::_with_dirty() {
     // must not each start a barrier.
     while (_meta_gate.running()) {
         co_await _meta_gate.settle();
-    }
-
-    if (_control->unresolved()) {
-        // Reads the register again before the pause rejects the write: a
-        // membership that can be followed now ends it.
-        co_await _lock();
-        try {
-            co_await _adopt();
-        } catch (const std::system_error&) {
-        }
-        _unlock();
     }
 
     if (_control->frozen()) {
@@ -3582,6 +3557,11 @@ rawstd::Task<size_t> Chunk::_fan_out_write_once(
     }
 
     if (st->failed.empty() && !leaving) {
+        if (superseded()) {
+            // Repeated on the chunk opened anew: no failure of this Chunk.
+            outcome.done = true;
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        }
         if (_control->frozen() || _below_write_quorum(_quorum_members())) {
             RAWSTD_THROW_SYSTEM_ERROR(EIO);
         }
@@ -5630,7 +5610,11 @@ rawstd::Task<void> Chunk::close(bool clean) {
     _closing = true;
     bool flush_failed = false;
     try {
-        co_await flush();
+        // A superseded chunk has nothing to flush: what it has not
+        // acknowledged is repeated on the chunk opened anew.
+        if (!superseded()) {
+            co_await flush();
+        }
     } catch (const std::system_error& e) {
         flush_failed = true;
         rawstd_error(

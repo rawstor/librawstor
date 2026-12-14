@@ -14,6 +14,7 @@
 #include <rawstor/protocol.h>
 #include <rawstor/target.h>
 
+#include <rawstd/coro.hpp>
 #include <rawstd/uri.hpp>
 
 #include <rawstd/gpp.hpp>
@@ -678,8 +679,15 @@ protected:
         config.target.member = !old;
         config.role = role;
         // The executor's ballots: the joint value's above the add one's, on
-        // every member.
-        const RawstorObjectBallot ballot{joint ? 101u : 100u, 1};
+        // every member, and above what a writer has used there.
+        const RawstorObjectMeta held = meta(location);
+        const RawstorObjectBallot ballot{
+            std::max<uint64_t>(
+                {joint ? 101u : 100u, held.promised.counter + 1,
+                 held.accepted.counter + 1}
+            ),
+            1
+        };
         rawstor::Target t(rawstd::URI::uriv(copy_target(location).c_str()));
         RawstorObjectMeta reply{};
         ASSERT_TRUE(
@@ -731,6 +739,66 @@ TEST_F(MoveTest, an_open_completes_a_half_sent_commit) {
     decide(_old, RAWSTOR_OBJECT_PHASE_ADD, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     write_and_check();
+}
+
+// The writer is open on the old copy alone when the commit reaches it.
+TEST_F(MoveTest, a_running_writer_follows_a_move) {
+    rawstor::Target target(rawstd::URI::uriv(object().c_str()));
+    auto writer = run(*_queue, target.open(*_queue, 0));
+    run(*_queue, writer->pwrite("first!", 6, 0, true));
+
+    decide(_old, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+
+    EXPECT_EQ(run(*_queue, writer->pwrite("after!", 6, 0, true)), 6u);
+    run(*_queue, writer->close());
+    EXPECT_EQ(read(*_queue, copy_target(_new)), "after!");
+}
+
+// The writer opened the chunk with both copies, at the add record, when the
+// commit reaches them: the list of members stays.
+TEST_F(MoveTest, a_running_writer_on_both_copies_follows_a_move) {
+    decide(_old, RAWSTOR_OBJECT_PHASE_ADD, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    decide(_new, RAWSTOR_OBJECT_PHASE_ADD, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    rawstor::Target target(rawstd::URI::uriv(object().c_str()));
+    auto writer = run(*_queue, target.open(*_queue, 0));
+    run(*_queue, writer->pwrite("first!", 6, 0, true));
+
+    decide(_old, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+
+    EXPECT_EQ(run(*_queue, writer->pwrite("after!", 6, 0, true)), 6u);
+    run(*_queue, writer->close());
+    EXPECT_EQ(read(*_queue, copy_target(_new)), "after!");
+}
+
+// Two queues of one process hold the chunk open: once one of them has written
+// through the new copy, the other reads and writes there too.
+TEST_F(MoveTest, every_queue_follows_a_move) {
+    rawstor::Target target(rawstd::URI::uriv(object().c_str()));
+    auto first = run(*_queue, target.open(*_queue, 0));
+    auto second = run(*_queue, target.open(*_queue, 0));
+
+    decide(_old, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+
+    // Writes under way at the change are all repeated on the new copy.
+    const std::string parts = "after!";
+    auto write_one = [&](size_t i) {
+        return first->pwrite(parts.data() + i, 1, i, false);
+    };
+    run(*_queue, rawstd::gather(parts.size(), write_one));
+    run(*_queue, first->flush());
+
+    std::string held(parts.size(), '\0');
+    EXPECT_EQ(run(*_queue, second->pread(held.data(), held.size(), 0)), 6u);
+    EXPECT_EQ(held, parts);
+    EXPECT_EQ(run(*_queue, second->pwrite("second", 6, 0, true)), 6u);
+
+    run(*_queue, first->close());
+    run(*_queue, second->close());
+    EXPECT_EQ(read(*_queue, copy_target(_new)), "second");
+    EXPECT_EQ(read(*_queue, copy_target(_old)), "before");
 }
 
 // A mirrored chunk with a witness that a plan takes to three mirrors: the
@@ -976,6 +1044,27 @@ TEST_F(MirrorsTest, a_commit_and_its_publication_are_followed) {
     EXPECT_EQ(read(*_queue, object(), RAWSTOR_FORCE), "after!");
     publish();
     write_and_check("again!");
+}
+
+// A writer that stays open goes through both changes.
+TEST_F(MirrorsTest, a_running_writer_follows_a_commit_and_its_publication) {
+    rawstor::Target target(rawstd::URI::uriv(object().c_str()));
+    auto writer = run(*_queue, target.open(*_queue, 0));
+    run(*_queue, writer->pwrite("first!", 6, 0, true));
+
+    decide(RAWSTOR_OBJECT_PHASE_JOINT);
+    EXPECT_EQ(run(*_queue, writer->pwrite("after!", 6, 0, true)), 6u);
+
+    decide(RAWSTOR_OBJECT_PHASE_SETTLED);
+    publish();
+    EXPECT_EQ(run(*_queue, writer->pwrite("again!", 6, 0, true)), 6u);
+    run(*_queue, writer->flush());
+    run(*_queue, writer->close());
+
+    for (size_t i = 0; i < data_members; ++i) {
+        EXPECT_EQ(read(*_queue, copy_target(i), RAWSTOR_FORCE), "again!")
+            << _members.slots[i].location;
+    }
 }
 
 } // namespace

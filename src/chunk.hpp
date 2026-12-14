@@ -134,7 +134,7 @@ private:
     rawstd::Task<void> _adopt();
     // Throws EIO, and pauses acknowledgements, unless the members this
     // Chunk writes to are the ones `v` names.
-    rawstd::Task<void> _follow(const MirrorConfig& v);
+    void _expect_membership(const MirrorConfig& v);
     // The membership `revision` of the chunk as `mds` records it, asked
     // through a connection of its own that lasts for the call.
     static rawstd::Task<mds::WireChunkMembership> _resolve_membership(
@@ -597,6 +597,16 @@ public:
     // last chunk -- or size, for an unchunked object -- to learn the
     // object's total size without a separate wire round trip.
     inline const RawstorObjectSpec& spec() const noexcept { return _spec; }
+
+    inline const RawstdUUID& id() const noexcept { return _id; }
+    inline uint64_t offset() const noexcept { return _offset; }
+    inline const std::optional<rawstd::URI>& mds() const noexcept {
+        return _mds;
+    }
+
+    // Set once the chunk's membership is no longer the one this Chunk was
+    // opened on: it takes no write, and the chunk is to be opened anew.
+    bool superseded() const noexcept;
 
     rawstd::Task<size_t> pread(void* buf, size_t size, uint64_t offset);
 

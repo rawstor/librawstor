@@ -41,6 +41,43 @@ class Target;
 // the complete type its own method bodies need.
 class Chunk;
 
+// One chunk of an open object: the Chunk that serves it, replaced by another
+// one when the chunk's membership changes under a writer.
+class ChunkHandle final {
+private:
+    struct Generation {
+        std::unique_ptr<Chunk> chunk;
+        // The operations running on `chunk`: a replaced one is closed by
+        // the last of them.
+        size_t users = 0;
+    };
+
+    std::shared_ptr<Generation> _current;
+    rawstd::Gate _reopening;
+
+    rawstd::Task<void> _reopen(rawio::Queue& queue);
+
+public:
+    ChunkHandle() noexcept;
+    ChunkHandle(const ChunkHandle&) = delete;
+    ChunkHandle(ChunkHandle&&) noexcept;
+    ~ChunkHandle();
+    ChunkHandle& operator=(const ChunkHandle&) = delete;
+    ChunkHandle& operator=(ChunkHandle&&) noexcept;
+
+    void set(std::unique_ptr<Chunk> chunk);
+    Chunk* get() const noexcept;
+
+    // Runs `op` on the Chunk serving the chunk, and again on the one that
+    // replaces it if it was refused for a membership that moved on.
+    template <class Op>
+    rawstd::Task<size_t> run(rawio::Queue& queue, Op op);
+
+    rawstd::Task<void> flush(rawio::Queue& queue);
+
+    rawstd::Task<void> close(rawio::Queue& queue, bool clean);
+};
+
 /*
  * The client-facing entity a target addresses (`architecture.md`:
  * "Object = group of chunks"): routes I/O onto one or
@@ -141,7 +178,7 @@ public:
 // chunk-index lookup.
 class SingleChunkObject final : public Object {
 private:
-    std::unique_ptr<Chunk> _chunk;
+    ChunkHandle _chunk;
 
     // Object is only ever built by Target::open() (a friend), which has
     // already opened `chunk` by the time it constructs this -- unlike
@@ -210,7 +247,7 @@ private:
     // derivable from the index alone.
     struct ChunkEntry {
         std::vector<rawstd::URI> locations;
-        std::unique_ptr<Chunk> chunk;
+        ChunkHandle chunk;
         // Single-flight lazy open: concurrent I/O touching the same
         // not-yet-open chunk must not each open it independently.
         // begin() when the first touch starts opening it, end() once it
@@ -258,11 +295,11 @@ private:
     // `index * _chunk_size` as this chunk's own offset -- the positional
     // addressing scheme Target::open() already validated the target
     // string against before ever constructing this object.
-    rawstd::Task<Chunk*> _chunk(uint32_t index);
+    rawstd::Task<ChunkHandle*> _chunk(uint32_t index);
 
     // Every chunk opened so far, in order -- the ones flush()/close() act
     // on.
-    std::vector<Chunk*> _open_chunks() const;
+    std::vector<ChunkHandle*> _open_chunks();
 
     // Splits [offset, offset+size) at _chunk_size boundaries.
     std::vector<ObjectSegment> _segments(uint64_t offset, size_t size) const;

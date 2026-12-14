@@ -20,6 +20,8 @@
 
 namespace rawstor {
 
+class Chunk;
+
 // A target URI's own trailing path identity, in one of three shapes:
 // - Physical, with a bound version: `/<uuid>/<offset>/<version_id>`
 //   -- offset always an explicit segment (even "0"), the convention
@@ -365,6 +367,13 @@ public:
     // RAWSTOR_READONLY (EINVAL otherwise), which is then threaded through
     // every layer down to the final open (Chunk::create(), Slot::open(),
     // Backend::set_object()/set_version()).
+    // Opens the live chunk at `offset` of the object `id` of `mds` for
+    // writing, on the members the MDS names now.
+    static rawstd::Task<std::unique_ptr<Chunk>> open_chunk(
+        rawio::Queue& queue, const rawstd::URI& mds, const RawstdUUID& id,
+        uint64_t offset
+    );
+
     rawstd::Task<std::unique_ptr<Object>>
     open(rawio::Queue& queue, int flags) const;
 

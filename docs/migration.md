@@ -20,8 +20,7 @@ document's own numbering (see [Implementation stages](#implementation-stages));
 | Reconstruct completes or aborts an interrupted change through the register | 1 | ❌ | [Recovery](#reconstructing-after-loss-of-the-mds-database) |
 | Quorum over voters; joint decision for a change of voters | 1 | ✅ | A `Chunk` counts the write quorum, the open, the register's prepare and accept over the voters its members' records name: a majority of `source`, and of `target` as well in a joint change; a non-voter never counts (`Voters`, `src/chunk.cpp`, `Proposer::set_quorum()`, `librawstd/include/rawstd/caspaxos.hpp`; `MirrorQuorumTest`). A leaving member takes no data, accepts the joint value and counts for the previous voters, so the next decision completes a commit that reached only part of them (`MoveTest`); [Completing a commit](#completing-a-commit) |
 | An open follows the registers: a chunk whose members name another membership than the published one is opened on the members of that one | 1 | ✅ | `Chunk::create()`, `RESOLVE_MEMBERSHIP`; `MoveTest`, `MirrorsTest`; [Following a change](#how-a-writer-follows-a-change). A process that holds the chunk open on other members gets `-EINVAL` |
-| A running writer notices a new membership revision, resolves it by `RESOLVE_MEMBERSHIP` and pauses acknowledgements when its members are not the ones the revision names | 1 | ✅ | [Following a change](#how-a-writer-follows-a-change) |
-| A running writer takes the members of a changed membership over (a new member list under live I/O) | 1 | ❌ | [Following a change](#how-a-writer-follows-a-change): the members of a chunk are fixed positions of its mirror state, shared by every Chunk of the process, so a changed list needs a new mirror state and a switch of all of them |
+| A running writer that finds a new membership revision in the register opens the chunk anew, on the members of that one, and repeats what was refused | 1 | ✅ | `Chunk::_expect_membership()`, `ChunkHandle` (`src/object.cpp`); `MoveTest`, `MirrorsTest`; [Following a change](#how-a-writer-follows-a-change) |
 | A running writer reaches the MDS after the MDS moved | 1 | ❌ | [Following a change](#how-a-writer-follows-a-change): a writer keeps the address it was opened with and has no other |
 | Placement of added slots in failure domains the kept members are not in | 2 | ✅ | `place_chunk()` with the members it keeps (`mds/src/placement.cpp`); `PlacementTest`; [MDS side](#mds-side) |
 | MDS operation and plan records, ownership leases | 2 | ✅ | `ObjectStore::operation_*`, `plan_*` (`mds/src/store.cpp`); `PlanTest`; [MDS side](#mds-side) |
@@ -451,33 +450,36 @@ stage 1 lands.
 
 ### How a writer follows a change
 
-An attached writer such as `rawstor-vhost` keeps the MDS target and caches
-immutable membership records by object, chunk and revision. On `-ESTALE`
-it reads the register. A health-only epoch change preserves revision, so the
-writer can reconstruct local roles against its cached targets without
-MDS. A new revision requires `RESOLVE_MEMBERSHIP` for that exact membership, even if
-slot addresses have not changed. The reply supplies the ordered
-targets, allocation kinds, current and previous voters and phase. Client
-sessions can be reused by target across index changes.
+A writer such as `rawstor-vhost` learns of a change from the register: a
+member refuses its write with `-ESTALE`, or a decision of its own finds
+another value. A health-only epoch change preserves the revision, and the
+writer takes it over on the members it has.
 
-A fresh open gets the published membership for bootstrap and reads `META`
-there. Before using a different revision observed in a reply, it resolves
-that revision and follows the register protocol for its voter sets. A partially accepted
-joint commit follows the [completion rules](#completing-a-commit) before it
-can serve writes. New syncing members receive duplicated writes; departed
-sessions close as directed by the adopted membership.
+A new revision is not taken over, even if the addresses are the same: the
+chunk it has open is superseded and takes no more writes. The object opens
+the chunk anew, on the members the MDS names, the way any open does: it
+resolves the revision the registers name by `RESOLVE_MEMBERSHIP`, and a
+partially accepted joint commit follows the
+[completion rules](#completing-a-commit) before it serves writes. The
+operations the superseded chunk refused are repeated on the new one, and it
+is closed once nothing runs on it. New syncing members receive duplicated
+writes.
+
+The mark is shared by every queue of the process that holds the chunk, one
+copy or several: none of them reads or writes the superseded chunk once one
+of them has found the change.
 
 A writer asks the MDS at the address its target was opened with: it keeps
 that address and no other. If the MDS has moved (a new address, or another
 server in its place), the question gets no answer and the writer is paused
-as below until it is reopened; finding the MDS again is a separate item of
-the plan.
+until it is reopened; finding the MDS again is a separate item of the plan.
 
-A writer pauses acknowledgements when an observed revision is unknown and
-MDS cannot resolve it. It must not infer the new layout from local roles,
-`sync_id`, epoch or a plan's reported phase. On a retired revision it bootstraps from
-the published membership and rereads the register. Ordinary I/O proceeds from
-a matching cached membership without contacting MDS.
+A chunk that cannot be opened anew fails its writes and flushes with `-EIO`,
+and the next one tries again; reads go on from the members it has. A writer
+not opened through an MDS has no way to open it anew. It must not infer the
+new layout from local roles, `sync_id`, epoch or a plan's reported phase.
+
+A reader is not told of a change: reads are not fenced by the epoch.
 
 ### Failure cases
 
