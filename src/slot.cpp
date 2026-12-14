@@ -1,6 +1,7 @@
 #include "slot.hpp"
 
 #include "backend.hpp"
+#include "mds_backend.hpp"
 #include "opts.h"
 #include "telemetry.hpp"
 
@@ -2050,9 +2051,8 @@ Slot::resolve_targets(const RawstdUUID& id, const RawstdUUID& version_id) {
     }
 }
 
-rawstd::Task<std::vector<RawstorObjectConfig>> Slot::resolve_voters(
-    const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision,
-    const std::vector<rawstd::URI>& members
+rawstd::Task<mds::WireChunkMembership> Slot::resolve_membership(
+    const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision
 ) {
     const char* func_name = __FUNCTION__;
     rawstd::TraceEvent trace_event =
@@ -2060,9 +2060,9 @@ rawstd::Task<std::vector<RawstorObjectConfig>> Slot::resolve_voters(
     rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
 
     try {
-        std::vector<RawstorObjectConfig> result = co_await _with_retry(
-            func_name, trace_event, &Backend::resolve_voters, id, offset,
-            revision, members
+        mds::WireChunkMembership result = co_await _with_retry(
+            func_name, trace_event, &Backend::resolve_membership, id, offset,
+            revision
         );
         _finish(t_call);
         co_return result;
