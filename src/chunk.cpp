@@ -4938,7 +4938,7 @@ rawstd::DetachedTask Chunk::_probe_watch(std::weak_ptr<void> alive) {
                     }
                     break;
                 }
-                if (alive.expired()) {
+                if (alive.expired() || _closing) {
                     co_return;
                 }
                 _heal_maybe_start();
