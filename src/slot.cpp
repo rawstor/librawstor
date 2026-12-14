@@ -1632,6 +1632,17 @@ rawstd::Task<RawstorObjectMeta> Slot::open(
         _member = std::move(member);
     }
 
+    // Keep the live state across META even for read-only sessions. The
+    // registry holds weak references, so a concurrent SYNC_ACCEPT could
+    // otherwise raise the epoch and drop the last reference before we
+    // learn the older META response.
+    // A frozen version has its own epoch, independent of the live copy.
+    if (!rawstd_uuid_is_nil(&version_id)) {
+        _read_member = std::make_shared<CopyState>();
+    } else {
+        _read_member = _member ? _member : _copy_state(id, offset);
+    }
+
     // set_object() itself doesn't return the object's meta (see its own
     // doc comment),
     // so this is always its own separate call, win or lose above.
@@ -1680,12 +1691,6 @@ rawstd::Task<RawstorObjectMeta> Slot::open(
         RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
     }
 
-    // A frozen version has its own epoch, independent of the live copy.
-    if (!rawstd_uuid_is_nil(&version_id)) {
-        _read_member = std::make_shared<CopyState>();
-    } else {
-        _read_member = _member ? _member : _copy_state(id, offset);
-    }
     _read_member->learn_epoch(answer->config.epoch);
     _data_bound = true;
     co_return *answer;
