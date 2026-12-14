@@ -321,8 +321,11 @@ private:
     bool _below_write_quorum(const std::vector<bool>& votes) const;
 
     // The members that count for the writes taken now: the in-sync ones, and
-    // a reached member that is leaving, which takes no data and stands for
-    // the previous voters it is one of.
+    // a member that is leaving, which takes no data and stands for the
+    // previous voters it is one of. It counts as last reached by the open or
+    // a register round: a write does not ask it. The joint value it is one
+    // of was decided before the first write, and every later decision asks
+    // the member itself.
     std::vector<bool> _quorum_members() const;
 
     // `request` as the copy at `index` records it: the membership of the
