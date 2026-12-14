@@ -1836,6 +1836,9 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     const RawstorObjectMeta* newest = newest_membership(metas);
     if (membership) {
         data_members = membership->data_members;
+    } else if (managed && !rawstd_uuid_is_nil(&version_id)) {
+        // A version of a managed chunk has data copies only, whatever the
+        // live chunk its members' records describe.
     } else if (managed && newest &&
                static_cast<size_t>(newest->config.source.data) +
                        newest->config.source.witnesses ==
