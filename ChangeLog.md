@@ -36,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Retrying an `mds://` resize after an ownership transfer gives the chunk copies the earlier attempt made the current owner instead of leaving the former one.
 - A write that reaches an OST connection while it is being replaced fails and is retried instead of never completing.
 - A version that `rawstor-mds` refuses or whose write barrier did not hold is not registered, its copies are removed and its id cannot be committed afterwards.
+- On macOS, a failed certificate issue or renewal no longer replaces a key symlink with a regular file.
 
 ## [0.3.7] - 2026-11-27
 

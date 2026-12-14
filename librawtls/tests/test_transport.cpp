@@ -360,7 +360,10 @@ TEST_F(TransportTest, PlainSendFailingMidwayBreaksTheConnection) {
     ASSERT_FALSE(first.done());
 
     // The peer ends the connection; the send fails with a frame half sent.
-    ASSERT_EQ(shutdown(pair.fds[1], SHUT_RDWR), 0);
+    // close(), not shutdown(): on macOS the peer's shutdown() need not fail a
+    // send that waits for room.
+    ASSERT_EQ(close(pair.fds[1]), 0);
+    pair.fds[1] = -1;
     ASSERT_TRUE(pump(*queue, [&]() { return first.done(); }));
     EXPECT_THROW(first.get(), std::system_error);
 
