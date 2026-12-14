@@ -1648,8 +1648,9 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
                   rawstd_uuid_is_nil(&version_id) && locations.size() > 1;
     // Whether the members' registers may name another membership to open:
     // the live chunk of an `mds` object, opened to be trusted.
-    const bool follows =
-        mds && rawstd_uuid_is_nil(&version_id) && (flags & RAWSTOR_FORCE) == 0;
+    const bool follows = mds && rawstd_uuid_is_nil(&version_id) &&
+                         (flags & (RAWSTOR_FORCE | RAWSTOR_READONLY)) !=
+                             (RAWSTOR_FORCE | RAWSTOR_READONLY);
     std::shared_ptr<MirrorControl> control;
     // Whether the process holds the chunk open on other members than these:
     // an error, unless the register turns out to name those.
@@ -2015,7 +2016,9 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     // it's actually trustworthy enough to open from (the single-member
     // shortcut, or _reconcile_sync_set()'s own quorum/split-brain/no-
     // trusted-member analysis) is the constructor's own job from here.
-    {
+    // An open that was given no record says nothing about the members another
+    // Chunk of this process knows to be leaving.
+    if (membership) {
         std::lock_guard<std::mutex> guard(control->mutex());
         control->set_leaving_locked(leaving);
     }
@@ -3785,7 +3788,8 @@ rawstd::DetachedTask Chunk::_resync_maybe_start(bool heal) {
                     co_return;
                 }
                 for (size_t i = 0; i < _members.size(); ++i) {
-                    accepting[i] = _state(i) == MemberState::IN_SYNC;
+                    accepting[i] = _state(i) == MemberState::IN_SYNC ||
+                                   c.leaving_locked(i);
                 }
                 accepting[idx] = true;
             }
@@ -4474,7 +4478,8 @@ rawstd::Task<void> Chunk::_exclude_syncing(size_t idx, bool own) {
     {
         std::lock_guard<std::mutex> guard(c.mutex());
         for (size_t i = 0; i < _members.size(); ++i) {
-            accepting[i] = _state(i) == MemberState::IN_SYNC;
+            accepting[i] =
+                _state(i) == MemberState::IN_SYNC || c.leaving_locked(i);
         }
     }
     RegisterTransport transport{

@@ -141,10 +141,11 @@ T run(rawio::Queue& queue, rawstd::Task<T> task) {
 }
 
 void write(
-    rawio::Queue& queue, const std::string& target, const std::string& data
+    rawio::Queue& queue, const std::string& target, const std::string& data,
+    int flags = 0
 ) {
     rawstor::Target t(rawstd::URI::uriv(target.c_str()));
-    auto object = run(queue, t.open(queue, 0));
+    auto object = run(queue, t.open(queue, flags));
     EXPECT_EQ(
         run(queue, object->pwrite(data.data(), data.size(), 0, true)),
         data.size()
@@ -713,6 +714,15 @@ TEST_F(MoveTest, an_open_follows_a_committed_move) {
     decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     EXPECT_EQ(read(*_queue, object()), "before");
     write_and_check();
+}
+
+// RAWSTOR_FORCE changes nothing for a writable open.
+TEST_F(MoveTest, a_forced_writable_open_follows_too) {
+    decide(_old, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    write(*_queue, object(), "after!", RAWSTOR_FORCE);
+    EXPECT_EQ(read(*_queue, copy_target(_new)), "after!");
+    EXPECT_EQ(read(*_queue, copy_target(_old)), "before");
 }
 
 // The commit reached the added copy only: the open learns of it from that
