@@ -254,7 +254,12 @@ public:
         if (unlink(previous._tmp.c_str()) != 0) {
             raise(errno, "Cannot prepare backup of " + _file);
         }
-        bool existed = link(_file.c_str(), previous._tmp.c_str()) == 0;
+        // Not link(): whether it follows a symlink is up to the system, and
+        // macOS does.
+        bool existed =
+            linkat(
+                AT_FDCWD, _file.c_str(), AT_FDCWD, previous._tmp.c_str(), 0
+            ) == 0;
         if (!existed && errno != ENOENT) {
             raise(errno, "Cannot preserve " + _file);
         }
