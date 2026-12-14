@@ -4173,6 +4173,7 @@ rawstd::DetachedTask Chunk::_resync_run(uint64_t generation) {
                 break;
             }
 
+            const uint64_t read_epoch = _epoch();
             auto source_ok = [&](size_t i) {
                 return !(heal && i == idx) && !_members[i].witness &&
                        _state(i) == MemberState::IN_SYNC && _members[i].slot &&
@@ -4215,8 +4216,9 @@ rawstd::DetachedTask Chunk::_resync_run(uint64_t generation) {
             size_t result = 0;
             int error = 0;
             try {
-                result =
-                    co_await _members[src].slot->pread(buf.data(), len, off);
+                result = co_await _members[src].slot->pread(
+                    buf.data(), len, off, read_epoch
+                );
             } catch (const std::system_error& e) {
                 error = e.code().value();
             }
@@ -4936,7 +4938,7 @@ rawstd::DetachedTask Chunk::_probe_watch(std::weak_ptr<void> alive) {
                     }
                     break;
                 }
-                if (alive.expired()) {
+                if (alive.expired() || _closing) {
                     co_return;
                 }
                 _heal_maybe_start();
@@ -5169,6 +5171,8 @@ rawstd::Task<size_t> Chunk::_read(
     uint64_t offset, std::function<rawstd::Task<size_t>(Slot&)> issue,
     std::function<void(std::vector<char>&, size_t)> copy_to
 ) {
+    // Keep the epoch captured by issue before replica selection, even if
+    // the configuration changes while checking candidates.
     std::vector<size_t> order;
     order.reserve(_members.size());
     for (size_t i = 0; i < _members.size(); ++i) {
@@ -5269,6 +5273,11 @@ rawstd::Task<size_t> Chunk::_read(
                 co_return result;
             } catch (const std::system_error& e) {
                 int error = e.code().value();
+                // A newer configuration invalidates the choice of replicas.
+                // Do not fall back to a potentially excluded copy.
+                if (error == ESTALE) {
+                    throw;
+                }
                 rawstd_warning(
                     "Mirror member read failed: %s: %s; trying next member\n",
                     _member_str(_members[idx]).c_str(), strerror(error)
@@ -5359,8 +5368,8 @@ rawstd::Task<size_t> Chunk::pread(void* buf, size_t size, uint64_t offset) {
     try {
         size_t result = co_await _read(
             offset,
-            [buf, size, offset](Slot& slot) {
-                return slot.pread(buf, size, offset);
+            [buf, size, offset, epoch = _epoch()](Slot& slot) {
+                return slot.pread(buf, size, offset, epoch);
             },
             [buf](std::vector<char>& dst, size_t n) {
                 memcpy(dst.data(), buf, n);
@@ -5388,8 +5397,8 @@ Chunk::preadv(iovec* iov, unsigned int niov, size_t size, uint64_t offset) {
     try {
         size_t result = co_await _read(
             offset,
-            [iov, niov, size, offset](Slot& slot) {
-                return slot.preadv(iov, niov, size, offset);
+            [iov, niov, size, offset, epoch = _epoch()](Slot& slot) {
+                return slot.preadv(iov, niov, size, offset, epoch);
             },
             [iov, niov](std::vector<char>& dst, size_t n) {
                 rawstd_iovec_to_buf(iov, niov, 0, dst.data(), n);

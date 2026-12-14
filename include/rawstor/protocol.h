@@ -502,12 +502,12 @@ struct RawstorFrameVersionEntry {
 // ignore on receipt). `flags` is a RAWSTOR_FLAG_* bitmask, shared across
 // every command that uses it: WRITE sets RAWSTOR_FLAG_SYNC and/or
 // RAWSTOR_FLAG_RESYNC, WRITE_ZEROES also RAWSTOR_FLAG_UNMAP, and DISCARD
-// leaves the byte unused (0). `epoch` (WRITE/DISCARD/WRITE_ZEROES; FLUSH
+// leaves the byte unused (0). `epoch` (READ/WRITE/DISCARD/WRITE_ZEROES; FLUSH
 // carries it in RawstorFrameBasicPayload::val) is the epoch of the
-// configuration the writer uses: the server refuses the request with
+// configuration the client uses: the server refuses the request with
 // -ESTALE when the copy's accepted configuration is newer, or when the copy
 // has a record and the request carries 0 (docs/multiattach.md, "Epoch on
-// writes"). READ leaves it 0.
+// I/O").
 struct RawstorFrameIOPayload {
     uint64_t offset;
     uint64_t hash;

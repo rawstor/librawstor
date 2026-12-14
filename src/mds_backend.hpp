@@ -329,10 +329,11 @@ public:
     rawstd::Task<void> leave() override;
 
     rawstd::Task<size_t>
-    pread(void* buf, size_t size, uint64_t offset) override;
+    pread(void* buf, size_t size, uint64_t offset, uint64_t epoch) override;
 
     rawstd::Task<size_t> preadv(
-        iovec* iov, unsigned int niov, size_t size, uint64_t offset
+        iovec* iov, unsigned int niov, size_t size, uint64_t offset,
+        uint64_t epoch
     ) override;
 
     rawstd::Task<size_t> pwrite(

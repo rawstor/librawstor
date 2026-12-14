@@ -303,7 +303,7 @@ TEST(BlkBackendTest, write_zeroes_zeroes_the_range) {
 
     std::vector<unsigned char> readback(payload.size());
     EXPECT_EQ(
-        run(*queue, backend->pread(readback.data(), readback.size(), 0)),
+        run(*queue, backend->pread(readback.data(), readback.size(), 0, 0)),
         readback.size()
     );
     EXPECT_TRUE(
@@ -341,7 +341,7 @@ TEST(BlkBackendTest, write_zeroes_unmap_zeroes_the_range) {
 
     std::vector<unsigned char> readback(payload.size());
     EXPECT_EQ(
-        run(*queue, backend->pread(readback.data(), readback.size(), 0)),
+        run(*queue, backend->pread(readback.data(), readback.size(), 0, 0)),
         readback.size()
     );
     EXPECT_TRUE(
@@ -379,7 +379,7 @@ TEST(BlkBackendTest, write_zeroes_sync_zeroes_the_range) {
 
     std::vector<unsigned char> readback(payload.size());
     EXPECT_EQ(
-        run(*queue, backend->pread(readback.data(), readback.size(), 0)),
+        run(*queue, backend->pread(readback.data(), readback.size(), 0, 0)),
         readback.size()
     );
     EXPECT_TRUE(

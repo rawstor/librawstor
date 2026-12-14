@@ -370,10 +370,12 @@ public:
     );
 
     virtual rawstd::Task<size_t>
-    pread(void* buf, size_t size, uint64_t offset) = 0;
+    pread(void* buf, size_t size, uint64_t offset, uint64_t epoch) = 0;
 
-    virtual rawstd::Task<size_t>
-    preadv(iovec* iov, unsigned int niov, size_t size, uint64_t offset) = 0;
+    virtual rawstd::Task<size_t> preadv(
+        iovec* iov, unsigned int niov, size_t size, uint64_t offset,
+        uint64_t epoch
+    ) = 0;
 
     // Slot admits requests by epoch and coordinates resync ranges. The
     // context travels with remote requests so the destination enforces its

@@ -21,11 +21,11 @@ separately.
 | Live writer count in `META` | 1 | ✅ | `RawstorObjectMeta.writers` |
 | A `rawstor-ost` data session opens one copy through a Slot | 1 | ✅ | [Mirroring](mirroring.md#one-copy-per-server) |
 | The request carries the receiver's own role | 1 | ✅ | [Mirroring](mirroring.md#states-and-roles), `config.role` in `SYNC_ACCEPT` |
-| `epoch` on write frames, `-ESTALE` below the copy's epoch, drain on raise | 1 | ✅ | `src/slot.cpp` (`Admission`) |
+| `epoch` on I/O frames, `-ESTALE` below the copy's epoch, drain writes on raise | 1 | ✅ | `src/slot.cpp` (`Admission`) |
 | `RESYNC` flag on writes; client-write record of a syncing or healing copy | 1 | ✅ | `src/slot.cpp` (`Resync`) |
 | `Proposer<V>`: a change as a coroutine over a pluggable transport | 2 | ✅ | `librawstd/include/rawstd/caspaxos.hpp`, [CASPaxos](caspaxos.md#api) |
 | Every transition of the client through the register: dirty gate, exclusion, resync start and rejoin, end of a heal | 2 | ✅ | `src/chunk.cpp` (`Chunk::_decide()`, `_record()`) |
-| The client stamps writes with its chunk configuration epoch | 1 | ✅ | ordinary Chunk operations supply the current epoch |
+| The client stamps reads and writes with its chunk configuration epoch | 1 | ✅ | ordinary Chunk operations supply the current epoch |
 | Adoption of the register value on `-ESTALE` from another writer process | 2 | ✅ | `src/chunk.cpp` (`Chunk::_adopt()`, `_adopt_locked()`, `_fan_out_write()`) |
 | `LOST` at open and at runtime: repair within the set | 2 | ✅ | `HEALING` retains the vote and receives every write; protected copy and completion clear only the repaired copy's `LOST` (`src/chunk.cpp`, `_lost_watch()`, `_heal_finish()`) |
 | Resync across processes (`resync_owner`, sweep with `RESYNC`, lease of a silent owner) | 2 | ✅ | `src/chunk.cpp` (`_resync_run()`, `_resync_renew()`, `_lease_watch()`, `_resync_release()`) |
@@ -58,7 +58,7 @@ member's behavior that several writer processes need, so that stage 2 is a
 client-side change only: servers are upgraded first. With stage 1 the
 client still runs as the one writer process of a chunk: it makes its
 transitions through the register, never meeting another proposer, and
-stamps its writes with the current chunk configuration epoch.
+stamps its reads and writes with the current chunk configuration epoch.
 
 **Stage 2** lets several processes write. There is no primary: no member,
 server or client is the place every write goes through (unlike Ceph's
@@ -98,11 +98,10 @@ flowchart LR
 | A3 | No write is acknowledged against a configuration that misses a member it should reach | A writer that did not see a resync start never duplicates onto the syncing member, which then rejoins without that write | `epoch` on write frames, `-ESTALE` | members 1, writers 2 |
 | A4 | A rejoining member gets every writer's writes, and the sweep never overwrites one of them | Silent corruption on the rejoined copy | A3, plus the `RESYNC` flag and the copy's record of client writes | members 1, writers 2 |
 
-Reads are not fenced: a writer may read from a copy another writer has
-just excluded, until it learns of the exclusion at its next write or
-transition. The excluded copy holds every write acknowledged before it was
-excluded, so such a read is at worst slightly stale -- the same as reading
-a block another writer is overwriting right now.
+A copy checks the epoch when it admits a read. On `-ESTALE` the client
+stops the read instead of trying another replica under the same configuration.
+An isolated copy that has yet to learn of its exclusion can still serve stale
+data to a reader that also missed the change.
 
 Overlapping writes in flight at once (two writes to the same blocks, the
 second issued before the first completed, from one writer or several)
@@ -132,7 +131,7 @@ memory:
 |---|---|
 | record lock | Serializes every change of the record (`SYNC_PREPARE`, `SYNC_ACCEPT`, the copy's own `DIRTY`/`CLEAN`/`LOST`): read, decide, write back with fsync as one step |
 | `writers` | Sessions open for writing on the copy right now; reported in `META` |
-| `epoch`, admitted writes | Fencing, *Epoch on writes* |
+| `epoch`, admitted writes | Fencing, *Epoch on I/O* |
 | written ranges | While the copy's role is syncing or healing, *Resync across processes* |
 
 All of it is lost with the process. That is deliberate: what a crashed
@@ -298,29 +297,33 @@ the members hold.
 The value carries no `state` of the copy itself: `DIRTY`, `CLEAN` and
 `LOST` stay the copy's own ([Mirroring](mirroring.md#states-and-roles)).
 
-## Epoch on writes
+## Epoch on I/O
 
-`WRITE`, `WRITE_ZEROES`, `DISCARD` and `FLUSH` carry the `epoch` of the
-configuration the writer uses (`FLUSH` in Basic's `val`). A copy whose
+`READ`, `WRITE`, `WRITE_ZEROES`, `DISCARD` and `FLUSH` carry the `epoch` of the
+configuration the client uses (`FLUSH` in Basic's `val`). A copy whose
 accepted `epoch` is higher refuses the request with `-ESTALE`. A copy that
 has a record (every copy of a target created through `Target::create`, one
 member included) refuses a request stamped `0` as well, a `FLUSH` included; `0`
 is admitted only by a copy with no record. Ordinary Chunk operations supply
 their current configuration epoch, and so does a flush a process makes on a
 copy for itself (it stamps the epoch the record holds); OST passes the remote
-writer's epoch directly to its Slot, including zero.
-Cost on the hot path: two atomic operations in the member's memory.
+client's epoch directly to its Slot, including zero.
+
+Scalar, vectored and resync reads use the same check. Read-only sessions
+share the live copy's epoch. A frozen version uses its own recorded epoch.
+Reads do not join the write barrier, so raising the epoch does not wait for
+reads already in flight.
 
 `rawstor-ost` admits every request of a session on the `Slot::CopyState` of
 the copy it is. The member learns its epoch from the record when a
-session opens the copy for writing, and raises it whenever a record with
+session opens the copy, and raises it whenever a record with
 a higher epoch is about to be persisted (an accepted `SYNC_ACCEPT`). Raising refuses the older epoch at once and **waits for
 every write admitted under it to complete** before the record is
 written, so nothing stamped with the old configuration lands once the
 new one is recorded. While it waits it lets go of the record lock -- an
 admitted write may need it for the copy's `DIRTY` mark -- and decides on
 the record as it finds it once it has the lock back. A server with its copy reached through another
-server has no local copy to fence on, and refuses a stamped request with
+server has no local copy to fence on, and refuses a stamped write with
 `-EOPNOTSUPP` rather than let it through.
 
 ```mermaid
@@ -554,7 +557,7 @@ record or frames, so both change in place. Details in
    copies' own `DIRTY`/`CLEAN`/`LOST`, each copy's local role, `LEAVE`, the
    writer count, `-ESTALE`, and the record of client writes for `RESYNC`.
    The client keeps working as one writer process:
-   the current chunk epoch on its writes.
+   the current chunk epoch on its reads and writes.
 
    **Prerequisite for Stage 2: witness support.** ✅ The witness planned in
    [MDS](mds.md#witness) is a durable CASPaxos acceptor of the chunk

@@ -466,7 +466,8 @@ void Backend::meta_decode(
     }
 }
 
-rawstd::Task<size_t> Backend::pread(void* buf, size_t size, uint64_t offset) {
+rawstd::Task<size_t>
+Backend::pread(void* buf, size_t size, uint64_t offset, uint64_t) {
     rawstd_debug(
         "%s(): fd = %d, size = %zu, offset = %" PRIu64 "\n", __FUNCTION__, fd(),
         size, offset
@@ -480,8 +481,9 @@ rawstd::Task<size_t> Backend::pread(void* buf, size_t size, uint64_t offset) {
     co_return result;
 }
 
-rawstd::Task<size_t>
-Backend::preadv(iovec* iov, unsigned int niov, size_t size, uint64_t offset) {
+rawstd::Task<size_t> Backend::preadv(
+    iovec* iov, unsigned int niov, size_t size, uint64_t offset, uint64_t
+) {
     rawstd_debug(
         "%s(): fd = %d, size = %zu, offset = %" PRIu64 "\n", __FUNCTION__, fd(),
         size, offset

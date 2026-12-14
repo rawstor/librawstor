@@ -660,7 +660,7 @@ TEST(OstClientTest, list_reports_every_chunk_offset) {
     EXPECT_EQ(
         client.recv_response().body.res, static_cast<int32_t>(data.size())
     );
-    client.send_read(0, data.size());
+    client.send_read(0, data.size(), 1);
     ASSERT_TRUE(pump_until(queue, [&] {
         return client.bytes_available() >=
                sizeof(RawstorFrameResponse) + data.size();
@@ -672,7 +672,7 @@ TEST(OstClientTest, list_reports_every_chunk_offset) {
     );
     EXPECT_EQ(read_back, data);
     for (uint64_t offset : {uint64_t{4096}, UINT64_MAX}) {
-        client.send_read(offset, 1);
+        client.send_read(offset, 1, 1);
         ASSERT_TRUE(pump_until(queue, [&] {
             return client.bytes_available() >= sizeof(RawstorFrameResponse);
         }));
@@ -1214,10 +1214,10 @@ TEST(OstClientTest, sync_register_promises_and_accepts) {
     EXPECT_EQ(client.recv_response().body.res, 512);
 }
 
-// A write stamped with an epoch below the copy's accepted configuration is
+// A request stamped with an epoch below the copy's accepted configuration is
 // refused with -ESTALE, and so is an unstamped (0) one; one at the current
-// epoch goes through (docs/multiattach.md, "Epoch on writes").
-TEST(OstClientTest, write_below_the_accepted_epoch_is_stale) {
+// epoch goes through (docs/multiattach.md, "Epoch on I/O").
+TEST(OstClientTest, io_below_the_accepted_epoch_is_stale) {
     rawstor::ostserver::tests::TmpDir dir;
     int listen_fd = rawstor::ostserver::Server::bind_listen("127.0.0.1", 0);
     rawstor::ostserver::Server server(256, listen_fd, dir.uri().c_str());
@@ -1248,6 +1248,10 @@ TEST(OstClientTest, write_below_the_accepted_epoch_is_stale) {
     ASSERT_EQ(sync_round_trip(client, queue, accept).ok, 1);
 
     std::string payload = "ping";
+    client.send_read(0, payload.size(), 3);
+    expect_response(RAWSTOR_CMD_READ, -ESTALE);
+    client.send_read(0, payload.size(), 0);
+    expect_response(RAWSTOR_CMD_READ, -ESTALE);
     client.send_write_at_epoch(0, payload.data(), payload.size(), 3);
     expect_response(RAWSTOR_CMD_WRITE, -ESTALE);
     client.send_flush_at_epoch(3);
@@ -1303,7 +1307,7 @@ TEST(OstClientTest, resync_write_preserves_exact_client_ranges) {
         EXPECT_EQ(sync_round_trip(client, queue, frame).ok, 1);
     };
     auto read_all = [&](size_t size) {
-        client.send_read(0, static_cast<uint32_t>(size));
+        client.send_read(0, static_cast<uint32_t>(size), epoch);
         std::string ret(size, '\0');
         EXPECT_TRUE(pump_until(queue, [&] {
             return client.bytes_available() >=
