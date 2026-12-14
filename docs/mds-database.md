@@ -149,6 +149,7 @@ classDiagram
       from_ost
       to_ost
       width
+      size
       state
     }
     class plans {

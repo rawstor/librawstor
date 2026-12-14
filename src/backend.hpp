@@ -183,6 +183,15 @@ public:
         const RawstdUUID& idempotency_key, const RawstdUUID& id, uint64_t offset
     ) = 0;
 
+    // remove() bounded by a plan: the copy goes only if its record names
+    // `plan_id`, or it has no record yet; ESTALE otherwise. The check and the
+    // removal are one operation only under the lock of the copy's record
+    // (Slot::release()), or where the copy is served (ost::Backend).
+    virtual rawstd::Task<void> release(
+        const RawstdUUID& idempotency_key, const RawstdUUID& id,
+        uint64_t offset, const RawstdUUID& plan_id
+    );
+
     // Removes one version previously registered via create_version()
     // below (`version_id`, never nil -- nil is the live version, removed via
     // remove() above). Default: ENOTSUP, covering file::Backend and

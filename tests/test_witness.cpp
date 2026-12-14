@@ -160,6 +160,56 @@ protected:
 };
 } // namespace
 
+// A release bounded by a plan takes only a copy that names that plan, or that
+// has no record yet.
+TEST_F(WitnessTest, a_bounded_release_takes_the_copy_of_its_plan_only) {
+    rawstor::tests::ObjectEnv servers(29605, 29606);
+    spec.size = 65536;
+    spec.width = 1;
+    const RawstdUUID plan = new_id();
+    const RawstdUUID other = new_id();
+    for (const std::string& location :
+         {a.uri(), std::string("ost://127.0.0.1:29606")}) {
+        SCOPED_TRACE(location);
+        id = new_id();
+        auto slot =
+            run(*queue, rawstor::Slot::create(*queue, rawstd::URI(location)));
+        auto allocate = [&] {
+            run(*queue, slot->create(
+                            id, 0, spec, RAWSTOR_MEMBER_DATA,
+                            rawstor::tests::default_owner()
+                        ));
+        };
+
+        allocate();
+        run(*queue, slot->release(id, 0, other));
+        EXPECT_THROW(run(*queue, slot->meta(id, 0)), std::system_error);
+
+        allocate();
+        rawstor::tests::Configuration config{};
+        config.config.epoch = 1;
+        const RawstdUUID revision = new_id();
+        memcpy(config.config.revision, revision.bytes, 16);
+        memcpy(config.config.source.revision, revision.bytes, 16);
+        config.config.source.data = 1;
+        config.config.source.member = 1;
+        memcpy(config.config.plan_id, plan.bytes, 16);
+        config.roles = {RAWSTOR_OBJECT_MEMBER_IN_SYNC};
+        run(*queue, rawstor::tests::force_config(*slot, id, 0, 0, config));
+
+        try {
+            run(*queue, slot->release(id, 0, other));
+            ADD_FAILURE() << "another plan released the copy";
+        } catch (const std::system_error& e) {
+            EXPECT_EQ(e.code().value(), ESTALE);
+        }
+        EXPECT_EQ(run(*queue, slot->meta(id, 0)).size(), 1u);
+        run(*queue, slot->release(id, 0, plan));
+        EXPECT_THROW(run(*queue, slot->meta(id, 0)), std::system_error);
+        run(*queue, slot->close());
+    }
+}
+
 TEST_F(WitnessTest, metadata_only_creation_and_clean_close) {
     create();
     seed();

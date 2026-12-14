@@ -471,9 +471,11 @@ rawstd::DetachedTask Client::_recv_pump(std::weak_ptr<Client> weak, int fd) {
                 if (client == nullptr) {
                     co_return;
                 }
+                // A bounded release carries a plan, not a version.
+                const uint8_t live[16] = {};
                 if (int error = co_await client->_authorize(
                         head.cmd, basic.object_id, basic.offset,
-                        basic.version_id, 0
+                        basic.val ? live : basic.version_id, 0
                     )) {
                     co_await client->_send_response(
                         head.cmd, head.cid, -error, 0
@@ -1153,7 +1155,9 @@ rawstd::DetachedTask Client::_release(
             client->_queue, client->_server.locations(),
             client->_server.meta_cache(),
             [&](rawstor::Slot& slot) -> rawstd::Task<void> {
-                if (rawstd_uuid_is_nil(&version_id)) {
+                if (payload.val) {
+                    co_await slot.release(uuid, payload.offset, version_id);
+                } else if (rawstd_uuid_is_nil(&version_id)) {
                     co_await slot.remove(uuid, payload.offset);
                 } else {
                     co_await slot.remove_version(
