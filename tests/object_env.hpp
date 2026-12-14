@@ -71,6 +71,7 @@ public:
     // "mds://127.0.0.1:<mds_port>" -- every test target in this
     // environment is built under this location.
     std::string location() const;
+    void stop_mds();
 };
 
 } // namespace tests

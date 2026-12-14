@@ -864,6 +864,54 @@ TEST_F(MoveTest, an_open_recovers_without_a_connection_to_the_old_store) {
     EXPECT_EQ(read(*_queue, copy_target(_new)), "after!");
 }
 
+// A queue can supersede a chunk just before another queue closes it.
+// Without a replacement to flush the writes, clean close must fail.
+TEST_F(MoveTest, a_superseded_chunk_cannot_report_a_clean_close) {
+    auto chunk =
+        run(*_queue,
+            rawstor::Chunk::create(
+                *_queue, {_old}, _id, 0, 0, {}, rawstd::URI(_env.location())
+            ));
+    // Target strips the object path, leaving a trailing slash on the
+    // same OST location. Both opens must share the supersession mark.
+    rawstor::Target target(rawstd::URI::uriv(object().c_str()));
+    auto writer = run(*_queue, target.open(*_queue, 0));
+    EXPECT_EQ(run(*_queue, chunk->pwrite("first!", 6, 0, false)), 6u);
+    decide(_old, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    EXPECT_EQ(run(*_queue, writer->pwrite("after!", 6, 0, true)), 6u);
+    try {
+        run(*_queue, chunk->close());
+        FAIL() << "clean close skipped the flush";
+    } catch (const std::system_error& error) {
+        EXPECT_EQ(error.code().value(), EIO);
+    }
+    run(*_queue, writer->close());
+}
+
+TEST_F(MoveTest, a_writer_cannot_acknowledge_a_move_without_the_mds) {
+    rawstor::Target target(rawstd::URI::uriv(object().c_str()));
+    auto writer = run(*_queue, target.open(*_queue, 0));
+    decide(_old, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    _env.stop_mds();
+
+    auto expect_eio = [&](auto operation) {
+        try {
+            run(*_queue, std::move(operation));
+            FAIL() << "operation succeeded on the old copy";
+        } catch (const std::system_error& error) {
+            EXPECT_EQ(error.code().value(), EIO);
+        }
+    };
+    expect_eio(writer->pwrite("after!", 6, 0, true));
+    expect_eio(writer->flush());
+    std::string data(6, '\0');
+    EXPECT_EQ(run(*_queue, writer->pread(data.data(), data.size(), 0)), 6u);
+    EXPECT_EQ(data, "before");
+    expect_eio(writer->close());
+}
+
 // A queue that wrote nothing since the move finds the old copy gone.
 TEST_F(MoveTest, a_queue_follows_a_move_after_the_old_copy_is_gone) {
     rawstor::Target target(rawstd::URI::uriv(object().c_str()));

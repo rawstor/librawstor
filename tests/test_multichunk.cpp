@@ -166,6 +166,36 @@ TEST(MultiChunkTest, create_open_read_write_across_chunk_boundary) {
     run(*queue, target.remove(*queue));
 }
 
+TEST(MultiChunkTest, close_includes_a_chunk_still_opening_for_its_first_write) {
+    rawstor::tests::TmpDir dir;
+    auto queue = rawio::Queue::create(8);
+    RawstdUUID id;
+    ASSERT_EQ(rawstd_uuid7_init(&id), 0);
+    RawstdUUIDString uuid;
+    rawstd_uuid_to_string(&id, &uuid);
+    const uint64_t size = 64 * 1024;
+    rawstor::Target target(
+        two_chunk_target(rawstd::URI(dir.uri()), uuid, size)
+    );
+    RawstorObjectSpec spec{};
+    spec.size = 2 * size;
+    spec.chunk_size = size;
+    spec.width = 1;
+    run(*queue, target.create(*queue, spec));
+    auto object = run(*queue, target.open(*queue, 0));
+    // Only the last chunk is opened eagerly.
+    auto write = object->pwrite("data", 4, 0, false);
+    auto flush = object->flush();
+    run(*queue, object->close());
+    EXPECT_EQ(run(*queue, std::move(write)), 4u);
+    run(*queue, std::move(flush));
+    const auto metas =
+        run(*queue, run(*queue, target.chunks(*queue)).front().meta(*queue));
+    ASSERT_EQ(metas.size(), 1u);
+    EXPECT_EQ(metas.front().state, RAWSTOR_OBJECT_SYNC_STATE_CLEAN);
+    run(*queue, target.remove(*queue));
+}
+
 TEST(MultiChunkTest, rejects_wrapping_io_range) {
     rawstor::tests::TmpDir dir;
     rawstd::URI location(dir.uri());

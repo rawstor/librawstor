@@ -167,27 +167,34 @@ ObjectEnv::~ObjectEnv() {
         ssize_t ignored = write(_ost_wake_write_fd, &byte, 1);
         (void)ignored;
     }
-    if (_mds_wake_write_fd != -1) {
-        ssize_t ignored = write(_mds_wake_write_fd, &byte, 1);
-        (void)ignored;
-    }
+    stop_mds();
     if (_ost_thread.joinable()) {
         _ost_thread.join();
-    }
-    if (_mds_thread.joinable()) {
-        _mds_thread.join();
     }
     if (_ost_wake_write_fd != -1) {
         close(_ost_wake_write_fd);
     }
-    if (_mds_wake_write_fd != -1) {
-        close(_mds_wake_write_fd);
-    }
     if (_ost_listen_fd != -1) {
         close(_ost_listen_fd);
     }
+}
+
+void ObjectEnv::stop_mds() {
+    char byte = 0;
+    if (_mds_wake_write_fd != -1) {
+        ssize_t ignored = write(_mds_wake_write_fd, &byte, 1);
+        (void)ignored;
+    }
+    if (_mds_thread.joinable()) {
+        _mds_thread.join();
+    }
+    if (_mds_wake_write_fd != -1) {
+        close(_mds_wake_write_fd);
+        _mds_wake_write_fd = -1;
+    }
     if (_mds_listen_fd != -1) {
         close(_mds_listen_fd);
+        _mds_listen_fd = -1;
     }
 }
 

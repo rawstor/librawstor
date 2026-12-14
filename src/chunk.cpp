@@ -5596,7 +5596,7 @@ rawstd::Task<void> Chunk::flush() {
     }
 }
 
-rawstd::Task<void> Chunk::close(bool clean) {
+rawstd::Task<void> Chunk::close(bool clean, bool replaced) {
     rawstd::TraceEvent trace_event = RAWSTD_TRACE_EVENT('o', "%s\n", "close()");
 
     // Every write issued before this call is guaranteed durable before
@@ -5609,11 +5609,12 @@ rawstd::Task<void> Chunk::close(bool clean) {
     // it would be worse than reporting the failure alongside an otherwise
     // clean close.
     _closing = true;
-    bool flush_failed = false;
+    // Only a replacement can take over a skipped flush. Decide here,
+    // where another queue cannot change the result of the check.
+    const bool skip_flush = superseded();
+    bool flush_failed = skip_flush && clean && !replaced;
     try {
-        // A superseded chunk has nothing to flush: what it has not
-        // acknowledged is repeated on the chunk opened anew.
-        if (!superseded()) {
+        if (!skip_flush) {
             co_await flush();
         }
     } catch (const std::system_error& e) {

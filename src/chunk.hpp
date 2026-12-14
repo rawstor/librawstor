@@ -604,7 +604,8 @@ public:
     // caller deletes this Chunk after the returned Task completes) has
     // nothing left to close -- the async counterpart to ~Chunk()'s own
     // run()-pumped connection cleanup.
-    rawstd::Task<void> close(bool clean = true);
+    // A replacement takes responsibility for flushing prior writes.
+    rawstd::Task<void> close(bool clean = true, bool replaced = false);
 
     // For tests/ to verify flush()'s wait for in-flight writes (see
     // _writes above) without depending on real

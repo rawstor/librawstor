@@ -89,6 +89,11 @@ protected:
         rawstd::Gate reopening;
     };
 
+    struct Operations {
+        unsigned int active = 0;
+        rawstd::Gate gate;
+    };
+    class Operation;
     class Ticket;
 
     // The writes and all the operations of the object, whichever Chunk runs
@@ -96,7 +101,7 @@ protected:
     // close() for the latter. Held by every ticket too, as finishing one may
     // resume a close() that ends the object.
     std::shared_ptr<rawstd::OrderedBarrier> _writes;
-    std::shared_ptr<rawstd::OrderedBarrier> _operations;
+    std::shared_ptr<Operations> _operations;
 
     Object(
         rawio::Queue& queue, const RawstdUUID& id, const RawstdUUID& version_id,
@@ -107,18 +112,23 @@ protected:
         _version_id(version_id),
         _size(size),
         _writes(std::make_shared<rawstd::OrderedBarrier>()),
-        _operations(std::make_shared<rawstd::OrderedBarrier>()) {}
+        _operations(std::make_shared<Operations>()) {}
+
+    enum class IO { Read, Write, Flush };
 
     // Runs `op` on the Chunk serving `ref`, and again on the one that
     // replaces it if it was refused for a membership that moved on.
     template <class Op>
-    rawstd::Task<size_t> _run(ChunkRef& ref, Op op);
+    rawstd::Task<size_t> _run(ChunkRef& ref, IO io, Op op);
 
     rawstd::Task<void> _reopen(ChunkRef& ref);
 
-    // flush() and close() over the chunks of `refs`, each of them open.
-    rawstd::Task<void> _flush(std::vector<ChunkRef*> refs);
-    rawstd::Task<void> _close(std::vector<ChunkRef*> refs, bool clean);
+    // A pending operation may still be opening its first chunk. Collect
+    // the open chunks only after the corresponding barrier has settled.
+    template <class OpenChunks>
+    rawstd::Task<void> _flush(OpenChunks open_chunks);
+    template <class OpenChunks>
+    rawstd::Task<void> _close(OpenChunks open_chunks, bool clean);
 
     // Every I/O entry point below starts with the same logical-range
     // check -- shared here since it's identical regardless of chunk
