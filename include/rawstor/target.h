@@ -1198,9 +1198,11 @@ int rawstor_target_create_version(
  * Grow-only: a @p new_size smaller than the object's current size fails
  * with -EINVAL (docs/mds.md -- shrink interacts with GC and
  * versions, deferred past v1). Reserves placement for whatever new
- * chunks the larger size needs on the MDS, then materializes exactly
- * those (not the whole layout) on their OSTs -- existing chunks and their
- * data are untouched.
+ * chunks the larger size needs on the MDS, materializes exactly those
+ * (not the whole layout) on their OSTs, and only then does the object have
+ * the new size -- existing chunks and their data are untouched. A resize
+ * interrupted before that is finished by a later one of the same size; until
+ * then another size is @c -EBUSY.
  *
  * @param queue     Queue used to drive the asynchronous resize.
  * @param target    An mds://host:port/<id> target; anything else

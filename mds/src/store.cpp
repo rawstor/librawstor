@@ -133,6 +133,7 @@ constexpr const char* SCHEMA =
     "  from_ost BLOB NOT NULL,"
     "  to_ost BLOB NOT NULL,"
     "  width INTEGER NOT NULL,"
+    "  size INTEGER NOT NULL,"
     "  state INTEGER NOT NULL"
     ") WITHOUT ROWID;"
     /*
@@ -215,7 +216,7 @@ void validate_geometry(uint64_t logical_size, uint64_t chunk_size) {
 void publish_settled(
     Database& db, const RawstdUUID& id, uint64_t offset,
     const std::vector<rawstor::mdsserver::PlacementSlot>& slots,
-    unsigned int data_width
+    unsigned int data_width, const RawstdUUID& plan_id
 ) {
     RawstdUUID revision{};
     if (rawstd_uuid7_init(&revision) != 0) {
@@ -225,12 +226,13 @@ void publish_settled(
     auto record = db.prepare(
         "INSERT INTO chunks"
         " (object_id, offset, revision, phase, plan_id, published)"
-        " VALUES (?, ?, ?, ?, zeroblob(16), 1);"
+        " VALUES (?, ?, ?, ?, ?, 1);"
     );
     record->bind_blob(1, id.bytes, sizeof(id.bytes))
         .bind_int64(2, offset)
         .bind_blob(3, revision.bytes, sizeof(revision.bytes))
         .bind_int64(4, RAWSTOR_OBJECT_PHASE_SETTLED)
+        .bind_blob(5, plan_id.bytes, sizeof(plan_id.bytes))
         .step();
 
     auto insert = db.prepare(
@@ -257,7 +259,8 @@ void publish_settled(
 void insert_chunks(
     Database& db, const rawstor::mdsserver::Topology& topology,
     const rawstor::mdsserver::ObjectDescriptor& descriptor,
-    uint64_t first_index, uint64_t end_index
+    uint64_t first_index, uint64_t end_index,
+    const RawstdUUID& plan_id = RawstdUUID{}
 ) {
     for (uint64_t index = first_index; index < end_index; ++index) {
         std::vector<rawstor::mdsserver::PlacementSlot> slots =
@@ -266,7 +269,7 @@ void insert_chunks(
             );
         publish_settled(
             db, descriptor.id, index * descriptor.chunk_size, slots,
-            descriptor.policy.width
+            descriptor.policy.width, plan_id
         );
     }
 }
@@ -278,7 +281,6 @@ void insert_chunks(
  */
 enum class MutationType : unsigned {
     create = 1,
-    resize = 2,
     remove = 3,
     commit_version = 4,
     remove_version = 5,
@@ -776,8 +778,19 @@ RawstorObjectMeta ObjectStore::sync_accept(
     return meta;
 }
 
-void ObjectStore::remove_witness(const RawstdUUID& id, uint64_t offset) {
+void ObjectStore::remove_witness(
+    const RawstdUUID& id, uint64_t offset,
+    const std::optional<RawstdUUID>& plan_id
+) {
     std::lock_guard<std::recursive_mutex> guard(_mutex);
+    if (plan_id) {
+        const RawstorObjectConfig config = witness_meta(id, offset).config;
+        if (config.epoch != 0 &&
+            memcmp(config.plan_id, plan_id->bytes, sizeof(plan_id->bytes)) !=
+                0) {
+            RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+        }
+    }
     auto stmt = _db->prepare(
         "DELETE FROM witnesses WHERE object_id=? AND chunk_offset=?"
     );
@@ -836,7 +849,6 @@ ObjectStore::Access ObjectStore::authorize(
         case RAWSTOR_CMD_LIST:
         case RAWSTOR_CMD_LIST_VERSIONS:
         case RAWSTOR_CMD_OBJ_CREATE:
-        case RAWSTOR_CMD_OBJ_RESIZE:
         case RAWSTOR_CMD_OBJ_REMOVE:
         case RAWSTOR_CMD_OBJ_COMMIT_VERSION:
         case RAWSTOR_CMD_OBJ_REMOVE_VERSION:
@@ -893,7 +905,6 @@ ObjectStore::Access ObjectStore::authorize(
         case RAWSTOR_CMD_RESOLVE_OBJECT:
         case RAWSTOR_CMD_RESOLVE_MEMBERSHIP:
         case RAWSTOR_CMD_LIST_VERSIONS:
-        case RAWSTOR_CMD_OBJ_RESIZE:
         case RAWSTOR_CMD_OBJ_REMOVE:
         case RAWSTOR_CMD_OBJ_COMMIT_VERSION:
         case RAWSTOR_CMD_OBJ_REMOVE_VERSION:
@@ -953,7 +964,6 @@ ObjectStore::Access ObjectStore::authorize(
         required = RAWSTOR_PERM_READ;
         break;
     case RAWSTOR_CMD_OBJ_CREATE:
-    case RAWSTOR_CMD_OBJ_RESIZE:
     case RAWSTOR_CMD_OBJ_REMOVE:
     case RAWSTOR_CMD_OBJ_COMMIT_VERSION:
     case RAWSTOR_CMD_OBJ_REMOVE_VERSION:
@@ -977,14 +987,17 @@ ObjectStore::Access ObjectStore::authorize(
         RAWSTD_THROW_SYSTEM_ERROR(EACCES);
     }
     // Choosing locations is the provider administrator's.
+    const auto chooses_locations = [](OperationType type) {
+        return type == OperationType::migrate || type == OperationType::drain;
+    };
     if (command == RAWSTOR_CMD_OBJ_OPERATION_START &&
-        operation_type != OperationType::mirrors) {
+        (!operation_type || chooses_locations(*operation_type))) {
         RAWSTD_THROW_SYSTEM_ERROR(EACCES);
     }
     if (command == RAWSTOR_CMD_OBJ_OPERATION_ABORT ||
         command == RAWSTOR_CMD_OBJ_OPERATION_FINISH) {
         const std::optional<Operation> current = operation(object);
-        if (current && current->type != OperationType::mirrors) {
+        if (current && chooses_locations(current->type)) {
             RAWSTD_THROW_SYSTEM_ERROR(EACCES);
         }
     }
@@ -1035,40 +1048,15 @@ ObjectStore::Access ObjectStore::authorize_witness(
     return result;
 }
 
-RawstdUUID ObjectStore::transfer(
-    const RawstdUUID& idempotency_key, const RawstdUUID& id,
-    const RawstdUUID& account
-) {
-    std::lock_guard<std::recursive_mutex> guard(_mutex);
-    Transaction tx(*_db);
-    if (replay_mutation(*_db, idempotency_key, MutationType::transfer, id)) {
-        // Not applied again: the owner is whoever has it now, ENOENT if the
-        // object is gone.
-        return existing_owner(*_db, id);
-    }
-    auto update = _db->prepare(
-        "UPDATE objects SET account_id = ?"
-        " WHERE (id = ? AND origin_id IS NULL) OR origin_id = ?;"
-    );
-    update->bind_blob(1, account.bytes, sizeof(account.bytes))
-        .bind_blob(2, id.bytes, sizeof(id.bytes))
-        .bind_blob(3, id.bytes, sizeof(id.bytes))
-        .step();
-    if (_db->changes() == 0) {
-        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
-    }
-    record_mutation(*_db, idempotency_key, MutationType::transfer, id, {});
-    tx.commit();
-    return account;
-}
-
 namespace {
 
 std::optional<Operation>
 load_operation(Database& db, const RawstdUUID& object) {
     auto select = db.prepare(
-        "SELECT operation_id, type, from_ost, to_ost, width, state"
-        " FROM operations WHERE object_id = ?;"
+        "SELECT p.operation_id, p.type, p.from_ost, p.to_ost, p.width,"
+        " p.state, p.size, o.account_id"
+        " FROM operations p JOIN objects o ON o.id = p.object_id"
+        " WHERE p.object_id = ?;"
     );
     select->bind_blob(1, object.bytes, sizeof(object.bytes));
     if (!select->step()) {
@@ -1082,6 +1070,8 @@ load_operation(Database& db, const RawstdUUID& object) {
     select->column_uuid(3, &ret.to);
     ret.width = static_cast<unsigned>(select->column_int64(4));
     ret.state = static_cast<OperationState>(select->column_int64(5));
+    ret.size = select->column_int64(6);
+    select->column_uuid(7, &ret.account);
     return ret;
 }
 
@@ -1093,13 +1083,17 @@ bool in_topology(Database& db, const RawstdUUID& ost) {
 
 bool same_ask(const Operation& a, const Operation& b) {
     return a.type == b.type && rawstd_uuid_cmp(&a.from, &b.from) == 0 &&
-           rawstd_uuid_cmp(&a.to, &b.to) == 0 && a.width == b.width;
+           rawstd_uuid_cmp(&a.to, &b.to) == 0 && a.width == b.width &&
+           a.size == b.size;
 }
 
 /* Whether `ask` fits its type: the fields a type does not use are nil or 0. */
 bool well_formed(const Operation& ask) {
     const bool from = !rawstd_uuid_is_nil(&ask.from);
     const bool to = !rawstd_uuid_is_nil(&ask.to);
+    if ((ask.type == OperationType::resize) != (ask.size != 0)) {
+        return false;
+    }
     switch (ask.type) {
     case OperationType::migrate:
         return from && ask.width == 0 &&
@@ -1108,6 +1102,8 @@ bool well_formed(const Operation& ask) {
         return !from && !to && ask.width >= 1 && ask.width <= UINT8_MAX;
     case OperationType::drain:
         return from && !to && ask.width == 0;
+    case OperationType::resize:
+        return !from && !to && ask.width == 0;
     }
     return false;
 }
@@ -1137,9 +1133,16 @@ Operation ObjectStore::operation_start(
     if (!well_formed(ask)) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
-    _descriptor(ask.object);
+    const ObjectDescriptor descriptor = _descriptor(ask.object);
 
     Operation ret = ask;
+    // Nothing to add: no operation to run, or for anything to wait on.
+    if (ask.type == OperationType::resize &&
+        ask.size == descriptor.logical_size) {
+        ret.state = OperationState::done;
+        ret.account = existing_owner(*_db, ask.object);
+        return ret;
+    }
     ret.state = OperationState::running;
     if (std::optional<Operation> current = load_operation(*_db, ask.object);
         current && current->state != OperationState::done) {
@@ -1154,10 +1157,26 @@ Operation ObjectStore::operation_start(
                 RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
             }
         }
+        if (ask.type == OperationType::resize) {
+            validate_geometry(ask.size, descriptor.chunk_size);
+            /* Grow-only in v1: shrink interacts with GC and versions. */
+            if (ask.size < descriptor.logical_size) {
+                rawstd_error("Object shrink is not supported\n");
+                RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+            }
+            // The chunks are placed now and published by the finish.
+            insert_chunks(
+                *_db, _available_topology(), descriptor,
+                nchunks_of(descriptor.logical_size, descriptor.chunk_size),
+                nchunks_of(ask.size, descriptor.chunk_size), ask.id
+            );
+        }
+        ret.account = existing_owner(*_db, ask.object);
         auto insert = _db->prepare(
             "INSERT OR REPLACE INTO operations"
-            " (object_id, operation_id, type, from_ost, to_ost, width, state)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?);"
+            " (object_id, operation_id, type, from_ost, to_ost, width, state,"
+            " size)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?);"
         );
         insert->bind_blob(1, ask.object.bytes, sizeof(ask.object.bytes))
             .bind_blob(2, ask.id.bytes, sizeof(ask.id.bytes))
@@ -1166,6 +1185,7 @@ Operation ObjectStore::operation_start(
             .bind_blob(5, ask.to.bytes, sizeof(ask.to.bytes))
             .bind_int64(6, ask.width)
             .bind_int64(7, static_cast<uint64_t>(ret.state))
+            .bind_int64(8, ask.size)
             .step();
     }
     record_mutation(
@@ -1255,6 +1275,27 @@ Operation ObjectStore::operation_finish(
             .bind_blob(2, object.bytes, sizeof(object.bytes))
             .step();
     }
+    if (current->type == OperationType::resize) {
+        if (current->state == OperationState::running) {
+            auto grow = _db->prepare(
+                "UPDATE objects SET logical_size = ?, revision = revision + 1"
+                " WHERE id = ?;"
+            );
+            grow->bind_int64(1, current->size)
+                .bind_blob(2, object.bytes, sizeof(object.bytes))
+                .step();
+        } else if (current->state == OperationState::aborting) {
+            // What was reserved goes: the object keeps its size.
+            for (const char* sql :
+                 {"DELETE FROM slots WHERE object_id = ?1 AND offset >="
+                  " (SELECT logical_size FROM objects WHERE id = ?1);",
+                  "DELETE FROM chunks WHERE object_id = ?1 AND offset >="
+                  " (SELECT logical_size FROM objects WHERE id = ?1);"}) {
+                auto drop = _db->prepare(sql);
+                drop->bind_blob(1, object.bytes, sizeof(object.bytes)).step();
+            }
+        }
+    }
     if (current->state != OperationState::done) {
         current->state = OperationState::done;
         auto update = _db->prepare(
@@ -1323,10 +1364,14 @@ bool holds_version(
     return select->step();
 }
 
-/* Whether the object has an operation that is not done. */
-bool in_operation(Database& db, const RawstdUUID& object) {
+/* The size a resize that is not done grows the object to. */
+std::optional<uint64_t> resize_size(Database& db, const RawstdUUID& object) {
     const std::optional<Operation> operation = load_operation(db, object);
-    return operation && operation->state != OperationState::done;
+    if (!operation || operation->type != OperationType::resize ||
+        operation->state == OperationState::done) {
+        return std::nullopt;
+    }
+    return operation->size;
 }
 
 uint64_t now_ms() {
@@ -1619,6 +1664,10 @@ Plan ObjectStore::plan_create(
     }
     if (operation->state != OperationState::running) {
         RAWSTD_THROW_SYSTEM_ERROR(ECANCELED);
+    }
+    // A resize moves no member.
+    if (operation->type == OperationType::resize) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
 
     const RawstdUUID published = published_revision(*_db, object, offset);
@@ -2805,21 +2854,27 @@ ObjectDescriptor ObjectStore::create(
     return ret;
 }
 
-ObjectLayout
-ObjectStore::open(const RawstdUUID& id, const RawstdUUID& version_id) {
+ObjectLayout ObjectStore::open(
+    const RawstdUUID& id, const RawstdUUID& version_id, bool resizing
+) {
     std::lock_guard<std::recursive_mutex> lock(_mutex);
     Transaction tx(*_db, db::TransactionMode::read);
-    ObjectLayout layout = _open_layout(id, version_id);
+    ObjectLayout layout = _open_layout(id, version_id, resizing);
     tx.commit();
     return layout;
 }
 
-ObjectLayout
-ObjectStore::_open_layout(const RawstdUUID& id, const RawstdUUID& version_id) {
+ObjectLayout ObjectStore::_open_layout(
+    const RawstdUUID& id, const RawstdUUID& version_id, bool resizing
+) {
     ObjectLayout ret{};
     ret.descriptor = _descriptor(id, version_id);
     bool live = rawstd_uuid_is_nil(&version_id);
     const RawstdUUID& row_id = live ? id : version_id;
+    if (live && resizing) {
+        ret.descriptor.logical_size =
+            resize_size(*_db, id).value_or(ret.descriptor.logical_size);
+    }
 
     uint64_t chunk_size = ret.descriptor.chunk_size;
     uint64_t nchunks = nchunks_of(ret.descriptor.logical_size, chunk_size);
@@ -2834,7 +2889,7 @@ ObjectStore::_open_layout(const RawstdUUID& id, const RawstdUUID& version_id) {
                " FROM slots s JOIN chunks m"
                " ON m.object_id = s.object_id AND m.offset = s.offset"
                " AND m.revision = s.revision"
-               " WHERE s.object_id = ? AND m.published"
+               " WHERE s.object_id = ? AND m.published AND s.offset < ?"
                " ORDER BY s.offset, s.slot_index;"
              : "SELECT offset, slot_index, ost_id, member_role, voter,"
                " prev_voter, zeroblob(16), 0, zeroblob(16) FROM slots"
@@ -2842,6 +2897,10 @@ ObjectStore::_open_layout(const RawstdUUID& id, const RawstdUUID& version_id) {
                " ORDER BY offset, slot_index;"
     );
     select->bind_blob(1, row_id.bytes, sizeof(row_id.bytes));
+    if (live) {
+        // Past the size are the chunks a resize has reserved.
+        select->bind_int64(2, nchunks * chunk_size);
+    }
 
     while (select->step()) {
         uint64_t offset = select->column_int64(0);
@@ -2950,66 +3009,6 @@ MembershipRecord ObjectStore::_record(
         );
     }
     return ret;
-}
-
-ResizeResult ObjectStore::resize(
-    const RawstdUUID& idempotency_key, const RawstdUUID& id, uint64_t new_size
-) {
-    std::lock_guard<std::recursive_mutex> lock(_mutex);
-    Transaction tx(*_db);
-    if (std::optional<std::vector<unsigned char>> recorded =
-            replay_mutation(*_db, idempotency_key, MutationType::resize, id)) {
-        ResultReader r(*recorded);
-        ResizeResult ret{};
-        ret.revision = r.get<uint64_t>();
-        ret.old_nchunks = r.get<uint64_t>();
-        // Not recorded: the owner may have changed since.
-        ret.account = existing_owner(*_db, id);
-        return ret;
-    }
-
-    if (in_operation(*_db, id)) {
-        RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
-    }
-
-    ObjectDescriptor descriptor = _descriptor(id);
-
-    validate_geometry(new_size, descriptor.chunk_size);
-
-    /* Grow-only in v1: shrink interacts with GC and versions. */
-    if (new_size < descriptor.logical_size) {
-        rawstd_error("Object shrink is not supported\n");
-        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
-    }
-
-    uint64_t old_chunks =
-        nchunks_of(descriptor.logical_size, descriptor.chunk_size);
-    uint64_t new_chunks = nchunks_of(new_size, descriptor.chunk_size);
-    uint64_t revision = descriptor.revision + 1;
-
-    {
-        auto update = _db->prepare(
-            "UPDATE objects SET logical_size = ?, revision = ?"
-            " WHERE id = ?;"
-        );
-        update->bind_int64(1, new_size)
-            .bind_int64(2, revision)
-            .bind_blob(3, id.bytes, sizeof(id.bytes))
-            .step();
-    }
-
-    insert_chunks(
-        *_db, _available_topology(), descriptor, old_chunks, new_chunks
-    );
-
-    record_mutation(
-        *_db, idempotency_key, MutationType::resize, id,
-        ResultWriter().put(revision).put(old_chunks).data()
-    );
-
-    ResizeResult result{revision, old_chunks, existing_owner(*_db, id)};
-    tx.commit();
-    return result;
 }
 
 void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
@@ -3161,7 +3160,8 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
                 slots[slot].ost_id = chunk.ost_ids[slot];
             }
             publish_settled(
-                *_db, id, offset, slots, static_cast<unsigned int>(slots.size())
+                *_db, id, offset, slots,
+                static_cast<unsigned int>(slots.size()), RawstdUUID{}
             );
         }
     }
@@ -3201,7 +3201,7 @@ ObjectStore::remove(const RawstdUUID& idempotency_key, const RawstdUUID& id) {
     }
 
     // ENOENT if there is no such object.
-    ObjectLayout ret = _open_layout(id, {});
+    ObjectLayout ret = _open_layout(id, {}, true);
     RawstdUUID owner = existing_owner(*_db, id);
 
     // The given up version ids go first: a row referencing the object keeps it.
@@ -3229,6 +3229,37 @@ ObjectStore::remove(const RawstdUUID& idempotency_key, const RawstdUUID& id) {
 
     tx.commit();
     return ret;
+}
+
+RawstdUUID ObjectStore::transfer(
+    const RawstdUUID& idempotency_key, const RawstdUUID& id,
+    const RawstdUUID& account
+) {
+    std::lock_guard<std::recursive_mutex> guard(_mutex);
+    Transaction tx(*_db);
+    if (replay_mutation(*_db, idempotency_key, MutationType::transfer, id)) {
+        // Not applied again: the owner is whoever has it now, ENOENT if the
+        // object is gone.
+        return existing_owner(*_db, id);
+    }
+    // The chunks a resize is making are written for the owner it was told.
+    if (resize_size(*_db, id)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
+    }
+    auto update = _db->prepare(
+        "UPDATE objects SET account_id = ?"
+        " WHERE (id = ? AND origin_id IS NULL) OR origin_id = ?;"
+    );
+    update->bind_blob(1, account.bytes, sizeof(account.bytes))
+        .bind_blob(2, id.bytes, sizeof(id.bytes))
+        .bind_blob(3, id.bytes, sizeof(id.bytes))
+        .step();
+    if (_db->changes() == 0) {
+        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+    }
+    record_mutation(*_db, idempotency_key, MutationType::transfer, id, {});
+    tx.commit();
+    return account;
 }
 
 std::vector<RawstdUUID> ObjectStore::list_versions(const RawstdUUID& id) {

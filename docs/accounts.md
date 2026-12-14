@@ -209,11 +209,8 @@ wrote, it writes the members with that one and asks again. Whoever writes a
 member last has read the MDS after it, so the members end with the owner the
 MDS has; a storm that does not settle in 16 rounds fails with `-EAGAIN`.
 
-A `resize` does the same for the chunks it adds: it creates them for the owner
-`OBJ_RESIZE` reports, asks again afterwards (the same request, which applies
-nothing), and while the owner is not the one the new chunks were written with,
-writes them with the new one, so a transfer that came in meanwhile and did not
-find these chunks does not leave them with the old owner.
+A `resize` creates the chunks it adds for the owner its operation reports, and
+the transfer is `-EBUSY` until the resize is done, so the two do not cross.
 
 A transfer that fails part-way, say with a copy unreachable, leaves copies with
 different owners until it is run again, which finishes it. A member the MDS has
@@ -221,9 +218,7 @@ no address for (its OST is gone from the topology) is unreachable too: the
 other members are done, then the transfer fails with `-ENOTCONN` instead of
 reporting success; until then
 `--reconstruct` refuses the object (`-EINVAL`: its copies disagree on the
-owner). A `resize` meanwhile is not affected: the chunks it adds are created for
-the owner the MDS has, which `OBJ_RESIZE` reports, not for the owner some copy
-records. The old address still finds the object, as every address does, by its
+owner). The old address still finds the object, as every address does, by its
 id. The default account and the nil UUID can each be a source or a
 destination.
 

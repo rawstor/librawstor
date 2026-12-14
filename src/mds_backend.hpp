@@ -57,16 +57,6 @@ struct WireLayout {
     std::vector<WireMembership> memberships;
 };
 
-/*
- * What OBJ_RESIZE did: the new revision, the chunk count it grew from and
- * the owner of the object.
- */
-struct WireResized {
-    uint64_t revision;
-    uint64_t old_nchunks;
-    RawstdUUID owner;
-};
-
 /* One chunk copy holding a version. */
 struct WireVersionMember {
     uint64_t logical_index;
@@ -98,12 +88,36 @@ private:
         const RawstorFrameObjPolicy& policy, const RawstdUUID& owner
     );
 
-    rawstd::Task<WireLayout>
-    _resolve_object(const RawstdUUID& id, const RawstdUUID& version_id);
+    // `resizing`: with the chunks a resize in progress has reserved.
+    rawstd::Task<WireLayout> _resolve_object(
+        const RawstdUUID& id, const RawstdUUID& version_id,
+        bool resizing = false
+    );
 
-    rawstd::Task<WireResized> _obj_resize(
-        const RawstdUUID& idempotency_key, const RawstdUUID& id,
-        uint64_t new_size
+    // OBJ_OPERATION_START of a RESIZE to `new_size`: the operation it
+    // started, or the one of that size the object has.
+    rawstd::Task<RawstorFrameObjOperationPayload> _obj_resize_start(
+        const RawstdUUID& id, const RawstdUUID& operation_id, uint64_t new_size
+    );
+
+    // OBJ_OPERATION_ABORT or OBJ_OPERATION_FINISH.
+    rawstd::Task<RawstorFrameObjOperationPayload> _obj_operation_step(
+        RawstorCommandType cmd, const RawstdUUID& id,
+        const RawstdUUID& operation_id
+    );
+
+    // The volumes and registers of the chunks of `reserved` from `first` on,
+    // for the resize `operation_id`.
+    rawstd::Task<void> _materialize_chunks(
+        const WireLayout& reserved, uint64_t first, const RawstdUUID& owner,
+        const RawstdUUID& operation_id
+    );
+
+    // Gives up the resize `operation_id`: the chunks of `reserved` from
+    // `first` on go, unless it has been finished meanwhile.
+    rawstd::Task<void> _abandon_resize(
+        const RawstdUUID& id, const RawstdUUID& operation_id,
+        const WireLayout& reserved, uint64_t first
     );
 
     rawstd::Task<RawstdUUID> _obj_transfer(

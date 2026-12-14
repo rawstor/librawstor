@@ -1404,6 +1404,32 @@ rawstd::Task<void> Slot::remove(const RawstdUUID& id, uint64_t offset) {
     }
 }
 
+rawstd::Task<void> Slot::release(
+    const RawstdUUID& id, uint64_t offset, const RawstdUUID& plan_id
+) {
+    OperationGuard operation(*this);
+
+    const char* func_name = __FUNCTION__;
+    rawstd::TraceEvent trace_event =
+        RAWSTD_TRACE_EVENT('c', "%s()\n", func_name);
+    rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
+
+    try {
+        std::shared_ptr<CopyState> member = _copy_state(id, offset);
+        co_await member->record.lock(_queue);
+        RecordLockGuard guard{member->record};
+        MetaCache::Write write(_meta_cache.get(), id, offset);
+        co_await _with_retry(
+            func_name, trace_event, &Backend::release, new_idempotency_key(),
+            id, offset, plan_id
+        );
+        _finish(t_call);
+    } catch (...) {
+        _finish(t_call);
+        throw;
+    }
+}
+
 rawstd::Task<void> Slot::_remove_version(
     const RawstdUUID& idempotency_key, const RawstdUUID& id, uint64_t offset,
     const RawstdUUID& version_id

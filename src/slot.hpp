@@ -283,6 +283,11 @@ public:
 
     rawstd::Task<void> remove(const RawstdUUID& id, uint64_t offset);
 
+    // remove() bounded by a plan (Backend::release()), under the lock of the
+    // copy's record.
+    rawstd::Task<void>
+    release(const RawstdUUID& id, uint64_t offset, const RawstdUUID& plan_id);
+
     rawstd::Task<std::vector<RawstdUUID>>
     list_versions(const RawstdUUID& id, uint64_t offset);
 

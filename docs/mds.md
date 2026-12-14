@@ -10,7 +10,7 @@ numbers its stages separately.
 |---|---|---|---|
 | `rawstor-mds` server, `-w/--workers` threads | 1 | ✅ | `mds/src/main.cpp`, `mds/src/server.cpp` |
 | SQLite store (WAL, `synchronous=FULL`) | 1 | ✅ | `mds/src/store.cpp`, `mds/src/sqlite_database.cpp` |
-| `OBJ_CREATE` / `RESOLVE_OBJECT` / `OBJ_RESIZE` / `OBJ_REMOVE` | 1 | ✅ | `mds/src/client.cpp`, `src/mds_backend.cpp` |
+| `OBJ_CREATE` / `RESOLVE_OBJECT` / `OBJ_REMOVE` | 1 | ✅ | `mds/src/client.cpp`, `src/mds_backend.cpp` |
 | Immutable membership records per chunk, `RESOLVE_MEMBERSHIP` | 1 | ✅ | `mds/src/store.cpp`, `mds/src/client.cpp`; [Migration](migration.md#immutable-membership-records-in-mds) |
 | Explicit chunk layout, client-side routing by chunk | 1 | ✅ | `src/mds_backend.cpp`, `src/object.cpp` |
 | Weighted HRW placement, `failure_domain`, `stripe_width` | 1 | ✅ | `mds/src/placement.cpp` |
@@ -77,7 +77,7 @@ flowchart TB
 
     OSTs -. "OST_REGISTER every heartbeat:<br/>location, domain, weight, sample" .-> Topo
     Topo --- MDS
-    Client -- "control: OBJ_CREATE / RESOLVE_OBJECT / OBJ_RESIZE /<br/>OBJ_REMOVE / OBJ_*_VERSION*" --> MDS
+    Client -- "control: OBJ_CREATE / RESOLVE_OBJECT / OBJ_OPERATION_* /<br/>OBJ_REMOVE / OBJ_*_VERSION*" --> MDS
     MDS -- "chunk layout: slots + OST locations" --> Client
     Client == "data: READ / WRITE / ... to each chunk's OSTs<br/>(MDS not involved)" ==> OSTs
     MDS -. "reconstruct: LIST + META" .-> OSTs
@@ -221,7 +221,7 @@ Every chunk-level command (SET_OBJECT, RELEASE, CREATE_VERSION, META, …) and
 RESOLVE_OBJECT rides this payload; `version_id` nil means "live" -- RELEASE
 removes the live version this way, and with a non-nil `version_id` the
 same command removes that one version. Commands that never bind a version
-leave it nil. OBJ_RESIZE, OBJ_REMOVE and OBJ_REMOVE_VERSION ride
+leave it nil. OBJ_REMOVE and OBJ_REMOVE_VERSION ride
 `RawstorFrameObjOpPayload { id[16]; idempotency_key[16]; version_id[16];
 val; }` instead (see *Idempotent mutations*).
 On-OST layout (the slot's home, also where `chunk_meta` lives). `version`
@@ -426,13 +426,11 @@ A control connection can drop after the MDS committed a mutation but before
 its reply reached the client. The client's `Slot` then reconnects and retries
 the whole operation -- which, applied a second time, either fails for no real
 reason (`OBJ_CREATE` -> `EEXIST`, `OBJ_REMOVE` -> `ENOENT`) or, worse, silently
-does the wrong thing (a resize that already grew the layout "sees" no chunks left
-to create). So every mutating request is made idempotent:
+does the wrong thing. So every mutating request is made idempotent:
 
 - **`idempotency_key`.** `Slot` generates a UUID once per mutating call (create, remove,
   resize, create_version, remove_version, set_owner), before its retry loop,
-  and every attempt carries that same one. `OBJ_CREATE`, `OBJ_RESIZE`,
-  `OBJ_REMOVE`, `OBJ_COMMIT_VERSION`, `OBJ_REMOVE_VERSION` and `OBJ_TRANSFER`
+  and every attempt carries that same one. `OBJ_CREATE`, `OBJ_REMOVE`, `OBJ_COMMIT_VERSION`, `OBJ_REMOVE_VERSION` and `OBJ_TRANSFER`
   send it ([protocol](protocol.md)).
 - **The MDS records what it applied.** An `applied_mutations` table associates `idempotency_key` with the
   command, the object and the reply's result, written in the same SQLite
@@ -441,40 +439,67 @@ to create). So every mutating request is made idempotent:
   recorded result. An `idempotency_key` recorded for another command or object is
   `EINVAL`. Only successes are recorded (a failed request changed nothing, so a
   retry of it simply runs); records expire after a day, far beyond any retry.
-- **Replies carry what a retry needs to finish.** `OBJ_RESIZE` returns the
-  chunk count the object grew from, `OBJ_REMOVE` the layout the object had --
-  both are gone from the MDS's live state once the first attempt applied them.
+- **Replies carry what a retry needs to finish.** `OBJ_REMOVE` returns the
+  layout the object had, which is gone from the MDS's live state once the first
+  attempt applied it.
 - **The client's own part is resumable.**
   - *create*: a failure while creating the chunks rolls back (copies, then the
     object via its own `idempotency_key`); a retry of the original `idempotency_key` whose object is
     gone creates it afresh.
-  - *resize*: creates the chunks from the returned count on, one copy at a
-    time; an `EEXIST` copy was made by an earlier attempt and counts as done.
-    No rollback: the chunks are in the layout, and a retry fills in the rest.
+  - *resize*: an [operation](#resize), which a later resize of the same size
+    joins and finishes.
   - *remove*: destroys the chunks of the returned layout (`ENOENT` tolerated).
   - *version*: a CoW copy that already exists (`EEXIST`) was taken by an
     earlier attempt (the `version_id` is unique to the call); the commit then
     replays.
   - *version remove*: destroys the replayed member set.
 
+### Resize
+
+An object grows by a `RESIZE` [operation](migration.md#resize), so that its
+size says which chunks have their copies:
+
 ```mermaid
 sequenceDiagram
     autonumber
-    participant C as Client (Slot)
+    participant C as Client
     participant M as rawstor-mds
     participant O as OSTs
-    Note over C: idempotency_key generated once, before the retry loop
-    C->>M: OBJ_RESIZE(id, idempotency_key, new_size)
-    M->>M: grow the layout, record (idempotency_key -> revision, old_nchunks)<br/>in the same transaction
-    M--xC: reply lost (connection drops)
-    Note over C: reconnect, retry the same operation
-    C->>M: OBJ_RESIZE(id, idempotency_key, new_size)
-    M->>M: idempotency_key already applied: replay
-    M-->>C: the recorded revision, old_nchunks
-    C->>M: RESOLVE_OBJECT(id)
+    C->>M: OBJ_OPERATION_START(id, RESIZE, new_size)
+    M->>M: place the new chunks, keep the size
+    C->>M: RESOLVE_OBJECT(id, val = 1)
     M-->>C: layout with the new chunks
-    C->>O: create chunks old_nchunks.. (EEXIST = already there)
+    C->>O: create the new chunks' copies and initialize their registers
+    C->>M: OBJ_OPERATION_FINISH(id)
+    M->>M: publish the new size
 ```
+
+- A client that dies leaves the operation running. The next resize of the same
+  size joins it, makes the copies that are missing and finishes it; another
+  size, a migration and a change of the number of mirrors are `-EBUSY` until
+  then.
+- A copy that cannot be made gives the resize up: `OBJ_OPERATION_ABORT`, the
+  release of the copies made, best effort, and `OBJ_OPERATION_FINISH`, which
+  drops the reserved chunks. The object keeps its size.
+- The membership record of a chunk a resize adds names the operation as its
+  `plan_id`, and so does every copy once initialized. Copies are released only
+  by a [bounded release](protocol.md#bounded-release): giving a resize up
+  takes its own, and never what a later one has made under the same names.
+- Every `OBJ_OPERATION_START` names a new operation id, so a late release of
+  a given up attempt never matches a later one.
+- A copy found where a new one is to be is kept if its record names the
+  operation, or if it has no record yet and has the chunk's role, geometry
+  and owner. Any other was left by a given up resize: it is released on its
+  own plan's behalf and made anew. That takes the chunk to be read, after
+  the copy, as unpublished and still reserved by the operation: the plan
+  seen in the copy is then one of an operation that published nothing, never
+  a later resize's or a plan of the published chunk.
+- A resize to the size the object already has is answered `done` at its
+  start: there is no operation to run or to wait for, whatever else the object
+  is in the middle of.
+- The owner does not change while the operation runs (`OBJ_TRANSFER` is
+  `-EBUSY`), and a removal takes the reserved chunks with it.
+
 
 ## Wire protocol: one protocol, role subsets
 
@@ -485,7 +510,7 @@ reserved ranges per role:
 ```
 0x00, 0x07  session:     SET_OBJECT, HANDSHAKE         // every role
 0x01..  data:            READ, WRITE, DISCARD, ALLOCATE, RELEASE, FLUSH
-0x40..  object (MDS):    OBJ_CREATE, RESOLVE_OBJECT, OBJ_RESIZE, OBJ_REMOVE,
+0x40..  object (MDS):    OBJ_CREATE, RESOLVE_OBJECT, OBJ_REMOVE,
                          OBJ_COMMIT_VERSION, OBJ_REMOVE_VERSION,
                          OBJ_TRANSFER, OST_REGISTER, RESOLVE_MEMBERSHIP,
                          OBJ_OPERATION_*, OBJ_PLAN_*

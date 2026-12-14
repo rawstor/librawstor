@@ -152,6 +152,10 @@ protected:
         RawstorMemberRole member_role, const RawstdUUID& owner
     );
 
+    rawstd::Task<void> _wire_release(
+        const RawstdUUID& id, uint64_t offset, const RawstdUUID& plan_id
+    );
+
     rawstd::Task<void> _wire_remove(
         const RawstdUUID& idempotency_key, const RawstdUUID& id, uint64_t offset
     );

@@ -47,7 +47,6 @@ using rawstor::mdsserver::PendingRelease;
 using rawstor::mdsserver::PlacementPolicy;
 using rawstor::mdsserver::Plan;
 using rawstor::mdsserver::PlanState;
-using rawstor::mdsserver::ResizeResult;
 using rawstor::mdsserver::ScanRecord;
 using rawstor::mdsserver::STRIPE_ALL;
 using rawstor::mdsserver::Topology;
@@ -140,6 +139,22 @@ int errno_of(const std::function<void()>& call) {
         return e.code().value();
     }
     return 0;
+}
+
+Operation resize_of(const RawstdUUID& object, uint64_t size) {
+    Operation ask;
+    ask.id = make_id();
+    ask.object = object;
+    ask.type = OperationType::resize;
+    ask.size = size;
+    return ask;
+}
+
+// Grows the object as a client does, the copies of its new chunks aside.
+void resize(ObjectStore& store, const RawstdUUID& id, uint64_t size) {
+    const Operation operation =
+        store.operation_start(make_id(), resize_of(id, size));
+    store.operation_finish(make_id(), id, operation.id);
 }
 
 // The copy of chunk `index` on `ost`, under the membership published now.
@@ -693,21 +708,107 @@ TEST_F(ObjectStoreTest, create_replayed_after_rollback_creates_afresh) {
     EXPECT_NO_THROW(store.open(id, RawstdUUID{}));
 }
 
-TEST_F(ObjectStoreTest, resize_replays_repeated_idempotency_key) {
+// The new chunks are placed by the start and seen once the finish publishes
+// the size; a repeat of either, or the same ask of another caller, places
+// nothing again.
+TEST_F(ObjectStoreTest, a_resize_is_published_by_its_finish) {
     ObjectStore& store = make_store();
     RawstdUUID id = make_id();
-    RawstdUUID idempotency_key = make_id();
     store.create(
         RawstdUUID{}, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
     );
 
-    ResizeResult first = store.resize(idempotency_key, id, 3 * chunk_size);
-    ResizeResult again = store.resize(idempotency_key, id, 3 * chunk_size);
+    const Operation ask = resize_of(id, 3 * chunk_size);
+    const RawstdUUID key = make_id();
+    const Operation started = store.operation_start(key, ask);
+    EXPECT_EQ(started.state, OperationState::running);
+    EXPECT_EQ(store.open(id, RawstdUUID{}).chunks.size(), 1u);
+    const ObjectLayout reserved = store.open(id, RawstdUUID{}, true);
+    EXPECT_EQ(reserved.descriptor.logical_size, 3 * chunk_size);
+    ASSERT_EQ(reserved.chunks.size(), 3u);
 
-    EXPECT_EQ(first.old_nchunks, 1u);
-    EXPECT_EQ(again.old_nchunks, 1u);
-    EXPECT_EQ(again.revision, first.revision);
-    EXPECT_EQ(store.open(id, RawstdUUID{}).descriptor.revision, first.revision);
+    for (const Operation& again :
+         {store.operation_start(key, ask),
+          store.operation_start(make_id(), resize_of(id, 3 * chunk_size))}) {
+        EXPECT_EQ(rawstd_uuid_cmp(&again.id, &started.id), 0);
+    }
+    EXPECT_EQ(
+        errno_of([&] {
+            store.operation_start(make_id(), resize_of(id, 4 * chunk_size));
+        }),
+        EBUSY
+    );
+
+    const RawstdUUID finish = make_id();
+    store.operation_finish(finish, id, started.id);
+    store.operation_finish(finish, id, started.id);
+    const ObjectLayout grown = store.open(id, RawstdUUID{});
+    EXPECT_EQ(grown.descriptor.logical_size, 3 * chunk_size);
+    EXPECT_EQ(grown.descriptor.revision, 2u);
+    ASSERT_EQ(grown.memberships.size(), 3u);
+    EXPECT_EQ(
+        rawstd_uuid_cmp(
+            &grown.memberships[2].revision, &reserved.memberships[2].revision
+        ),
+        0
+    );
+}
+
+// A resize that adds nothing leaves no operation behind for the next to wait
+// on.
+TEST_F(ObjectStoreTest, a_resize_to_the_same_size_starts_nothing) {
+    ObjectStore& store = make_store();
+    RawstdUUID id = make_id();
+    store.create(
+        RawstdUUID{}, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
+    );
+
+    EXPECT_EQ(
+        store.operation_start(make_id(), resize_of(id, chunk_size)).state,
+        OperationState::done
+    );
+    EXPECT_EQ(
+        store.operation_start(make_id(), resize_of(id, 2 * chunk_size)).state,
+        OperationState::running
+    );
+    // Nor does it disturb, or wait for, the one that runs.
+    EXPECT_EQ(
+        store.operation_start(make_id(), resize_of(id, chunk_size)).state,
+        OperationState::done
+    );
+}
+
+TEST_F(ObjectStoreTest, an_aborted_resize_leaves_the_size) {
+    ObjectStore& store = make_store();
+    RawstdUUID id = make_id();
+    store.create(
+        RawstdUUID{}, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
+    );
+    const Operation operation =
+        store.operation_start(make_id(), resize_of(id, 3 * chunk_size));
+    store.operation_abort(make_id(), id, operation.id);
+    // What is to be released is still told.
+    EXPECT_EQ(store.open(id, RawstdUUID{}, true).chunks.size(), 3u);
+    store.operation_finish(make_id(), id, operation.id);
+
+    const ObjectLayout layout = store.open(id, RawstdUUID{}, true);
+    EXPECT_EQ(layout.descriptor.logical_size, chunk_size);
+    EXPECT_EQ(layout.chunks.size(), 1u);
+    resize(store, id, 2 * chunk_size);
+    EXPECT_EQ(store.open(id, RawstdUUID{}).chunks.size(), 2u);
+}
+
+// The chunks a resize has placed may have their copies: they go with the
+// object.
+TEST_F(ObjectStoreTest, the_removal_of_a_resizing_object_names_every_chunk) {
+    ObjectStore& store = make_store();
+    RawstdUUID id = make_id();
+    store.create(
+        RawstdUUID{}, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
+    );
+    store.operation_start(make_id(), resize_of(id, 3 * chunk_size));
+
+    EXPECT_EQ(store.remove(make_id(), id).chunks.size(), 3u);
 }
 
 TEST_F(ObjectStoreTest, remove_replays_the_removed_layout) {
@@ -786,7 +887,7 @@ TEST_F(ObjectStoreTest, idempotency_key_reused_for_another_call_is_einval) {
     );
 
     try {
-        store.resize(idempotency_key, id, 2 * chunk_size);
+        store.operation_start(idempotency_key, resize_of(id, 2 * chunk_size));
         FAIL() << "expected EINVAL";
     } catch (const std::system_error& e) {
         EXPECT_EQ(e.code().value(), EINVAL);
@@ -806,9 +907,8 @@ TEST_F(ObjectStoreTest, resize_grows_chunk_count_and_bumps_epoch) {
         RawstdUUID{}, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
     );
 
-    uint64_t revision = store.resize(RawstdUUID{}, id, 3 * chunk_size).revision;
+    resize(store, id, 3 * chunk_size);
 
-    EXPECT_EQ(revision, 2u);
     ObjectLayout layout = store.open(id, RawstdUUID{});
     EXPECT_EQ(layout.descriptor.logical_size, 3 * chunk_size);
     EXPECT_EQ(layout.descriptor.revision, 2u);
@@ -826,7 +926,7 @@ TEST_F(ObjectStoreTest, resize_rejects_shrink) {
         make_policy(1)
     );
 
-    EXPECT_THROW(store.resize(RawstdUUID{}, id, chunk_size), std::system_error);
+    EXPECT_THROW(resize(store, id, chunk_size), std::system_error);
 }
 
 TEST_F(ObjectStoreTest, resize_rejects_size_not_chunk_multiple) {
@@ -836,9 +936,7 @@ TEST_F(ObjectStoreTest, resize_rejects_size_not_chunk_multiple) {
         RawstdUUID{}, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
     );
 
-    EXPECT_THROW(
-        store.resize(RawstdUUID{}, id, 2 * chunk_size + 4096), std::system_error
-    );
+    EXPECT_THROW(resize(store, id, 2 * chunk_size + 4096), std::system_error);
 
     ObjectLayout layout = store.open(id, RawstdUUID{});
     EXPECT_EQ(layout.descriptor.logical_size, chunk_size);
@@ -852,7 +950,7 @@ TEST_F(ObjectStoreTest, resize_rejects_zero_size) {
         RawstdUUID{}, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
     );
 
-    EXPECT_THROW(store.resize(RawstdUUID{}, id, 0), std::system_error);
+    EXPECT_THROW(resize(store, id, 0), std::system_error);
 }
 
 TEST_F(ObjectStoreTest, remove_deletes_object) {
@@ -1212,7 +1310,7 @@ TEST_F(ObjectStoreTest, commit_version_freezes_size_across_a_later_resize) {
         {copy_of(store, id, 0, live.chunks[0][0].ost_id)}
     );
 
-    store.resize(RawstdUUID{}, id, 3 * chunk_size);
+    resize(store, id, 3 * chunk_size);
 
     ObjectLayout version_layout = store.open(id, version_id);
     EXPECT_EQ(rawstd_uuid_cmp(&version_layout.descriptor.id, &id), 0);
@@ -1478,10 +1576,10 @@ TEST_F(ObjectStoreTest, unavailable_osts_are_excluded_from_create_and_resize) {
     auto before = store.open(id, {});
     EXPECT_EQ(rawstd_uuid_cmp(&before.chunks[0][0].ost_id, &first.id), 0);
     leave(store, first);
-    EXPECT_THROW(store.resize({}, id, 2 * chunk_size), std::system_error);
+    EXPECT_THROW(resize(store, id, 2 * chunk_size), std::system_error);
     EXPECT_EQ(store.open(id, {}).descriptor.logical_size, chunk_size);
     store.register_ost(registration_of(second));
-    store.resize({}, id, 2 * chunk_size);
+    resize(store, id, 2 * chunk_size);
     auto after = store.open(id, {});
     EXPECT_EQ(rawstd_uuid_cmp(&after.chunks[0][0].ost_id, &first.id), 0);
     EXPECT_EQ(rawstd_uuid_cmp(&after.chunks[1][0].ost_id, &second.id), 0);
@@ -1547,7 +1645,17 @@ TEST_F(
     EXPECT_EQ(meta.config.sync_history[1], 42u);
 
     EXPECT_EQ(meta.config.role, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    // The record names no plan.
+    EXPECT_EQ(
+        errno_of([&] { store.remove_witness(id, chunk_size, make_id()); }),
+        ESTALE
+    );
     store.remove_witness(id, chunk_size);
+    EXPECT_THROW(store.witness_meta(id, chunk_size), std::system_error);
+
+    // A record with no decision yet goes with any plan.
+    store.create_witness(RawstdUUID{}, id, chunk_size, spec);
+    store.remove_witness(id, chunk_size, make_id());
     EXPECT_THROW(store.witness_meta(id, chunk_size), std::system_error);
 }
 
@@ -1958,9 +2066,9 @@ TEST_F(ObjectStoreTest, a_replayed_transfer_does_not_undo_a_later_one) {
     );
 }
 
-// resize reports the owner of the object, which the chunks it adds are
-// created for.
-TEST_F(ObjectStoreTest, resize_reports_the_owner) {
+// The copies of the new chunks are made for the owner the operation names, so
+// the owner does not change until it is done.
+TEST_F(ObjectStoreTest, a_transfer_waits_for_a_resize) {
     ObjectStore& store = make_store();
     RawstdUUID acme = make_id();
     RawstdUUID other = make_id();
@@ -1969,21 +2077,16 @@ TEST_F(ObjectStoreTest, resize_reports_the_owner) {
         acme, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
     );
 
-    ResizeResult grown = store.resize(RawstdUUID{}, id, 2 * chunk_size);
-    EXPECT_EQ(rawstd_uuid_cmp(&grown.account, &acme), 0);
+    const Operation operation =
+        store.operation_start(make_id(), resize_of(id, 2 * chunk_size));
+    EXPECT_EQ(rawstd_uuid_cmp(&operation.account, &acme), 0);
+    EXPECT_EQ(errno_of([&] { store.transfer(make_id(), id, other); }), EBUSY);
+    store.operation_finish(make_id(), id, operation.id);
+    store.transfer(make_id(), id, other);
 
-    store.transfer(RawstdUUID{}, id, other);
-    grown = store.resize(RawstdUUID{}, id, 3 * chunk_size);
-    EXPECT_EQ(rawstd_uuid_cmp(&grown.account, &other), 0);
-
-    // A repeat applies nothing and reports the owner as it is then.
-    RawstdUUID key = make_id();
-    ResizeResult first = store.resize(key, id, 4 * chunk_size);
-    EXPECT_EQ(rawstd_uuid_cmp(&first.account, &other), 0);
-    store.transfer(RawstdUUID{}, id, acme);
-    ResizeResult again = store.resize(key, id, 4 * chunk_size);
-    EXPECT_EQ(again.old_nchunks, first.old_nchunks);
-    EXPECT_EQ(rawstd_uuid_cmp(&again.account, &acme), 0);
+    const Operation next =
+        store.operation_start(make_id(), resize_of(id, 3 * chunk_size));
+    EXPECT_EQ(rawstd_uuid_cmp(&next.account, &other), 0);
 }
 
 // The owner is part of the chunk's own metadata, so a rebuilt layout has it.
@@ -2413,7 +2516,7 @@ TEST_F(ObjectStoreTest, resize_records_the_added_chunks_only) {
     const RawstdUUID kept =
         store.open(id, RawstdUUID{}).memberships[0].revision;
 
-    store.resize(RawstdUUID{}, id, 3 * chunk_size);
+    resize(store, id, 3 * chunk_size);
 
     ObjectLayout layout = store.open(id, RawstdUUID{});
     ASSERT_EQ(layout.memberships.size(), 3u);
@@ -3302,12 +3405,10 @@ TEST_F(PlanTest, an_object_being_changed_is_kept_as_it_is) {
     const Operation operation = store.operation_start(
         RawstdUUID{}, operation_on(id, OperationType::mirrors, 2)
     );
-    auto resize = [&] {
-        return errno_of([&] {
-            store.resize(RawstdUUID{}, id, 2 * chunk_size);
-        });
+    auto grow = [&] {
+        return errno_of([&] { resize(store, id, 2 * chunk_size); });
     };
-    EXPECT_EQ(resize(), EBUSY);
+    EXPECT_EQ(grow(), EBUSY);
     Plan plan =
         store.plan_create(RawstdUUID{}, id, 0, op_of(store, id), make_id());
     EXPECT_EQ(
@@ -3326,14 +3427,14 @@ TEST_F(PlanTest, an_object_being_changed_is_kept_as_it_is) {
 
     store.operation_abort(RawstdUUID{}, id, op_of(store, id));
     store.plan_abort(make_id(), plan.plan_id, 1);
-    EXPECT_EQ(resize(), EBUSY);
+    EXPECT_EQ(grow(), EBUSY);
     EXPECT_EQ(
         store.operation_finish(RawstdUUID{}, id, operation.id).state,
         OperationState::done
     );
     // What was aborted leaves the width as it was.
     EXPECT_EQ(store.open(id, RawstdUUID{}).descriptor.policy.width, 1u);
-    store.resize(RawstdUUID{}, id, 2 * chunk_size);
+    resize(store, id, 2 * chunk_size);
     store.remove(RawstdUUID{}, id);
 }
 
@@ -3377,7 +3478,7 @@ TEST_F(PlanTest, finishing_a_change_of_mirrors_sets_the_width) {
     EXPECT_EQ(layout.descriptor.policy.width, 2u);
     EXPECT_GT(layout.descriptor.revision, revision);
 
-    store.resize(RawstdUUID{}, id, 3 * chunk_size);
+    resize(store, id, 3 * chunk_size);
     EXPECT_EQ(store.open(id, RawstdUUID{}).chunks[2].size(), 3u);
 }
 
@@ -3552,6 +3653,19 @@ TEST_F(PlanTest, an_aborting_operation_answers_with_the_plan_of_a_chunk) {
             store.plan_create(make_id(), id, chunk_size, grow.id, make_id());
         }),
         ECANCELED
+    );
+}
+
+TEST_F(PlanTest, a_resize_takes_no_plan) {
+    ObjectStore& store = make_hosts_store(4);
+    RawstdUUID id = make_object(store, 1);
+    const Operation operation =
+        store.operation_start(make_id(), resize_of(id, 2 * chunk_size));
+    EXPECT_EQ(
+        errno_of([&] {
+            store.plan_create(make_id(), id, 0, operation.id, make_id());
+        }),
+        EINVAL
     );
 }
 
