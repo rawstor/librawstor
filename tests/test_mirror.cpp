@@ -2825,7 +2825,7 @@ TEST(
     ++decided.config.epoch;
     decided.config.sync_history[1] = decided.config.sync_history[0];
     decided.config.sync_history[0] = 0x6161616161616161ull;
-    ASSERT_EQ(decided.roles.size(), 3);
+    ASSERT_EQ(decided.roles.size(), 3u);
     decided.roles[1] = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
     ASSERT_EQ(target_set_config(queue, members.target(0), decided), 0);
     ASSERT_EQ(target_set_config(queue, members.target(2), decided), 0);
