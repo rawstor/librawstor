@@ -971,6 +971,9 @@ TEST_F(MirrorsTest, a_commit_and_its_publication_are_followed) {
 
     // Three data members, though two of them were made for two mirrors.
     decide(RAWSTOR_OBJECT_PHASE_SETTLED);
+    // A forced reader stays on the published members, the witness among them,
+    // though their records already count three data members.
+    EXPECT_EQ(read(*_queue, object(), RAWSTOR_FORCE), "after!");
     publish();
     write_and_check("again!");
 }

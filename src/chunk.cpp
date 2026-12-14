@@ -1910,6 +1910,8 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
         // A version of a managed chunk has data copies only, whatever the
         // live chunk its members' records describe.
     } else if (managed && newest &&
+               memcmp(newest->config.revision, &published, sizeof(published)) ==
+                   0 &&
                static_cast<size_t>(newest->config.source.data) +
                        newest->config.source.witnesses ==
                    locations.size()) {
