@@ -855,6 +855,22 @@ TEST_F(MoveTest, following_a_joint_record_keeps_the_settled_writer) {
     EXPECT_EQ(read(*_queue, copy_target(_new)), "after!");
 }
 
+TEST_F(MoveTest, a_published_move_can_be_opened_while_the_old_writer_is_idle) {
+    rawstor::Target target(rawstd::URI::uriv(object().c_str()));
+    auto idle = run(*_queue, target.open(*_queue, 0));
+    decide(_old, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    finish();
+
+    auto current = run(*_queue, target.open(*_queue, 0));
+    EXPECT_EQ(run(*_queue, current->pwrite("after!", 6, 0, true)), 6u);
+    std::string data(6, '\0');
+    EXPECT_EQ(run(*_queue, idle->pread(data.data(), data.size(), 0)), 6u);
+    EXPECT_EQ(data, "after!");
+    run(*_queue, idle->close());
+    run(*_queue, current->close());
+}
+
 // The writer learns of a move only after the MDS has retired the revision the
 // old copy still names.
 TEST_F(MoveTest, a_writer_asleep_through_a_move_follows_it) {
@@ -891,25 +907,31 @@ TEST_F(MoveTest, an_open_recovers_without_a_connection_to_the_old_store) {
 // A queue can supersede a chunk just before another queue closes it.
 // Without a replacement to flush the writes, clean close must fail.
 TEST_F(MoveTest, a_superseded_chunk_cannot_report_a_clean_close) {
+    auto pending_queue = rawio::Queue::create(16);
     auto chunk =
-        run(*_queue,
-            rawstor::Chunk::create(
-                *_queue, {_old}, _id, 0, 0, {}, rawstd::URI(_env.location())
-            ));
+        run(*pending_queue, rawstor::Chunk::create(
+                                *pending_queue, {_old}, _id, 0, 0, {},
+                                rawstd::URI(_env.location())
+                            ));
     // Target strips the object path, leaving a trailing slash on the
     // same OST location. Both opens must share the supersession mark.
     rawstor::Target target(rawstd::URI::uriv(object().c_str()));
     auto writer = run(*_queue, target.open(*_queue, 0));
-    EXPECT_EQ(run(*_queue, chunk->pwrite("first!", 6, 0, false)), 6u);
+    EXPECT_EQ(run(*pending_queue, chunk->pwrite("first!", 6, 0, false)), 6u);
     decide(_old, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
     decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    // Leave the stale write pending while the other queue reopens.
+    auto pending = chunk->pwrite("stale!", 6, 0, false);
+    ASSERT_FALSE(pending.done());
     EXPECT_EQ(run(*_queue, writer->pwrite("after!", 6, 0, true)), 6u);
     try {
-        run(*_queue, chunk->close());
+        run(*pending_queue, chunk->close());
         FAIL() << "clean close skipped the flush";
     } catch (const std::system_error& error) {
         EXPECT_EQ(error.code().value(), EIO);
     }
+    EXPECT_TRUE(pending.done());
+    EXPECT_THROW(pending.get(), std::system_error);
     run(*_queue, writer->close());
 }
 

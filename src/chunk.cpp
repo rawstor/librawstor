@@ -1827,6 +1827,7 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     // The membership the newest value names, when it is not the settled one
     // the chunk was opened with.
     std::optional<mds::WireChunkMembership> membership;
+    bool matches_published = false;
     bool need_published = false;
     for (unsigned int attempt = 0; follows && attempt < 2; ++attempt) {
         const RawstorObjectMeta* newest = newest_membership(metas);
@@ -1838,6 +1839,7 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
         memcpy(&current, newest->config.revision, sizeof(current));
         if (newest->config.phase == RAWSTOR_OBJECT_PHASE_SETTLED &&
             rawstd_uuid_cmp(&current, &published) == 0) {
+            matches_published = true;
             break;
         }
         try {
@@ -1896,7 +1898,9 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     if (!reachable) {
         std::rethrow_exception(eptr);
     }
-    if (other && !followed) {
+    // A fresh MDS open can start directly on the settled successor.
+    // A conflicting physical target has no such membership evidence.
+    if (other && !followed && !matches_published) {
         rawstd_error(
             "Chunk already open for writing in this process on other "
             "locations\n"
@@ -5631,7 +5635,10 @@ rawstd::Task<void> Chunk::close(bool clean, bool replaced) {
     const bool skip_flush = superseded();
     bool flush_failed = skip_flush && clean && !replaced;
     try {
-        if (!skip_flush) {
+        if (skip_flush) {
+            // Pending writes still need the control to handle stale replies.
+            co_await _writes.settled();
+        } else {
             co_await flush();
         }
     } catch (const std::system_error& e) {
