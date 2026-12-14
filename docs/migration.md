@@ -12,7 +12,7 @@ document's own numbering (see [Implementation stages](#implementation-stages));
 | Topology refuses to drop a location that still holds chunks or version members | — | ✅ | `mds/src/store.cpp` |
 | List the locations of an MDS topology | 0 | ✅ | `LIST_LOCATIONS`, `rawstor location list`, `rawstor_location_topology()`, pyrawstor `Location.locations()` |
 | List the objects with a slot or a version member on one location | 0 | ✅ | `LIST` of an MDS limited by a location URI: `mds/src/store.cpp`, `rawstor object list --held-by`, `rawstor_location_list_held()`, pyrawstor `Location.objects(ost_id=)`; [MDS side](#mds-side) |
-| `plan_id`/`plan_gen` in the value; `RELEASE` bounded by the plan; a leftover never adopted | 1 | 🟡 | in the value; the bounded `RELEASE` and the leftover rules are not: [Idempotency](#idempotency) |
+| `plan_id`/`plan_gen` in the value; `RELEASE` bounded by the plan; a leftover never adopted | 1 | 🟡 | in the value, and the bounded `RELEASE` ([protocol](protocol.md#bounded-release)); the leftover rules of a plan are not: [Idempotency](#idempotency) |
 | A one-member chunk keeps a register; epoch 0 refused once recorded | 1 | ✅ | [One copy](#a-one-copy-chunk); `src/target.cpp` (`initialize_members()`), `src/slot.cpp` (`Admission::admit()`) |
 | On slots a revision reference, plan guards, a quorum summary and the local role; a new membership needs a higher epoch | 1 | ✅ | `RawstorFrameConfig`, `meta_encode()`, `Slot::_sync_accept()`; [Membership and local slot records](#membership-and-local-slot-records) |
 | MDS-owned immutable membership records; `RESOLVE_OBJECT` returns the published one, `RESOLVE_MEMBERSHIP` an exact one | 1 | ✅ | `mds/src/store.cpp` (`chunks`, `ObjectStore::membership()`), `mds/src/client.cpp`, `Backend::resolve_membership()` (`src/mds_backend.cpp`); settled records only: create, grow and reconstruct publish them; [Immutable membership records in MDS](#immutable-membership-records-in-mds) |
@@ -134,7 +134,7 @@ WITNESS), state, writer count and register record: `promised`, `accepted`,
 |---|---|
 | `revision` | The UUID of the immutable MDS membership record this value refers to |
 | `phase` | `settled`, `add` or `joint`: how the record's voter sets count |
-| `plan_id`, `plan_gen` | The UUID of the plan that last changed the members, nil for none, and its owner's generation ([Idempotency](#idempotency)) |
+| `plan_id`, `plan_gen` | The UUID of the plan that last changed the members, nil for none, and its owner's generation ([Idempotency](#idempotency)); a chunk a resize added names the resize operation |
 | `source`, `target` | A summary of the record's voter sets, below |
 
 A revision and a plan id are UUIDs the MDS draws. They are unique without
@@ -517,15 +517,14 @@ The witness follows the parity of the width: 2 → 3 replaces the witness by a
 data copy in one change, 3 → 2 does the reverse, 1 → 2 adds a copy and a witness,
 2 → 1 removes both.
 
-### Resize is not an operation
+### Resize
 
-A resize is a change of the object too, carried out chunk by chunk: the MDS
-records the new layout, then the client allocates the volumes of the new
-chunks. It is not recorded in `operations`, so the MDS does not know whether
-the client finished it. A resize whose client died leaves chunks without
-volumes, and a plan for such a chunk cannot complete until the resize is
-repeated. Making a resize an operation of its own closes this, as the object
-would take no other change until that operation is done; it is not implemented.
+`rawstor object resize` is an operation too: the MDS places the new chunks at
+its start and publishes the new size at its finish, so every chunk inside the
+size has its copies, and a plan never meets one without them. It changes no
+member, so it has no plans; the client that asks for it carries it out
+([MDS design](mds.md#resize)). Both the owner of the object and an
+administrator may start it.
 
 ### Migrating a disk
 
@@ -892,8 +891,9 @@ decision; the plan does.
 
 So `RELEASE` carries a bound: a `plan_id`, nil meaning no bound (as every
 `RELEASE` outside a reconfiguration sends: object removal, version removal).
-The location removes the copy only if its record names that plan, under the
-record lock, and answers `-ESTALE` otherwise. Every copy's record names a
+The location removes the copy only if its record names that plan, or has no
+decision yet (a copy no layout has published), under the record lock, and
+answers `-ESTALE` otherwise. Every copy's record names a
 plan: the one that allocated it (`ALLOCATE` writes it), or a later one whose
 decision it accepted. A plan releases its leaving members with its own id, and
 a leftover with the id of the finished or aborted plan the MDS says left it. A

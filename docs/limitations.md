@@ -46,6 +46,9 @@ deciding how to deploy.
   moved when an OST is added, or when an OST changes its failure domain.
 - **Grow-only resize.** `rawstor object resize` can grow an object by whole chunks;
   shrinking is refused.
+- **An interrupted resize holds the object.** Until a resize of the same size
+  finishes it, another resize, an ownership transfer and a change of members are
+  refused with `-EBUSY`.
 - **`--insecure` has no authentication.** A service run with `--insecure`
   speaks plaintext and serves anyone who can reach its port; without it every
   port requires mTLS ([Security](security.md)). Run insecure services on a
@@ -63,6 +66,13 @@ deciding how to deploy.
   tries its IPv4 addresses before its IPv6 addresses.
 - **Client-local locations are single-host.** A client-local location such as
   `file://` only makes sense on a single host.
+- **A copy a given up resize could not reach can block a new owner.** If the
+  object is then transferred, the new owner's resize may place a chunk where
+  that copy lies and be answered `-ENOENT` for it, every time. An
+  administrator's resize takes the copy over.
+- **A half made `file://` copy blocks a resize.** A crash between the creation
+  of a copy's data file and of its metadata leaves a copy that every resize
+  placing a chunk there finds and cannot use, until it is removed by hand.
 
 ## Versions
 

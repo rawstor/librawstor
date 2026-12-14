@@ -43,6 +43,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <cerrno>
 
@@ -984,7 +985,8 @@ TEST(ObjectResizeTest, every_chunk_starts_at_its_membership_record) {
         EXPECT_EQ(c.epoch, 1u);
         EXPECT_FALSE(rawstor_object_uuid_nil(c.revision));
         EXPECT_EQ(c.phase, RAWSTOR_OBJECT_PHASE_SETTLED);
-        EXPECT_TRUE(rawstor_object_uuid_nil(c.plan_id));
+        // The added chunks name the resize that made them.
+        EXPECT_EQ(rawstor_object_uuid_nil(c.plan_id) != 0, i == 0);
         EXPECT_EQ(memcmp(c.source.revision, c.revision, 16), 0);
         EXPECT_EQ(c.source.data, 1u);
         EXPECT_EQ(c.source.witnesses, 0u);
@@ -1073,9 +1075,9 @@ TEST(ObjectResizeTest, new_chunks_belong_to_the_owner_of_the_object) {
     run(*queue, rawstor::Target({rawstd::URI(mds, id)}).remove(*queue));
 }
 
-// A chunk copy that exists when a grow materializes its chunk, as one an
-// earlier attempt of the same grow made, takes the owner the MDS has now: the
-// owner that attempt wrote it with may be the one a transfer has replaced.
+// A chunk copy with another owner that exists when a grow materializes its
+// chunk, as one a given up grow left before a transfer, does not keep it: the
+// chunk's copy ends up with the owner the MDS has.
 TEST(ObjectResizeTest, an_existing_copy_takes_the_owner_the_mds_has) {
     rawstor::tests::ObjectEnv env(8932, 8933);
     std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(4);
@@ -1129,6 +1131,58 @@ TEST(ObjectResizeTest, an_existing_copy_takes_the_owner_the_mds_has) {
     run(*queue, rawstor::Target({rawstd::URI(mds, id)}).remove(*queue));
 }
 
+// A resize that cannot make a copy of a new chunk gives up: the object keeps
+// its size and takes another resize.
+TEST(ObjectResizeTest, a_resize_that_cannot_place_a_copy_is_abandoned) {
+    rawstor::mdsserver::TopologyOST gone{};
+    ASSERT_EQ(
+        rawstd_uuid_from_string(
+            &gone.id, "018f4e2a-0000-7000-8000-000000000009"
+        ),
+        0
+    );
+    gone.location = "ost://127.0.0.1:1";
+    gone.weight = 100;
+    gone.path[0] = "dc1";
+    gone.path[1] = "row1";
+    gone.path[2] = "rack1";
+    gone.path[3] = "host2";
+    rawstor::tests::ObjectEnv env(8992, 8993, {gone});
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(4);
+
+    RawstorObjectSpec spec{};
+    spec.size = 512ull << 10;
+    spec.chunk_size = spec.size;
+    spec.width = 1;
+    spec.failure_domain = RAWSTOR_OBJ_DOMAIN_OST;
+    // An object whose one copy is on the OST that is there.
+    std::string target;
+    ssize_t res = -ECONNREFUSED;
+    for (int i = 0; i < 64 && res < 0; ++i) {
+        RawstdUUID id;
+        ASSERT_EQ(rawstd_uuid7_init(&id), 0);
+        RawstdUUIDString uuid;
+        rawstd_uuid_to_string(&id, &uuid);
+        target = object_target(env, uuid);
+        res = target_create(*queue, target, spec);
+    }
+    ASSERT_EQ(res, 0);
+
+    // Enough chunks for one to be placed on the OST that is not.
+    for (uint64_t chunks : {33, 32}) {
+        const ssize_t grown =
+            object_resize(*queue, target, chunks * spec.chunk_size);
+        EXPECT_LT(grown, 0);
+        EXPECT_NE(grown, -EBUSY);
+    }
+
+    RawstorObjectSpec read_spec{};
+    ASSERT_EQ(target_spec(*queue, target, &read_spec), 0);
+    EXPECT_EQ(read_spec.size, spec.size);
+
+    EXPECT_EQ(target_remove(*queue, target), 0);
+}
+
 // A transfer through an MDS moves the object, in the MDS and in every chunk
 // on the OSTs.
 TEST(ObjectAccountTest, a_transfer_moves_the_object_and_its_chunks) {
@@ -1179,6 +1233,76 @@ TEST(ObjectAccountTest, a_transfer_moves_the_object_and_its_chunks) {
 }
 
 // Grow-only: the MDS itself rejects a smaller new_size.
+// Removing an object answers for every copy: one that is gone already does not
+// hide that another could not be removed.
+TEST(ObjectRemoveTest, a_missing_copy_does_not_hide_a_later_failure) {
+    rawstor::tests::TmpDir dir;
+    rawstor::mdsserver::TopologyOST local{};
+    ASSERT_EQ(
+        rawstd_uuid_from_string(
+            &local.id, "018f4e2a-0000-7000-8000-000000000009"
+        ),
+        0
+    );
+    local.location = dir.uri();
+    local.weight = 100;
+    local.path[0] = "dc1";
+    local.path[1] = "row1";
+    local.path[2] = "rack1";
+    local.path[3] = "host2";
+    rawstor::tests::ObjectEnv env(8994, 8995, {local});
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(4);
+
+    RawstorObjectSpec spec{};
+    spec.size = 2 * (512ull << 10);
+    spec.chunk_size = 512ull << 10;
+    spec.width = 1;
+    spec.failure_domain = RAWSTOR_OBJ_DOMAIN_OST;
+    // An object whose first chunk is on the OST and its second in `dir`.
+    std::string target;
+    std::string first;
+    for (int i = 0; i < 64 && first.empty(); ++i) {
+        RawstdUUID id;
+        ASSERT_EQ(rawstd_uuid7_init(&id), 0);
+        RawstdUUIDString uuid;
+        rawstd_uuid_to_string(&id, &uuid);
+        target = object_target(env, uuid);
+        ASSERT_EQ(target_create(*queue, target, spec), 0);
+        auto slot =
+            run(*queue,
+                rawstor::Slot::create(*queue, rawstd::URI(env.location())));
+        const std::vector<rawstd::URI> copies =
+            run(*queue, slot->resolve_targets(id));
+        run(*queue, slot->close());
+        ASSERT_EQ(copies.size(), 2u);
+        if (copies[0].scheme() == "ost" && copies[1].scheme() == "file") {
+            first = copies[0].str();
+        } else {
+            ASSERT_EQ(target_remove(*queue, target), 0);
+        }
+    }
+    ASSERT_FALSE(first.empty());
+    ASSERT_EQ(target_remove(*queue, first), 0);
+
+    // No file of the second copy can be unlinked: a directory is in its place.
+    std::vector<std::filesystem::path> files;
+    for (const auto& entry :
+         std::filesystem::recursive_directory_iterator(dir.path())) {
+        if (entry.is_regular_file()) {
+            files.push_back(entry.path());
+        }
+    }
+    ASSERT_FALSE(files.empty());
+    for (const std::filesystem::path& file : files) {
+        std::filesystem::remove(file);
+        std::filesystem::create_directory(file);
+    }
+
+    const ssize_t removed = target_remove(*queue, target);
+    EXPECT_LT(removed, 0);
+    EXPECT_NE(removed, -ENOENT);
+}
+
 TEST(ObjectResizeTest, shrink_is_einval) {
     rawstor::tests::ObjectEnv env(8780, 8781);
     std::string target =
@@ -1263,13 +1387,12 @@ TEST(ObjectCreateTest, size_not_chunk_multiple_is_einval) {
     EXPECT_EQ(target_create(*queue, target, spec), -EINVAL);
 }
 
-// A resize whose reply got lost is retried with the same idempotency_key
-// (docs/mds.md, "Idempotent mutations"): the MDS has already grown the map,
-// so the retry must still materialize the new chunks it reserved --
-// not see a map that already has them and create none. The "lost" first
-// attempt is an OBJ_RESIZE sent through the wire transport, whose
-// reply is simply dropped.
-TEST(ObjectResizeTest, retried_after_lost_reply_materializes_new_chunks) {
+// A resize whose client went away after the MDS had placed the new chunks is
+// finished by any later one of the same size: it joins the operation and makes
+// the copies. The interrupted one is an OBJ_OPERATION_START sent through the
+// wire transport and left at that. A copy a given up resize left under a new
+// chunk's name, with another plan in its record, is made anew.
+TEST(ObjectResizeTest, an_interrupted_resize_is_finished_by_a_repeat) {
     rawstor::tests::ObjectEnv env(8800, 8801);
     const char* uuid = "018f4e2a-3000-7000-8000-000000000030";
     std::string target = object_target(env, uuid);
@@ -1282,10 +1405,10 @@ TEST(ObjectResizeTest, retried_after_lost_reply_materializes_new_chunks) {
 
     RawstdUUID id;
     ASSERT_EQ(rawstd_uuid_from_string(&id, uuid), 0);
-    RawstdUUID idempotency_key;
-    ASSERT_EQ(rawstd_uuid7_init(&idempotency_key), 0);
     uint64_t new_size = 2 * spec.size;
 
+    RawstdUUID operation_id;
+    ASSERT_EQ(rawstd_uuid7_init(&operation_id), 0);
     {
         auto backend =
             run(*queue,
@@ -1293,42 +1416,69 @@ TEST(ObjectResizeTest, retried_after_lost_reply_materializes_new_chunks) {
         auto transport =
             std::dynamic_pointer_cast<rawstor::wire::Backend>(backend);
         ASSERT_NE(transport, nullptr);
-        RawstorFrameObjOp request{
+        RawstorFrameObjOperation request{
             .head =
                 {.magic = RAWSTOR_MAGIC,
-                 .cmd = RAWSTOR_CMD_OBJ_RESIZE,
+                 .cmd = RAWSTOR_CMD_OBJ_OPERATION_START,
                  .cid = 0},
-            .payload = {
-                .id = {},
-                .idempotency_key = {},
-                .version_id = {},
-                .val = new_size
-            },
+            .payload = {},
         };
         memcpy(request.payload.id, id.bytes, sizeof(request.payload.id));
         memcpy(
-            request.payload.idempotency_key, idempotency_key.bytes,
+            request.payload.idempotency_key, operation_id.bytes,
             sizeof(request.payload.idempotency_key)
         );
+        memcpy(
+            request.payload.operation_id, operation_id.bytes,
+            sizeof(request.payload.operation_id)
+        );
+        request.payload.type = RAWSTOR_OBJ_OPERATION_RESIZE;
+        request.payload.size = new_size;
         auto response =
-            run(*queue, transport->exchange(
-                            &request, sizeof(request), RAWSTOR_CMD_OBJ_RESIZE,
-                            sizeof(RawstorFrameObjResizedPayload)
-                        ));
-        ASSERT_EQ(response.size(), sizeof(RawstorFrameObjResizedPayload));
+            run(*queue,
+                transport->exchange(
+                    &request, sizeof(request), RAWSTOR_CMD_OBJ_OPERATION_START,
+                    sizeof(RawstorFrameObjOperationPayload)
+                ));
+        ASSERT_EQ(response.size(), sizeof(RawstorFrameObjOperationPayload));
         run(*queue, backend->close());
     }
 
-    std::shared_ptr<rawstor::Backend> backend =
-        run(*queue,
-            rawstor::Backend::create(*queue, rawstd::URI(env.location())));
-    run(*queue, backend->resize(idempotency_key, id, 0, new_size));
-    // Retried once more after every new copy already exists: each one's
-    // create() now answers EEXIST, which a retry counts as already done.
-    run(*queue, backend->resize(idempotency_key, id, 0, new_size));
-    run(*queue, backend->close());
-
+    // Not grown yet: the new chunks have no copies.
     RawstorObjectSpec read_spec{};
+    ASSERT_EQ(target_spec(*queue, target, &read_spec), 0);
+    EXPECT_EQ(read_spec.size, spec.size);
+
+    {
+        auto slot = run(
+            *queue,
+            rawstor::Slot::create(*queue, rawstd::URI("ost://127.0.0.1:8801"))
+        );
+        RawstorObjectSpec copy = spec;
+        copy.size = spec.chunk_size;
+        run(*queue, slot->create(
+                        id, spec.size, copy, RAWSTOR_MEMBER_DATA,
+                        rawstor::tests::default_owner()
+                    ));
+        RawstdUUID other;
+        ASSERT_EQ(rawstd_uuid7_init(&other), 0);
+        rawstor::tests::Configuration config{};
+        config.config.epoch = 1;
+        memcpy(config.config.revision, other.bytes, 16);
+        memcpy(config.config.source.revision, other.bytes, 16);
+        config.config.source.data = 1;
+        config.config.source.member = 1;
+        memcpy(config.config.plan_id, other.bytes, 16);
+        config.roles = {RAWSTOR_OBJECT_MEMBER_IN_SYNC};
+        run(*queue,
+            rawstor::tests::force_config(*slot, id, spec.size, 0, config));
+        run(*queue, slot->close());
+    }
+
+    ASSERT_EQ(object_resize(*queue, target, new_size), 0);
+    // Once more after it is done: nothing to add.
+    ASSERT_EQ(object_resize(*queue, target, new_size), 0);
+
     ASSERT_EQ(target_spec(*queue, target, &read_spec), 0);
     EXPECT_EQ(read_spec.size, new_size);
 
@@ -1338,6 +1488,8 @@ TEST(ObjectResizeTest, retried_after_lost_reply_materializes_new_chunks) {
         RawstorObjectMeta meta{};
         ASSERT_EQ(target_meta(*queue, target, offset, &meta, 1), 1) << offset;
         EXPECT_EQ(meta.spec.size, spec.chunk_size) << offset;
+        EXPECT_EQ(memcmp(meta.config.plan_id, operation_id.bytes, 16), 0)
+            << offset;
     }
 
     EXPECT_EQ(target_remove(*queue, target), 0);

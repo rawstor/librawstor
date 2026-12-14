@@ -80,6 +80,9 @@ extern "C" {
  * Removes an object/chunk -- or, if `version_id` is non-nil, one previously
  * created version of it instead (nil-means-live, same convention as
  * SET_OBJECT/RESOLVE_OBJECT) -- rides RawstorFrameBasicPayload.
+ * With `val` = 1 the removal of the live copy is bounded by a plan:
+ * `version_id` holds a plan_id, and the copy is removed only if its record
+ * names that plan or it has no record yet; -ESTALE otherwise.
  */
 #define RAWSTOR_CMD_RELEASE 0x05
 #define RAWSTOR_CMD_LIST 0x06
@@ -169,13 +172,13 @@ extern "C" {
  * resize/remove a whole, possibly multi-chunk mds:// object. RESOLVE_OBJECT
  * rides RawstorFrameBasicPayload (object_id = id, version_id = the bound
  * version, nil = live). The mutating ones carry an idempotency_key, the
- * client's idempotency key (docs/mds.md, "Idempotent mutations"): OBJ_RESIZE
- * (val = the new size) and OBJ_REMOVE ride RawstorFrameObjOpPayload,
- * OBJ_CREATE its own payload.
+ * client's idempotency key (docs/mds.md, "Idempotent mutations"): OBJ_REMOVE
+ * rides RawstorFrameObjOpPayload, OBJ_CREATE its own payload. An object grows
+ * by a RESIZE operation (OBJ_OPERATION_START).
  */
 #define RAWSTOR_CMD_OBJ_CREATE 0x40
 #define RAWSTOR_CMD_RESOLVE_OBJECT 0x41
-#define RAWSTOR_CMD_OBJ_RESIZE 0x42
+/* 0x42 is reserved. */
 #define RAWSTOR_CMD_OBJ_REMOVE 0x43
 /*
  * Object versions (docs/mds.md, "Versions"): the client generates
@@ -689,7 +692,7 @@ struct RawstorFrameSyncReplyPayload {
  * Object (MDS) wire structs -- docs/mds.md, "Wire protocol" /
  * "MDS data model": a whole, possibly multi-chunk mds:// object. RESOLVE_OBJECT
  * rides RawstorFrameBasicPayload (object_id = id, version_id = the bound
- * version, nil = live); OBJ_RESIZE, OBJ_REMOVE and OBJ_REMOVE_VERSION ride
+ * version, nil = live); OBJ_REMOVE and OBJ_REMOVE_VERSION ride
  * RawstorFrameObjOpPayload below; OBJ_CREATE and OBJ_COMMIT_VERSION have
  * their own payloads.
  */
@@ -751,10 +754,10 @@ struct RawstorFrameObjCreatedPayload {
 } RAWSTOR_PACKED;
 
 /*
- * OBJ_RESIZE / OBJ_REMOVE / OBJ_REMOVE_VERSION request payload: the object,
- * the idempotency_key of this mutation, and the command's own argument (`val` =
- * the new size for OBJ_RESIZE; `version_id` = the version for
- * OBJ_REMOVE_VERSION; unused fields are 0/nil).
+ * OBJ_REMOVE / OBJ_REMOVE_VERSION request payload: the object, the
+ * idempotency_key of this mutation, and the command's own argument
+ * (`version_id` = the version for OBJ_REMOVE_VERSION; unused fields are
+ * 0/nil).
  */
 struct RawstorFrameObjOpPayload {
     uint8_t id[16];
@@ -766,18 +769,6 @@ struct RawstorFrameObjOpPayload {
 struct RawstorFrameObjOp {
     struct RawstorFrameHead head;
     struct RawstorFrameObjOpPayload payload;
-} RAWSTOR_PACKED;
-
-/*
- * OBJ_RESIZE response payload: `old_nchunks` is the chunk count the
- * object grew from, so a retried resize still knows which chunks it has
- * to materialize. `account_id` is the owner of the object now, which the
- * chunks it adds are created for.
- */
-struct RawstorFrameObjResizedPayload {
-    uint64_t revision;
-    uint8_t account_id[16];
-    uint32_t old_nchunks;
 } RAWSTOR_PACKED;
 
 /* OBJ_TRANSFER response payload: the owner of the object now. */
@@ -897,6 +888,7 @@ struct RawstorFrameObjVersionCommittedPayload {
 #define RAWSTOR_OBJ_OPERATION_MIGRATE 1
 #define RAWSTOR_OBJ_OPERATION_MIRRORS 2
 #define RAWSTOR_OBJ_OPERATION_DRAIN 3
+#define RAWSTOR_OBJ_OPERATION_RESIZE 4
 
 #define RAWSTOR_OBJ_OPERATION_RUNNING 1
 #define RAWSTOR_OBJ_OPERATION_ABORTING 2
@@ -910,8 +902,9 @@ struct RawstorFrameObjVersionCommittedPayload {
 /*
  * An object's operation, both as asked for (OPERATION_START, `state` 0) and as
  * answered (idempotency_key nil). `from_ost` and `to_ost` are the entries of a
- * MIGRATE or DRAIN and `width` the DATA copies a MIRRORS asks for; what a type
- * does not use is nil or 0.
+ * MIGRATE or DRAIN, `width` the DATA copies a MIRRORS asks for and `size` the
+ * bytes a RESIZE grows the object to; what a type does not use is nil or 0.
+ * `account_id` is answered: the owner of the object.
  */
 struct RawstorFrameObjOperationPayload {
     uint8_t id[16];
@@ -919,6 +912,8 @@ struct RawstorFrameObjOperationPayload {
     uint8_t operation_id[16]; /* client-generated */
     uint8_t from_ost[16];
     uint8_t to_ost[16];
+    uint64_t size;
+    uint8_t account_id[16];
     uint8_t type;  /* RAWSTOR_OBJ_OPERATION_MIGRATE and others */
     uint8_t state; /* RAWSTOR_OBJ_OPERATION_RUNNING and others */
     uint8_t width;
@@ -1172,7 +1167,6 @@ RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameSyncReplyPayload, 217);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjPolicy, 19);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjCreatePayload, 76);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjOpPayload, 56);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjResizedPayload, 28);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjTransferredPayload, 16);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjDescriptorPayload, 56);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjChunkEntry, 34);
@@ -1180,7 +1174,7 @@ RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjChunkSlot, 21);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameResolveMembershipPayload, 40);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjCommitVersionPayload, 52);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjVersionMemberPayload, 40);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjOperationPayload, 83);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjOperationPayload, 107);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjPlanCreatePayload, 72);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjPlanPayload, 161);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjRenewedPayload, 1);

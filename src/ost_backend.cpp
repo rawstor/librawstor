@@ -80,6 +80,13 @@ rawstd::Task<void> Backend::remove(
     return _wire_remove(idempotency_key, id, offset);
 }
 
+rawstd::Task<void> Backend::release(
+    const RawstdUUID&, const RawstdUUID& id, uint64_t offset,
+    const RawstdUUID& plan_id
+) {
+    return _wire_release(id, offset, plan_id);
+}
+
 rawstd::Task<void> Backend::set_owner(
     const RawstdUUID&, const RawstdUUID& id, uint64_t offset,
     const RawstdUUID& owner
