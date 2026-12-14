@@ -706,10 +706,15 @@ TEST(OstClientTest, list_by_location_is_refused) {
     // The answer to a request with a location, and the bytes of its body, so
     // that the next answer is read from where it starts.
     auto answer = [&](const std::string& held_by) {
-        client.send_list(RawstdUUID{}, 0, held_by);
+        // A long request does not fit the socket buffers, some 8 KiB on
+        // macOS: it is sent while the server, run by this thread, reads it.
+        auto sent = std::async(std::launch::async, [&] {
+            client.send_list(RawstdUUID{}, 0, held_by);
+        });
         EXPECT_TRUE(pump_until(queue, [&] {
             return client.bytes_available() >= sizeof(RawstorFrameResponse);
         }));
+        sent.get();
         RawstorFrameResponse response = client.recv_response();
         EXPECT_EQ(response.head.cmd, RAWSTOR_CMD_LIST);
         if (response.body.res > 0) {

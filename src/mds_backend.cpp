@@ -162,22 +162,6 @@ RawstorFrameObjPolicy policy_of(const RawstorObjectSpec& sp) {
     return ret;
 }
 
-// A chunk slot's own bare location -- no object identity of its own
-// appended yet. Chunk::create()/resolve_meta() (like Target's own direct
-// Slot lookups) take bare locations and the identity (id/offset) as
-// separate parameters instead of a single identity-bearing URI.
-rawstd::URI slot_location(const WireSlot& slot) {
-    if (slot.location.empty()) {
-        rawstd_error("Chunk slot without a resolved OST location\n");
-        RAWSTD_THROW_SYSTEM_ERROR(EIO);
-    }
-    rawstd::URI location(slot.location);
-    if (location.scheme() == "mds") {
-        return rawstd::URI("ost" + location.str().substr(3));
-    }
-    return location;
-}
-
 // One chunk slot's own target URI: "<uuid>/<offset>[/<version_id>]"
 // (Target's own doc comment) -- `uuid` is the whole object's own id,
 // unchanged for every one of its chunks (docs/mds.md, "Chunk identity":
@@ -412,6 +396,22 @@ rawstd::Task<void> remove_copy(rawio::Queue& queue, const rawstd::URI& uri) {
 namespace rawstor {
 namespace mds {
 
+// A chunk slot's own bare location -- no object identity of its own
+// appended yet. Chunk::create()/resolve_meta() (like Target's own direct
+// Slot lookups) take bare locations and the identity (id/offset) as
+// separate parameters instead of a single identity-bearing URI.
+rawstd::URI slot_location(const WireSlot& slot) {
+    if (slot.location.empty()) {
+        rawstd_error("Chunk slot without a resolved OST location\n");
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
+    rawstd::URI location(slot.location);
+    if (location.scheme() == "mds") {
+        return rawstd::URI("ost" + location.str().substr(3));
+    }
+    return location;
+}
+
 rawstd::Task<uint64_t> Backend::_obj_create(
     const RawstdUUID& idempotency_key, const RawstdUUID& id,
     uint64_t logical_size, uint64_t chunk_size,
@@ -504,6 +504,14 @@ rawstd::Task<WireChunkMembership> Backend::resolve_membership(
         RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
     }
     expect_osts(ret.slots);
+    // Data members come first.
+    if (!std::is_partitioned(
+            ret.slots.begin(), ret.slots.end(), [](const WireSlot& slot) {
+                return slot.member_role != RAWSTOR_MEMBER_WITNESS;
+            }
+        )) {
+        RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+    }
     co_return ret;
 }
 
@@ -1684,48 +1692,6 @@ rawstd::Task<std::vector<rawstd::URI>>
 Backend::resolve_targets(const RawstdUUID& id, const RawstdUUID& version_id) {
     WireLayout layout = co_await _resolve_object(id, version_id);
     co_return build_target_uris(layout, version_id);
-}
-
-rawstd::Task<std::vector<RawstorObjectConfig>> Backend::resolve_voters(
-    const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision,
-    const std::vector<rawstd::URI>& members
-) {
-    WireChunkMembership record =
-        co_await resolve_membership(id, offset, revision);
-    if (record.slots.size() != members.size()) {
-        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
-    }
-    for (size_t i = 0; i < members.size(); ++i) {
-        if (record.slots[i].location.empty() ||
-            slot_location(record.slots[i]).str() != members[i].str()) {
-            RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
-        }
-    }
-
-    RawstorObjectConfig base{};
-    memcpy(base.revision, &record.membership.revision, sizeof(base.revision));
-    base.phase = record.membership.phase;
-    memcpy(base.plan_id, &record.membership.plan_id, sizeof(base.plan_id));
-    std::vector<RawstorObjectConfig> ret(members.size(), base);
-    if (base.phase != RAWSTOR_OBJECT_PHASE_SETTLED) {
-        co_return ret;
-    }
-    RawstorObjectVoterSet set{};
-    memcpy(set.revision, base.revision, sizeof(set.revision));
-    for (const WireSlot& slot : record.slots) {
-        if (slot.voter) {
-            if (slot.member_role == RAWSTOR_MEMBER_WITNESS) {
-                ++set.witnesses;
-            } else {
-                ++set.data;
-            }
-        }
-    }
-    for (size_t i = 0; i < ret.size(); ++i) {
-        ret[i].source = set;
-        ret[i].source.member = record.slots[i].voter ? 1 : 0;
-    }
-    co_return ret;
 }
 
 rawstd::Task<void> Backend::close() {
