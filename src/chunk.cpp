@@ -1803,6 +1803,9 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
         control->release();
         control->unlock_transition();
         open_guard.control.reset();
+        // Gone before the members to follow are opened: the process holds a
+        // chunk on one location list only.
+        control.reset();
         // Every membership followed is newer than the one before it; this
         // only ends a chunk that changes faster than it can be opened.
         if (followed >= 4) {
