@@ -65,6 +65,10 @@ struct WireVersionMember {
     RawstdUUID revision{};
 };
 
+/* Where the copy of `slot` is served: its own location, an mds:// one as the
+ * ost:// of the same endpoint. EIO for a slot the MDS could not resolve. */
+rawstd::URI slot_location(const WireSlot& slot);
+
 /*
  * mds:// object storage backend: the control-plane client of one MDS.
  *
@@ -188,21 +192,8 @@ public:
         RawstdUUID version_id = {}, std::string held_by = {}
     ) override;
 
-    // The membership record of the live chunk at `offset` of `id` by its exact
-    // `revision` (docs/migration.md, "Resolving slots during a change"): its
-    // ordered slots with their roles, addresses and current and previous
-    // voters, and its phase. ESTALE for a revision the chunk does not have
-    // (retired or never published), ENOENT for an unknown object or chunk,
-    // EPROTO for an answer that is another record.
     rawstd::Task<WireChunkMembership> resolve_membership(
         const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision
-    );
-
-    // resolve_membership() as the voters of `members` (Backend's own doc
-    // comment).
-    rawstd::Task<std::vector<RawstorObjectConfig>> resolve_voters(
-        const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision,
-        const std::vector<rawstd::URI>& members
     ) override;
 
     // Makes `owner` the owner of the whole object: the MDS first, then every

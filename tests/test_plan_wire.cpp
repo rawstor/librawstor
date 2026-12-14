@@ -1,10 +1,13 @@
 // The operations on an object and the plans of its chunks on the wire of
 // rawstor-mds (include/rawstor/protocol.h), against a real server.
 
+#include "mds_backend.hpp"
 #include "object.hpp"
 #include "object_env.hpp"
 #include "rawio_sync.hpp"
+#include "slot.hpp"
 #include "target.hpp"
+#include "tmp_dir.hpp"
 
 #include <rawio/queue.hpp>
 
@@ -138,10 +141,11 @@ T run(rawio::Queue& queue, rawstd::Task<T> task) {
 }
 
 void write(
-    rawio::Queue& queue, const std::string& target, const std::string& data
+    rawio::Queue& queue, const std::string& target, const std::string& data,
+    int flags = 0
 ) {
     rawstor::Target t(rawstd::URI::uriv(target.c_str()));
-    auto object = run(queue, t.open(queue, 0));
+    auto object = run(queue, t.open(queue, flags));
     EXPECT_EQ(
         run(queue, object->pwrite(data.data(), data.size(), 0, true)),
         data.size()
@@ -149,9 +153,12 @@ void write(
     run(queue, object->close());
 }
 
-std::string read(rawio::Queue& queue, const std::string& target) {
+// `flags` besides RAWSTOR_READONLY: one copy of a mirrored chunk is read on its
+// own only under RAWSTOR_FORCE.
+std::string
+read(rawio::Queue& queue, const std::string& target, int flags = 0) {
     rawstor::Target t(rawstd::URI::uriv(target.c_str()));
-    auto object = run(queue, t.open(queue, RAWSTOR_READONLY));
+    auto object = run(queue, t.open(queue, RAWSTOR_READONLY | flags));
     std::string ret(6, '\0');
     EXPECT_EQ(run(queue, object->pread(ret.data(), ret.size(), 0)), ret.size());
     run(queue, object->close());
@@ -511,6 +518,464 @@ TEST_F(PlanWireTest, refusals_leave_the_connection_usable) {
             .res,
         0
     );
+}
+
+// A one-copy chunk whose copy a plan moves: the test makes the copy on the
+// new location and writes the register values the way an executor would.
+class MoveTest : public ::testing::Test {
+protected:
+    rawstor::tests::TmpDir _dir;
+    rawstor::mdsserver::TopologyOST _local;
+    rawstor::tests::ObjectEnv _env;
+    std::unique_ptr<rawio::Queue> _queue = rawio::Queue::create(16);
+    RawstorObjectSpec _spec{};
+    RawstdUUID _id{};
+    // The copy the object was created with, and the one it moves to.
+    rawstd::URI _old = rawstd::URI("ost://127.0.0.1:8997");
+    rawstd::URI _new;
+    RawstorFrameObjPlanPayload _plan{};
+    // The record of the old copy before the change.
+    RawstorObjectMeta _before{};
+
+    static rawstor::mdsserver::TopologyOST
+    local(const rawstor::tests::TmpDir& dir) {
+        rawstor::mdsserver::TopologyOST ost{};
+        if (rawstd_uuid_from_string(
+                &ost.id, "018f4e2a-0000-7000-8000-000000000002"
+            ) < 0) {
+            RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+        }
+        ost.location = dir.uri();
+        ost.weight = 100;
+        ost.path[0] = "dc1";
+        ost.path[1] = "row1";
+        ost.path[2] = "rack1";
+        ost.path[3] = "host2";
+        return ost;
+    }
+
+    MoveTest() :
+        _local(local(_dir)),
+        _env(8996, 8997, {_local}),
+        _new(_dir.uri()) {
+        _spec.size = chunk_size;
+        _spec.chunk_size = chunk_size;
+        _spec.width = 1;
+        _spec.failure_domain = RAWSTOR_OBJ_DOMAIN_OST;
+    }
+
+    std::string object() const {
+        RawstdUUIDString uuid;
+        rawstd_uuid_to_string(&_id, &uuid);
+        return _env.location() + "/" + uuid;
+    }
+
+    std::string copy_target(const rawstd::URI& location) const {
+        RawstdUUIDString uuid;
+        rawstd_uuid_to_string(&_id, &uuid);
+        return location.str() + "/" + uuid;
+    }
+
+    RawstorObjectMeta meta(const rawstd::URI& location) {
+        rawstor::Target t(rawstd::URI::uriv(copy_target(location).c_str()));
+        return run(*_queue, t.meta(*_queue)).at(0);
+    }
+
+    // An object on the OST, holding "before", and a plan to move it.
+    void SetUp() override {
+        std::vector<rawstd::URI> copies;
+        while (copies.empty() || copies.front().scheme() != "ost") {
+            if (!copies.empty()) {
+                rawstor::Target t(rawstd::URI::uriv(object().c_str()));
+                run(*_queue, t.remove(*_queue));
+            }
+            _id = make_id();
+            rawstor::Target t(rawstd::URI::uriv(object().c_str()));
+            run(*_queue, t.create(*_queue, _spec));
+            auto mds = run(
+                *_queue,
+                rawstor::Slot::create(*_queue, rawstd::URI(_env.location()))
+            );
+            copies = run(*_queue, mds->resolve_targets(_id));
+            run(*_queue, mds->close());
+        }
+        write(*_queue, object(), "before");
+        _before = meta(_old);
+
+        Connection mds(8996);
+        RawstorFrameBasicPayload resolve{};
+        copy(_id, resolve.object_id);
+        const Response layout =
+            mds.request(RAWSTOR_CMD_RESOLVE_OBJECT, resolve);
+        RawstorFrameObjChunkSlot slot{};
+        const size_t at = sizeof(RawstorFrameObjDescriptorPayload) +
+                          sizeof(RawstorFrameObjChunkEntry);
+        ASSERT_GE(layout.data.size(), at + sizeof(slot));
+        memcpy(&slot, layout.data.data() + at, sizeof(slot));
+
+        RawstorFrameObjOperationPayload operation{};
+        copy(_id, operation.id);
+        copy(make_id(), operation.idempotency_key);
+        copy(make_id(), operation.operation_id);
+        memcpy(operation.from_ost, slot.ost_id, sizeof(operation.from_ost));
+        copy(_local.id, operation.to_ost);
+        operation.type = RAWSTOR_OBJ_OPERATION_MIGRATE;
+        ASSERT_GE(
+            mds.request(RAWSTOR_CMD_OBJ_OPERATION_START, operation).res, 0
+        );
+        RawstorFrameObjPlanCreatePayload request{};
+        copy(_id, request.id);
+        copy(make_id(), request.idempotency_key);
+        memcpy(
+            request.operation_id, operation.operation_id,
+            sizeof(request.operation_id)
+        );
+        copy(make_id(), request.owner);
+        const Response plan = mds.request(RAWSTOR_CMD_OBJ_PLAN_CREATE, request);
+        ASSERT_GE(plan.res, 0);
+        _plan = plan.as<RawstorFrameObjPlanPayload>();
+
+        RawstdUUID owner;
+        memcpy(owner.bytes, _before.account_id, sizeof(owner.bytes));
+        auto added = run(*_queue, rawstor::Slot::create(*_queue, _new));
+        run(*_queue, added->create(_id, 0, _spec, RAWSTOR_MEMBER_DATA, owner));
+        run(*_queue, added->close());
+        // The resync's part: the new copy holds what the old one does.
+        write(*_queue, copy_target(_new), "before");
+    }
+
+    // The add or the joint value as the copy at `location` records it.
+    void decide(
+        const rawstd::URI& location, RawstorObjectMembershipPhase phase,
+        RawstorObjectMemberRole role
+    ) {
+        const bool joint = phase == RAWSTOR_OBJECT_PHASE_JOINT;
+        const bool old = location.str() == _old.str();
+        RawstorObjectConfig config = _before.config;
+        config.epoch += joint ? 2 : 1;
+        if (joint) {
+            memmove(
+                config.sync_history + 1, config.sync_history,
+                sizeof(config.sync_history) - sizeof(config.sync_history[0])
+            );
+            config.sync_history[0] = _before.config.sync_history[0] + 1;
+        }
+        memcpy(
+            config.revision, joint ? _plan.joint_revision : _plan.add_revision,
+            sizeof(config.revision)
+        );
+        config.phase = phase;
+        memcpy(config.plan_id, _plan.plan_id, sizeof(config.plan_id));
+        config.plan_gen = _plan.generation;
+        config.source = _before.config.source;
+        config.source.member = old;
+        config.target = {};
+        memcpy(
+            config.target.revision, _plan.joint_revision,
+            sizeof(config.target.revision)
+        );
+        config.target.data = 1;
+        config.target.member = !old;
+        config.role = role;
+        // The executor's ballots: the joint value's above the add one's, on
+        // every member.
+        const RawstorObjectBallot ballot{joint ? 101u : 100u, 1};
+        rawstor::Target t(rawstd::URI::uriv(copy_target(location).c_str()));
+        RawstorObjectMeta reply{};
+        ASSERT_TRUE(
+            run(*_queue, t.sync_accept(*_queue, 0, ballot, {}, config, reply))
+        );
+    }
+
+    // Writes through the object, then checks that the new copy alone took
+    // the write and that both record the joint membership.
+    void write_and_check() {
+        write(*_queue, object(), "after!");
+        EXPECT_EQ(read(*_queue, object()), "after!");
+        EXPECT_EQ(read(*_queue, copy_target(_new)), "after!");
+        EXPECT_EQ(read(*_queue, copy_target(_old)), "before");
+        for (const rawstd::URI& location : {_old, _new}) {
+            const RawstorObjectMeta m = meta(location);
+            EXPECT_EQ(
+                memcmp(
+                    m.config.revision, _plan.joint_revision,
+                    sizeof(m.config.revision)
+                ),
+                0
+            ) << location.str();
+            EXPECT_EQ(m.config.phase, RAWSTOR_OBJECT_PHASE_JOINT)
+                << location.str();
+        }
+    }
+};
+
+TEST_F(MoveTest, an_open_follows_a_committed_move) {
+    decide(_old, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    EXPECT_EQ(read(*_queue, object()), "before");
+    write_and_check();
+}
+
+// RAWSTOR_FORCE changes nothing for a writable open.
+TEST_F(MoveTest, a_forced_writable_open_follows_too) {
+    decide(_old, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    write(*_queue, object(), "after!", RAWSTOR_FORCE);
+    EXPECT_EQ(read(*_queue, copy_target(_new)), "after!");
+    EXPECT_EQ(read(*_queue, copy_target(_old)), "before");
+}
+
+// The commit reached the added copy only: the open learns of it from that
+// one, and it is completed on the leaving copy before a write is taken.
+TEST_F(MoveTest, an_open_completes_a_half_sent_commit) {
+    decide(_old, RAWSTOR_OBJECT_PHASE_ADD, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    write_and_check();
+}
+
+// A mirrored chunk with a witness that a plan takes to three mirrors: the
+// witness leaves and a data member is added, of a greater width than the ones
+// that stay. The test makes the added copy and writes the register values the
+// way an executor would.
+class MirrorsTest : public ::testing::Test {
+protected:
+    rawstor::tests::TmpDir _a;
+    rawstor::tests::TmpDir _b;
+    rawstor::tests::TmpDir _c;
+    rawstor::tests::ObjectEnv _env;
+    std::unique_ptr<rawio::Queue> _queue = rawio::Queue::create(16);
+    RawstorObjectSpec _spec{};
+    RawstdUUID _id = make_id();
+    RawstorFrameObjPlanPayload _plan{};
+    // The members of the add record: the data ones, the witness last.
+    rawstor::mds::WireChunkMembership _members;
+    size_t _added = 0;
+    static constexpr size_t data_members = 3;
+    // The voter set of the chunk before the change.
+    RawstorObjectVoterSet _source{};
+
+    static rawstor::mdsserver::TopologyOST
+    local(const rawstor::tests::TmpDir& dir, const char* id, const char* host) {
+        rawstor::mdsserver::TopologyOST ost{};
+        if (rawstd_uuid_from_string(&ost.id, id) < 0) {
+            RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+        }
+        ost.location = dir.uri();
+        ost.weight = 100;
+        ost.path[0] = "dc1";
+        ost.path[1] = "row1";
+        ost.path[2] = "rack1";
+        ost.path[3] = host;
+        return ost;
+    }
+
+    MirrorsTest() :
+        _env(
+            8998, 8999,
+            {local(_a, "018f4e2a-0000-7000-8000-000000000002", "host2"),
+             local(_b, "018f4e2a-0000-7000-8000-000000000003", "host3"),
+             local(_c, "018f4e2a-0000-7000-8000-000000000004", "host4")}
+        ) {
+        _spec.size = chunk_size;
+        _spec.chunk_size = chunk_size;
+        _spec.width = 2;
+        _spec.failure_domain = RAWSTOR_OBJ_DOMAIN_OST;
+    }
+
+    std::string object() const {
+        RawstdUUIDString uuid;
+        rawstd_uuid_to_string(&_id, &uuid);
+        return _env.location() + "/" + uuid;
+    }
+
+    std::string copy_target(size_t member) const {
+        RawstdUUIDString uuid;
+        rawstd_uuid_to_string(&_id, &uuid);
+        return _members.slots[member].location + "/" + uuid;
+    }
+
+    RawstorObjectMeta meta(size_t member) {
+        rawstor::Target t(rawstd::URI::uriv(copy_target(member).c_str()));
+        return run(*_queue, t.meta(*_queue)).at(0);
+    }
+
+    bool witness(size_t member) const {
+        return _members.slots[member].member_role == RAWSTOR_MEMBER_WITNESS;
+    }
+
+    rawstor::mds::WireChunkMembership members(const uint8_t (&revision)[16]) {
+        RawstdUUID id;
+        memcpy(id.bytes, revision, sizeof(id.bytes));
+        auto mds =
+            run(*_queue,
+                rawstor::Slot::create(*_queue, rawstd::URI(_env.location())));
+        rawstor::mds::WireChunkMembership ret =
+            run(*_queue, mds->resolve_membership(_id, 0, id));
+        run(*_queue, mds->close());
+        return ret;
+    }
+
+    void SetUp() override {
+        rawstor::Target target(rawstd::URI::uriv(object().c_str()));
+        run(*_queue, target.create(*_queue, _spec));
+        write(*_queue, object(), "before");
+
+        Connection mds(8998);
+        RawstorFrameObjOperationPayload operation{};
+        copy(_id, operation.id);
+        copy(make_id(), operation.idempotency_key);
+        copy(make_id(), operation.operation_id);
+        operation.type = RAWSTOR_OBJ_OPERATION_MIRRORS;
+        operation.width = 3;
+        ASSERT_GE(
+            mds.request(RAWSTOR_CMD_OBJ_OPERATION_START, operation).res, 0
+        );
+        RawstorFrameObjPlanCreatePayload request{};
+        copy(_id, request.id);
+        copy(make_id(), request.idempotency_key);
+        memcpy(
+            request.operation_id, operation.operation_id,
+            sizeof(request.operation_id)
+        );
+        copy(make_id(), request.owner);
+        const Response plan = mds.request(RAWSTOR_CMD_OBJ_PLAN_CREATE, request);
+        ASSERT_GE(plan.res, 0);
+        _plan = plan.as<RawstorFrameObjPlanPayload>();
+
+        _members = members(_plan.add_revision);
+        ASSERT_EQ(_members.slots.size(), 4u);
+        // Three data members, and the witness last.
+        ASSERT_FALSE(witness(2));
+        ASSERT_TRUE(witness(3));
+        const rawstor::mds::WireChunkMembership before =
+            members(_plan.source_revision);
+        ASSERT_EQ(before.slots.size(), 3u);
+        for (size_t i = 0; i < _members.slots.size(); ++i) {
+            bool stays = false;
+            for (const rawstor::mds::WireSlot& slot : before.slots) {
+                stays |= slot.location == _members.slots[i].location;
+            }
+            if (!stays) {
+                _added = i;
+            }
+        }
+        const size_t kept = _added == 0 ? 1 : 0;
+        const RawstorObjectMeta held = meta(kept);
+        _source = held.config.source;
+
+        // The added copy, filled the way a resync would.
+        RawstdUUID owner;
+        memcpy(owner.bytes, held.account_id, sizeof(owner.bytes));
+        RawstorObjectSpec spec = _spec;
+        spec.width = 3;
+        auto added =
+            run(*_queue,
+                rawstor::Slot::create(
+                    *_queue, rawstd::URI(_members.slots[_added].location)
+                ));
+        run(*_queue, added->create(_id, 0, spec, RAWSTOR_MEMBER_DATA, owner));
+        run(*_queue, added->close());
+        write(*_queue, copy_target(_added), "before");
+    }
+
+    // Writes the joint or the settled value to every member of it.
+    void decide(RawstorObjectMembershipPhase phase) {
+        const bool joint = phase == RAWSTOR_OBJECT_PHASE_JOINT;
+        const size_t count = joint ? _members.slots.size() : data_members;
+        RawstorObjectConfig latest{};
+        // Above every ballot the members have seen, the writers' included.
+        uint64_t ballot = 0;
+        for (size_t i = 0; i < count; ++i) {
+            const RawstorObjectMeta held = meta(i);
+            if (held.config.epoch > latest.epoch) {
+                latest = held.config;
+            }
+            ballot = std::max(
+                {ballot, held.promised.counter + 1, held.accepted.counter + 1}
+            );
+        }
+        for (size_t i = 0; i < count; ++i) {
+            const bool added = i == _added;
+            const bool gone = joint && witness(i);
+            RawstorObjectConfig config = latest;
+            config.epoch += 1;
+            memcpy(
+                config.revision,
+                joint ? _plan.joint_revision : _plan.settled_revision,
+                sizeof(config.revision)
+            );
+            config.phase = phase;
+            memcpy(config.plan_id, _plan.plan_id, sizeof(config.plan_id));
+            config.plan_gen = _plan.generation;
+            RawstorObjectVoterSet target{};
+            memcpy(
+                target.revision, _plan.joint_revision, sizeof(target.revision)
+            );
+            target.data = 3;
+            target.member = !gone;
+            if (joint) {
+                config.source = _source;
+                config.source.member = !added;
+                config.target = target;
+            } else {
+                config.source = target;
+                config.target = {};
+            }
+            config.role = gone ? RAWSTOR_OBJECT_MEMBER_EXCLUDED
+                               : RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+            rawstor::Target t(rawstd::URI::uriv(copy_target(i).c_str()));
+            RawstorObjectMeta reply{};
+            ASSERT_TRUE(
+                run(*_queue,
+                    t.sync_accept(*_queue, 0, {ballot, 1}, {}, config, reply))
+            ) << _members.slots[i].location;
+        }
+    }
+
+    void publish() {
+        Connection mds(8998);
+        ASSERT_GE(
+            mds.request(
+                   RAWSTOR_CMD_OBJ_PLAN_PUBLISH,
+                   op(_plan.plan_id, {}, _plan.generation)
+            )
+                .res,
+            0
+        );
+    }
+
+    // Writes through the object, then checks that every data member of the
+    // three mirrors took the write.
+    void write_and_check(const std::string& data) {
+        write(*_queue, object(), data);
+        EXPECT_EQ(read(*_queue, object()), data);
+        for (size_t i = 0; i < data_members; ++i) {
+            EXPECT_EQ(read(*_queue, copy_target(i), RAWSTOR_FORCE), data)
+                << _members.slots[i].location;
+        }
+    }
+};
+
+TEST_F(MirrorsTest, a_commit_and_its_publication_are_followed) {
+    decide(RAWSTOR_OBJECT_PHASE_JOINT);
+    write_and_check("after!");
+    for (size_t i = 0; i < _members.slots.size(); ++i) {
+        EXPECT_EQ(
+            memcmp(
+                meta(i).config.revision, _plan.joint_revision,
+                sizeof(_plan.joint_revision)
+            ),
+            0
+        ) << _members.slots[i].location;
+    }
+
+    // Three data members, though two of them were made for two mirrors.
+    decide(RAWSTOR_OBJECT_PHASE_SETTLED);
+    // A forced reader stays on the published members, the witness among them,
+    // though their records already count three data members.
+    EXPECT_EQ(read(*_queue, object(), RAWSTOR_FORCE), "after!");
+    publish();
+    write_and_check("again!");
 }
 
 } // namespace
