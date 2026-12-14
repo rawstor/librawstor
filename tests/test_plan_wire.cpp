@@ -696,9 +696,7 @@ protected:
         );
     }
 
-    // Settles the move on the new copy, publishes it and closes the plan:
-    // the MDS keeps the settled record only.
-    void finish() {
+    void settle() {
         const RawstorObjectMeta held = meta(_new);
         RawstorObjectConfig config = held.config;
         config.epoch += 1;
@@ -716,6 +714,11 @@ protected:
         ASSERT_TRUE(
             run(*_queue, t.sync_accept(*_queue, 0, ballot, {}, config, reply))
         );
+    }
+
+    // After publish and close the MDS keeps the settled record only.
+    void finish() {
+        settle();
         Connection mds(8996);
         for (RawstorCommandType cmd :
              {RAWSTOR_CMD_OBJ_PLAN_PUBLISH, RAWSTOR_CMD_OBJ_PLAN_CLOSE}) {
@@ -829,6 +832,27 @@ TEST_F(MoveTest, every_queue_follows_a_move) {
     run(*_queue, second->close());
     EXPECT_EQ(read(*_queue, copy_target(_new)), "second");
     EXPECT_EQ(read(*_queue, copy_target(_old)), "before");
+}
+
+// A still names the joint record, which the MDS retains until plan close.
+// Following it through A+B must leave the settled writer on B alone.
+TEST_F(MoveTest, following_a_joint_record_keeps_the_settled_writer) {
+    decide(_old, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    settle();
+
+    const rawstd::URI mds(_env.location());
+    auto writer =
+        run(*_queue,
+            rawstor::Chunk::create(*_queue, {_new}, _id, 0, 0, {}, mds));
+    auto delayed =
+        run(*_queue,
+            rawstor::Chunk::create(*_queue, {_old}, _id, 0, 0, {}, mds));
+    run(*_queue, delayed->close());
+    _env.stop_mds();
+    EXPECT_EQ(run(*_queue, writer->pwrite("after!", 6, 0, true)), 6u);
+    run(*_queue, writer->close());
+    EXPECT_EQ(read(*_queue, copy_target(_new)), "after!");
 }
 
 // The writer learns of a move only after the MDS has retired the revision the

@@ -1257,13 +1257,13 @@ public:
 
 namespace {
 
-// The rawstor::MirrorControl every writable open of chunk `id`/`offset` in this
-// process shares. The process opens a chunk on one location list only: null
-// for an open naming another one, unless it was `followed` here, which makes
-// the other list the outdated one.
+// A conflicting list is inspected on a private control. Only a validated
+// successor can replace the control observed before that inspection.
 std::shared_ptr<rawstor::MirrorControl> shared_control(
     const RawstdUUID& id, uint64_t offset,
-    const std::vector<rawstd::URI>& locations, bool followed
+    const std::vector<rawstd::URI>& locations,
+    const std::shared_ptr<rawstor::MirrorControl>& expected = {},
+    const std::shared_ptr<rawstor::MirrorControl>& successor = {}
 ) {
     using Key = std::pair<std::string, uint64_t>;
     static std::mutex registry_mu;
@@ -1279,16 +1279,21 @@ std::shared_ptr<rawstor::MirrorControl> shared_control(
     };
     std::weak_ptr<rawstor::MirrorControl>& slot = registry[key];
     std::shared_ptr<rawstor::MirrorControl> ret = slot.lock();
-    if (ret && !ret->superseded()) {
-        if (same_uris(ret->locations(), locations)) {
+    if (successor) {
+        if (ret != expected) {
             return ret;
         }
-        if (!followed) {
-            return nullptr;
+        // An intermediate record can still be resolved long after the
+        // installed writer has reached the settled membership.
+        std::lock_guard<std::mutex> lock(ret->mutex());
+        if (!ret->initialized() || successor->epoch() <= ret->epoch_locked()) {
+            RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
         }
         ret->set_superseded();
+        ret = successor;
+    } else if (!ret || ret->superseded()) {
+        ret = std::make_shared<rawstor::MirrorControl>(locations);
     }
-    ret = std::make_shared<rawstor::MirrorControl>(locations);
     slot = ret;
     return ret;
 }
@@ -1372,20 +1377,6 @@ Chunk::Chunk(
         } else {
             _reconcile_sync_set();
         }
-    }
-
-    // All are no-ops for a single-target object; a mirrored one follows
-    // the resyncs of the chunk, starts probing its unreachable members
-    // (docs/mirroring.md, mirror_probe_interval) and, if one is already
-    // reachable but STALE, starts resyncing it -- detached, driven by
-    // their own continuations from here on.
-    if (!_readonly) {
-        if (_members.size() > 1) {
-            _resync_watch();
-        }
-        _probe_setup();
-        _resync_maybe_start();
-        _heal_maybe_start();
     }
 }
 
@@ -1721,12 +1712,12 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
                          (flags & (RAWSTOR_FORCE | RAWSTOR_READONLY)) !=
                              (RAWSTOR_FORCE | RAWSTOR_READONLY);
     std::shared_ptr<MirrorControl> control;
-    // Whether the process holds the chunk open on other members than these:
-    // an error, unless the register turns out to name those.
-    bool foreign_members = false;
+    std::shared_ptr<MirrorControl> other;
     if (shared) {
-        control = shared_control(id, offset, locations, followed > 0);
-        foreign_members = !control;
+        control = shared_control(id, offset, locations);
+        if (!same_uris(control->locations(), locations)) {
+            other = std::move(control);
+        }
     }
     if (!control) {
         control = std::make_shared<MirrorControl>(locations);
@@ -1905,7 +1896,7 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     if (!reachable) {
         std::rethrow_exception(eptr);
     }
-    if (foreign_members) {
+    if (other && !followed) {
         rawstd_error(
             "Chunk already open for writing in this process on other "
             "locations\n"
@@ -2118,6 +2109,32 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
         std::move(members), control, std::move(mds), std::move(record)
     );
     open_guard.opened = true;
+
+    if (other &&
+        shared_control(id, offset, locations, other, control) != control) {
+        // Another queue installed a control while the slots were opening.
+        // Recheck the registers against that control before serving I/O.
+        control->unlock_transition();
+        open_guard.control.reset();
+        co_await chunk->close(false);
+        if (followed >= 4) {
+            RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+        }
+        co_return co_await create(
+            queue, locations, id, offset, flags, version_id, chunk->_mds,
+            published, followed + 1
+        );
+    }
+
+    // Start background work only once the control has been accepted.
+    if (!chunk->_readonly) {
+        if (chunk->_members.size() > 1) {
+            chunk->_resync_watch();
+        }
+        chunk->_probe_setup();
+        chunk->_resync_maybe_start();
+        chunk->_heal_maybe_start();
+    }
 
     // Members this open could not reach but another Chunk of the process
     // still counts in-sync: excluded before anything is written through
