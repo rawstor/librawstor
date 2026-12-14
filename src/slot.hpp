@@ -41,6 +41,8 @@ private:
     struct CopyState;
     std::shared_ptr<CopyState>
     _copy_state(const RawstdUUID& id, uint64_t offset) const;
+    // Readers share the live fence without joining the writer sessions.
+    std::shared_ptr<CopyState> _read_member;
     std::shared_ptr<CopyState> _member;
     std::atomic<bool> _wrote;
     bool _left;
@@ -378,10 +380,13 @@ public:
     // themselves.
     rawstd::Task<void> close();
 
-    rawstd::Task<size_t> pread(void* buf, size_t size, uint64_t offset);
-
     rawstd::Task<size_t>
-    preadv(iovec* iov, unsigned int niov, size_t size, uint64_t offset);
+    pread(void* buf, size_t size, uint64_t offset, uint64_t epoch);
+
+    rawstd::Task<size_t> preadv(
+        iovec* iov, unsigned int niov, size_t size, uint64_t offset,
+        uint64_t epoch
+    );
 
     rawstd::Task<size_t> pwrite(
         const void* buf, size_t size, uint64_t offset, bool sync, uint64_t epoch

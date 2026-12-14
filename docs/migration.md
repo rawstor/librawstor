@@ -235,12 +235,13 @@ writer of it has to be fenced and has to learn of a new member, so the width of
 a chunk makes no difference to its register:
 
 - a one-member chunk keeps a register like any other: creating it records epoch
-  1, the member's role and a `sync_id` (`initialize_members()`), and the writer
-  stamps its writes with the epoch;
+  1, the member's role and a `sync_id` (`initialize_members()`), and the client
+  stamps reads and writes with the epoch;
 - a member whose record has an epoch refuses a request that carries epoch 0
   with `-ESTALE`; epoch 0 is legal only for a copy with no record;
-- on `-ESTALE` a one-member writer reads the value from its one voter (a
-  majority of one) and adopts it, through the same path as a mirrored one.
+- when a write returns `-ESTALE`, a one-member writer reads the value from
+  its one voter (a majority of one) and adopts it through the same path as a
+  mirrored writer.
 
 Cost: none on the data path (the epoch is already stamped and checked); one
 record per decision, of which a one-copy chunk has none until it is reconfigured.
@@ -478,11 +479,13 @@ server in its place), the question gets no answer and the writer is paused
 until it is reopened; finding the MDS again is a separate item of the plan.
 
 A chunk that cannot be opened anew fails its writes and flushes with `-EIO`,
-and the next one tries again; reads go on from the members it has. A writer
-not opened through an MDS has no way to open it anew. It must not infer the
-new layout from local roles, `sync_id`, epoch or a plan's reported phase.
+and the next one tries again. Reads can still use members that accept the old
+epoch. A writer opened without an MDS has no way to open the chunk anew.
+It must not infer the new layout from local roles, `sync_id`, epoch or a
+plan's reported phase.
 
-A reader is not told of a change: reads are not fenced by the epoch.
+A copy that has learned the new epoch refuses an old reader with `-ESTALE`.
+The reader can reopen the object to resolve the current membership.
 
 ### Failure cases
 

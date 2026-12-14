@@ -282,13 +282,13 @@ struct Slot::CopyState {
     std::atomic<uint64_t> writes_flushed{0};
 
     /*
-     * Fencing (docs/multiattach.md, "Epoch on writes"): writes stamped
+     * Fencing (docs/multiattach.md, "Epoch on I/O"): requests stamped
      * with an epoch below the copy's accepted configuration are refused.
      * A write is admitted under the current generation and counted there
      * until it completes; raise_epoch() moves to the next generation and
      * waits for the previous one to drain, so nothing admitted under the
-     * old configuration lands once the new one is recorded. Writes
-     * stamped 0 are never fenced and never counted.
+     * old configuration lands once the new one is recorded. Reads only check
+     * the epoch at admission.
      */
 
     // Raises the known epoch to `epoch` without waiting for anything:
@@ -298,8 +298,7 @@ struct Slot::CopyState {
     // Admits a write stamped `epoch`: false if it is below the copy's
     // epoch. On success the write counts in `generation` until release().
     bool admit(uint64_t epoch, uint64_t& generation) noexcept;
-    // Whether the copy's record names a configuration: its epoch is above 0.
-    bool recorded() const noexcept { return _epoch.load() != 0; }
+    bool stale(uint64_t epoch) const noexcept { return epoch < _epoch.load(); }
     void release(uint64_t generation) noexcept;
 
     // Called with `record` held, before a record with `epoch` is
@@ -377,7 +376,7 @@ bool Slot::CopyState::admit(uint64_t epoch, uint64_t& generation) noexcept {
     }
     for (;;) {
         uint64_t g = _generation.load();
-        if (epoch < _epoch.load()) {
+        if (stale(epoch)) {
             return false;
         }
         ++_admitted[g & 1];
@@ -594,7 +593,7 @@ public:
     // copy of its own to fence on.
     int admit(const std::shared_ptr<CopyState>& member, uint64_t epoch) {
         if (epoch == 0) {
-            return member && member->recorded() ? ESTALE : 0;
+            return member && member->stale(epoch) ? ESTALE : 0;
         }
         if (!member) {
             return EOPNOTSUPP;
@@ -1681,9 +1680,13 @@ rawstd::Task<RawstorObjectMeta> Slot::open(
         RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
     }
 
-    if (_member) {
-        _member->learn_epoch(answer->config.epoch);
+    // A frozen version has its own epoch, independent of the live copy.
+    if (!rawstd_uuid_is_nil(&version_id)) {
+        _read_member = std::make_shared<CopyState>();
+    } else {
+        _read_member = _member ? _member : _copy_state(id, offset);
     }
+    _read_member->learn_epoch(answer->config.epoch);
     _data_bound = true;
     co_return *answer;
 }
@@ -1714,7 +1717,8 @@ rawstd::Task<void> Slot::close() {
     }
 }
 
-rawstd::Task<size_t> Slot::pread(void* buf, size_t size, uint64_t offset) {
+rawstd::Task<size_t>
+Slot::pread(void* buf, size_t size, uint64_t offset, uint64_t epoch) {
     OperationGuard operation(*this);
 
     const char* func_name = __FUNCTION__;
@@ -1724,8 +1728,11 @@ rawstd::Task<size_t> Slot::pread(void* buf, size_t size, uint64_t offset) {
     rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
 
     try {
+        if (_read_member && _read_member->stale(epoch)) {
+            RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+        }
         size_t result = co_await _with_retry(
-            func_name, trace_event, &Backend::pread, buf, size, offset
+            func_name, trace_event, &Backend::pread, buf, size, offset, epoch
         );
         _finish(t_call);
         co_return result;
@@ -1735,8 +1742,9 @@ rawstd::Task<size_t> Slot::pread(void* buf, size_t size, uint64_t offset) {
     }
 }
 
-rawstd::Task<size_t>
-Slot::preadv(iovec* iov, unsigned int niov, size_t size, uint64_t offset) {
+rawstd::Task<size_t> Slot::preadv(
+    iovec* iov, unsigned int niov, size_t size, uint64_t offset, uint64_t epoch
+) {
     OperationGuard operation(*this);
 
     const char* func_name = __FUNCTION__;
@@ -1746,8 +1754,12 @@ Slot::preadv(iovec* iov, unsigned int niov, size_t size, uint64_t offset) {
     rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
 
     try {
+        if (_read_member && _read_member->stale(epoch)) {
+            RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+        }
         size_t result = co_await _with_retry(
-            func_name, trace_event, &Backend::preadv, iov, niov, size, offset
+            func_name, trace_event, &Backend::preadv, iov, niov, size, offset,
+            epoch
         );
         _finish(t_call);
         co_return result;

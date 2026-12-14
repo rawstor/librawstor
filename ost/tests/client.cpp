@@ -232,7 +232,7 @@ Client::send_write(uint64_t offset, const void* buf, size_t size, bool sync) {
     return cid;
 }
 
-uint16_t Client::send_read(uint64_t offset, uint32_t size) {
+uint16_t Client::send_read(uint64_t offset, uint32_t size, uint64_t epoch) {
     uint16_t cid = _next_cid++;
     RawstorFrameIO frame = {
         .head =
@@ -242,7 +242,7 @@ uint16_t Client::send_read(uint64_t offset, uint32_t size) {
                 .cid = cid,
             },
         .payload = {
-            .offset = offset, .hash = 0, .epoch = 0, .len = size, .flags = 0
+            .offset = offset, .hash = 0, .epoch = epoch, .len = size, .flags = 0
         },
     };
     send_all(_fd, &frame, sizeof(frame));

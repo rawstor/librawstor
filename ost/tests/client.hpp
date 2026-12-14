@@ -78,7 +78,7 @@ public:
     uint16_t send_flush_at_epoch(uint64_t epoch);
     uint16_t
     send_write(uint64_t offset, const void* buf, size_t size, bool sync);
-    uint16_t send_read(uint64_t offset, uint32_t size);
+    uint16_t send_read(uint64_t offset, uint32_t size, uint64_t epoch = 0);
     uint16_t send_discard(uint64_t offset, uint32_t size);
     uint16_t send_write_zeroes(
         uint64_t offset, uint32_t size, bool unmap, bool sync,

@@ -237,11 +237,13 @@ public:
         RawstorObjectMeta& meta
     ) override final;
 
-    rawstd::Task<size_t>
-    pread(void* buf, size_t size, uint64_t offset) override final;
+    rawstd::Task<size_t> pread(
+        void* buf, size_t size, uint64_t offset, uint64_t epoch
+    ) override final;
 
     rawstd::Task<size_t> preadv(
-        iovec* iov, unsigned int niov, size_t size, uint64_t offset
+        iovec* iov, unsigned int niov, size_t size, uint64_t offset,
+        uint64_t epoch
     ) override final;
 
     rawstd::Task<size_t> pwrite(

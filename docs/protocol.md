@@ -320,13 +320,15 @@ keeps no record of client writes -- neither `SYNCING` nor `HEALING`, or tracking
 before the server started -- refuses it with `-ESTALE`
 ([multi-attach](multiattach.md#resync-across-processes)).
 
-`epoch` is the epoch of the configuration the writer uses (`WRITE`,
-`DISCARD`, `WRITE_ZEROES`; `FLUSH` carries it in Basic's `val`): the
-copy refuses the request with `-ESTALE` once its accepted configuration
-is newer ([multi-attach](multiattach.md#epoch-on-writes)). 0 is never
-refused; `READ` leaves it 0. A server with no copy of its own -- several
+`epoch` is the client's chunk configuration epoch for `READ`, `WRITE`,
+`DISCARD` and `WRITE_ZEROES`. `FLUSH` carries it in Basic's `val`.
+A copy with a newer accepted epoch returns `-ESTALE`, including for a
+request stamped 0. Only copies without a record accept 0
+([multi-attach](multiattach.md#epoch-on-io)). Since 0.3.9 this also
+applies to older clients that leave the existing `READ` field at 0.
+A server with no copy of its own -- several
 locations, or one it reaches through another server -- refuses a
-stamped or `RESYNC` request with `-EOPNOTSUPP`.
+stamped write or `RESYNC` request with `-EOPNOTSUPP`.
 
 ```text
      +0         +1         +2         +3         +4         +5         +6         +7

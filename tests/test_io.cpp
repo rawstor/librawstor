@@ -1918,14 +1918,14 @@ rawstd::Task<void> read_then_read_again(
 ) {
     char buf[4096];
     try {
-        co_await backend.pread(buf, sizeof(buf), 0);
+        co_await backend.pread(buf, sizeof(buf), 0, 0);
     } catch (const std::system_error& e) {
         *first_error = e.code().value();
     }
     // Still inside the failure of the first read: the connection is gone,
     // so this read has nobody left to answer it.
     try {
-        co_await backend.pread(buf, sizeof(buf), 0);
+        co_await backend.pread(buf, sizeof(buf), 0, 0);
     } catch (const std::system_error& e) {
         *second_error = e.code().value();
     }

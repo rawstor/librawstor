@@ -942,20 +942,19 @@ TEST_F(MoveTest, a_writer_cannot_acknowledge_a_move_without_the_mds) {
     decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     _env.stop_mds();
 
-    auto expect_eio = [&](auto operation) {
+    auto expect_error = [&](auto operation, int expected) {
         try {
             run(*_queue, std::move(operation));
             FAIL() << "operation succeeded on the old copy";
         } catch (const std::system_error& error) {
-            EXPECT_EQ(error.code().value(), EIO);
+            EXPECT_EQ(error.code().value(), expected);
         }
     };
-    expect_eio(writer->pwrite("after!", 6, 0, true));
-    expect_eio(writer->flush());
+    expect_error(writer->pwrite("after!", 6, 0, true), EIO);
+    expect_error(writer->flush(), EIO);
     std::string data(6, '\0');
-    EXPECT_EQ(run(*_queue, writer->pread(data.data(), data.size(), 0)), 6u);
-    EXPECT_EQ(data, "before");
-    expect_eio(writer->close());
+    expect_error(writer->pread(data.data(), data.size(), 0), ESTALE);
+    expect_error(writer->close(), EIO);
 }
 
 // A queue that wrote nothing since the move finds the old copy gone.

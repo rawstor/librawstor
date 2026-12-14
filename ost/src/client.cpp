@@ -1814,7 +1814,9 @@ rawstd::DetachedTask Client::_read(
     int error = 0;
     try {
         check_copy_range(payload.offset, payload.len, capacity);
-        result = co_await slot->pread(data.data(), data.size(), payload.offset);
+        result = co_await slot->pread(
+            data.data(), data.size(), payload.offset, payload.epoch
+        );
     } catch (const std::system_error& e) {
         error = e.code().value();
     }

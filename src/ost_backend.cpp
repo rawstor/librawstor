@@ -178,7 +178,7 @@ public:
     BackendOpRead(
         const std::shared_ptr<rawstor::wire::Backend>& backend, uint16_t cid,
         void* buf, size_t size, uint64_t offset,
-        const rawstd::TraceEvent& trace_event
+        const rawstd::TraceEvent& trace_event, uint64_t epoch
     ) :
         BackendOp(backend, cid, trace_event, "pread", size, offset),
         _buf(buf),
@@ -194,7 +194,7 @@ public:
                 {
                     .offset = (uint64_t)offset,
                     .hash = 0,
-                    .epoch = 0,
+                    .epoch = epoch,
                     .len = (uint32_t)_size,
                     .flags = 0,
                 },
@@ -260,7 +260,7 @@ public:
     BackendOpReadV(
         const std::shared_ptr<rawstor::wire::Backend>& backend, uint16_t cid,
         iovec* iov, unsigned int niov, size_t size, uint64_t offset,
-        const rawstd::TraceEvent& trace_event
+        const rawstd::TraceEvent& trace_event, uint64_t epoch
     ) :
         BackendOp(backend, cid, trace_event, "preadv", size, offset),
         _iov(iov),
@@ -277,7 +277,7 @@ public:
                 {
                     .offset = (uint64_t)offset,
                     .hash = 0,
-                    .epoch = 0,
+                    .epoch = epoch,
                     .len = (uint32_t)_size,
                     .flags = 0,
                 },
@@ -623,14 +623,15 @@ public:
 // just object_id/offset/val like BackendOpBasic below), so it needs its own
 // request shape -- the response is otherwise the same no-payload
 // acknowledgement as BackendOpFlush above.
-rawstd::Task<size_t> Backend::pread(void* buf, size_t size, uint64_t offset) {
+rawstd::Task<size_t>
+Backend::pread(void* buf, size_t size, uint64_t offset, uint64_t epoch) {
     rawstd::TraceEvent trace_event = RAWSTD_TRACE_EVENT(
         's', "fd = %d, size = %zu, offset = %" PRIu64 "\n", fd(), size, offset
     );
 
     std::shared_ptr<BackendOpRead> op = std::make_shared<BackendOpRead>(
         std::static_pointer_cast<Backend>(shared_from_this()), _next_cid(), buf,
-        size, offset, trace_event
+        size, offset, trace_event, epoch
     );
     _add_op(op);
 
@@ -649,15 +650,16 @@ rawstd::Task<size_t> Backend::pread(void* buf, size_t size, uint64_t offset) {
     co_return co_await *op;
 }
 
-rawstd::Task<size_t>
-Backend::preadv(iovec* iov, unsigned int niov, size_t size, uint64_t offset) {
+rawstd::Task<size_t> Backend::preadv(
+    iovec* iov, unsigned int niov, size_t size, uint64_t offset, uint64_t epoch
+) {
     rawstd::TraceEvent trace_event = RAWSTD_TRACE_EVENT(
         's', "fd = %d, size = %zu, offset = %" PRIu64 "\n", fd(), size, offset
     );
 
     std::shared_ptr<BackendOpReadV> op = std::make_shared<BackendOpReadV>(
         std::static_pointer_cast<Backend>(shared_from_this()), _next_cid(), iov,
-        niov, size, offset, trace_event
+        niov, size, offset, trace_event, epoch
     );
     _add_op(op);
 

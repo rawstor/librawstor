@@ -345,6 +345,35 @@ TEST(MemberStateTest, another_copys_resync_does_not_clear_lost) {
     EXPECT_EQ(f.meta(*queue).state, RAWSTOR_OBJECT_SYNC_STATE_CLEAN);
 }
 
+TEST(MemberStateTest, stale_read_does_not_fall_back_to_an_older_replica) {
+    auto queue = rawio::Queue::create(16);
+    rawstor::tests::TmpDir first, second;
+    const auto id = id_string(new_id());
+    rawstor::Target target(
+        {rawstd::URI(rawstd::URI(first.uri()), id),
+         rawstd::URI(rawstd::URI(second.uri()), id)}
+    );
+    RawstorObjectSpec spec{};
+    spec.size = 4096;
+    spec.width = 2;
+    run(*queue, target.create(*queue, spec));
+    auto reader = run(*queue, target.open(*queue, RAWSTOR_READONLY));
+
+    rawstor::tests::Configuration next{};
+    next.config = run(*queue, target.meta(*queue)).front().config;
+    ++next.config.epoch;
+    run(*queue, rawstor::tests::force_config(*queue, target, 0, next));
+
+    char byte = 0;
+    try {
+        run(*queue, reader->pread(&byte, 1, 0));
+        ADD_FAILURE() << "read succeeded under a stale configuration";
+    } catch (const std::system_error& e) {
+        EXPECT_EQ(e.code().value(), ESTALE);
+    }
+    run(*queue, reader->close());
+}
+
 TEST(MemberStateTest, role_change_requires_a_new_epoch) {
     auto queue = rawio::Queue::create(64);
     MemberObject f;
@@ -618,6 +647,8 @@ void expect_copy_write_requests(
     run(*queue, writer->open({}, id, 0, 0, RawstdUUID{}));
     run(*queue, peer->open({}, id, 0, 0, RawstdUUID{}));
 
+    auto reader = run(*queue, rawstor::Slot::create(*queue, location));
+    run(*queue, reader->open({}, id, 0, RAWSTOR_READONLY, RawstdUUID{}));
     auto expect_stale = [&](rawstd::Task<size_t> task) {
         try {
             run(*queue, std::move(task));
@@ -632,6 +663,15 @@ void expect_copy_write_requests(
     config.roles[0] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
     run(*queue, rawstor::tests::force_config(*peer, id, 0, 0, config));
     std::string client_data(512, 'W');
+    char byte = 0;
+    iovec part{&byte, 1};
+    for (uint64_t epoch : {0, 4}) {
+        expect_stale(reader->pread(&byte, 1, 0, epoch));
+        expect_stale(reader->preadv(&part, 1, 1, 0, epoch));
+    }
+    EXPECT_EQ(run(*queue, reader->pread(&byte, 1, 0, 5)), 1u);
+    EXPECT_EQ(run(*queue, reader->preadv(&part, 1, 1, 0, 5)), 1u);
+    run(*queue, reader->close());
     expect_stale(
         writer->pwrite(client_data.data(), client_data.size(), 512, false, 4)
     );
@@ -683,7 +723,7 @@ void expect_copy_write_requests(
     );
     std::string data(2048, '\0');
     ASSERT_EQ(
-        run(*queue, writer->pread(data.data(), data.size(), 0)), data.size()
+        run(*queue, writer->pread(data.data(), data.size(), 0, 7)), data.size()
     );
     std::string expected(2048, 'R');
     expected.replace(512, client_data.size(), client_data);
@@ -696,7 +736,7 @@ void expect_copy_write_requests(
         data.size()
     );
     ASSERT_EQ(
-        run(*queue, writer->pread(data.data(), data.size(), 0)), data.size()
+        run(*queue, writer->pread(data.data(), data.size(), 0, 7)), data.size()
     );
     expected.assign(2048, '\0');
     expected.replace(512, client_data.size(), client_data);
@@ -719,7 +759,7 @@ void expect_copy_write_requests(
     run(*queue, rawstor::tests::force_config(*peer, id, 0, 0, config));
     std::string actual(block.size(), '\0');
     ASSERT_EQ(
-        run(*queue, peer->pread(actual.data(), actual.size(), 4096)),
+        run(*queue, peer->pread(actual.data(), actual.size(), 4096, 9)),
         actual.size()
     );
     EXPECT_EQ(actual, block);
@@ -843,7 +883,8 @@ TEST(
     );
     std::string actual(4, '\0');
     EXPECT_EQ(
-        run(*queue, slot->pread(actual.data(), actual.size(), 0)), actual.size()
+        run(*queue, slot->pread(actual.data(), actual.size(), 0, 2)),
+        actual.size()
     );
     EXPECT_EQ(actual, "BBBR");
     run(*queue, slot->leave());

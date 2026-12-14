@@ -652,7 +652,7 @@ TEST(ObjectCloseTest, mds_backend_has_no_data_path) {
     char buf[4096] = {};
     expect_enotsup(backend->set_object({}, id, 0, 0));
     expect_enotsup(backend->flush(0));
-    expect_enotsup(backend->pread(buf, sizeof(buf), 0));
+    expect_enotsup(backend->pread(buf, sizeof(buf), 0, 0));
     expect_enotsup(backend->pwrite(buf, sizeof(buf), 0, false, 0));
 
     run(*queue, backend->close());

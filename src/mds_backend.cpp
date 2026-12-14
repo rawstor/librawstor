@@ -1711,12 +1711,13 @@ rawstd::Task<void> Backend::leave() {
 
 // The MDS keeps no object data: it is a placement authority, and an
 // object's I/O goes to its members (resolve_targets()).
-rawstd::Task<size_t> Backend::pread(void*, size_t, uint64_t) {
+rawstd::Task<size_t> Backend::pread(void*, size_t, uint64_t, uint64_t) {
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
     co_return 0;
 }
 
-rawstd::Task<size_t> Backend::preadv(iovec*, unsigned int, size_t, uint64_t) {
+rawstd::Task<size_t>
+Backend::preadv(iovec*, unsigned int, size_t, uint64_t, uint64_t) {
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
     co_return 0;
 }
