@@ -480,6 +480,13 @@ rawstd::Task<WireLayout> Backend::_resolve_object(
 rawstd::Task<WireChunkMembership> Backend::resolve_membership(
     const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision
 ) {
+    if (rawstd_uuid_is_nil(&revision)) {
+        WireLayout layout = co_await _resolve_object(id, RawstdUUID{});
+        const uint64_t index = chunk_index_at(layout, offset);
+        co_return WireChunkMembership{
+            layout.memberships[index], std::move(layout.chunks[index])
+        };
+    }
     RawstorFrameResolveMembership request{
         .head =
             {

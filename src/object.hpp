@@ -81,14 +81,54 @@ protected:
     RawstdUUID _version_id;
     uint64_t _size;
 
+    // One chunk of the object: the Chunk that serves it, replaced by another
+    // one when the chunk's membership changes under a writer. The operations
+    // running on a Chunk hold it too: a replaced one is closed by the last.
+    struct ChunkRef {
+        std::shared_ptr<Chunk> chunk;
+        rawstd::Gate reopening;
+    };
+
+    struct Operations {
+        unsigned int active = 0;
+        rawstd::Gate gate;
+    };
+    class Operation;
+    class Ticket;
+
+    // The writes and all the operations of the object, whichever Chunk runs
+    // them and across their repeats: a flush() waits for the former, a
+    // close() for the latter. Held by every ticket too, as finishing one may
+    // resume a close() that ends the object.
+    std::shared_ptr<rawstd::OrderedBarrier> _writes;
+    std::shared_ptr<Operations> _operations;
+
     Object(
         rawio::Queue& queue, const RawstdUUID& id, const RawstdUUID& version_id,
         uint64_t size
-    ) noexcept :
+    ) :
         _queue(queue),
         _id(id),
         _version_id(version_id),
-        _size(size) {}
+        _size(size),
+        _writes(std::make_shared<rawstd::OrderedBarrier>()),
+        _operations(std::make_shared<Operations>()) {}
+
+    enum class IO { Read, Write, Flush };
+
+    // Runs `op` on the Chunk serving `ref`, and again on the one that
+    // replaces it if it was refused for a membership that moved on.
+    template <class Op>
+    rawstd::Task<size_t> _run(ChunkRef& ref, IO io, Op op);
+
+    rawstd::Task<void> _reopen(ChunkRef& ref);
+
+    // A pending operation may still be opening its first chunk. Collect
+    // the open chunks only after the corresponding barrier has settled.
+    template <class OpenChunks>
+    rawstd::Task<void> _flush(OpenChunks open_chunks);
+    template <class OpenChunks>
+    rawstd::Task<void> _close(OpenChunks open_chunks, bool clean);
 
     // Every I/O entry point below starts with the same logical-range
     // check -- shared here since it's identical regardless of chunk
@@ -141,7 +181,7 @@ public:
 // chunk-index lookup.
 class SingleChunkObject final : public Object {
 private:
-    std::unique_ptr<Chunk> _chunk;
+    ChunkRef _chunk;
 
     // Object is only ever built by Target::open() (a friend), which has
     // already opened `chunk` by the time it constructs this -- unlike
@@ -210,7 +250,7 @@ private:
     // derivable from the index alone.
     struct ChunkEntry {
         std::vector<rawstd::URI> locations;
-        std::unique_ptr<Chunk> chunk;
+        ChunkRef chunk;
         // Single-flight lazy open: concurrent I/O touching the same
         // not-yet-open chunk must not each open it independently.
         // begin() when the first touch starts opening it, end() once it
@@ -258,11 +298,11 @@ private:
     // `index * _chunk_size` as this chunk's own offset -- the positional
     // addressing scheme Target::open() already validated the target
     // string against before ever constructing this object.
-    rawstd::Task<Chunk*> _chunk(uint32_t index);
+    rawstd::Task<ChunkRef*> _chunk(uint32_t index);
 
     // Every chunk opened so far, in order -- the ones flush()/close() act
     // on.
-    std::vector<Chunk*> _open_chunks() const;
+    std::vector<ChunkRef*> _open_chunks();
 
     // Splits [offset, offset+size) at _chunk_size boundaries.
     std::vector<ObjectSegment> _segments(uint64_t offset, size_t size) const;

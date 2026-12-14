@@ -15,7 +15,6 @@
 #include <memory>
 #include <optional>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 #include <cstddef>
@@ -134,7 +133,7 @@ private:
     rawstd::Task<void> _adopt();
     // Throws EIO, and pauses acknowledgements, unless the members this
     // Chunk writes to are the ones `v` names.
-    rawstd::Task<void> _follow(const MirrorConfig& v);
+    void _expect_membership(const MirrorConfig& v);
     // The membership `revision` of the chunk as `mds` records it, asked
     // through a connection of its own that lasts for the call.
     static rawstd::Task<mds::WireChunkMembership> _resolve_membership(
@@ -189,7 +188,7 @@ private:
 
     // Mirrored writes of this Chunk currently in flight -- resync attach
     // bookkeeping (_resync_untracked below), separate from
-    // _writes_issued/_flush_barrier's own flush-barrier accounting.
+    // _writes's own flush-barrier accounting.
     size_t _writes_in_flight;
 
     // The resync (MirrorResync) this Chunk duplicates its writes for, by
@@ -235,37 +234,11 @@ private:
         }
     }
 
-    // Ticket dispenser: each pwrite()/pwritev()/write_zeroes() call takes
-    // the next one at entry (WriteTicket below) and hands it to
-    // _write_finished() once it ends, success or failure -- after a
-    // successful write marked itself _unflushed, since finishing the ticket
-    // is what wakes the flush() waiting for it. flush() captures this as
-    // its own target and waits for
-    // _flush_barrier to reach it -- not a live in-flight gauge,
-    // deliberately: waiting for "currently outstanding == 0" instead
-    // would starve flush() forever under a continuous write stream, where
-    // a new write can always slip into a slot a completing one just freed
-    // before the count ever touches zero. A fixed target, captured
-    // once, isn't affected by writes issued after flush() was called --
-    // same as fsync() never covering a write that hasn't happened yet.
-    // This is *not* a backpressure mechanism -- pwrite()/pwritev() never
-    // suspend because of it -- concurrency limiting
-    // (rawstor_opts_write_throttle_limit()/write_backlog_capacity()) stays
-    // blk::Backend's own job (see blk_backend.hpp's _throttle_acquire()),
-    // one level down.
-    unsigned int _writes_issued;
-    // Tickets that settled before their own turn -- see _write_finished()'s
-    // own doc comment for why a plain completion count can't stand in for
-    // _flush_barrier here: it can't tell flush() apart from a write it was
-    // never promised to wait for (one issued after its own call) finishing
-    // early instead of the one it actually means.
-    std::unordered_set<unsigned int> _early_write_completions;
-    // flush() suspends here when its target (a captured _writes_issued)
-    // is greater than the barrier's own count -- .value() is the
-    // contiguous "every ticket below this has genuinely completed"
-    // watermark _write_finished() maintains, not a raw tally of how many
-    // completions have happened (see flush()).
-    rawstd::Barrier _flush_barrier;
+    // Each pwrite()/pwritev()/write_zeroes() call takes a ticket at entry
+    // (WriteTicket below) and finishes it once it ends, success or failure
+    // -- after a successful write marked itself _unflushed, since finishing
+    // the ticket is what wakes the flush() waiting for it.
+    rawstd::OrderedBarrier _writes;
     // Set once a pwrite()/pwritev() call *succeeds*, cleared once flush()
     // actually dispatches a durability op that covers it -- lets flush()
     // (and close(), which calls it) skip that dispatch entirely when
@@ -282,21 +255,8 @@ private:
     // close() does not leave them cleanly.
     bool _write_failed;
 
-    // Called once the pwrite()/pwritev()/write_zeroes() call that took
-    // `ticket` (see _writes_issued above) finishes, success or failure.
-    // Advances _flush_barrier only if `ticket` is exactly the next one due
-    // -- otherwise this settled ahead of its turn (a later write finishing
-    // before an earlier, still in-flight one -- nothing here orders
-    // completions to match issue order), so it's parked in
-    // _early_write_completions instead. Either way, once the barrier does
-    // advance past `ticket`, it keeps draining _early_write_completions for
-    // as long as the next ticket due is already sitting there, so a run of
-    // early arrivals doesn't each wait for its own individual turn once the
-    // one actually blocking them finally lands.
-    void _write_finished(unsigned int ticket) noexcept;
-
-    // Takes the next ticket (_writes_issued) for one write and hands it to
-    // _write_finished() in its destructor, however the write ends.
+    // The ticket of one write in _writes, finished by its destructor,
+    // however the write ends.
     class WriteTicket;
 
     // Member `idx`'s state; read without any lock. MirrorControl manages
@@ -598,6 +558,23 @@ public:
     // object's total size without a separate wire round trip.
     inline const RawstorObjectSpec& spec() const noexcept { return _spec; }
 
+    inline const RawstdUUID& id() const noexcept { return _id; }
+    inline uint64_t offset() const noexcept { return _offset; }
+    inline const std::optional<rawstd::URI>& mds() const noexcept {
+        return _mds;
+    }
+
+    // The next flush() reaches the members even if nothing was written
+    // through this Chunk: what it covers was written through another one.
+    inline void owe_flush() noexcept { _unflushed = true; }
+
+    // The locations of the members, in their order.
+    const std::vector<rawstd::URI>& locations() const noexcept;
+
+    // Set once the chunk's membership is no longer the one this Chunk was
+    // opened on: it takes no write, and the chunk is to be opened anew.
+    bool superseded() const noexcept;
+
     rawstd::Task<size_t> pread(void* buf, size_t size, uint64_t offset);
 
     rawstd::Task<size_t>
@@ -614,7 +591,7 @@ public:
     );
 
     // Waits for every pwrite()/pwritev() issued before this call to
-    // complete (see _flush_barrier above), then flushes every in-sync
+    // complete (see _writes above), then flushes every in-sync
     // member -- without the wait, a flush() racing an in-flight write
     // could report success before that write's data is actually durable.
     rawstd::Task<void> flush();
@@ -627,13 +604,14 @@ public:
     // caller deletes this Chunk after the returned Task completes) has
     // nothing left to close -- the async counterpart to ~Chunk()'s own
     // run()-pumped connection cleanup.
-    rawstd::Task<void> close(bool clean = true);
+    // A replacement takes responsibility for flushing prior writes.
+    rawstd::Task<void> close(bool clean = true, bool replaced = false);
 
     // For tests/ to verify flush()'s wait for in-flight writes (see
-    // _writes_issued/_flush_barrier above) without depending on real
+    // _writes above) without depending on real
     // storage-completion timing.
     inline unsigned int writes_in_flight() const noexcept {
-        return _writes_issued - _flush_barrier.value();
+        return _writes.pending();
     }
 };
 

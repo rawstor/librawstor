@@ -255,7 +255,8 @@ public:
     // ordered slots, the data ones first, with their roles, addresses and
     // current and previous voters, and its phase. ESTALE for a revision the
     // chunk does not have (retired or never published), ENOENT for an unknown
-    // object or chunk, EPROTO for an answer that is another record. Only a
+    // object or chunk, EPROTO for an answer that is another record. A nil
+    // revision asks for the published record, whichever it is. Only a
     // placement authority has records to give; default: ENOTSUP.
     virtual rawstd::Task<mds::WireChunkMembership> resolve_membership(
         const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision

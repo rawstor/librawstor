@@ -432,7 +432,7 @@ bool same_uris(
         return false;
     }
     for (size_t i = 0; i < a.size(); ++i) {
-        if (a[i].str() != b[i].str()) {
+        if (a[i].canonical() != b[i].canonical()) {
             return false;
         }
     }
@@ -716,7 +716,7 @@ private:
     bool _valid = false;
     std::atomic<bool> _dirty{false};
     std::atomic<bool> _frozen{false};
-    std::atomic<bool> _unresolved{false};
+    std::atomic<bool> _superseded{false};
     std::vector<std::unique_ptr<rawstd::Fsm<MemberState>>> _states;
     uint64_t _size = 0;
     MirrorConfig _configuration{};
@@ -871,8 +871,8 @@ public:
     void wake_resync() noexcept { _resync_waiters.notify_all(); }
     void wake_watchers() noexcept { _watch_waiters.notify_all(); }
 
-    bool matches_locations(const std::vector<rawstd::URI>& locations) const {
-        return same_uris(_locations, locations);
+    const std::vector<rawstd::URI>& locations() const noexcept {
+        return _locations;
     }
     void retain() {
         std::lock_guard<std::mutex> lock(_mutex);
@@ -889,16 +889,16 @@ public:
         return _dirty.load(std::memory_order_acquire);
     }
     bool frozen() const noexcept {
-        return _frozen.load(std::memory_order_acquire) ||
-               _unresolved.load(std::memory_order_acquire);
+        return _frozen.load(std::memory_order_acquire) || superseded();
     }
-    // Set while the membership the register holds is not one this
-    // writer can follow; the quorum's own recovery does not end it.
-    void set_unresolved(bool unresolved) noexcept {
-        _unresolved.store(unresolved, std::memory_order_release);
+    // Set for good once the register holds a membership these Chunks were not
+    // opened on: they take no write from then on, and the chunk is opened
+    // anew, with a control of its own.
+    void set_superseded() noexcept {
+        _superseded.store(true, std::memory_order_release);
     }
-    bool unresolved() const noexcept {
-        return _unresolved.load(std::memory_order_acquire);
+    bool superseded() const noexcept {
+        return _superseded.load(std::memory_order_acquire);
     }
     RawstdUUID revision() {
         std::lock_guard<std::mutex> lock(_mutex);
@@ -1257,12 +1257,13 @@ public:
 
 namespace {
 
-// The rawstor::MirrorControl every writable open of chunk `id`/`offset` in this
-// process shares. The process opens a chunk on one location list only: null
-// for an open naming another one.
+// A conflicting list is inspected on a private control. Only a validated
+// successor can replace the control observed before that inspection.
 std::shared_ptr<rawstor::MirrorControl> shared_control(
     const RawstdUUID& id, uint64_t offset,
-    const std::vector<rawstd::URI>& locations
+    const std::vector<rawstd::URI>& locations,
+    const std::shared_ptr<rawstor::MirrorControl>& expected = {},
+    const std::shared_ptr<rawstor::MirrorControl>& successor = {}
 ) {
     using Key = std::pair<std::string, uint64_t>;
     static std::mutex registry_mu;
@@ -1278,15 +1279,22 @@ std::shared_ptr<rawstor::MirrorControl> shared_control(
     };
     std::weak_ptr<rawstor::MirrorControl>& slot = registry[key];
     std::shared_ptr<rawstor::MirrorControl> ret = slot.lock();
-    if (!ret) {
+    if (successor) {
+        if (ret != expected) {
+            return ret;
+        }
+        // An intermediate record can still be resolved long after the
+        // installed writer has reached the settled membership.
+        std::lock_guard<std::mutex> lock(ret->mutex());
+        if (!ret->initialized() || successor->epoch() <= ret->epoch_locked()) {
+            RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+        }
+        ret->set_superseded();
+        ret = successor;
+    } else if (!ret || ret->superseded()) {
         ret = std::make_shared<rawstor::MirrorControl>(locations);
-        slot = ret;
-        return ret;
     }
-
-    if (!ret->matches_locations(locations)) {
-        return nullptr;
-    }
+    slot = ret;
     return ret;
 }
 
@@ -1350,7 +1358,6 @@ Chunk::Chunk(
     _lease_at{},
     _lease_pending(false),
     _lost_pending(false),
-    _writes_issued(0),
     _unflushed(false),
     _write_failed(false) {
     // Once another Chunk of this process has read the sync set, the
@@ -1370,20 +1377,6 @@ Chunk::Chunk(
         } else {
             _reconcile_sync_set();
         }
-    }
-
-    // All are no-ops for a single-target object; a mirrored one follows
-    // the resyncs of the chunk, starts probing its unreachable members
-    // (docs/mirroring.md, mirror_probe_interval) and, if one is already
-    // reachable but STALE, starts resyncing it -- detached, driven by
-    // their own continuations from here on.
-    if (!_readonly) {
-        if (_members.size() > 1) {
-            _resync_watch();
-        }
-        _probe_setup();
-        _resync_maybe_start();
-        _heal_maybe_start();
     }
 }
 
@@ -1709,20 +1702,22 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     // every other one of this process; any other open has one of its own.
     // The transition lock is held across the whole open, so it never reads
     // the members' records halfway through another Chunk's transition.
+    // One copy of an `mds` object is shared too: its membership may move on.
     bool shared = (flags & RAWSTOR_READONLY) == 0 &&
-                  rawstd_uuid_is_nil(&version_id) && locations.size() > 1;
+                  rawstd_uuid_is_nil(&version_id) &&
+                  (locations.size() > 1 || mds);
     // Whether the members' registers may name another membership to open:
     // the live chunk of an `mds` object, opened to be trusted.
     const bool follows = mds && rawstd_uuid_is_nil(&version_id) &&
                          (flags & (RAWSTOR_FORCE | RAWSTOR_READONLY)) !=
                              (RAWSTOR_FORCE | RAWSTOR_READONLY);
     std::shared_ptr<MirrorControl> control;
-    // Whether the process holds the chunk open on other members than these:
-    // an error, unless the register turns out to name those.
-    bool foreign_members = false;
+    std::shared_ptr<MirrorControl> other;
     if (shared) {
         control = shared_control(id, offset, locations);
-        foreign_members = !control;
+        if (!same_uris(control->locations(), locations)) {
+            other = std::move(control);
+        }
     }
     if (!control) {
         control = std::make_shared<MirrorControl>(locations);
@@ -1795,12 +1790,10 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
         }
     }
 
-    // Something to report: `fatal` always qualifies; a merely tolerated
-    // system_error only does once nothing at all ended up reachable
-    // (the single-location case included, per the comment above) --
-    // rethrown as-is, whichever of the two it was, rather than
-    // reconstructed from a bare errno.
-    if (fatal || reachable == 0) {
+    // A writer may have lost every connection to its old members. It
+    // can still look up the published membership below.
+    const bool bootstrap = follows && rawstd_uuid_is_nil(&published);
+    if (fatal || (reachable == 0 && !bootstrap)) {
         for (auto& slot : slots) {
             if (!slot) {
                 continue;
@@ -1834,15 +1827,19 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     // The membership the newest value names, when it is not the settled one
     // the chunk was opened with.
     std::optional<mds::WireChunkMembership> membership;
-    RawstdUUID current{};
+    bool matches_published = false;
+    bool need_published = false;
     for (unsigned int attempt = 0; follows && attempt < 2; ++attempt) {
         const RawstorObjectMeta* newest = newest_membership(metas);
         if (!newest) {
+            need_published = bootstrap;
             break;
         }
+        RawstdUUID current{};
         memcpy(&current, newest->config.revision, sizeof(current));
         if (newest->config.phase == RAWSTOR_OBJECT_PHASE_SETTLED &&
             rawstd_uuid_cmp(&current, &published) == 0) {
+            matches_published = true;
             break;
         }
         try {
@@ -1850,14 +1847,22 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
                 co_await _resolve_membership(queue, *mds, id, offset, current);
             break;
         } catch (const std::system_error& e) {
-            // A revision the MDS has retired: the settled decision may have
-            // reached the members since they were read. If not, the chunk
-            // is served on the members it was published with.
             if (e.code().value() != ESTALE) {
                 throw;
             }
         }
-        co_await inspect_members(slots, id, offset, metas);
+        // The settled decision may have reached the members since the
+        // first inspection. If the revision is still retired, ask the MDS
+        // for the published members.
+        if (attempt == 0) {
+            co_await inspect_members(slots, id, offset, metas);
+        } else {
+            need_published = true;
+        }
+    }
+    if (need_published) {
+        membership =
+            co_await _resolve_membership(queue, *mds, id, offset, RawstdUUID{});
     }
 
     std::vector<rawstd::URI> followed_locations;
@@ -1883,10 +1888,19 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
         }
         co_return co_await create(
             queue, followed_locations, id, offset, flags, version_id,
-            std::move(mds), published, followed + 1
+            std::move(mds),
+            membership->membership.phase == RAWSTOR_OBJECT_PHASE_SETTLED
+                ? membership->membership.revision
+                : published,
+            followed + 1
         );
     }
-    if (foreign_members) {
+    if (!reachable) {
+        std::rethrow_exception(eptr);
+    }
+    // A fresh MDS open can start directly on the settled successor.
+    // A conflicting physical target has no such membership evidence.
+    if (other && !followed && !matches_published) {
         rawstd_error(
             "Chunk already open for writing in this process on other "
             "locations\n"
@@ -2100,6 +2114,32 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     );
     open_guard.opened = true;
 
+    if (other &&
+        shared_control(id, offset, locations, other, control) != control) {
+        // Another queue installed a control while the slots were opening.
+        // Recheck the registers against that control before serving I/O.
+        control->unlock_transition();
+        open_guard.control.reset();
+        co_await chunk->close(false);
+        if (followed >= 4) {
+            RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+        }
+        co_return co_await create(
+            queue, locations, id, offset, flags, version_id, chunk->_mds,
+            published, followed + 1
+        );
+    }
+
+    // Start background work only once the control has been accepted.
+    if (!chunk->_readonly) {
+        if (chunk->_members.size() > 1) {
+            chunk->_resync_watch();
+        }
+        chunk->_probe_setup();
+        chunk->_resync_maybe_start();
+        chunk->_heal_maybe_start();
+    }
+
     // Members this open could not reach but another Chunk of the process
     // still counts in-sync: excluded before anything is written through
     // this Chunk.
@@ -2141,26 +2181,6 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     co_return chunk;
 }
 
-void Chunk::_write_finished(unsigned int ticket) noexcept {
-    if (ticket != _flush_barrier.value()) {
-        // Settled ahead of its turn -- some other, still in-flight write
-        // issued before this one hasn't completed yet. Parked here instead
-        // of advancing the barrier: a plain completion count can't tell
-        // flush() apart from a write it was never promised to wait for
-        // (one issued after its own call) finishing early instead of the
-        // one it actually means (docs/mirroring.md has no case number for
-        // this -- it's purely a flush()-durability bookkeeping concern,
-        // not a mirror-consistency one).
-        _early_write_completions.insert(ticket);
-        return;
-    }
-
-    _flush_barrier.advance();
-    while (_early_write_completions.erase(_flush_barrier.value()) > 0) {
-        _flush_barrier.advance();
-    }
-}
-
 class Chunk::WriteTicket final {
 private:
     Chunk& _chunk;
@@ -2169,13 +2189,13 @@ private:
 public:
     explicit WriteTicket(Chunk& chunk) noexcept :
         _chunk(chunk),
-        _ticket(chunk._writes_issued++) {}
+        _ticket(chunk._writes.issue()) {}
     WriteTicket(const WriteTicket&) = delete;
     WriteTicket(WriteTicket&&) = delete;
     WriteTicket& operator=(const WriteTicket&) = delete;
     WriteTicket& operator=(WriteTicket&&) = delete;
 
-    ~WriteTicket() { _chunk._write_finished(_ticket); }
+    ~WriteTicket() { _chunk._writes.finish(_ticket); }
 };
 
 size_t Chunk::_in_sync_count() const noexcept {
@@ -2416,6 +2436,9 @@ rawstd::Task<void> Chunk::_decide(
                     (!first && !rawstor_object_same_membership(
                                    &current.config, &value.config, 0
                                ))) {
+                    if (current.config.epoch > c.epoch()) {
+                        _expect_membership(current);
+                    }
                     foreign = current;
                     return std::nullopt;
                 }
@@ -2442,7 +2465,7 @@ rawstd::Task<void> Chunk::_decide(
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
     if (foreign) {
-        co_await _follow(*foreign);
+        _expect_membership(*foreign);
         {
             std::lock_guard<std::mutex> guard(c.mutex());
             _adopt_locked(*foreign);
@@ -2507,7 +2530,11 @@ rawstd::Task<void> Chunk::_adopt() {
     MirrorConfig decided;
     try {
         decided = co_await c.proposer().change(
-            transport, [](const MirrorConfig&) -> std::optional<MirrorConfig> {
+            transport,
+            [&](const MirrorConfig& current) -> std::optional<MirrorConfig> {
+                if (current.config.epoch > c.epoch()) {
+                    _expect_membership(current);
+                }
                 return std::nullopt;
             }
         );
@@ -2519,9 +2546,6 @@ rawstd::Task<void> Chunk::_adopt() {
         c.freeze_locked();
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
-    if (decided.config.epoch > c.epoch_locked()) {
-        co_await _follow(decided);
-    }
     std::lock_guard<std::mutex> guard(c.mutex());
     if (decided.config.epoch > c.epoch_locked()) {
         _adopt_locked(decided);
@@ -2529,60 +2553,32 @@ rawstd::Task<void> Chunk::_adopt() {
 }
 
 /*
- * Checks that this writer's members are the ones the membership `v` names,
- * before the writer takes `v` over: a membership with the same members
- * (only the voters and the phase differ) is followed by the voters the
- * members' own records give; one the MDS cannot show, or one that names
- * other members, is not -- the writer would acknowledge writes to a set
- * that is not the chunk's. It stops acknowledging, as for a lost quorum
- * (EIO), until a later read of the register shows a membership it can
- * follow.
+ * The members of a Chunk stay the ones it was opened on. A register that names
+ * another membership -- other members, or other voters among them -- is not
+ * taken over: the chunk is superseded and the transition refused (EIO), and
+ * whoever holds the Chunk opens the chunk anew.
  */
-rawstd::Task<void> Chunk::_follow(const MirrorConfig& v) {
+void Chunk::_expect_membership(const MirrorConfig& v) {
     MirrorControl& c = *_control;
     RawstdUUID revision;
     memcpy(&revision, v.config.revision, sizeof(revision));
     if (rawstd_uuid_is_nil(&revision)) {
-        co_return;
+        return;
     }
     const RawstdUUID known = c.revision();
     if (rawstd_uuid_cmp(&revision, &known) == 0) {
-        co_return;
+        return;
     }
-
-    bool same = false;
     if (_mds) {
-        try {
-            const mds::WireChunkMembership record =
-                co_await _resolve_membership(
-                    _queue, *_mds, _id, _offset, revision
-                );
-            const std::vector<rawstd::URI> locations = member_locations(record);
-            const size_t data_members = data_slots(record);
-            same = locations.size() == _members.size();
-            for (size_t i = 0; same && i < _members.size(); ++i) {
-                same = locations[i].str() == _members[i].location.str() &&
-                       _members[i].witness == (i >= data_members);
-            }
-            if (same) {
-                std::lock_guard<std::mutex> guard(c.mutex());
-                c.set_leaving_locked(leaving_slots(record));
-            }
-        } catch (const std::system_error& e) {
-            rawstd_warning(
-                "Cannot resolve the chunk's membership: %s\n", e.what()
-            );
-        }
-    }
-    if (!same) {
+        rawstd_info("The chunk's membership changed: it is opened anew\n");
+    } else {
         rawstd_error(
             "The chunk's membership changed and cannot be followed: "
             "writes are not acknowledged\n"
         );
-        c.set_unresolved(true);
-        RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
-    c.set_unresolved(false);
+    c.set_superseded();
+    RAWSTD_THROW_SYSTEM_ERROR(EIO);
 }
 
 rawstd::Task<mds::WireChunkMembership> Chunk::_resolve_membership(
@@ -3052,7 +3048,19 @@ void Chunk::_reconcile_sync_set() {
     c.set_unhealed_locked(unhealed, reference);
 }
 
+const std::vector<rawstd::URI>& Chunk::locations() const noexcept {
+    return _control->locations();
+}
+
+bool Chunk::superseded() const noexcept {
+    return _control && _control->superseded();
+}
+
 rawstd::Task<void> Chunk::_with_dirty() {
+    if (superseded()) {
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
+
     if (_members.size() == 1) {
         co_return;
     }
@@ -3061,17 +3069,6 @@ rawstd::Task<void> Chunk::_with_dirty() {
     // must not each start a barrier.
     while (_meta_gate.running()) {
         co_await _meta_gate.settle();
-    }
-
-    if (_control->unresolved()) {
-        // Reads the register again before the pause rejects the write: a
-        // membership that can be followed now ends it.
-        co_await _lock();
-        try {
-            co_await _adopt();
-        } catch (const std::system_error&) {
-        }
-        _unlock();
     }
 
     if (_control->frozen()) {
@@ -3582,6 +3579,11 @@ rawstd::Task<size_t> Chunk::_fan_out_write_once(
     }
 
     if (st->failed.empty() && !leaving) {
+        if (superseded()) {
+            // Repeated on the chunk opened anew: no failure of this Chunk.
+            outcome.done = true;
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        }
         if (_control->frozen() || _below_write_quorum(_quorum_members())) {
             RAWSTD_THROW_SYSTEM_ERROR(EIO);
         }
@@ -5576,7 +5578,7 @@ rawstd::Task<void> Chunk::flush() {
 
     rawstd::TraceEvent trace_event = RAWSTD_TRACE_EVENT('o', "%s\n", "flush()");
 
-    // Capturing _writes_issued now, rather than just waiting for
+    // A target fixed now, rather than waiting for
     // "nothing outstanding", is what keeps this from starving under a
     // continuous write stream: a live in-flight count can hover above zero
     // forever if a new write always fills the slot a completing one just
@@ -5584,7 +5586,7 @@ rawstd::Task<void> Chunk::flush() {
     // the barrier reaching it is only ever a matter of the writes already
     // issued finishing -- unaffected by anything issued afterward, same as
     // fsync() never covering a write that hasn't happened yet.
-    co_await _flush_barrier.at_least(_writes_issued);
+    co_await _writes.settled();
 
     // Nothing written since the last successful flush (or ever) -- every
     // member's own flush() below would be a pure no-op round trip, so skip
@@ -5615,7 +5617,7 @@ rawstd::Task<void> Chunk::flush() {
     }
 }
 
-rawstd::Task<void> Chunk::close(bool clean) {
+rawstd::Task<void> Chunk::close(bool clean, bool replaced) {
     rawstd::TraceEvent trace_event = RAWSTD_TRACE_EVENT('o', "%s\n", "close()");
 
     // Every write issued before this call is guaranteed durable before
@@ -5628,9 +5630,17 @@ rawstd::Task<void> Chunk::close(bool clean) {
     // it would be worse than reporting the failure alongside an otherwise
     // clean close.
     _closing = true;
-    bool flush_failed = false;
+    // Only a replacement can take over a skipped flush. Decide here,
+    // where another queue cannot change the result of the check.
+    const bool skip_flush = superseded();
+    bool flush_failed = skip_flush && clean && !replaced;
     try {
-        co_await flush();
+        if (skip_flush) {
+            // Pending writes still need the control to handle stale replies.
+            co_await _writes.settled();
+        } else {
+            co_await flush();
+        }
     } catch (const std::system_error& e) {
         flush_failed = true;
         rawstd_error(
