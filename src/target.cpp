@@ -1906,29 +1906,6 @@ rawstd::Task<Target> Target::_expand(rawio::Queue& queue) const {
     co_return Target(members, std::move(mds));
 }
 
-rawstd::Task<std::unique_ptr<Chunk>> Target::open_chunk(
-    rawio::Queue& queue, const rawstd::URI& mds, const RawstdUUID& id,
-    uint64_t offset
-) {
-    std::vector<rawstd::URI> members =
-        co_await targets_one(queue, mds, id, RawstdUUID{});
-    for (const std::vector<rawstd::URI>& uris : chunk_uris_by_offset(members)) {
-        if (extract_offset(uris.front()) != offset) {
-            continue;
-        }
-        std::vector<rawstd::URI> locations;
-        locations.reserve(uris.size());
-        for (const rawstd::URI& uri : uris) {
-            locations.push_back(strip_path(uri));
-        }
-        co_return co_await Chunk::create(
-            queue, locations, id, offset, 0, RawstdUUID{}, mds,
-            extract_revision(uris.front())
-        );
-    }
-    RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
-}
-
 rawstd::Task<std::vector<Target>> Target::slots(rawio::Queue& queue) const {
     auto chunks = co_await this->_physical_chunks(queue);
     std::vector<Target> slots;

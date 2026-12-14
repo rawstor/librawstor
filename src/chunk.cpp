@@ -432,7 +432,7 @@ bool same_uris(
         return false;
     }
     for (size_t i = 0; i < a.size(); ++i) {
-        if (a[i].str() != b[i].str()) {
+        if (a[i].canonical() != b[i].canonical()) {
             return false;
         }
     }
@@ -871,8 +871,8 @@ public:
     void wake_resync() noexcept { _resync_waiters.notify_all(); }
     void wake_watchers() noexcept { _watch_waiters.notify_all(); }
 
-    bool matches_locations(const std::vector<rawstd::URI>& locations) const {
-        return same_uris(_locations, locations);
+    const std::vector<rawstd::URI>& locations() const noexcept {
+        return _locations;
     }
     void retain() {
         std::lock_guard<std::mutex> lock(_mutex);
@@ -1259,10 +1259,11 @@ namespace {
 
 // The rawstor::MirrorControl every writable open of chunk `id`/`offset` in this
 // process shares. The process opens a chunk on one location list only: null
-// for an open naming another one.
+// for an open naming another one, unless it was `followed` here, which makes
+// the other list the outdated one.
 std::shared_ptr<rawstor::MirrorControl> shared_control(
     const RawstdUUID& id, uint64_t offset,
-    const std::vector<rawstd::URI>& locations
+    const std::vector<rawstd::URI>& locations, bool followed
 ) {
     using Key = std::pair<std::string, uint64_t>;
     static std::mutex registry_mu;
@@ -1278,15 +1279,17 @@ std::shared_ptr<rawstor::MirrorControl> shared_control(
     };
     std::weak_ptr<rawstor::MirrorControl>& slot = registry[key];
     std::shared_ptr<rawstor::MirrorControl> ret = slot.lock();
-    if (!ret || ret->superseded()) {
-        ret = std::make_shared<rawstor::MirrorControl>(locations);
-        slot = ret;
-        return ret;
+    if (ret && !ret->superseded()) {
+        if (same_uris(ret->locations(), locations)) {
+            return ret;
+        }
+        if (!followed) {
+            return nullptr;
+        }
+        ret->set_superseded();
     }
-
-    if (!ret->matches_locations(locations)) {
-        return nullptr;
-    }
+    ret = std::make_shared<rawstor::MirrorControl>(locations);
+    slot = ret;
     return ret;
 }
 
@@ -1722,7 +1725,7 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     // an error, unless the register turns out to name those.
     bool foreign_members = false;
     if (shared) {
-        control = shared_control(id, offset, locations);
+        control = shared_control(id, offset, locations, followed > 0);
         foreign_members = !control;
     }
     if (!control) {
@@ -1796,12 +1799,10 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
         }
     }
 
-    // Something to report: `fatal` always qualifies; a merely tolerated
-    // system_error only does once nothing at all ended up reachable
-    // (the single-location case included, per the comment above) --
-    // rethrown as-is, whichever of the two it was, rather than
-    // reconstructed from a bare errno.
-    if (fatal || reachable == 0) {
+    // A writer may have lost every connection to its old members. It
+    // can still look up the published membership below.
+    const bool bootstrap = follows && rawstd_uuid_is_nil(&published);
+    if (fatal || (reachable == 0 && !bootstrap)) {
         for (auto& slot : slots) {
             if (!slot) {
                 continue;
@@ -1835,12 +1836,14 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     // The membership the newest value names, when it is not the settled one
     // the chunk was opened with.
     std::optional<mds::WireChunkMembership> membership;
-    RawstdUUID current{};
+    bool need_published = false;
     for (unsigned int attempt = 0; follows && attempt < 2; ++attempt) {
         const RawstorObjectMeta* newest = newest_membership(metas);
         if (!newest) {
+            need_published = bootstrap;
             break;
         }
+        RawstdUUID current{};
         memcpy(&current, newest->config.revision, sizeof(current));
         if (newest->config.phase == RAWSTOR_OBJECT_PHASE_SETTLED &&
             rawstd_uuid_cmp(&current, &published) == 0) {
@@ -1851,14 +1854,22 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
                 co_await _resolve_membership(queue, *mds, id, offset, current);
             break;
         } catch (const std::system_error& e) {
-            // A revision the MDS has retired: the settled decision may have
-            // reached the members since they were read. If not, the chunk
-            // is served on the members it was published with.
             if (e.code().value() != ESTALE) {
                 throw;
             }
         }
-        co_await inspect_members(slots, id, offset, metas);
+        // The settled decision may have reached the members since the
+        // first inspection. If the revision is still retired, ask the MDS
+        // for the published members.
+        if (attempt == 0) {
+            co_await inspect_members(slots, id, offset, metas);
+        } else {
+            need_published = true;
+        }
+    }
+    if (need_published) {
+        membership =
+            co_await _resolve_membership(queue, *mds, id, offset, RawstdUUID{});
     }
 
     std::vector<rawstd::URI> followed_locations;
@@ -1884,8 +1895,15 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
         }
         co_return co_await create(
             queue, followed_locations, id, offset, flags, version_id,
-            std::move(mds), published, followed + 1
+            std::move(mds),
+            membership->membership.phase == RAWSTOR_OBJECT_PHASE_SETTLED
+                ? membership->membership.revision
+                : published,
+            followed + 1
         );
+    }
+    if (!reachable) {
+        std::rethrow_exception(eptr);
     }
     if (foreign_members) {
         rawstd_error(
@@ -3007,6 +3025,10 @@ void Chunk::_reconcile_sync_set() {
         );
     }
     c.set_unhealed_locked(unhealed, reference);
+}
+
+const std::vector<rawstd::URI>& Chunk::locations() const noexcept {
+    return _control->locations();
 }
 
 bool Chunk::superseded() const noexcept {

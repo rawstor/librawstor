@@ -1,7 +1,6 @@
 #include "object.hpp"
 
 #include "chunk.hpp"
-#include "target.hpp"
 
 #include <rawstd/gpp.hpp>
 #include <rawstd/iovec.h>
@@ -61,8 +60,11 @@ rawstd::Task<void> Object::_reopen(ChunkRef& ref) {
     ref.reopening.begin();
     bool replaced = false;
     try {
-        ref.chunk = co_await Target::open_chunk(
-            _queue, *stale->mds(), stale->id(), stale->offset()
+        // From the members the stale Chunk has: the open follows what
+        // their registers name.
+        ref.chunk = co_await Chunk::create(
+            _queue, stale->locations(), stale->id(), stale->offset(), 0,
+            RawstdUUID{}, stale->mds()
         );
         replaced = true;
         // What was written through the stale Chunk is flushed by this one.

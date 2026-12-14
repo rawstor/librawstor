@@ -457,17 +457,20 @@ writer takes it over on the members it has.
 
 A new revision is not taken over, even if the addresses are the same: the
 chunk it has open is superseded and takes no more writes. The object opens
-the chunk anew, on the members the MDS names, the way any open does: it
-resolves the revision the registers name by `RESOLVE_MEMBERSHIP`, and a
-partially accepted joint commit follows the
+the chunk anew, starting from the members it already has. It resolves the
+revision in their registers with `RESOLVE_MEMBERSHIP`. If the MDS has retired
+that revision or none of the old copies can supply one, the writer obtains
+the published members with `RESOLVE_OBJECT` and checks their registers.
+A partially accepted joint commit follows the
 [completion rules](#completing-a-commit) before it serves writes. The
 operations the superseded chunk refused are repeated on the new one, and it
 is closed once nothing runs on it. New syncing members receive duplicated
 writes.
 
 The mark is shared by every queue of the process that holds the chunk, one
-copy or several: none of them reads or writes the superseded chunk once one
-of them has found the change.
+copy or several. Once one queue detects the change, each queue attempts
+to reopen before its next read or write. A read can therefore wait for
+the MDS even when the old copy is still readable.
 
 A writer asks the MDS at the address its target was opened with: it keeps
 that address and no other. If the MDS has moved (a new address, or another

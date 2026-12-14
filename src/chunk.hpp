@@ -568,6 +568,9 @@ public:
     // through this Chunk: what it covers was written through another one.
     inline void owe_flush() noexcept { _unflushed = true; }
 
+    // The locations of the members, in their order.
+    const std::vector<rawstd::URI>& locations() const noexcept;
+
     // Set once the chunk's membership is no longer the one this Chunk was
     // opened on: it takes no write, and the chunk is to be opened anew.
     bool superseded() const noexcept;
