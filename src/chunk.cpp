@@ -1350,7 +1350,6 @@ Chunk::Chunk(
     _lease_at{},
     _lease_pending(false),
     _lost_pending(false),
-    _writes_issued(0),
     _unflushed(false),
     _write_failed(false) {
     // Once another Chunk of this process has read the sync set, the
@@ -2143,26 +2142,6 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     co_return chunk;
 }
 
-void Chunk::_write_finished(unsigned int ticket) noexcept {
-    if (ticket != _flush_barrier.value()) {
-        // Settled ahead of its turn -- some other, still in-flight write
-        // issued before this one hasn't completed yet. Parked here instead
-        // of advancing the barrier: a plain completion count can't tell
-        // flush() apart from a write it was never promised to wait for
-        // (one issued after its own call) finishing early instead of the
-        // one it actually means (docs/mirroring.md has no case number for
-        // this -- it's purely a flush()-durability bookkeeping concern,
-        // not a mirror-consistency one).
-        _early_write_completions.insert(ticket);
-        return;
-    }
-
-    _flush_barrier.advance();
-    while (_early_write_completions.erase(_flush_barrier.value()) > 0) {
-        _flush_barrier.advance();
-    }
-}
-
 class Chunk::WriteTicket final {
 private:
     Chunk& _chunk;
@@ -2171,13 +2150,13 @@ private:
 public:
     explicit WriteTicket(Chunk& chunk) noexcept :
         _chunk(chunk),
-        _ticket(chunk._writes_issued++) {}
+        _ticket(chunk._writes.issue()) {}
     WriteTicket(const WriteTicket&) = delete;
     WriteTicket(WriteTicket&&) = delete;
     WriteTicket& operator=(const WriteTicket&) = delete;
     WriteTicket& operator=(WriteTicket&&) = delete;
 
-    ~WriteTicket() { _chunk._write_finished(_ticket); }
+    ~WriteTicket() { _chunk._writes.finish(_ticket); }
 };
 
 size_t Chunk::_in_sync_count() const noexcept {
@@ -5556,7 +5535,7 @@ rawstd::Task<void> Chunk::flush() {
 
     rawstd::TraceEvent trace_event = RAWSTD_TRACE_EVENT('o', "%s\n", "flush()");
 
-    // Capturing _writes_issued now, rather than just waiting for
+    // A target fixed now, rather than waiting for
     // "nothing outstanding", is what keeps this from starving under a
     // continuous write stream: a live in-flight count can hover above zero
     // forever if a new write always fills the slot a completing one just
@@ -5564,7 +5543,7 @@ rawstd::Task<void> Chunk::flush() {
     // the barrier reaching it is only ever a matter of the writes already
     // issued finishing -- unaffected by anything issued afterward, same as
     // fsync() never covering a write that hasn't happened yet.
-    co_await _flush_barrier.at_least(_writes_issued);
+    co_await _writes.settled();
 
     // Nothing written since the last successful flush (or ever) -- every
     // member's own flush() below would be a pure no-op round trip, so skip

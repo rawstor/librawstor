@@ -801,6 +801,31 @@ TEST_F(MoveTest, every_queue_follows_a_move) {
     EXPECT_EQ(read(*_queue, copy_target(_old)), "before");
 }
 
+// A flush and a close issued while writes are being repeated wait for them.
+TEST_F(MoveTest, a_close_waits_for_writes_under_way_at_a_move) {
+    rawstor::Target target(rawstd::URI::uriv(object().c_str()));
+    auto writer = run(*_queue, target.open(*_queue, 0));
+
+    decide(_old, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+
+    const std::string parts = "after!";
+    auto one = [&](size_t i) -> rawstd::Task<size_t> {
+        if (i < parts.size()) {
+            co_return co_await writer->pwrite(parts.data() + i, 1, i, false);
+        }
+        if (i == parts.size()) {
+            co_await writer->flush();
+        } else {
+            co_await writer->close();
+        }
+        co_return 0;
+    };
+    run(*_queue, rawstd::gather(parts.size() + 2, one));
+
+    EXPECT_EQ(read(*_queue, copy_target(_new)), parts);
+}
+
 // A mirrored chunk with a witness that a plan takes to three mirrors: the
 // witness leaves and a data member is added, of a greater width than the ones
 // that stay. The test makes the added copy and writes the register values the

@@ -54,11 +54,22 @@ private:
 
     std::shared_ptr<Generation> _current;
     rawstd::Gate _reopening;
+    // The writes and all the operations of the handle, whichever Chunk runs
+    // them and across their repeats: a flush() waits for the former, close()
+    // for the latter. Held by every ticket too, as finishing one may resume
+    // a close() that ends the handle.
+    std::shared_ptr<rawstd::OrderedBarrier> _writes;
+    std::shared_ptr<rawstd::OrderedBarrier> _operations;
+
+    class Ticket;
 
     rawstd::Task<void> _reopen(rawio::Queue& queue);
 
+    template <class Op>
+    rawstd::Task<size_t> _repeat(rawio::Queue& queue, Op op);
+
 public:
-    ChunkHandle() noexcept;
+    ChunkHandle();
     ChunkHandle(const ChunkHandle&) = delete;
     ChunkHandle(ChunkHandle&&) noexcept;
     ~ChunkHandle();
@@ -69,9 +80,12 @@ public:
     Chunk* get() const noexcept;
 
     // Runs `op` on the Chunk serving the chunk, and again on the one that
-    // replaces it if it was refused for a membership that moved on.
+    // replaces it if it was refused for a membership that moved on. write()
+    // is run() of an operation flush() covers.
     template <class Op>
     rawstd::Task<size_t> run(rawio::Queue& queue, Op op);
+    template <class Op>
+    rawstd::Task<size_t> write(rawio::Queue& queue, Op op);
 
     rawstd::Task<void> flush(rawio::Queue& queue);
 

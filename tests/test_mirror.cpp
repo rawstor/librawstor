@@ -253,6 +253,30 @@ void object_write(
     }
 }
 
+int object_flush(Queue& queue, RawstorObject* object) {
+    struct Flushed {
+        bool done = false;
+        ssize_t result = 0;
+    } flushed;
+    int res = rawstor_object_flush(
+        object,
+        [](ssize_t result, void* data) {
+            Flushed& f = *static_cast<Flushed*>(data);
+            f.result = result;
+            f.done = true;
+            return 0;
+        },
+        &flushed
+    );
+    if (res < 0) {
+        return res;
+    }
+    while (!flushed.done) {
+        queue.wait();
+    }
+    return static_cast<int>(flushed.result);
+}
+
 void object_read(
     Queue& queue, RawstorObject* object, void* buf, size_t size, uint64_t offset
 ) {
@@ -822,6 +846,7 @@ TEST(MirrorQuorumTest, write_does_not_take_over_a_membership_it_cannot_count) {
     ASSERT_EQ(target_open(queue, members.target_all(), &object), 0);
     std::string first = "first";
     object_write(queue, object, first.data(), first.size(), 0, 0);
+    ASSERT_EQ(object_flush(queue, object), 0);
 
     // Three voters behind the two members, decided by the other writer.
     RawstorObjectMeta before{};
@@ -837,6 +862,8 @@ TEST(MirrorQuorumTest, write_does_not_take_over_a_membership_it_cannot_count) {
     rawstor::tests::ScopedStderrCapture capture;
     std::string second = "second";
     object_write(queue, object, second.data(), second.size(), 16, EIO);
+    // Nothing is left unflushed, yet the chunk cannot promise durability.
+    EXPECT_EQ(object_flush(queue, object), -EIO);
     std::string log = capture.take();
     EXPECT_NE(log.find("cannot be followed"), std::string::npos) << log;
     for (size_t i = 0; i < 2; ++i) {

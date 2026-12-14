@@ -11,6 +11,7 @@
 #include <optional>
 #include <stdexcept>
 #include <type_traits>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -1143,6 +1144,41 @@ public:
     Barrier::Awaiter settle() noexcept {
         unsigned int v = _barrier.value();
         return _barrier.at_least((v & 1u) ? v + 1 : v);
+    }
+};
+
+/**
+ * A barrier over operations that may end in any order: issue() at the start
+ * of one, finish() with its ticket at its end. `co_await settled()` resumes
+ * once every operation issued before the call has finished; the ones issued
+ * later do not delay it.
+ */
+class OrderedBarrier final {
+private:
+    unsigned int _issued = 0;
+    // Every ticket below this one has finished.
+    Barrier _finished;
+    // Tickets finished ahead of their turn.
+    std::unordered_set<unsigned int> _early;
+
+public:
+    unsigned int issue() noexcept { return _issued++; }
+
+    void finish(unsigned int ticket) noexcept {
+        if (ticket != _finished.value()) {
+            _early.insert(ticket);
+            return;
+        }
+        _finished.advance();
+        while (_early.erase(_finished.value()) > 0) {
+            _finished.advance();
+        }
+    }
+
+    Barrier::Awaiter settled() noexcept { return _finished.at_least(_issued); }
+
+    unsigned int pending() const noexcept {
+        return _issued - _finished.value();
     }
 };
 
