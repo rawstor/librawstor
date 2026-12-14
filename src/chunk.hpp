@@ -22,9 +22,11 @@
 #include <cstdint>
 
 namespace rawstor {
+namespace mds {
+struct WireChunkMembership;
+} // namespace mds
 
 class RatePacer;
-struct ChunkMembership;
 class Slot;
 class MirrorConfig;
 
@@ -135,7 +137,7 @@ private:
     rawstd::Task<void> _follow(const MirrorConfig& v);
     // The membership `revision` of the chunk as `mds` records it, asked
     // through a connection of its own that lasts for the call.
-    static rawstd::Task<ChunkMembership> _resolve_members(
+    static rawstd::Task<mds::WireChunkMembership> _resolve_membership(
         rawio::Queue& queue, const rawstd::URI& mds, const RawstdUUID& id,
         uint64_t offset, const RawstdUUID& revision
     );

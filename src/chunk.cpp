@@ -5,6 +5,7 @@
 #include "config.h"
 #include "file_backend.hpp"
 #include "location.hpp"
+#include "mds_backend.hpp"
 #include "opts.h"
 #include "ost_backend.hpp"
 #include "rate_pacer.hpp"
@@ -358,6 +359,70 @@ void validate_width(const std::vector<rawstd::URI>& uris) {
         RAWSTOR_OBJECT_MAX_WIDTH
     );
     RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+}
+
+// What an open takes from a membership record of the MDS, slot by slot.
+std::vector<rawstd::URI>
+member_locations(const rawstor::mds::WireChunkMembership& record) {
+    std::vector<rawstd::URI> ret;
+    ret.reserve(record.slots.size());
+    for (const rawstor::mds::WireSlot& slot : record.slots) {
+        ret.push_back(rawstor::mds::slot_location(slot));
+    }
+    return ret;
+}
+
+size_t data_slots(const rawstor::mds::WireChunkMembership& record) {
+    return std::count_if(
+        record.slots.begin(), record.slots.end(),
+        [](const rawstor::mds::WireSlot& slot) {
+            return slot.member_role != RAWSTOR_MEMBER_WITNESS;
+        }
+    );
+}
+
+// Set for a member that only the previous voters of a joint membership hold:
+// it answers the register and takes no data.
+std::vector<bool>
+leaving_slots(const rawstor::mds::WireChunkMembership& record) {
+    std::vector<bool> ret;
+    ret.reserve(record.slots.size());
+    for (const rawstor::mds::WireSlot& slot : record.slots) {
+        ret.push_back(
+            record.membership.phase == RAWSTOR_OBJECT_PHASE_JOINT &&
+            slot.prev_voter && !slot.voter
+        );
+    }
+    return ret;
+}
+
+// The config each member of a settled record holds: the voters, and whether
+// that member is one.
+std::vector<RawstorObjectConfig>
+settled_configs(const rawstor::mds::WireChunkMembership& record) {
+    RawstorObjectConfig config{};
+    memcpy(
+        config.revision, &record.membership.revision, sizeof(config.revision)
+    );
+    config.phase = record.membership.phase;
+    memcpy(config.plan_id, &record.membership.plan_id, sizeof(config.plan_id));
+    memcpy(
+        config.source.revision, config.revision, sizeof(config.source.revision)
+    );
+    for (const rawstor::mds::WireSlot& slot : record.slots) {
+        if (slot.voter) {
+            if (slot.member_role == RAWSTOR_MEMBER_WITNESS) {
+                ++config.source.witnesses;
+            } else {
+                ++config.source.data;
+            }
+        }
+    }
+    std::vector<RawstorObjectConfig> ret(record.slots.size(), config);
+    for (size_t i = 0; i < ret.size(); ++i) {
+        ret[i].source.member = record.slots[i].voter ? 1 : 0;
+    }
+    return ret;
 }
 
 bool same_uris(
@@ -1768,7 +1833,7 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
 
     // The membership the newest value names, when it is not the settled one
     // the chunk was opened with.
-    std::optional<ChunkMembership> membership;
+    std::optional<mds::WireChunkMembership> membership;
     RawstdUUID current{};
     for (unsigned int attempt = 0; follows && attempt < 2; ++attempt) {
         const RawstorObjectMeta* newest = newest_membership(metas);
@@ -1782,7 +1847,7 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
         }
         try {
             membership =
-                co_await _resolve_members(queue, *mds, id, offset, current);
+                co_await _resolve_membership(queue, *mds, id, offset, current);
             break;
         } catch (const std::system_error& e) {
             // A revision the MDS has retired: the settled decision may have
@@ -1795,7 +1860,11 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
         co_await inspect_members(slots, id, offset, metas);
     }
 
-    if (membership && !same_uris(membership->locations, locations)) {
+    std::vector<rawstd::URI> followed_locations;
+    if (membership) {
+        followed_locations = member_locations(*membership);
+    }
+    if (membership && !same_uris(followed_locations, locations)) {
         for (auto& slot : slots) {
             if (slot) {
                 co_await slot->close();
@@ -1813,7 +1882,7 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
             RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
         }
         co_return co_await create(
-            queue, membership->locations, id, offset, flags, version_id,
+            queue, followed_locations, id, offset, flags, version_id,
             std::move(mds), published, followed + 1
         );
     }
@@ -1836,7 +1905,7 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     size_t data_members = locations.size();
     const RawstorObjectMeta* newest = newest_membership(metas);
     if (membership) {
-        data_members = membership->data_members;
+        data_members = data_slots(*membership);
     } else if (managed && !rawstd_uuid_is_nil(&version_id)) {
         // A version of a managed chunk has data copies only, whatever the
         // live chunk its members' records describe.
@@ -1916,7 +1985,7 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     }
 
     std::vector<bool> leaving =
-        membership ? membership->leaving
+        membership ? leaving_slots(*membership)
                    : std::vector<bool>(locations.size(), false);
     // A member on its way out is not made anew.
     std::vector<bool> recreate = missing;
@@ -1992,8 +2061,8 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     // none come from it.
     std::vector<RawstorObjectConfig> record;
     if (membership) {
-        if (membership->configs.front().phase == RAWSTOR_OBJECT_PHASE_SETTLED) {
-            record = membership->configs;
+        if (membership->membership.phase == RAWSTOR_OBJECT_PHASE_SETTLED) {
+            record = settled_configs(*membership);
         }
     } else if (mds && !rawstd_uuid_is_nil(&published)) {
         RawstorObjectConfig config{};
@@ -2480,18 +2549,20 @@ rawstd::Task<void> Chunk::_follow(const MirrorConfig& v) {
     bool same = false;
     if (_mds) {
         try {
-            const ChunkMembership record = co_await _resolve_members(
-                _queue, *_mds, _id, _offset, revision
-            );
-            same = record.locations.size() == _members.size();
+            const mds::WireChunkMembership record =
+                co_await _resolve_membership(
+                    _queue, *_mds, _id, _offset, revision
+                );
+            const std::vector<rawstd::URI> locations = member_locations(record);
+            const size_t data_members = data_slots(record);
+            same = locations.size() == _members.size();
             for (size_t i = 0; same && i < _members.size(); ++i) {
-                same =
-                    record.locations[i].str() == _members[i].location.str() &&
-                    _members[i].witness == (i >= record.data_members);
+                same = locations[i].str() == _members[i].location.str() &&
+                       _members[i].witness == (i >= data_members);
             }
             if (same) {
                 std::lock_guard<std::mutex> guard(c.mutex());
-                c.set_leaving_locked(record.leaving);
+                c.set_leaving_locked(leaving_slots(record));
             }
         } catch (const std::system_error& e) {
             rawstd_warning(
@@ -2510,15 +2581,15 @@ rawstd::Task<void> Chunk::_follow(const MirrorConfig& v) {
     c.set_unresolved(false);
 }
 
-rawstd::Task<ChunkMembership> Chunk::_resolve_members(
+rawstd::Task<mds::WireChunkMembership> Chunk::_resolve_membership(
     rawio::Queue& queue, const rawstd::URI& mds, const RawstdUUID& id,
     uint64_t offset, const RawstdUUID& revision
 ) {
     std::unique_ptr<Slot> slot = co_await Slot::create(queue, mds);
-    ChunkMembership ret;
+    mds::WireChunkMembership ret;
     std::exception_ptr error;
     try {
-        ret = co_await slot->resolve_members(id, offset, revision);
+        ret = co_await slot->resolve_membership(id, offset, revision);
     } catch (...) {
         error = std::current_exception();
     }

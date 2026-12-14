@@ -1,7 +1,7 @@
 // The operations on an object and the plans of its chunks on the wire of
 // rawstor-mds (include/rawstor/protocol.h), against a real server.
 
-#include "backend.hpp"
+#include "mds_backend.hpp"
 #include "object.hpp"
 #include "object_env.hpp"
 #include "rawio_sync.hpp"
@@ -748,8 +748,9 @@ protected:
     RawstdUUID _id = make_id();
     RawstorFrameObjPlanPayload _plan{};
     // The members of the add record: the data ones, the witness last.
-    rawstor::ChunkMembership _members;
+    rawstor::mds::WireChunkMembership _members;
     size_t _added = 0;
+    static constexpr size_t data_members = 3;
     // The voter set of the chunk before the change.
     RawstorObjectVoterSet _source{};
 
@@ -790,7 +791,7 @@ protected:
     std::string copy_target(size_t member) const {
         RawstdUUIDString uuid;
         rawstd_uuid_to_string(&_id, &uuid);
-        return _members.locations[member].str() + "/" + uuid;
+        return _members.slots[member].location + "/" + uuid;
     }
 
     RawstorObjectMeta meta(size_t member) {
@@ -799,17 +800,17 @@ protected:
     }
 
     bool witness(size_t member) const {
-        return member >= _members.data_members;
+        return _members.slots[member].member_role == RAWSTOR_MEMBER_WITNESS;
     }
 
-    rawstor::ChunkMembership members(const uint8_t (&revision)[16]) {
+    rawstor::mds::WireChunkMembership members(const uint8_t (&revision)[16]) {
         RawstdUUID id;
         memcpy(id.bytes, revision, sizeof(id.bytes));
         auto mds =
             run(*_queue,
                 rawstor::Slot::create(*_queue, rawstd::URI(_env.location())));
-        rawstor::ChunkMembership ret =
-            run(*_queue, mds->resolve_members(_id, 0, id));
+        rawstor::mds::WireChunkMembership ret =
+            run(*_queue, mds->resolve_membership(_id, 0, id));
         run(*_queue, mds->close());
         return ret;
     }
@@ -842,14 +843,17 @@ protected:
         _plan = plan.as<RawstorFrameObjPlanPayload>();
 
         _members = members(_plan.add_revision);
-        ASSERT_EQ(_members.locations.size(), 4u);
-        ASSERT_EQ(_members.data_members, 3u);
-        const rawstor::ChunkMembership before = members(_plan.source_revision);
-        ASSERT_EQ(before.locations.size(), 3u);
-        for (size_t i = 0; i < _members.locations.size(); ++i) {
+        ASSERT_EQ(_members.slots.size(), 4u);
+        // Three data members, and the witness last.
+        ASSERT_FALSE(witness(2));
+        ASSERT_TRUE(witness(3));
+        const rawstor::mds::WireChunkMembership before =
+            members(_plan.source_revision);
+        ASSERT_EQ(before.slots.size(), 3u);
+        for (size_t i = 0; i < _members.slots.size(); ++i) {
             bool stays = false;
-            for (const rawstd::URI& location : before.locations) {
-                stays |= location.str() == _members.locations[i].str();
+            for (const rawstor::mds::WireSlot& slot : before.slots) {
+                stays |= slot.location == _members.slots[i].location;
             }
             if (!stays) {
                 _added = i;
@@ -866,7 +870,9 @@ protected:
         spec.width = 3;
         auto added =
             run(*_queue,
-                rawstor::Slot::create(*_queue, _members.locations[_added]));
+                rawstor::Slot::create(
+                    *_queue, rawstd::URI(_members.slots[_added].location)
+                ));
         run(*_queue, added->create(_id, 0, spec, RAWSTOR_MEMBER_DATA, owner));
         run(*_queue, added->close());
         write(*_queue, copy_target(_added), "before");
@@ -875,8 +881,7 @@ protected:
     // Writes the joint or the settled value to every member of it.
     void decide(RawstorObjectMembershipPhase phase) {
         const bool joint = phase == RAWSTOR_OBJECT_PHASE_JOINT;
-        const size_t count =
-            joint ? _members.locations.size() : _members.data_members;
+        const size_t count = joint ? _members.slots.size() : data_members;
         RawstorObjectConfig latest{};
         // Above every ballot the members have seen, the writers' included.
         uint64_t ballot = 0;
@@ -923,7 +928,7 @@ protected:
             ASSERT_TRUE(
                 run(*_queue,
                     t.sync_accept(*_queue, 0, {ballot, 1}, {}, config, reply))
-            ) << _members.locations[i].str();
+            ) << _members.slots[i].location;
         }
     }
 
@@ -944,9 +949,9 @@ protected:
     void write_and_check(const std::string& data) {
         write(*_queue, object(), data);
         EXPECT_EQ(read(*_queue, object()), data);
-        for (size_t i = 0; i < _members.data_members; ++i) {
+        for (size_t i = 0; i < data_members; ++i) {
             EXPECT_EQ(read(*_queue, copy_target(i), RAWSTOR_FORCE), data)
-                << _members.locations[i].str();
+                << _members.slots[i].location;
         }
     }
 };
@@ -954,14 +959,14 @@ protected:
 TEST_F(MirrorsTest, a_commit_and_its_publication_are_followed) {
     decide(RAWSTOR_OBJECT_PHASE_JOINT);
     write_and_check("after!");
-    for (size_t i = 0; i < _members.locations.size(); ++i) {
+    for (size_t i = 0; i < _members.slots.size(); ++i) {
         EXPECT_EQ(
             memcmp(
                 meta(i).config.revision, _plan.joint_revision,
                 sizeof(_plan.joint_revision)
             ),
             0
-        ) << _members.locations[i].str();
+        ) << _members.slots[i].location;
     }
 
     // Three data members, though two of them were made for two mirrors.

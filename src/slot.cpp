@@ -1,6 +1,7 @@
 #include "slot.hpp"
 
 #include "backend.hpp"
+#include "mds_backend.hpp"
 #include "opts.h"
 #include "telemetry.hpp"
 
@@ -2050,7 +2051,7 @@ Slot::resolve_targets(const RawstdUUID& id, const RawstdUUID& version_id) {
     }
 }
 
-rawstd::Task<ChunkMembership> Slot::resolve_members(
+rawstd::Task<mds::WireChunkMembership> Slot::resolve_membership(
     const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision
 ) {
     const char* func_name = __FUNCTION__;
@@ -2059,8 +2060,8 @@ rawstd::Task<ChunkMembership> Slot::resolve_members(
     rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
 
     try {
-        ChunkMembership result = co_await _with_retry(
-            func_name, trace_event, &Backend::resolve_members, id, offset,
+        mds::WireChunkMembership result = co_await _with_retry(
+            func_name, trace_event, &Backend::resolve_membership, id, offset,
             revision
         );
         _finish(t_call);

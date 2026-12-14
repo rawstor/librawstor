@@ -20,6 +20,9 @@
 #include <vector>
 
 namespace rawstor {
+namespace mds {
+struct WireChunkMembership;
+} // namespace mds
 
 // One list_chunks() entry: an id and every offset this one backend holds
 // for it (sorted ascending) -- one entry per id, not one per (id,
@@ -34,20 +37,6 @@ struct ChunkGroup {
     RawstdUUID id;
     std::vector<uint64_t> offsets;
     RawstdUUID account;
-};
-
-// One membership of a chunk as its placement authority records it, slot by
-// slot: the data members first, the witnesses after them.
-struct ChunkMembership {
-    std::vector<rawstd::URI> locations;
-    size_t data_members = 0;
-    // Set for a member that only the previous voters of a joint membership
-    // hold: it answers the register and takes no data.
-    std::vector<bool> leaving;
-    // The record of each member: the revision, the phase and the plan. Of a
-    // settled membership each also names the voters (`source`, `member` set
-    // when that member is one); another phase leaves the voter sets empty.
-    std::vector<RawstorObjectConfig> configs;
 };
 
 class Backend : public std::enable_shared_from_this<Backend> {
@@ -261,10 +250,14 @@ public:
     virtual rawstd::Task<std::vector<rawstd::URI>>
     resolve_targets(const RawstdUUID& id, const RawstdUUID& version_id = {});
 
-    // The membership of the live chunk at `offset` of `id` by its exact
-    // `revision`. ESTALE for a revision the chunk does not have. Only a
+    // The membership record of the live chunk at `offset` of `id` by its exact
+    // `revision` (docs/migration.md, "Resolving slots during a change"): its
+    // ordered slots, the data ones first, with their roles, addresses and
+    // current and previous voters, and its phase. ESTALE for a revision the
+    // chunk does not have (retired or never published), ENOENT for an unknown
+    // object or chunk, EPROTO for an answer that is another record. Only a
     // placement authority has records to give; default: ENOTSUP.
-    virtual rawstd::Task<ChunkMembership> resolve_members(
+    virtual rawstd::Task<mds::WireChunkMembership> resolve_membership(
         const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision
     );
 

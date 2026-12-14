@@ -293,27 +293,4 @@ TEST(RegistrationTest, a_membership_is_resolved_by_its_revision) {
     EXPECT_EQ(code(id, chunk_size, layout.memberships[0].revision), ESTALE);
     // Nor is there a chunk past the end of the object.
     EXPECT_EQ(code(id, 2 * chunk_size, layout.memberships[1].revision), ENOENT);
-
-    // The same record with its members named: their locations, how many hold
-    // data and the config of each, the settled voter set and its own bit.
-    auto members = run(mds_backend->resolve_members(
-        id, chunk_size, layout.memberships[1].revision
-    ));
-    ASSERT_EQ(members.locations.size(), 1u);
-    EXPECT_EQ(members.locations[0].str(), location);
-    EXPECT_EQ(members.data_members, 1u);
-    ASSERT_EQ(members.leaving.size(), 1u);
-    EXPECT_FALSE(members.leaving[0]);
-    ASSERT_EQ(members.configs.size(), 1u);
-    EXPECT_EQ(members.configs[0].phase, RAWSTOR_OBJECT_PHASE_SETTLED);
-    EXPECT_EQ(
-        memcmp(
-            members.configs[0].revision, &layout.memberships[1].revision,
-            sizeof(members.configs[0].revision)
-        ),
-        0
-    );
-    EXPECT_EQ(members.configs[0].source.data, 1u);
-    EXPECT_EQ(members.configs[0].source.witnesses, 0u);
-    EXPECT_EQ(members.configs[0].source.member, 1u);
 }

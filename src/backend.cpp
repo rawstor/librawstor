@@ -77,8 +77,8 @@ Backend::resolve_targets(const RawstdUUID&, const RawstdUUID&) {
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
 }
 
-rawstd::Task<ChunkMembership>
-Backend::resolve_members(const RawstdUUID&, uint64_t, const RawstdUUID&) {
+rawstd::Task<mds::WireChunkMembership>
+Backend::resolve_membership(const RawstdUUID&, uint64_t, const RawstdUUID&) {
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
 }
 
