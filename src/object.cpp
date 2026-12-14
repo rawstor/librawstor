@@ -18,8 +18,8 @@
 
 namespace rawstor {
 
-// One operation of a ChunkHandle in `barrier`, finished by the destructor.
-class ChunkHandle::Ticket final {
+// One operation of an Object in `barrier`, finished by the destructor.
+class Object::Ticket final {
 private:
     std::shared_ptr<rawstd::OrderedBarrier> _barrier;
     unsigned int _ticket;
@@ -36,24 +36,6 @@ public:
     ~Ticket() { _barrier->finish(_ticket); }
 };
 
-ChunkHandle::ChunkHandle() :
-    _writes(std::make_shared<rawstd::OrderedBarrier>()),
-    _operations(std::make_shared<rawstd::OrderedBarrier>()) {
-}
-ChunkHandle::ChunkHandle(ChunkHandle&&) noexcept = default;
-ChunkHandle::~ChunkHandle() = default;
-ChunkHandle& ChunkHandle::operator=(ChunkHandle&&) noexcept = default;
-
-void ChunkHandle::set(std::unique_ptr<Chunk> chunk) {
-    std::shared_ptr<Generation> generation = std::make_shared<Generation>();
-    generation->chunk = std::move(chunk);
-    _current = std::move(generation);
-}
-
-Chunk* ChunkHandle::get() const noexcept {
-    return _current ? _current->chunk.get() : nullptr;
-}
-
 // Closes a Chunk that was replaced: nothing waits on its outcome.
 static rawstd::Task<void> close_superseded(Chunk& chunk) {
     try {
@@ -66,114 +48,114 @@ static rawstd::Task<void> close_superseded(Chunk& chunk) {
 // Opens the chunk anew and puts it in place of a superseded one, once for all
 // the operations that wait for it. A chunk that cannot be opened stays: its
 // writes keep failing, and the next one tries again.
-rawstd::Task<void> ChunkHandle::_reopen(rawio::Queue& queue) {
-    if (_reopening.running()) {
-        co_await _reopening.settle();
+rawstd::Task<void> Object::_reopen(ChunkRef& ref) {
+    if (ref.reopening.running()) {
+        co_await ref.reopening.settle();
         co_return;
     }
-    std::shared_ptr<Generation> stale = _current;
-    if (!stale->chunk->superseded() || !stale->chunk->mds()) {
+    std::shared_ptr<Chunk> stale = ref.chunk;
+    if (!stale->superseded() || !stale->mds()) {
         co_return;
     }
 
-    _reopening.begin();
+    ref.reopening.begin();
     bool replaced = false;
     try {
-        set(co_await Target::open_chunk(
-            queue, *stale->chunk->mds(), stale->chunk->id(),
-            stale->chunk->offset()
-        ));
+        ref.chunk = co_await Target::open_chunk(
+            _queue, *stale->mds(), stale->id(), stale->offset()
+        );
         replaced = true;
         // What was written through the stale Chunk is flushed by this one.
-        _current->chunk->owe_flush();
+        ref.chunk->owe_flush();
     } catch (const std::exception& e) {
         rawstd_warning("Opening the chunk anew: %s\n", e.what());
     }
-    const bool idle = stale->users == 0;
-    _reopening.end();
-    if (replaced && idle) {
-        co_await close_superseded(*stale->chunk);
+    const bool idle = replaced && stale.use_count() == 1;
+    if (!idle) {
+        stale.reset();
+    }
+    ref.reopening.end();
+    if (idle) {
+        co_await close_superseded(*stale);
     }
 }
 
 template <class Op>
-rawstd::Task<size_t> ChunkHandle::run(rawio::Queue& queue, Op op) {
-    Ticket operation(_operations);
-    co_return co_await _repeat(queue, std::move(op));
-}
-
-template <class Op>
-rawstd::Task<size_t> ChunkHandle::write(rawio::Queue& queue, Op op) {
-    Ticket operation(_operations);
-    Ticket written(_writes);
-    const size_t result = co_await _repeat(queue, std::move(op));
-    co_return result;
-}
-
-template <class Op>
-rawstd::Task<size_t> ChunkHandle::_repeat(rawio::Queue& queue, Op op) {
+rawstd::Task<size_t> Object::_run(ChunkRef& ref, Op op) {
     // A membership that changes faster than the chunk can be opened ends the
     // repeats.
     for (unsigned int attempt = 0;; ++attempt) {
-        if (_current->chunk->superseded()) {
-            co_await _reopen(queue);
+        if (ref.chunk->superseded()) {
+            co_await _reopen(ref);
         }
-        std::shared_ptr<Generation> generation = _current;
-        ++generation->users;
+        std::shared_ptr<Chunk> chunk = ref.chunk;
         size_t result = 0;
         std::exception_ptr error;
         try {
-            result = co_await op(*generation->chunk);
+            result = co_await op(*chunk);
         } catch (...) {
             error = std::current_exception();
         }
-        const bool superseded = generation->chunk->superseded();
-        // A write may succeed on a Chunk that was replaced meanwhile.
-        if (!error && generation != _current) {
-            _current->chunk->owe_flush();
+        const bool superseded = chunk->superseded();
+        if (chunk != ref.chunk) {
+            // A write may succeed on a Chunk that was replaced meanwhile.
+            if (!error) {
+                ref.chunk->owe_flush();
+            }
+            if (chunk.use_count() == 1) {
+                co_await close_superseded(*chunk);
+            }
         }
-        if (--generation->users == 0 && generation != _current) {
-            co_await close_superseded(*generation->chunk);
-        }
+        chunk.reset();
         if (!error) {
             co_return result;
         }
         if (!superseded || attempt == 4) {
             std::rethrow_exception(error);
         }
-        co_await _reopen(queue);
-        if (_current == generation) {
+        co_await _reopen(ref);
+        if (ref.chunk->superseded()) {
             std::rethrow_exception(error);
         }
     }
 }
 
-rawstd::Task<void> ChunkHandle::flush(rawio::Queue& queue) {
+rawstd::Task<void> Object::_flush(std::vector<ChunkRef*> refs) {
     Ticket operation(_operations);
     co_await _writes->settled();
-    auto op = [](Chunk& chunk) -> rawstd::Task<size_t> {
-        // A superseded Chunk cannot make anything durable any more.
-        if (chunk.superseded()) {
-            RAWSTD_THROW_SYSTEM_ERROR(EIO);
-        }
-        co_await chunk.flush();
-        co_return 0;
+    auto flush_one = [this](ChunkRef* ref) -> rawstd::Task<void> {
+        auto op = [](Chunk& chunk) -> rawstd::Task<size_t> {
+            // A superseded Chunk cannot make anything durable any more.
+            if (chunk.superseded()) {
+                RAWSTD_THROW_SYSTEM_ERROR(EIO);
+            }
+            co_await chunk.flush();
+            co_return 0;
+        };
+        co_await _run(*ref, op);
     };
-    co_await _repeat(queue, op);
+    co_await rawstd::gather(refs.size(), [&](size_t i) {
+        return flush_one(refs[i]);
+    });
 }
 
-rawstd::Task<void> ChunkHandle::close(rawio::Queue& queue, bool clean) {
+rawstd::Task<void> Object::_close(std::vector<ChunkRef*> refs, bool clean) {
     co_await _operations->settled();
-    // A superseded Chunk flushes nothing: the one that replaces it does.
-    if (clean && _current->chunk->superseded()) {
-        co_await _reopen(queue);
-    }
-    const bool unflushed = clean && _current->chunk->superseded();
-    co_await _current->chunk->close(clean);
-    _current.reset();
-    if (unflushed) {
-        RAWSTD_THROW_SYSTEM_ERROR(EIO);
-    }
+    auto close_one = [this, clean](ChunkRef* ref) -> rawstd::Task<void> {
+        // A superseded Chunk flushes nothing: the one that replaces it does.
+        if (clean && ref->chunk->superseded()) {
+            co_await _reopen(*ref);
+        }
+        const bool unflushed = clean && ref->chunk->superseded();
+        co_await ref->chunk->close(clean);
+        ref->chunk.reset();
+        if (unflushed) {
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        }
+    };
+    co_await rawstd::gather(refs.size(), [&](size_t i) {
+        return close_one(refs[i]);
+    });
 }
 
 SingleChunkObject::SingleChunkObject(
@@ -181,7 +163,7 @@ SingleChunkObject::SingleChunkObject(
     uint64_t size, std::unique_ptr<Chunk> chunk
 ) :
     Object(queue, id, version_id, size) {
-    _chunk.set(std::move(chunk));
+    _chunk.chunk = std::move(chunk);
 }
 
 SingleChunkObject::~SingleChunkObject() = default;
@@ -189,62 +171,71 @@ SingleChunkObject::~SingleChunkObject() = default;
 rawstd::Task<size_t>
 SingleChunkObject::pread(void* buf, size_t size, uint64_t offset) {
     _check_range(offset, size);
+    Ticket operation(_operations);
     auto op = [=](Chunk& chunk) { return chunk.pread(buf, size, offset); };
-    co_return co_await _chunk.run(_queue, op);
+    co_return co_await _run(_chunk, op);
 }
 
 rawstd::Task<size_t> SingleChunkObject::preadv(
     iovec* iov, unsigned int niov, size_t size, uint64_t offset
 ) {
     _check_range(offset, size);
+    Ticket operation(_operations);
     auto op = [=](Chunk& chunk) {
         return chunk.preadv(iov, niov, size, offset);
     };
-    co_return co_await _chunk.run(_queue, op);
+    co_return co_await _run(_chunk, op);
 }
 
 rawstd::Task<size_t> SingleChunkObject::pwrite(
     const void* buf, size_t size, uint64_t offset, bool sync
 ) {
     _check_range(offset, size);
+    Ticket operation(_operations);
+    Ticket written(_writes);
     auto op = [=](Chunk& chunk) {
         return chunk.pwrite(buf, size, offset, sync);
     };
-    co_return co_await _chunk.write(_queue, op);
+    co_return co_await _run(_chunk, op);
 }
 
 rawstd::Task<size_t> SingleChunkObject::pwritev(
     const iovec* iov, unsigned int niov, size_t size, uint64_t offset, bool sync
 ) {
     _check_range(offset, size);
+    Ticket operation(_operations);
+    Ticket written(_writes);
     auto op = [=](Chunk& chunk) {
         return chunk.pwritev(iov, niov, size, offset, sync);
     };
-    co_return co_await _chunk.write(_queue, op);
+    co_return co_await _run(_chunk, op);
 }
 
 rawstd::Task<size_t> SingleChunkObject::discard(size_t size, uint64_t offset) {
     _check_range(offset, size);
+    Ticket operation(_operations);
     auto op = [=](Chunk& chunk) { return chunk.discard(size, offset); };
-    co_return co_await _chunk.run(_queue, op);
+    co_return co_await _run(_chunk, op);
 }
 
 rawstd::Task<size_t> SingleChunkObject::write_zeroes(
     size_t size, uint64_t offset, bool unmap, bool sync
 ) {
     _check_range(offset, size);
+    Ticket operation(_operations);
+    Ticket written(_writes);
     auto op = [=](Chunk& chunk) {
         return chunk.write_zeroes(size, offset, unmap, sync);
     };
-    co_return co_await _chunk.write(_queue, op);
+    co_return co_await _run(_chunk, op);
 }
 
 rawstd::Task<void> SingleChunkObject::flush() {
-    co_await _chunk.flush(_queue);
+    co_await _flush({&_chunk});
 }
 
 rawstd::Task<void> SingleChunkObject::close(bool clean) {
-    co_await _chunk.close(_queue, clean);
+    co_await _close({&_chunk}, clean);
 }
 
 MultiChunkObject::MultiChunkObject(
@@ -263,31 +254,31 @@ MultiChunkObject::MultiChunkObject(
     for (size_t i = 0; i < chunk_locations.size(); ++i) {
         _chunks[i].locations = std::move(chunk_locations[i]);
     }
-    _chunks.back().chunk.set(std::move(last_chunk));
+    _chunks.back().chunk.chunk = std::move(last_chunk);
 }
 
 MultiChunkObject::~MultiChunkObject() = default;
 
-std::vector<ChunkHandle*> MultiChunkObject::_open_chunks() {
-    std::vector<ChunkHandle*> ret;
+std::vector<Object::ChunkRef*> MultiChunkObject::_open_chunks() {
+    std::vector<ChunkRef*> ret;
     for (ChunkEntry& entry : _chunks) {
-        if (entry.chunk.get() != nullptr) {
+        if (entry.chunk.chunk != nullptr) {
             ret.push_back(&entry.chunk);
         }
     }
     return ret;
 }
 
-rawstd::Task<ChunkHandle*> MultiChunkObject::_chunk(uint32_t index) {
+rawstd::Task<Object::ChunkRef*> MultiChunkObject::_chunk(uint32_t index) {
     ChunkEntry& entry = _chunks.at(index);
 
-    if (entry.chunk.get() != nullptr) {
+    if (entry.chunk.chunk != nullptr) {
         co_return &entry.chunk;
     }
 
     if (entry.gate.running()) {
         co_await entry.gate.settle();
-        if (entry.chunk.get() == nullptr) {
+        if (entry.chunk.chunk == nullptr) {
             RAWSTD_THROW_SYSTEM_ERROR(
                 entry.open_errno != 0 ? entry.open_errno : EIO
             );
@@ -299,13 +290,10 @@ rawstd::Task<ChunkHandle*> MultiChunkObject::_chunk(uint32_t index) {
     std::exception_ptr error;
     try {
         uint64_t offset = static_cast<uint64_t>(index) * _chunk_size;
-        entry.chunk.set(
-            co_await Chunk::create(
-                _queue, entry.locations, _id, offset, _flags, _version_id, _mds,
-                static_cast<size_t>(index) < _revisions.size()
-                    ? _revisions[index]
-                    : RawstdUUID{}
-            )
+        entry.chunk.chunk = co_await Chunk::create(
+            _queue, entry.locations, _id, offset, _flags, _version_id, _mds,
+            static_cast<size_t>(index) < _revisions.size() ? _revisions[index]
+                                                           : RawstdUUID{}
         );
     } catch (const std::system_error& e) {
         entry.open_errno = e.code().value();
@@ -383,18 +371,18 @@ rawstd::Task<size_t> MultiChunkObject::_rw_segments(
 ) {
     auto rw_one = [this, write, sync,
                    buf](ObjectSegment segment) -> rawstd::Task<size_t> {
-        ChunkHandle* chunk = co_await _chunk(segment.index);
+        ChunkRef* chunk = co_await _chunk(segment.index);
         char* at = static_cast<char*>(buf) + segment.buf_offset;
         if (write) {
             auto op = [=](Chunk& c) {
                 return c.pwrite(at, segment.size, segment.chunk_offset, sync);
             };
-            co_return co_await chunk->write(_queue, op);
+            co_return co_await _run(*chunk, op);
         }
         auto op = [=](Chunk& c) {
             return c.pread(at, segment.size, segment.chunk_offset);
         };
-        co_return co_await chunk->run(_queue, op);
+        co_return co_await _run(*chunk, op);
     };
 
     std::vector<size_t> results =
@@ -414,7 +402,7 @@ rawstd::Task<size_t> MultiChunkObject::_rwv_segments(
 ) {
     auto rwv_one = [this, write, sync, iov, niov,
                     total_size](ObjectSegment segment) -> rawstd::Task<size_t> {
-        ChunkHandle* chunk = co_await _chunk(segment.index);
+        ChunkRef* chunk = co_await _chunk(segment.index);
 
         // A private, per-segment copy of the iovec metadata (not the
         // data it points to): discard_front()/_back() below mutate it
@@ -436,12 +424,12 @@ rawstd::Task<size_t> MultiChunkObject::_rwv_segments(
                     p, n, segment.size, segment.chunk_offset, sync
                 );
             };
-            co_return co_await chunk->write(_queue, op);
+            co_return co_await _run(*chunk, op);
         }
         auto op = [=](Chunk& c) {
             return c.preadv(p, n, segment.size, segment.chunk_offset);
         };
-        co_return co_await chunk->run(_queue, op);
+        co_return co_await _run(*chunk, op);
     };
 
     std::vector<size_t> results =
@@ -458,13 +446,14 @@ rawstd::Task<size_t> MultiChunkObject::_rwv_segments(
 rawstd::Task<size_t>
 MultiChunkObject::pread(void* buf, size_t size, uint64_t offset) {
     _check_range(offset, size);
+    Ticket operation(_operations);
 
     uint32_t index;
     uint64_t chunk_offset;
     if (_single_segment(offset, size, index, chunk_offset)) {
-        ChunkHandle* chunk = co_await _chunk(index);
+        ChunkRef* chunk = co_await _chunk(index);
         auto op = [=](Chunk& c) { return c.pread(buf, size, chunk_offset); };
-        co_return co_await chunk->run(_queue, op);
+        co_return co_await _run(*chunk, op);
     }
 
     std::vector<ObjectSegment> segments = _segments(offset, size);
@@ -475,15 +464,17 @@ rawstd::Task<size_t> MultiChunkObject::pwrite(
     const void* buf, size_t size, uint64_t offset, bool sync
 ) {
     _check_range(offset, size);
+    Ticket operation(_operations);
+    Ticket written(_writes);
 
     uint32_t index;
     uint64_t chunk_offset;
     if (_single_segment(offset, size, index, chunk_offset)) {
-        ChunkHandle* chunk = co_await _chunk(index);
+        ChunkRef* chunk = co_await _chunk(index);
         auto op = [=](Chunk& c) {
             return c.pwrite(buf, size, chunk_offset, sync);
         };
-        co_return co_await chunk->write(_queue, op);
+        co_return co_await _run(*chunk, op);
     }
 
     std::vector<ObjectSegment> segments = _segments(offset, size);
@@ -496,15 +487,16 @@ rawstd::Task<size_t> MultiChunkObject::preadv(
     iovec* iov, unsigned int niov, size_t size, uint64_t offset
 ) {
     _check_range(offset, size);
+    Ticket operation(_operations);
 
     uint32_t index;
     uint64_t chunk_offset;
     if (_single_segment(offset, size, index, chunk_offset)) {
-        ChunkHandle* chunk = co_await _chunk(index);
+        ChunkRef* chunk = co_await _chunk(index);
         auto op = [=](Chunk& c) {
             return c.preadv(iov, niov, size, chunk_offset);
         };
-        co_return co_await chunk->run(_queue, op);
+        co_return co_await _run(*chunk, op);
     }
 
     std::vector<ObjectSegment> segments = _segments(offset, size);
@@ -515,15 +507,17 @@ rawstd::Task<size_t> MultiChunkObject::pwritev(
     const iovec* iov, unsigned int niov, size_t size, uint64_t offset, bool sync
 ) {
     _check_range(offset, size);
+    Ticket operation(_operations);
+    Ticket written(_writes);
 
     uint32_t index;
     uint64_t chunk_offset;
     if (_single_segment(offset, size, index, chunk_offset)) {
-        ChunkHandle* chunk = co_await _chunk(index);
+        ChunkRef* chunk = co_await _chunk(index);
         auto op = [=](Chunk& c) {
             return c.pwritev(iov, niov, size, chunk_offset, sync);
         };
-        co_return co_await chunk->write(_queue, op);
+        co_return co_await _run(*chunk, op);
     }
 
     std::vector<ObjectSegment> segments = _segments(offset, size);
@@ -532,21 +526,22 @@ rawstd::Task<size_t> MultiChunkObject::pwritev(
 
 rawstd::Task<size_t> MultiChunkObject::discard(size_t size, uint64_t offset) {
     _check_range(offset, size);
+    Ticket operation(_operations);
 
     uint32_t index;
     uint64_t chunk_offset;
     if (_single_segment(offset, size, index, chunk_offset)) {
-        ChunkHandle* chunk = co_await _chunk(index);
+        ChunkRef* chunk = co_await _chunk(index);
         auto op = [=](Chunk& c) { return c.discard(size, chunk_offset); };
-        co_return co_await chunk->run(_queue, op);
+        co_return co_await _run(*chunk, op);
     }
 
     std::vector<ObjectSegment> segments = _segments(offset, size);
 
     auto discard_one = [this](ObjectSegment s) -> rawstd::Task<size_t> {
-        ChunkHandle* chunk = co_await _chunk(s.index);
+        ChunkRef* chunk = co_await _chunk(s.index);
         auto op = [=](Chunk& c) { return c.discard(s.size, s.chunk_offset); };
-        co_return co_await chunk->run(_queue, op);
+        co_return co_await _run(*chunk, op);
     };
 
     std::vector<size_t> results =
@@ -564,26 +559,28 @@ rawstd::Task<size_t> MultiChunkObject::write_zeroes(
     size_t size, uint64_t offset, bool unmap, bool sync
 ) {
     _check_range(offset, size);
+    Ticket operation(_operations);
+    Ticket written(_writes);
 
     uint32_t index;
     uint64_t chunk_offset;
     if (_single_segment(offset, size, index, chunk_offset)) {
-        ChunkHandle* chunk = co_await _chunk(index);
+        ChunkRef* chunk = co_await _chunk(index);
         auto op = [=](Chunk& c) {
             return c.write_zeroes(size, chunk_offset, unmap, sync);
         };
-        co_return co_await chunk->write(_queue, op);
+        co_return co_await _run(*chunk, op);
     }
 
     std::vector<ObjectSegment> segments = _segments(offset, size);
 
     auto write_zeroes_one = [this, unmap,
                              sync](ObjectSegment s) -> rawstd::Task<size_t> {
-        ChunkHandle* chunk = co_await _chunk(s.index);
+        ChunkRef* chunk = co_await _chunk(s.index);
         auto op = [=](Chunk& c) {
             return c.write_zeroes(s.size, s.chunk_offset, unmap, sync);
         };
-        co_return co_await chunk->write(_queue, op);
+        co_return co_await _run(*chunk, op);
     };
 
     std::vector<size_t> results =
@@ -598,17 +595,11 @@ rawstd::Task<size_t> MultiChunkObject::write_zeroes(
 }
 
 rawstd::Task<void> MultiChunkObject::flush() {
-    std::vector<ChunkHandle*> chunks = _open_chunks();
-    co_await rawstd::gather(chunks.size(), [&](size_t i) {
-        return chunks[i]->flush(_queue);
-    });
+    co_await _flush(_open_chunks());
 }
 
 rawstd::Task<void> MultiChunkObject::close(bool clean) {
-    std::vector<ChunkHandle*> chunks = _open_chunks();
-    co_await rawstd::gather(chunks.size(), [&](size_t i) {
-        return chunks[i]->close(_queue, clean);
-    });
+    co_await _close(_open_chunks(), clean);
 }
 
 } // namespace rawstor
