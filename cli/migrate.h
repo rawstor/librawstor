@@ -5,6 +5,10 @@
 extern "C" {
 #endif
 
+/* Counts the SIGINT/SIGTERM received; defined in main.c. The first stops
+ * object migrate and object mirrors cleanly, the second leaves at once. */
+extern volatile int rawstor_cli_interrupted;
+
 int rawstor_cli_migrate(
     const char* target, const char* from, const char* to, unsigned int parallel,
     unsigned int attempts

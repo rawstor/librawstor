@@ -25,11 +25,14 @@ document's own numbering (see [Implementation stages](#implementation-stages));
 | Placement of added slots in failure domains the kept members are not in | 2 | ✅ | `place_chunk()` with the members it keeps (`mds/src/placement.cpp`); `PlacementTest`; [MDS side](#mds-side) |
 | MDS operation and plan records, ownership leases | 2 | ✅ | `ObjectStore::operation_*`, `plan_*` (`mds/src/store.cpp`); `PlanTest`; [MDS side](#mds-side) |
 | `OBJ_OPERATION_*`, `OBJ_PLAN_*` on the wire | 2 | ✅ | `mds/src/client.cpp`; `PlanWireTest`; [protocol](protocol.md#operations-and-plans). Called through `Backend::operation_start()`, `plan_create()` and the others (`src/mds_backend.cpp`, `Slot`) |
-| Executor of one chunk: allocate, add, fill, joint commit, publish, settle, close, release; every step reads the register first, so a killed run is finished by the next | 3 | ✅ | `ChunkMove` (`src/chunk_move.cpp`); `ExecutorTest`. The fill is an ordinary `Chunk` opened on the members the registers name, `Chunk::member_in_sync()`. The lease is renewed only while the fill waits |
-| `rawstor object migrate TARGET --from LOCATION [--to LOCATION] [--parallel N] [--attempts N]`, `rawstor_target_migrate()` | 3 | ✅ | `migrate_object()` (`src/executor.cpp`), `Target::migrate()`, `cli/migrate.c`; `ExecutorTest`, `MirrorMoveTest` (a copy of a mirror, the witness of an even width). A `LOCATION` is a topology id (UUID); a run takes over the operation and the plans of an earlier one |
+| Executor of one chunk: allocate, add, fill, joint commit, publish, settle, close, release; every step reads the register first, so a killed run is finished by the next | 3 | ✅ | `ChunkMove` (`src/chunk_move.cpp`); `ExecutorTest`. The fill is an ordinary `Chunk` opened on the members the registers name, `Chunk::member_in_sync()`. The lease is renewed while the fill waits and before the commit |
+| `rawstor object migrate TARGET --from LOCATION [--to LOCATION] [--parallel N] [--attempts N]`, `rawstor_target_migrate()` | 3 | ✅ | `migrate_object()` (`src/executor.cpp`), `Target::migrate()`, `cli/migrate.c`; `ExecutorTest`, `MirrorMoveTest` (a copy of a mirror, the witness of an even width). A `LOCATION` is a topology id (UUID); a run resumes the operation of an earlier one and takes over its plans once their leases lapsed |
 | `rawstor object mirrors TARGET WIDTH [--parallel N] [--attempts N]`, `rawstor_target_mirrors()` | 3 | ✅ | `mirrors_object()`; `MirrorMoveTest` (2 → 3 and 3 → 2: the witness follows the parity). A run that leaves chunks unchanged gives the operation up |
-| Giving a plan up before its commit, or completing a commit found decided | 3 | 🟡 | `ChunkMove::abort()`; `AbortTest`. Nothing reaches it from the command line yet: `rawstor object ... --abort` needs the id of the object's running operation, which no request reads |
-| A second run sharing an object with a running one (`OBJ_PLAN_CLAIM`), a lease renewed for the whole plan, progress in `rawstor object chunks`, `RAWSTOR_OPTS_RECONFIGURE_RATE`, a `LOCATION` named by URI | 3 | ❌ | [Executor](#executor) |
+| Stopping a run: Ctrl-C (`SIGINT`/`SIGTERM`) gives up the plans that have not reached their commit and finishes the ones that have | 3 | ✅ | `ChunkMove::abort()`, the `cancel` flag of `rawstor_target_migrate()`/`rawstor_target_mirrors()`; `AbortTest`, `MirrorMoveTest` (a run cancelled before its first step, then run again) ([Stopping a run](#stopping-a-run)) |
+| One owner per chunk plan: a plan whose lease holds is `-EBUSY` to another run, one whose lease lapsed passes to the run that asks, under the next generation | 3 | ✅ | `ObjectStore::plan_create`; the executor waits on `-EBUSY` up to two minutes ([Running a command again](#running-a-command-again)) |
+| Plans of dead executors cleaned up by the MDS itself once their leases lapsed (a thread beside the `Reconciler`) | 3 | ❌ | Until then the same command run again resumes them |
+| Progress of the command: the chunks dealt with, out of the object's, after each batch | 3 | ✅ | `MigrateOptions::progress`, the `progress` argument of `rawstor_target_migrate()`; `cli/migrate.c` |
+| Progress of a chunk's fill, and the plans in `rawstor object chunks`; `RAWSTOR_OPTS_RECONFIGURE_RATE`; a `LOCATION` named by URI | 3 | ❌ | The MDS does not see a fill's position, and the reply of `object chunks` carries no plan; [Executor](#executor) |
 | Versions copied to a new member | 5 | ❌ | [Versions](#versions) |
 | Backend / `chunk_meta` format change by migration | 6 | ❌ | [Changing backend or format](#changing-backend-or-metadata-format) |
 
@@ -494,7 +497,7 @@ The reader can reopen the object to resolve the current membership.
 
 | Failure | Result |
 |---|---|
-| Executor dies before the commit | Its resync lease runs out; another writer excludes the added members, which stay non-voters. Its plan lease runs out; the same command resumes the plan (the resync starts over, F8) or `--abort` drops it ([Stuck and repeated runs](#stuck-and-repeated-runs)) |
+| Executor dies before the commit | Its resync lease runs out; another writer excludes the added members, which stay non-voters. Its plan lease runs out; the same command resumes the plan (the resync starts over, F8); Ctrl-C of a live run drops it ([Stopping a run](#stopping-a-run)) |
 | Executor dies while sending the commit | Only added members hold it: void, `S` goes on. A member of `S` holds it: every added member does too, and the next reader that meets it completes it ([Completing a commit](#completing-a-commit)) |
 | Executor dies after the commit, before publish or close | The register has `S'`; writers already run on it. Resuming finds the commit in the value, publishes and closes the plan |
 | MDS unreachable | Plan creation and publish wait. Writers are affected only if they need to resolve an unknown membership revision |
@@ -917,9 +920,15 @@ The register keeps the change safe whoever runs it; the MDS records keep it
 orderly: one operation per object, one owner per chunk plan at a time.
 
 **Ownership.** An executor draws a random id per run. It takes a chunk's plan by
-`OBJ_PLAN_CREATE` or, when the plan's lease ran out, by
-`OBJ_PLAN_CLAIM`, which raises the plan's `generation`; it renews the
-lease (60 s, renewed every 20 s) while it works on the chunk. The plan's owner is
+`OBJ_PLAN_CREATE`. A plan that another run owns, whose lease holds, is
+`-EBUSY`; one whose lease ran out passes to the caller, which raises the plan's
+`generation` (`OBJ_PLAN_CLAIM` does the same for a plan the caller already
+knows). The lease (60 s) is renewed while the executor waits for the fill,
+which is the one long step, and before the commit. It marks a plan as having a
+live owner, so that no other run does the same work; the register is what keeps
+the data safe, a lapsed lease only lets a second run in, which repeats steps
+that are idempotent and which the first, if it wakes up, finds out by
+`-ESTALE`. The plan's owner is
 also the resync owner in the register; a new owner takes the resync over only
 after the register's own lease of the previous one ran out
 ([Resync across processes](multiattach.md#resync-across-processes)), so two
@@ -933,23 +942,44 @@ intact, an unattended plan stays pending until an executor resumes or aborts it.
 
 | Second run | Result |
 |---|---|
-| The same command while the first runs | Joins the operation (`OBJ_OPERATION_START` returns it) and takes chunks nobody owns: two executors share the work, never a chunk |
-| The same command after the first died | Resumes: claims the plans whose leases ran out, then the chunks not started |
+| The same command while the first runs | Finds the same operation (`OBJ_OPERATION_START` returns it) and is `-EBUSY` on every chunk whose plan the first holds. It waits for each, up to two minutes: a chunk the first finished has nothing left to do, one it was killed on frees itself when the lease lapses. Chunks the first has not reached are taken. The work is not shared on purpose: `--parallel` is the way to go faster |
+| The same command after the first died | Resumes: waits for the leases of its plans to lapse (60 s at most), takes them over, then the chunks not started |
 | The same command after the first finished | Nothing to do: no chunk has a slot on `--from`, or every chunk has width `N`. Exit 0 |
 | Another operation on the object (`--to C` while `--to B` runs, `mirrors 3` while `mirrors 2` runs) | `-EBUSY`, naming the running operation. It is aborted first, or waited for |
 | A run that ends with chunks it could not change | A `mirrors` operation is aborted and finished, leaving `width` as it was; `migrate` and `drain` are finished. Either way the object takes a resize again |
-| `--abort` | State `aborting`; executors learn it at their next renewal. A chunk not yet committed is aborted (the conditional decision, then `OBJ_PLAN_ABORT`, then the added members' volumes are released); a committed one is finished, as it cannot be undone. The object is left with some chunks moved; moving them back is another `migrate` |
+| Ctrl-C | See [Stopping a run](#stopping-a-run) |
 | A drain of `L` reaching an object whose operation removes `L` (`migrate --from L`) | Counts it as covered and goes on: the operation empties `L` |
 | A drain of `L` reaching an object with another operation | Skips it, reports it, and comes back to it on its next pass |
-| Two drains of one location | The same command twice: they join |
+| Two drains of one location | The same command twice: the second is `-EBUSY` on the chunks of the first, as above |
 | Version, removal of the object | `-EBUSY` while one of its chunk plans is in flight (created, not closed); allowed between chunks. A scheduled snapshot retries |
 | Resize of the object | `-EBUSY` until the operation is `done` |
+
+### Stopping a run
+
+The command runs in the foreground, and the first `SIGINT` (Ctrl-C) or `SIGTERM`
+stops it cleanly; a second one leaves at once.
+
+- No chunk is started after the signal.
+- A chunk that has not reached its commit is given up: the conditional abort
+  decision, `OBJ_PLAN_ABORT`, then the added members' volumes are released.
+  The chunk is as it was.
+- A chunk whose commit was decided is finished (publish, settle, close,
+  release), as a decided commit cannot be undone. The command may take a few
+  seconds after the signal for that.
+- A `mirrors` operation is aborted and finished, so that `width` stays what it
+  was; a `migrate` is finished, with the chunks moved so far left moved. The
+  exit status is nonzero and the chunks left as they were are counted. Moving
+  back is another `migrate`.
+
+A run that cannot be stopped this way (`SIGKILL`, a lost host) leaves its plans
+until their leases lapse. Running the command again resumes them; the plan of
+a chunk is not held against the operator longer than that.
 
 ### When a run gets stuck
 
 | Situation | What happens | What the operator sees and does |
 |---|---|---|
-| Executor killed, host lost | Writers go on (the added members stay non-voters, excluded once the resync lease runs out). The object refuses version and removal while its plan is in flight, and resize until the operation is done | `rawstor object chunks` shows the plan and its lapsed owner. Run the command again, or `--abort` |
+| Executor killed, host lost | Writers go on (the added members stay non-voters, excluded once the resync lease runs out). The object refuses version and removal while its plan is in flight, and resize until the operation is done | `rawstor object chunks` shows the plan and its lapsed owner. Run the command again: it resumes the plans once their leases lapsed |
 | Executor hung (stopped process, blocked I/O) | Its renewals stop: the same as killed for everyone else. When it wakes up it is refused (`-ESTALE`) and exits | As above |
 | The fill never completes (the added member keeps failing; `-ENOBUFS` under random writes, [Executor](#executor)) | The executor counts attempts per chunk; after `--attempts` (3 by default) it aborts that chunk's plan, records the error in the operation and goes on with the next chunk | The command ends with the failed chunks listed and a nonzero exit; the object is not blocked by them |
 | No location satisfies the placement | `OBJ_PLAN_CREATE` fails for that chunk; recorded the same way | Add capacity or relax the operation (`--to`, the failure domain), run again |
@@ -1047,7 +1077,7 @@ Each stage is tested at the layer it adds, through existing interfaces:
   (`-ESTALE`, the copy kept); an allocation that meets a leftover, and an old
   owner's allocation that meets a newer plan's blank copy (left alone);
   two runs of one command sharing an object, a run stopped
-  (`SIGSTOP`) and continued after another took over, `--abort` with chunks on
+  (`SIGSTOP`) and continued after another took over, Ctrl-C with chunks on
   both sides of the commit, the attempt limit on a fill that keeps failing;
 - stage 3: end to end, `migrate` and `mirrors` under vhost-like writes;
 - stage 4: drain of a live and of a dead location in a multi-location topology,
@@ -1070,7 +1100,7 @@ Each stage is tested at the layer it adds, through existing interfaces:
    commands around stage-1 membership records. Include atomic publication,
    close/abort retirement and `-EBUSY` rules.
 3. **Executor and CLI.** `rawstor object migrate`, `rawstor object mirrors`,
-   join and resume, `--abort`, `--attempts`, per-chunk progress.
+   join and resume, cancellation, `--attempts`, per-chunk progress.
 4. **Drain.** `rawstor location drain` (with `--dead`) and its status in
    `rawstor location info`; removal from the topology.
 5. **Versions.** Copy before the commit; drain no longer blocks on them.

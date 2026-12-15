@@ -86,6 +86,11 @@ private:
     bool _ended = false;
     std::vector<Member> _members;
 
+    std::function<bool()> _cancelled;
+
+    // ECANCELED once a cancellation was asked for.
+    void _check_cancelled() const;
+
     rawstd::Task<void> _open();
     rawstd::Task<void> _close();
     rawstd::Task<void> _allocate();
@@ -103,11 +108,18 @@ private:
     // The state of the plan in the MDS.
     rawstd::Task<RawstorFrameObjPlanPayload> _step(RawstorCommandType cmd);
 
+    // Extends the lease; ECANCELED if the operation is no longer running.
+    rawstd::Task<void> _renew();
+
 public:
     // `mds` is the mds:// location the plan is made on.
+    // `cancelled`, if given, is asked before every step that precedes the
+    // commit and while the fill waits: once it says yes, run() stops with
+    // ECANCELED and nothing is left to undo but what abort() undoes.
     ChunkMove(
         rawio::Queue& queue, const rawstd::URI& mds,
-        const RawstorFrameObjPlanPayload& plan
+        const RawstorFrameObjPlanPayload& plan,
+        std::function<bool()> cancelled = nullptr
     );
     ChunkMove(const ChunkMove&) = delete;
     ChunkMove& operator=(const ChunkMove&) = delete;

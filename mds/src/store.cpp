@@ -1662,6 +1662,33 @@ Plan ObjectStore::plan_create(
     // Answered in an aborting operation too: the plan is there to be aborted,
     // and this is how an executor that did not make it learns of it.
     if (std::optional<Plan> current = load_chunk_plan(*_db, object, offset)) {
+        // One owner at a time: the plan of another run is not shared while its
+        // lease holds, and a run that finds the lease lapsed owns it from
+        // here on, under the next generation.
+        if (rawstd_uuid_cmp(&current->owner, &owner) != 0) {
+            uint64_t lease_until = 0;
+            load_plan(*_db, current->plan_id, &lease_until);
+            const uint64_t now = now_ms();
+            if (lease_until > now) {
+                RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
+            }
+            current->owner = owner;
+            ++current->generation;
+            auto update = _db->prepare(
+                "UPDATE plans SET owner = ?, generation = ?,"
+                " lease_until = ? WHERE plan_id = ?;"
+            );
+            update
+                ->bind_blob(
+                    1, current->owner.bytes, sizeof(current->owner.bytes)
+                )
+                .bind_int64(2, current->generation)
+                .bind_int64(3, now + _opts.plan_lease)
+                .bind_blob(
+                    4, current->plan_id.bytes, sizeof(current->plan_id.bytes)
+                )
+                .step();
+        }
         record_mutation(
             *_db, idempotency_key, MutationType::plan_create, object,
             ResultWriter()

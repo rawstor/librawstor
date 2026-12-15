@@ -181,7 +181,7 @@ struct ChunkMove::Transport {
 
 ChunkMove::ChunkMove(
     rawio::Queue& queue, const rawstd::URI& mds,
-    const RawstorFrameObjPlanPayload& plan
+    const RawstorFrameObjPlanPayload& plan, std::function<bool()> cancelled
 ) :
     _queue(queue),
     _mds_uri(mds),
@@ -190,7 +190,14 @@ ChunkMove::ChunkMove(
     _plan_id(uuid_of(plan.plan_id)),
     _owner(uuid_of(plan.owner)),
     _offset(plan.offset),
-    _proposer_id(random_id()) {
+    _proposer_id(random_id()),
+    _cancelled(std::move(cancelled)) {
+}
+
+void ChunkMove::_check_cancelled() const {
+    if (_cancelled && _cancelled()) {
+        RAWSTD_THROW_SYSTEM_ERROR(ECANCELED);
+    }
 }
 
 rawstd::Task<void> ChunkMove::_open() {
@@ -513,12 +520,9 @@ rawstd::Task<void> ChunkMove::_fill() {
             if (filled || chunk->superseded()) {
                 break;
             }
+            _check_cancelled();
             if (polls % fill_renew_polls == fill_renew_polls - 1) {
-                const uint8_t state =
-                    co_await _mds->plan_renew(_plan_id, _plan.generation);
-                if (state != RAWSTOR_OBJ_OPERATION_RUNNING) {
-                    RAWSTD_THROW_SYSTEM_ERROR(ECANCELED);
-                }
+                co_await _renew();
             }
             co_await _queue.timeout(fill_poll_usec);
         }
@@ -536,6 +540,13 @@ ChunkMove::_step(RawstorCommandType cmd) {
     co_return co_await _mds->plan_step(
         cmd, _plan_id, _plan.generation, RawstdUUID{}
     );
+}
+
+rawstd::Task<void> ChunkMove::_renew() {
+    const uint8_t state = co_await _mds->plan_renew(_plan_id, _plan.generation);
+    if (state != RAWSTOR_OBJ_OPERATION_RUNNING) {
+        RAWSTD_THROW_SYSTEM_ERROR(ECANCELED);
+    }
 }
 
 rawstd::Task<void> ChunkMove::_release() {
@@ -576,9 +587,15 @@ rawstd::Task<void> ChunkMove::run() {
             co_return;
         }
         if (_plan.state == RAWSTOR_OBJ_PLAN_CREATED) {
+            _check_cancelled();
             co_await _allocate();
+            _check_cancelled();
             co_await _add();
             co_await _fill();
+            _check_cancelled();
+            // The steps from here are short; a lease that is fresh at the
+            // commit keeps another run off the chunk through them.
+            co_await _renew();
             co_await _commit();
             _plan = co_await _step(RAWSTOR_CMD_OBJ_PLAN_PUBLISH);
         }
@@ -632,15 +649,23 @@ rawstd::Task<bool> ChunkMove::abort() {
                     committed = true;
                     return std::nullopt;
                 }
-                if (cur.phase == RAWSTOR_OBJECT_PHASE_SETTLED &&
-                    same(cur.revision, _plan.source_revision)) {
+                if (mine && same(cur.revision, _plan.abort_revision)) {
                     return std::nullopt;
                 }
-                if (!mine || !same(cur.revision, _plan.add_revision)) {
+                // The members as they were are given the abort revision too,
+                // also when nothing was decided yet: the MDS publishes it, and
+                // the register has to agree with what it publishes.
+                const bool untouched =
+                    cur.phase == RAWSTOR_OBJECT_PHASE_SETTLED &&
+                    same(cur.revision, _plan.source_revision);
+                if (!untouched &&
+                    (!mine || !same(cur.revision, _plan.add_revision))) {
                     RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
                 }
                 Value v = cur;
                 ++v.epoch;
+                memcpy(v.plan_id, _plan.plan_id, sizeof(v.plan_id));
+                v.plan_gen = _plan.generation;
                 memcpy(v.revision, _plan.abort_revision, sizeof(v.revision));
                 v.phase = RAWSTOR_OBJECT_PHASE_SETTLED;
                 v.target = RawstorObjectVoterSet{};

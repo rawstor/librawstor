@@ -1244,10 +1244,20 @@ int rawstor_target_resize(
  *                  MDS place it.
  * @param parallel  How many chunks are changed at a time; 0 means one.
  * @param attempts  How many times a chunk is tried; 0 means three.
+ * @param cancel    NULL, or a flag the caller sets (from a signal handler,
+ *                  say) to stop the run: no chunk is started after that, the
+ *                  plan of each chunk under way is given up if it has not
+ *                  reached its commit and finished if it has, and the call
+ *                  ends with -ECANCELED. The flag is read while the queue is
+ *                  waited on, so a handler need only set it.
+ * @param progress  NULL, or called after each batch of chunks with the number
+ *                  of chunks dealt with so far and the number the object has;
+ *                  @p data is passed unchanged.
  * @param cb        Callback invoked on completion.
  *                  - @p result is the number of chunks changed, or a negative
  *                    errno: -ECANCELED when some chunk could not be changed
- *                    (each is logged), and the object takes another run.
+ *                    or the run was cancelled (each is logged), and the
+ *                    object takes another run.
  *                  - @p data is the same pointer passed as @p data below.
  * @param data      User-defined context pointer passed unchanged to @p cb.
  *
@@ -1256,7 +1266,8 @@ int rawstor_target_resize(
  */
 int rawstor_target_migrate(
     RawIOQueue* queue, const char* target, const char* from, const char* to,
-    unsigned int parallel, unsigned int attempts,
+    unsigned int parallel, unsigned int attempts, const volatile int* cancel,
+    void (*progress)(uint64_t done, uint64_t total, void* data),
     int (*cb)(ssize_t result, void* data), void* data
 ) RAWSTOR_NOEXCEPT;
 
@@ -1277,6 +1288,8 @@ int rawstor_target_migrate(
  * @param width     The number of data copies, 1 to 255.
  * @param parallel  How many chunks are changed at a time; 0 means one.
  * @param attempts  How many times a chunk is tried; 0 means three.
+ * @param cancel    As for rawstor_target_migrate().
+ * @param progress  As for rawstor_target_migrate().
  * @param cb        Callback invoked on completion, as for
  *                  rawstor_target_migrate().
  * @param data      User-defined context pointer passed unchanged to @p cb.
@@ -1286,7 +1299,8 @@ int rawstor_target_migrate(
  */
 int rawstor_target_mirrors(
     RawIOQueue* queue, const char* target, unsigned int width,
-    unsigned int parallel, unsigned int attempts,
+    unsigned int parallel, unsigned int attempts, const volatile int* cancel,
+    void (*progress)(uint64_t done, uint64_t total, void* data),
     int (*cb)(ssize_t result, void* data), void* data
 ) RAWSTOR_NOEXCEPT;
 
