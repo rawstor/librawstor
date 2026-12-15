@@ -562,7 +562,7 @@ protected:
 
     MoveTest() :
         _local(local(_dir)),
-        _env(8996, 8997, {_local}),
+        _env(8996, 8997, {_local}, 1),
         _new(_dir.uri()) {
         _spec.size = chunk_size;
         _spec.chunk_size = chunk_size;
@@ -822,6 +822,9 @@ TEST_F(ExecutorTest, an_object_is_migrated_by_the_command_and_again_is_not) {
     EXPECT_TRUE(second.failed.empty());
 }
 
+// What the progress callback of the public call was told last.
+std::pair<uint64_t, uint64_t> last_progress;
+
 // The same through the public call, which the CLI makes.
 TEST_F(ExecutorTest, the_public_call_migrates_an_object) {
     RawstdUUIDString from, to;
@@ -833,18 +836,23 @@ TEST_F(ExecutorTest, the_public_call_migrates_an_object) {
             _queue.get(),
             [&](auto cb, void* data) {
                 return rawstor_target_migrate(
-                    _queue.get(), target.c_str(), from, to, 2, 2, cb, data
+                    _queue.get(), target.c_str(), from, to, 2, 2, nullptr,
+                    [](uint64_t done, uint64_t total, void*) {
+                        last_progress = {done, total};
+                    },
+                    cb, data
                 );
             }
         ),
         1
     );
+    EXPECT_EQ(last_progress, (std::pair<uint64_t, uint64_t>{1, 1}));
     EXPECT_EQ(read(*_queue, copy_target(_new)), "before");
     // What is not a UUID is refused before anything is asked of the MDS.
     EXPECT_EQ(
         rawstor_target_migrate(
-            _queue.get(), target.c_str(), "not-a-uuid", nullptr, 0, 0,
-            [](ssize_t, void*) { return 0; }, nullptr
+            _queue.get(), target.c_str(), "not-a-uuid", nullptr, 0, 0, nullptr,
+            nullptr, [](ssize_t, void*) { return 0; }, nullptr
         ),
         -EINVAL
     );
@@ -1021,6 +1029,63 @@ TEST(MirrorMoveTest, a_copy_gives_way_to_a_witness) {
     mirrors_change(3, 2, 3, 8890);
 }
 
+// A stop asked for once the plan exists, before its first step: the plan is
+// given up, the chunk is as it was, and the next plain run moves it.
+TEST(MirrorMoveTest, a_cancelled_run_gives_its_plan_up_and_the_next_one_moves) {
+    MirroredObject o(3, 8894);
+    const RawstdUUID leaving = o.layout().slots[0].ost_id;
+    rawstor::MigrateOptions options;
+    options.from = leaving;
+    options.attempts = 1;
+    unsigned int asked = 0;
+    options.cancelled = [&asked] { return ++asked > 1; };
+    uint64_t seen_done = 0;
+    options.progress = [&seen_done](uint64_t done, uint64_t) {
+        seen_done = done;
+    };
+    const rawstor::MigrateResult stopped =
+        run(*o.queue, rawstor::migrate_object(
+                          *o.queue, rawstd::URI(o.env.location()), o.id,
+                          o.spec.size, o.spec.chunk_size, options
+                      ));
+    EXPECT_TRUE(stopped.cancelled);
+    EXPECT_EQ(stopped.moved, 0u);
+    EXPECT_EQ(stopped.left, 1u);
+    EXPECT_TRUE(stopped.failed.empty());
+    EXPECT_EQ(seen_done, 1u);
+    EXPECT_EQ(o.layout().membership.phase, RAWSTOR_OBJECT_PHASE_SETTLED);
+    EXPECT_EQ(read(*o.queue, o.object), "mirror");
+
+    options.cancelled = nullptr;
+    options.progress = nullptr;
+    const rawstor::MigrateResult again =
+        run(*o.queue, rawstor::migrate_object(
+                          *o.queue, rawstd::URI(o.env.location()), o.id,
+                          o.spec.size, o.spec.chunk_size, options
+                      ));
+    EXPECT_EQ(again.moved, 1u);
+    EXPECT_TRUE(again.failed.empty());
+    o.check_whole(o.layout());
+}
+
+// A flag set before the call: no chunk is started.
+TEST(MirrorMoveTest, a_run_cancelled_before_it_starts_changes_nothing) {
+    MirroredObject o(3, 8898);
+    rawstor::MigrateOptions options;
+    options.from = o.layout().slots[0].ost_id;
+    options.attempts = 1;
+    options.cancelled = [] { return true; };
+    const rawstor::MigrateResult stopped =
+        run(*o.queue, rawstor::migrate_object(
+                          *o.queue, rawstd::URI(o.env.location()), o.id,
+                          o.spec.size, o.spec.chunk_size, options
+                      ));
+    EXPECT_TRUE(stopped.cancelled);
+    EXPECT_EQ(stopped.moved, 0u);
+    EXPECT_EQ(stopped.left, 1u);
+    o.check_whole(o.layout());
+}
+
 // The same through the public call, which the CLI makes.
 TEST(MirrorMoveTest, the_public_call_changes_the_number_of_copies) {
     MirroredObject o(2, 8892);
@@ -1029,7 +1094,8 @@ TEST(MirrorMoveTest, the_public_call_changes_the_number_of_copies) {
             o.queue.get(),
             [&](auto cb, void* data) {
                 return rawstor_target_mirrors(
-                    o.queue.get(), o.object.c_str(), 3, 0, 0, cb, data
+                    o.queue.get(), o.object.c_str(), 3, 0, 0, nullptr, nullptr,
+                    cb, data
                 );
             }
         ),
@@ -1040,7 +1106,7 @@ TEST(MirrorMoveTest, the_public_call_changes_the_number_of_copies) {
     o.check_whole(after);
     EXPECT_EQ(
         rawstor_target_mirrors(
-            o.queue.get(), o.object.c_str(), 0, 0, 0,
+            o.queue.get(), o.object.c_str(), 0, 0, 0, nullptr, nullptr,
             [](ssize_t, void*) { return 0; }, nullptr
         ),
         -EINVAL

@@ -1246,6 +1246,10 @@ static void command_migrate_usage(void) {
         "  --parallel N          Chunks changed at a time (default 1).\n"
         "  --attempts N          Tries per chunk before it is given up "
         "(default 3).\n"
+        "\n"
+        "Ctrl-C stops the run: no chunk is started, the chunks not yet "
+        "committed are\n"
+        "given up and the others finished. Ctrl-C again leaves at once.\n"
         "  -h, --help            Show this help message and exit\n"
     );
 };
@@ -1335,6 +1339,7 @@ static int command_migrate(int argc, char** argv) {
         return status;
     }
 
+    stop_on_second_signal = 1;
     return rawstor_cli_migrate(
         target_arg, from_arg, to_arg, (unsigned int)parallel,
         (unsigned int)attempts
@@ -1364,6 +1369,10 @@ static void command_mirrors_usage(void) {
         "  --parallel N          Chunks changed at a time (default 1).\n"
         "  --attempts N          Tries per chunk before it is given up "
         "(default 3).\n"
+        "\n"
+        "Ctrl-C stops the run: no chunk is started, the chunks not yet "
+        "committed are\n"
+        "given up and the others finished. Ctrl-C again leaves at once.\n"
         "  -h, --help            Show this help message and exit\n"
     );
 };
@@ -1448,6 +1457,7 @@ static int command_mirrors(int argc, char** argv) {
         return status;
     }
 
+    stop_on_second_signal = 1;
     return rawstor_cli_mirrors(
         target_arg, (unsigned int)width, (unsigned int)parallel,
         (unsigned int)attempts

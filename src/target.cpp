@@ -998,8 +998,15 @@ rawstd::DetachedTask launch_change_op_coro(
                 static_cast<unsigned long long>(offset)
             );
         }
-        result =
-            done.failed.empty() ? static_cast<ssize_t>(done.moved) : -ECANCELED;
+        if (done.cancelled) {
+            rawstd_error(
+                "Cancelled: %llu chunk(s) left as they were\n",
+                static_cast<unsigned long long>(done.left)
+            );
+        }
+        result = done.failed.empty() && !done.cancelled
+                     ? static_cast<ssize_t>(done.moved)
+                     : -ECANCELED;
     } catch (const std::system_error& e) {
         result = -e.code().value();
     } catch (const std::bad_alloc&) {
@@ -2388,7 +2395,8 @@ int rawstor_target_resize(
 
 int rawstor_target_migrate(
     RawIOQueue* queue, const char* target, const char* from, const char* to,
-    unsigned int parallel, unsigned int attempts,
+    unsigned int parallel, unsigned int attempts, const volatile int* cancel,
+    void (*progress)(uint64_t done, uint64_t total, void* data),
     int (*cb)(ssize_t result, void* data), void* data
 ) noexcept {
     try {
@@ -2405,6 +2413,14 @@ int rawstor_target_migrate(
         }
         if (attempts != 0) {
             options.attempts = attempts;
+        }
+        if (cancel != nullptr) {
+            options.cancelled = [cancel] { return *cancel != 0; };
+        }
+        if (progress != nullptr) {
+            options.progress = [progress, data](uint64_t done, uint64_t total) {
+                progress(done, total, data);
+            };
         }
         rawstor::Target t(rawstd::URI::uriv(target));
         launch_change_op_coro(
@@ -2428,7 +2444,8 @@ int rawstor_target_migrate(
 
 int rawstor_target_mirrors(
     RawIOQueue* queue, const char* target, unsigned int width,
-    unsigned int parallel, unsigned int attempts,
+    unsigned int parallel, unsigned int attempts, const volatile int* cancel,
+    void (*progress)(uint64_t done, uint64_t total, void* data),
     int (*cb)(ssize_t result, void* data), void* data
 ) noexcept {
     try {
@@ -2442,6 +2459,14 @@ int rawstor_target_mirrors(
         }
         if (attempts != 0) {
             options.attempts = attempts;
+        }
+        if (cancel != nullptr) {
+            options.cancelled = [cancel] { return *cancel != 0; };
+        }
+        if (progress != nullptr) {
+            options.progress = [progress, data](uint64_t done, uint64_t total) {
+                progress(done, total, data);
+            };
         }
         rawstor::Target t(rawstd::URI::uriv(target));
         launch_change_op_coro(
