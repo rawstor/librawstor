@@ -5359,6 +5359,32 @@ Chunk::_degrade_detached(std::vector<size_t> idxs, std::weak_ptr<void> alive) {
     }
 }
 
+rawstd::Task<size_t> Chunk::_read_fenced(
+    uint64_t offset, std::function<rawstd::Task<size_t>(Slot&)> issue,
+    std::function<void(std::vector<char>&, size_t)> copy_to
+) {
+    for (;;) {
+        uint64_t epoch = _epoch();
+        try {
+            co_return co_await _read(offset, issue, copy_to);
+        } catch (const std::system_error& e) {
+            if (e.code().value() != ESTALE) {
+                throw;
+            }
+        }
+        // This process may have raised the epoch of the copies while its
+        // configuration is still being persisted. Finish that transition
+        // before repeating the read with the new epoch. If nothing changed,
+        // the epoch is another writer's: the caller sees ESTALE.
+        co_await _lock();
+        uint64_t current = _epoch();
+        _unlock();
+        if (current == epoch) {
+            RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+        }
+    }
+}
+
 rawstd::Task<size_t> Chunk::pread(void* buf, size_t size, uint64_t offset) {
     _check_range(offset, size);
     rawstd::TraceEvent trace_event = RAWSTD_TRACE_EVENT(
@@ -5366,10 +5392,10 @@ rawstd::Task<size_t> Chunk::pread(void* buf, size_t size, uint64_t offset) {
     );
 
     try {
-        size_t result = co_await _read(
+        size_t result = co_await _read_fenced(
             offset,
-            [buf, size, offset, epoch = _epoch()](Slot& slot) {
-                return slot.pread(buf, size, offset, epoch);
+            [this, buf, size, offset](Slot& slot) {
+                return slot.pread(buf, size, offset, _epoch());
             },
             [buf](std::vector<char>& dst, size_t n) {
                 memcpy(dst.data(), buf, n);
@@ -5395,10 +5421,10 @@ Chunk::preadv(iovec* iov, unsigned int niov, size_t size, uint64_t offset) {
     );
 
     try {
-        size_t result = co_await _read(
+        size_t result = co_await _read_fenced(
             offset,
-            [iov, niov, size, offset, epoch = _epoch()](Slot& slot) {
-                return slot.preadv(iov, niov, size, offset, epoch);
+            [this, iov, niov, size, offset](Slot& slot) {
+                return slot.preadv(iov, niov, size, offset, _epoch());
             },
             [iov, niov](std::vector<char>& dst, size_t n) {
                 rawstd_iovec_to_buf(iov, niov, 0, dst.data(), n);
