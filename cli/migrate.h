@@ -10,6 +10,11 @@ int rawstor_cli_migrate(
     unsigned int attempts
 );
 
+int rawstor_cli_mirrors(
+    const char* target, unsigned int width, unsigned int parallel,
+    unsigned int attempts
+);
+
 #ifdef __cplusplus
 }
 #endif
