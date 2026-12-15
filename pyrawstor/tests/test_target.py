@@ -113,6 +113,33 @@ class TestTarget(unittest.TestCase):
         with self.assertRaises(OverflowError):
             target.resize(1 << 64)
 
+    def test_migrate_arguments(self):
+        target = rawstor.Target(
+            "file:///nonexistent/00000000-0000-0000-0000-00000000000d")
+        with self.assertRaises(ValueError):
+            target.migrate("00000000-0000-0000-0000-000000000001",
+                           parallel=-1)
+        with self.assertRaises(TypeError):
+            target.migrate("00000000-0000-0000-0000-000000000001",
+                           progress=1)
+        # Not a UUID, and not an mds:// object: refused before any request.
+        with self.assertRaises(OSError) as cm:
+            target.migrate("not-a-uuid")
+        self.assertEqual(cm.exception.errno, errno.EINVAL)
+        with self.assertRaises(OSError) as cm:
+            target.migrate("00000000-0000-0000-0000-000000000001")
+        self.assertEqual(cm.exception.errno, errno.EINVAL)
+
+    def test_mirrors_arguments(self):
+        target = rawstor.Target(
+            "file:///nonexistent/00000000-0000-0000-0000-00000000000e")
+        for width in (0, 256, -1):
+            with self.assertRaises(ValueError):
+                target.mirrors(width)
+        with self.assertRaises(OSError) as cm:
+            target.mirrors(2)
+        self.assertEqual(cm.exception.errno, errno.EINVAL)
+
     def test_meta(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             target = rawstor.Target(

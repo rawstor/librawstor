@@ -1272,6 +1272,163 @@ PyObject* py_rawstor_object_resize(PyObject* Py_UNUSED(self), PyObject* args) {
     Py_RETURN_NONE;
 }
 
+// The state of one migrate or mirrors call: a run of many chunks that a
+// signal or an exception of `progress` stops cleanly, through the library's
+// cancellation flag.
+typedef struct {
+    RawstorSyncOp op;       // must stay first: the sync helpers take it by pointer
+    PyObject* progress;     // callable(done, total) or NULL
+    PyObject* exception;    // what stopped the run; set at most once
+    volatile int cancel;    // read by the library
+} MoveOp;
+
+// Keeps the exception being raised, and asks the run to stop.
+static void move_op_fail(MoveOp* move) {
+    if (move->exception == NULL) {
+#if PY_VERSION_HEX >= 0x030C0000
+        move->exception = PyErr_GetRaisedException();
+#else
+        PyObject *type, *value, *traceback;
+        PyErr_Fetch(&type, &value, &traceback);
+        PyErr_NormalizeException(&type, &value, &traceback);
+        if (traceback != NULL) {
+            PyException_SetTraceback(value, traceback);
+        }
+        Py_XDECREF(type);
+        Py_XDECREF(traceback);
+        move->exception = value;
+#endif
+    } else {
+        PyErr_Clear();
+    }
+    move->cancel = 1;
+}
+
+static void move_op_progress(uint64_t done, uint64_t total, void* data) {
+    MoveOp* move = (MoveOp*)data;
+    if (move->progress == NULL || move->exception != NULL) {
+        return;
+    }
+    PyObject* ret = PyObject_CallFunction(
+        move->progress, "KK", (unsigned long long)done,
+        (unsigned long long)total
+    );
+    if (ret != NULL) {
+        Py_DECREF(ret);
+    } else {
+        move_op_fail(move);
+    }
+}
+
+// Waits for the run. A signal Python has caught (Ctrl-C) is handled between
+// two wakeups of the queue: its exception stops the run, which gives up the
+// chunks not yet committed, finishes the others and then ends.
+static PyObject* move_op_wait(MoveOp* move, int sres) {
+    ssize_t res = sres;
+    if (sres >= 0) {
+        while (!move->op.done) {
+            int wres = rawio_wait(move->op.queue);
+            if (wres < 0 && wres != -EINTR) {
+                res = wres;
+                break;
+            }
+            if (PyErr_CheckSignals() < 0) {
+                move_op_fail(move);
+            }
+        }
+        if (res >= 0) {
+            res = move->op.result;
+        }
+    }
+    rawstor_sync_op_destroy(&move->op);
+    if (move->exception != NULL) {
+#if PY_VERSION_HEX >= 0x030C0000
+        PyErr_SetRaisedException(move->exception);
+#else
+        PyErr_SetObject((PyObject*)Py_TYPE(move->exception), move->exception);
+        Py_DECREF(move->exception);
+#endif
+        return NULL;
+    }
+    if (res < 0) {
+        set_os_error((int)-res);
+        return NULL;
+    }
+    return PyLong_FromSsize_t(res);
+}
+
+// Validates the optional `progress` argument: NULL for none or None.
+static int move_progress_arg(PyObject* progress, PyObject** out) {
+    *out = NULL;
+    if (progress == NULL || progress == Py_None) {
+        return 0;
+    }
+    if (!PyCallable_Check(progress)) {
+        PyErr_SetString(PyExc_TypeError, "progress must be callable");
+        return -1;
+    }
+    *out = progress;
+    return 0;
+}
+
+PyObject* py_rawstor_object_migrate(PyObject* Py_UNUSED(self), PyObject* args) {
+    const char* target;
+    const char* from;
+    const char* to;
+    unsigned int parallel;
+    unsigned int attempts;
+    PyObject* progress = NULL;
+    if (!PyArg_ParseTuple(
+            args, "szzIIO", &target, &from, &to, &parallel, &attempts,
+            &progress
+        )) {
+        return NULL;
+    }
+
+    MoveOp move = {.progress = NULL, .exception = NULL, .cancel = 0};
+    if (move_progress_arg(progress, &move.progress) < 0) {
+        return NULL;
+    }
+    int ires = rawstor_sync_op_init(&move.op);
+    if (ires < 0) {
+        set_os_error(-ires);
+        return NULL;
+    }
+    int sres = rawstor_target_migrate(
+        move.op.queue, target, from, to, parallel, attempts, &move.cancel,
+        move_op_progress, rawstor_sync_op_cb, &move
+    );
+    return move_op_wait(&move, sres);
+}
+
+PyObject* py_rawstor_object_mirrors(PyObject* Py_UNUSED(self), PyObject* args) {
+    const char* target;
+    unsigned int width;
+    unsigned int parallel;
+    unsigned int attempts;
+    PyObject* progress = NULL;
+    if (!PyArg_ParseTuple(
+            args, "sIIIO", &target, &width, &parallel, &attempts, &progress
+        )) {
+        return NULL;
+    }
+
+    MoveOp move = {.progress = NULL, .exception = NULL, .cancel = 0};
+    if (move_progress_arg(progress, &move.progress) < 0) {
+        return NULL;
+    }
+    int ires = rawstor_sync_op_init(&move.op);
+    if (ires < 0) {
+        set_os_error(-ires);
+        return NULL;
+    }
+    int sres = rawstor_target_mirrors(
+        move.op.queue, target, width, parallel, attempts, &move.cancel,
+        move_op_progress, rawstor_sync_op_cb, &move
+    );
+    return move_op_wait(&move, sres);
+}
+
 PyObject*
 py_rawstor_object_transfer(PyObject* Py_UNUSED(self), PyObject* args) {
     const char* target;
