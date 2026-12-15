@@ -139,6 +139,40 @@ TEST_F(BasicsTest, write) {
     EXPECT_EQ(strcmp(server_buf, client_buf), 0);
 }
 
+TEST_F(BasicsTest, submit_pending) {
+    // No-op when the submission queue is empty.
+    EXPECT_NO_THROW(_queue->submit_pending());
+
+    char client_buf[] = "data";
+    size_t result = 0;
+    rawstd::Task<void> t = rawio::tests::await_into(
+        _queue->write(_fd, client_buf, sizeof(client_buf)), &result
+    );
+
+    // Flushes the SQ without dispatching completions.
+    EXPECT_NO_THROW(_queue->submit_pending());
+    EXPECT_EQ(result, (size_t)0);
+
+    if (rawio::Queue::engine_name() == "uring") {
+        // The kernel has already received the write SQE before wait().
+        char server_buf[sizeof(client_buf)] = {};
+        _server.read(server_buf, sizeof(server_buf));
+        _server.wait();
+        EXPECT_EQ(strcmp(server_buf, client_buf), 0);
+        EXPECT_EQ(result, (size_t)0);
+    }
+
+    _queue->wait_timeout(0);
+    EXPECT_EQ(result, sizeof(client_buf));
+
+    if (rawio::Queue::engine_name() != "uring") {
+        char server_buf[sizeof(client_buf)] = {};
+        _server.read(server_buf, sizeof(server_buf));
+        _server.wait();
+        EXPECT_EQ(strcmp(server_buf, client_buf), 0);
+    }
+}
+
 TEST_F(BasicsTest, send) {
     char client_buf[] = "data";
     size_t result = 0;
