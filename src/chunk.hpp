@@ -599,6 +599,11 @@ public:
     // opened on: it takes no write, and the chunk is to be opened anew.
     bool superseded() const noexcept;
 
+    // Whether the member at `location` is reachable and in sync: what a
+    // change of members waits for once a resync has been started onto the
+    // member it added. False for a location this chunk has no member at.
+    bool member_in_sync(const rawstd::URI& location) const noexcept;
+
     rawstd::Task<size_t> pread(void* buf, size_t size, uint64_t offset);
 
     rawstd::Task<size_t>

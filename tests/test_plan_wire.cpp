@@ -2,6 +2,7 @@
 // rawstor-mds (include/rawstor/protocol.h), against a real server.
 
 #include "chunk.hpp"
+#include "chunk_move.hpp"
 #include "mds_backend.hpp"
 #include "object.hpp"
 #include "object_env.hpp"
@@ -585,6 +586,11 @@ protected:
 
     // An object on the OST, holding "before", and a plan to move it.
     void SetUp() override {
+        prepare();
+        allocate_new();
+    }
+
+    void prepare() {
         std::vector<rawstd::URI> copies;
         while (copies.empty() || copies.front().scheme() != "ost") {
             if (!copies.empty()) {
@@ -636,7 +642,10 @@ protected:
         const Response plan = mds.request(RAWSTOR_CMD_OBJ_PLAN_CREATE, request);
         ASSERT_GE(plan.res, 0);
         _plan = plan.as<RawstorFrameObjPlanPayload>();
+    }
 
+    // The new copy made by hand, as an executor would.
+    void allocate_new() {
         RawstdUUID owner;
         memcpy(owner.bytes, _before.account_id, sizeof(owner.bytes));
         auto added = run(*_queue, rawstor::Slot::create(*_queue, _new));
@@ -749,6 +758,45 @@ protected:
         }
     }
 };
+
+// The same move, carried out by the executor instead of by hand.
+class ExecutorTest : public MoveTest {
+protected:
+    void SetUp() override { prepare(); }
+
+    void move() {
+        rawstor::ChunkMove executor(
+            *_queue, rawstd::URI(_env.location()), _plan
+        );
+        run(*_queue, executor.run());
+    }
+};
+
+TEST_F(ExecutorTest, a_one_copy_chunk_is_moved_to_the_new_location) {
+    move();
+    const RawstorObjectMeta held = meta(_new);
+    EXPECT_EQ(held.config.phase, RAWSTOR_OBJECT_PHASE_SETTLED);
+    EXPECT_EQ(
+        memcmp(
+            held.config.revision, _plan.settled_revision,
+            sizeof(held.config.revision)
+        ),
+        0
+    );
+    EXPECT_EQ(held.config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    EXPECT_EQ(read(*_queue, copy_target(_new)), "before");
+    EXPECT_EQ(read(*_queue, object()), "before");
+    write(*_queue, object(), "after!");
+    EXPECT_EQ(read(*_queue, object()), "after!");
+    EXPECT_EQ(read(*_queue, copy_target(_new)), "after!");
+}
+
+// A second run of the same plan finds it done.
+TEST_F(ExecutorTest, a_finished_plan_is_done_again_without_harm) {
+    move();
+    EXPECT_NO_THROW(move());
+    EXPECT_EQ(read(*_queue, object()), "before");
+}
 
 // The calls an executor makes of the MDS, through the slot of its location.
 TEST_F(MoveTest, the_slot_drives_a_plan_to_its_end) {
