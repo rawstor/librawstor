@@ -742,6 +742,11 @@ Match each copy's local member bits by voter set UUID across phases.
 Data slots precede witnesses, in scan order within each kind. An absent
 member has a placeholder with no address. Missing votes in different sets
 get separate placeholders because the scan cannot infer their overlap.
+If the resulting list exceeds 255 slots, leave the chunk unpublished.
+Placeholders count towards quorum but never enter the physical release
+queue or the list of copies to delete. Upgrade clients before scanning
+with missing members ([compatibility](mds.md#reconstruct--dr)).
+
 The scan needs no majority. Clients still need the register quorums for
 I/O. Rerun the scan with returning OSTs present to recover their addresses.
 
@@ -749,9 +754,11 @@ The operation, owner, lease and complete plan exist only in the lost
 database. The MDS neither recreates them nor chooses an outcome. Renewal
 of a lost plan fails with `-ENOENT`. The migration initiator must handle
 the interruption, including cancellation where the register permits it.
-The executor path for that recovery remains to be implemented. With a
-surviving database, lease expiry permits another executor to claim the
-plan. Expiry alone cannot undo a decided commit.
+While an observed `add` or `joint` remains published, the MDS rejects
+new operations with `-EBUSY` before reserving any chunks. An unchanged
+resize remains a no-op. The executor path for recovery remains to be
+implemented. With a surviving database, lease expiry permits another
+executor to claim the plan. Expiry alone cannot undo a decided commit.
 
 ## Executor
 

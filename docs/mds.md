@@ -1235,6 +1235,11 @@ This same scan doubles as a scrub / consistency check. A surviving OST witness v
 from its own record. A lost SQLite witness abstains and retains its place
 in the denominator.
 
+**Client compatibility.** Upgrade every client to 0.3.9 or later before
+running `--reconstruct` with missing members. A 0.3.8 client rejects an
+empty slot address with `EIO` before checking quorum. Keep compatible
+clients in place until the layout has no addressless slots.
+
 **Chunks with reconfiguration.** Stop writers and migration executors
 before the scan. The MDS uses only `LIST` and `META` on OSTs. It restores
 the revision, phase and plan ID from the highest accepted ballot it sees
@@ -1242,9 +1247,13 @@ for each managed chunk. It matches local votes by voter set UUID, keeping
 missing votes as placeholders. A scan can rebuild the layout without a
 quorum. Opening it for I/O still requires the appropriate quorums.
 
-The MDS commits the layout in one database transaction. An interrupted
-migration stays in its observed phase. The scan does not renew or recreate
-lost leases, change epochs, or release copies. The migration initiator is
+The MDS commits the layout in one database transaction. During the scan,
+OST registrations update availability, but removal of unused topology
+entries waits until publication. A rescan preserves any unexpired
+idempotency records in the database. A fresh database has none.
+
+An interrupted migration stays in its observed phase. The scan does not
+renew or recreate lost leases, change epochs, or release copies. The initiator is
 responsible for handling the lost plan. See [Reconstructing after loss of
 the MDS database](migration.md#reconstructing-after-loss-of-the-mds-database).
 
@@ -1274,18 +1283,20 @@ the MDS database](migration.md#reconstructing-after-loss-of-the-mds-database).
   constraints (per-OST domain, spread), `width` comes from the records.
   Existing chunks keep their placement — the layout is explicit — so only a
   post-disaster resize places new chunks under the reset policy.
-- **Degraded chunks reconstruct degraded:** a chunk with some copies lost
-  keeps its surviving slots and `RESOLVE_OBJECT` serves them (the mirror layer
-  owns the redundancy question). A chunk with **no** surviving copy fails
-  the whole reconstruct loudly — the MDS must not pretend the object is
-  whole, and it cannot invent data.
-- The MDS restores each live object's owner UUID from the surviving chunk
-  metadata and rejects conflicting owners.
-- Every chunk is exactly `chunk_size` (an object's size is always a
-  multiple of it, checked at create and resize), so the reconstructed
-  `logical_size` is simply the chunk count times `chunk_size` — a copy's
-  own stored size, which a block backend may round up (LVM extent, ZFS
-  volblocksize), plays no part.
+- A degraded managed chunk keeps its full voter counts. A surviving DATA
+  copy plus a witness can form a majority of three. Without the required
+  quorum, resolving the layout alone does not make the chunk usable.
+- A missing intermediate chunk leaves a hole. Invalid voter summaries and
+  memberships that exceed 255 slots after accounting for missing votes
+  also leave holes. The MDS logs the affected offsets or missing count.
+  Opening that object fails with `EIO`. Other objects remain available.
+- Current members identify the owner. Retired copies can still name a
+  previous owner. The MDS logs and skips an object if current members
+  disagree on ownership. A scan cannot finish a partial transfer.
+- The highest observed offset plus `chunk_size` gives the reconstructed
+  logical size. A scan alone cannot detect missing trailing chunks or an
+  object with no surviving records. An allocation's physical size may be
+  rounded up by LVM or ZFS and does not determine the object size.
 - Version records are skipped (stage 2); the full MDS serving the
   same `LIST` + per-object `META` scan from its own index (the scrub
   comparison) is not implemented yet.

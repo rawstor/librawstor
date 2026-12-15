@@ -1158,6 +1158,9 @@ Operation ObjectStore::operation_start(
         }
         ret = *current;
     } else {
+        if (plan_in_flight(*_db, ask.object)) {
+            RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
+        }
         for (const RawstdUUID* ost : {&ask.from, &ask.to}) {
             if (!rawstd_uuid_is_nil(ost) && !in_topology(*_db, *ost)) {
                 RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
@@ -1969,7 +1972,8 @@ Plan ObjectStore::plan_create(
             " VALUES (?, ?, ?);"
         );
         for (const Entry& member : members) {
-            if (member.source == member.target) {
+            if (member.source == member.target ||
+                rawstd_uuid_is_nil(&member.ost)) {
                 continue;
             }
             insert->reset();
@@ -2581,7 +2585,10 @@ void ObjectStore::register_ost(const OstRegistration& registration) {
     } else if (!was_alive && entry) {
         rawstd_info("OST %s is available\n", name);
     }
-    _sweep(now, registration.leaving);
+    // Until publication there are no slot rows to pin scanned OSTs.
+    if (!_reconstructing) {
+        _sweep(now, registration.leaving);
+    }
 }
 
 /*
@@ -3043,47 +3050,38 @@ struct ScannedChunk {
     std::vector<const ScanRecord*> copies;
     const RawstorObjectMeta* latest = nullptr;
 
-    void add(const ScanRecord& record) {
-        copies.push_back(&record);
-        const auto& m = record.meta;
-        if (m.member_role != RAWSTOR_MEMBER_DATA &&
-            m.member_role != RAWSTOR_MEMBER_WITNESS) {
-            RAWSTD_THROW_SYSTEM_ERROR(ENOTRECOVERABLE);
-        }
-        if (!rawstor_object_membership_valid(&m.config)) {
-            RAWSTD_THROW_SYSTEM_ERROR(ENOTRECOVERABLE);
-        }
-        if (rawstor_object_uuid_nil(m.config.revision)) {
-            return;
-        }
+    std::vector<Entry> members;
+    bool valid = false;
+
+    // Validate before writing any rows so that a bad summary leaves only
+    // this offset unpublished. Storage errors still abort the transaction.
+    void prepare() {
         auto ballot = [](const auto& meta) {
             return std::pair(meta.accepted.counter, meta.accepted.proposer);
         };
-        if (!latest || ballot(m) > ballot(*latest)) {
-            latest = &m;
+        for (const auto* copy : copies) {
+            const auto& m = copy->meta;
+            if ((m.member_role != RAWSTOR_MEMBER_DATA &&
+                 m.member_role != RAWSTOR_MEMBER_WITNESS) ||
+                !rawstor_object_membership_valid(&m.config)) {
+                RAWSTD_THROW_SYSTEM_ERROR(ENOTRECOVERABLE);
+            }
+            if (!rawstor_object_uuid_nil(m.config.revision) &&
+                (!latest || ballot(m) > ballot(*latest))) {
+                latest = &m;
+            }
         }
-    }
-
-    void restore(Database& db, const RawstdUUID& id, uint64_t offset) const {
         if (!latest) {
             if (copies.size() > RAWSTOR_OBJECT_MAX_WIDTH) {
                 RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
             }
-            std::vector<PlacementSlot> slots;
-            for (auto* copy : copies) {
-                slots.push_back(
-                    {static_cast<uint8_t>(slots.size()), copy->ost_id}
-                );
-            }
-            publish_settled(db, id, offset, slots, slots.size(), {});
             return;
         }
 
         // Rebuild the observed record, even when only one copy accepted
         // it. Only a register proposer can establish a decision.
         const auto& c = latest->config;
-        const bool joint = c.phase == RAWSTOR_OBJECT_PHASE_JOINT;
-        std::vector<Entry> members;
+
         for (auto* copy : copies) {
             const auto& m = copy->meta;
             if (m.accepted.counter == latest->accepted.counter &&
@@ -3128,6 +3126,22 @@ struct ScannedChunk {
         if (members.size() > RAWSTOR_OBJECT_MAX_WIDTH) {
             RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
         }
+    }
+
+    void restore(Database& db, const RawstdUUID& id, uint64_t offset) const {
+        if (!latest) {
+            std::vector<PlacementSlot> slots;
+            for (auto* copy : copies) {
+                slots.push_back(
+                    {static_cast<uint8_t>(slots.size()), copy->ost_id}
+                );
+            }
+            publish_settled(db, id, offset, slots, slots.size(), {});
+            return;
+        }
+
+        const auto& c = latest->config;
+        const bool joint = c.phase == RAWSTOR_OBJECT_PHASE_JOINT;
         std::vector<const Entry*> ordered;
         for (auto role : {RAWSTOR_MEMBER_DATA, RAWSTOR_MEMBER_WITNESS}) {
             for (const auto& member : members) {
@@ -3153,7 +3167,6 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
     struct Object {
         uint64_t chunk_size;
         unsigned width = 0;
-        RawstdUUID account;
         std::map<uint64_t, ScannedChunk> chunks;
     };
 
@@ -3181,7 +3194,6 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
         Object& o = it->second;
         if (fresh) {
             o.chunk_size = r.meta.spec.chunk_size;
-            memcpy(o.account.bytes, r.meta.account_id, sizeof(o.account.bytes));
             if (o.chunk_size == 0 || (o.chunk_size & (o.chunk_size - 1)) != 0 ||
                 r.meta.spec.width == 0) {
                 rawstd_error(
@@ -3189,11 +3201,7 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
                 );
                 RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
             }
-        } else if (o.chunk_size != r.meta.spec.chunk_size ||
-                   memcmp(
-                       o.account.bytes, r.meta.account_id,
-                       sizeof(o.account.bytes)
-                   ) != 0) {
+        } else if (o.chunk_size != r.meta.spec.chunk_size) {
             rawstd_error(
                 "reconstruct: %s: identity conflicts with its object\n", obj_str
             );
@@ -3233,7 +3241,7 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
             continue;
         }
 
-        c.add(r);
+        c.copies.push_back(&r);
     }
 
     Transaction tx(*_db);
@@ -3244,10 +3252,10 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
         // A plan does not cascade with its object, and what one of the
         // replaced database left to release may be a member of this one.
         "DELETE FROM plans;"
-        "DELETE FROM applied_mutations;"
     );
 
-    for (const auto& [key, o] : objects) {
+    size_t rebuilt = 0;
+    for (auto& [key, o] : objects) {
         RawstdUUID id;
         memcpy(id.bytes, key.data(), sizeof(id.bytes));
         RawstdUUIDString id_str;
@@ -3263,8 +3271,67 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
                 static_cast<unsigned long long>(nchunks - o.chunks.size()),
                 static_cast<unsigned long long>(nchunks)
             );
-            RAWSTD_THROW_SYSTEM_ERROR(EIO);
         }
+
+        // Transfer updates the current members. Retired copies can still
+        // carry the old account and must not determine the live owner.
+        const uint8_t* account = nullptr;
+        bool conflict = false;
+        // An invalid chunk has no published members. If all chunks are
+        // invalid, unanimous metadata can still identify the owner of the
+        // unavailable object.
+        const uint8_t* fallback = nullptr;
+        bool ambiguous = false;
+        for (auto& [offset, chunk] : o.chunks) {
+            try {
+                chunk.prepare();
+                chunk.valid = true;
+            } catch (const std::system_error& error) {
+                if (error.code().value() != ENOTRECOVERABLE &&
+                    error.code().value() != EOVERFLOW) {
+                    throw;
+                }
+                rawstd_error(
+                    "reconstruct: %s/%llx: invalid membership: %s\n", id_str,
+                    (unsigned long long)offset, error.what()
+                );
+                for (const auto* copy : chunk.copies) {
+                    const auto* owner = copy->meta.account_id;
+                    if (fallback && memcmp(fallback, owner, 16) != 0) {
+                        ambiguous = true;
+                    }
+                    fallback = owner;
+                }
+                continue;
+            }
+            for (const auto* copy : chunk.copies) {
+                const auto& meta = copy->meta;
+                if (chunk.latest &&
+                    !belongs(meta.config, chunk.latest->config.source) &&
+                    !belongs(meta.config, chunk.latest->config.target)) {
+                    continue;
+                }
+                if (account && memcmp(account, meta.account_id, 16) != 0) {
+                    conflict = true;
+                }
+                account = meta.account_id;
+            }
+        }
+        if (!account && !ambiguous) {
+            account = fallback;
+        }
+        if (!account || conflict) {
+            rawstd_error(
+                "reconstruct: %s: no unambiguous owner, skipping object\n",
+                id_str
+            );
+            continue;
+        }
+        ++rebuilt;
+        const auto& first = o.chunks.begin()->second;
+        const unsigned width = first.valid && first.latest
+                                   ? first.latest->config.source.data
+                                   : first.copies.front()->meta.spec.width;
 
         /*
          * The policy knobs are not persisted on chunks: existing chunks
@@ -3280,14 +3347,10 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
                 " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);"
             );
             insert->bind_blob(1, id.bytes, sizeof(id.bytes))
-                .bind_blob(2, o.account.bytes, sizeof(o.account.bytes))
+                .bind_blob(2, account, 16)
                 .bind_int64(3, logical_size)
                 .bind_int64(4, o.chunk_size)
-                .bind_int64(
-                    5, o.chunks.begin()->second.latest
-                           ? o.chunks.begin()->second.latest->config.source.data
-                           : o.width
-                )
+                .bind_int64(5, width)
                 .bind_int64(
                     6, static_cast<uint64_t>(rawstor::mdsserver::Level::OST)
                 )
@@ -3298,7 +3361,9 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
         }
 
         for (const auto& [offset, chunk] : o.chunks) {
-            chunk.restore(*_db, id, offset);
+            if (chunk.valid) {
+                chunk.restore(*_db, id, offset);
+            }
         }
     }
 
@@ -3306,7 +3371,7 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
     _digests.clear();
 
     rawstd_info(
-        "reconstruct: %zu objects rebuilt from %zu records\n", objects.size(),
+        "reconstruct: %zu objects rebuilt from %zu records\n", rebuilt,
         records.size()
     );
 }

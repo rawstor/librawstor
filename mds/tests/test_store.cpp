@@ -1541,15 +1541,90 @@ TEST_F(ObjectStoreTest, reconstruct_keeps_absent_votes_and_counts_the_witness) {
     EXPECT_EQ(rawstd_uuid_cmp(&layout.chunks[0][2].ost_id, &witness.ost_id), 0);
 }
 
-TEST_F(ObjectStoreTest, reconstruct_rejects_conflicting_summaries) {
+TEST_F(
+    ObjectStoreTest, bad_memberships_leave_only_their_own_objects_unavailable
+) {
+    auto& store = make_store();
+    RecoveryScan conflict, witness_only, overflow, healthy;
+    conflict.add(true, false);
+    conflict.add(false, true);
+    conflict.copies[1].meta.config.source.data = 3;
+    witness_only.add(true, false, RAWSTOR_OBJECT_PHASE_SETTLED);
+    auto& m = witness_only.copies[0].meta;
+    m.member_role = RAWSTOR_MEMBER_WITNESS;
+    m.config.source.data = 0;
+    m.config.source.witnesses = 1;
+    ASSERT_TRUE(rawstor_object_membership_valid(&m.config));
+    // Both sets have a majority, but the missing votes may overlap.
+    for (unsigned i = 0; i < 86; ++i) {
+        overflow.add(true, true);
+        auto& c = overflow.copies.back().meta.config;
+        c.source.data = c.target.data = 171;
+    }
+    healthy.add(true, false, RAWSTOR_OBJECT_PHASE_SETTLED);
+    std::vector<ScanRecord> records;
+    for (const auto* scan : {&conflict, &witness_only, &overflow, &healthy}) {
+        records.insert(records.end(), scan->copies.begin(), scan->copies.end());
+    }
+    store.reconstruct(records);
+    for (const auto* scan : {&conflict, &witness_only, &overflow}) {
+        EXPECT_EQ(errno_of([&] { store.open(scan->id, {}); }), EIO);
+    }
+    EXPECT_EQ(store.open(healthy.id, {}).chunks.size(), 1u);
+}
+
+TEST_F(ObjectStoreTest, reconstruct_ignores_retired_owners_only) {
     auto& store = make_store();
     RecoveryScan scan;
-    scan.add(true, false);
-    scan.add(false, true);
-    scan.copies[1].meta.config.source.data = 3;
-    EXPECT_EQ(
-        errno_of([&] { store.reconstruct(scan.copies); }), ENOTRECOVERABLE
-    );
+    scan.add(false, false, RAWSTOR_OBJECT_PHASE_SETTLED);
+    scan.add(true, false, RAWSTOR_OBJECT_PHASE_SETTLED);
+    auto account = make_id();
+    memcpy(scan.copies[1].meta.account_id, account.bytes, 16);
+    store.reconstruct(scan.copies);
+    RawstdUUID token{};
+    ASSERT_EQ(store.list_chunks(account, token, 0).size(), 1u);
+    scan.copies[0].meta.config.source.member = 1;
+    for (auto& copy : scan.copies) {
+        copy.meta.config.source.data = 2;
+    }
+    store.reconstruct(scan.copies);
+    EXPECT_EQ(errno_of([&] { store.open(scan.id, {}); }), ENOENT);
+}
+
+TEST_F(ObjectStoreTest, reconstruct_keeps_mutation_replies) {
+    auto& store = make_store();
+    const auto id = make_id(), first = make_id(), last = make_id(),
+               key = make_id();
+    auto meta = make_meta(chunk_size, 1);
+    const auto ost = make_id();
+    store.reconstruct({{ost, id, 0, meta}});
+    store.transfer(key, id, first);
+    store.transfer(make_id(), id, last);
+    memcpy(meta.account_id, last.bytes, 16);
+    store.reconstruct({{ost, id, 0, meta}});
+    auto owner = store.transfer(key, id, first);
+    EXPECT_EQ(rawstd_uuid_cmp(&owner, &last), 0);
+    const auto remove = make_id();
+    store.remove(remove, id);
+    store.reconstruct({});
+    auto layout = store.remove(remove, id);
+    EXPECT_EQ(rawstd_uuid_cmp(&layout.chunks.at(0).at(0).ost_id, &ost), 0);
+}
+
+TEST_F(ObjectStoreTest, scanned_ost_is_pinned_until_publication) {
+    auto& store = make_store();
+    const auto ost = make_topology().osts()[0];
+    store.set_reconstructing(true);
+    leave(store, ost);
+    EXPECT_FALSE(store.backend_available(ost.id));
+    EXPECT_EQ(store.topology()->osts().size(), 3u);
+    RecoveryScan scan;
+    scan.add(true, false, RAWSTOR_OBJECT_PHASE_SETTLED);
+    scan.copies[0].ost_id = ost.id;
+    store.reconstruct(scan.copies);
+    store.set_reconstructing(false);
+    leave(store, ost);
+    EXPECT_EQ(store.topology()->osts().size(), 3u);
 }
 
 TEST_F(ObjectStoreTest, reconstruct_rebuilds_single_chunk_object) {
@@ -1619,7 +1694,7 @@ TEST_F(ObjectStoreTest, reconstruct_rejects_unaligned_chunk_offsets) {
     EXPECT_EQ(errno_of([&] { store.reconstruct(records); }), EINVAL);
 }
 
-TEST_F(ObjectStoreTest, reconstruct_fails_on_missing_chunk_hole) {
+TEST_F(ObjectStoreTest, reconstruct_keeps_a_hole_without_losing_other_objects) {
     ObjectStore& store = make_store();
     RawstdUUID id = make_id();
 
@@ -1629,7 +1704,11 @@ TEST_F(ObjectStoreTest, reconstruct_fails_on_missing_chunk_hole) {
         ScanRecord{make_id(), id, 2 * chunk_size, make_meta(chunk_size, 1)},
     };
 
-    EXPECT_THROW(store.reconstruct(records), std::system_error);
+    auto other = make_id();
+    records.push_back({make_id(), other, 0, make_meta(chunk_size, 1)});
+    store.reconstruct(records);
+    EXPECT_EQ(errno_of([&] { store.open(id, {}); }), EIO);
+    EXPECT_EQ(store.open(other, {}).chunks.size(), 1u);
 }
 
 TEST_F(ObjectStoreTest, reconstruct_fails_on_conflicting_identity) {
@@ -2769,6 +2848,54 @@ Operation mirrors_of(const RawstdUUID& object, unsigned width) {
     ask.type = OperationType::mirrors;
     ask.width = width;
     return ask;
+}
+
+TEST_F(
+    ObjectStoreTest,
+    recovered_transition_blocks_new_work_before_reserving_chunks
+) {
+    auto& store = make_store();
+    for (auto phase : {RAWSTOR_OBJECT_PHASE_ADD, RAWSTOR_OBJECT_PHASE_JOINT}) {
+        RecoveryScan scan;
+        scan.add(true, false, phase);
+        scan.add(false, true, phase);
+        store.reconstruct(scan.copies);
+        EXPECT_EQ(
+            store.operation_start(make_id(), resize_of(scan.id, chunk_size))
+                .state,
+            OperationState::done
+        );
+        for (auto ask :
+             {resize_of(scan.id, 2 * chunk_size), mirrors_of(scan.id, 2)}) {
+            EXPECT_EQ(
+                errno_of([&] { store.operation_start(make_id(), ask); }), EBUSY
+            );
+        }
+        auto op = op_of(store, scan.id);
+        EXPECT_TRUE(rawstd_uuid_is_nil(&op));
+    }
+}
+
+TEST_F(ObjectStoreTest, shrink_releases_only_physical_copies) {
+    auto& store = make_store();
+    RecoveryScan scan;
+    const auto topology = make_topology();
+    for (const auto& ost : topology.osts()) {
+        scan.add(true, false, RAWSTOR_OBJECT_PHASE_SETTLED);
+        scan.copies.back().ost_id = ost.id;
+        scan.copies.back().meta.config.source.data = 5;
+    }
+    store.reconstruct(scan.copies);
+    auto op = store.operation_start(make_id(), mirrors_of(scan.id, 1));
+    auto plan = store.plan_create(make_id(), scan.id, 0, op.id, make_id());
+    EXPECT_EQ(store.membership(scan.id, 0, plan.source).slots.size(), 5u);
+    store.plan_publish(make_id(), plan.plan_id, 1);
+    store.plan_close(make_id(), plan.plan_id, 1);
+    auto pending = store.pending_releases(scan.id);
+    ASSERT_EQ(pending.size(), 2u);
+    for (const auto& release : pending) {
+        EXPECT_FALSE(rawstd_uuid_is_nil(&release.ost));
+    }
 }
 
 Operation migrate_of(
