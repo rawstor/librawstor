@@ -3166,6 +3166,78 @@ protected:
 
 } // namespace
 
+TEST_F(PlanTest, grow_replaces_missing_voters_without_shrinking_the_source) {
+    auto& store = make_hosts_store(7);
+    RecoveryScan scan;
+    auto hosts = make_hosts(7);
+    for (size_t i = 0; i < 3; ++i) {
+        scan.add(true, false, RAWSTOR_OBJECT_PHASE_SETTLED);
+        scan.copies.back().ost_id = hosts.osts()[i].id;
+        scan.copies.back().meta.config.source.data = 5;
+    }
+    store.reconstruct(scan.copies);
+    auto op = store.operation_start(make_id(), mirrors_of(scan.id, 7));
+    auto plan = store.plan_create(make_id(), scan.id, 0, op.id, make_id());
+    auto joint = store.membership(scan.id, 0, plan.joint);
+    ASSERT_EQ(joint.slots.size(), 9u);
+    unsigned source = 0, target = 0, missing = 0;
+    for (size_t i = 0; i < joint.slots.size(); ++i) {
+        const auto& votes = joint.membership.slots[i];
+        source += votes.prev_voter;
+        target += votes.voter;
+        if (rawstd_uuid_is_nil(&joint.slots[i].ost_id)) {
+            ++missing;
+            EXPECT_TRUE(votes.prev_voter);
+            EXPECT_FALSE(votes.voter);
+        }
+    }
+    EXPECT_EQ(source, 5u);
+    EXPECT_EQ(target, 7u);
+    EXPECT_EQ(missing, 2u);
+    auto settled = store.membership(scan.id, 0, plan.settled);
+    ASSERT_EQ(settled.slots.size(), 7u);
+    for (const auto& host : hosts.osts()) {
+        EXPECT_EQ(
+            std::count_if(
+                settled.slots.begin(), settled.slots.end(),
+                [&](const auto& slot) { return same(slot.ost_id, host.id); }
+            ),
+            1
+        );
+    }
+    store.plan_abort(make_id(), plan.plan_id, 1);
+    EXPECT_EQ(releases_of(store, plan).size(), 4u);
+}
+
+TEST_F(
+    PlanTest,
+    explicit_move_reserves_destination_before_replacing_missing_witness
+) {
+    auto& store = make_hosts_store(4);
+    auto hosts = make_hosts(4);
+    RecoveryScan scan;
+    for (size_t i = 0; i < 2; ++i) {
+        scan.add(true, false, RAWSTOR_OBJECT_PHASE_SETTLED);
+        auto& copy = scan.copies.back();
+        copy.ost_id = hosts.osts()[i].id;
+        copy.meta.config.source.data = 2;
+        copy.meta.config.source.witnesses = 1;
+    }
+    store.reconstruct(scan.copies);
+    const auto& to = hosts.osts()[2].id;
+    auto op = store.operation_start(
+        make_id(),
+        operation_on(scan.id, OperationType::migrate, 0, hosts.osts()[0].id, to)
+    );
+    auto plan = store.plan_create(make_id(), scan.id, 0, op.id, make_id());
+    auto settled = store.membership(scan.id, 0, plan.settled);
+    ASSERT_EQ(settled.slots.size(), 3u);
+    EXPECT_TRUE(same(settled.slots[0].ost_id, hosts.osts()[1].id));
+    EXPECT_TRUE(same(settled.slots[1].ost_id, to));
+    EXPECT_TRUE(same(settled.slots[2].ost_id, hosts.osts()[3].id));
+    EXPECT_EQ(settled.membership.slots[2].member_role, RAWSTOR_MEMBER_WITNESS);
+}
+
 // Moving the one copy of a chunk to another OST: the plan holds the four
 // records of the change, in the order of the register decisions.
 TEST_F(PlanTest, migrating_the_one_copy_records_the_change) {

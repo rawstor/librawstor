@@ -682,8 +682,11 @@ these primitives into the following operation protocol and production plans:
   backends in failure domains none of them is in, with the same key shapes (so
   a K = 1 disk is placed once for the object, not chunk by chunk). Placing a
   new object is the case with none kept; the witness follows the parity of the
-  width the chunk ends up with. It hard-fails when there is no free domain for
-  what it places;
+  width the chunk ends up with. A missing member of a reconstructed
+  chunk counts in the source quorum and occupies no target domain. When
+  changing width or moving a member, keep the physical members that stay,
+  reserve any explicit destination, then place replacements for unfilled
+  target slots. Placement fails if there are too few eligible domains;
 - `LIST` limited to one location: the objects that have a slot or a version
   member on a location of the topology, one row per object, paged by id (the location
   URI in the body of the request, `-ENOENT` for a location the topology does not have). It is what a drain
@@ -742,7 +745,10 @@ Match each copy's local member bits by voter set UUID across phases.
 Data slots precede witnesses, in scan order within each kind. An absent
 member has a placeholder with no address. Missing votes in different sets
 get separate placeholders because the scan cannot infer their overlap.
-If the resulting list exceeds 255 slots, leave the chunk unpublished.
+If the resulting list exceeds 255 slots, leave the chunk unpublished
+even when both sets have a majority. For example, two sets of 171 voters
+with 86 common responders need up to 256 slots (86 shared plus 85 missing
+from each set). A scan with more responders may establish enough overlap to fit.
 Placeholders count towards quorum but never enter the physical release
 queue or the list of copies to delete. Upgrade clients before scanning
 with missing members ([compatibility](mds.md#reconstruct--dr)).

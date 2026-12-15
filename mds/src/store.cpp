@@ -1713,9 +1713,11 @@ Plan ObjectStore::plan_create(
         // before the first.
         std::vector<size_t> order;
         for (size_t i = 0; i < data_width; ++i) {
-            order.push_back(i);
+            if (!rawstd_uuid_is_nil(&members[i].ost)) {
+                order.push_back(i);
+            }
         }
-        if (data_width > width) {
+        if (order.size() > width) {
             const Topology topology = _load_topology();
             std::map<std::string, std::pair<bool, double>> rank;
             for (size_t i : order) {
@@ -1750,7 +1752,7 @@ Plan ObjectStore::plan_create(
                     return a > b;
                 }
             );
-            for (size_t n = 0; n < data_width - width; ++n) {
+            for (size_t n = 0; n < order.size() - width; ++n) {
                 leaving[order[n]] = true;
             }
         }
@@ -1765,8 +1767,16 @@ Plan ObjectStore::plan_create(
         RAWSTD_THROW_SYSTEM_ERROR(ENODATA);
     }
 
-    // A version is read from the members that held it, so none of them leaves.
+    // Missing voters keep their source votes, but occupy no domain in
+    // the target. Place replacements for any slots the target still needs.
+    bool missing = false;
     for (size_t i = 0; i < members.size(); ++i) {
+        if (rawstd_uuid_is_nil(&members[i].ost)) {
+            leaving[i] = true;
+            missing = true;
+            continue;
+        }
+        // A version is read from the members that held it.
         if (leaving[i] && holds_version(*_db, object, offset, members[i].ost)) {
             rawstd_error("A leaving member holds a version\n");
             RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
@@ -1831,8 +1841,9 @@ Plan ObjectStore::plan_create(
         }
         size_t gone = 0;
         for (size_t i = 0; i < members.size(); ++i) {
-            if (leaving[i]) {
+            if (rawstd_uuid_cmp(&members[i].ost, &operation->from) == 0) {
                 gone = i;
+                break;
             }
         }
         const Role role = members[gone].role == RAWSTOR_MEMBER_DATA
@@ -1857,10 +1868,14 @@ Plan ObjectStore::plan_create(
                 to->id
             }
         );
-    } else {
-        added = place_chunk(
+    }
+    if (added.empty() || missing) {
+        // Reserve an explicit migration destination before filling gaps.
+        kept.insert(kept.end(), added.begin(), added.end());
+        auto placed = place_chunk(
             pool, object, offset / descriptor.chunk_size, policy, kept
         );
+        added.insert(added.end(), placed.begin(), placed.end());
     }
     if (added.empty() &&
         std::find(leaving.begin(), leaving.end(), true) == leaving.end()) {
