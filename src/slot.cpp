@@ -2089,6 +2089,147 @@ rawstd::Task<mds::WireChunkMembership> Slot::resolve_membership(
     }
 }
 
+rawstd::Task<RawstorFrameObjOperationPayload>
+Slot::operation_start(const RawstorFrameObjOperationPayload& ask) {
+    const char* func_name = __FUNCTION__;
+    rawstd::TraceEvent trace_event =
+        RAWSTD_TRACE_EVENT('c', "%s()\n", func_name);
+    rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
+
+    try {
+        RawstorFrameObjOperationPayload result = co_await _with_retry(
+            func_name, trace_event, &Backend::operation_start, ask
+        );
+        _finish(t_call);
+        co_return result;
+    } catch (...) {
+        _finish(t_call);
+        throw;
+    }
+}
+
+rawstd::Task<RawstorFrameObjOperationPayload> Slot::operation_step(
+    RawstorCommandType cmd, const RawstdUUID& id, const RawstdUUID& operation_id
+) {
+    const char* func_name = __FUNCTION__;
+    rawstd::TraceEvent trace_event =
+        RAWSTD_TRACE_EVENT('c', "%s()\n", func_name);
+    rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
+
+    try {
+        RawstorFrameObjOperationPayload result = co_await _with_retry(
+            func_name, trace_event, &Backend::operation_step, cmd, id,
+            operation_id
+        );
+        _finish(t_call);
+        co_return result;
+    } catch (...) {
+        _finish(t_call);
+        throw;
+    }
+}
+
+rawstd::Task<RawstorFrameObjPlanPayload> Slot::plan_create(
+    const RawstdUUID& id, uint64_t offset, const RawstdUUID& operation_id,
+    const RawstdUUID& owner
+) {
+    const char* func_name = __FUNCTION__;
+    rawstd::TraceEvent trace_event =
+        RAWSTD_TRACE_EVENT('c', "%s()\n", func_name);
+    rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
+
+    try {
+        RawstorFrameObjPlanPayload result = co_await _with_retry(
+            func_name, trace_event, &Backend::plan_create, id, offset,
+            operation_id, owner
+        );
+        _finish(t_call);
+        co_return result;
+    } catch (...) {
+        _finish(t_call);
+        throw;
+    }
+}
+
+rawstd::Task<RawstorFrameObjPlanPayload> Slot::plan_step(
+    RawstorCommandType cmd, const RawstdUUID& plan_id, uint64_t generation,
+    const RawstdUUID& owner
+) {
+    const char* func_name = __FUNCTION__;
+    rawstd::TraceEvent trace_event =
+        RAWSTD_TRACE_EVENT('c', "%s()\n", func_name);
+    rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
+
+    try {
+        RawstorFrameObjPlanPayload result = co_await _with_retry(
+            func_name, trace_event, &Backend::plan_step, cmd, plan_id,
+            generation, owner
+        );
+        _finish(t_call);
+        co_return result;
+    } catch (...) {
+        _finish(t_call);
+        throw;
+    }
+}
+
+rawstd::Task<uint8_t>
+Slot::plan_renew(const RawstdUUID& plan_id, uint64_t generation) {
+    const char* func_name = __FUNCTION__;
+    rawstd::TraceEvent trace_event =
+        RAWSTD_TRACE_EVENT('c', "%s()\n", func_name);
+    rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
+
+    try {
+        uint8_t result = co_await _with_retry(
+            func_name, trace_event, &Backend::plan_renew, plan_id, generation
+        );
+        _finish(t_call);
+        co_return result;
+    } catch (...) {
+        _finish(t_call);
+        throw;
+    }
+}
+
+rawstd::Task<std::vector<RawstorFrameObjReleasePayload>>
+Slot::plan_releases(const RawstdUUID& id) {
+    const char* func_name = __FUNCTION__;
+    rawstd::TraceEvent trace_event =
+        RAWSTD_TRACE_EVENT('c', "%s()\n", func_name);
+    rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
+
+    try {
+        std::vector<RawstorFrameObjReleasePayload> result =
+            co_await _with_retry(
+                func_name, trace_event, &Backend::plan_releases, id
+            );
+        _finish(t_call);
+        co_return result;
+    } catch (...) {
+        _finish(t_call);
+        throw;
+    }
+}
+
+rawstd::Task<void>
+Slot::plan_released(const RawstdUUID& plan_id, const RawstdUUID& ost_id) {
+    const char* func_name = __FUNCTION__;
+    rawstd::TraceEvent trace_event =
+        RAWSTD_TRACE_EVENT('c', "%s()\n", func_name);
+    rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
+
+    try {
+        co_await _with_retry(
+            func_name, trace_event, &Backend::plan_released, plan_id, ost_id
+        );
+        _finish(t_call);
+    } catch (...) {
+        _finish(t_call);
+        throw;
+    }
+}
+
 rawstd::Task<bool> Slot::_sync_prepare(
     const RawstdUUID& id, uint64_t offset, const RawstorObjectBallot& ballot,
     RawstorObjectMeta& meta
