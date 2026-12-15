@@ -1276,10 +1276,10 @@ PyObject* py_rawstor_object_resize(PyObject* Py_UNUSED(self), PyObject* args) {
 // signal or an exception of `progress` stops cleanly, through the library's
 // cancellation flag.
 typedef struct {
-    RawstorSyncOp op;       // must stay first: the sync helpers take it by pointer
-    PyObject* progress;     // callable(done, total) or NULL
-    PyObject* exception;    // what stopped the run; set at most once
-    volatile int cancel;    // read by the library
+    RawstorSyncOp op;    // must stay first: the sync helpers take it by pointer
+    PyObject* progress;  // callable(done, total) or NULL
+    PyObject* exception; // what stopped the run; set at most once
+    volatile int cancel; // read by the library
 } MoveOp;
 
 // Keeps the exception being raised, and asks the run to stop.
@@ -1379,8 +1379,7 @@ PyObject* py_rawstor_object_migrate(PyObject* Py_UNUSED(self), PyObject* args) {
     unsigned int attempts;
     PyObject* progress = NULL;
     if (!PyArg_ParseTuple(
-            args, "szzIIO", &target, &from, &to, &parallel, &attempts,
-            &progress
+            args, "szzIIO", &target, &from, &to, &parallel, &attempts, &progress
         )) {
         return NULL;
     }
