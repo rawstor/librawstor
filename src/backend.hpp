@@ -13,6 +13,7 @@
 
 #include <rawstor/location.h>
 #include <rawstor/object.h>
+#include <rawstor/protocol.h>
 #include <rawstor/target.h>
 
 #include <memory>
@@ -261,6 +262,45 @@ public:
     virtual rawstd::Task<mds::WireChunkMembership> resolve_membership(
         const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision
     );
+
+    // The change of an object's members (docs/migration.md, "MDS side"):
+    // the operation of the object `ask` names (its id, the operation id, the
+    // type and what the type takes), the one the object has when that asks
+    // for the same. A placement authority only; default: ENOTSUP.
+    virtual rawstd::Task<RawstorFrameObjOperationPayload>
+    operation_start(const RawstorFrameObjOperationPayload& ask);
+
+    // OBJ_OPERATION_ABORT or OBJ_OPERATION_FINISH of `operation_id`.
+    virtual rawstd::Task<RawstorFrameObjOperationPayload> operation_step(
+        RawstorCommandType cmd, const RawstdUUID& id,
+        const RawstdUUID& operation_id
+    );
+
+    // The plan of the chunk at `offset` of `id` under `operation_id`, owned by
+    // `owner`: the one the chunk has, if it has one.
+    virtual rawstd::Task<RawstorFrameObjPlanPayload> plan_create(
+        const RawstdUUID& id, uint64_t offset, const RawstdUUID& operation_id,
+        const RawstdUUID& owner
+    );
+
+    // OBJ_PLAN_CLAIM (`owner` the new one), OBJ_PLAN_PUBLISH, OBJ_PLAN_CLOSE
+    // or OBJ_PLAN_ABORT of `plan_id` under `generation`.
+    virtual rawstd::Task<RawstorFrameObjPlanPayload> plan_step(
+        RawstorCommandType cmd, const RawstdUUID& plan_id, uint64_t generation,
+        const RawstdUUID& owner
+    );
+
+    // Extends the lease of `plan_id` held under `generation`; the state of
+    // the plan's operation (RAWSTOR_OBJ_OPERATION_RUNNING and others).
+    virtual rawstd::Task<uint8_t>
+    plan_renew(const RawstdUUID& plan_id, uint64_t generation);
+
+    // The copies the ended plans of the object `id` leave to be released, and
+    // the report that one of them, of `plan_id` on `ost_id`, is gone.
+    virtual rawstd::Task<std::vector<RawstorFrameObjReleasePayload>>
+    plan_releases(const RawstdUUID& id);
+    virtual rawstd::Task<void>
+    plan_released(const RawstdUUID& plan_id, const RawstdUUID& ost_id);
 
     // The two requests of the chunk's configuration register
     // (docs/multiattach.md, "The register"), applied to this copy's record

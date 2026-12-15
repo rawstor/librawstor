@@ -309,6 +309,35 @@ public:
         const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision
     );
 
+    // The change of an object's members: see Backend::operation_start() and
+    // the others below it. Only an mds:// slot answers.
+    rawstd::Task<RawstorFrameObjOperationPayload>
+    operation_start(const RawstorFrameObjOperationPayload& ask);
+
+    rawstd::Task<RawstorFrameObjOperationPayload> operation_step(
+        RawstorCommandType cmd, const RawstdUUID& id,
+        const RawstdUUID& operation_id
+    );
+
+    rawstd::Task<RawstorFrameObjPlanPayload> plan_create(
+        const RawstdUUID& id, uint64_t offset, const RawstdUUID& operation_id,
+        const RawstdUUID& owner
+    );
+
+    rawstd::Task<RawstorFrameObjPlanPayload> plan_step(
+        RawstorCommandType cmd, const RawstdUUID& plan_id, uint64_t generation,
+        const RawstdUUID& owner = {}
+    );
+
+    rawstd::Task<uint8_t>
+    plan_renew(const RawstdUUID& plan_id, uint64_t generation);
+
+    rawstd::Task<std::vector<RawstorFrameObjReleasePayload>>
+    plan_releases(const RawstdUUID& id);
+
+    rawstd::Task<void>
+    plan_released(const RawstdUUID& plan_id, const RawstdUUID& ost_id);
+
     rawstd::Task<bool> sync_prepare(
         const RawstdUUID& id, uint64_t offset,
         const RawstorObjectBallot& ballot, RawstorObjectMeta& meta

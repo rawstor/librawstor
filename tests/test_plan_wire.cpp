@@ -750,6 +750,43 @@ protected:
     }
 };
 
+// The calls an executor makes of the MDS, through the slot of its location.
+TEST_F(MoveTest, the_slot_drives_a_plan_to_its_end) {
+    auto mds =
+        run(*_queue,
+            rawstor::Slot::create(*_queue, rawstd::URI(_env.location())));
+    RawstdUUID operation_id, plan_id;
+    memcpy(operation_id.bytes, _plan.operation_id, sizeof(operation_id.bytes));
+    memcpy(plan_id.bytes, _plan.plan_id, sizeof(plan_id.bytes));
+    RawstdUUID owner;
+    memcpy(owner.bytes, _plan.owner, sizeof(owner.bytes));
+
+    // The chunk has its plan already: the call answers with it.
+    const RawstorFrameObjPlanPayload again =
+        run(*_queue, mds->plan_create(_id, 0, operation_id, owner));
+    EXPECT_EQ(memcmp(again.plan_id, _plan.plan_id, 16), 0);
+    EXPECT_EQ(again.generation, _plan.generation);
+
+    EXPECT_EQ(
+        run(*_queue, mds->plan_renew(plan_id, _plan.generation)),
+        RAWSTOR_OBJ_OPERATION_RUNNING
+    );
+    EXPECT_TRUE(run(*_queue, mds->plan_releases(_id)).empty());
+
+    // An abort before the commit gives the plan up, and the operation ends.
+    const RawstorFrameObjPlanPayload aborted = run(
+        *_queue,
+        mds->plan_step(RAWSTOR_CMD_OBJ_PLAN_ABORT, plan_id, _plan.generation)
+    );
+    EXPECT_EQ(aborted.state, RAWSTOR_OBJ_PLAN_ABORTED);
+    const RawstorFrameObjOperationPayload done = run(
+        *_queue,
+        mds->operation_step(RAWSTOR_CMD_OBJ_OPERATION_FINISH, _id, operation_id)
+    );
+    EXPECT_EQ(done.state, RAWSTOR_OBJ_OPERATION_DONE);
+    run(*_queue, mds->close());
+}
+
 TEST_F(MoveTest, an_open_follows_a_committed_move) {
     decide(_old, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
     decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);

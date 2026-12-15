@@ -197,6 +197,33 @@ public:
         const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision
     ) override;
 
+    rawstd::Task<RawstorFrameObjOperationPayload>
+    operation_start(const RawstorFrameObjOperationPayload& ask) override;
+
+    rawstd::Task<RawstorFrameObjOperationPayload> operation_step(
+        RawstorCommandType cmd, const RawstdUUID& id,
+        const RawstdUUID& operation_id
+    ) override;
+
+    rawstd::Task<RawstorFrameObjPlanPayload> plan_create(
+        const RawstdUUID& id, uint64_t offset, const RawstdUUID& operation_id,
+        const RawstdUUID& owner
+    ) override;
+
+    rawstd::Task<RawstorFrameObjPlanPayload> plan_step(
+        RawstorCommandType cmd, const RawstdUUID& plan_id, uint64_t generation,
+        const RawstdUUID& owner
+    ) override;
+
+    rawstd::Task<uint8_t>
+    plan_renew(const RawstdUUID& plan_id, uint64_t generation) override;
+
+    rawstd::Task<std::vector<RawstorFrameObjReleasePayload>>
+    plan_releases(const RawstdUUID& id) override;
+
+    rawstd::Task<void>
+    plan_released(const RawstdUUID& plan_id, const RawstdUUID& ost_id) override;
+
     // Makes `owner` the owner of the whole object: the MDS first, then every
     // member's own record, one at a time, and again until the MDS still has the
     // owner they were written with, which another transfer meanwhile can
