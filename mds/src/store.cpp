@@ -216,10 +216,9 @@ void validate_geometry(uint64_t logical_size, uint64_t chunk_size) {
 void publish_settled(
     Database& db, const RawstdUUID& id, uint64_t offset,
     const std::vector<rawstor::mdsserver::PlacementSlot>& slots,
-    unsigned int data_width, const RawstdUUID& plan_id
+    unsigned int data_width, const RawstdUUID& plan_id, RawstdUUID revision = {}
 ) {
-    RawstdUUID revision{};
-    if (rawstd_uuid7_init(&revision) != 0) {
+    if (rawstd_uuid_is_nil(&revision) && rawstd_uuid7_init(&revision) != 0) {
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
 
@@ -3011,24 +3010,304 @@ MembershipRecord ObjectStore::_record(
     return ret;
 }
 
-void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
-    std::lock_guard<std::recursive_mutex> lock(_mutex);
-    struct Chunk {
-        /* Scan order becomes the slot order. */
-        std::vector<RawstdUUID> ost_ids;
+namespace {
+
+struct RecoveredChunk {
+    std::vector<size_t> copies;
+    bool managed = false;
+    std::vector<PlacementSlot> slots;
+    unsigned width = 0;
+    RawstdUUID revision{};
+    RawstdUUID release{};
+    std::vector<RawstdUUID> retired;
+};
+
+bool belongs(
+    const RawstorObjectConfig& config, const RawstorObjectVoterSet& set
+) {
+    for (const auto* own : {&config.source, &config.target}) {
+        if (memcmp(own->revision, set.revision, sizeof(set.revision)) == 0) {
+            if (own->data != set.data || own->witnesses != set.witnesses) {
+                RAWSTD_THROW_SYSTEM_ERROR(ENOTRECOVERABLE);
+            }
+            if (own->member) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+struct RecoveryVotes {
+    std::vector<bool> voters;
+    size_t size;
+
+    RecoveryVotes(
+        const std::vector<RawstorObjectMeta>& records,
+        const RawstorObjectVoterSet& set
+    ) :
+        size(size_t(set.data) + set.witnesses) {
+        if (!set.data || size > RAWSTOR_OBJECT_MAX_WIDTH || set.witnesses > 1) {
+            RAWSTD_THROW_SYSTEM_ERROR(ENOTRECOVERABLE);
+        }
+        unsigned data = 0, witnesses = 0;
+        for (const auto& m : records) {
+            voters.push_back(belongs(m.config, set));
+            if (voters.back()) {
+                if (m.member_role == RAWSTOR_MEMBER_DATA) {
+                    ++data;
+                } else {
+                    ++witnesses;
+                }
+            }
+        }
+        if (data > set.data || witnesses > set.witnesses) {
+            RAWSTD_THROW_SYSTEM_ERROR(ENOTRECOVERABLE);
+        }
+    }
+
+    bool majority(const std::vector<bool>& replies) const {
+        size_t count = 0;
+        for (size_t i = 0; i < voters.size(); ++i) {
+            count += voters[i] && replies[i];
+        }
+        return count > size / 2;
+    }
+};
+
+// A slot only knows its own votes. Equal accepted ballots must agree
+// on the membership, but need not have identical member bits.
+RawstorObjectConfig latest_config(
+    const std::vector<RawstorObjectMeta>& records,
+    const std::vector<bool>& present
+) {
+    const RawstorObjectMeta* latest = nullptr;
+    auto ballot = [](const auto& m) {
+        return std::pair(m.accepted.counter, m.accepted.proposer);
     };
+    for (size_t i = 0; i < records.size(); ++i) {
+        const auto& m = records[i];
+        if (!rawstor_object_membership_valid(&m.config)) {
+            RAWSTD_THROW_SYSTEM_ERROR(ENOTRECOVERABLE);
+        }
+        if (present[i] && (!latest || ballot(m) > ballot(*latest))) {
+            latest = &m;
+        }
+    }
+    if (!latest) {
+        RAWSTD_THROW_SYSTEM_ERROR(EHOSTUNREACH);
+    }
+    for (const auto& m : records) {
+        // Never roll back a newer value seen in the scan just because
+        // its holder disappeared during prepare.
+        if (ballot(m) > ballot(*latest)) {
+            RAWSTD_THROW_SYSTEM_ERROR(EHOSTUNREACH);
+        }
+        if (ballot(m) == ballot(*latest) &&
+            !rawstor_object_same_membership(&m.config, &latest->config, 0)) {
+            RAWSTD_THROW_SYSTEM_ERROR(ENOTRECOVERABLE);
+        }
+    }
+    return latest->config;
+}
+
+void recover_chunk(
+    RecoveredChunk& chunk, const std::vector<ScanRecord>& scan,
+    const RecoveryExchange& exchange
+) {
+    std::vector<RawstorObjectMeta> records;
+    uint64_t counter = 0;
+    for (size_t i : chunk.copies) {
+        const auto& m = scan[i].meta;
+        counter = std::max({counter, m.promised.counter, m.accepted.counter});
+        records.push_back(m);
+    }
+    if (!exchange) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    if (counter >= UINT64_MAX - 1) {
+        RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
+    }
+    RawstdUUID nonce = draw_uuid();
+    RawstorObjectBallot ballot{counter + 1, 0};
+    memcpy(&ballot.proposer, nonce.bytes + 8, sizeof(ballot.proposer));
+
+    // Do not change any value if the scan cannot supply a source quorum.
+    const size_t n = records.size();
+    std::vector<bool> promised(n, true);
+    auto top = latest_config(records, promised);
+    if (!RecoveryVotes(records, top.source).majority(promised)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EHOSTUNREACH);
+    }
+    auto request = [&](size_t i, const RawstorObjectConfig* value) {
+        RawstorObjectMeta reply{};
+        const ssize_t result = exchange(chunk.copies[i], ballot, value, reply);
+        if (result == 0) {
+            RAWSTD_THROW_SYSTEM_ERROR(EAGAIN);
+        }
+        if (result < 0) {
+            if (result == -EACCES || result == -EPERM) {
+                RAWSTD_THROW_SYSTEM_ERROR(static_cast<int>(-result));
+            }
+            rawstd_warning(
+                "reconstruct: register request failed on copy %zu: %s\n", i,
+                strerror(static_cast<int>(-result))
+            );
+            return false;
+        }
+        const auto& before = records[i];
+        if (reply.member_role != before.member_role ||
+            (!value && (reply.promised.counter != ballot.counter ||
+                        reply.promised.proposer != ballot.proposer)) ||
+            reply.spec.chunk_size != before.spec.chunk_size ||
+            memcmp(
+                reply.account_id, before.account_id, sizeof(reply.account_id)
+            ) ||
+            (value &&
+             (reply.accepted.counter != ballot.counter ||
+              reply.accepted.proposer != ballot.proposer ||
+              reply.config.epoch != value->epoch ||
+              !rawstor_object_same_membership(&reply.config, value, 1)))) {
+            RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+        }
+        records[i] = reply;
+        return true;
+    };
+    for (size_t i = 0; i < n; ++i) {
+        promised[i] = request(i, nullptr);
+    }
+    top = latest_config(records, promised);
+    RecoveryVotes source(records, top.source);
+    if (!source.majority(promised)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EHOSTUNREACH);
+    }
+    uint64_t epoch = 0;
+    for (const auto& m : records) {
+        epoch = std::max(epoch, m.config.epoch);
+    }
+    if (epoch >= UINT64_MAX - 1) {
+        RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
+    }
+    // A joint value on an added slot alone cannot have been decided if
+    // a source majority promised without ever accepting the commit.
+    bool joint = top.phase == RAWSTOR_OBJECT_PHASE_JOINT;
+    if (joint && !RecoveryVotes(records, top.target).majority(promised)) {
+        for (size_t i = 0; i < n; ++i) {
+            if (promised[i] && source.voters[i] &&
+                records[i].config.phase == RAWSTOR_OBJECT_PHASE_JOINT) {
+                RAWSTD_THROW_SYSTEM_ERROR(EHOSTUNREACH);
+            }
+        }
+        joint = false;
+    }
+    auto final_set = joint ? top.target : top.source;
+    RecoveryVotes final_votes(records, final_set);
+    if (std::find(
+            final_votes.voters.begin(), final_votes.voters.end(), false
+        ) != final_votes.voters.end()) {
+        chunk.release = draw_uuid();
+    }
+
+    // Only the joint decision can authorize a target-only settlement.
+    // The next ballot uses a fresh prepare so a competing proposer cannot
+    // be silently overwritten between the two decisions.
+    auto decide = [&](bool transition) {
+        auto revision = draw_uuid();
+        ++epoch;
+        std::vector<bool> accepted(n, false);
+        // A crash during a joint accept must not leave the source
+        // committed before the added voters have been contacted.
+        std::vector<size_t> order;
+        for (size_t i = 0; i < n; ++i) {
+            if (promised[i] && !source.voters[i]) {
+                order.push_back(i);
+            }
+        }
+        for (size_t i = 0; i < n; ++i) {
+            if (promised[i] && source.voters[i]) {
+                order.push_back(i);
+            }
+        }
+        for (size_t i : order) {
+            auto config = records[i].config;
+            config.epoch = epoch;
+            memcpy(config.revision, revision.bytes, sizeof(config.revision));
+            config.phase = transition ? RAWSTOR_OBJECT_PHASE_JOINT
+                                      : RAWSTOR_OBJECT_PHASE_SETTLED;
+            config.source = transition ? top.source : final_set;
+            config.source.member =
+                transition ? source.voters[i] : final_votes.voters[i];
+            config.target = transition ? top.target : RawstorObjectVoterSet{};
+            config.target.member = transition && final_votes.voters[i];
+            config.plan_gen = 0;
+            memcpy(config.plan_id, chunk.release.bytes, sizeof(config.plan_id));
+            if (!final_votes.voters[i]) {
+                config.role = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
+                config.resync_owner = 0;
+            }
+            accepted[i] = request(i, &config);
+            if (!transition && !final_votes.voters[i] && accepted[i]) {
+                chunk.retired.push_back(scan[chunk.copies[i]].ost_id);
+            }
+        }
+        if (!final_votes.majority(accepted) ||
+            (transition && !source.majority(accepted))) {
+            RAWSTD_THROW_SYSTEM_ERROR(EHOSTUNREACH);
+        }
+        return revision;
+    };
+    if (joint) {
+        auto revision = decide(true);
+        ++ballot.counter;
+        for (size_t i = 0; i < n; ++i) {
+            promised[i] = request(i, nullptr);
+        }
+        auto current = latest_config(records, promised);
+        if (memcmp(
+                current.revision, revision.bytes, sizeof(current.revision)
+            ) ||
+            current.epoch != epoch) {
+            RAWSTD_THROW_SYSTEM_ERROR(EAGAIN);
+        }
+        if (!final_votes.majority(promised)) {
+            RAWSTD_THROW_SYSTEM_ERROR(EHOSTUNREACH);
+        }
+    }
+    chunk.revision = decide(false);
+    chunk.width = final_set.data;
+    chunk.slots.resize(final_votes.size);
+    size_t data = 0, witness = chunk.width;
+    for (size_t i = 0; i < n; ++i) {
+        if (final_votes.voters[i]) {
+            size_t pos = records[i].member_role == RAWSTOR_MEMBER_DATA
+                             ? data++
+                             : witness++;
+            chunk.slots[pos].ost_id = scan[chunk.copies[i]].ost_id;
+        }
+    }
+    for (size_t i = 0; i < chunk.slots.size(); ++i) {
+        chunk.slots[i].slot_index = static_cast<uint8_t>(i);
+    }
+}
+
+} // namespace
+
+void ObjectStore::reconstruct(
+    const std::vector<ScanRecord>& records, const RecoveryExchange& exchange
+) {
     struct Object {
         uint64_t chunk_size;
         unsigned width;
         RawstdUUID account;
-        std::map<uint64_t, Chunk> chunks;
+        std::map<uint64_t, RecoveredChunk> chunks;
     };
 
     std::map<std::string, Object> objects;
 
-    for (const ScanRecord& r : records) {
-        /* Witness records are metadata-only votes, not data slots. */
-        if (r.meta.member_role != RAWSTOR_MEMBER_DATA) {
+    for (size_t i = 0; i < records.size(); ++i) {
+        const auto& r = records[i];
+        if (r.meta.member_role != RAWSTOR_MEMBER_DATA &&
+            rawstor_object_uuid_nil(r.meta.config.revision)) {
             continue;
         }
 
@@ -3058,7 +3337,8 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
                 RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
             }
         } else if (o.chunk_size != r.meta.spec.chunk_size ||
-                   o.width != r.meta.spec.width ||
+                   (o.width != r.meta.spec.width &&
+                    rawstor_object_uuid_nil(r.meta.config.revision)) ||
                    memcmp(
                        o.account.bytes, r.meta.account_id,
                        sizeof(o.account.bytes)
@@ -3075,10 +3355,11 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
             RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
         }
 
-        Chunk& c = o.chunks[r.offset];
+        RecoveredChunk& c = o.chunks[r.offset];
 
         bool duplicate = false;
-        for (const RawstdUUID& ost : c.ost_ids) {
+        for (size_t j : c.copies) {
+            const RawstdUUID& ost = records[j].ost_id;
             if (memcmp(ost.bytes, r.ost_id.bytes, sizeof(ost.bytes)) == 0) {
                 duplicate = true;
                 break;
@@ -3091,9 +3372,60 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
             continue;
         }
 
-        c.ost_ids.push_back(r.ost_id);
+        c.copies.push_back(i);
+        c.managed |= !rawstor_object_uuid_nil(r.meta.config.revision);
     }
 
+    // Do not hold the database lock over OST calls. Registration must
+    // continue while the server is in reconstruction mode.
+    for (auto& [key, object] : objects) {
+        if (object.chunks.rbegin()->first / object.chunk_size !=
+            object.chunks.size() - 1) {
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        }
+    }
+    for (auto& [key, object] : objects) {
+        for (auto& [offset, chunk] : object.chunks) {
+            if (chunk.managed) {
+                try {
+                    recover_chunk(chunk, records, exchange);
+                } catch (const std::system_error& e) {
+                    RawstdUUIDString name;
+                    rawstd_uuid_to_string(
+                        &records[chunk.copies.front()].obj_id, &name
+                    );
+                    rawstd_error(
+                        "reconstruct: %s/%llx: membership recovery failed: "
+                        "%s\n",
+                        name, (unsigned long long)offset, e.what()
+                    );
+                    if (e.code().value() != EHOSTUNREACH) {
+                        throw;
+                    }
+                    // Keep the object and its full size, but publish no
+                    // membership for this offset. _open_layout refuses a
+                    // hole, while unrelated objects remain available.
+                    continue;
+                }
+                if (offset == 0) {
+                    object.width = chunk.width;
+                }
+            } else {
+                if (chunk.copies.size() > RAWSTOR_OBJECT_MAX_WIDTH) {
+                    RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
+                }
+                for (size_t i : chunk.copies) {
+                    chunk.slots.push_back(
+                        {static_cast<uint8_t>(chunk.slots.size()),
+                         records[i].ost_id}
+                    );
+                }
+                chunk.width = chunk.slots.size();
+            }
+        }
+    }
+
+    std::lock_guard<std::recursive_mutex> lock(_mutex);
     Transaction tx(*_db);
 
     _db->exec(
@@ -3102,6 +3434,7 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
         // A plan does not cascade with its object, and what one of the
         // replaced database left to release may be a member of this one.
         "DELETE FROM plans;"
+        "DELETE FROM applied_mutations;"
     );
     // The records of the database it replaces are gone with their objects:
     // its membership revisions are unknown to this one.
@@ -3109,22 +3442,7 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
     for (const auto& [key, o] : objects) {
         RawstdUUID id;
         memcpy(id.bytes, key.data(), sizeof(id.bytes));
-        RawstdUUIDString id_str;
-        rawstd_uuid_to_string(&id, &id_str);
-
         uint64_t logical_size = o.chunks.rbegin()->first + o.chunk_size;
-        uint64_t nchunks = logical_size / o.chunk_size;
-        if (o.chunks.size() != nchunks) {
-            rawstd_error(
-                "reconstruct: %s: no surviving copy of %llu of %llu "
-                "chunks\n",
-                id_str,
-                static_cast<unsigned long long>(nchunks - o.chunks.size()),
-                static_cast<unsigned long long>(nchunks)
-            );
-            RAWSTD_THROW_SYSTEM_ERROR(EIO);
-        }
-
         /*
          * The policy knobs are not persisted on chunks: existing chunks
          * keep their placement (the layout below is explicit), the rebuilt
@@ -3152,17 +3470,55 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
                 .step();
         }
 
-        // Every data copy found votes in a settled record.
         for (const auto& [offset, chunk] : o.chunks) {
-            std::vector<PlacementSlot> slots(chunk.ost_ids.size());
-            for (size_t slot = 0; slot < chunk.ost_ids.size(); ++slot) {
-                slots[slot].slot_index = static_cast<uint8_t>(slot);
-                slots[slot].ost_id = chunk.ost_ids[slot];
+            // A backup may hold an obsolete local witness. Independent
+            // witnesses hosted for other objects are outside this scan.
+            if (chunk.managed) {
+                auto drop = _db->prepare(
+                    "DELETE FROM witnesses WHERE object_id=? AND "
+                    "chunk_offset=?;"
+                );
+                drop->bind_blob(1, id.bytes, sizeof(id.bytes))
+                    .bind_int64(2, offset)
+                    .step();
+            }
+            if (chunk.slots.empty()) {
+                continue;
             }
             publish_settled(
-                *_db, id, offset, slots,
-                static_cast<unsigned int>(slots.size()), RawstdUUID{}
+                *_db, id, offset, chunk.slots, chunk.width, chunk.release,
+                chunk.revision
             );
+            if (!chunk.retired.empty()) {
+                // A closed plan is the durable queue for bounded RELEASE.
+                auto insert = _db->prepare(
+                    "INSERT INTO plans "
+                    "(plan_id,object_id,offset,operation_id,owner,generation,"
+                    "lease_until,state,"
+                    "source_revision,add_revision,joint_revision,settled_"
+                    "revision,abort_revision,ended_at)"
+                    " VALUES "
+                    "(?,?,?,zeroblob(16),zeroblob(16),0,0,?,zeroblob(16),"
+                    "zeroblob(16),zeroblob(16),?,zeroblob(16),?);"
+                );
+                insert->bind_blob(1, chunk.release.bytes, 16)
+                    .bind_blob(2, id.bytes, 16)
+                    .bind_int64(3, offset)
+                    .bind_int64(4, static_cast<uint64_t>(PlanState::closed))
+                    .bind_blob(5, chunk.revision.bytes, 16)
+                    .bind_int64(6, now_ms() / 1000)
+                    .step();
+                auto pending = _db->prepare(
+                    "INSERT INTO plan_changes (plan_id,ost_id,added) VALUES "
+                    "(?,?,0);"
+                );
+                for (const auto& ost : chunk.retired) {
+                    pending->reset();
+                    pending->bind_blob(1, chunk.release.bytes, 16)
+                        .bind_blob(2, ost.bytes, 16)
+                        .step();
+                }
+            }
         }
     }
 

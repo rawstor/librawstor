@@ -401,6 +401,12 @@ namespace mds {
 // Slot lookups) take bare locations and the identity (id/offset) as
 // separate parameters instead of a single identity-bearing URI.
 rawstd::URI slot_location(const WireSlot& slot) {
+    if (slot.location.empty() && rawstd_uuid_is_nil(&slot.ost_id) &&
+        slot.voter) {
+        // Keep each missing voter in the member list without routing I/O
+        // to an invented address.
+        return rawstd::URI("missing://slot-" + std::to_string(slot.slot_index));
+    }
     if (slot.location.empty()) {
         rawstd_error("Chunk slot without a resolved OST location\n");
         RAWSTD_THROW_SYSTEM_ERROR(EIO);

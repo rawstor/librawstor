@@ -66,7 +66,8 @@ struct WireVersionMember {
 };
 
 /* Where the copy of `slot` is served: its own location, an mds:// one as the
- * ost:// of the same endpoint. EIO for a slot the MDS could not resolve. */
+ * ost:// of the same endpoint. Missing recovery voters have no backend.
+ * EIO for other slots the MDS could not resolve. */
 rawstd::URI slot_location(const WireSlot& slot);
 
 /*

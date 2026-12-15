@@ -1232,12 +1232,17 @@ per OST rather than one — an acceptable cost for a scan that only runs on
 `rawstor-mds --reconstruct`, not a hot path -- no use case needs the
 round-trip savings badly enough to justify a second code path.
 
-This same scan doubles as a scrub / consistency check. The shipped fixed-layout
-scan does not reconstruct witness votes: a lost SQLite witness abstains until
-it is reattached through the register. With a surviving MDS, membership changes
-still obey old/new quorum rules; lost ballots are never fabricated.
+This same scan doubles as a scrub / consistency check. A surviving OST witness votes
+from its own record. A lost SQLite witness abstains and retains its place
+in the denominator.
 
-**Planned: chunks with reconfiguration.** A slot's summary names the voter
+**TLS.** Before running `--reconstruct`, set `RAWSTOR_TLS_RECOVERY_MDS_ID`
+on each participating OST to the UUID in the recovery MDS certificate and
+restart the OST. This grants the named MDS permission to prepare and accept
+membership records on that OST. Remove the setting and restart the OST
+after recovery to revoke the grant. An authorization failure stops recovery.
+
+**Chunks with reconfiguration.** A slot's summary names the voter
 sets of its membership record and their sizes, unreachable members included,
 and says whether the slot belongs to each. After the scan, reconstruct
 prepares every slot of a chunk with a higher ballot, counts quorums from the
@@ -1247,10 +1252,12 @@ and only then settled on its target, and a commit
 that cannot reach its target quorum is aborted if it was never decided. The
 decision fences writers that kept running on a cached revision. A voter the
 scan did not find stays in the published membership as a placeholder, so the
-denominator does not shrink. When its OST registers again and the member
-digest reports the slot, the MDS reads its summary and binds it back to the
-placeholder by a register decision of a new revision, never by changing the
-published one; it releases only a copy whose summary proves it is not a voter. The reconstructed database
+denominator does not shrink. The MDS publishes the layout in one transaction
+after processing all chunks. A chunk without a quorum has no published
+membership. Opening its object fails with `-EIO`; other objects remain
+available. Restore connectivity and rerun `--reconstruct` to finish recovery.
+Rerun the scan to bind returning voters until automatic rebinding is available.
+The reconstructed database
 knows none of the old revisions or plan ids, so an old executor's plan is
 refused even if it never reached a slot. The operation
 and its plans are lost; running the command
@@ -1497,7 +1504,8 @@ their chunk. They take part in configuration barriers and quorum, but receive
 no data I/O or CoW versions. Version layouts contain DATA members only. Witnesses
 must not turn a failed DATA snapshot into a successful version.
 
-`--reconstruct` recovers layouts from DATA records; witness-only candidates
-are skipped during the startup scan. Reconstruction does not recreate witness
-placement or votes. This is distinct from restarting with the existing MDS
+On managed chunks, `--reconstruct` counts witness votes from OSTs and
+reserves missing voters without inventing their ballots. It discards stale
+local witness records for the recovered chunks. Independent witness records
+survive. This is distinct from restarting with the existing MDS
 database, which preserves both chunk layouts and native witness records.

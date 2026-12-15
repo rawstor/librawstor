@@ -172,7 +172,8 @@ ssize_t sync_op_wait(SyncOp& op, int res) {
 // partial scan is never silently accepted).
 void scan_ost(
     RawIOQueue* queue, const std::string& location, const RawstdUUID& ost_id,
-    std::vector<rawstor::mdsserver::ScanRecord>& records
+    std::vector<rawstor::mdsserver::ScanRecord>& records,
+    std::vector<std::string>& addresses
 ) {
     RawstorPaginationToken token = {};
     do {
@@ -269,6 +270,7 @@ void scan_ost(
                 record.offset = offset;
                 record.meta = meta;
                 records.push_back(record);
+                addresses.push_back(chunk);
             }
         }
 
@@ -335,6 +337,7 @@ void reconstruct(
     }
 
     std::vector<rawstor::mdsserver::ScanRecord> records;
+    std::vector<std::string> addresses;
     try {
         for (const rawstor::mdsserver::TopologyOST& ost : osts) {
             const std::string& location = ost.location;
@@ -350,19 +353,40 @@ void reconstruct(
             if (uri.scheme() == "ost") {
                 rawstor::tls::expect_ost(uri.host(), ost.id);
             }
-            scan_ost(queue, location, ost.id, records);
+            scan_ost(queue, location, ost.id, records, addresses);
         }
+        rawstd_info(
+            "reconstruct: %zu records from %zu OSTs\n", records.size(),
+            osts.size()
+        );
+        store.reconstruct(
+            records,
+            [&](size_t i, const RawstorObjectBallot& ballot,
+                const RawstorObjectConfig* value, RawstorObjectMeta& reply) {
+                if (stop) {
+                    RAWSTD_THROW_SYSTEM_ERROR(ECANCELED);
+                }
+                SyncOp op{queue};
+                const char* target = addresses.at(i).c_str();
+                const RawstorObjectBallot next{};
+                return sync_op_wait(
+                    op, value ? rawstor_target_sync_accept(
+                                    queue, target, 0, &ballot, &next, value,
+                                    &reply, sync_op_cb, &op
+                                )
+                              : rawstor_target_sync_prepare(
+                                    queue, target, 0, &ballot, &reply,
+                                    sync_op_cb, &op
+                                )
+                );
+            }
+        );
     } catch (...) {
         rawio_queue_delete(queue);
         throw;
     }
     rawio_queue_delete(queue);
 
-    rawstd_info(
-        "reconstruct: %zu chunk records from %zu OST(s), rebuilding layout\n",
-        records.size(), osts.size()
-    );
-    store.reconstruct(records);
     rawstd_info("reconstruct: done\n");
 }
 

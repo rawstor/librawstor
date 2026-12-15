@@ -17,7 +17,7 @@ document's own numbering (see [Implementation stages](#implementation-stages));
 | On slots a revision reference, plan guards, a quorum summary and the local role; a new membership needs a higher epoch | 1 | ✅ | `RawstorFrameConfig`, `meta_encode()`, `Slot::_sync_accept()`; [Membership and local slot records](#membership-and-local-slot-records) |
 | MDS-owned immutable membership records; `RESOLVE_OBJECT` returns the published one, `RESOLVE_MEMBERSHIP` an exact one | 1 | ✅ | `mds/src/store.cpp` (`chunks`, `ObjectStore::membership()`), `mds/src/client.cpp`, `Backend::resolve_membership()` (`src/mds_backend.cpp`); settled records only: create, grow and reconstruct publish them; [Immutable membership records in MDS](#immutable-membership-records-in-mds) |
 | A chunk's register starts at its membership record | 1 | ✅ | `Target::create(memberships)`, `Target::initialize()`, `initialize_members()` (`src/target.cpp`); `Backend::create()` and `Backend::resize()` (`src/mds_backend.cpp`): epoch 1, the record's revision, the voter set and each slot's own `member` bit; a replacement for a missing copy is no voter until the membership says so |
-| Reconstruct completes or aborts an interrupted change through the register | 1 | ❌ | [Recovery](#reconstructing-after-loss-of-the-mds-database) |
+| Reconstruct completes or aborts an interrupted change through the register | 1 | ✅ | `ObjectStore::reconstruct()`, `MoveTest`, `ObjectStoreTest`; [Recovery](#reconstructing-after-loss-of-the-mds-database) |
 | Quorum over voters; joint decision for a change of voters | 1 | ✅ | A `Chunk` counts the write quorum, the open, the register's prepare and accept over the voters its members' records name: a majority of `source`, and of `target` as well in a joint change; a non-voter never counts (`Voters`, `src/chunk.cpp`, `Proposer::set_quorum()`, `librawstd/include/rawstd/caspaxos.hpp`; `MirrorQuorumTest`). A leaving member takes no data, accepts the joint value and counts for the previous voters, so the next decision completes a commit that reached only part of them (`MoveTest`); [Completing a commit](#completing-a-commit) |
 | An open follows the registers: a chunk whose members name another membership than the published one is opened on the members of that one | 1 | ✅ | `Chunk::create()`, `RESOLVE_MEMBERSHIP`; `MoveTest`, `MirrorsTest`; [Following a change](#how-a-writer-follows-a-change). A process that holds the chunk open on other members gets `-EINVAL` |
 | A running writer that finds a new membership revision in the register opens the chunk anew, on the members of that one, and repeats what was refused | 1 | ✅ | `Chunk::_expect_membership()`, `Object::_reopen()` (`src/object.cpp`); `MoveTest`, `MirrorsTest`; [Following a change](#how-a-writer-follows-a-change) |
@@ -768,15 +768,19 @@ alone.
    If the target majority cannot be prepared and no member of `source` in the
    prepare majority holds the joint value, the commit was never decided and the
    change is aborted instead, as the [order of the accepts](#completing-a-commit)
-   allows. If neither quorum can be reached, the chunk is left unavailable, its
-   copies untouched, until more OSTs register.
+   allows. If a required majority is unavailable, the MDS publishes no membership
+   for that chunk. Once the missing OSTs are available, rerun
+   `--reconstruct`. Promises and partial accepts survive a failed run.
 3. **Publish.** The MDS records the decided membership: data first, witnesses
-   last, in the order of the slots' indices. A voter the scan did not find is
-   kept as a placeholder with no address. It counts in the denominator and is
+   last. Within each kind the scan order assigns fresh slot indices because
+   an OST stores no peer roster or original index. A voter the scan did not
+   find is kept as a placeholder with no address. It counts in the denominator and is
    never reachable, the same as a degraded chunk in the
    [shipped scan](mds.md#reconstruct--dr), until its slot comes back and is
-   [bound back](#idempotency) to it. Members that left and added members of
-   an aborted change are recorded for release.
+   [bound back](#idempotency) to it. Automatic rebinding is pending.
+   Rerunning the scan with the missing copies present restores their addresses.
+   A closed plan records bounded releases for removed copies that accepted
+   the final value. Unconfirmed copies stay on their OST for reconciliation.
 
 The membership of a joint value does not depend on the records the scan
 misses. Every added member and every member that stays held the add value
@@ -787,8 +791,8 @@ still knows its fate from the add value.
 Reconstruct decides membership only. Which copies hold the newest data is
 decided at the next open by the existing rules: `sync_id` ancestry, the
 reference copy and resync. Data acknowledged after a decided commit is on a
-majority of the target and survives. A witness that lived in the lost
-database is reattached empty through the register.
+majority of the target and survives. A witness lost with the database keeps its place in the denominator.
+Reattaching it through the register is pending.
 
 **Aliasing.** Reconstruct needs no number of the old database: revisions and
 plan ids are UUIDs, so the new MDS cannot draw one the old one did. A plan created

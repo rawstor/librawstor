@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.3.9] - Unreleased
 
+### Added
+
+- `rawstor-mds --reconstruct` recovers interrupted membership changes through the chunk registers after database loss.
+
 ### Fixed
 
 - Reads now carry the chunk configuration epoch and fail with `ESTALE` on a copy with a newer configuration.
