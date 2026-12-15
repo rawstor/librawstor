@@ -96,13 +96,6 @@ struct ScanRecord {
     RawstorObjectMeta meta;
 };
 
-// One register RPC to the scanned copy at index i. A null value prepares
-// the ballot. Returns 1 on success, 0 on refusal or a negative errno.
-using RecoveryExchange = std::function<ssize_t(
-    size_t i, const RawstorObjectBallot&, const RawstorObjectConfig*,
-    RawstorObjectMeta&
-)>;
-
 /*
  * What an object's operation asks for (docs/migration.md, "MDS side"):
  * `migrate` replaces the slots on the entry `from` by ones on `to`, placed
@@ -668,8 +661,8 @@ public:
      * is the truth, the layout is an index over it. Replaces every stored
      * object in one transaction.
      *
-     * Managed chunks use the register, including witness votes. Plain
-     * chunks retain their data copies. Every record groups by
+     * Managed chunks retain the observed phase and witness votes without
+     * changing the register. Plain chunks keep only data. Records group by
      * `obj_id` directly (ScanRecord's own doc comment) -- the topology's
      * own OSTs are dedicated to MDS-managed objects (docs/mds.md), so
      * every id found there is exactly one object's own id, standalone
@@ -691,10 +684,7 @@ public:
      * placement; only a later resize places new chunks under the reset
      * policy.
      */
-    void reconstruct(
-        const std::vector<ScanRecord>& records,
-        const RecoveryExchange& exchange = {}
-    );
+    void reconstruct(const std::vector<ScanRecord>& records);
 };
 
 } // namespace mdsserver

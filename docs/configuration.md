@@ -51,7 +51,6 @@ The one way to run without TLS is to say so, with `--insecure`: see
 | `RAWSTOR_TLS_KEY` | The private key of the certificate, PEM. |
 | `RAWSTOR_TLS_CA` | The CAs a peer's certificate must chain to, PEM; several may be listed. |
 | `RAWSTOR_TLS_CRL` | Optional: a CRL, PEM, checked for the peer's certificate. It must cover the CA. |
-| `RAWSTOR_TLS_RECOVERY_MDS_ID` | Optional on OST. UUID of the MDS allowed to change membership registers during [database recovery](mds.md#reconstruct--dr). Unset by default. |
 | `RAWSTOR_TLS_MDS_ID` | Optional: the id of the MDS this process connects to, a UUID, the last segment of its SPIFFE ID (`0198f1a2-…` for `spiffe://cluster.example/mds/0198f1a2-…`). Every `mds://` connection must then present exactly that ID. |
 
 The SPIFFE ID of a process says what it is:

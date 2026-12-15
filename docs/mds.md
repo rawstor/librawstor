@@ -754,9 +754,8 @@ requests. If that location is unreachable, migration proceeds only with the
 required surviving quorums. A one-copy chunk cannot lose its sole data source.
 A returning slot is checked before rejoining.
 
-After the database is lost, reconstruct prepares each chunk's slots, counts
-quorums from their summaries and ends an interrupted change at its source or
-its target through the register. See [Migration](migration.md#membership-and-local-slot-records)
+After database loss the scan restores the observed revision and phase.
+The migration initiator handles any interrupted change. See [Migration](migration.md#membership-and-local-slot-records)
 and [Reconstruct / DR](#reconstruct--dr).
 
 ## Versions (stage 2)
@@ -1210,7 +1209,7 @@ witness tables being the reason `synchronous=FULL` is non-negotiable.
 rebuild the layout:
   wait a lease (three heartbeat intervals) for the OSTs to register
   for each registered OST: LIST -> live objects, then META for each chunk
-  keep DATA records and group them by object ID and byte offset
+  keep DATA records and managed witnesses and group them by object ID and byte offset
   restore each object's owner UUID and placement slots from the chunk metadata
 ```
 
@@ -1221,7 +1220,7 @@ flowchart TB
         direction LR
         L["LIST live objects"] --> Me["META for each chunk"]
     end
-    Scan --> D{"DATA member?"}
+    Scan --> D{"DATA or managed witness?"}
     D -- yes --> G["Group by object ID and byte offset"]
     G --> DB[("MDS layouts and owner UUIDs")]
 ```
@@ -1236,33 +1235,18 @@ This same scan doubles as a scrub / consistency check. A surviving OST witness v
 from its own record. A lost SQLite witness abstains and retains its place
 in the denominator.
 
-**TLS.** Before running `--reconstruct`, set `RAWSTOR_TLS_RECOVERY_MDS_ID`
-on each participating OST to the UUID in the recovery MDS certificate and
-restart the OST. This grants the named MDS permission to prepare and accept
-membership records on that OST. Remove the setting and restart the OST
-after recovery to revoke the grant. An authorization failure stops recovery.
+**Chunks with reconfiguration.** Stop writers and migration executors
+before the scan. The MDS uses only `LIST` and `META` on OSTs. It restores
+the revision, phase and plan ID from the highest accepted ballot it sees
+for each managed chunk. It matches local votes by voter set UUID, keeping
+missing votes as placeholders. A scan can rebuild the layout without a
+quorum. Opening it for I/O still requires the appropriate quorums.
 
-**Chunks with reconfiguration.** A slot's summary names the voter
-sets of its membership record and their sizes, unreachable members included,
-and says whether the slot belongs to each. After the scan, reconstruct
-prepares every slot of a chunk with a higher ballot, counts quorums from the
-summaries and decides by the value's phase: a settled or half-added chunk
-keeps its source voters, a joint commit is accepted again by both majorities
-and only then settled on its target, and a commit
-that cannot reach its target quorum is aborted if it was never decided. The
-decision fences writers that kept running on a cached revision. A voter the
-scan did not find stays in the published membership as a placeholder, so the
-denominator does not shrink. The MDS publishes the layout in one transaction
-after processing all chunks. A chunk without a quorum has no published
-membership. Opening its object fails with `-EIO`; other objects remain
-available. Restore connectivity and rerun `--reconstruct` to finish recovery.
-Rerun the scan to bind returning voters until automatic rebinding is available.
-The reconstructed database
-knows none of the old revisions or plan ids, so an old executor's plan is
-refused even if it never reached a slot. The operation
-and its plans are lost; running the command
-again starts a new plan. See [Reconstructing after loss of the MDS
-database](migration.md#reconstructing-after-loss-of-the-mds-database).
+The MDS commits the layout in one database transaction. An interrupted
+migration stays in its observed phase. The scan does not renew or recreate
+lost leases, change epochs, or release copies. The migration initiator is
+responsible for handling the lost plan. See [Reconstructing after loss of
+the MDS database](migration.md#reconstructing-after-loss-of-the-mds-database).
 
 **v1 notes (shipped as `rawstor-mds --reconstruct`, scan before serving):**
 
@@ -1504,8 +1488,7 @@ their chunk. They take part in configuration barriers and quorum, but receive
 no data I/O or CoW versions. Version layouts contain DATA members only. Witnesses
 must not turn a failed DATA snapshot into a successful version.
 
-On managed chunks, `--reconstruct` counts witness votes from OSTs and
-reserves missing voters without inventing their ballots. It discards stale
-local witness records for the recovered chunks. Independent witness records
-survive. This is distinct from restarting with the existing MDS
+On managed chunks, `--reconstruct` records witness votes from OSTs and
+reserves missing voters without inventing their ballots. The scan leaves local
+witness records alone. This is distinct from restarting with the existing MDS
 database, which preserves both chunk layouts and native witness records.

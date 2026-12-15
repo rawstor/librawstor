@@ -48,7 +48,6 @@ struct TlsOpts {
     char* ca;
     char* crl;
     char* mds_id;
-    char* recovery_mds_id;
 };
 
 static struct TlsOpts _rawstor_tls = {};
@@ -60,7 +59,6 @@ static void free_tls_opts(struct TlsOpts* tls) {
     free(tls->ca);
     free(tls->crl);
     free(tls->mds_id);
-    free(tls->recovery_mds_id);
     memset(tls, 0, sizeof(*tls));
 }
 
@@ -99,11 +97,6 @@ static int read_tls_opts(struct TlsOpts* tls) {
         res = read_tls_string("RAWSTOR_TLS_MDS_ID", &tls->mds_id);
     }
     if (res == 0) {
-        res = read_tls_string(
-            "RAWSTOR_TLS_RECOVERY_MDS_ID", &tls->recovery_mds_id
-        );
-    }
-    if (res == 0) {
         int given = (tls->trust_domain != NULL) + (tls->cert != NULL) +
                     (tls->key != NULL) + (tls->ca != NULL);
         if (given != 0 && given != 4) {
@@ -113,10 +106,9 @@ static int read_tls_opts(struct TlsOpts* tls) {
                 "together\n"
             );
             res = -EINVAL;
-        } else if (given == 0 && (tls->crl != NULL || tls->mds_id != NULL ||
-                                  tls->recovery_mds_id != NULL)) {
+        } else if (given == 0 && (tls->crl != NULL || tls->mds_id != NULL)) {
             rawstd_error(
-                "Optional TLS parameters need the TLS "
+                "RAWSTOR_TLS_CRL and RAWSTOR_TLS_MDS_ID need the TLS "
                 "settings\n"
             );
             res = -EINVAL;
@@ -132,13 +124,8 @@ static int read_tls_opts(struct TlsOpts* tls) {
 // misconfigured, and which of the two it means is not for us to guess.
 static int check_tls_unset(void) {
     static const char* const names[] = {
-        "RAWSTOR_TLS_TRUST_DOMAIN",
-        "RAWSTOR_TLS_CERT",
-        "RAWSTOR_TLS_KEY",
-        "RAWSTOR_TLS_CA",
-        "RAWSTOR_TLS_CRL",
-        "RAWSTOR_TLS_MDS_ID",
-        "RAWSTOR_TLS_RECOVERY_MDS_ID",
+        "RAWSTOR_TLS_TRUST_DOMAIN", "RAWSTOR_TLS_CERT", "RAWSTOR_TLS_KEY",
+        "RAWSTOR_TLS_CA",           "RAWSTOR_TLS_CRL",  "RAWSTOR_TLS_MDS_ID",
     };
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
         if (getenv(names[i]) != NULL) {
@@ -363,10 +350,6 @@ const char* rawstor_opts_tls_ca(void) {
 
 const char* rawstor_opts_tls_crl(void) {
     return _rawstor_tls.crl;
-}
-
-const char* rawstor_opts_tls_recovery_mds_id(void) {
-    return _rawstor_tls.recovery_mds_id;
 }
 
 const char* rawstor_opts_tls_mds_id(void) {

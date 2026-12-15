@@ -15,9 +15,9 @@ document's own numbering (see [Implementation stages](#implementation-stages));
 | `plan_id`/`plan_gen` in the value; `RELEASE` bounded by the plan; a leftover never adopted | 1 | 🟡 | in the value, and the bounded `RELEASE` ([protocol](protocol.md#bounded-release)); the leftover rules of a plan are not: [Idempotency](#idempotency) |
 | A one-member chunk keeps a register; epoch 0 refused once recorded | 1 | ✅ | [One copy](#a-one-copy-chunk); `src/target.cpp` (`initialize_members()`), `src/slot.cpp` (`Admission::admit()`) |
 | On slots a revision reference, plan guards, a quorum summary and the local role; a new membership needs a higher epoch | 1 | ✅ | `RawstorFrameConfig`, `meta_encode()`, `Slot::_sync_accept()`; [Membership and local slot records](#membership-and-local-slot-records) |
-| MDS-owned immutable membership records; `RESOLVE_OBJECT` returns the published one, `RESOLVE_MEMBERSHIP` an exact one | 1 | ✅ | `mds/src/store.cpp` (`chunks`, `ObjectStore::membership()`), `mds/src/client.cpp`, `Backend::resolve_membership()` (`src/mds_backend.cpp`); settled records only: create, grow and reconstruct publish them; [Immutable membership records in MDS](#immutable-membership-records-in-mds) |
+| MDS-owned immutable membership records; `RESOLVE_OBJECT` returns the published one, `RESOLVE_MEMBERSHIP` an exact one | 1 | ✅ | `mds/src/store.cpp` (`chunks`, `ObjectStore::membership()`), `mds/src/client.cpp`, `Backend::resolve_membership()` (`src/mds_backend.cpp`); create and grow publish settled records, reconstruct preserves the observed phase; [Immutable membership records in MDS](#immutable-membership-records-in-mds) |
 | A chunk's register starts at its membership record | 1 | ✅ | `Target::create(memberships)`, `Target::initialize()`, `initialize_members()` (`src/target.cpp`); `Backend::create()` and `Backend::resize()` (`src/mds_backend.cpp`): epoch 1, the record's revision, the voter set and each slot's own `member` bit; a replacement for a missing copy is no voter until the membership says so |
-| Reconstruct completes or aborts an interrupted change through the register | 1 | ✅ | `ObjectStore::reconstruct()`, `MoveTest`, `ObjectStoreTest`; [Recovery](#reconstructing-after-loss-of-the-mds-database) |
+| Reconstruct rebuilds the observed membership without changing the register | 1 | ✅ | `ObjectStore::reconstruct()`, `MoveTest`, `ObjectStoreTest`; [Recovery](#reconstructing-after-loss-of-the-mds-database) |
 | Quorum over voters; joint decision for a change of voters | 1 | ✅ | A `Chunk` counts the write quorum, the open, the register's prepare and accept over the voters its members' records name: a majority of `source`, and of `target` as well in a joint change; a non-voter never counts (`Voters`, `src/chunk.cpp`, `Proposer::set_quorum()`, `librawstd/include/rawstd/caspaxos.hpp`; `MirrorQuorumTest`). A leaving member takes no data, accepts the joint value and counts for the previous voters, so the next decision completes a commit that reached only part of them (`MoveTest`); [Completing a commit](#completing-a-commit) |
 | An open follows the registers: a chunk whose members name another membership than the published one is opened on the members of that one | 1 | ✅ | `Chunk::create()`, `RESOLVE_MEMBERSHIP`; `MoveTest`, `MirrorsTest`; [Following a change](#how-a-writer-follows-a-change). A process that holds the chunk open on other members gets `-EINVAL` |
 | A running writer that finds a new membership revision in the register opens the chunk anew, on the members of that one, and repeats what was refused | 1 | ✅ | `Chunk::_expect_membership()`, `Object::_reopen()` (`src/object.cpp`); `MoveTest`, `MirrorsTest`; [Following a change](#how-a-writer-follows-a-change) |
@@ -72,8 +72,8 @@ See also: [MDS design](mds.md), [Mirroring](mirroring.md),
   that record's voter sets: their sizes and whether the slot belongs to them,
   never its peers. That is enough to count a quorum after the MDS database is
   lost, so the MDS stays [recoverable by a scan](mds.md#reconstruct--dr):
-  reconstruct finishes an interrupted change through the register, ending at
-  the change's source or its target, and the command can be run again.
+  the scan restores the observed layout. The initiator of an interrupted
+  change is responsible for resolving it.
 
 What the present model fixes, and this design has to make changeable:
 
@@ -149,7 +149,7 @@ Each of `source` and `target` is `{set, data, witnesses, member}`:
 - `set` names the voter set: the revision that first made it count. The
   record a managed chunk is created with names its own revision; a target set
   is named by the joint revision the MDS draws for it when it creates the plan. A set keeps its
-  name in every later value that carries it, reconstruct's included, so slots
+  name in every later value that carries it, so slots
   that last accepted values from before a reconstruct still count towards one
   set.
 - `data`, `witnesses` are the set's size by allocation kind: the quorum
@@ -717,102 +717,41 @@ Publication alone never permits skipping a register round.
 Close/abort reporting retires unused records atomically with plan progress.
 Requests for a retired revision return `-ESTALE`; clients bootstrap from the
 published record and reread the register. Cleanup is per chunk; plans retain
-release targets and snapshots retain their own slots. A reconstructed MDS
-knows none of the old revisions: a client that asks for one gets `-ESTALE`
-and bootstraps from the published record, as for a retired revision.
+release targets and snapshots retain their own slots. After reconstruction, only the
+observed revision published for each managed chunk is available.
 
 ### Reconstructing after loss of the MDS database
 
-A surviving database lets another executor resume the operation. After the
-database is lost, [`--reconstruct`](mds.md#reconstruct--dr) rebuilds the
-layout from the slots and finishes every interrupted change through the
-register, as any proposer would: each chunk ends at the change's **source**
-(the change is aborted) or its **target** (the change is completed). The
-operation, its plans and their leases are lost; the command is run again and
-starts a new plan from whatever the chunk ended at.
+[`--reconstruct`](mds.md#reconstruct--dr) rebuilds the MDS database from
+`LIST` and `META`. Quiesce writers and migration executors before scanning.
+The scan does not fence them, change promises, advance epochs, allocate
+copies or schedule releases.
 
-No new mechanism fences the old deployment. Reconstruct's decisions carry a
-higher ballot and epoch, so a writer or executor that kept running on a
-cached revision gets `-ESTALE` from the register, asks the new MDS for its
-revision, gets `-ESTALE` there too and bootstraps from the published record.
+For each managed chunk, use the highest accepted ballot observed in the
+scan. Preserve its revision, plan ID and phase. A single acceptance does
+not prove a quorum decision. The published layout gives clients the
+locations from which to read the register.
 
-**Per chunk.** The scan finds the chunk's slots on the registered OSTs, data
-and witness alike (a witness kept in the lost MDS database is gone and
-abstains). Every reply carries its phase and summary, so a slot counts towards a voter
-set when its own `source` or `target` names that set with `member` set,
-whichever run or database wrote the slot's value, and the set's size comes from
-any record naming it. The sizes include members
-the scan did not find, so a quorum is never counted among the responders
-alone.
+| Observed phase | Published slots | Voters | Previous voters |
+|---|---|---|---|
+| `settled` | source | source | none |
+| `add` | source and target | source | none |
+| `joint` | source and target | target | source |
 
-1. **Prepare** every slot found with a ballot above any reported. Take the
-   highest accepted value among the replies, as CASPaxos does.
-2. **Decide** by that value's phase. Every value reconstruct writes names a
-   new revision, raises the epoch and is sent to every slot found:
+Match each copy's local member bits by voter set UUID across phases.
+Data slots precede witnesses, in scan order within each kind. An absent
+member has a placeholder with no address. Missing votes in different sets
+get separate placeholders because the scan cannot infer their overlap.
+The scan needs no majority. Clients still need the register quorums for
+I/O. Rerun the scan with returning OSTs present to recover their addresses.
 
-   | Phase of the highest value | Decision | Quorums for prepare and accept |
-   |---|---|---|
-   | `settled` | keep its voters: a settled value with the same `source` | a majority of `source` |
-   | `add` | **abort**: a settled value with `source`, without the added members | a majority of `source` |
-   | `joint` | **complete**: first a joint value with the same sets, then a settled value with `target` as its `source` | the joint value: a majority of `source` and a majority of `target`; the settled one: a majority of `target` |
-
-   A joint value is completed in two decisions, as
-   [completing a commit](#completing-a-commit) and a settle are online. The
-   settled value is proposed only once the joint one is accepted by both
-   majorities: written on a part of the slots, a settled value asks a restart
-   for its own `source` alone, so it must not appear before the old voters are
-   fenced. A restart that meets the joint value, whichever run wrote it, again
-   needs both majorities; one that meets the settled value finds the old
-   voters already fenced by the joint value's epoch.
-
-   If the target majority cannot be prepared and no member of `source` in the
-   prepare majority holds the joint value, the commit was never decided and the
-   change is aborted instead, as the [order of the accepts](#completing-a-commit)
-   allows. If a required majority is unavailable, the MDS publishes no membership
-   for that chunk. Once the missing OSTs are available, rerun
-   `--reconstruct`. Promises and partial accepts survive a failed run.
-3. **Publish.** The MDS records the decided membership: data first, witnesses
-   last. Within each kind the scan order assigns fresh slot indices because
-   an OST stores no peer roster or original index. A voter the scan did not
-   find is kept as a placeholder with no address. It counts in the denominator and is
-   never reachable, the same as a degraded chunk in the
-   [shipped scan](mds.md#reconstruct--dr), until its slot comes back and is
-   [bound back](#idempotency) to it. Automatic rebinding is pending.
-   Rerunning the scan with the missing copies present restores their addresses.
-   A closed plan records bounded releases for removed copies that accepted
-   the final value. Unconfirmed copies stay on their OST for reconciliation.
-
-The membership of a joint value does not depend on the records the scan
-misses. Every added member and every member that stays held the add value
-before the commit was sent ([Commit](#the-change-as-register-decisions)), so
-a member of `source` without it is leaving. A member that missed the commit
-still knows its fate from the add value.
-
-Reconstruct decides membership only. Which copies hold the newest data is
-decided at the next open by the existing rules: `sync_id` ancestry, the
-reference copy and resync. Data acknowledged after a decided commit is on a
-majority of the target and survives. A witness lost with the database keeps its place in the denominator.
-Reattaching it through the register is pending.
-
-**Aliasing.** Reconstruct needs no number of the old database: revisions and
-plan ids are UUIDs, so the new MDS cannot draw one the old one did. A plan created
-there that never reached a slot leaves nothing to scan. An old executor of such
-a plan is refused ([Idempotency](#idempotency)): its decisions name a source
-set that no value of the new database carries once reconstruct has decided, its
-MDS requests name a plan the new MDS does not have, and a copy it allocates
-afterwards names a plan the MDS does not know, so it is kept and reported, never
-adopted. A writer caches records by revision, so a revision of the old database
-is a cache miss, never a wrong layout.
-
-**Restart.** Reconstruct writes nothing the next run depends on besides
-register values. A crash between a decision and its publication, or between
-the joint and settled decisions, leaves a value whose revision the new MDS
-never recorded; the next run treats it like any other value it finds and
-decides by its phase again. Each run publishes revisions of its own.
-
-**From a backup.** A database restored from a backup can be older than the
-slots. Its membership and witness records are discarded and the layout is
-reconstructed as above.
+The operation, owner, lease and complete plan exist only in the lost
+database. The MDS neither recreates them nor chooses an outcome. Renewal
+of a lost plan fails with `-ENOENT`. The migration initiator must handle
+the interruption, including cancellation where the register permits it.
+The executor path for that recovery remains to be implemented. With a
+surviving database, lease expiry permits another executor to claim the
+plan. Expiry alone cannot undo a decided commit.
 
 ## Executor
 
@@ -915,11 +854,8 @@ does not place a chunk on a location where a release of it is pending, so these
 cases are rare, but the bound is what makes them safe.
 
 **A copy of an unknown plan** is never removed by a bounded release.
-Reconstruct sends its decisions to every slot it finds, so a copy it found
-names a revision it published. One it missed is either a slot of an OST that was
-away or, on a `file://` location, a copy an old executor allocated after
-reconstruct: its record names a plan the MDS does not know. Neither is released
-by a plan, which cannot tell a missed member from a leftover. A missed slot may be the only copy of the data behind
+After reconstruction, an unplaced copy can belong to a plan whose records
+were lost. A missed slot may be the only copy of the data behind
 a placeholder, so being placed by no layout is never a reason to release it.
 
 On an OST, the [member digest](mds.md#space-and-the-member-digest) of its next
@@ -944,9 +880,8 @@ the [open's reconciliation](mirroring.md#local-membership-records) gives it:
 in-sync if its `sync_id` and history are current, so that a copy that is the
 only one left can serve, otherwise excluded until a resync from a current
 member. A client holding the placeholder's record meets the new revision on
-its next `-ESTALE`, resolves it and reaches the copy. The MDS proposes
-the decision, as reconstruct does, and publishes the revision once it is
-decided; a decision that fails leaves the placeholder in place and is
+its next `-ESTALE`, resolves it and reaches the copy. The executor proposes
+the decision and the MDS publishes the revision once it is decided; a decision that fails leaves the placeholder in place and is
 retried.
 
 On a `file://` location there is no registration and no digest. A plan that
@@ -1031,7 +966,7 @@ know what they break, and test stands know what to rebuild.
 | API semantics: `width` | Current redundancy comes from MDS membership; copy metadata width is not compared for managed opens | Callers treating local width as current redundancy | Document distinction; size and chunk size remain validated |
 | API semantics: `-EBUSY` | Version and removal refused while a chunk plan is in flight, resize while the object has an operation | Scripts and scheduled snapshots | Document retry behavior |
 | Contract: MDS after open | Resolve an unknown membership revision before using it, including a voter-only change with unchanged addresses | Deployments assuming MDS is needed only at open | Pause acknowledgements until resolved; cached membership supports ordinary I/O |
-| Documentation | MDS owns membership; slots keep a revision reference and a quorum summary; reconstruct completes or aborts a change through the register | Planned migration and recovery sections in `mds.md` | Keep both documents aligned in this change |
+| Documentation | MDS owns membership; slots keep a revision reference and a quorum summary; reconstruct preserves the observed membership and phase | Planned migration and recovery sections in `mds.md` | Keep both documents aligned in this change |
 
 Stage 1 delivers the slot reference and summary, durable MDS bindings,
 resolution protocol and client quorum changes together. Servers are upgraded
@@ -1071,20 +1006,10 @@ Each stage is tested at the layer it adds, through existing interfaces:
   during MDS outages; an unknown revision pauses I/O. A voter-only change
   with unchanged addresses still selects a distinct revision. Local-role
   recovery cannot drop joint quorums or promote non-voters.
-  Every holder of a revision reports the same summary. Reconstruct: lose
-  the database after every step, with one OST of `S` or `S'` missing in
-  turn; the chunk ends at the source before the commit, at the target after a
-  decided one, and is either for a partial one, never at a smaller voter set.
-  A missing voter keeps the denominator. The commit waits for a staying
-  member without the add value. A writer and an executor kept running across
-  reconstruct get `-ESTALE`. Lose the database during fill: reconstruct
-  aborts, by the `add` phase. Lose it after the plan is created, before any slot names the
-  plan: the old executor's decisions find no set of its plan, its MDS requests
-  name a plan the new MDS does not have, and its `RELEASE` names a plan no copy
-  records. Kill reconstruct after
-  every accept of its joint and settled decisions, and between decision and
-  publication, and run it again: a restart that meets the joint value needs
-  both majorities, and a writer of the old voters is refused by the epoch.
+  Every holder of a revision reports the same summary. Lose the database
+  during add, joint and settlement. Check that reconstruction preserves
+  the observed revision and phase, changes no register and schedules no
+  releases. Missing voters keep their place in each quorum.
   Reconstruct with A and a witness while data voter B is away, then lose A:
   when B's OST registers, B is bound back to its placeholder under a new
   revision, never released, and a client holding the placeholder's record
@@ -1098,8 +1023,8 @@ Each stage is tested at the layer it adds, through existing interfaces:
   `-EBUSY` rules, publication and close/abort retirement. Test online open
   between create/add and publish/close, old revisions after another chunk
   advances the counter, and a repeated close report. With the database
-  intact, exercise both-quorum completion. With it lost, reconstruct and run
-  the command again; it starts a new plan from where the chunk ended;
+  intact, exercise both-quorum completion. With it lost, check that the initiator
+  observes the lost lease and handles the interrupted change;
 - stage 3 also: every step repeated after a lost reply and by a second run; a
   decision of an old owner and of a finished plan refused by the register; a
   release from an old plan of a member placed there again by a newer one
@@ -1122,8 +1047,8 @@ Each stage is tested at the layer it adds, through existing interfaces:
    local slot records, without
    peer rosters. Update client configuration, voter-based and joint quorums,
    width handling, local-role recovery, fencing of leaving slots and bounded
-   release. Extend reconstruct to finish an interrupted change through the
-   register. Test live changes against durable MDS records and against a lost
+   release. Rebuild membership from a read-only scan of the slots.
+   Test live changes against durable MDS records and against a lost
    database. Upgrade servers before clients.
 2. **MDS plans.** Add ownership leases, generations, placement and operation
    commands around stage-1 membership records. Include atomic publication,

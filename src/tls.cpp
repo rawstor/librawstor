@@ -105,15 +105,6 @@ void initialize() {
     }
     std::unique_ptr<rawtls::Context> context =
         std::make_unique<rawtls::Context>(config);
-    if (const char* recovery = rawstor_opts_tls_recovery_mds_id()) {
-        rawtls::SpiffeId identity(
-            "spiffe://" + config.trust_domain + "/mds/" + recovery
-        );
-        if (identity.type() != rawtls::Type::mds ||
-            identity.cert_id() != recovery) {
-            RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
-        }
-    }
     std::string mds;
     if (rawstor_opts_tls_mds_id() != nullptr) {
         mds = "spiffe://" + config.trust_domain + "/mds/" +

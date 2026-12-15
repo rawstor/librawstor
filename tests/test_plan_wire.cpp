@@ -774,7 +774,7 @@ TEST_F(MoveTest, an_open_completes_a_half_sent_commit) {
     write_and_check();
 }
 
-TEST_F(MoveTest, reconstruct_completes_a_half_sent_commit_after_database_loss) {
+TEST_F(MoveTest, reconstruct_preserves_a_half_sent_commit_after_database_loss) {
     decide(_old, RAWSTOR_OBJECT_PHASE_ADD, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     _env.stop_mds();
@@ -785,37 +785,28 @@ TEST_F(MoveTest, reconstruct_completes_a_half_sent_commit_after_database_loss) {
     std::vector<rawstor::mdsserver::ScanRecord> copies{
         {make_id(), _id, 0, meta(_old)}, {_local.id, _id, 0, meta(_new)}
     };
-    rebuilt.reconstruct(
-        copies,
-        [&](size_t i, const RawstorObjectBallot& ballot,
-            const RawstorObjectConfig* value, RawstorObjectMeta& reply) {
-            auto target = copy_target(i ? _new : _old);
-            RawstorObjectBallot next{};
-            return rawstor::tests::sync_run(
-                _queue.get(), [&](auto cb, void* data) {
-                    return value ? rawstor_target_sync_accept(
-                                       _queue.get(), target.c_str(), 0, &ballot,
-                                       &next, value, &reply, cb, data
-                                   )
-                                 : rawstor_target_sync_prepare(
-                                       _queue.get(), target.c_str(), 0, &ballot,
-                                       &reply, cb, data
-                                   );
-                }
-            );
-        }
-    );
+    rebuilt.reconstruct(copies);
     const auto layout = rebuilt.open(_id, {});
-    ASSERT_EQ(layout.chunks.at(0).size(), 1u);
-    EXPECT_EQ(rawstd_uuid_cmp(&layout.chunks[0][0].ost_id, &_local.id), 0);
-    const auto current = meta(_new).config;
-    EXPECT_EQ(current.phase, RAWSTOR_OBJECT_PHASE_SETTLED);
-    EXPECT_EQ(
-        memcmp(current.revision, layout.memberships[0].revision.bytes, 16), 0
-    );
-    EXPECT_GT(current.epoch, copies[1].meta.config.epoch);
-    EXPECT_EQ(meta(_old).config.role, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
-    EXPECT_EQ(read(*_queue, copy_target(_new)), "before");
+    ASSERT_EQ(layout.chunks.at(0).size(), 2u);
+    const auto& m = layout.memberships.at(0);
+    EXPECT_EQ(m.phase, RAWSTOR_OBJECT_PHASE_JOINT);
+    EXPECT_EQ(memcmp(m.revision.bytes, _plan.joint_revision, 16), 0);
+    EXPECT_EQ(memcmp(m.plan_id.bytes, _plan.plan_id, 16), 0);
+    EXPECT_TRUE(m.slots[0].prev_voter);
+    EXPECT_FALSE(m.slots[0].voter);
+    EXPECT_FALSE(m.slots[1].prev_voter);
+    EXPECT_TRUE(m.slots[1].voter);
+    EXPECT_TRUE(rebuilt.pending_releases(_id).empty());
+    for (size_t i = 0; i < copies.size(); ++i) {
+        const auto current = meta(i ? _new : _old);
+        const auto& before = copies[i].meta;
+        EXPECT_EQ(current.promised.counter, before.promised.counter);
+        EXPECT_EQ(current.accepted.counter, before.accepted.counter);
+        EXPECT_EQ(current.config.epoch, before.config.epoch);
+        EXPECT_TRUE(
+            rawstor_object_same_membership(&current.config, &before.config, 1)
+        );
+    }
 }
 
 // The writer is open on the old copy alone when the commit reaches it.

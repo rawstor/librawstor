@@ -69,28 +69,6 @@ TEST(
     }
 }
 
-TEST(AuthorizationTest, recovery_grants_only_the_named_mds_register_access) {
-    Connection connection;
-    rawtls::Authorization authorization;
-    connection.identity =
-        rawtls::SpiffeId("spiffe://cluster.example/mds/" + account);
-    auto check = [&](RawstorCommandType cmd, const char* id) {
-        return authorization.check(connection, cmd, nullptr, nullptr, 0, id);
-    };
-    for (auto cmd : {RAWSTOR_CMD_SYNC_PREPARE, RAWSTOR_CMD_SYNC_ACCEPT}) {
-        EXPECT_EQ(check(cmd, nullptr), EACCES);
-        EXPECT_EQ(check(cmd, "018f4e2a-0000-7000-8000-000000000002"), EACCES);
-        EXPECT_EQ(check(cmd, account.c_str()), 0);
-    }
-    for (auto cmd :
-         {RAWSTOR_CMD_READ, RAWSTOR_CMD_WRITE, RAWSTOR_CMD_RELEASE,
-          RAWSTOR_CMD_ALLOCATE}) {
-        EXPECT_EQ(check(cmd, account.c_str()), EACCES);
-    }
-    connection.expiry = 0;
-    EXPECT_EQ(check(RAWSTOR_CMD_SYNC_ACCEPT, account.c_str()), EACCES);
-}
-
 TEST(AuthorizationTest, providers_read_metadata_but_no_data) {
     for (auto type : {rawtls::Type::admin, rawtls::Type::mds}) {
         for (auto command :

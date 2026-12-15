@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `rawstor-mds --reconstruct` recovers interrupted membership changes through the chunk registers after database loss.
+- `rawstor-mds --reconstruct` restores chunk membership, including the phase of an interrupted migration, from a read-only scan of the OSTs.
 
 ### Fixed
 

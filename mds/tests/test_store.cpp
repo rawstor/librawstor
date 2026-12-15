@@ -1413,14 +1413,12 @@ RawstorObjectMeta make_meta(uint64_t size, unsigned width) {
     return meta;
 }
 
-namespace {
-
 struct RecoveryScan {
     RawstdUUID id = make_id();
     RawstdUUID revision = make_id();
     RawstdUUID target = make_id();
     std::vector<ScanRecord> copies;
-    std::vector<RawstorObjectMembershipPhase> decisions;
+    RawstdUUID plan = make_id();
 
     void
     add(bool source, bool destination,
@@ -1430,6 +1428,7 @@ struct RecoveryScan {
         c.epoch = phase == RAWSTOR_OBJECT_PHASE_JOINT ? 5 : 4;
         c.role = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
         c.phase = phase;
+        memcpy(c.plan_id, plan.bytes, 16);
         memcpy(c.revision, revision.bytes, 16);
         memcpy(c.source.revision, id.bytes, 16);
         c.source.data = 1;
@@ -1443,96 +1442,79 @@ struct RecoveryScan {
         m.promised = {8, 1};
         copies.push_back({make_id(), id, 0, m});
     }
-
-    ssize_t operator()(
-        size_t i, const RawstorObjectBallot& ballot,
-        const RawstorObjectConfig* value, RawstorObjectMeta& reply
-    ) {
-        auto& m = copies.at(i).meta;
-        if (!value) {
-            EXPECT_GT(ballot.counter, m.promised.counter);
-            m.promised = ballot;
-        } else {
-            EXPECT_EQ(ballot.counter, m.promised.counter);
-            EXPECT_EQ(ballot.proposer, m.promised.proposer);
-            EXPECT_GT(value->epoch, m.config.epoch);
-            m.accepted = ballot;
-            m.config = *value;
-            decisions.push_back(value->phase);
-        }
-        reply = m;
-        return 1;
-    }
 };
 
-} // namespace
-
-TEST_F(ObjectStoreTest, reconstruct_aborts_add_and_queues_only_added_slot) {
+TEST_F(ObjectStoreTest, reconstruct_preserves_add_without_claiming_the_plan) {
     auto& store = make_store();
     RecoveryScan scan;
     scan.add(false, true, RAWSTOR_OBJECT_PHASE_ADD);
     scan.add(true, false, RAWSTOR_OBJECT_PHASE_ADD);
-    store.reconstruct(scan.copies, std::ref(scan));
+    store.reconstruct(scan.copies);
     auto layout = store.open(scan.id, {});
-    ASSERT_EQ(layout.chunks[0].size(), 1u);
-    EXPECT_EQ(
-        rawstd_uuid_cmp(&layout.chunks[0][0].ost_id, &scan.copies[1].ost_id), 0
-    );
-    auto pending = store.pending_releases(scan.id);
-    ASSERT_EQ(pending.size(), 1u);
-    EXPECT_EQ(rawstd_uuid_cmp(&pending[0].ost, &scan.copies[0].ost_id), 0);
-    const auto& removed = scan.copies[0].meta.config;
-    EXPECT_EQ(removed.role, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
-    EXPECT_EQ(memcmp(removed.plan_id, pending[0].plan_id.bytes, 16), 0);
-    EXPECT_EQ(removed.source.member, 0);
-    EXPECT_EQ(scan.decisions.size(), 2u);
+    const auto& membership = layout.memberships.at(0);
+    EXPECT_EQ(membership.phase, RAWSTOR_OBJECT_PHASE_ADD);
+    EXPECT_EQ(rawstd_uuid_cmp(&membership.revision, &scan.revision), 0);
+    EXPECT_EQ(rawstd_uuid_cmp(&membership.plan_id, &scan.plan), 0);
+    ASSERT_EQ(membership.slots.size(), 2u);
+    EXPECT_FALSE(membership.slots[0].voter);
+    EXPECT_TRUE(membership.slots[1].voter);
+    EXPECT_FALSE(membership.slots[1].prev_voter);
+    EXPECT_TRUE(store.pending_releases(scan.id).empty());
+    EXPECT_EQ(errno_of([&] { store.plan_renew(scan.plan, 1); }), ENOENT);
+    EXPECT_EQ(errno_of([&] { store.remove({}, scan.id); }), EBUSY);
 }
 
-TEST_F(
-    ObjectStoreTest, reconstruct_joint_needs_both_quorums_before_settlement
-) {
+TEST_F(ObjectStoreTest, reconstruct_counts_a_staying_member_in_both_sets) {
     auto& store = make_store();
     RecoveryScan scan;
-    scan.add(true, false, RAWSTOR_OBJECT_PHASE_ADD);
     scan.add(false, true);
-    auto interrupt = [&](size_t i, const RawstorObjectBallot& b,
-                         const RawstorObjectConfig* v,
-                         RawstorObjectMeta& m) -> ssize_t {
-        if (v && i == 0) {
-            return -EIO;
-        }
-        return scan(i, b, v, m);
-    };
-    store.reconstruct(scan.copies, interrupt);
-    ASSERT_EQ(scan.decisions.size(), 1u);
-    EXPECT_EQ(scan.decisions.front(), RAWSTOR_OBJECT_PHASE_JOINT);
-    EXPECT_THROW(store.open(scan.id, {}), std::system_error);
-    scan.decisions.clear();
-    store.reconstruct(scan.copies, std::ref(scan));
-    EXPECT_EQ(
-        scan.decisions,
-        (std::vector<RawstorObjectMembershipPhase>{
-            RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_PHASE_JOINT,
-            RAWSTOR_OBJECT_PHASE_SETTLED, RAWSTOR_OBJECT_PHASE_SETTLED
-        })
-    );
+    scan.add(true, true, RAWSTOR_OBJECT_PHASE_ADD);
+    auto& older = scan.copies.back().meta;
+    older.spec.width = 2;
+    older.promised.counter = 99;
+    auto add = make_id();
+    memcpy(older.config.revision, add.bytes, 16);
+    for (auto& copy : scan.copies)
+        copy.meta.config.target.data = 2;
+    store.reconstruct(scan.copies);
+    auto record = store.membership(scan.id, 0, scan.revision);
+    ASSERT_EQ(record.slots.size(), 2u);
+    EXPECT_EQ(record.membership.phase, RAWSTOR_OBJECT_PHASE_JOINT);
+    EXPECT_TRUE(record.membership.slots[1].prev_voter);
+    EXPECT_TRUE(record.membership.slots[1].voter);
+}
+
+TEST_F(ObjectStoreTest, reconstruct_keeps_joint_without_a_target_majority) {
+    auto& store = make_store();
+    RecoveryScan scan;
+    scan.add(true, false);
+    store.reconstruct(scan.copies);
+    auto record = store.membership(scan.id, 0, scan.revision);
+    ASSERT_EQ(record.slots.size(), 2u);
+    EXPECT_EQ(record.membership.phase, RAWSTOR_OBJECT_PHASE_JOINT);
+    EXPECT_TRUE(record.membership.slots[0].prev_voter);
+    EXPECT_FALSE(record.membership.slots[0].voter);
+    EXPECT_TRUE(record.membership.slots[1].voter);
+    EXPECT_TRUE(rawstd_uuid_is_nil(&record.slots[1].ost_id));
+    EXPECT_TRUE(store.pending_releases(scan.id).empty());
+}
+
+TEST_F(ObjectStoreTest, reconstruct_excludes_former_members_without_release) {
+    auto& store = make_store();
+    RecoveryScan scan;
+    scan.add(false, false, RAWSTOR_OBJECT_PHASE_SETTLED);
+    scan.add(true, false, RAWSTOR_OBJECT_PHASE_SETTLED);
+    store.reconstruct(scan.copies);
+    store.reconstruct(scan.copies);
     auto layout = store.open(scan.id, {});
     ASSERT_EQ(layout.chunks[0].size(), 1u);
     EXPECT_EQ(
         rawstd_uuid_cmp(&layout.chunks[0][0].ost_id, &scan.copies[1].ost_id), 0
     );
-    auto& c = scan.copies[1].meta.config;
-    EXPECT_EQ(memcmp(c.revision, layout.memberships[0].revision.bytes, 16), 0);
-    EXPECT_EQ(memcmp(c.source.revision, scan.target.bytes, 16), 0);
-    EXPECT_TRUE(rawstor_object_voter_set_empty(&c.target));
-    auto previous = layout.memberships[0].revision;
-    store.reconstruct(scan.copies, std::ref(scan));
-    layout = store.open(scan.id, {});
-    EXPECT_NE(rawstd_uuid_cmp(&previous, &layout.memberships[0].revision), 0);
-    ASSERT_EQ(layout.chunks[0].size(), 1u);
     EXPECT_EQ(
-        rawstd_uuid_cmp(&layout.chunks[0][0].ost_id, &scan.copies[1].ost_id), 0
+        rawstd_uuid_cmp(&layout.memberships[0].revision, &scan.revision), 0
     );
+    EXPECT_TRUE(store.pending_releases(scan.id).empty());
 }
 
 TEST_F(ObjectStoreTest, reconstruct_keeps_absent_votes_and_counts_the_witness) {
@@ -1542,14 +1524,13 @@ TEST_F(ObjectStoreTest, reconstruct_keeps_absent_votes_and_counts_the_witness) {
     auto& c = scan.copies.front().meta.config;
     c.source.data = 2;
     c.source.witnesses = 1;
-    store.reconstruct(scan.copies, std::ref(scan));
-    EXPECT_EQ(errno_of([&] { store.open(scan.id, {}); }), EIO);
-    EXPECT_TRUE(scan.decisions.empty());
+    store.reconstruct(scan.copies);
+    EXPECT_EQ(store.open(scan.id, {}).chunks.at(0).size(), 3u);
     auto witness = scan.copies.front();
     witness.meta.member_role = RAWSTOR_MEMBER_WITNESS;
     witness.ost_id = make_id();
     scan.copies.insert(scan.copies.begin(), witness);
-    store.reconstruct(scan.copies, std::ref(scan));
+    store.reconstruct(scan.copies);
     auto layout = store.open(scan.id, {});
     ASSERT_EQ(layout.chunks[0].size(), 3u);
     EXPECT_EQ(layout.descriptor.policy.width, 2u);
@@ -1560,116 +1541,14 @@ TEST_F(ObjectStoreTest, reconstruct_keeps_absent_votes_and_counts_the_witness) {
     EXPECT_EQ(rawstd_uuid_cmp(&layout.chunks[0][2].ost_id, &witness.ost_id), 0);
 }
 
-TEST_F(ObjectStoreTest, reconstruct_cannot_rollback_a_joint_value_on_source) {
-    auto& store = make_store();
-    RecoveryScan scan;
-    scan.add(true, false);
-    store.reconstruct(scan.copies, std::ref(scan));
-    EXPECT_EQ(errno_of([&] { store.open(scan.id, {}); }), EIO);
-    EXPECT_TRUE(scan.decisions.empty());
-}
-
-TEST_F(
-    ObjectStoreTest,
-    reconstruct_does_not_publish_a_minority_or_block_other_objects
-) {
-    auto& store = make_store();
-    RecoveryScan scan;
-    scan.add(true, false, RAWSTOR_OBJECT_PHASE_SETTLED);
-    scan.copies.front().meta.config.source.data = 3;
-    auto healthy = make_id();
-    scan.copies.push_back({make_id(), healthy, 0, make_meta(chunk_size, 1)});
-    store.reconstruct(scan.copies, std::ref(scan));
-    EXPECT_EQ(errno_of([&] { store.open(scan.id, {}); }), EIO);
-    EXPECT_EQ(store.open(healthy, {}).chunks.size(), 1u);
-    EXPECT_TRUE(scan.decisions.empty());
-    EXPECT_TRUE(store.pending_releases(scan.id).empty());
-}
-
-TEST_F(ObjectStoreTest, reconstruct_fails_on_register_permission_denied) {
-    auto& store = make_store();
-    RecoveryScan scan;
-    scan.add(true, false, RAWSTOR_OBJECT_PHASE_SETTLED);
-    EXPECT_EQ(
-        errno_of([&] {
-            store.reconstruct(scan.copies, [](auto&&...) { return -EACCES; });
-        }),
-        EACCES
-    );
-}
-
-TEST_F(ObjectStoreTest, reconstruct_refuses_a_competing_proposer) {
-    auto& store = make_store();
-    RecoveryScan scan;
-    scan.add(true, false, RAWSTOR_OBJECT_PHASE_SETTLED);
-    EXPECT_EQ(
-        errno_of([&] {
-            store.reconstruct(scan.copies, [](auto&&...) { return 0; });
-        }),
-        EAGAIN
-    );
-    EXPECT_THROW(store.open(scan.id, {}), std::system_error);
-}
-
-TEST_F(
-    ObjectStoreTest, reconstruct_aborts_uncommitted_joint_without_target_quorum
-) {
-    auto& store = make_store();
-    RecoveryScan scan;
-    scan.add(true, false, RAWSTOR_OBJECT_PHASE_ADD);
-    scan.add(false, true);
-    for (auto& copy : scan.copies) {
-        copy.meta.config.target.data = 3;
-    }
-    store.reconstruct(scan.copies, std::ref(scan));
-    auto layout = store.open(scan.id, {});
-    ASSERT_EQ(layout.chunks[0].size(), 1u);
-    EXPECT_EQ(
-        rawstd_uuid_cmp(&layout.chunks[0][0].ost_id, &scan.copies[0].ost_id), 0
-    );
-    for (const auto& phase : scan.decisions) {
-        EXPECT_EQ(phase, RAWSTOR_OBJECT_PHASE_SETTLED);
-    }
-}
-
-TEST_F(
-    ObjectStoreTest, reconstruct_rejects_conflicting_summaries_before_accept
-) {
+TEST_F(ObjectStoreTest, reconstruct_rejects_conflicting_summaries) {
     auto& store = make_store();
     RecoveryScan scan;
     scan.add(true, false);
     scan.add(false, true);
     scan.copies[1].meta.config.source.data = 3;
     EXPECT_EQ(
-        errno_of([&] { store.reconstruct(scan.copies, std::ref(scan)); }),
-        ENOTRECOVERABLE
-    );
-    EXPECT_TRUE(scan.decisions.empty());
-}
-
-TEST_F(ObjectStoreTest, reconstruct_restarts_after_a_partial_settlement) {
-    auto& store = make_store();
-    RecoveryScan scan;
-    scan.add(true, false);
-    scan.add(false, true);
-    auto interrupt = [&](size_t i, const RawstorObjectBallot& b,
-                         const RawstorObjectConfig* v,
-                         RawstorObjectMeta& m) -> ssize_t {
-        if (v && i == 0 && v->phase == RAWSTOR_OBJECT_PHASE_SETTLED) {
-            RAWSTD_THROW_SYSTEM_ERROR(ECANCELED);
-        }
-        return scan(i, b, v, m);
-    };
-    EXPECT_EQ(
-        errno_of([&] { store.reconstruct(scan.copies, interrupt); }), ECANCELED
-    );
-    EXPECT_EQ(scan.copies[1].meta.config.phase, RAWSTOR_OBJECT_PHASE_SETTLED);
-    scan.copies.erase(scan.copies.begin());
-    store.reconstruct(scan.copies, std::ref(scan));
-    auto layout = store.open(scan.id, {});
-    ASSERT_EQ(layout.chunks[0].size(), 1u);
-    EXPECT_EQ(
-        rawstd_uuid_cmp(&layout.chunks[0][0].ost_id, &scan.copies[0].ost_id), 0
+        errno_of([&] { store.reconstruct(scan.copies); }), ENOTRECOVERABLE
     );
 }
 
