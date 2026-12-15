@@ -25,7 +25,7 @@ The implementation stages below link to the corresponding PRs.
 
 | Feature | Stage | Status | Where |
 |---|---|---|---|
-| Nested completion dispatch and `submit_pending()` | 1 | ❌ | `librawio/src/uring_queue.cpp`, `librawio/tests/test_multiplex.cpp` |
+| Non-blocking `submit()` | 1 | ✅ | `librawio/src/uring_queue.cpp`, `librawio/tests/test_basics.cpp` |
 | `RAWLOGS1` format, `IoUringDevice` and `AdaptiveMap` | 2 | ❌ | `librawlogstore/include/rawlogstore/{types,block_device,adaptive_map}.hpp`, `librawlogstore/tests/test_primitives.cpp` |
 | Bounded TLA+ recovery and snapshot models with TLC CI | 3 | ❌ | `spec/RawLogStore*.tla`, `.github/workflows/logstore-tla.yml` |
 | Store lifecycle, allocation, object metadata, discard, group commit and crash recovery | 4a | ❌ | `librawlogstore/src/{store,io,flush,recovery}.cpp` |
@@ -36,7 +36,7 @@ The implementation stages below link to the corresponding PRs.
 
 ### Implementation stages
 
-1. **Stage 1 ([#885](https://github.com/rawstor/librawstor/pull/885))** keeps completion tokens alive across nested `wait()` calls, adds `submit_pending()` and tests nested dispatch.
+1. **Stage 1 ([#885](https://github.com/rawstor/librawstor/pull/885))** adds best-effort `submit()` to flush queued SQEs without waiting or dispatching completions (needed to keep double-buffered write pipelining overlapped with RAM staging).
 2. **Stage 2 ([#886](https://github.com/rawstor/librawstor/pull/886))** adds the library build, format types, direct device I/O with exclusive locking, the extent and dense mapping modes, and unit tests.
 3. **Stage 3 ([#887](https://github.com/rawstor/librawstor/pull/887))** checks bounded replay and snapshot models in CI, including negative controls.
 4. **Stage 4** builds the storage engine in three steps.

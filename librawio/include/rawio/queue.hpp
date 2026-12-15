@@ -195,6 +195,13 @@ public:
     virtual void wait() = 0;
 
     virtual void wait_timeout(unsigned int msec) = 0;
+
+    // Best-effort submission of the operations queued so far, without
+    // waiting or dispatching completions: it only makes them start earlier
+    // than the next wait()/wait_timeout() would. Callers must keep driving
+    // the queue to observe the outcome, and must not resubmit an operation
+    // on the assumption that this call failed to start it.
+    virtual void submit() noexcept = 0;
 };
 
 } // namespace rawio

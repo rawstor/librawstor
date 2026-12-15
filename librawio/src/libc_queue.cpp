@@ -984,6 +984,16 @@ void Queue::_wait(int msec) {
     }
 }
 
+void Queue::submit() noexcept {
+    // Starts what is in the submission queue the way wait() would, but
+    // leaves the completion queue alone: nothing is dispatched here.
+    try {
+        _submit();
+    } catch (const std::exception& e) {
+        rawstd_warning("Failed to submit: %s\n", e.what());
+    }
+}
+
 void Queue::wait() {
     _wait(-1);
 }
