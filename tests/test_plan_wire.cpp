@@ -850,6 +850,100 @@ TEST_F(ExecutorTest, the_public_call_migrates_an_object) {
     );
 }
 
+// A mirrored chunk on four locations: its member `leaving_index` is replaced,
+// whether a copy or the witness of an even width.
+void mirrored_move(
+    unsigned int width, size_t members, size_t leaving_index,
+    unsigned int mds_port
+) {
+    rawstor::tests::TmpDir dirs[3];
+    const char* ids[3] = {
+        "018f4e2a-0000-7000-8000-000000000011",
+        "018f4e2a-0000-7000-8000-000000000012",
+        "018f4e2a-0000-7000-8000-000000000013"
+    };
+    const char* hosts[3] = {"host2", "host3", "host4"};
+    std::vector<rawstor::mdsserver::TopologyOST> extra;
+    for (size_t i = 0; i < 3; ++i) {
+        rawstor::mdsserver::TopologyOST ost{};
+        ASSERT_GE(rawstd_uuid_from_string(&ost.id, ids[i]), 0);
+        ost.location = dirs[i].uri();
+        ost.weight = 100;
+        ost.path[0] = "dc1";
+        ost.path[1] = "row1";
+        ost.path[2] = "rack1";
+        ost.path[3] = hosts[i];
+        extra.push_back(ost);
+    }
+    rawstor::tests::ObjectEnv env(mds_port, mds_port + 1, extra);
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(16);
+
+    RawstorObjectSpec spec{};
+    spec.size = chunk_size;
+    spec.chunk_size = chunk_size;
+    spec.width = width;
+    spec.failure_domain = RAWSTOR_OBJ_DOMAIN_OST;
+    const RawstdUUID id = make_id();
+    RawstdUUIDString text;
+    rawstd_uuid_to_string(&id, &text);
+    const std::string object = env.location() + "/" + text;
+    {
+        rawstor::Target t(rawstd::URI::uriv(object.c_str()));
+        run(*queue, t.create(*queue, spec));
+    }
+    write(*queue, object, "mirror");
+
+    auto mds =
+        run(*queue, rawstor::Slot::create(*queue, rawstd::URI(env.location())));
+    const auto before = run(*queue, mds->resolve_membership(id, 0, {}));
+    ASSERT_EQ(before.slots.size(), members);
+    const RawstdUUID leaving = before.slots[leaving_index].ost_id;
+
+    rawstor::MigrateOptions options;
+    options.from = leaving;
+    options.attempts = 1;
+    const rawstor::MigrateResult moved =
+        run(*queue, rawstor::migrate_object(
+                        *queue, rawstd::URI(env.location()), id, spec.size,
+                        spec.chunk_size, options
+                    ));
+    EXPECT_EQ(moved.moved, 1u);
+    EXPECT_TRUE(moved.failed.empty());
+
+    const auto after = run(*queue, mds->resolve_membership(id, 0, {}));
+    ASSERT_EQ(after.slots.size(), members);
+    EXPECT_EQ(after.membership.phase, RAWSTOR_OBJECT_PHASE_SETTLED);
+    for (const auto& slot : after.slots) {
+        EXPECT_NE(rawstd_uuid_cmp(&slot.ost_id, &leaving), 0);
+        if (slot.member_role != RAWSTOR_MEMBER_DATA) {
+            continue;
+        }
+        // Every copy of the chunk holds what was written.
+        EXPECT_EQ(
+            read(
+                *queue, rawstor::mds::slot_location(slot).str() + "/" + text,
+                RAWSTOR_FORCE | RAWSTOR_READONLY
+            ),
+            "mirror"
+        ) << rawstor::mds::slot_location(slot).str();
+    }
+    // The object is whole through the MDS, and takes writes on its new
+    // members.
+    EXPECT_EQ(read(*queue, object), "mirror");
+    write(*queue, object, "again!");
+    EXPECT_EQ(read(*queue, object), "again!");
+    run(*queue, mds->close());
+}
+
+TEST(MirrorMoveTest, a_member_of_a_mirrored_chunk_is_replaced) {
+    mirrored_move(3, 3, 0, 8884);
+}
+
+// An even width has a witness: it moves like a copy, with nothing to fill.
+TEST(MirrorMoveTest, the_witness_of_a_mirrored_chunk_is_replaced) {
+    mirrored_move(2, 3, 2, 8886);
+}
+
 // A second run of the same plan finds it done.
 TEST_F(ExecutorTest, a_finished_plan_is_done_again_without_harm) {
     move();
