@@ -380,6 +380,12 @@ public:
     rawstd::Task<MigrateResult>
     migrate(rawio::Queue& queue, const MigrateOptions& options) const;
 
+    // Gives every chunk of an mds:// object `options.width` data copies
+    // (docs/migration.md, "Changing the number of mirrors"); EINVAL for any
+    // other target.
+    rawstd::Task<MigrateResult>
+    mirrors(rawio::Queue& queue, const MirrorsOptions& options) const;
+
     // Makes `account` the owner of the object (docs/accounts.md): of every
     // member's own record and the MDS layout for an mds:// target. EINVAL for
     // the nil account. Repeating it after a failure finishes the job.

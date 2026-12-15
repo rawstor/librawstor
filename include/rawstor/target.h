@@ -1261,6 +1261,36 @@ int rawstor_target_migrate(
 ) RAWSTOR_NOEXCEPT;
 
 /**
+ * @brief Asynchronously give every chunk of an mds:// object a number of
+ * copies.
+ *
+ * Grows the chunks that have fewer than @p width data copies and shrinks those
+ * that have more, one plan per chunk (docs/migration.md). The witness follows
+ * the parity of the width. A shrink removes members on closed locations
+ * first, then the fullest. Chunks that have @p width copies are left alone.
+ * A run that leaves chunks unchanged gives the operation up, so the width
+ * the object was created with stays what it was.
+ *
+ * @param queue     Queue used to drive the asynchronous operation.
+ * @param target    An mds://host:port/<id> target; anything else fails with
+ *                  -EINVAL.
+ * @param width     The number of data copies, 1 to 255.
+ * @param parallel  How many chunks are changed at a time; 0 means one.
+ * @param attempts  How many times a chunk is tried; 0 means three.
+ * @param cb        Callback invoked on completion, as for
+ *                  rawstor_target_migrate().
+ * @param data      User-defined context pointer passed unchanged to @p cb.
+ *
+ * @return 0 if the operation was successfully queued; negative errno on
+ *         immediate failure (in which case @p cb is never invoked).
+ */
+int rawstor_target_mirrors(
+    RawIOQueue* queue, const char* target, unsigned int width,
+    unsigned int parallel, unsigned int attempts,
+    int (*cb)(ssize_t result, void* data), void* data
+) RAWSTOR_NOEXCEPT;
+
+/**
  * @brief Asynchronously export an object, or one of its versions, to a file.
  *
  * Reads the whole of @p target, opened read-only, into the file @p path:

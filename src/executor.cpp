@@ -90,23 +90,23 @@ rawstd::Task<Outcome> move_chunk(
 
 } // namespace
 
-rawstd::Task<MigrateResult> migrate_object(
+namespace {
+
+// The operation `ask` describes, carried out on every chunk of the object.
+rawstd::Task<MigrateResult> run_operation(
     rawio::Queue& queue, const rawstd::URI& mds, const RawstdUUID& id,
-    uint64_t size, uint64_t chunk_size, const MigrateOptions& options
+    uint64_t size, uint64_t chunk_size, RawstorFrameObjOperationPayload ask,
+    unsigned int parallel, unsigned int attempts
 ) {
-    if (chunk_size == 0 || size == 0 || rawstd_uuid_is_nil(&options.from)) {
+    if (chunk_size == 0 || size == 0) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
     std::unique_ptr<Slot> slot = co_await Slot::create(queue, mds);
     MigrateResult result;
     std::exception_ptr error;
     try {
-        RawstorFrameObjOperationPayload ask{};
         copy_uuid(id, ask.id);
         copy_uuid(fresh_uuid(), ask.operation_id);
-        copy_uuid(options.from, ask.from_ost);
-        copy_uuid(options.to, ask.to_ost);
-        ask.type = RAWSTOR_OBJ_OPERATION_MIGRATE;
         // The operation the object has, if it has one that asks for the same.
         const RawstorFrameObjOperationPayload operation =
             co_await slot->operation_start(ask);
@@ -117,14 +117,14 @@ rawstd::Task<MigrateResult> migrate_object(
         for (uint64_t offset = 0; offset < size; offset += chunk_size) {
             offsets.push_back(offset);
         }
-        const size_t width = std::max(1u, options.parallel);
+        const size_t width = std::max(1u, parallel);
         for (size_t first = 0; first < offsets.size(); first += width) {
             const size_t count = std::min(width, offsets.size() - first);
             std::vector<Outcome> outcomes(count, Outcome::FAILED);
             co_await rawstd::gather(count, [&](size_t i) -> rawstd::Task<void> {
                 outcomes[i] = co_await move_chunk(
                     queue, mds, *slot, id, offsets[first + i], operation_id,
-                    owner, options.attempts
+                    owner, attempts
                 );
             });
             for (size_t i = 0; i < count; ++i) {
@@ -142,10 +142,17 @@ rawstd::Task<MigrateResult> migrate_object(
             }
         }
 
-        // A run that ends with chunks it could not change is finished all the
-        // same: the object takes a resize again, and another run takes the
-        // chunks up.
+        // A change of the number of mirrors that did not reach every chunk
+        // is given up, so that the object keeps the width it had; a
+        // migration is finished all the same. Either way the object takes a
+        // resize again, and another run takes the chunks up.
         try {
+            if (ask.type == RAWSTOR_OBJ_OPERATION_MIRRORS &&
+                !result.failed.empty()) {
+                co_await slot->operation_step(
+                    RAWSTOR_CMD_OBJ_OPERATION_ABORT, id, operation_id
+                );
+            }
             co_await slot->operation_step(
                 RAWSTOR_CMD_OBJ_OPERATION_FINISH, id, operation_id
             );
@@ -163,6 +170,41 @@ rawstd::Task<MigrateResult> migrate_object(
         std::rethrow_exception(error);
     }
     co_return result;
+}
+
+} // namespace
+
+rawstd::Task<MigrateResult> migrate_object(
+    rawio::Queue& queue, const rawstd::URI& mds, const RawstdUUID& id,
+    uint64_t size, uint64_t chunk_size, const MigrateOptions& options
+) {
+    if (rawstd_uuid_is_nil(&options.from)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    RawstorFrameObjOperationPayload ask{};
+    copy_uuid(options.from, ask.from_ost);
+    copy_uuid(options.to, ask.to_ost);
+    ask.type = RAWSTOR_OBJ_OPERATION_MIGRATE;
+    co_return co_await run_operation(
+        queue, mds, id, size, chunk_size, ask, options.parallel,
+        options.attempts
+    );
+}
+
+rawstd::Task<MigrateResult> mirrors_object(
+    rawio::Queue& queue, const rawstd::URI& mds, const RawstdUUID& id,
+    uint64_t size, uint64_t chunk_size, const MirrorsOptions& options
+) {
+    if (options.width == 0 || options.width > UINT8_MAX) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    RawstorFrameObjOperationPayload ask{};
+    ask.type = RAWSTOR_OBJ_OPERATION_MIRRORS;
+    ask.width = static_cast<uint8_t>(options.width);
+    co_return co_await run_operation(
+        queue, mds, id, size, chunk_size, ask, options.parallel,
+        options.attempts
+    );
 }
 
 } // namespace rawstor

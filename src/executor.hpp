@@ -32,6 +32,13 @@ struct MigrateResult {
     std::vector<uint64_t> failed;
 };
 
+struct MirrorsOptions {
+    // The number of data copies every chunk of the object is to have.
+    unsigned int width = 0;
+    unsigned int parallel = 1;
+    unsigned int attempts = 3;
+};
+
 /*
  * Moves the slots of the object `id` of the MDS at `mds` off the location
  * `options.from`, one plan per chunk (docs/migration.md, "Migrating a disk").
@@ -41,6 +48,18 @@ struct MigrateResult {
 rawstd::Task<MigrateResult> migrate_object(
     rawio::Queue& queue, const rawstd::URI& mds, const RawstdUUID& id,
     uint64_t size, uint64_t chunk_size, const MigrateOptions& options
+);
+
+/*
+ * Gives every chunk of the object `options.width` copies: grows the chunks
+ * that have fewer and shrinks the ones that have more (docs/migration.md,
+ * "Changing the number of mirrors"). Chunks that have that many are skipped.
+ * A run that leaves chunks unchanged gives the operation up, so that the width
+ * of the object stays what it was.
+ */
+rawstd::Task<MigrateResult> mirrors_object(
+    rawio::Queue& queue, const rawstd::URI& mds, const RawstdUUID& id,
+    uint64_t size, uint64_t chunk_size, const MirrorsOptions& options
 );
 
 } // namespace rawstor

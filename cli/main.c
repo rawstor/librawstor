@@ -114,6 +114,8 @@ static void object_usage(void) {
         "  import                Create an object from a file\n"
         "  list(ls)              List rawstor objects\n"
         "  migrate               Move an mds:// object off a location\n"
+        "  mirrors               Change the number of copies of an mds:// "
+        "object\n"
         "  remove(rm)            Remove rawstor object\n"
         "  resize                Grow an mds:// object\n"
         "  resolve               Resolve a mirrored object's split brain\n"
@@ -1335,6 +1337,119 @@ static int command_migrate(int argc, char** argv) {
 
     return rawstor_cli_migrate(
         target_arg, from_arg, to_arg, (unsigned int)parallel,
+        (unsigned int)attempts
+    );
+}
+
+static void command_mirrors_usage(void) {
+    fprintf(
+        stdout,
+        "Rawstor CLI " PACKAGE_VERSION "\n"
+        "\n"
+        "usage: rawstor [options] object mirrors TARGET WIDTH "
+        "[command_options]\n"
+        "\n"
+        "Gives every chunk of an mds:// object WIDTH data copies, one chunk "
+        "at a\n"
+        "time, while the object stays open and writable. The witness follows "
+        "the\n"
+        "parity of the width. A run that leaves chunks unchanged gives the "
+        "change\n"
+        "up, so the object keeps the width it had.\n"
+        "\n"
+        "  TARGET                An mds://host:port/<id> target.\n"
+        "  WIDTH                 The number of data copies (1 to 255).\n"
+        "\n"
+        "command options:\n"
+        "  --parallel N          Chunks changed at a time (default 1).\n"
+        "  --attempts N          Tries per chunk before it is given up "
+        "(default 3).\n"
+        "  -h, --help            Show this help message and exit\n"
+    );
+};
+
+static int command_mirrors(int argc, char** argv) {
+    enum { opt_parallel = 1000, opt_attempts };
+    const char* optstring = "h";
+    struct option longopts[] = {
+        {"help", no_argument, NULL, 'h'},
+        {"parallel", required_argument, NULL, opt_parallel},
+        {"attempts", required_argument, NULL, opt_attempts},
+        {},
+    };
+
+    char* target_arg = NULL;
+    unsigned long parallel = 0;
+    unsigned long attempts = 0;
+    optind = 0;
+    while (1) {
+        int c = getopt_long(argc, argv, optstring, longopts, NULL);
+        if (c == -1) {
+            break;
+        }
+
+        char* end = NULL;
+        switch (c) {
+        case 'h':
+            command_mirrors_usage();
+            return EXIT_SUCCESS;
+
+        case opt_parallel:
+        case opt_attempts: {
+            unsigned long value = strtoul(optarg, &end, 10);
+            if (*optarg == '\0' || *end != '\0' || value == 0 || value > 4096) {
+                fprintf(stderr, "Invalid number: %s\n", optarg);
+                return EX_USAGE;
+            }
+            if (c == opt_parallel) {
+                parallel = value;
+            } else {
+                attempts = value;
+            }
+            break;
+        }
+
+        default:
+            return EX_USAGE;
+        }
+    }
+
+    if (optind < argc) {
+        int tres = take_target(argc, argv, &target_arg);
+        if (tres != 0) {
+            return tres;
+        }
+    }
+
+    if (target_arg == NULL) {
+        fprintf(stderr, "target required\n");
+        return EX_USAGE;
+    }
+
+    if (optind >= argc) {
+        fprintf(stderr, "width required\n");
+        return EX_USAGE;
+    }
+    char* end = NULL;
+    unsigned long width = strtoul(argv[optind], &end, 10);
+    if (*argv[optind] == '\0' || *end != '\0' || width == 0 || width > 255) {
+        fprintf(stderr, "Invalid width: %s\n", argv[optind]);
+        return EX_USAGE;
+    }
+    optind++;
+
+    if (optind < argc) {
+        fprintf(stderr, "Unexpected argument: %s\n", argv[optind]);
+        return EX_USAGE;
+    }
+
+    int status = initialize_storage();
+    if (status != EXIT_SUCCESS) {
+        return status;
+    }
+
+    return rawstor_cli_mirrors(
+        target_arg, (unsigned int)width, (unsigned int)parallel,
         (unsigned int)attempts
     );
 }
@@ -2714,6 +2829,8 @@ static int run_object(int argc, char** argv) {
         return command_list(argc, argv);
     } else if (strcmp(sub, "migrate") == 0) {
         return command_migrate(argc, argv);
+    } else if (strcmp(sub, "mirrors") == 0) {
+        return command_mirrors(argc, argv);
     } else if (strcmp(sub, "remove") == 0 || strcmp(sub, "rm") == 0) {
         return command_remove(argc, argv, TARGET_OBJECT);
     } else if (strcmp(sub, "resize") == 0) {

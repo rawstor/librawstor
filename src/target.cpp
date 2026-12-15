@@ -979,13 +979,19 @@ rawstd::DetachedTask launch_transfer_op_coro(
     }
 }
 
-rawstd::DetachedTask launch_migrate_op_coro(
-    rawstor::Target t, rawio::Queue* queue, rawstor::MigrateOptions options,
+// Carries out the change of an object's members (a migration, or a change of
+// the number of mirrors) and reports it to `cb`: the number of chunks changed,
+// or -ECANCELED when some could not be.
+rawstd::DetachedTask launch_change_op_coro(
+    rawstor::Target t, rawio::Queue* queue, bool mirrors,
+    rawstor::MigrateOptions migrate, rawstor::MirrorsOptions mirror,
     int (*cb)(ssize_t result, void* data), void* data
 ) {
     ssize_t result = 0;
     try {
-        const rawstor::MigrateResult done = co_await t.migrate(*queue, options);
+        const rawstor::MigrateResult done =
+            mirrors ? co_await t.mirrors(*queue, mirror)
+                    : co_await t.migrate(*queue, migrate);
         for (uint64_t offset : done.failed) {
             rawstd_error(
                 "Chunk at %llu was not changed\n",
@@ -2133,6 +2139,19 @@ Target::migrate(rawio::Queue& queue, const MigrateOptions& options) const {
     );
 }
 
+rawstd::Task<MigrateResult>
+Target::mirrors(rawio::Queue& queue, const MirrorsOptions& options) const {
+    if (is_logical_chunk(_uris) || _uris.size() != 1 ||
+        _uris.front().scheme() != "mds") {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    const RawstorObjectSpec shape = co_await spec(queue);
+    co_return co_await mirrors_object(
+        queue, strip_path(_uris.front()), uuid_from_target(_uris.front()),
+        shape.size, shape.chunk_size, options
+    );
+}
+
 rawstd::Task<void>
 Target::transfer(rawio::Queue& queue, const RawstdUUID& account) const {
     if (is_logical_chunk(_uris)) {
@@ -2388,8 +2407,46 @@ int rawstor_target_migrate(
             options.attempts = attempts;
         }
         rawstor::Target t(rawstd::URI::uriv(target));
-        launch_migrate_op_coro(
-            std::move(t), static_cast<rawio::Queue*>(queue), options, cb, data
+        launch_change_op_coro(
+            std::move(t), static_cast<rawio::Queue*>(queue), false, options,
+            rawstor::MirrorsOptions{}, cb, data
+        );
+        rawstd::DetachedTask::rethrow_if_pending();
+        return 0;
+    } catch (const std::system_error& e) {
+        return -e.code().value();
+    } catch (const std::bad_alloc& e) {
+        return -ENOMEM;
+    } catch (const std::exception& e) {
+        rawstd_error("%s\n", e.what());
+        return -EINVAL;
+    } catch (...) {
+        rawstd_error("Unexpected error\n");
+        return -EINVAL;
+    }
+}
+
+int rawstor_target_mirrors(
+    RawIOQueue* queue, const char* target, unsigned int width,
+    unsigned int parallel, unsigned int attempts,
+    int (*cb)(ssize_t result, void* data), void* data
+) noexcept {
+    try {
+        if (width == 0 || width > UINT8_MAX) {
+            return -EINVAL;
+        }
+        rawstor::MirrorsOptions options;
+        options.width = width;
+        if (parallel != 0) {
+            options.parallel = parallel;
+        }
+        if (attempts != 0) {
+            options.attempts = attempts;
+        }
+        rawstor::Target t(rawstd::URI::uriv(target));
+        launch_change_op_coro(
+            std::move(t), static_cast<rawio::Queue*>(queue), true,
+            rawstor::MigrateOptions{}, options, cb, data
         );
         rawstd::DetachedTask::rethrow_if_pending();
         return 0;
