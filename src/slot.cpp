@@ -156,7 +156,9 @@ RawstdUUID new_idempotency_key() {
 // ECONNABORTED instead, which stays retryable).
 // A stale epoch (ESTALE) also rejects the request permanently: reconnecting
 // cannot make that epoch current. EILSEQ marks malformed persisted metadata;
-// reconnecting cannot repair its encoding. A refusal for lack of rights (EPERM,
+// reconnecting cannot repair its encoding. The MDS answers ENODATA when a plan
+// has nothing to change in a chunk: asking again finds the same. A refusal for
+// lack of rights (EPERM,
 // EACCES) is the server's answer to what was asked, not a fault of the
 // connection: asking again changes nothing. The same goes for a backend out
 // of space (ENOSPC): it stays full until someone frees space, and every retry
@@ -173,7 +175,8 @@ bool is_permanent_backend_error(int error) {
     return error == ENOENT || error == EEXIST || error == EINVAL ||
            error == ENOTSUP || error == EOPNOTSUPP || error == ENOSYS ||
            error == ECANCELED || error == ESTALE || error == EILSEQ ||
-           error == EPERM || error == EACCES || error == ENOSPC;
+           error == EPERM || error == EACCES || error == ENOSPC ||
+           error == ENODATA;
 }
 
 } // namespace rawstor

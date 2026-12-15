@@ -979,6 +979,38 @@ rawstd::DetachedTask launch_transfer_op_coro(
     }
 }
 
+rawstd::DetachedTask launch_migrate_op_coro(
+    rawstor::Target t, rawio::Queue* queue, rawstor::MigrateOptions options,
+    int (*cb)(ssize_t result, void* data), void* data
+) {
+    ssize_t result = 0;
+    try {
+        const rawstor::MigrateResult done = co_await t.migrate(*queue, options);
+        for (uint64_t offset : done.failed) {
+            rawstd_error(
+                "Chunk at %llu was not changed\n",
+                static_cast<unsigned long long>(offset)
+            );
+        }
+        result =
+            done.failed.empty() ? static_cast<ssize_t>(done.moved) : -ECANCELED;
+    } catch (const std::system_error& e) {
+        result = -e.code().value();
+    } catch (const std::bad_alloc&) {
+        result = -ENOMEM;
+    } catch (const std::exception& e) {
+        rawstd_error("%s\n", e.what());
+        result = -EINVAL;
+    } catch (...) {
+        rawstd_error("Unexpected error\n");
+        result = -EINVAL;
+    }
+    int res = cb(result, data);
+    if (res < 0) {
+        RAWSTD_THROW_SYSTEM_ERROR(-res);
+    }
+}
+
 rawstd::DetachedTask launch_resize_op_coro(
     rawstor::Target t, rawio::Queue* queue, uint64_t new_size,
     int (*cb)(ssize_t result, void* data), void* data
@@ -2088,6 +2120,19 @@ Target::resize(rawio::Queue& queue, uint64_t new_size) const {
     });
 }
 
+rawstd::Task<MigrateResult>
+Target::migrate(rawio::Queue& queue, const MigrateOptions& options) const {
+    if (is_logical_chunk(_uris) || _uris.size() != 1 ||
+        _uris.front().scheme() != "mds") {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    const RawstorObjectSpec shape = co_await spec(queue);
+    co_return co_await migrate_object(
+        queue, strip_path(_uris.front()), uuid_from_target(_uris.front()),
+        shape.size, shape.chunk_size, options
+    );
+}
+
 rawstd::Task<void>
 Target::transfer(rawio::Queue& queue, const RawstdUUID& account) const {
     if (is_logical_chunk(_uris)) {
@@ -2306,6 +2351,45 @@ int rawstor_target_resize(
         rawstor::Target t(rawstd::URI::uriv(target));
         launch_resize_op_coro(
             std::move(t), static_cast<rawio::Queue*>(queue), new_size, cb, data
+        );
+        rawstd::DetachedTask::rethrow_if_pending();
+        return 0;
+    } catch (const std::system_error& e) {
+        return -e.code().value();
+    } catch (const std::bad_alloc& e) {
+        return -ENOMEM;
+    } catch (const std::exception& e) {
+        rawstd_error("%s\n", e.what());
+        return -EINVAL;
+    } catch (...) {
+        rawstd_error("Unexpected error\n");
+        return -EINVAL;
+    }
+}
+
+int rawstor_target_migrate(
+    RawIOQueue* queue, const char* target, const char* from, const char* to,
+    unsigned int parallel, unsigned int attempts,
+    int (*cb)(ssize_t result, void* data), void* data
+) noexcept {
+    try {
+        rawstor::MigrateOptions options;
+        if (from == nullptr ||
+            rawstd_uuid_from_string(&options.from, from) < 0) {
+            return -EINVAL;
+        }
+        if (to != nullptr && rawstd_uuid_from_string(&options.to, to) < 0) {
+            return -EINVAL;
+        }
+        if (parallel != 0) {
+            options.parallel = parallel;
+        }
+        if (attempts != 0) {
+            options.attempts = attempts;
+        }
+        rawstor::Target t(rawstd::URI::uriv(target));
+        launch_migrate_op_coro(
+            std::move(t), static_cast<rawio::Queue*>(queue), options, cb, data
         );
         rawstd::DetachedTask::rethrow_if_pending();
         return 0;

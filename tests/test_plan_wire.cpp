@@ -3,6 +3,7 @@
 
 #include "chunk.hpp"
 #include "chunk_move.hpp"
+#include "executor.hpp"
 #include "mds_backend.hpp"
 #include "object.hpp"
 #include "object_env.hpp"
@@ -537,6 +538,8 @@ protected:
     rawstd::URI _old = rawstd::URI("ost://127.0.0.1:8997");
     rawstd::URI _new;
     RawstorFrameObjPlanPayload _plan{};
+    // The location the object leaves.
+    RawstdUUID _from{};
     // The record of the old copy before the change.
     RawstorObjectMeta _before{};
 
@@ -626,6 +629,7 @@ protected:
         copy(make_id(), operation.idempotency_key);
         copy(make_id(), operation.operation_id);
         memcpy(operation.from_ost, slot.ost_id, sizeof(operation.from_ost));
+        memcpy(_from.bytes, slot.ost_id, sizeof(_from.bytes));
         copy(_local.id, operation.to_ost);
         operation.type = RAWSTOR_OBJ_OPERATION_MIGRATE;
         ASSERT_GE(
@@ -789,6 +793,61 @@ TEST_F(ExecutorTest, a_one_copy_chunk_is_moved_to_the_new_location) {
     write(*_queue, object(), "after!");
     EXPECT_EQ(read(*_queue, object()), "after!");
     EXPECT_EQ(read(*_queue, copy_target(_new)), "after!");
+}
+
+// The command: the operation and the plan of the chunk are the ones the
+// fixture made, which the run takes over; a second run finds nothing to move.
+TEST_F(ExecutorTest, an_object_is_migrated_by_the_command_and_again_is_not) {
+    rawstor::MigrateOptions options;
+    options.from = _from;
+    options.to = _local.id;
+    options.attempts = 1;
+    const rawstor::MigrateResult first =
+        run(*_queue, rawstor::migrate_object(
+                         *_queue, rawstd::URI(_env.location()), _id, _spec.size,
+                         _spec.chunk_size, options
+                     ));
+    EXPECT_EQ(first.moved, 1u);
+    EXPECT_TRUE(first.failed.empty());
+    EXPECT_EQ(read(*_queue, copy_target(_new)), "before");
+    EXPECT_EQ(read(*_queue, object()), "before");
+
+    const rawstor::MigrateResult second =
+        run(*_queue, rawstor::migrate_object(
+                         *_queue, rawstd::URI(_env.location()), _id, _spec.size,
+                         _spec.chunk_size, options
+                     ));
+    EXPECT_EQ(second.moved, 0u);
+    EXPECT_EQ(second.skipped, 1u);
+    EXPECT_TRUE(second.failed.empty());
+}
+
+// The same through the public call, which the CLI makes.
+TEST_F(ExecutorTest, the_public_call_migrates_an_object) {
+    RawstdUUIDString from, to;
+    rawstd_uuid_to_string(&_from, &from);
+    rawstd_uuid_to_string(&_local.id, &to);
+    const std::string target = object();
+    EXPECT_EQ(
+        rawstor::tests::sync_run(
+            _queue.get(),
+            [&](auto cb, void* data) {
+                return rawstor_target_migrate(
+                    _queue.get(), target.c_str(), from, to, 2, 2, cb, data
+                );
+            }
+        ),
+        1
+    );
+    EXPECT_EQ(read(*_queue, copy_target(_new)), "before");
+    // What is not a UUID is refused before anything is asked of the MDS.
+    EXPECT_EQ(
+        rawstor_target_migrate(
+            _queue.get(), target.c_str(), "not-a-uuid", nullptr, 0, 0,
+            [](ssize_t, void*) { return 0; }, nullptr
+        ),
+        -EINVAL
+    );
 }
 
 // A second run of the same plan finds it done.

@@ -1227,6 +1227,40 @@ int rawstor_target_resize(
 ) RAWSTOR_NOEXCEPT;
 
 /**
+ * @brief Asynchronously move the slots of an mds:// object off a location.
+ *
+ * Replaces, in every chunk of the object that has a slot on the location
+ * @p from, that slot by one on another location, one plan per chunk
+ * (docs/migration.md). The object stays open and writable meanwhile. The
+ * operation is recorded in the MDS, so the same call repeated after the
+ * process was killed takes up what the first one left. A chunk is tried
+ * @p attempts times, then its plan is given up and it is reported.
+ *
+ * @param queue     Queue used to drive the asynchronous operation.
+ * @param target    An mds://host:port/<id> target; anything else fails with
+ *                  -EINVAL.
+ * @param from      The topology id (UUID) of the location the object leaves.
+ * @param to        The topology id of the location it goes to; NULL lets the
+ *                  MDS place it.
+ * @param parallel  How many chunks are changed at a time; 0 means one.
+ * @param attempts  How many times a chunk is tried; 0 means three.
+ * @param cb        Callback invoked on completion.
+ *                  - @p result is the number of chunks changed, or a negative
+ *                    errno: -ECANCELED when some chunk could not be changed
+ *                    (each is logged), and the object takes another run.
+ *                  - @p data is the same pointer passed as @p data below.
+ * @param data      User-defined context pointer passed unchanged to @p cb.
+ *
+ * @return 0 if the operation was successfully queued; negative errno on
+ *         immediate failure (in which case @p cb is never invoked).
+ */
+int rawstor_target_migrate(
+    RawIOQueue* queue, const char* target, const char* from, const char* to,
+    unsigned int parallel, unsigned int attempts,
+    int (*cb)(ssize_t result, void* data), void* data
+) RAWSTOR_NOEXCEPT;
+
+/**
  * @brief Asynchronously export an object, or one of its versions, to a file.
  *
  * Reads the whole of @p target, opened read-only, into the file @p path:
