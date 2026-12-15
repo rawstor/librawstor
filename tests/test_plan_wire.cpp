@@ -774,6 +774,41 @@ TEST_F(MoveTest, an_open_completes_a_half_sent_commit) {
     write_and_check();
 }
 
+TEST_F(MoveTest, reconstruct_preserves_a_half_sent_commit_after_database_loss) {
+    decide(_old, RAWSTOR_OBJECT_PHASE_ADD, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    _env.stop_mds();
+    rawstor::tests::TmpDir database;
+    rawstor::mdsserver::ObjectStore rebuilt(
+        "sqlite://" + (database.path() / "rebuilt.db").string()
+    );
+    std::vector<rawstor::mdsserver::ScanRecord> copies{
+        {make_id(), _id, 0, meta(_old)}, {_local.id, _id, 0, meta(_new)}
+    };
+    rebuilt.reconstruct(copies);
+    const auto layout = rebuilt.open(_id, {});
+    ASSERT_EQ(layout.chunks.at(0).size(), 2u);
+    const auto& m = layout.memberships.at(0);
+    EXPECT_EQ(m.phase, RAWSTOR_OBJECT_PHASE_JOINT);
+    EXPECT_EQ(memcmp(m.revision.bytes, _plan.joint_revision, 16), 0);
+    EXPECT_EQ(memcmp(m.plan_id.bytes, _plan.plan_id, 16), 0);
+    EXPECT_TRUE(m.slots[0].prev_voter);
+    EXPECT_FALSE(m.slots[0].voter);
+    EXPECT_FALSE(m.slots[1].prev_voter);
+    EXPECT_TRUE(m.slots[1].voter);
+    EXPECT_TRUE(rebuilt.pending_releases(_id).empty());
+    for (size_t i = 0; i < copies.size(); ++i) {
+        const auto current = meta(i ? _new : _old);
+        const auto& before = copies[i].meta;
+        EXPECT_EQ(current.promised.counter, before.promised.counter);
+        EXPECT_EQ(current.accepted.counter, before.accepted.counter);
+        EXPECT_EQ(current.config.epoch, before.config.epoch);
+        EXPECT_TRUE(
+            rawstor_object_same_membership(&current.config, &before.config, 1)
+        );
+    }
+}
+
 // The writer is open on the old copy alone when the commit reaches it.
 TEST_F(MoveTest, a_running_writer_follows_a_move) {
     rawstor::Target target(rawstd::URI::uriv(object().c_str()));
@@ -1223,6 +1258,36 @@ protected:
         }
     }
 };
+
+TEST_F(MirrorsTest, an_unresolved_recovery_voter_preserves_the_quorum) {
+    auto record = members(_plan.source_revision);
+    auto& witness = record.slots.back();
+    witness.location.clear();
+    witness.ost_id = {};
+    auto open = [&] {
+        std::vector<rawstd::URI> locations;
+        for (const auto& slot : record.slots) {
+            locations.push_back(rawstor::mds::slot_location(slot));
+        }
+        return run(
+            *_queue,
+            rawstor::Chunk::create(
+                *_queue, locations, _id, 0, RAWSTOR_READONLY, {},
+                rawstd::URI(_env.location()), record.membership.revision
+            )
+        );
+    };
+    auto chunk = open();
+    std::string data(6, '\0');
+    EXPECT_EQ(run(*_queue, chunk->pread(data.data(), data.size(), 0)), 6u);
+    EXPECT_EQ(data, "before");
+    run(*_queue, chunk->close());
+    chunk.reset();
+
+    record.slots[1].location.clear();
+    record.slots[1].ost_id = {};
+    EXPECT_THROW(open(), std::system_error);
+}
 
 TEST_F(MirrorsTest, a_commit_and_its_publication_are_followed) {
     decide(RAWSTOR_OBJECT_PHASE_JOINT);

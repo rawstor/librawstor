@@ -44,6 +44,9 @@ Backend::~Backend() {
 rawstd::Task<std::shared_ptr<Backend>>
 Backend::create(rawio::Queue& queue, const rawstd::URI& location) {
     std::shared_ptr<Backend> backend;
+    if (location.scheme() == "missing") {
+        RAWSTD_THROW_SYSTEM_ERROR(ENOTCONN);
+    }
     if (location.scheme() == "ost") {
         backend =
             std::make_shared<rawstor::ost::Backend>(Private(), queue, location);

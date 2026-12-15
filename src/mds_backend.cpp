@@ -401,6 +401,11 @@ namespace mds {
 // Slot lookups) take bare locations and the identity (id/offset) as
 // separate parameters instead of a single identity-bearing URI.
 rawstd::URI slot_location(const WireSlot& slot) {
+    if (slot.location.empty() && rawstd_uuid_is_nil(&slot.ost_id)) {
+        // Keep each missing member in the member list without routing I/O
+        // to an invented address.
+        return rawstd::URI("missing://slot-" + std::to_string(slot.slot_index));
+    }
     if (slot.location.empty()) {
         rawstd_error("Chunk slot without a resolved OST location\n");
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
@@ -949,11 +954,11 @@ rawstd::Task<void> Backend::remove(
      */
     WireLayout layout = co_await _obj_remove(idempotency_key, id);
 
-    // Target::remove() (target.hpp's own doc comment) already fans out
-    // across every URI of every chunk group in build_target_uris()'s
-    // own flat string.
-    const std::vector<rawstd::URI> copies =
-        build_target_uris(layout, RawstdUUID{});
+    // A missing voter occupies a quorum position but has no copy to delete.
+    auto copies = build_target_uris(layout, RawstdUUID{});
+    std::erase_if(copies, [](const auto& uri) {
+        return uri.scheme() == "missing";
+    });
     co_await rawstd::gather(copies.size(), [&](size_t i) {
         return remove_copy(_queue, copies[i]);
     });

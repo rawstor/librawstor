@@ -929,7 +929,9 @@ transfer has come in since its own.
 descriptor, then `nchunks` chunk entries of 34 bytes, each followed by its
 `width` slots. A slot is 21 bytes followed by `location_len` bytes of its OST's
 location URI (e.g. `ost://host:7777`, not null-terminated); `location_len` is 0
-when the topology no longer lists that OST.
+when the topology no longer lists that OST. A slot with a nil
+`ost_id` and zero `location_len` represents a member missing from a recovery
+scan. Clients retain its voting flags and skip connecting to it.
 
 ```text
      +0         +1         +2         +3         +4         +5         +6         +7

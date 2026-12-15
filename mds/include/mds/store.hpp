@@ -661,16 +661,16 @@ public:
      * is the truth, the layout is an index over it. Replaces every stored
      * object in one transaction.
      *
-     * Witness records are skipped; every remaining record groups by
+     * Managed chunks retain the observed phase and witness votes without
+     * changing the register. Plain chunks keep only data. Records group by
      * `obj_id` directly (ScanRecord's own doc comment) -- the topology's
      * own OSTs are dedicated to MDS-managed objects (docs/mds.md), so
      * every id found there is exactly one object's own id, standalone
      * objects included (an "object" of a single chunk, byte-for-byte
      * compatible with a plain object, docs/mds.md's own "Chunk
-     * identity"). An object with conflicting identity records fails with
-     * EINVAL, a hole in the chunk index sequence with EIO: reconstruct
-     * must not silently drop an object it cannot reassemble, and it
-     * cannot invent placement for a chunk with no surviving copies.
+     * identity"). Invalid geometry fails with EINVAL. Missing intermediate
+     * chunks and invalid memberships leave holes: opening the affected
+     * object fails with EIO. Skip objects with ambiguous ownership.
      *
      * Versions are not rebuilt (docs/mds.md's own "Version
      * records are skipped (stage 2)"): no backend's own list()

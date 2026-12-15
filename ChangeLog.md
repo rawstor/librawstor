@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.3.9] - Unreleased
 
+### Added
+
+- `rawstor-mds --reconstruct` restores chunk membership, including the phase of an interrupted migration, from a read-only scan of the OSTs. Upgrade clients to 0.3.9 before reconstructing with missing members.
+
 ### Fixed
 
 - Reads now carry the chunk configuration epoch and fail with `ESTALE` on a copy with a newer configuration.
