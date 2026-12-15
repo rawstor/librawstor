@@ -345,7 +345,7 @@ OST commands:
 | `READ`, `LIST_VERSIONS` | `read` | — | — |
 | `META` | `read` | yes | yes |
 | `WRITE`, `FLUSH`, `LEAVE` | `write` | — | — |
-| `SYNC_PREPARE`, `SYNC_ACCEPT` (the chunk membership register, including witnesses) | `write` | — | yes |
+| `SYNC_PREPARE`, `SYNC_ACCEPT` (the chunk membership register, including witnesses) | `write` | Only on an OST that explicitly grants this MDS recovery access | yes |
 | `DISCARD`, `WRITE_ZEROES` with `UNMAP` | `write` | — | — |
 | `WRITE_ZEROES` without `UNMAP` | `write` | — | — |
 | `ALLOCATE`, `RELEASE`, `CREATE_VERSION`, `FREEZE`, `THAW` | `manage` | — | yes |
@@ -369,6 +369,11 @@ MDS commands:
 | `LOCATION_INFO`, `LIST_LOCATIONS` | — | — | — | yes |
 | `OBJ_TRANSFER` (changes the owner of an object) | — | — | — | yes |
 | `OST_REGISTER` (enters the OST in the topology) | — | yes: its own id only | — | — |
+
+An OST can grant `SYNC_PREPARE` and `SYNC_ACCEPT` on all of its copies to
+one MDS in its trust domain through `RAWSTOR_TLS_RECOVERY_MDS_ID`. This is
+disabled by default. The grant permits membership changes throughout the
+time it is configured. It does not allow allocation, release or data I/O.
 
 Provider admins also use the membership register to initialize newly created
 objects and manage their copies. This grants metadata control, not data access:

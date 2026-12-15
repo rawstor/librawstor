@@ -87,8 +87,8 @@ unsigned int rawstor_opts_tls_handshake_limit(void);
 
 // The TLS settings, read from the environment: RAWSTOR_TLS_TRUST_DOMAIN,
 // RAWSTOR_TLS_CERT, RAWSTOR_TLS_KEY and RAWSTOR_TLS_CA, all four or none,
-// and optionally RAWSTOR_TLS_CRL and RAWSTOR_TLS_MDS_ID. All are NULL when TLS
-// is not configured, and when the process is insecure.
+// and optionally RAWSTOR_TLS_CRL, RAWSTOR_TLS_MDS_ID and
+// RAWSTOR_TLS_RECOVERY_MDS_ID. All are NULL without TLS.
 const char* rawstor_opts_tls_trust_domain(void);
 
 const char* rawstor_opts_tls_cert(void);
@@ -101,6 +101,7 @@ const char* rawstor_opts_tls_crl(void);
 
 // The name of the MDS a client requires, the last segment of its SPIFFE ID.
 const char* rawstor_opts_tls_mds_id(void);
+const char* rawstor_opts_tls_recovery_mds_id(void);
 
 #ifdef __cplusplus
 }

@@ -257,7 +257,7 @@ int Authorization::owner(
 
 int Authorization::check(
     const Transport& connection, RawstorCommandType command, const uint8_t* id,
-    const uint8_t* version, uint64_t flags
+    const uint8_t* version, uint64_t flags, const char* recovery_mds_id
 ) const {
     auto peer = connection.peer();
     if (!peer) {
@@ -265,6 +265,13 @@ int Authorization::check(
     }
     if (connection.peer_expiry() <= static_cast<uint64_t>(time(nullptr))) {
         return EACCES;
+    }
+    // Only an OST configured for register recovery supplies this identity.
+    if (recovery_mds_id && peer->type() == Type::mds &&
+        peer->cert_id() == recovery_mds_id &&
+        (command == RAWSTOR_CMD_SYNC_PREPARE ||
+         command == RAWSTOR_CMD_SYNC_ACCEPT)) {
+        return 0;
     }
     if (peer->type() != Type::account) {
         return provider_member(peer->type(), command) ? 0 : EACCES;

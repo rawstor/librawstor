@@ -4,6 +4,7 @@
 
 #include <ost/server.hpp>
 
+#include "opts.h"
 #include "slot.hpp"
 
 #include <rawio/awaitable.hpp>
@@ -196,8 +197,10 @@ rawstd::Task<int> Client::_authorize(
     RawstorCommandType command, const uint8_t* object, uint64_t offset,
     const uint8_t* version, uint64_t flags
 ) {
-    int error =
-        _authorization.check(*_transport, command, object, version, flags);
+    int error = _authorization.check(
+        *_transport, command, object, version, flags,
+        rawstor_opts_tls_recovery_mds_id()
+    );
     if (error || !_transport->peer() ||
         _transport->peer()->type() != rawtls::Type::account || !object) {
         co_return error;

@@ -26,7 +26,8 @@ class Authorization final {
 public:
     int check(
         const Transport& connection, RawstorCommandType command,
-        const uint8_t* id, const uint8_t* version, uint64_t flags = 0
+        const uint8_t* id, const uint8_t* version, uint64_t flags = 0,
+        const char* recovery_mds_id = nullptr
     ) const;
 
     int owner(const Transport& connection, const uint8_t* account) const;
