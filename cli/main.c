@@ -5,6 +5,7 @@
 #include "info.h"
 #include "list.h"
 #include "locations.h"
+#include "migrate.h"
 #include "output.h"
 #include "pki.h"
 #include "rawio_sync.h"
@@ -112,6 +113,7 @@ static void object_usage(void) {
         "  export                Write an object to a file\n"
         "  import                Create an object from a file\n"
         "  list(ls)              List rawstor objects\n"
+        "  migrate               Move an mds:// object off a location\n"
         "  remove(rm)            Remove rawstor object\n"
         "  resize                Grow an mds:// object\n"
         "  resolve               Resolve a mirrored object's split brain\n"
@@ -1215,6 +1217,126 @@ static const char* location_or_default(const char* arg) {
         fprintf(stderr, "location required\n");
     }
     return arg;
+}
+
+static void command_migrate_usage(void) {
+    fprintf(
+        stdout,
+        "Rawstor CLI " PACKAGE_VERSION "\n"
+        "\n"
+        "usage: rawstor [options] object migrate TARGET --from LOCATION "
+        "[command_options]\n"
+        "\n"
+        "Moves the slots of an mds:// object off a location, one chunk at a "
+        "time,\n"
+        "while the object stays open and writable. The command can be run "
+        "again\n"
+        "after it was killed: it takes up what the first run left.\n"
+        "\n"
+        "  TARGET                An mds://host:port/<id> target.\n"
+        "  --from LOCATION       Topology id (UUID) of the location the "
+        "object leaves.\n"
+        "\n"
+        "command options:\n"
+        "  --to LOCATION         Topology id of the location it goes to; "
+        "placed by the\n"
+        "                        MDS if omitted.\n"
+        "  --parallel N          Chunks changed at a time (default 1).\n"
+        "  --attempts N          Tries per chunk before it is given up "
+        "(default 3).\n"
+        "  -h, --help            Show this help message and exit\n"
+    );
+};
+
+static int command_migrate(int argc, char** argv) {
+    enum { opt_from = 1000, opt_to, opt_parallel, opt_attempts };
+    const char* optstring = "h";
+    struct option longopts[] = {
+        {"help", no_argument, NULL, 'h'},
+        {"from", required_argument, NULL, opt_from},
+        {"to", required_argument, NULL, opt_to},
+        {"parallel", required_argument, NULL, opt_parallel},
+        {"attempts", required_argument, NULL, opt_attempts},
+        {},
+    };
+
+    char* target_arg = NULL;
+    const char* from_arg = NULL;
+    const char* to_arg = NULL;
+    unsigned long parallel = 0;
+    unsigned long attempts = 0;
+    optind = 0;
+    while (1) {
+        int c = getopt_long(argc, argv, optstring, longopts, NULL);
+        if (c == -1) {
+            break;
+        }
+
+        char* end = NULL;
+        switch (c) {
+        case 'h':
+            command_migrate_usage();
+            return EXIT_SUCCESS;
+
+        case opt_from:
+            from_arg = optarg;
+            break;
+
+        case opt_to:
+            to_arg = optarg;
+            break;
+
+        case opt_parallel:
+        case opt_attempts: {
+            unsigned long value = strtoul(optarg, &end, 10);
+            if (*optarg == '\0' || *end != '\0' || value == 0 || value > 4096) {
+                fprintf(stderr, "Invalid number: %s\n", optarg);
+                return EX_USAGE;
+            }
+            if (c == opt_parallel) {
+                parallel = value;
+            } else {
+                attempts = value;
+            }
+            break;
+        }
+
+        default:
+            return EX_USAGE;
+        }
+    }
+
+    if (optind < argc) {
+        int tres = take_target(argc, argv, &target_arg);
+        if (tres != 0) {
+            return tres;
+        }
+    }
+
+    if (optind < argc) {
+        fprintf(stderr, "Unexpected argument: %s\n", argv[optind]);
+        return EX_USAGE;
+    }
+
+    if (target_arg == NULL) {
+        fprintf(stderr, "target required\n");
+        return EX_USAGE;
+    }
+
+    if (from_arg == NULL) {
+        fprintf(stderr, "--from required\n");
+        return EX_USAGE;
+    }
+
+    int status = initialize_storage();
+    if (status != EXIT_SUCCESS) {
+        return status;
+    }
+
+    return rawstor_cli_migrate(
+        target_arg, from_arg, to_arg, (unsigned int)parallel,
+        (unsigned int)attempts
+    );
 }
 
 static void command_resize_usage(void) {
@@ -2590,6 +2712,8 @@ static int run_object(int argc, char** argv) {
         return command_import(argc, argv);
     } else if (strcmp(sub, "list") == 0 || strcmp(sub, "ls") == 0) {
         return command_list(argc, argv);
+    } else if (strcmp(sub, "migrate") == 0) {
+        return command_migrate(argc, argv);
     } else if (strcmp(sub, "remove") == 0 || strcmp(sub, "rm") == 0) {
         return command_remove(argc, argv, TARGET_OBJECT);
     } else if (strcmp(sub, "resize") == 0) {

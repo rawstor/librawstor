@@ -33,6 +33,8 @@ rawstor_SOURCES = chunks.c \
                   main.c \
                   output.cpp \
                   output.h \
+                  migrate.c \
+                  migrate.h \
                   pki.c \
                   pki.h \
                   rawio_sync.c \
