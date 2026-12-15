@@ -47,6 +47,8 @@ librawstor_la_SOURCES = 3rdparty/nlohmann/json.hpp \
                         blk_backend.cpp \
                         blk_backend.hpp \
                         chunk.cpp \
+                        chunk_move.cpp \
+                        chunk_move.hpp \
                         chunk.hpp \
                         file_backend.cpp \
                         file_backend.hpp \

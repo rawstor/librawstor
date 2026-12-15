@@ -1302,6 +1302,16 @@ std::shared_ptr<rawstor::MirrorControl> shared_control(
 
 namespace rawstor {
 
+bool Chunk::member_in_sync(const rawstd::URI& location) const noexcept {
+    for (size_t i = 0; i < _members.size(); ++i) {
+        if (_members[i].location.str() == location.str()) {
+            return _members[i].reachable &&
+                   _control->state(i) == MemberState::IN_SYNC;
+        }
+    }
+    return false;
+}
+
 MemberState Chunk::_state(size_t idx) const noexcept {
     return _control->state(idx);
 }
