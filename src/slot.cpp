@@ -875,7 +875,7 @@ void Slot::_finish(rawstor::telemetry::TimePoint t_call) {
     rawstor::telemetry::record_lat(lat);
 }
 
-template <typename Owner, typename T, typename... Args>
+template <int answer, typename Owner, typename T, typename... Args>
 rawstd::Task<T> Slot::_with_retry(
     const char* func_name, rawstd::TraceEvent& trace_event,
     rawstd::Task<T> (Owner::*method)(Args...),
@@ -986,6 +986,10 @@ rawstd::Task<T> Slot::_with_retry(
                 RAWSTD_TRACE_EVENT_MESSAGE(
                     trace_event, "result = 0, error = %d\n", error
                 );
+            }
+
+            if (answer != 0 && error == answer) {
+                throw;
             }
 
             if (is_permanent_backend_error(error)) {
@@ -2160,7 +2164,7 @@ rawstd::Task<RawstorFrameObjPlanPayload> Slot::plan_create(
     rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
 
     try {
-        RawstorFrameObjPlanPayload result = co_await _with_retry(
+        RawstorFrameObjPlanPayload result = co_await _with_retry<EBUSY>(
             func_name, trace_event, &Backend::plan_create, id, offset,
             operation_id, owner
         );

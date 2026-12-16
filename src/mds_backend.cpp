@@ -1897,7 +1897,9 @@ Backend::resolve_targets(const RawstdUUID& id, const RawstdUUID& version_id) {
 
 rawstd::Task<WireShape> Backend::resolve_shape(const RawstdUUID& id) {
     const WireLayout layout = co_await _resolve_object(id, RawstdUUID{});
-    co_return WireShape{layout.logical_size, layout.chunk_size};
+    co_return WireShape{
+        layout.logical_size, layout.chunk_size, layout.policy.width
+    };
 }
 
 rawstd::Task<void> Backend::close() {
