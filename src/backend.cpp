@@ -80,6 +80,10 @@ Backend::resolve_targets(const RawstdUUID&, const RawstdUUID&) {
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
 }
 
+rawstd::Task<mds::WireShape> Backend::resolve_shape(const RawstdUUID&) {
+    RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
+}
+
 rawstd::Task<mds::WireChunkMembership>
 Backend::resolve_membership(const RawstdUUID&, uint64_t, const RawstdUUID&) {
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
@@ -112,7 +116,7 @@ rawstd::Task<uint8_t> Backend::plan_renew(const RawstdUUID&, uint64_t) {
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
 }
 
-rawstd::Task<std::vector<RawstorFrameObjReleasePayload>>
+rawstd::Task<std::vector<mds::WireRelease>>
 Backend::plan_releases(const RawstdUUID&) {
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
 }

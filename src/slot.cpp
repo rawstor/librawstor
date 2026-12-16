@@ -2071,6 +2071,24 @@ Slot::resolve_targets(const RawstdUUID& id, const RawstdUUID& version_id) {
     }
 }
 
+rawstd::Task<mds::WireShape> Slot::resolve_shape(const RawstdUUID& id) {
+    const char* func_name = __FUNCTION__;
+    rawstd::TraceEvent trace_event =
+        RAWSTD_TRACE_EVENT('c', "%s()\n", func_name);
+    rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
+
+    try {
+        mds::WireShape result = co_await _with_retry(
+            func_name, trace_event, &Backend::resolve_shape, id
+        );
+        _finish(t_call);
+        co_return result;
+    } catch (...) {
+        _finish(t_call);
+        throw;
+    }
+}
+
 rawstd::Task<mds::WireChunkMembership> Slot::resolve_membership(
     const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision
 ) {
@@ -2195,7 +2213,7 @@ Slot::plan_renew(const RawstdUUID& plan_id, uint64_t generation) {
     }
 }
 
-rawstd::Task<std::vector<RawstorFrameObjReleasePayload>>
+rawstd::Task<std::vector<mds::WireRelease>>
 Slot::plan_releases(const RawstdUUID& id) {
     const char* func_name = __FUNCTION__;
     rawstd::TraceEvent trace_event =
@@ -2203,10 +2221,9 @@ Slot::plan_releases(const RawstdUUID& id) {
     rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
 
     try {
-        std::vector<RawstorFrameObjReleasePayload> result =
-            co_await _with_retry(
-                func_name, trace_event, &Backend::plan_releases, id
-            );
+        std::vector<mds::WireRelease> result = co_await _with_retry(
+            func_name, trace_event, &Backend::plan_releases, id
+        );
         _finish(t_call);
         co_return result;
     } catch (...) {

@@ -294,11 +294,14 @@ protected:
         const Response response =
             _mds.request(RAWSTOR_CMD_OBJ_PLAN_RELEASES, op(_id));
         EXPECT_GE(response.res, 0);
-        std::vector<RawstorFrameObjReleasePayload> ret(
-            response.data.size() / sizeof(RawstorFrameObjReleasePayload)
-        );
-        if (!ret.empty()) {
-            memcpy(ret.data(), response.data.data(), response.data.size());
+        std::vector<RawstorFrameObjReleasePayload> ret;
+        for (size_t at = 0; at + sizeof(RawstorFrameObjReleasePayload) <=
+                            response.data.size();) {
+            RawstorFrameObjReleasePayload release{};
+            memcpy(&release, response.data.data() + at, sizeof(release));
+            EXPECT_GT(release.location_len, 0);
+            at += sizeof(release) + release.location_len;
+            ret.push_back(release);
         }
         return ret;
     }
@@ -761,6 +764,10 @@ protected:
                 << location.str();
         }
     }
+
+    bool gone(const rawstd::URI& location) {
+        return meta(location).state == RAWSTOR_OBJECT_SYNC_STATE_UNREACHABLE;
+    }
 };
 
 // The same move, carried out by the executor instead of by hand.
@@ -804,8 +811,7 @@ TEST_F(ExecutorTest, an_object_is_migrated_by_the_command_and_again_is_not) {
     options.attempts = 1;
     const rawstor::MigrateResult first =
         run(*_queue, rawstor::migrate_object(
-                         *_queue, rawstd::URI(_env.location()), _id, _spec.size,
-                         _spec.chunk_size, options
+                         *_queue, rawstd::URI(_env.location()), _id, options
                      ));
     EXPECT_EQ(first.moved, 1u);
     EXPECT_TRUE(first.failed.empty());
@@ -814,8 +820,7 @@ TEST_F(ExecutorTest, an_object_is_migrated_by_the_command_and_again_is_not) {
 
     const rawstor::MigrateResult second =
         run(*_queue, rawstor::migrate_object(
-                         *_queue, rawstd::URI(_env.location()), _id, _spec.size,
-                         _spec.chunk_size, options
+                         *_queue, rawstd::URI(_env.location()), _id, options
                      ));
     EXPECT_EQ(second.moved, 0u);
     EXPECT_EQ(second.skipped, 1u);
@@ -964,8 +969,7 @@ void mirrored_move(
     options.attempts = 1;
     const rawstor::MigrateResult moved =
         run(*o.queue, rawstor::migrate_object(
-                          *o.queue, rawstd::URI(o.env.location()), o.id,
-                          o.spec.size, o.spec.chunk_size, options
+                          *o.queue, rawstd::URI(o.env.location()), o.id, options
                       ));
     EXPECT_EQ(moved.moved, 1u);
     EXPECT_TRUE(moved.failed.empty());
@@ -989,8 +993,7 @@ void mirrors_change(
     options.attempts = 1;
     const rawstor::MigrateResult changed =
         run(*o.queue, rawstor::mirrors_object(
-                          *o.queue, rawstd::URI(o.env.location()), o.id,
-                          o.spec.size, o.spec.chunk_size, options
+                          *o.queue, rawstd::URI(o.env.location()), o.id, options
                       ));
     EXPECT_EQ(changed.moved, 1u);
     EXPECT_TRUE(changed.failed.empty());
@@ -1003,8 +1006,7 @@ void mirrors_change(
     // The width is the object's own now: the same call finds nothing to do.
     const rawstor::MigrateResult again =
         run(*o.queue, rawstor::mirrors_object(
-                          *o.queue, rawstd::URI(o.env.location()), o.id,
-                          o.spec.size, o.spec.chunk_size, options
+                          *o.queue, rawstd::URI(o.env.location()), o.id, options
                       ));
     EXPECT_EQ(again.moved, 0u);
     EXPECT_EQ(again.skipped, 1u);
@@ -1045,8 +1047,7 @@ TEST(MirrorMoveTest, a_cancelled_run_gives_its_plan_up_and_the_next_one_moves) {
     };
     const rawstor::MigrateResult stopped =
         run(*o.queue, rawstor::migrate_object(
-                          *o.queue, rawstd::URI(o.env.location()), o.id,
-                          o.spec.size, o.spec.chunk_size, options
+                          *o.queue, rawstd::URI(o.env.location()), o.id, options
                       ));
     EXPECT_TRUE(stopped.cancelled);
     EXPECT_EQ(stopped.moved, 0u);
@@ -1060,8 +1061,7 @@ TEST(MirrorMoveTest, a_cancelled_run_gives_its_plan_up_and_the_next_one_moves) {
     options.progress = nullptr;
     const rawstor::MigrateResult again =
         run(*o.queue, rawstor::migrate_object(
-                          *o.queue, rawstd::URI(o.env.location()), o.id,
-                          o.spec.size, o.spec.chunk_size, options
+                          *o.queue, rawstd::URI(o.env.location()), o.id, options
                       ));
     EXPECT_EQ(again.moved, 1u);
     EXPECT_TRUE(again.failed.empty());
@@ -1077,8 +1077,7 @@ TEST(MirrorMoveTest, a_run_cancelled_before_it_starts_changes_nothing) {
     options.cancelled = [] { return true; };
     const rawstor::MigrateResult stopped =
         run(*o.queue, rawstor::migrate_object(
-                          *o.queue, rawstd::URI(o.env.location()), o.id,
-                          o.spec.size, o.spec.chunk_size, options
+                          *o.queue, rawstd::URI(o.env.location()), o.id, options
                       ));
     EXPECT_TRUE(stopped.cancelled);
     EXPECT_EQ(stopped.moved, 0u);
@@ -1126,10 +1125,6 @@ protected:
     bool
     revision_is(const rawstd::URI& location, const uint8_t (&revision)[16]) {
         return memcmp(meta(location).config.revision, revision, 16) == 0;
-    }
-
-    bool gone(const rawstd::URI& location) {
-        return meta(location).state == RAWSTOR_OBJECT_SYNC_STATE_UNREACHABLE;
     }
 };
 
@@ -1248,6 +1243,50 @@ TEST_F(ExecutorTest, a_member_left_out_after_the_fill_is_not_committed) {
     move();
     EXPECT_EQ(read(*_queue, copy_target(_new)), "before");
     EXPECT_EQ(read(*_queue, object()), "before");
+}
+
+// The copy a plan closed without releasing is released by the next run.
+TEST_F(ExecutorTest, a_copy_left_behind_is_released_by_the_next_run) {
+    allocate_new();
+    decide(_old, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    auto mds =
+        run(*_queue,
+            rawstor::Slot::create(*_queue, rawstd::URI(_env.location())));
+    RawstdUUID plan_id;
+    memcpy(plan_id.bytes, _plan.plan_id, sizeof(plan_id.bytes));
+    run(*_queue, mds->plan_step(
+                     RAWSTOR_CMD_OBJ_PLAN_PUBLISH, plan_id, _plan.generation, {}
+                 ));
+    settle();
+    run(*_queue, mds->plan_step(
+                     RAWSTOR_CMD_OBJ_PLAN_CLOSE, plan_id, _plan.generation, {}
+                 ));
+    ASSERT_EQ(run(*_queue, mds->plan_releases(_id)).size(), 1u);
+    ASSERT_FALSE(gone(_old));
+
+    rawstor::MigrateOptions options;
+    options.from = _from;
+    options.to = _local.id;
+    const rawstor::MigrateResult result =
+        run(*_queue, rawstor::migrate_object(
+                         *_queue, rawstd::URI(_env.location()), _id, options
+                     ));
+    EXPECT_TRUE(result.failed.empty());
+    EXPECT_TRUE(run(*_queue, mds->plan_releases(_id)).empty());
+    EXPECT_TRUE(gone(_old));
+    run(*_queue, mds->close());
+}
+
+// A version is read only: neither operation changes the live object through it.
+TEST_F(ExecutorTest, a_target_bound_to_a_version_is_not_changed) {
+    RawstdUUIDString version;
+    const RawstdUUID id = make_id();
+    rawstd_uuid_to_string(&id, &version);
+    rawstor::Target t(rawstd::URI::uriv((object() + "/" + version).c_str()));
+    rawstor::MigrateOptions options;
+    options.from = _from;
+    EXPECT_THROW(run(*_queue, t.migrate(*_queue, options)), std::system_error);
 }
 
 // A second run of the same plan finds it done.

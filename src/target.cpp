@@ -2136,26 +2136,24 @@ Target::resize(rawio::Queue& queue, uint64_t new_size) const {
 rawstd::Task<MigrateResult>
 Target::migrate(rawio::Queue& queue, const MigrateOptions& options) const {
     if (is_logical_chunk(_uris) || _uris.size() != 1 ||
-        _uris.front().scheme() != "mds") {
+        _uris.front().scheme() != "mds" || !rawstd_uuid_is_nil(&_version_id)) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
-    const RawstorObjectSpec shape = co_await spec(queue);
     co_return co_await migrate_object(
         queue, strip_path(_uris.front()), uuid_from_target(_uris.front()),
-        shape.size, shape.chunk_size, options
+        options
     );
 }
 
 rawstd::Task<MigrateResult>
 Target::mirrors(rawio::Queue& queue, const MirrorsOptions& options) const {
     if (is_logical_chunk(_uris) || _uris.size() != 1 ||
-        _uris.front().scheme() != "mds") {
+        _uris.front().scheme() != "mds" || !rawstd_uuid_is_nil(&_version_id)) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
-    const RawstorObjectSpec shape = co_await spec(queue);
     co_return co_await mirrors_object(
         queue, strip_path(_uris.front()), uuid_from_target(_uris.front()),
-        shape.size, shape.chunk_size, options
+        options
     );
 }
 

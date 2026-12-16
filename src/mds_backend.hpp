@@ -47,6 +47,19 @@ struct WireChunkMembership {
     std::vector<WireSlot> slots;
 };
 
+/* A copy an ended plan left behind, of those PLAN_RELEASES reports. */
+struct WireRelease {
+    RawstdUUID plan_id;
+    uint64_t offset;
+    // The OST and its address; only these fields of the slot are set.
+    WireSlot slot;
+};
+
+struct WireShape {
+    uint64_t size;
+    uint64_t chunk_size;
+};
+
 struct WireLayout {
     RawstdUUID id;
     uint64_t logical_size;
@@ -218,7 +231,7 @@ public:
     rawstd::Task<uint8_t>
     plan_renew(const RawstdUUID& plan_id, uint64_t generation) override;
 
-    rawstd::Task<std::vector<RawstorFrameObjReleasePayload>>
+    rawstd::Task<std::vector<mds::WireRelease>>
     plan_releases(const RawstdUUID& id) override;
 
     rawstd::Task<void>
@@ -351,6 +364,8 @@ public:
     rawstd::Task<std::vector<rawstd::URI>> resolve_targets(
         const RawstdUUID& id, const RawstdUUID& version_id = {}
     ) override;
+
+    rawstd::Task<mds::WireShape> resolve_shape(const RawstdUUID& id) override;
 
     rawstd::Task<void> close() override;
 

@@ -23,6 +23,8 @@
 namespace rawstor {
 namespace mds {
 struct WireChunkMembership;
+struct WireRelease;
+struct WireShape;
 } // namespace mds
 
 // One list_chunks() entry: an id and every offset this one backend holds
@@ -251,6 +253,10 @@ public:
     virtual rawstd::Task<std::vector<rawstd::URI>>
     resolve_targets(const RawstdUUID& id, const RawstdUUID& version_id = {});
 
+    // The size and the chunk size of the object `id`, as the placement
+    // authority records them: no member is asked. Default: ENOTSUP.
+    virtual rawstd::Task<mds::WireShape> resolve_shape(const RawstdUUID& id);
+
     // The membership record of the live chunk at `offset` of `id` by its exact
     // `revision` (docs/migration.md, "Resolving slots during a change"): its
     // ordered slots, the data ones first, with their roles, addresses and
@@ -297,7 +303,7 @@ public:
 
     // The copies the ended plans of the object `id` leave to be released, and
     // the report that one of them, of `plan_id` on `ost_id`, is gone.
-    virtual rawstd::Task<std::vector<RawstorFrameObjReleasePayload>>
+    virtual rawstd::Task<std::vector<mds::WireRelease>>
     plan_releases(const RawstdUUID& id);
     virtual rawstd::Task<void>
     plan_released(const RawstdUUID& plan_id, const RawstdUUID& ost_id);

@@ -240,7 +240,12 @@ std::vector<unsigned char> serve_change(
             memcpy(out.plan_id, release.plan_id.bytes, sizeof(out.plan_id));
             memcpy(out.ost_id, release.ost.bytes, sizeof(out.ost_id));
             out.offset = release.offset;
+            if (release.location.size() > UINT16_MAX) {
+                RAWSTD_THROW_SYSTEM_ERROR(ENAMETOOLONG);
+            }
+            out.location_len = static_cast<uint16_t>(release.location.size());
             append(data, &out, sizeof(out));
+            append(data, release.location.data(), release.location.size());
         }
         return data;
     }

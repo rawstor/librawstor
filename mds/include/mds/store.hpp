@@ -164,6 +164,8 @@ struct PendingRelease {
     RawstdUUID plan_id{};
     uint64_t offset = 0;
     RawstdUUID ost{};
+    // Empty for an OST the topology no longer has.
+    std::string location;
 };
 
 /* One live member the layout places on an OST: a chunk of an object. */

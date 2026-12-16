@@ -1806,7 +1806,7 @@ Plan ObjectStore::plan_create(
         // A version is read from the members that held it.
         if (leaving[i] && holds_version(*_db, object, offset, members[i].ost)) {
             rawstd_error("A leaving member holds a version\n");
-            RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
+            RAWSTD_THROW_SYSTEM_ERROR(ETXTBSY);
         }
     }
 
@@ -2219,8 +2219,9 @@ std::vector<PendingRelease>
 ObjectStore::pending_releases(const RawstdUUID& object) {
     std::lock_guard<std::recursive_mutex> guard(_mutex);
     auto select = _db->prepare(
-        "SELECT r.plan_id, r.offset, c.ost_id FROM plan_changes c"
-        " JOIN plans r ON r.plan_id = c.plan_id"
+        "SELECT r.plan_id, r.offset, c.ost_id, IFNULL(o.location, '')"
+        " FROM plan_changes c JOIN plans r ON r.plan_id = c.plan_id"
+        " LEFT JOIN osts o ON o.id = c.ost_id"
         " WHERE r.object_id = ? AND " SQL_RELEASE_PENDING
         " ORDER BY r.offset, r.plan_id, c.ost_id;"
     );
@@ -2231,6 +2232,7 @@ ObjectStore::pending_releases(const RawstdUUID& object) {
         select->column_uuid(0, &release.plan_id);
         release.offset = select->column_int64(1);
         select->column_uuid(2, &release.ost);
+        release.location = select->column_text(3);
         ret.push_back(release);
     }
     return ret;
