@@ -973,8 +973,13 @@ public:
         std::lock_guard<std::mutex> lock(_mutex);
         return next_unhealed_locked(_unhealed.size()) != _unhealed.size();
     }
+    // Below the write quorum no exclusion can be recorded: the member turns
+    // STALE at once, so that the reconnect probe can bring it back.
     void begin_exclusion_locked(size_t member) {
         _states[member]->set(MemberState::LEAVING);
+        if (_frozen.load(std::memory_order_acquire)) {
+            exclude_locked(member, true);
+        }
     }
     void exclude_locked(size_t member, bool unrecorded = false) {
         _states[member]->set(MemberState::STALE);
@@ -1000,6 +1005,11 @@ public:
     }
     void freeze_locked() noexcept {
         _frozen.store(true, std::memory_order_release);
+        for (size_t i = 0; i < _states.size(); ++i) {
+            if (state(i) == MemberState::LEAVING) {
+                exclude_locked(i, true);
+            }
+        }
     }
     uint64_t size_locked() const noexcept { return _size; }
     uint64_t epoch() {
@@ -2439,6 +2449,9 @@ rawstd::Task<void> Chunk::_decide(
                     if (current.config.epoch > c.epoch()) {
                         _expect_membership(current);
                     }
+                    if (auto joined = _join_minority(current, value)) {
+                        return joined;
+                    }
                     foreign = current;
                     return std::nullopt;
                 }
@@ -2462,6 +2475,7 @@ rawstd::Task<void> Chunk::_decide(
         }
         std::lock_guard<std::mutex> guard(c.mutex());
         c.freeze_locked();
+        _exclude_unreachable_locked();
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
     if (foreign) {
@@ -2478,6 +2492,63 @@ rawstd::Task<void> Chunk::_decide(
             failed.push_back(i);
         }
     }
+}
+
+/*
+ * A decision that found no quorum leaves the members it could not reach
+ * in-sync here, where the reconnect probe does not look for them. They turn
+ * STALE, unless no in-sync data member would be left to copy them from.
+ */
+void Chunk::_exclude_unreachable_locked() {
+    MirrorControl& c = *_control;
+    bool source = false;
+    for (size_t i = 0; i < _members.size(); ++i) {
+        source |= !_members[i].witness && _members[i].reachable &&
+                  _state(i) == MemberState::IN_SYNC;
+    }
+    for (size_t i = 0; source && i < _members.size(); ++i) {
+        if (!_members[i].reachable && _state(i) == MemberState::IN_SYNC) {
+            c.begin_exclusion_locked(i);
+        }
+    }
+}
+
+/*
+ * A writer that could not reach a quorum may leave on a minority of the
+ * members a configuration that excludes all the others. It cannot be decided
+ * as it is: an excluded member takes no value. When it names in-sync exactly
+ * the members this process does, and `value` brings one of the excluded back,
+ * the member is added to it as syncing, and the two together decide.
+ */
+std::optional<MirrorConfig>
+Chunk::_join_minority(const MirrorConfig& current, const MirrorConfig& value) {
+    MirrorControl& c = *_control;
+    if (!rawstor_object_same_membership(&current.config, &value.config, 0) ||
+        current.roles.size() != value.roles.size() ||
+        current.config.epoch == UINT64_MAX) {
+        return std::nullopt;
+    }
+    MirrorConfig ret = current;
+    std::vector<bool> acceptors(current.roles.size(), false);
+    bool joins = false;
+    for (size_t i = 0; i < current.roles.size(); ++i) {
+        const bool in_sync = current.roles[i] == RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+        if (in_sync != (_state(i) == MemberState::IN_SYNC)) {
+            return std::nullopt;
+        }
+        acceptors[i] =
+            current.roles[i] != RAWSTOR_OBJECT_MEMBER_EXCLUDED || c.leaving(i);
+        if (!acceptors[i] && value.roles[i] == RAWSTOR_OBJECT_MEMBER_SYNCING) {
+            ret.roles[i] = RAWSTOR_OBJECT_MEMBER_SYNCING;
+            joins = true;
+        }
+    }
+    if (!joins || c.voters()->decided(acceptors)) {
+        return std::nullopt;
+    }
+    ret.config.resync_owner = value.config.resync_owner;
+    ++ret.config.epoch;
+    return ret;
 }
 
 /*

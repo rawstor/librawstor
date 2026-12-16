@@ -117,6 +117,15 @@ private:
     // the write quorum. RAWSTOR_FORCE without READONLY is not honoured.
     bool _skip_quorum;
 
+    // Called with _control->mutex() held once a decision found no quorum:
+    // turns the unreachable in-sync members STALE.
+    void _exclude_unreachable_locked();
+
+    // The value _decide() proposes over a `current` that only a minority of
+    // the members can accept, to bring a member `value` names syncing back.
+    std::optional<MirrorConfig>
+    _join_minority(const MirrorConfig& current, const MirrorConfig& value);
+
     struct RegisterTransport;
     void _adopt_locked(const MirrorConfig& v);
     // With the transition lock held: records that the member this Chunk
