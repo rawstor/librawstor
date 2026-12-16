@@ -69,6 +69,9 @@ RawstorObjectMemberRole kept_role(const RawstorObjectMeta& meta) {
                : meta.config.role;
 }
 
+// Thrown out of an abort that finds the commit under way.
+struct Committed {};
+
 } // namespace
 
 struct ChunkMove::Transport {
@@ -418,6 +421,12 @@ rawstd::Task<void> ChunkMove::_commit() {
     Proposer proposer(_proposer_id, _members.size());
     Decision decision = _decision_joint();
     proposer.set_quorum([&decision](const std::vector<bool>& acked) {
+        // Every added member answers: what it holds is checked below.
+        for (size_t i = 0; i < decision.first.size(); ++i) {
+            if (decision.first[i] && !acked[i]) {
+                return false;
+            }
+        }
         return majority(decision.source, acked) &&
                majority(decision.target, acked);
     });
@@ -444,6 +453,17 @@ rawstd::Task<void> ChunkMove::_commit() {
             }
             if (!same(cur.revision, _plan.add_revision)) {
                 RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+            }
+            // A writer that missed a write on an added member since its
+            // fill has started a sync set without it. The decision made here
+            // and an exclusion are ordered by their ballots, so a member
+            // that passes holds every acknowledged write.
+            for (const Member& m : _members) {
+                if (m.added() &&
+                    (m.meta.config.role != RAWSTOR_OBJECT_MEMBER_IN_SYNC ||
+                     m.meta.config.sync_history[0] != cur.sync_history[0])) {
+                    RAWSTD_THROW_SYSTEM_ERROR(EAGAIN);
+                }
             }
             Value v = cur;
             ++v.epoch;
@@ -623,6 +643,8 @@ rawstd::Task<bool> ChunkMove::abort() {
             co_await _close();
             co_return false;
         }
+        // ESTALE once another run took the plan over: only its owner decides.
+        co_await _mds->plan_renew(_plan_id, _plan.generation);
         bool committed = false;
         Proposer proposer(_proposer_id, _members.size());
         Decision decision;
@@ -640,40 +662,51 @@ rawstd::Task<bool> ChunkMove::abort() {
             *this, decision, abort_revision,
             [](const Member& m) { return kept_role(m.meta); }
         };
-        co_await proposer.change(
-            transport, [&](const Value& cur) -> std::optional<Value> {
-                const bool mine = same(cur.plan_id, _plan.plan_id);
-                if (mine && (same(cur.revision, _plan.joint_revision) ||
-                             same(cur.revision, _plan.settled_revision))) {
-                    // The commit was decided: it is completed, not undone.
-                    committed = true;
-                    return std::nullopt;
+        try {
+            co_await proposer.change(
+                transport, [&](const Value& cur) -> std::optional<Value> {
+                    const bool mine = same(cur.plan_id, _plan.plan_id);
+                    if (mine && cur.plan_gen > _plan.generation) {
+                        RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+                    }
+                    if (mine && (same(cur.revision, _plan.joint_revision) ||
+                                 same(cur.revision, _plan.settled_revision))) {
+                        // The commit is under way: it is completed, not undone.
+                        // That takes a decision of both voter sets, which this
+                        // one, of the old voters, must not stand in for.
+                        throw Committed{};
+                    }
+                    if (mine && same(cur.revision, _plan.abort_revision)) {
+                        return std::nullopt;
+                    }
+                    // The members as they were are given the abort revision
+                    // too, also when nothing was decided yet: the MDS publishes
+                    // it, and the register has to agree with what it publishes.
+                    const bool untouched =
+                        cur.phase == RAWSTOR_OBJECT_PHASE_SETTLED &&
+                        same(cur.revision, _plan.source_revision);
+                    if (!untouched &&
+                        (!mine || !same(cur.revision, _plan.add_revision))) {
+                        RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+                    }
+                    Value v = cur;
+                    ++v.epoch;
+                    memcpy(v.plan_id, _plan.plan_id, sizeof(v.plan_id));
+                    v.plan_gen = _plan.generation;
+                    memcpy(
+                        v.revision, _plan.abort_revision, sizeof(v.revision)
+                    );
+                    v.phase = RAWSTOR_OBJECT_PHASE_SETTLED;
+                    v.target = RawstorObjectVoterSet{};
+                    v.resync_owner = 0;
+                    return v;
                 }
-                if (mine && same(cur.revision, _plan.abort_revision)) {
-                    return std::nullopt;
-                }
-                // The members as they were are given the abort revision too,
-                // also when nothing was decided yet: the MDS publishes it, and
-                // the register has to agree with what it publishes.
-                const bool untouched =
-                    cur.phase == RAWSTOR_OBJECT_PHASE_SETTLED &&
-                    same(cur.revision, _plan.source_revision);
-                if (!untouched &&
-                    (!mine || !same(cur.revision, _plan.add_revision))) {
-                    RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
-                }
-                Value v = cur;
-                ++v.epoch;
-                memcpy(v.plan_id, _plan.plan_id, sizeof(v.plan_id));
-                v.plan_gen = _plan.generation;
-                memcpy(v.revision, _plan.abort_revision, sizeof(v.revision));
-                v.phase = RAWSTOR_OBJECT_PHASE_SETTLED;
-                v.target = RawstorObjectVoterSet{};
-                v.resync_owner = 0;
-                return v;
-            }
-        );
+            );
+        } catch (const Committed&) {
+            committed = true;
+        }
         if (committed) {
+            co_await _commit();
             _plan = co_await _step(RAWSTOR_CMD_OBJ_PLAN_PUBLISH);
             co_await _settle();
             _plan = co_await _step(RAWSTOR_CMD_OBJ_PLAN_CLOSE);
