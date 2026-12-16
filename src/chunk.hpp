@@ -117,15 +117,6 @@ private:
     // the write quorum. RAWSTOR_FORCE without READONLY is not honoured.
     bool _skip_quorum;
 
-    // Called with _control->mutex() held once a decision found no quorum:
-    // turns the unreachable in-sync members STALE.
-    void _exclude_unreachable_locked();
-
-    // The value _decide() proposes over a `current` that only a minority of
-    // the members can accept, to bring a member `value` names syncing back.
-    std::optional<MirrorConfig>
-    _join_minority(const MirrorConfig& current, const MirrorConfig& value);
-
     struct RegisterTransport;
     void _adopt_locked(const MirrorConfig& v);
     // With the transition lock held: records that the member this Chunk
@@ -221,6 +212,7 @@ private:
     // _probe_pending guards against a second _probe_tick() firing while a
     // reconnect attempt it started is still in flight.
     bool _probe_pending;
+    bool _recover_pending = false;
 
     // The member this Chunk started the resync of, or -1: the register
     // names this process its owner until the rejoin or a release.
@@ -459,6 +451,10 @@ private:
     void _probe_setup();
     rawstd::DetachedTask _probe_watch(std::weak_ptr<void> alive);
     rawstd::DetachedTask _probe_tick();
+
+    // Called on every probe tick: brings a chunk frozen below its write
+    // quorum back once its members answer again.
+    rawstd::DetachedTask _recover();
 
     // Gives `member` a freshly connected Slot. The one it had (an
     // unreachable member keeps its broken one) may still carry operations

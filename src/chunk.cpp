@@ -716,6 +716,9 @@ private:
     bool _valid = false;
     std::atomic<bool> _dirty{false};
     std::atomic<bool> _frozen{false};
+    // How many times the members were compared anew after a lost quorum: a
+    // write in flight across one is not acknowledged.
+    std::atomic<uint64_t> _recoveries{0};
     std::atomic<bool> _superseded{false};
     std::vector<std::unique_ptr<rawstd::Fsm<MemberState>>> _states;
     uint64_t _size = 0;
@@ -900,6 +903,20 @@ public:
     bool superseded() const noexcept {
         return _superseded.load(std::memory_order_acquire);
     }
+    uint64_t recoveries() const noexcept {
+        return _recoveries.load(std::memory_order_acquire);
+    }
+    bool resyncing() {
+        std::lock_guard<std::mutex> lock(_mutex);
+        return _resync != nullptr;
+    }
+    // Called once initialize_locked() has taken the members' records anew:
+    // writes stay frozen while a resync still has to restore the quorum.
+    void complete_recovery_locked() noexcept {
+        _frozen.store(_below_quorum(), std::memory_order_release);
+        _recoveries.fetch_add(1, std::memory_order_acq_rel);
+        _resync_changed();
+    }
     RawstdUUID revision() {
         std::lock_guard<std::mutex> lock(_mutex);
         RawstdUUID ret;
@@ -973,13 +990,8 @@ public:
         std::lock_guard<std::mutex> lock(_mutex);
         return next_unhealed_locked(_unhealed.size()) != _unhealed.size();
     }
-    // Below the write quorum no exclusion can be recorded: the member turns
-    // STALE at once, so that the reconnect probe can bring it back.
     void begin_exclusion_locked(size_t member) {
         _states[member]->set(MemberState::LEAVING);
-        if (_frozen.load(std::memory_order_acquire)) {
-            exclude_locked(member, true);
-        }
     }
     void exclude_locked(size_t member, bool unrecorded = false) {
         _states[member]->set(MemberState::STALE);
@@ -1005,11 +1017,6 @@ public:
     }
     void freeze_locked() noexcept {
         _frozen.store(true, std::memory_order_release);
-        for (size_t i = 0; i < _states.size(); ++i) {
-            if (state(i) == MemberState::LEAVING) {
-                exclude_locked(i, true);
-            }
-        }
     }
     uint64_t size_locked() const noexcept { return _size; }
     uint64_t epoch() {
@@ -2449,9 +2456,6 @@ rawstd::Task<void> Chunk::_decide(
                     if (current.config.epoch > c.epoch()) {
                         _expect_membership(current);
                     }
-                    if (auto joined = _join_minority(current, value)) {
-                        return joined;
-                    }
                     foreign = current;
                     return std::nullopt;
                 }
@@ -2475,7 +2479,6 @@ rawstd::Task<void> Chunk::_decide(
         }
         std::lock_guard<std::mutex> guard(c.mutex());
         c.freeze_locked();
-        _exclude_unreachable_locked();
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
     if (foreign) {
@@ -2492,63 +2495,6 @@ rawstd::Task<void> Chunk::_decide(
             failed.push_back(i);
         }
     }
-}
-
-/*
- * A decision that found no quorum leaves the members it could not reach
- * in-sync here, where the reconnect probe does not look for them. They turn
- * STALE, unless no in-sync data member would be left to copy them from.
- */
-void Chunk::_exclude_unreachable_locked() {
-    MirrorControl& c = *_control;
-    bool source = false;
-    for (size_t i = 0; i < _members.size(); ++i) {
-        source |= !_members[i].witness && _members[i].reachable &&
-                  _state(i) == MemberState::IN_SYNC;
-    }
-    for (size_t i = 0; source && i < _members.size(); ++i) {
-        if (!_members[i].reachable && _state(i) == MemberState::IN_SYNC) {
-            c.begin_exclusion_locked(i);
-        }
-    }
-}
-
-/*
- * A writer that could not reach a quorum may leave on a minority of the
- * members a configuration that excludes all the others. It cannot be decided
- * as it is: an excluded member takes no value. When it names in-sync exactly
- * the members this process does, and `value` brings one of the excluded back,
- * the member is added to it as syncing, and the two together decide.
- */
-std::optional<MirrorConfig>
-Chunk::_join_minority(const MirrorConfig& current, const MirrorConfig& value) {
-    MirrorControl& c = *_control;
-    if (!rawstor_object_same_membership(&current.config, &value.config, 0) ||
-        current.roles.size() != value.roles.size() ||
-        current.config.epoch == UINT64_MAX) {
-        return std::nullopt;
-    }
-    MirrorConfig ret = current;
-    std::vector<bool> acceptors(current.roles.size(), false);
-    bool joins = false;
-    for (size_t i = 0; i < current.roles.size(); ++i) {
-        const bool in_sync = current.roles[i] == RAWSTOR_OBJECT_MEMBER_IN_SYNC;
-        if (in_sync != (_state(i) == MemberState::IN_SYNC)) {
-            return std::nullopt;
-        }
-        acceptors[i] =
-            current.roles[i] != RAWSTOR_OBJECT_MEMBER_EXCLUDED || c.leaving(i);
-        if (!acceptors[i] && value.roles[i] == RAWSTOR_OBJECT_MEMBER_SYNCING) {
-            ret.roles[i] = RAWSTOR_OBJECT_MEMBER_SYNCING;
-            joins = true;
-        }
-    }
-    if (!joins || c.voters()->decided(acceptors)) {
-        return std::nullopt;
-    }
-    ret.config.resync_owner = value.config.resync_owner;
-    ++ret.config.epoch;
-    return ret;
 }
 
 /*
@@ -3548,6 +3494,7 @@ rawstd::Task<size_t> Chunk::_fan_out_write_once(
             }
         }
     } outcome{_write_failed};
+    const uint64_t recoveries = _control->recoveries();
 
     // Allocated before the write registers with the resync: nothing below
     // may throw until the guard that unregisters it is in place.
@@ -3655,7 +3602,8 @@ rawstd::Task<size_t> Chunk::_fan_out_write_once(
             outcome.done = true;
             RAWSTD_THROW_SYSTEM_ERROR(EIO);
         }
-        if (_control->frozen() || _below_write_quorum(_quorum_members())) {
+        if (_control->frozen() || _control->recoveries() != recoveries ||
+            _below_write_quorum(_quorum_members())) {
             RAWSTD_THROW_SYSTEM_ERROR(EIO);
         }
         outcome.done = true;
@@ -3690,6 +3638,9 @@ rawstd::Task<size_t> Chunk::_fan_out_write_once(
     }
 
     co_await _degrade(std::move(st->failed));
+    if (_control->recoveries() != recoveries) {
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
     outcome.done = true;
     co_return st->result;
 }
@@ -5012,6 +4963,7 @@ rawstd::DetachedTask Chunk::_probe_watch(std::weak_ptr<void> alive) {
                 if (alive.expired() || _closing) {
                     co_return;
                 }
+                _recover();
                 _heal_maybe_start();
                 _probe_tick();
                 _lease_watch();
@@ -5051,7 +5003,8 @@ rawstd::DetachedTask Chunk::_probe_tick() {
 
     // Not a BackgroundGuard user: the reconnect goes through a Slot of its
     // own, never through a member's, so close() need not wait for it.
-    if (_closing || _probe_pending || _resync_attached != 0) {
+    if (_closing || _probe_pending || _resync_attached != 0 ||
+        _control->frozen()) {
         co_return;
     }
 
@@ -5158,6 +5111,112 @@ rawstd::DetachedTask Chunk::_probe_tick() {
     _members[idx].probe_announced = false;
     _refresh_voters();
     _resync_maybe_start();
+}
+
+/*
+ * A chunk frozen below its write quorum cannot record anything, so what this
+ * process holds about the members may match no record of theirs: a decision
+ * cut short, or every member lost at once. Once enough of them answer again,
+ * they are reconnected and compared as at open (_reconcile_sync_set()).
+ */
+rawstd::DetachedTask Chunk::_recover() {
+    MirrorControl& c = *_control;
+    if (_closing || _readonly || _members.size() == 1 || _recover_pending ||
+        _resync_attached != 0 || !c.frozen() || c.superseded() ||
+        c.resyncing()) {
+        co_return;
+    }
+    _recover_pending = true;
+
+    std::weak_ptr<void> alive = _alive;
+    // Copied out: the Chunk may be gone by the time a connect completes.
+    rawio::Queue& queue = _queue;
+    const RawstdUUID id = _id;
+    const uint64_t offset = _offset;
+    std::vector<rawstd::URI> locations;
+    std::vector<bool> witness;
+    std::vector<RawstdUUID> sessions;
+    for (const Member& m : _members) {
+        locations.push_back(m.location);
+        witness.push_back(m.witness);
+        sessions.push_back(m.slot ? m.slot->session_id() : RawstdUUID{});
+    }
+
+    std::vector<std::unique_ptr<Slot>> slots(locations.size());
+    std::vector<RawstorObjectMeta> metas(locations.size());
+    for (size_t i = 0; i < locations.size(); ++i) {
+        try {
+            std::unique_ptr<Slot> slot =
+                co_await Slot::create(queue, locations[i]);
+            metas[i] = co_await open_member(
+                *slot, id, offset, 0, RawstdUUID{}, !witness[i], sessions[i]
+            );
+            slots[i] = std::move(slot);
+        } catch (const std::system_error&) {
+            // Still out of reach: the comparison goes without it.
+        } catch (const std::exception& e) {
+            rawstd_warning("%s\n", e.what());
+        }
+        if (alive.expired() || _closing) {
+            co_return;
+        }
+    }
+
+    BackgroundGuard guard(*this);
+    co_await _lock();
+    bool recovered = false;
+    if (!_closing && c.frozen() && !c.superseded() && !c.resyncing()) {
+        std::vector<std::pair<RawstorObjectMeta, bool>> before;
+        for (size_t i = 0; i < _members.size(); ++i) {
+            Member& m = _members[i];
+            before.emplace_back(m.meta, m.reachable);
+            m.reachable =
+                slots[i] && same_spec(metas[i].spec, _spec, _mds.has_value());
+            if (slots[i]) {
+                m.meta = metas[i];
+            }
+        }
+        try {
+            for (size_t i = 0; i < _members.size(); ++i) {
+                if (_members[i].reachable &&
+                    metas[i].config.epoch > c.epoch()) {
+                    _expect_membership(MirrorConfig{metas[i].config, {}});
+                }
+            }
+            _reconcile_sync_set();
+            recovered = true;
+        } catch (const std::system_error& e) {
+            rawstd_debug(
+                "Mirror recovery not possible yet: %s\n",
+                strerror(e.code().value())
+            );
+        }
+        for (size_t i = 0; i < _members.size(); ++i) {
+            Member& m = _members[i];
+            if (!recovered) {
+                m.meta = before[i].first;
+                m.reachable = before[i].second;
+            } else if (slots[i]) {
+                _install_slot(m, std::move(slots[i]));
+                m.reconnects_seen = 0;
+                m.read_trusted = true;
+                m.probe_announced = false;
+            }
+        }
+        if (recovered) {
+            std::lock_guard<std::mutex> lock(c.mutex());
+            c.complete_recovery_locked();
+        }
+    }
+    _unlock();
+    _recover_pending = false;
+
+    if (recovered) {
+        rawstd_info("Mirror members compared anew after a lost quorum\n");
+        _refresh_voters();
+        _heal_maybe_start();
+        _resync_maybe_start();
+    }
 }
 
 /*

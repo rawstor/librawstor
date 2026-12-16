@@ -30,6 +30,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <unistd.h>
 
@@ -140,14 +141,26 @@ bool catches_up(
     return false;
 }
 
+enum class Failure {
+    // The second member fails a write, then the third refuses to record its
+    // exclusion: the surviving copy alone accepts it and moves to an epoch
+    // the client never does.
+    Undecided,
+    // Both scripted members fail the same write: no exclusion is attempted.
+    Minority,
+    // Every member fails the same write: nothing is left to copy from.
+    EveryWrite,
+    // Every member refuses the first write's dirty barrier.
+    EveryBarrier,
+};
+
 /*
- * The first member is a copy that stays; the other two are scripted OSTs
- * that fail, then come back as real ones. With `in_turn` one of them fails
- * first, and the other refuses to record its exclusion: the surviving copy
- * alone accepts it and moves to an epoch the client never does. Otherwise
- * both fail the same write, and no exclusion is attempted.
+ * The members are scripted OSTs that fail, then come back as real ones; in
+ * the first two cases the first member is a copy that stays.
  */
-void recovers(bool in_turn) {
+void recovers(Failure failure) {
+    const bool all =
+        failure == Failure::EveryWrite || failure == Failure::EveryBarrier;
     auto queue = rawio::Queue::create(64);
     rawstor::tests::TmpDir dirs[3];
     const std::string uuid = "00000000-0000-7000-8000-000000000915";
@@ -160,12 +173,23 @@ void recovers(bool in_turn) {
     spec.size = 1 << 20;
     spec.width = 3;
     run(*queue, files.create(*queue, spec));
+    // The scripted members keep no data: every copy holds it beforehand.
+    std::string ping = "ping";
+    {
+        auto seeded = run(*queue, files.open(*queue, 0));
+        run(*queue, seeded->pwrite(ping.data(), ping.size(), 0, false));
+        run(*queue, seeded->close());
+    }
 
     RawstorObjectMeta initial =
         run(*queue, rawstor::Target({file_uri(1)}).meta(*queue)).front();
     RawstorFrameMetaPayload meta{};
     ASSERT_EQ(rawstor_frame_meta_encode(&meta, &initial), 0);
 
+    std::unique_ptr<rawstor::tests::Server> server0;
+    if (all) {
+        server0 = std::make_unique<rawstor::tests::Server>(8914, 256);
+    }
     auto server1 = std::make_unique<rawstor::tests::Server>(8915, 256);
     auto server2 = std::make_unique<rawstor::tests::Server>(8916, 256);
     auto handshake = [&](rawstor::tests::Session& s) {
@@ -192,32 +216,57 @@ void recovers(bool in_turn) {
             s.cmd_write_response(RAWSTOR_MAGIC, 2, -EIO);
         }
     };
-    fails_second_write(*server1);
-    if (in_turn) {
+    switch (failure) {
+    case Failure::Undecided: {
+        fails_second_write(*server1);
         rawstor::tests::Session s(*server2);
         handshake(s);
         s.cmd_write(RAWSTOR_MAGIC, 7, 4);
         s.cmd_write(RAWSTOR_MAGIC, 8, 4);
         s.cmd_sync_accept(RAWSTOR_MAGIC, 9, -ENOSPC, meta);
-    } else {
+        break;
+    }
+    case Failure::Minority:
+    case Failure::EveryWrite:
+        if (server0) {
+            fails_second_write(*server0);
+        }
+        fails_second_write(*server1);
         fails_second_write(*server2);
+        break;
+    case Failure::EveryBarrier:
+        for (auto* server : {server0.get(), server1.get(), server2.get()}) {
+            rawstor::tests::Session s(*server);
+            s.cmd_meta(RAWSTOR_MAGIC, 0, 0, meta);
+            s.cmd_set_object(RAWSTOR_MAGIC, 1, 0);
+            s.cmd_meta(RAWSTOR_MAGIC, 2, 0, meta);
+            s.cmd_sync_prepare(RAWSTOR_MAGIC, 3, -ENOSPC, meta);
+        }
+        break;
     }
 
     rawstor::Target target(
-        {file_uri(0), rawstd::URI("ost://127.0.0.1:8915/" + uuid),
+        {all ? rawstd::URI("ost://127.0.0.1:8914/" + uuid) : file_uri(0),
+         rawstd::URI("ost://127.0.0.1:8915/" + uuid),
          rawstd::URI("ost://127.0.0.1:8916/" + uuid)}
     );
     auto object = run(*queue, target.open(*queue, 0));
 
-    std::string ping = "ping";
-    run(*queue, object->pwrite(ping.data(), ping.size(), 0, false));
+    if (failure != Failure::EveryBarrier) {
+        run(*queue, object->pwrite(ping.data(), ping.size(), 0, false));
+    }
     EXPECT_THROW(
         run(*queue, object->pwrite(ping.data(), ping.size(), 8, false)),
         std::system_error
     );
 
+    server0.reset();
     server1.reset();
     server2.reset();
+    std::unique_ptr<OstServer> ost0;
+    if (all) {
+        ost0 = std::make_unique<OstServer>(8914, dirs[0].uri());
+    }
     OstServer ost1(8915, dirs[1].uri());
     OstServer ost2(8916, dirs[2].uri());
 
@@ -239,7 +288,7 @@ void recovers(bool in_turn) {
         0
     );
 
-    for (size_t i = 1; i < 3; ++i) {
+    for (size_t i = 0; i < 3; ++i) {
         EXPECT_TRUE(catches_up(*queue, dirs[i], uuid, 16, pong)) << i;
     }
 
@@ -247,11 +296,90 @@ void recovers(bool in_turn) {
 }
 
 TEST(QuorumRecoveryTest, an_open_object_recovers_after_an_undecided_exclusion) {
-    recovers(true);
+    recovers(Failure::Undecided);
 }
 
 TEST(QuorumRecoveryTest, an_open_object_recovers_after_a_lost_quorum) {
-    recovers(false);
+    recovers(Failure::Minority);
+}
+
+TEST(QuorumRecoveryTest, an_open_object_recovers_after_every_member_failed) {
+    recovers(Failure::EveryWrite);
+}
+
+TEST(QuorumRecoveryTest, an_open_object_recovers_after_a_failed_dirty_barrier) {
+    recovers(Failure::EveryBarrier);
+}
+
+// Every virtqueue of a multiqueue device opens the object on its own: one of
+// the opens recovers the chunk, and all of them serve it again.
+TEST(QuorumRecoveryTest, every_open_of_an_object_recovers) {
+    auto queue = rawio::Queue::create(64);
+    rawstor::tests::TmpDir dirs[3];
+    const std::string uuid = "00000000-0000-7000-8000-000000000916";
+    std::unique_ptr<OstServer> servers[3];
+    auto start = [&](size_t i) {
+        servers[i] = std::make_unique<OstServer>(8914 + i, dirs[i].uri());
+    };
+    std::vector<rawstd::URI> uris;
+    for (size_t i = 0; i < 3; ++i) {
+        start(i);
+        uris.emplace_back(
+            "ost://127.0.0.1:" + std::to_string(8914 + i) + "/" + uuid
+        );
+    }
+
+    rawstor::Target target(uris);
+    RawstorObjectSpec spec{};
+    spec.size = 1 << 20;
+    spec.width = 3;
+    run(*queue, target.create(*queue, spec));
+    auto first = run(*queue, target.open(*queue, 0));
+    auto second = run(*queue, target.open(*queue, 0));
+
+    std::string ping = "ping";
+    run(*queue, first->pwrite(ping.data(), ping.size(), 0, false));
+    run(*queue, second->pwrite(ping.data(), ping.size(), 4, false));
+
+    servers[1].reset();
+    servers[2].reset();
+    EXPECT_THROW(
+        run(*queue, first->pwrite(ping.data(), ping.size(), 8, false)),
+        std::system_error
+    );
+    start(1);
+    start(2);
+
+    size_t offset = 16;
+    for (auto* object : {second.get(), first.get()}) {
+        std::string data(4, '\0');
+        EXPECT_EQ(
+            eventually(
+                *queue,
+                [&] { return object->pread(data.data(), data.size(), 0); }
+            ),
+            0
+        );
+        EXPECT_EQ(data, "ping");
+        EXPECT_EQ(
+            eventually(
+                *queue,
+                [&] {
+                    return object->pwrite(
+                        ping.data(), ping.size(), offset, false
+                    );
+                }
+            ),
+            0
+        );
+        offset += 4;
+    }
+    for (size_t i = 0; i < 3; ++i) {
+        EXPECT_TRUE(catches_up(*queue, dirs[i], uuid, 16, "pingping")) << i;
+    }
+
+    run(*queue, first->close());
+    run(*queue, second->close());
 }
 
 } // namespace
