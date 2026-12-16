@@ -482,10 +482,11 @@ private:
         std::function<void(std::vector<char>&, size_t)> copy_to
     );
     // _read() retried on ESTALE: a configuration change under a running
-    // reader is not an error of the application. `issue` must take the epoch
-    // when it is called, not before.
+    // reader is not an error of the application. Each attempt takes one
+    // epoch before it selects the replicas and hands it to `issue`.
     rawstd::Task<size_t> _read_fenced(
-        uint64_t offset, std::function<rawstd::Task<size_t>(Slot&)> issue,
+        uint64_t offset,
+        std::function<rawstd::Task<size_t>(Slot&, uint64_t)> issue,
         std::function<void(std::vector<char>&, size_t)> copy_to
     );
     rawstd::DetachedTask _read_repair(

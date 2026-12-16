@@ -5360,13 +5360,17 @@ Chunk::_degrade_detached(std::vector<size_t> idxs, std::weak_ptr<void> alive) {
 }
 
 rawstd::Task<size_t> Chunk::_read_fenced(
-    uint64_t offset, std::function<rawstd::Task<size_t>(Slot&)> issue,
+    uint64_t offset, std::function<rawstd::Task<size_t>(Slot&, uint64_t)> issue,
     std::function<void(std::vector<char>&, size_t)> copy_to
 ) {
     for (;;) {
         uint64_t epoch = _epoch();
         try {
-            co_return co_await _read(offset, issue, copy_to);
+            co_return co_await _read(
+                offset,
+                [&issue, epoch](Slot& slot) { return issue(slot, epoch); },
+                copy_to
+            );
         } catch (const std::system_error& e) {
             if (e.code().value() != ESTALE) {
                 throw;
@@ -5394,8 +5398,8 @@ rawstd::Task<size_t> Chunk::pread(void* buf, size_t size, uint64_t offset) {
     try {
         size_t result = co_await _read_fenced(
             offset,
-            [this, buf, size, offset](Slot& slot) {
-                return slot.pread(buf, size, offset, _epoch());
+            [buf, size, offset](Slot& slot, uint64_t epoch) {
+                return slot.pread(buf, size, offset, epoch);
             },
             [buf](std::vector<char>& dst, size_t n) {
                 memcpy(dst.data(), buf, n);
@@ -5423,8 +5427,8 @@ Chunk::preadv(iovec* iov, unsigned int niov, size_t size, uint64_t offset) {
     try {
         size_t result = co_await _read_fenced(
             offset,
-            [this, iov, niov, size, offset](Slot& slot) {
-                return slot.preadv(iov, niov, size, offset, _epoch());
+            [iov, niov, size, offset](Slot& slot, uint64_t epoch) {
+                return slot.preadv(iov, niov, size, offset, epoch);
             },
             [iov, niov](std::vector<char>& dst, size_t n) {
                 rawstd_iovec_to_buf(iov, niov, 0, dst.data(), n);
