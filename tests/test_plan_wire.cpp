@@ -607,21 +607,28 @@ protected:
     }
 
     void prepare() {
-        std::vector<rawstd::URI> copies;
-        while (copies.empty() || copies.front().scheme() != "ost") {
-            if (!copies.empty()) {
-                rawstor::Target t(rawstd::URI::uriv(object().c_str()));
-                run(*_queue, t.remove(*_queue));
-            }
+        // Placement is by the object's id: ids are drawn until one puts the
+        // object on the OST. A destination that answers nobody fails a
+        // creation placed on it.
+        for (;;) {
             _id = make_id();
             rawstor::Target t(rawstd::URI::uriv(object().c_str()));
-            run(*_queue, t.create(*_queue, _spec));
+            try {
+                run(*_queue, t.create(*_queue, _spec));
+            } catch (const std::system_error&) {
+                continue;
+            }
             auto mds = run(
                 *_queue,
                 rawstor::Slot::create(*_queue, rawstd::URI(_env.location()))
             );
-            copies = run(*_queue, mds->resolve_targets(_id));
+            const std::vector<rawstd::URI> copies =
+                run(*_queue, mds->resolve_targets(_id));
             run(*_queue, mds->close());
+            if (copies.front().str().starts_with(_old.str())) {
+                break;
+            }
+            run(*_queue, t.remove(*_queue));
         }
         write(*_queue, object(), "before");
         _before = meta(_old);
