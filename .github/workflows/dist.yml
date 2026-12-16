@@ -943,6 +943,40 @@ jobs:
         export RAWSTOR_TLS_CA=/tmp/pki/ca/ca.crt
         python -c "import rawstor; print(list(rawstor.Location('file:///tmp/rawstor-wheel-install-test').objects())); print('OK')"
 
+  # The one status check the main ruleset requires: it covers every job
+  # listed in needs, so matrix changes leave the ruleset alone. A skipped
+  # required check counts as passed, hence always() and the explicit test
+  # of the results.
+  ci:
+    needs:
+    - linter
+    - docs
+    - sources
+    - sources-unittest
+    - sources-testio
+    - deb-librawstor
+    - deb-python3-rawstor
+    - deb-install
+    - rpm-librawstor
+    - rpm-python3-rawstor
+    - rpm-install
+    - wheel
+    - wheel-install
+
+    if: ${{ always() }}
+
+    runs-on: ubuntu-latest
+
+    permissions: {}
+
+    steps:
+    - name: check the results
+      if: >-
+        contains(needs.*.result, 'failure') ||
+        contains(needs.*.result, 'cancelled') ||
+        contains(needs.*.result, 'skipped')
+      run: exit 1
+
   release:
     needs:
     - linter
