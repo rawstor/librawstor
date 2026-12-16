@@ -144,8 +144,9 @@ rawstd::Task<Outcome> move_chunk(
             strerror(error)
         );
         // The plan this run holds is not the chunk's any more: the next
-        // attempt asks for the one it has now.
-        if (error == ESTALE) {
+        // attempt asks for the one it has now. The last one keeps the plan,
+        // to give it up.
+        if (error == ESTALE && attempt + 1 < std::max(1u, attempts)) {
             have_plan = false;
         }
     }

@@ -563,10 +563,20 @@ protected:
         return ost;
     }
 
-    MoveTest() :
-        _local(local(_dir)),
+    static rawstor::mdsserver::TopologyOST
+    at(rawstor::mdsserver::TopologyOST ost, const std::string& location) {
+        if (!location.empty()) {
+            ost.location = location;
+        }
+        return ost;
+    }
+
+    // `destination` is the address of the location the plan moves to; empty
+    // means a directory of the test's own.
+    explicit MoveTest(const std::string& destination = {}) :
+        _local(at(local(_dir), destination)),
         _env(8996, 8997, {_local}, 1),
-        _new(_dir.uri()) {
+        _new(_local.location) {
         _spec.size = chunk_size;
         _spec.chunk_size = chunk_size;
         _spec.width = 1;
@@ -1323,6 +1333,55 @@ TEST_F(ExecutorTest, a_change_another_run_gave_up_is_not_reported_as_done) {
                       )),
         std::system_error
     );
+}
+
+// The destination of the plan answers nobody.
+class UnreachableTest : public MoveTest {
+protected:
+    UnreachableTest() : MoveTest("ost://127.0.0.1:1") {}
+    void SetUp() override { prepare(); }
+};
+
+TEST_F(UnreachableTest, a_plan_is_given_up_without_its_added_member) {
+    rawstor::ChunkMove executor(*_queue, rawstd::URI(_env.location()), _plan);
+    EXPECT_TRUE(run(*_queue, executor.abort()));
+    EXPECT_EQ(memcmp(meta(_old).config.revision, _plan.abort_revision, 16), 0);
+    EXPECT_EQ(read(*_queue, object()), "before");
+}
+
+// A plan whose register an abort of its earlier owner has already changed is
+// given up by the run that has it now, and the next run moves the chunk.
+TEST_F(ExecutorTest, a_plan_an_earlier_owner_aborted_is_given_up) {
+    allocate_new();
+    const RawstorObjectMeta held = meta(_old);
+    RawstorObjectConfig config = held.config;
+    config.epoch += 1;
+    memcpy(config.revision, _plan.abort_revision, sizeof(config.revision));
+    memcpy(config.plan_id, _plan.plan_id, sizeof(config.plan_id));
+    config.plan_gen = _plan.generation;
+    const RawstorObjectBallot ballot{
+        std::max(held.promised.counter, held.accepted.counter) + 1, 1
+    };
+    rawstor::Target t(rawstd::URI::uriv(copy_target(_old).c_str()));
+    RawstorObjectMeta reply{};
+    ASSERT_TRUE(
+        run(*_queue, t.sync_accept(*_queue, 0, ballot, {}, config, reply))
+    );
+
+    rawstor::MigrateOptions options;
+    options.from = _from;
+    options.to = _local.id;
+    const rawstor::MigrateResult first =
+        run(*_queue, rawstor::migrate_object(
+                         *_queue, rawstd::URI(_env.location()), _id, options
+                     ));
+    EXPECT_EQ(first.failed.size(), 1u);
+    const rawstor::MigrateResult second =
+        run(*_queue, rawstor::migrate_object(
+                         *_queue, rawstd::URI(_env.location()), _id, options
+                     ));
+    EXPECT_EQ(second.moved, 1u);
+    EXPECT_EQ(read(*_queue, object()), "before");
 }
 
 // A second run of the same plan finds it done.
