@@ -216,7 +216,7 @@ void ChunkMove::_check_cancelled() const {
     }
 }
 
-rawstd::Task<void> ChunkMove::_open() {
+rawstd::Task<void> ChunkMove::_open(bool giving_up) {
     _mds = co_await Slot::create(_queue, _mds_uri);
     const RawstdUUID add_revision = uuid_of(_plan.add_revision);
     const RawstdUUID joint_revision = uuid_of(_plan.joint_revision);
@@ -255,13 +255,14 @@ rawstd::Task<void> ChunkMove::_open() {
         try {
             member.slot = co_await Slot::create(_queue, member.location);
         } catch (const std::system_error& e) {
-            if (!member.source || member.target) {
+            // A plan is given up by its old voters alone, and a member that
+            // leaves need not answer at all.
+            if (!giving_up && (!member.source || member.target)) {
                 throw;
             }
-            // A member that leaves need not answer.
             rawstd_warning(
-                "Leaving member unreachable: %s: %s\n",
-                member.location.str().c_str(), strerror(e.code().value())
+                "Member unreachable: %s: %s\n", member.location.str().c_str(),
+                strerror(e.code().value())
             );
         }
         _members.push_back(std::move(member));
@@ -638,7 +639,7 @@ rawstd::Task<void> ChunkMove::run() {
     }
     std::exception_ptr error;
     try {
-        co_await _open();
+        co_await _open(false);
         if (_ended) {
             // Ended by another run: done only if it was committed.
             if (!co_await _committed()) {
@@ -680,7 +681,7 @@ rawstd::Task<bool> ChunkMove::abort() {
     bool given_up = false;
     std::exception_ptr error;
     try {
-        co_await _open();
+        co_await _open(true);
         if (_ended) {
             const bool committed = co_await _committed();
             co_await _close();

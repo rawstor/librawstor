@@ -91,7 +91,7 @@ private:
     // ECANCELED once a cancellation was asked for.
     void _check_cancelled() const;
 
-    rawstd::Task<void> _open();
+    rawstd::Task<void> _open(bool giving_up);
     // Whether the chunk's published members are the ones the plan was to give
     // it.
     rawstd::Task<bool> _committed();
