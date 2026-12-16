@@ -266,6 +266,12 @@ rawstd::Task<MigrateResult> run_operation(
                     throw;
                 }
             }
+            // Another run of the same change may have given it up: its
+            // FINISH answers as ours does, and the width tells them apart.
+            if (ask.type == RAWSTOR_OBJ_OPERATION_MIRRORS && !incomplete &&
+                (co_await slot->resolve_shape(id)).width != ask.width) {
+                RAWSTD_THROW_SYSTEM_ERROR(ECANCELED);
+            }
         }
     } catch (...) {
         error = std::current_exception();

@@ -85,6 +85,9 @@ struct ChunkMove::Transport {
     const uint8_t (&revision)[16];
     const std::function<RawstorObjectMemberRole(const Member&)> role;
     rawstd::Barrier answered = rawstd::Barrier();
+    // The plan is checked to be this executor's before each accept: one that
+    // took it over later prepares above the ballot accepted here.
+    bool fenced = false;
     size_t first_count = 0;
     size_t first_ok = 0;
     rawstd::caspaxos::Ballot round{};
@@ -122,6 +125,11 @@ struct ChunkMove::Transport {
         Member& member = move._members[index];
         if (!decision.accepting[index] || !member.slot) {
             RAWSTD_THROW_SYSTEM_ERROR(ENOTCONN);
+        }
+        if (fenced) {
+            co_await move._mds->plan_renew(
+                move._plan_id, move._plan.generation
+            );
         }
         Value request = value;
         if (same(value.revision, revision)) {
@@ -678,8 +686,6 @@ rawstd::Task<bool> ChunkMove::abort() {
             co_await _close();
             co_return !committed;
         }
-        // ESTALE once another run took the plan over: only its owner decides.
-        co_await _mds->plan_renew(_plan_id, _plan.generation);
         bool committed = false;
         Proposer proposer(_proposer_id, _members.size());
         Decision decision;
@@ -697,6 +703,8 @@ rawstd::Task<bool> ChunkMove::abort() {
             *this, decision, abort_revision,
             [](const Member& m) { return kept_role(m.meta); }
         };
+        // Only the plan's owner gives it up.
+        transport.fenced = true;
         try {
             co_await proposer.change(
                 transport, [&](const Value& cur) -> std::optional<Value> {

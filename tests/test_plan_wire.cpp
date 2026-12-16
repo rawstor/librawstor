@@ -1289,6 +1289,42 @@ TEST_F(ExecutorTest, a_target_bound_to_a_version_is_not_changed) {
     EXPECT_THROW(run(*_queue, t.migrate(*_queue, options)), std::system_error);
 }
 
+// The operation of a change of mirrors is one for every run of it: a run does
+// not report a width that another one's giving up left the object without.
+TEST_F(ExecutorTest, a_change_another_run_gave_up_is_not_reported_as_done) {
+    MirroredObject o(1, 8970);
+    rawstor::MirrorsOptions options;
+    options.width = 2;
+    options.progress = [&o](uint64_t, uint64_t) {
+        auto queue = rawio::Queue::create(16);
+        auto mds =
+            run(*queue,
+                rawstor::Slot::create(*queue, rawstd::URI(o.env.location())));
+        RawstorFrameObjOperationPayload ask{};
+        memcpy(ask.id, o.id.bytes, sizeof(ask.id));
+        const RawstdUUID key = make_id();
+        memcpy(ask.operation_id, key.bytes, sizeof(ask.operation_id));
+        ask.type = RAWSTOR_OBJ_OPERATION_MIRRORS;
+        ask.width = 2;
+        const auto operation = run(*queue, mds->operation_start(ask));
+        RawstdUUID operation_id;
+        memcpy(
+            operation_id.bytes, operation.operation_id,
+            sizeof(operation_id.bytes)
+        );
+        run(*queue, mds->operation_step(
+                        RAWSTOR_CMD_OBJ_OPERATION_ABORT, o.id, operation_id
+                    ));
+        run(*queue, mds->close());
+    };
+    EXPECT_THROW(
+        run(*o.queue, rawstor::mirrors_object(
+                          *o.queue, rawstd::URI(o.env.location()), o.id, options
+                      )),
+        std::system_error
+    );
+}
+
 // A second run of the same plan finds it done.
 TEST_F(ExecutorTest, a_finished_plan_is_done_again_without_harm) {
     move();

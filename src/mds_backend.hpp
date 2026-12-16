@@ -58,6 +58,8 @@ struct WireRelease {
 struct WireShape {
     uint64_t size;
     uint64_t chunk_size;
+    // The number of data copies the object's chunks are to have.
+    uint8_t width;
 };
 
 struct WireLayout {
