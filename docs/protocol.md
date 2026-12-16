@@ -1354,10 +1354,11 @@ revisions of the membership record it starts from and of those of the change.
      +-------+
 ```
 
-### ObjRelease — 40 bytes
+### ObjRelease — 42 bytes + location
 
 A copy `OBJ_PLAN_RELEASES` reports: the plan that left it behind, the OST it is
-on and the chunk's `offset`.
+on and the chunk's `offset`. `location_len` bytes of the OST's location follow,
+none for an OST the topology no longer has.
 
 ```text
      +0         +1         +2         +3         +4         +5         +6         +7
