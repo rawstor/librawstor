@@ -67,19 +67,20 @@ struct MirrorsOptions {
  */
 rawstd::Task<MigrateResult> migrate_object(
     rawio::Queue& queue, const rawstd::URI& mds, const RawstdUUID& id,
-    uint64_t size, uint64_t chunk_size, const MigrateOptions& options
+    const MigrateOptions& options
 );
 
 /*
  * Gives every chunk of the object `options.width` copies: grows the chunks
  * that have fewer and shrinks the ones that have more (docs/migration.md,
  * "Changing the number of mirrors"). Chunks that have that many are skipped.
- * A run that leaves chunks unchanged gives the operation up, so that the width
- * of the object stays what it was.
+ * A run that fails to change a chunk, or is stopped, gives the operation up, so
+ * that the width of the object stays what it was; one that found another run at
+ * work leaves the operation to it.
  */
 rawstd::Task<MigrateResult> mirrors_object(
     rawio::Queue& queue, const rawstd::URI& mds, const RawstdUUID& id,
-    uint64_t size, uint64_t chunk_size, const MirrorsOptions& options
+    const MirrorsOptions& options
 );
 
 } // namespace rawstor

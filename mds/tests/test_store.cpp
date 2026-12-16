@@ -3868,7 +3868,7 @@ TEST_F(PlanTest, a_member_that_holds_a_version_does_not_leave) {
         errno_of([&] {
             store.plan_create(RawstdUUID{}, id, 0, op_of(store, id), make_id());
         }),
-        EBUSY
+        ETXTBSY
     );
     EXPECT_FALSE(store.chunk_plan(id, 0));
 

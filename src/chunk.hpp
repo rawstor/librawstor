@@ -1,6 +1,7 @@
 #ifndef RAWSTOR_CHUNK_HPP
 #define RAWSTOR_CHUNK_HPP
 
+#include <atomic>
 #include <rawstor/object.h>
 #include <rawstor/target.h>
 
@@ -204,6 +205,7 @@ private:
     // The shared resync sequence as the write path and the watcher last
     // saw it.
     uint64_t _resync_seen;
+    std::atomic<unsigned int> _resync_failures{0};
     uint64_t _watch_seen;
 
     // Periodic reconnect probe for unreachable members
@@ -587,6 +589,11 @@ public:
     // change of members waits for once a resync has been started onto the
     // member it added. False for a location this chunk has no member at.
     bool member_in_sync(const rawstd::URI& location) const noexcept;
+
+    bool member_reachable(const rawstd::URI& location) const noexcept;
+
+    // How many resyncs this Chunk has seen given up.
+    unsigned int resync_failures() const noexcept { return _resync_failures; }
 
     rawstd::Task<size_t> pread(void* buf, size_t size, uint64_t offset);
 

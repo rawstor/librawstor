@@ -657,7 +657,7 @@ Backend::plan_renew(const RawstdUUID& plan_id, uint64_t generation) {
     co_return out.operation_state;
 }
 
-rawstd::Task<std::vector<RawstorFrameObjReleasePayload>>
+rawstd::Task<std::vector<WireRelease>>
 Backend::plan_releases(const RawstdUUID& id) {
     RawstorFrameObjOp request{
         .head =
@@ -675,15 +675,23 @@ Backend::plan_releases(const RawstdUUID& id) {
     std::vector<unsigned char> data = co_await exchange(
         &request, sizeof(request), RAWSTOR_CMD_OBJ_PLAN_RELEASES, SIZE_MAX
     );
-    if (data.size() % sizeof(RawstorFrameObjReleasePayload) != 0) {
-        RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+    std::vector<WireRelease> out;
+    std::vector<WireSlot> slots;
+    for (size_t off = 0; off < data.size();) {
+        RawstorFrameObjReleasePayload record;
+        take_bytes(data, off, &record, sizeof(record));
+        WireRelease release{
+            uuid_from_bytes(record.plan_id), record.offset, WireSlot{}
+        };
+        release.slot.ost_id = uuid_from_bytes(record.ost_id);
+        release.slot.location.resize(record.location_len);
+        take_bytes(
+            data, off, release.slot.location.data(), record.location_len
+        );
+        slots.push_back(release.slot);
+        out.push_back(std::move(release));
     }
-    std::vector<RawstorFrameObjReleasePayload> out(
-        data.size() / sizeof(RawstorFrameObjReleasePayload)
-    );
-    if (!data.empty()) {
-        memcpy(out.data(), data.data(), data.size());
-    }
+    expect_osts(slots);
     co_return out;
 }
 
@@ -1885,6 +1893,11 @@ rawstd::Task<std::vector<rawstd::URI>>
 Backend::resolve_targets(const RawstdUUID& id, const RawstdUUID& version_id) {
     WireLayout layout = co_await _resolve_object(id, version_id);
     co_return build_target_uris(layout, version_id);
+}
+
+rawstd::Task<WireShape> Backend::resolve_shape(const RawstdUUID& id) {
+    const WireLayout layout = co_await _resolve_object(id, RawstdUUID{});
+    co_return WireShape{layout.logical_size, layout.chunk_size};
 }
 
 rawstd::Task<void> Backend::close() {

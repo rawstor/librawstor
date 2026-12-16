@@ -1,6 +1,7 @@
 #include "executor.hpp"
 
 #include "chunk_move.hpp"
+#include "mds_backend.hpp"
 #include "slot.hpp"
 
 #include <rawio/awaitable.hpp>
@@ -8,7 +9,9 @@
 #include <rawstd/logging.h>
 
 #include <algorithm>
+#include <chrono>
 #include <memory>
+#include <optional>
 #include <system_error>
 
 #include <cerrno>
@@ -41,14 +44,49 @@ enum class Outcome { MOVED, SKIPPED, FAILED, CANCELLED };
 // How long a chunk whose plan another run holds is waited for: the lease of
 // the plan (60 s by default) and then some.
 const unsigned int busy_poll_usec = 2000000;
-const uint64_t busy_limit_usec = 120000000;
+const std::chrono::seconds busy_limit{120};
 
-// One chunk: a plan, tried up to `attempts` times, then given up.
+// Releases the copies ended plans of the object have left behind, whoever ran
+// them. A copy that cannot be released now stays listed for a later run.
+rawstd::Task<void>
+release_leftovers(rawio::Queue& queue, Slot& mds, const RawstdUUID& id) {
+    for (const mds::WireRelease& release : co_await mds.plan_releases(id)) {
+        // An OST the topology no longer has cannot be asked.
+        if (release.slot.location.empty()) {
+            continue;
+        }
+        std::unique_ptr<Slot> member;
+        std::exception_ptr error;
+        try {
+            member =
+                co_await Slot::create(queue, mds::slot_location(release.slot));
+            try {
+                co_await member->release(id, release.offset, release.plan_id);
+            } catch (const std::system_error& e) {
+                if (e.code().value() != ENOENT) {
+                    throw;
+                }
+            }
+            co_await mds.plan_released(release.plan_id, release.slot.ost_id);
+        } catch (const std::system_error& e) {
+            rawstd_warning(
+                "Release at %s left for a later run: %s\n",
+                release.slot.location.c_str(), strerror(e.code().value())
+            );
+        }
+        if (member) {
+            co_await member->close();
+        }
+    }
+}
+
+// One chunk: a plan, tried up to `attempts` times, then given up. `busy` is set
+// once the chunk is found to be another run's.
 rawstd::Task<Outcome> move_chunk(
     rawio::Queue& queue, const rawstd::URI& mds, Slot& slot,
     const RawstdUUID& id, uint64_t offset, const RawstdUUID& operation_id,
     const RawstdUUID& owner, unsigned int attempts,
-    const std::function<bool()>& cancelled
+    const std::function<bool()>& cancelled, bool& busy
 ) {
     RawstorFrameObjPlanPayload plan{};
     bool have_plan = false;
@@ -57,7 +95,7 @@ rawstd::Task<Outcome> move_chunk(
         co_return Outcome::CANCELLED;
     }
     bool stopped = false;
-    uint64_t busy_usec = 0;
+    std::optional<std::chrono::steady_clock::time_point> busy_until;
     for (unsigned int attempt = 0; attempt < std::max(1u, attempts);
          ++attempt) {
         int error = 0;
@@ -76,14 +114,20 @@ rawstd::Task<Outcome> move_chunk(
         // The chunk's plan belongs to a run that is alive: its lease holds.
         // Wait for it to finish, or for the lease to lapse if it died; the
         // wait is not a failed attempt.
-        if (!have_plan && error == EBUSY && busy_usec < busy_limit_usec) {
+        if (!have_plan && error == EBUSY) {
+            busy = true;
+            const auto now = std::chrono::steady_clock::now();
+            if (!busy_until) {
+                busy_until = now + busy_limit;
+            }
             if (cancelled && cancelled()) {
                 co_return Outcome::CANCELLED;
             }
-            co_await queue.timeout(busy_poll_usec);
-            busy_usec += busy_poll_usec;
-            --attempt;
-            continue;
+            if (now < *busy_until) {
+                co_await queue.timeout(busy_poll_usec);
+                --attempt;
+                continue;
+            }
         }
         // Asked to stop, by the caller or by the operation: no further try.
         if (error == ECANCELED) {
@@ -99,15 +143,20 @@ rawstd::Task<Outcome> move_chunk(
             static_cast<unsigned long long>(offset), attempt + 1,
             strerror(error)
         );
-        if (!have_plan) {
-            // Nothing placed: no plan to give up.
-            continue;
+        // The plan this run holds is not the chunk's any more: the next
+        // attempt asks for the one it has now.
+        if (error == ESTALE) {
+            have_plan = false;
         }
     }
     if (have_plan) {
         try {
             ChunkMove move(queue, mds, plan);
-            co_await move.abort();
+            // A plan found past its commit is completed, not given up.
+            if (!co_await move.abort() &&
+                plan.state == RAWSTOR_OBJ_PLAN_CREATED) {
+                co_return Outcome::MOVED;
+            }
         } catch (const std::system_error& e) {
             rawstd_warning(
                 "Chunk at %llu: its plan could not be given up: %s\n",
@@ -126,14 +175,10 @@ namespace {
 // The operation `ask` describes, carried out on every chunk of the object.
 rawstd::Task<MigrateResult> run_operation(
     rawio::Queue& queue, const rawstd::URI& mds, const RawstdUUID& id,
-    uint64_t size, uint64_t chunk_size, RawstorFrameObjOperationPayload ask,
-    unsigned int parallel, unsigned int attempts,
-    const std::function<bool()>& cancelled,
+    RawstorFrameObjOperationPayload ask, unsigned int parallel,
+    unsigned int attempts, const std::function<bool()>& cancelled,
     const std::function<void(uint64_t, uint64_t)>& progress
 ) {
-    if (chunk_size == 0 || size == 0) {
-        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
-    }
     std::unique_ptr<Slot> slot = co_await Slot::create(queue, mds);
     MigrateResult result;
     std::exception_ptr error;
@@ -145,7 +190,18 @@ rawstd::Task<MigrateResult> run_operation(
             co_await slot->operation_start(ask);
         const RawstdUUID operation_id = uuid_of(operation.operation_id);
         const RawstdUUID owner = fresh_uuid();
+        // Frees the locations earlier plans have left before placing anew.
+        co_await release_leftovers(queue, *slot, id);
 
+        // Read once the operation is there: no resize changes it from here.
+        const mds::WireShape shape = co_await slot->resolve_shape(id);
+        const uint64_t size = shape.size;
+        const uint64_t chunk_size = shape.chunk_size;
+        if (chunk_size == 0 || size == 0) {
+            RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+        }
+        // Whether a chunk was found to be another run's.
+        bool busy = false;
         std::vector<uint64_t> offsets;
         for (uint64_t offset = 0; offset < size; offset += chunk_size) {
             offsets.push_back(offset);
@@ -157,7 +213,7 @@ rawstd::Task<MigrateResult> run_operation(
             co_await rawstd::gather(count, [&](size_t i) -> rawstd::Task<void> {
                 outcomes[i] = co_await move_chunk(
                     queue, mds, *slot, id, offsets[first + i], operation_id,
-                    owner, attempts, cancelled
+                    owner, attempts, cancelled, busy
                 );
             });
             for (size_t i = 0; i < count; ++i) {
@@ -186,24 +242,29 @@ rawstd::Task<MigrateResult> run_operation(
             }
         }
 
+        co_await release_leftovers(queue, *slot, id);
+
         // A change of the number of mirrors that did not reach every chunk
         // is given up, so that the object keeps the width it had; a
         // migration is finished all the same. Either way the object takes a
-        // resize again, and another run takes the chunks up.
-        try {
-            if (ask.type == RAWSTOR_OBJ_OPERATION_MIRRORS &&
-                (!result.failed.empty() || result.cancelled)) {
+        // resize again, and another run takes the chunks up. An operation
+        // another run works on too is that run's to end.
+        const bool incomplete = !result.failed.empty() || result.cancelled;
+        if (!busy || !incomplete) {
+            try {
+                if (ask.type == RAWSTOR_OBJ_OPERATION_MIRRORS && incomplete) {
+                    co_await slot->operation_step(
+                        RAWSTOR_CMD_OBJ_OPERATION_ABORT, id, operation_id
+                    );
+                }
                 co_await slot->operation_step(
-                    RAWSTOR_CMD_OBJ_OPERATION_ABORT, id, operation_id
+                    RAWSTOR_CMD_OBJ_OPERATION_FINISH, id, operation_id
                 );
-            }
-            co_await slot->operation_step(
-                RAWSTOR_CMD_OBJ_OPERATION_FINISH, id, operation_id
-            );
-        } catch (const std::system_error& e) {
-            // Another operation follows ours.
-            if (e.code().value() != ESTALE) {
-                throw;
+            } catch (const std::system_error& e) {
+                // Another operation follows ours.
+                if (e.code().value() != ESTALE) {
+                    throw;
+                }
             }
         }
     } catch (...) {
@@ -220,7 +281,7 @@ rawstd::Task<MigrateResult> run_operation(
 
 rawstd::Task<MigrateResult> migrate_object(
     rawio::Queue& queue, const rawstd::URI& mds, const RawstdUUID& id,
-    uint64_t size, uint64_t chunk_size, const MigrateOptions& options
+    const MigrateOptions& options
 ) {
     if (rawstd_uuid_is_nil(&options.from)) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
@@ -230,14 +291,14 @@ rawstd::Task<MigrateResult> migrate_object(
     copy_uuid(options.to, ask.to_ost);
     ask.type = RAWSTOR_OBJ_OPERATION_MIGRATE;
     co_return co_await run_operation(
-        queue, mds, id, size, chunk_size, ask, options.parallel,
-        options.attempts, options.cancelled, options.progress
+        queue, mds, id, ask, options.parallel, options.attempts,
+        options.cancelled, options.progress
     );
 }
 
 rawstd::Task<MigrateResult> mirrors_object(
     rawio::Queue& queue, const rawstd::URI& mds, const RawstdUUID& id,
-    uint64_t size, uint64_t chunk_size, const MirrorsOptions& options
+    const MirrorsOptions& options
 ) {
     if (options.width == 0 || options.width > UINT8_MAX) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
@@ -246,8 +307,8 @@ rawstd::Task<MigrateResult> mirrors_object(
     ask.type = RAWSTOR_OBJ_OPERATION_MIRRORS;
     ask.width = static_cast<uint8_t>(options.width);
     co_return co_await run_operation(
-        queue, mds, id, size, chunk_size, ask, options.parallel,
-        options.attempts, options.cancelled, options.progress
+        queue, mds, id, ask, options.parallel, options.attempts,
+        options.cancelled, options.progress
     );
 }
 

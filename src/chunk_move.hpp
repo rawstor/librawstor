@@ -92,6 +92,9 @@ private:
     void _check_cancelled() const;
 
     rawstd::Task<void> _open();
+    // Whether the chunk's published members are the ones the plan was to give
+    // it.
+    rawstd::Task<bool> _committed();
     rawstd::Task<void> _close();
     rawstd::Task<void> _allocate();
     rawstd::Task<void> _fill();

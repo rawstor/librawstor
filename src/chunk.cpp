@@ -1312,6 +1312,15 @@ bool Chunk::member_in_sync(const rawstd::URI& location) const noexcept {
     return false;
 }
 
+bool Chunk::member_reachable(const rawstd::URI& location) const noexcept {
+    for (size_t i = 0; i < _members.size(); ++i) {
+        if (_members[i].location.str() == location.str()) {
+            return _members[i].reachable;
+        }
+    }
+    return false;
+}
+
 MemberState Chunk::_state(size_t idx) const noexcept {
     return _control->state(idx);
 }
@@ -4511,6 +4520,7 @@ void Chunk::_resync_abort_locked(
     if (!c.abort_resync_locked(generation)) {
         return;
     }
+    ++_resync_failures;
     rawstd_error(
         "Mirror resync aborted: %s: %s\n",
         _member_str(_members[member]).c_str(), reason

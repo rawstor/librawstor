@@ -24,6 +24,11 @@ namespace {
 const unsigned int fill_poll_usec = 100 * 1000;
 const unsigned int fill_renew_polls = 200;
 
+// What ends a fill that gets nowhere, so that it costs an attempt: this many
+// resyncs given up, or the added member out of reach for this many polls.
+const unsigned int fill_resync_failures = 3;
+const unsigned int fill_unreachable_polls = 600;
+
 bool same(const uint8_t (&a)[16], const uint8_t (&b)[16]) {
     return memcmp(a, b, 16) == 0;
 }
@@ -281,10 +286,17 @@ rawstd::Task<void> ChunkMove::_allocate() {
     RawstorObjectMeta meta{};
     for (Member& member : _members) {
         if (member.source && member.slot) {
-            auto metas = co_await member.slot->meta(_object, _offset);
-            meta = metas.at(0);
-            known = &meta;
-            break;
+            try {
+                auto metas = co_await member.slot->meta(_object, _offset);
+                meta = metas.at(0);
+                known = &meta;
+                break;
+            } catch (const std::system_error& e) {
+                rawstd_warning(
+                    "Meta of %s: %s\n", member.location.str().c_str(),
+                    strerror(e.code().value())
+                );
+            }
         }
     }
     if (!known) {
@@ -530,17 +542,28 @@ rawstd::Task<void> ChunkMove::_fill() {
     );
     std::exception_ptr error;
     try {
+        unsigned int unreachable = 0;
         for (unsigned int polls = 0;; ++polls) {
             bool filled = true;
+            bool reachable = true;
             for (const Member& member : _members) {
                 if (member.added() && !chunk->member_in_sync(member.location)) {
                     filled = false;
+                    reachable =
+                        reachable && chunk->member_reachable(member.location);
                 }
             }
             if (filled || chunk->superseded()) {
                 break;
             }
             _check_cancelled();
+            unreachable = reachable ? 0 : unreachable + 1;
+            if (unreachable >= fill_unreachable_polls) {
+                RAWSTD_THROW_SYSTEM_ERROR(ETIMEDOUT);
+            }
+            if (chunk->resync_failures() >= fill_resync_failures) {
+                RAWSTD_THROW_SYSTEM_ERROR(EIO);
+            }
             if (polls % fill_renew_polls == fill_renew_polls - 1) {
                 co_await _renew();
             }
@@ -594,6 +617,12 @@ rawstd::Task<void> ChunkMove::_release() {
     }
 }
 
+rawstd::Task<bool> ChunkMove::_committed() {
+    const mds::WireChunkMembership now =
+        co_await _mds->resolve_membership(_object, _offset, RawstdUUID{});
+    co_return same(now.membership.revision.bytes, _plan.settled_revision);
+}
+
 rawstd::Task<void> ChunkMove::run() {
     if (_plan.state == RAWSTOR_OBJ_PLAN_CLOSED ||
         _plan.state == RAWSTOR_OBJ_PLAN_ABORTED) {
@@ -603,6 +632,10 @@ rawstd::Task<void> ChunkMove::run() {
     try {
         co_await _open();
         if (_ended) {
+            // Ended by another run: done only if it was committed.
+            if (!co_await _committed()) {
+                RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+            }
             co_await _close();
             co_return;
         }
@@ -616,6 +649,7 @@ rawstd::Task<void> ChunkMove::run() {
             // The steps from here are short; a lease that is fresh at the
             // commit keeps another run off the chunk through them.
             co_await _renew();
+            _check_cancelled();
             co_await _commit();
             _plan = co_await _step(RAWSTOR_CMD_OBJ_PLAN_PUBLISH);
         }
@@ -640,8 +674,9 @@ rawstd::Task<bool> ChunkMove::abort() {
     try {
         co_await _open();
         if (_ended) {
+            const bool committed = co_await _committed();
             co_await _close();
-            co_return false;
+            co_return !committed;
         }
         // ESTALE once another run took the plan over: only its owner decides.
         co_await _mds->plan_renew(_plan_id, _plan.generation);
