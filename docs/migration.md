@@ -662,7 +662,8 @@ these primitives into the following operation protocol and production plans:
   the object has another one;
 - `OBJ_PLAN_CREATE` (names the operation; places, records, and gives the
   plan to the caller, or answers with the one the chunk has, in an `aborting`
-  operation too, so that whoever takes over can abort it),
+  operation too, so that whoever takes over can abort it: `-EBUSY` while
+  another owner's lease holds, taken over with `generation++` once it lapsed),
   `OBJ_PLAN_CLAIM` (takes over a plan whose lease ran out, `generation++`),
   `OBJ_PLAN_RENEW` (extends the lease; answers the operation's state, so
   an executor learns of an abort), `OBJ_PLAN_PUBLISH` (publish the
@@ -839,7 +840,7 @@ reconstructed one are the same to this rule
 | Step | Lost reply, same call | Repeated by a later run or an old owner |
 |---|---|---|
 | `OBJ_OPERATION_START` | replay | The operation id is generated once per command; a later run with a new id gets the running operation if it asks for the same, `-EBUSY` otherwise |
-| `OBJ_PLAN_CREATE` | replay; the reply carries the plan, its placement, `plan_id` and generation, which the caller needs to go on. `-ESTALE` once the plan has another generation | The chunk has a plan: the caller gets it to claim, never a second placement |
+| `OBJ_PLAN_CREATE` | replay; the reply carries the plan, its placement, `plan_id` and generation, which the caller needs to go on. `-ESTALE` once the plan has another generation | The chunk has a plan: its owner gets it again, another caller `-EBUSY` or, the lease lapsed, the plan under the next generation; never a second placement |
 | `OBJ_PLAN_CLAIM` | replay | The current owner claiming again gets its own generation back; another owner while the lease holds gets `-EBUSY` |
 | `OBJ_PLAN_RENEW` | sets the lease again | `-ESTALE` for an older generation |
 | `ALLOCATE` of an added member | `EEXIST`, and the new record names this plan: done (as for *resize*) | `EEXIST` with a record of **another plan** (the physical name `<id>/<offset>` is the same on a location a plan used before): the caller stops on that chunk without touching the copy, and the MDS decides what it is. A plan it finished or aborted left it: it is released with that plan's id (below) and allocated again, so a leftover is never adopted as a blank copy. A plan it is running, or one it does not know, is not released by this one: this plan is over, or the copy is kept and reported as described below under *A copy of an unknown plan* (`file://`: by the operator) |
