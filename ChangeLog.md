@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Reads now carry the chunk configuration epoch and fail with `ESTALE` on a copy with a newer configuration.
+- Reads now carry the chunk configuration epoch, so a copy with a newer configuration refuses them and the read is retried.
 
 ## [0.3.8] - 2026-12-14
 
