@@ -1166,6 +1166,90 @@ TEST_F(AbortTest, a_decided_commit_is_completed_instead) {
     EXPECT_EQ(read(*_queue, object()), "before");
 }
 
+// A joint value that not every voter set accepted is not published on the word
+// of the old voters alone.
+TEST_F(AbortTest, a_half_decided_commit_waits_for_the_new_voters) {
+    decide(_old, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    decide(_new, RAWSTOR_OBJECT_PHASE_ADD, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    rawstor::Target added(rawstd::URI::uriv(copy_target(_new).c_str()));
+    run(*_queue, added.remove(*_queue));
+
+    EXPECT_THROW(abort_plan(), std::system_error);
+    auto mds =
+        run(*_queue,
+            rawstor::Slot::create(*_queue, rawstd::URI(_env.location())));
+    const auto layout = run(*_queue, mds->resolve_membership(_id, 0, {}));
+    run(*_queue, mds->close());
+    EXPECT_EQ(
+        memcmp(layout.membership.revision.bytes, _plan.source_revision, 16), 0
+    );
+}
+
+// An executor whose plan another run took over decides nothing any more.
+TEST_F(AbortTest, an_executor_that_lost_its_plan_does_not_abort_it) {
+    auto mds =
+        run(*_queue,
+            rawstor::Slot::create(*_queue, rawstd::URI(_env.location())));
+    RawstdUUID operation_id;
+    memcpy(operation_id.bytes, _plan.operation_id, sizeof(operation_id.bytes));
+    const auto taken =
+        run(*_queue, mds->plan_create(_id, 0, operation_id, make_id()));
+    run(*_queue, mds->close());
+    ASSERT_GT(taken.generation, _plan.generation);
+
+    EXPECT_THROW(abort_plan(), std::system_error);
+    EXPECT_TRUE(revision_is(_old, _plan.source_revision));
+}
+
+// A writer that left the added member out between its fill and the commit: the
+// member is not made a voter with what it missed.
+TEST_F(ExecutorTest, a_member_left_out_after_the_fill_is_not_committed) {
+    bool left_out = false;
+    auto leave_out = [this, &left_out] {
+        auto queue = rawio::Queue::create(16);
+        rawstor::Target added(rawstd::URI::uriv(copy_target(_new).c_str()));
+        RawstorObjectMeta filled{};
+        try {
+            filled = run(*queue, added.meta(*queue)).at(0);
+        } catch (const std::system_error&) {
+            return false;
+        }
+        if (left_out || filled.config.role != RAWSTOR_OBJECT_MEMBER_IN_SYNC) {
+            return false;
+        }
+        // What the writer records on the members that have its writes.
+        rawstor::Target old(rawstd::URI::uriv(copy_target(_old).c_str()));
+        const RawstorObjectMeta held = run(*queue, old.meta(*queue)).at(0);
+        RawstorObjectConfig config = held.config;
+        config.epoch += 1;
+        memmove(
+            config.sync_history + 1, config.sync_history,
+            sizeof(config.sync_history) - sizeof(config.sync_history[0])
+        );
+        config.sync_history[0] += 1;
+        const RawstorObjectBallot ballot{
+            std::max(held.promised.counter, held.accepted.counter) + 1, 7
+        };
+        RawstorObjectMeta reply{};
+        left_out =
+            run(*queue, old.sync_accept(*queue, 0, ballot, {}, config, reply));
+        return false;
+    };
+    rawstor::ChunkMove executor(
+        *_queue, rawstd::URI(_env.location()), _plan, leave_out
+    );
+    EXPECT_THROW(run(*_queue, executor.run()), std::system_error);
+    EXPECT_TRUE(left_out);
+    EXPECT_FALSE(
+        memcmp(meta(_new).config.revision, _plan.joint_revision, 16) == 0
+    );
+
+    // Filled again, it is committed.
+    move();
+    EXPECT_EQ(read(*_queue, copy_target(_new)), "before");
+    EXPECT_EQ(read(*_queue, object()), "before");
+}
+
 // A second run of the same plan finds it done.
 TEST_F(ExecutorTest, a_finished_plan_is_done_again_without_harm) {
     move();
