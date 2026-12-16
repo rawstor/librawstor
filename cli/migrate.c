@@ -1,4 +1,5 @@
 #include "migrate.h"
+#include "output.h"
 
 #include "rawio_sync.h"
 
@@ -49,7 +50,9 @@ int rawstor_cli_migrate(
     const char* target, const char* from, const char* to, unsigned int parallel,
     unsigned int attempts
 ) {
-    fprintf(stderr, "Migrating object %s off %s\n", target, from);
+    char shown[4096];
+    rawstor_cli_uri_display(target, shown, sizeof(shown));
+    fprintf(stderr, "Migrating object %s off %s\n", shown, from);
 
     RawstorCliOp op;
     int res = rawstor_cli_op_init(&op);
@@ -81,8 +84,10 @@ int rawstor_cli_mirrors(
     const char* target, unsigned int width, unsigned int parallel,
     unsigned int attempts
 ) {
+    char shown[4096];
+    rawstor_cli_uri_display(target, shown, sizeof(shown));
     fprintf(
-        stderr, "Giving object %s %u cop%s\n", target, width,
+        stderr, "Giving object %s %u cop%s\n", shown, width,
         width == 1 ? "y" : "ies"
     );
 
