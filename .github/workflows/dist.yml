@@ -947,7 +947,7 @@ jobs:
   # listed in needs, so matrix changes leave the ruleset alone. A skipped
   # required check counts as passed, hence always() and the explicit test
   # of the results.
-  ci:
+  quality-gate:
     needs:
     - linter
     - docs
