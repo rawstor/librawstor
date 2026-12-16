@@ -1258,8 +1258,9 @@ int rawstor_target_resize(
  * @param cb        Callback invoked on completion.
  *                  - @p result is the number of chunks changed, or a negative
  *                    errno: -ECANCELED when some chunk could not be changed
- *                    or the run was cancelled (each is logged), and the
- *                    object takes another run.
+ *                    or a cancelled run left some unchanged (each failure
+ *                    is logged), and the object takes another run. A run
+ *                    cancelled too late to leave any reports success.
  *                  - @p data is the same pointer passed as @p data below.
  * @param data      User-defined context pointer passed unchanged to @p cb.
  *
