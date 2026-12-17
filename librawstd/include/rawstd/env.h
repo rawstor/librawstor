@@ -9,8 +9,7 @@ extern "C" {
  * Reads environment variable `name` into *out: `def` when it is unset,
  * otherwise a decimal integer from `min` to `max`. Anything else -- empty,
  * malformed or out of range -- is logged with the variable's name and
- * fails with -EINVAL, leaving *out untouched. Needs
- * rawstd_logging_initialize().
+ * fails with -EINVAL, leaving *out untouched.
  */
 int rawstd_env_uint(
     const char* name, unsigned int def, unsigned int min, unsigned int max,

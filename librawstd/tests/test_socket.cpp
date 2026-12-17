@@ -1,7 +1,5 @@
 #include "rawstd/socket.h"
 
-#include "rawstd/logging.h"
-
 #include <gtest/gtest.h>
 
 #include <arpa/inet.h>
@@ -10,12 +8,7 @@
 
 namespace {
 
-class SocketTest : public ::testing::Test {
-protected:
-    // Resolution failures are logged.
-    static void SetUpTestSuite() { ASSERT_EQ(rawstd_logging_initialize(), 0); }
-    static void TearDownTestSuite() { rawstd_logging_terminate(); }
-};
+class SocketTest : public ::testing::Test {};
 
 TEST_F(SocketTest, resolve_ipv4) {
     RawstdSocketAddress result;

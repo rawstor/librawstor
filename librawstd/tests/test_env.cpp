@@ -1,5 +1,4 @@
 #include <rawstd/env.h>
-#include <rawstd/logging.h>
 
 #include <gtest/gtest.h>
 
@@ -18,10 +17,6 @@ class EnvTest : public testing::Test {
     std::optional<std::string> _old;
 
 protected:
-    // Invalid values are logged.
-    static void SetUpTestSuite() { ASSERT_EQ(rawstd_logging_initialize(), 0); }
-    static void TearDownTestSuite() { rawstd_logging_terminate(); }
-
     void SetUp() override {
         if (const char* old = getenv(env_name)) {
             _old = old;

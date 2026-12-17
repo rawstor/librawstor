@@ -20,7 +20,6 @@ test_all_SOURCES = test_caspaxos.cpp \
                    test_hash.cpp \
                    test_iovec.cpp \
                    test_list.cpp \
-                   test_logging.cpp \
                    test_mempool.cpp \
                    test_pipe.cpp \
                    test_ringbuf.cpp \

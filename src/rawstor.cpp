@@ -39,11 +39,6 @@ int rawstor_initialize(const RawstorOpts* opts) noexcept {
     try {
         int res = 0;
 
-        res = rawstd_logging_initialize();
-        if (res) {
-            RAWSTD_THROW_SYSTEM_ERROR(-res);
-        }
-
         rawstd_info(
             "Rawstor compiled with IO queue engine: %s\n",
             rawio::Queue::engine_name().c_str()
@@ -51,7 +46,6 @@ int rawstor_initialize(const RawstorOpts* opts) noexcept {
 
         res = rawstor_opts_initialize(opts);
         if (res) {
-            rawstd_logging_terminate();
             RAWSTD_THROW_SYSTEM_ERROR(-res);
         }
 
@@ -59,7 +53,6 @@ int rawstor_initialize(const RawstorOpts* opts) noexcept {
             rawstor::tls::initialize();
         } catch (...) {
             rawstor_opts_terminate();
-            rawstd_logging_terminate();
             throw;
         }
 
@@ -85,5 +78,4 @@ void rawstor_terminate() noexcept {
     rawstor::telemetry::dump();
     rawstor::tls::terminate();
     rawstor_opts_terminate();
-    rawstd_logging_terminate();
 }

@@ -1,21 +1,25 @@
 #include "rawstd/logging.h"
 
 #include <rawstd/gpp.hpp>
-#include <rawstd/threading.h>
 
 #include <algorithm>
 #include <vector>
 
 #include <assert.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
 
-// There from the moment the library is loaded and never deleted: a call may
-// log before rawstor_initialize() or after rawstor_terminate().
-RawstdMutex* rawstd_logging_mutex = rawstd_mutex_create();
+namespace {
+
+// Statically initialized: a call may log before rawstor_initialize() and after
+// rawstor_terminate().
+pthread_mutex_t logging_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+} // namespace
 
 #ifdef RAWSTD_TRACE_EVENTS
 
@@ -64,11 +68,22 @@ std::vector<Event> events;
 
 #endif // RAWSTD_TRACE_EVENTS
 
-int rawstd_logging_initialize() {
-    return rawstd_logging_mutex != NULL ? 0 : -ENOMEM;
+void rawstd_logging_lock(void) {
+    int res = pthread_mutex_lock(&logging_mutex);
+    if (res != 0) {
+        errno = res;
+        perror("pthread_mutex_lock() failed");
+        exit(errno);
+    }
 }
 
-void rawstd_logging_terminate(void) {
+void rawstd_logging_unlock(void) {
+    int res = pthread_mutex_unlock(&logging_mutex);
+    if (res != 0) {
+        errno = res;
+        perror("pthread_mutex_unlock() failed");
+        exit(errno);
+    }
 }
 
 #ifdef RAWSTD_TRACE_EVENTS
@@ -77,7 +92,7 @@ size_t rawstd_trace_event_va_begin(
     char appearance, const char* file, int line, const char* function,
     const char* format, va_list args
 ) {
-    rawstd_mutex_lock(rawstd_logging_mutex);
+    rawstd_logging_lock();
     try {
         std::vector<Event>::iterator it =
             std::find_if(events.begin(), events.end(), [](const auto& event) {
@@ -97,10 +112,10 @@ size_t rawstd_trace_event_va_begin(
 
         vdprintf(STDERR_FILENO, format, args);
 
-        rawstd_mutex_unlock(rawstd_logging_mutex);
+        rawstd_logging_unlock();
         return it - events.begin();
     } catch (...) {
-        rawstd_mutex_unlock(rawstd_logging_mutex);
+        rawstd_logging_unlock();
         throw;
     }
 }
@@ -119,19 +134,19 @@ size_t rawstd_trace_event_begin(
 }
 
 void rawstd_trace_event_inc(size_t event) {
-    rawstd_mutex_lock(rawstd_logging_mutex);
+    rawstd_logging_lock();
     try {
         assert(events[event].state() == EVENT_AVAILABLE);
         events[event].inc();
     } catch (...) {
-        rawstd_mutex_unlock(rawstd_logging_mutex);
+        rawstd_logging_unlock();
         throw;
     }
-    rawstd_mutex_unlock(rawstd_logging_mutex);
+    rawstd_logging_unlock();
 }
 
 void rawstd_trace_event_dec(size_t event) {
-    rawstd_mutex_lock(rawstd_logging_mutex);
+    rawstd_logging_lock();
     try {
         assert(events[event].state() == EVENT_AVAILABLE);
         size_t refs = events[event].dec();
@@ -141,17 +156,17 @@ void rawstd_trace_event_dec(size_t event) {
             dprintf(STDERR_FILENO, "TRACE\n");
         }
     } catch (...) {
-        rawstd_mutex_unlock(rawstd_logging_mutex);
+        rawstd_logging_unlock();
         throw;
     }
-    rawstd_mutex_unlock(rawstd_logging_mutex);
+    rawstd_logging_unlock();
 }
 
 void rawstd_trace_event_va_message(
     size_t event, const char* file, int line, const char* function,
     const char* format, va_list args
 ) {
-    rawstd_mutex_lock(rawstd_logging_mutex);
+    rawstd_logging_lock();
     try {
         assert(events[event].state() == EVENT_AVAILABLE);
         events[event].message();
@@ -162,10 +177,10 @@ void rawstd_trace_event_va_message(
 
         vdprintf(STDERR_FILENO, format, args);
     } catch (...) {
-        rawstd_mutex_unlock(rawstd_logging_mutex);
+        rawstd_logging_unlock();
         throw;
     }
-    rawstd_mutex_unlock(rawstd_logging_mutex);
+    rawstd_logging_unlock();
 }
 
 void rawstd_trace_event_message(

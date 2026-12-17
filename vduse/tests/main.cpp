@@ -13,13 +13,6 @@ int main(int argc, char** argv) {
     // an explicit environment override still wins.
     setenv("RAWSTOR_OPTS_IO_RETRY_BACKOFF_BASE", "0", 0);
 
-    // rawstor_initialize() takes care of rawstd_logging_initialize() (and
-    // undoes it via rawstor_terminate()) internally -- calling either
-    // logging function directly here too, on top of it, would double up
-    // (and, at rawstor_terminate() time, double-free) that setup. See
-    // tests/main.cpp for the same pattern; vduse/tests/ only started
-    // needing rawstor_initialize() itself once test_virtqueue_worker.cpp
-    // started standing up real rawstor objects.
     // These suites talk to a fake or an in-process server without a
     // certificate, so they run without TLS; the TLS tests set up their own.
     RawstorOpts opts = {};
