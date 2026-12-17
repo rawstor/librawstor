@@ -382,4 +382,47 @@ TEST(QuorumRecoveryTest, every_open_of_an_object_recovers) {
     run(*queue, second->close());
 }
 
+// The write that lost the quorum reached the surviving copy only: the copies
+// are made equal once the others return.
+TEST(QuorumRecoveryTest, the_copies_are_made_equal_after_a_recovery) {
+    auto queue = rawio::Queue::create(64);
+    rawstor::tests::TmpDir dirs[3];
+    const std::string uuid = "00000000-0000-7000-8000-000000000917";
+    std::unique_ptr<OstServer> servers[3];
+    auto start = [&](size_t i) {
+        servers[i] = std::make_unique<OstServer>(8914 + i, dirs[i].uri());
+    };
+    std::vector<rawstd::URI> uris;
+    for (size_t i = 0; i < 3; ++i) {
+        start(i);
+        uris.emplace_back(
+            "ost://127.0.0.1:" + std::to_string(8914 + i) + "/" + uuid
+        );
+    }
+
+    rawstor::Target target(uris);
+    RawstorObjectSpec spec{};
+    spec.size = 1 << 20;
+    spec.width = 3;
+    run(*queue, target.create(*queue, spec));
+    auto object = run(*queue, target.open(*queue, 0));
+
+    std::string ping = "ping";
+    run(*queue, object->pwrite(ping.data(), ping.size(), 0, false));
+    servers[1].reset();
+    servers[2].reset();
+    EXPECT_THROW(
+        run(*queue, object->pwrite(ping.data(), ping.size(), 8, false)),
+        std::system_error
+    );
+    start(1);
+    start(2);
+
+    for (size_t i = 0; i < 3; ++i) {
+        EXPECT_TRUE(catches_up(*queue, dirs[i], uuid, 8, ping)) << i;
+    }
+
+    run(*queue, object->close());
+}
+
 } // namespace

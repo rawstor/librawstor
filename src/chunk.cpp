@@ -912,9 +912,10 @@ public:
     }
     // Called once initialize_locked() has taken the members' records anew:
     // writes stay frozen while a resync still has to restore the quorum.
+    // The counter moves first: a write that sees the chunk unfrozen sees it.
     void complete_recovery_locked() noexcept {
-        _frozen.store(_below_quorum(), std::memory_order_release);
         _recoveries.fetch_add(1, std::memory_order_acq_rel);
+        _frozen.store(_below_quorum(), std::memory_order_release);
         _resync_changed();
     }
     RawstdUUID revision() {
@@ -941,7 +942,6 @@ public:
         const MirrorConfig& configuration, size_t unrecorded_stale
     ) {
         _dirty.store(false);
-        _frozen.store(false);
         for (size_t i = 0; i < states.size(); ++i) {
             _states[i]->reset(states[i]);
         }
@@ -3063,6 +3063,10 @@ void Chunk::_reconcile_sync_set() {
         );
     }
     c.set_unhealed_locked(unhealed, reference);
+    // Only now, with everything taken over, may writes go on.
+    if (c.frozen()) {
+        c.complete_recovery_locked();
+    }
 }
 
 const std::vector<rawstd::URI>& Chunk::locations() const noexcept {
@@ -5144,7 +5148,28 @@ rawstd::DetachedTask Chunk::_recover() {
 
     std::vector<std::unique_ptr<Slot>> slots(locations.size());
     std::vector<RawstorObjectMeta> metas(locations.size());
+    // A session that still answers is kept: a second one next to it would
+    // count as another writer of the copy, and nothing would be healed.
+    std::vector<bool> answered(locations.size(), false);
     for (size_t i = 0; i < locations.size(); ++i) {
+        // Only this coroutine replaces the Slot of a frozen chunk's member.
+        if (_members[i].slot) {
+            try {
+                BackgroundGuard guard(*this);
+                metas[i] =
+                    (co_await _members[i].slot->meta(id, offset, RawstdUUID{}))
+                        .front();
+                answered[i] = true;
+            } catch (const std::system_error&) {
+                // A new session is tried below.
+            }
+            if (alive.expired() || _closing) {
+                co_return;
+            }
+            if (answered[i]) {
+                continue;
+            }
+        }
         try {
             std::unique_ptr<Slot> slot =
                 co_await Slot::create(queue, locations[i]);
@@ -5170,9 +5195,10 @@ rawstd::DetachedTask Chunk::_recover() {
         for (size_t i = 0; i < _members.size(); ++i) {
             Member& m = _members[i];
             before.emplace_back(m.meta, m.reachable);
+            const bool found = answered[i] || slots[i];
             m.reachable =
-                slots[i] && same_spec(metas[i].spec, _spec, _mds.has_value());
-            if (slots[i]) {
+                found && same_spec(metas[i].spec, _spec, _mds.has_value());
+            if (found) {
                 m.meta = metas[i];
             }
         }
@@ -5196,16 +5222,14 @@ rawstd::DetachedTask Chunk::_recover() {
             if (!recovered) {
                 m.meta = before[i].first;
                 m.reachable = before[i].second;
-            } else if (slots[i]) {
-                _install_slot(m, std::move(slots[i]));
-                m.reconnects_seen = 0;
+            } else if (slots[i] || answered[i]) {
+                if (slots[i]) {
+                    _install_slot(m, std::move(slots[i]));
+                }
+                m.reconnects_seen = m.slot->reconnects();
                 m.read_trusted = true;
                 m.probe_announced = false;
             }
-        }
-        if (recovered) {
-            std::lock_guard<std::mutex> lock(c.mutex());
-            c.complete_recovery_locked();
         }
     }
     _unlock();
