@@ -54,17 +54,15 @@ void run(rawio::Queue& queue, rawstd::Task<void> task) {
 // A real rawstor-ost on its own thread, serving a given directory.
 class OstServer {
 private:
+    rawstd::Pipe _wake;
     int _listen_fd;
-    int _wake_write_fd;
     std::thread _thread;
 
 public:
     OstServer(unsigned int port, const std::string& location) :
-        _listen_fd(rawstor::ostserver::Server::bind_listen("127.0.0.1", port)),
-        _wake_write_fd(-1) {
-        rawstd::Pipe wake(rawstd::Pipe::Mode::NonBlocking);
-        _wake_write_fd = wake.release_write();
-        int wake_read_fd = wake.release_read();
+        _wake(rawstd::Pipe::Mode::NonBlocking),
+        _listen_fd(rawstor::ostserver::Server::bind_listen("127.0.0.1", port)) {
+        int wake_read_fd = _wake.read_fd();
         auto ready = std::make_shared<std::promise<void>>();
         std::future<void> ready_future = ready->get_future();
         _thread =
@@ -82,16 +80,21 @@ public:
                     }
                 }
             });
-        ready_future.get();
+        try {
+            ready_future.get();
+        } catch (...) {
+            _thread.join();
+            close(_listen_fd);
+            throw;
+        }
     }
     OstServer(const OstServer&) = delete;
     OstServer& operator=(const OstServer&) = delete;
     ~OstServer() {
         char byte = 0;
-        ssize_t ignored = write(_wake_write_fd, &byte, 1);
+        ssize_t ignored = write(_wake.write_fd(), &byte, 1);
         (void)ignored;
         _thread.join();
-        close(_wake_write_fd);
         close(_listen_fd);
     }
 };

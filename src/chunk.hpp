@@ -75,6 +75,7 @@ private:
         // and whether that state allowed reading from it.
         uint64_t reconnects_seen = 0;
         bool read_trusted = true;
+        uint64_t recoveries_seen = 0;
     };
 
     rawio::Queue& _queue;
@@ -455,6 +456,10 @@ private:
     // Called on every probe tick: brings a chunk frozen below its write
     // quorum back once its members answer again.
     rawstd::DetachedTask _recover();
+    // Reads member `idx`'s record through the session it has, if that one
+    // still answers.
+    rawstd::Task<void>
+    _recover_ask(size_t idx, RawstorObjectMeta& meta, char& answered);
 
     // Gives `member` a freshly connected Slot. The one it had (an
     // unreachable member keeps its broken one) may still carry operations
