@@ -1263,7 +1263,6 @@ namespace rawstor {
 TargetPath parse_target_path(const std::string& path) {
     std::vector<std::string> segments = path_segments(path);
     if (segments.empty() || segments.back().empty()) {
-        rawstd_error("Empty target path: %s\n", path.c_str());
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
 
@@ -1277,9 +1276,6 @@ TargetPath parse_target_path(const std::string& path) {
         ++chain;
     }
     if (chain > 2) {
-        rawstd_error(
-            "Target path binds more than one version: %s\n", path.c_str()
-        );
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
 
@@ -1294,10 +1290,6 @@ TargetPath parse_target_path(const std::string& path) {
         if ((iss >> std::hex >> offset) && iss.eof() &&
             rawstd_uuid_from_string(&ret.id, id_segment.c_str()) == 0) {
             if (chain > 1) {
-                rawstd_error(
-                    "Target path binds more than one version: %s\n",
-                    path.c_str()
-                );
                 RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
             }
             ret.offset = offset;
@@ -1336,7 +1328,6 @@ TargetPath parse_target_path(const std::string& path) {
         }
     }
 
-    rawstd_error("Malformed target path: %s\n", path.c_str());
     RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
 }
 

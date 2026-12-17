@@ -184,6 +184,10 @@ static int check_target_type(const char* target, enum TargetType type) {
     rawstor_cli_target_ids(
         target, uuid, sizeof(uuid), version_id, sizeof(version_id)
     );
+    if (uuid[0] == '\0') {
+        fprintf(stderr, "Invalid target: %s\n", target);
+        return EX_USAGE;
+    }
     int is_version = version_id[0] != '\0';
     if (type == TARGET_OBJECT && is_version) {
         fprintf(
