@@ -2393,7 +2393,7 @@ int rawstor_target_resize(
 
 int rawstor_target_migrate(
     RawIOQueue* queue, const char* target, const char* from, const char* to,
-    unsigned int parallel, unsigned int attempts, const volatile int* cancel,
+    const volatile int* cancel,
     void (*progress)(uint64_t done, uint64_t total, void* data),
     int (*cb)(ssize_t result, void* data), void* data
 ) noexcept {
@@ -2406,12 +2406,8 @@ int rawstor_target_migrate(
         if (to != nullptr && rawstd_uuid_from_string(&options.to, to) < 0) {
             return -EINVAL;
         }
-        if (parallel != 0) {
-            options.parallel = parallel;
-        }
-        if (attempts != 0) {
-            options.attempts = attempts;
-        }
+        options.parallel = rawstor_opts_reconfigure_parallel();
+        options.attempts = rawstor_opts_reconfigure_attempts();
         if (cancel != nullptr) {
             options.cancelled = [cancel] { return *cancel != 0; };
         }
@@ -2442,7 +2438,7 @@ int rawstor_target_migrate(
 
 int rawstor_target_mirrors(
     RawIOQueue* queue, const char* target, unsigned int width,
-    unsigned int parallel, unsigned int attempts, const volatile int* cancel,
+    const volatile int* cancel,
     void (*progress)(uint64_t done, uint64_t total, void* data),
     int (*cb)(ssize_t result, void* data), void* data
 ) noexcept {
@@ -2452,12 +2448,8 @@ int rawstor_target_mirrors(
         }
         rawstor::MirrorsOptions options;
         options.width = width;
-        if (parallel != 0) {
-            options.parallel = parallel;
-        }
-        if (attempts != 0) {
-            options.attempts = attempts;
-        }
+        options.parallel = rawstor_opts_reconfigure_parallel();
+        options.attempts = rawstor_opts_reconfigure_attempts();
         if (cancel != nullptr) {
             options.cancelled = [cancel] { return *cancel != 0; };
         }

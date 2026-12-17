@@ -9,15 +9,9 @@ extern "C" {
  * object migrate and object mirrors cleanly, the second leaves at once. */
 extern volatile int rawstor_cli_interrupted;
 
-int rawstor_cli_migrate(
-    const char* target, const char* from, const char* to, unsigned int parallel,
-    unsigned int attempts
-);
+int rawstor_cli_migrate(const char* target, const char* from, const char* to);
 
-int rawstor_cli_mirrors(
-    const char* target, unsigned int width, unsigned int parallel,
-    unsigned int attempts
-);
+int rawstor_cli_mirrors(const char* target, unsigned int width);
 
 #ifdef __cplusplus
 }

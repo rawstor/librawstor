@@ -46,10 +46,7 @@ static ssize_t wait_interruptible(RawstorCliOp* op, int res) {
     return op->result;
 }
 
-int rawstor_cli_migrate(
-    const char* target, const char* from, const char* to, unsigned int parallel,
-    unsigned int attempts
-) {
+int rawstor_cli_migrate(const char* target, const char* from, const char* to) {
     char shown[4096];
     rawstor_cli_uri_display(target, shown, sizeof(shown));
     fprintf(stderr, "Migrating object %s off %s\n", shown, from);
@@ -62,8 +59,8 @@ int rawstor_cli_migrate(
     }
 
     int sres = rawstor_target_migrate(
-        op.queue, target, from, to, parallel, attempts,
-        &rawstor_cli_interrupted, show_progress, rawstor_cli_op_cb, &op
+        op.queue, target, from, to, &rawstor_cli_interrupted, show_progress,
+        rawstor_cli_op_cb, &op
     );
     ssize_t result = wait_interruptible(&op, sres);
     rawstor_cli_op_destroy(&op);
@@ -80,10 +77,7 @@ int rawstor_cli_migrate(
     return EXIT_SUCCESS;
 }
 
-int rawstor_cli_mirrors(
-    const char* target, unsigned int width, unsigned int parallel,
-    unsigned int attempts
-) {
+int rawstor_cli_mirrors(const char* target, unsigned int width) {
     char shown[4096];
     rawstor_cli_uri_display(target, shown, sizeof(shown));
     fprintf(
@@ -99,8 +93,8 @@ int rawstor_cli_mirrors(
     }
 
     int sres = rawstor_target_mirrors(
-        op.queue, target, width, parallel, attempts, &rawstor_cli_interrupted,
-        show_progress, rawstor_cli_op_cb, &op
+        op.queue, target, width, &rawstor_cli_interrupted, show_progress,
+        rawstor_cli_op_cb, &op
     );
     ssize_t result = wait_interruptible(&op, sres);
     rawstor_cli_op_destroy(&op);

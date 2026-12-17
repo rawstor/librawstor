@@ -26,8 +26,8 @@ document's own numbering (see [Implementation stages](#implementation-stages));
 | MDS operation and plan records, ownership leases | 2 | ✅ | `ObjectStore::operation_*`, `plan_*` (`mds/src/store.cpp`); `PlanTest`; [MDS side](#mds-side) |
 | `OBJ_OPERATION_*`, `OBJ_PLAN_*` on the wire | 2 | ✅ | `mds/src/client.cpp`; `PlanWireTest`; [protocol](protocol.md#operations-and-plans). Called through `Backend::operation_start()`, `plan_create()` and the others (`src/mds_backend.cpp`, `Slot`) |
 | Executor of one chunk: allocate, add, fill, joint commit, publish, settle, close, release; every step reads the register first, so a killed run is finished by the next | 3 | ✅ | `ChunkMove` (`src/chunk_move.cpp`); `ExecutorTest`. The fill is an ordinary `Chunk` opened on the members the registers name, `Chunk::member_in_sync()`. The lease is renewed while the fill waits and before the commit |
-| `rawstor object migrate TARGET --from LOCATION [--to LOCATION] [--parallel N] [--attempts N]`, `rawstor_target_migrate()` | 3 | ✅ | `migrate_object()` (`src/executor.cpp`), `Target::migrate()`, `cli/migrate.c`; `ExecutorTest`, `MirrorMoveTest` (a copy of a mirror, the witness of an even width). A `LOCATION` is a topology id (UUID); a run resumes the operation of an earlier one and takes over its plans once their leases lapsed |
-| `rawstor object mirrors TARGET WIDTH [--parallel N] [--attempts N]`, `rawstor_target_mirrors()` | 3 | ✅ | `mirrors_object()`; `MirrorMoveTest` (2 → 3 and 3 → 2: the witness follows the parity). A run that leaves chunks unchanged gives the operation up |
+| `rawstor object migrate TARGET --from LOCATION [--to LOCATION]`, `rawstor_target_migrate()` | 3 | ✅ | `migrate_object()` (`src/executor.cpp`), `Target::migrate()`, `cli/migrate.c`; `ExecutorTest`, `MirrorMoveTest` (a copy of a mirror, the witness of an even width). A `LOCATION` is a topology id (UUID); a run resumes the operation of an earlier one and takes over its plans once their leases lapsed |
+| `rawstor object mirrors TARGET WIDTH`, `rawstor_target_mirrors()` | 3 | ✅ | `mirrors_object()`; `MirrorMoveTest` (2 → 3 and 3 → 2: the witness follows the parity). A run that leaves chunks unchanged gives the operation up |
 | Stopping a run: Ctrl-C (`SIGINT`/`SIGTERM`) gives up the plans that have not reached their commit and finishes the ones that have | 3 | ✅ | `ChunkMove::abort()`, the `cancel` flag of `rawstor_target_migrate()`/`rawstor_target_mirrors()`; `AbortTest`, `MirrorMoveTest` (a run cancelled before its first step, then run again) ([Stopping a run](#stopping-a-run)) |
 | One owner per chunk plan: a plan whose lease holds is `-EBUSY` to another run, one whose lease lapsed passes to the run that asks, under the next generation | 3 | ✅ | `ObjectStore::plan_create`; the executor waits on `-EBUSY` up to two minutes ([Running a command again](#running-a-command-again)) |
 | Plans of dead executors cleaned up by the MDS itself once their leases lapsed (a thread beside the `Reconciler`) | 3 | ❌ | Until then the same command run again resumes them |
@@ -782,7 +782,7 @@ multi-attach lets it run beside the VM's own process. It is a set of
 balancer daemon over the same code would be a later consumer, not another
 mechanism.
 
-- A bounded number of chunks in flight (`--parallel N`); every step idempotent,
+- A bounded number of chunks in flight (`RAWSTOR_OPTS_RECONFIGURE_PARALLEL`); every step idempotent,
   so a killed executor is resumed by the same command from the plan in the MDS
   and the value in the register.
 - Progress per chunk in `rawstor object chunks` (`adding`, `filling`,
@@ -943,7 +943,7 @@ intact, an unattended plan stays pending until an executor resumes or aborts it.
 
 | Second run | Result |
 |---|---|
-| The same command while the first runs | Finds the same operation (`OBJ_OPERATION_START` returns it) and is `-EBUSY` on every chunk whose plan the first holds. It waits for each, up to two minutes: a chunk the first finished has nothing left to do, one it was killed on frees itself when the lease lapses. Chunks the first has not reached are taken. The work is not shared on purpose: `--parallel` is the way to go faster |
+| The same command while the first runs | Finds the same operation (`OBJ_OPERATION_START` returns it) and is `-EBUSY` on every chunk whose plan the first holds. It waits for each, up to two minutes: a chunk the first finished has nothing left to do, one it was killed on frees itself when the lease lapses. Chunks the first has not reached are taken. The work is not shared on purpose: `RAWSTOR_OPTS_RECONFIGURE_PARALLEL` is the way to go faster |
 | The same command after the first died | Resumes: waits for the leases of its plans to lapse (60 s at most), takes them over, then the chunks not started |
 | The same command after the first finished | Nothing to do: no chunk has a slot on `--from`, or every chunk has width `N`. Exit 0 |
 | Another operation on the object (`--to C` while `--to B` runs, `mirrors 3` while `mirrors 2` runs) | `-EBUSY`, naming the running operation. It is aborted first, or waited for |
@@ -982,7 +982,7 @@ a chunk is not held against the operator longer than that.
 |---|---|---|
 | Executor killed, host lost | Writers go on (the added members stay non-voters, excluded once the resync lease runs out). The object refuses version and removal while its plan is in flight, and resize until the operation is done | Run the command again: it resumes the plans once their leases lapsed |
 | Executor hung (stopped process, blocked I/O) | Its renewals stop: the same as killed for everyone else. When it wakes up it is refused (`-ESTALE`) and exits | As above |
-| The fill never completes (the added member keeps failing; `-ENOBUFS` under random writes, [Executor](#executor)) | An attempt ends after three resyncs given up, or a minute with the added member out of reach; after `--attempts` (3 by default) the executor aborts that chunk's plan and goes on with the next chunk | The command ends with the failed chunks listed and a nonzero exit; the object is not blocked by them |
+| The fill never completes (the added member keeps failing; `-ENOBUFS` under random writes, [Executor](#executor)) | An attempt ends after three resyncs given up, or a minute with the added member out of reach; after `RAWSTOR_OPTS_RECONFIGURE_ATTEMPTS` (3 by default) the executor aborts that chunk's plan and goes on with the next chunk | The command ends with the failed chunks listed and a nonzero exit; the object is not blocked by them |
 | No location satisfies the placement | `OBJ_PLAN_CREATE` fails for that chunk; recorded the same way | Add capacity or relax the operation (`--to`, the failure domain), run again |
 | An added member does not accept the commit, or a writer left it out after its fill | The executor sends nothing to `S`, the commit is void; it retries, then counts it as a failed attempt | As for a failing fill |
 | `S'` loses its majority after the commit | The chunk is not writable, as after any lost majority; the plan stays committed and cannot be aborted | Bring the members back; the run resumes and publishes |
@@ -1101,7 +1101,7 @@ Each stage is tested at the layer it adds, through existing interfaces:
    commands around stage-1 membership records. Include atomic publication,
    close/abort retirement and `-EBUSY` rules.
 3. **Executor and CLI.** `rawstor object migrate`, `rawstor object mirrors`,
-   join and resume, cancellation, `--attempts`, per-chunk progress.
+   join and resume, cancellation, the attempt limit, per-chunk progress.
 4. **Drain.** `rawstor location drain` (with `--dead`) and its status in
    `rawstor location info`; removal from the topology.
 5. **Versions.** Copy before the commit; drain no longer blocks on them.

@@ -858,7 +858,7 @@ TEST_F(ExecutorTest, the_public_call_migrates_an_object) {
             _queue.get(),
             [&](auto cb, void* data) {
                 return rawstor_target_migrate(
-                    _queue.get(), target.c_str(), from, to, 2, 2, nullptr,
+                    _queue.get(), target.c_str(), from, to, nullptr,
                     [](uint64_t done, uint64_t total, void*) {
                         last_progress = {done, total};
                     },
@@ -873,7 +873,7 @@ TEST_F(ExecutorTest, the_public_call_migrates_an_object) {
     // What is not a UUID is refused before anything is asked of the MDS.
     EXPECT_EQ(
         rawstor_target_migrate(
-            _queue.get(), target.c_str(), "not-a-uuid", nullptr, 0, 0, nullptr,
+            _queue.get(), target.c_str(), "not-a-uuid", nullptr, nullptr,
             nullptr, [](ssize_t, void*) { return 0; }, nullptr
         ),
         -EINVAL
@@ -1110,8 +1110,8 @@ TEST(MirrorMoveTest, the_public_call_changes_the_number_of_copies) {
             o.queue.get(),
             [&](auto cb, void* data) {
                 return rawstor_target_mirrors(
-                    o.queue.get(), o.object.c_str(), 3, 0, 0, nullptr, nullptr,
-                    cb, data
+                    o.queue.get(), o.object.c_str(), 3, nullptr, nullptr, cb,
+                    data
                 );
             }
         ),
@@ -1122,7 +1122,7 @@ TEST(MirrorMoveTest, the_public_call_changes_the_number_of_copies) {
     o.check_whole(after);
     EXPECT_EQ(
         rawstor_target_mirrors(
-            o.queue.get(), o.object.c_str(), 0, 0, 0, nullptr, nullptr,
+            o.queue.get(), o.object.c_str(), 0, nullptr, nullptr,
             [](ssize_t, void*) { return 0; }, nullptr
         ),
         -EINVAL

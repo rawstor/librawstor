@@ -67,6 +67,23 @@ TEST(OptsTest, zero_disables_timeouts) {
     EXPECT_EQ(rawstor_opts_so_rcvtimeo(), 0u);
 }
 
+TEST(OptsTest, reconfigure_settings_have_defaults_and_come_from_env) {
+    ScopedEnv env("RAWSTOR_OPTS_RECONFIGURE_PARALLEL", "4");
+    EXPECT_EQ(rawstor_opts_initialize(nullptr), 0);
+    EXPECT_EQ(rawstor_opts_reconfigure_parallel(), 4u);
+    EXPECT_EQ(rawstor_opts_reconfigure_attempts(), 3u);
+}
+
+TEST(OptsTest, reconfigure_settings_from_the_struct_win) {
+    ScopedEnv env("RAWSTOR_OPTS_RECONFIGURE_PARALLEL", "4");
+    RawstorOpts opts{};
+    opts.reconfigure_parallel = 2;
+    opts.reconfigure_attempts = 7;
+    EXPECT_EQ(rawstor_opts_initialize(&opts), 0);
+    EXPECT_EQ(rawstor_opts_reconfigure_parallel(), 2u);
+    EXPECT_EQ(rawstor_opts_reconfigure_attempts(), 7u);
+}
+
 TEST(OptsTest, mirror_resync_rate_is_unlimited_by_default) {
     EXPECT_EQ(rawstor_opts_initialize(nullptr), 0);
     EXPECT_EQ(rawstor_opts_mirror_resync_rate(), 0u);

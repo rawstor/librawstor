@@ -1229,8 +1229,7 @@ static void command_migrate_usage(void) {
         "usage: rawstor [options] object migrate TARGET --from LOCATION "
         "[command_options]\n"
         "\n"
-        "Moves the slots of an mds:// object off a location, one chunk at a "
-        "time,\n"
+        "Moves the slots of an mds:// object off a location, chunk by chunk,\n"
         "while the object stays open and writable. The command can be run "
         "again\n"
         "after it was killed: it takes up what the first run left.\n"
@@ -1243,9 +1242,6 @@ static void command_migrate_usage(void) {
         "  --to LOCATION         Topology id of the location it goes to; "
         "placed by the\n"
         "                        MDS if omitted.\n"
-        "  --parallel N          Chunks changed at a time (default 1).\n"
-        "  --attempts N          Tries per chunk before it is given up "
-        "(default 3).\n"
         "\n"
         "Ctrl-C stops the run: no chunk is started, the chunks not yet "
         "committed are\n"
@@ -1255,22 +1251,18 @@ static void command_migrate_usage(void) {
 };
 
 static int command_migrate(int argc, char** argv) {
-    enum { opt_from = 1000, opt_to, opt_parallel, opt_attempts };
+    enum { opt_from = 1000, opt_to };
     const char* optstring = "h";
     struct option longopts[] = {
         {"help", no_argument, NULL, 'h'},
         {"from", required_argument, NULL, opt_from},
         {"to", required_argument, NULL, opt_to},
-        {"parallel", required_argument, NULL, opt_parallel},
-        {"attempts", required_argument, NULL, opt_attempts},
         {},
     };
 
     char* target_arg = NULL;
     const char* from_arg = NULL;
     const char* to_arg = NULL;
-    unsigned long parallel = 0;
-    unsigned long attempts = 0;
     optind = 0;
     while (1) {
         int c = getopt_long(argc, argv, optstring, longopts, NULL);
@@ -1278,7 +1270,6 @@ static int command_migrate(int argc, char** argv) {
             break;
         }
 
-        char* end = NULL;
         switch (c) {
         case 'h':
             command_migrate_usage();
@@ -1291,21 +1282,6 @@ static int command_migrate(int argc, char** argv) {
         case opt_to:
             to_arg = optarg;
             break;
-
-        case opt_parallel:
-        case opt_attempts: {
-            unsigned long value = strtoul(optarg, &end, 10);
-            if (*optarg == '\0' || *end != '\0' || value == 0 || value > 4096) {
-                fprintf(stderr, "Invalid number: %s\n", optarg);
-                return EX_USAGE;
-            }
-            if (c == opt_parallel) {
-                parallel = value;
-            } else {
-                attempts = value;
-            }
-            break;
-        }
 
         default:
             return EX_USAGE;
@@ -1340,10 +1316,7 @@ static int command_migrate(int argc, char** argv) {
     }
 
     stop_on_second_signal = 1;
-    return rawstor_cli_migrate(
-        target_arg, from_arg, to_arg, (unsigned int)parallel,
-        (unsigned int)attempts
-    );
+    return rawstor_cli_migrate(target_arg, from_arg, to_arg);
 }
 
 static void command_mirrors_usage(void) {
@@ -1354,9 +1327,9 @@ static void command_mirrors_usage(void) {
         "usage: rawstor [options] object mirrors TARGET WIDTH "
         "[command_options]\n"
         "\n"
-        "Gives every chunk of an mds:// object WIDTH data copies, one chunk "
-        "at a\n"
-        "time, while the object stays open and writable. The witness follows "
+        "Gives every chunk of an mds:// object WIDTH data copies, chunk by "
+        "chunk,\n"
+        "while the object stays open and writable. The witness follows "
         "the\n"
         "parity of the width. A run that leaves chunks unchanged gives the "
         "change\n"
@@ -1364,11 +1337,6 @@ static void command_mirrors_usage(void) {
         "\n"
         "  TARGET                An mds://host:port/<id> target.\n"
         "  WIDTH                 The number of data copies (1 to 255).\n"
-        "\n"
-        "command options:\n"
-        "  --parallel N          Chunks changed at a time (default 1).\n"
-        "  --attempts N          Tries per chunk before it is given up "
-        "(default 3).\n"
         "\n"
         "Ctrl-C stops the run: no chunk is started, the chunks not yet "
         "committed are\n"
@@ -1378,18 +1346,13 @@ static void command_mirrors_usage(void) {
 };
 
 static int command_mirrors(int argc, char** argv) {
-    enum { opt_parallel = 1000, opt_attempts };
     const char* optstring = "h";
     struct option longopts[] = {
         {"help", no_argument, NULL, 'h'},
-        {"parallel", required_argument, NULL, opt_parallel},
-        {"attempts", required_argument, NULL, opt_attempts},
         {},
     };
 
     char* target_arg = NULL;
-    unsigned long parallel = 0;
-    unsigned long attempts = 0;
     optind = 0;
     while (1) {
         int c = getopt_long(argc, argv, optstring, longopts, NULL);
@@ -1397,26 +1360,10 @@ static int command_mirrors(int argc, char** argv) {
             break;
         }
 
-        char* end = NULL;
         switch (c) {
         case 'h':
             command_mirrors_usage();
             return EXIT_SUCCESS;
-
-        case opt_parallel:
-        case opt_attempts: {
-            unsigned long value = strtoul(optarg, &end, 10);
-            if (*optarg == '\0' || *end != '\0' || value == 0 || value > 4096) {
-                fprintf(stderr, "Invalid number: %s\n", optarg);
-                return EX_USAGE;
-            }
-            if (c == opt_parallel) {
-                parallel = value;
-            } else {
-                attempts = value;
-            }
-            break;
-        }
 
         default:
             return EX_USAGE;
@@ -1458,10 +1405,7 @@ static int command_mirrors(int argc, char** argv) {
     }
 
     stop_on_second_signal = 1;
-    return rawstor_cli_mirrors(
-        target_arg, (unsigned int)width, (unsigned int)parallel,
-        (unsigned int)attempts
-    );
+    return rawstor_cli_mirrors(target_arg, (unsigned int)width);
 }
 
 static void command_resize_usage(void) {
