@@ -3,7 +3,7 @@
 RawLogStore gives `rawstor-ost` direct control over block placement, snapshot
 lifetimes and the order in which data and metadata reach disk. With `file://`,
 ZFS or LVM, the underlying filesystem or volume manager controls allocation.
-The proposed `raw://` backend manages a shared pool for chunk data and metadata
+The `raw://` backend manages a shared pool for chunk data and metadata
 so it can batch updates across chunks and reclaim overwritten blocks without
 copying live data during log compaction.
 
@@ -31,7 +31,7 @@ The implementation stages below link to the corresponding PRs.
 | Store lifecycle, allocation, object metadata, discard, group commit and crash recovery | 4a | ✅ | `librawlogstore/src/{store,io,flush,recovery}.cpp` |
 | O(1) snapshot creation and incremental metadata compaction | 4b | ✅ | `librawlogstore/src/{snapshot,compaction}.cpp` |
 | Sub-AU I/O, local two-phase EC primitives, fast paths and queue adapter | 4c | ✅ | `librawlogstore/src/{io,transaction}.cpp`, `librawlogstore/include/rawlogstore/rawio_adapter.hpp` |
-| `raw://` backend and OST integration | 5 | ❌ | `src/raw_backend.cpp`, `ost/src/main.cpp`, `tests/test_raw_backend.cpp` |
+| `raw://` backend and OST integration | 5 | ✅ | `src/raw_backend.cpp`, `ost/src/main.cpp`, `tests/test_raw_backend.cpp` |
 | Detect a rolled-back `CLEAN` replica with matching `epoch` and `sync_id` | Future | ❌ | [Recovery and mirroring](#recovery-and-mirroring) |
 
 ### Implementation stages
@@ -175,7 +175,7 @@ flowchart LR
     Q -->|"over target or rollover below reserve"| COMP["Incremental Meta-Log Compaction\n+ Superblock ping-pong"]
 ```
 
-`flush()` and `flush_async()` drive the same coroutine-based flush and compaction state machines. The synchronous API uses an inline `AsyncIoQueue` adapter over `BlockDevice`; the asynchronous API uses the caller's queue. Both preserve the same staging, group-commit, and barrier semantics. The `raw://` backend also uses the caller's queue for 4 KiB-aligned reads and writes on every AU size. Byte-unaligned RMW keeps its synchronous disk read under the per-AU serialization lock to avoid a separate AU-versioning protocol.
+`flush()` and `flush_async()` drive the same coroutine-based flush and compaction state machines. The synchronous API uses an inline `AsyncIoQueue` adapter over `BlockDevice`; the asynchronous API uses the caller's queue. Both preserve the same staging, group-commit, and barrier semantics. The `raw://` backend uses the caller's queue for all reads, writes (including optimistic versioned async RMW for byte-unaligned ranges), snapshots, discards, and metadata updates without blocking or nested event-loop polling.
 
 After a nonempty durable wave, automatic compaction runs while the chain exceeds
 `2 + 2 * floor(compact_bytes / segment_bytes)`. On rollover it also tries to
