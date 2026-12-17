@@ -1233,8 +1233,10 @@ int rawstor_target_resize(
  * @p from, that slot by one on another location, one plan per chunk
  * (docs/migration.md). The object stays open and writable meanwhile. The
  * operation is recorded in the MDS, so the same call repeated after the
- * process was killed takes up what the first one left. A chunk is tried
- * @p attempts times, then its plan is given up and it is reported.
+ * process was killed takes up what the first one left. How many chunks are
+ * changed at a time and how many times each is tried are the process's
+ * settings (RawstorOpts::reconfigure_parallel and reconfigure_attempts); a
+ * chunk that fails every attempt has its plan given up and is reported.
  *
  * @param queue     Queue used to drive the asynchronous operation.
  * @param target    An mds://host:port/<id> target; anything else fails with
@@ -1242,8 +1244,6 @@ int rawstor_target_resize(
  * @param from      The topology id (UUID) of the location the object leaves.
  * @param to        The topology id of the location it goes to; NULL lets the
  *                  MDS place it.
- * @param parallel  How many chunks are changed at a time; 0 means one.
- * @param attempts  How many times a chunk is tried; 0 means three.
  * @param cancel    NULL, or a flag the caller sets (from a signal handler,
  *                  say) to stop the run. It is read by the thread that drives
  *                  @p queue: set it from that thread or from a signal handler
@@ -1269,7 +1269,7 @@ int rawstor_target_resize(
  */
 int rawstor_target_migrate(
     RawIOQueue* queue, const char* target, const char* from, const char* to,
-    unsigned int parallel, unsigned int attempts, const volatile int* cancel,
+    const volatile int* cancel,
     void (*progress)(uint64_t done, uint64_t total, void* data),
     int (*cb)(ssize_t result, void* data), void* data
 ) RAWSTOR_NOEXCEPT;
@@ -1289,8 +1289,6 @@ int rawstor_target_migrate(
  * @param target    An mds://host:port/<id> target; anything else fails with
  *                  -EINVAL.
  * @param width     The number of data copies, 1 to 255.
- * @param parallel  How many chunks are changed at a time; 0 means one.
- * @param attempts  How many times a chunk is tried; 0 means three.
  * @param cancel    As for rawstor_target_migrate().
  * @param progress  As for rawstor_target_migrate().
  * @param cb        Callback invoked on completion, as for
@@ -1302,7 +1300,7 @@ int rawstor_target_migrate(
  */
 int rawstor_target_mirrors(
     RawIOQueue* queue, const char* target, unsigned int width,
-    unsigned int parallel, unsigned int attempts, const volatile int* cancel,
+    const volatile int* cancel,
     void (*progress)(uint64_t done, uint64_t total, void* data),
     int (*cb)(ssize_t result, void* data), void* data
 ) RAWSTOR_NOEXCEPT;

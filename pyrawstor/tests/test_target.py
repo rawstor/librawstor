@@ -116,9 +116,6 @@ class TestTarget(unittest.TestCase):
     def test_migrate_arguments(self):
         target = rawstor.Target(
             "file:///nonexistent/00000000-0000-0000-0000-00000000000d")
-        with self.assertRaises(ValueError):
-            target.migrate("00000000-0000-0000-0000-000000000001",
-                           parallel=-1)
         with self.assertRaises(TypeError):
             target.migrate("00000000-0000-0000-0000-000000000001",
                            progress=1)

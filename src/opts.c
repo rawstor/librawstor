@@ -34,6 +34,8 @@
 // No limit.
 #define RAWSTOR_OPTS_MIRROR_RESYNC_RATE 0
 #define RAWSTOR_OPTS_EXPORT_RATE 0
+#define RAWSTOR_OPTS_RECONFIGURE_PARALLEL 1
+#define RAWSTOR_OPTS_RECONFIGURE_ATTEMPTS 3
 // Far above what the clients and OSTs of a cluster open at once (a handshake
 // is ~2 ms of CPU and some tens of KiB), far below the descriptors a process
 // has.
@@ -220,6 +222,12 @@ int rawstor_opts_initialize(const struct RawstorOpts* opts) {
         {given.tls_handshake_limit, "RAWSTOR_OPTS_TLS_HANDSHAKE_LIMIT", 0,
          RAWSTOR_OPTS_TLS_HANDSHAKE_LIMIT, 1, UINT_MAX,
          &resolved.tls_handshake_limit},
+        {given.reconfigure_parallel, "RAWSTOR_OPTS_RECONFIGURE_PARALLEL", 0,
+         RAWSTOR_OPTS_RECONFIGURE_PARALLEL, 1, 4096,
+         &resolved.reconfigure_parallel},
+        {given.reconfigure_attempts, "RAWSTOR_OPTS_RECONFIGURE_ATTEMPTS", 0,
+         RAWSTOR_OPTS_RECONFIGURE_ATTEMPTS, 1, 4096,
+         &resolved.reconfigure_attempts},
     };
     // Every option is checked, so one run reports every invalid one.
     int res = 0;
@@ -326,6 +334,14 @@ unsigned int rawstor_opts_export_rate(void) {
 
 unsigned int rawstor_opts_tls_handshake_limit(void) {
     return _rawstor_opts.tls_handshake_limit;
+}
+
+unsigned int rawstor_opts_reconfigure_parallel(void) {
+    return _rawstor_opts.reconfigure_parallel;
+}
+
+unsigned int rawstor_opts_reconfigure_attempts(void) {
+    return _rawstor_opts.reconfigure_attempts;
 }
 
 unsigned int rawstor_opts_insecure(void) {

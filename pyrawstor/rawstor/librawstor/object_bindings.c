@@ -1375,12 +1375,8 @@ PyObject* py_rawstor_object_migrate(PyObject* Py_UNUSED(self), PyObject* args) {
     const char* target;
     const char* from;
     const char* to;
-    unsigned int parallel;
-    unsigned int attempts;
     PyObject* progress = NULL;
-    if (!PyArg_ParseTuple(
-            args, "szzIIO", &target, &from, &to, &parallel, &attempts, &progress
-        )) {
+    if (!PyArg_ParseTuple(args, "szzO", &target, &from, &to, &progress)) {
         return NULL;
     }
 
@@ -1394,8 +1390,8 @@ PyObject* py_rawstor_object_migrate(PyObject* Py_UNUSED(self), PyObject* args) {
         return NULL;
     }
     int sres = rawstor_target_migrate(
-        move.op.queue, target, from, to, parallel, attempts, &move.cancel,
-        move_op_progress, rawstor_sync_op_cb, &move
+        move.op.queue, target, from, to, &move.cancel, move_op_progress,
+        rawstor_sync_op_cb, &move
     );
     return move_op_wait(&move, sres);
 }
@@ -1403,12 +1399,8 @@ PyObject* py_rawstor_object_migrate(PyObject* Py_UNUSED(self), PyObject* args) {
 PyObject* py_rawstor_object_mirrors(PyObject* Py_UNUSED(self), PyObject* args) {
     const char* target;
     unsigned int width;
-    unsigned int parallel;
-    unsigned int attempts;
     PyObject* progress = NULL;
-    if (!PyArg_ParseTuple(
-            args, "sIIIO", &target, &width, &parallel, &attempts, &progress
-        )) {
+    if (!PyArg_ParseTuple(args, "sIO", &target, &width, &progress)) {
         return NULL;
     }
 
@@ -1422,8 +1414,8 @@ PyObject* py_rawstor_object_mirrors(PyObject* Py_UNUSED(self), PyObject* args) {
         return NULL;
     }
     int sres = rawstor_target_mirrors(
-        move.op.queue, target, width, parallel, attempts, &move.cancel,
-        move_op_progress, rawstor_sync_op_cb, &move
+        move.op.queue, target, width, &move.cancel, move_op_progress,
+        rawstor_sync_op_cb, &move
     );
     return move_op_wait(&move, sres);
 }
