@@ -428,4 +428,62 @@ TEST(QuorumRecoveryTest, the_copies_are_made_equal_after_a_recovery) {
     run(*queue, object->close());
 }
 
+// A copy the open recreated and resynced holds the data like any other: with
+// one more copy it makes the quorum again.
+TEST(QuorumRecoveryTest, a_recreated_copy_counts_once_resynced) {
+    auto queue = rawio::Queue::create(64);
+    rawstor::tests::TmpDir dirs[3];
+    const std::string uuid = "00000000-0000-7000-8000-000000000918";
+    std::unique_ptr<OstServer> servers[3];
+    auto start = [&](size_t i) {
+        servers[i] = std::make_unique<OstServer>(8914 + i, dirs[i].uri());
+    };
+    std::vector<rawstd::URI> uris;
+    for (size_t i = 0; i < 3; ++i) {
+        start(i);
+        uris.emplace_back(
+            "ost://127.0.0.1:" + std::to_string(8914 + i) + "/" + uuid
+        );
+    }
+
+    rawstor::Target target(uris);
+    RawstorObjectSpec spec{};
+    spec.size = 1 << 20;
+    spec.width = 3;
+    run(*queue, target.create(*queue, spec));
+    std::string ping = "ping";
+    {
+        auto seeded = run(*queue, target.open(*queue, 0));
+        run(*queue, seeded->pwrite(ping.data(), ping.size(), 0, false));
+        run(*queue, seeded->close());
+    }
+    std::filesystem::remove_all(dirs[2].path() / uuid);
+
+    auto object = run(*queue, target.open(*queue, 0));
+    run(*queue, object->pwrite(ping.data(), ping.size(), 4, false));
+    ASSERT_TRUE(catches_up(*queue, dirs[2], uuid, 0, "pingping"));
+    // The resync is committed once a write goes to all three.
+    for (int i = 0; i < 10; ++i) {
+        pause(*queue);
+    }
+
+    servers[1].reset();
+    servers[2].reset();
+    EXPECT_THROW(
+        run(*queue, object->pwrite(ping.data(), ping.size(), 8, false)),
+        std::system_error
+    );
+    start(2);
+
+    EXPECT_EQ(
+        eventually(
+            *queue,
+            [&] { return object->pwrite(ping.data(), ping.size(), 12, false); }
+        ),
+        0
+    );
+
+    run(*queue, object->close());
+}
+
 } // namespace

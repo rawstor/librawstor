@@ -5234,6 +5234,8 @@ rawstd::DetachedTask Chunk::_recover() {
                     found && same_spec(metas[i].spec, _spec, _mds.has_value());
                 if (found) {
                     m.meta = metas[i];
+                    // Judged by its record from now on, as at any open.
+                    m.recreated = false;
                 }
             }
             try {
