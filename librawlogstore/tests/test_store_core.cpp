@@ -404,6 +404,208 @@ void test_crash_recovery_torn_tail() {
     std::cout << "[PASS] test_crash_recovery_torn_tail\n";
 }
 
+void test_snapshots_and_deadlists() {
+    const uint64_t dev_bytes = 8ULL << 20;
+    MemBlockDevice dev(dev_bytes);
+    auto store = Store::format(&dev, make_small_cfg(dev_bytes));
+    assert(store != nullptr);
+    assert(store->create_object(1, 64));
+
+    auto v0 = make_pattern(4096, 1);
+    auto v1 = make_pattern(4096, 2);
+    auto v2 = make_pattern(4096, 3);
+    auto shared = make_pattern(4096, 99);
+
+    // Write initial blocks, take snap0.
+    assert(store->write(1, 0, v0.data(), 1));
+    assert(store->write(1, 1, shared.data(), 1));
+    uint64_t snap0 = 0;
+    assert(store->create_snapshot(1, snap0));
+    assert(snap0 == 0);
+
+    // Overwrite lba 0 -> v1, take snap1.
+    assert(store->write(1, 0, v1.data(), 1));
+    uint64_t snap1 = 0;
+    assert(store->create_snapshot(1, snap1));
+    assert(snap1 == 1);
+
+    // Overwrite lba 0 -> v2, discard lba 1 in live.
+    assert(store->write(1, 0, v2.data(), 1));
+    assert(store->discard(1, 1, 1));
+    assert(store->flush());
+    assert(store->list_snapshots(1) == (std::vector<uint64_t>{0, 1}));
+
+    // Verify reads across snap0, snap1, and live.
+    std::vector<uint8_t> got(4096);
+    assert(store->read(1, 0, got.data(), 1, snap0) && got == v0);
+    assert(store->read(1, 1, got.data(), 1, snap0) && got == shared);
+    assert(store->read(1, 0, got.data(), 1, snap1) && got == v1);
+    assert(store->read(1, 1, got.data(), 1, snap1) && got == shared);
+    assert(store->read(1, 0, got.data(), 1) && got == v2);
+    assert(store->read(1, 1, got.data(), 1));
+    for (uint8_t b : got)
+        assert(b == 0);
+
+    // Delete snap1: v1 is freed, shared moves to snap0's deadlist.
+    assert(store->delete_snapshot(1, snap1));
+    assert(!store->read(1, 0, got.data(), 1, snap1));
+    assert(store->read(1, 0, got.data(), 1, snap0) && got == v0);
+    assert(store->read(1, 1, got.data(), 1, snap0) && got == shared);
+    assert(store->flush());
+    store.reset();
+
+    // Reopen and verify snap0 and live survive.
+    auto reopened = Store::open(&dev);
+    assert(reopened != nullptr);
+    assert(reopened->list_snapshots(1) == std::vector<uint64_t>{0});
+    assert(reopened->read(1, 0, got.data(), 1, snap0) && got == v0);
+    assert(reopened->read(1, 1, got.data(), 1, snap0) && got == shared);
+    assert(reopened->read(1, 0, got.data(), 1) && got == v2);
+
+    // Delete last snapshot -> history becomes empty.
+    assert(reopened->delete_snapshot(1, snap0));
+    assert(reopened->flush());
+    assert(reopened->stats().history_entries == 0);
+    assert(reopened->list_snapshots(1).empty());
+
+    std::cout << "[PASS] test_snapshots_and_deadlists\n";
+}
+
+void test_compaction_dense_and_pingpong() {
+    // Small segments (64 AUs = 256 KiB) so meta_chain_ grows quickly.
+    const uint64_t dev_bytes = 16ULL << 20;
+    FaultInjectDevice dev(dev_bytes);
+    auto store = Store::format(&dev, make_small_cfg(dev_bytes));
+    assert(store != nullptr);
+    assert(store->create_object(1, 512));
+
+    // Fragment region 0 into dense mode (>64 alternating single-AU writes).
+    std::vector<std::vector<uint8_t>> snap_img(256);
+    for (uint32_t i = 0; i < 160; i += 2) {
+        snap_img[i] = make_pattern(4096, static_cast<uint8_t>(i));
+        assert(store->write(1, i, snap_img[i].data(), 1));
+    }
+    assert(store->flush());
+    assert(store->stats().dense_regions >= 1);
+
+    uint64_t snap0 = 0;
+    assert(store->create_snapshot(1, snap0));
+    assert(store->flush());
+
+    // Emit many small flushes to grow meta_chain_ across multiple META segments
+    // and trigger auto-compaction + explicit compaction.
+    std::vector<uint8_t> latest_lba0;
+    for (uint32_t round = 0; round < 140; ++round) {
+        latest_lba0 = make_pattern(4096, static_cast<uint8_t>(round + 50));
+        assert(store->write(1, 0, latest_lba0.data(), 1));
+        assert(store->flush());
+    }
+
+    assert(store->compact_meta_log());
+    auto st = store->stats();
+    assert(st.meta_compactions > 0);
+    assert(st.dense_compactions > 0);
+
+    // Clean power loss after compaction & ping-pong superblock update.
+    auto crashed = dev.simulate_clean_power_loss();
+    OpenStatus open_st = OpenStatus::Ok;
+    auto reopened = Store::open(crashed.get(), &open_st);
+    assert(reopened != nullptr && open_st == OpenStatus::Ok);
+
+    std::vector<uint8_t> got(4096);
+    // Live lba 0 matches latest write.
+    assert(reopened->read(1, 0, got.data(), 1) && got == latest_lba0);
+    // Snapshot snap0 still sees original lba 0 and other dense blocks.
+    assert(reopened->read(1, 0, got.data(), 1, snap0) && got == snap_img[0]);
+    assert(reopened->read(1, 20, got.data(), 1, snap0) && got == snap_img[20]);
+    assert(reopened->read(1, 20, got.data(), 1) && got == snap_img[20]);
+
+    std::cout << "[PASS] test_compaction_dense_and_pingpong\n";
+}
+
+void test_meta_reserve_after_rollover() {
+    StoreFormatConfig cfg{4096, 64, 8192 + 4 * 64 * 4096};
+    MemBlockDevice dev(cfg.total_bytes);
+    auto s = Store::format(&dev, cfg);
+    auto data = make_pattern(4096, 21);
+    assert(s && s->create_object(1, 1));
+    assert(s->write(1, 0, data.data(), 1) && s->flush());
+    // Rollover consumes one of the last two FREE segments.
+    for (unsigned i = 0; i < 63; ++i)
+        assert(s->set_object_meta(1, &i, sizeof(i)) && s->flush());
+    assert(s->stats().free_segments == 2);
+    s.reset();
+    s = Store::open(&dev);
+    std::vector<uint8_t> got(4096);
+    assert(s && s->read(1, 0, got.data(), 1) && got == data);
+    std::cout << "[PASS] test_meta_reserve_after_rollover\n";
+}
+
+void test_meta_catch_up() {
+    StoreFormatConfig cfg{4096, 64, 8ULL << 20};
+    MemBlockDevice dev(cfg.total_bytes);
+    auto s = Store::format(&dev, cfg);
+    std::vector<uint8_t> large(160 * 1024, 42);
+    // Each live blob occupies most of a segment. A pass must terminate
+    // even when moving all of them cannot shrink the journal.
+    for (unsigned id = 1; id <= 6; ++id) {
+        assert(s->create_object(id, 1));
+        assert(s->set_object_meta(id, large.data(), large.size()));
+    }
+    assert(s->flush());
+    assert(s->stats().meta_segments >= 6);
+    for (unsigned id = 1; id <= 6; ++id)
+        assert(s->set_object_meta(id, "x", 1));
+    assert(s->flush());
+    assert(s->stats().meta_segments <= 2);
+    s.reset();
+    s = Store::open(&dev);
+    std::vector<uint8_t> got;
+    for (unsigned id = 1; id <= 6; ++id)
+        assert(
+            s && s->get_object_meta(id, got) && got.size() == 1 && got[0] == 'x'
+        );
+    std::cout << "[PASS] test_meta_catch_up\n";
+}
+
+void test_live_meta_fills_pool() {
+    StoreFormatConfig cfg{4096, 64, 8192 + 4 * 64 * 4096};
+    MemBlockDevice dev(cfg.total_bytes);
+    auto s = Store::format(&dev, cfg);
+    std::vector<uint8_t> blob(160 * 1024, 17), got;
+    for (unsigned id = 1; id <= 4; ++id) {
+        assert(s->create_object(id, 1));
+        assert(s->set_object_meta(id, blob.data(), blob.size()));
+    }
+    // The wave fits, but there is no workspace for a compaction copy.
+    assert(s->flush() && !s->faulted() && !s->stats().free_segments);
+    assert(!s->compact_meta_log());
+    s.reset();
+    s = Store::open(&dev);
+    for (unsigned id = 1; id <= 4; ++id)
+        assert(s && s->get_object_meta(id, got) && got == blob);
+    std::cout << "[PASS] test_live_meta_fills_pool\n";
+}
+
+void test_superseded_large_meta() {
+    StoreFormatConfig cfg{4096, 64, 8192 + 8 * 64 * 4096};
+    MemBlockDevice dev(cfg.total_bytes);
+    auto s = Store::format(&dev, cfg);
+    assert(s && s->create_object(1, 1));
+    std::vector<uint8_t> blob(160 * 1024, 17), got;
+    for (unsigned i = 0; i < 32; ++i) {
+        blob[0] = i / 2; // Include byte-identical replacements.
+        assert(s->set_object_meta(1, blob.data(), blob.size()) && s->flush());
+        if (i % 5 == 1) {
+            s.reset();
+            s = Store::open(&dev);
+            assert(s && s->get_object_meta(1, got) && got == blob);
+        }
+        assert(s->stats().meta_segments <= 2);
+    }
+    std::cout << "[PASS] test_superseded_large_meta\n";
+}
+
 void test_meta_duplicate_wave() {
     StoreFormatConfig cfg{4096, 64, 8192 + 4 * 64 * 4096};
     MemBlockDevice dev(cfg.total_bytes);
@@ -432,10 +634,16 @@ int main() {
     test_format_and_open_status();
     test_basic_rw_and_staging_coalesce();
     test_discard_and_object_meta();
+    test_meta_reserve_after_rollover();
+    test_meta_catch_up();
+    test_live_meta_fills_pool();
+    test_superseded_large_meta();
     test_meta_duplicate_wave();
     test_flush_and_group_commit_async();
     test_faulted_store();
     test_crash_recovery_torn_tail();
-    std::cout << "ALL STORE CORE TESTS PASSED!\n";
+    test_snapshots_and_deadlists();
+    test_compaction_dense_and_pingpong();
+    std::cout << "ALL STORE CORE + SNAPSHOT + COMPACTION TESTS PASSED!\n";
     return 0;
 }
