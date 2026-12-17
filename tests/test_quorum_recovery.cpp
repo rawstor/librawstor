@@ -23,6 +23,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <exception>
 #include <fstream>
@@ -482,6 +483,80 @@ TEST(QuorumRecoveryTest, a_recreated_copy_counts_once_resynced) {
         ),
         0
     );
+
+    run(*queue, object->close());
+}
+
+// A set with no sync id yet tells a recreated copy from one holding data by
+// nothing in its records: until resynced it has no vote.
+TEST(QuorumRecoveryTest, a_blank_copy_is_no_source_of_a_legacy_set) {
+    auto queue = rawio::Queue::create(64);
+    rawstor::tests::TmpDir dirs[3];
+    const std::string uuid = "00000000-0000-7000-8000-000000000919";
+    std::unique_ptr<OstServer> servers[3];
+    auto start = [&](size_t i) {
+        servers[i] = std::make_unique<OstServer>(8914 + i, dirs[i].uri());
+    };
+    std::vector<rawstd::URI> uris;
+    for (size_t i = 0; i < 3; ++i) {
+        uris.emplace_back(
+            "ost://127.0.0.1:" + std::to_string(8914 + i) + "/" + uuid
+        );
+    }
+
+    // Copies with no record at all, as a set made before sync ids has them.
+    RawstdUUID id;
+    ASSERT_EQ(rawstd_uuid_from_string(&id, uuid.c_str()), 0);
+    RawstorObjectSpec spec{};
+    spec.size = 1 << 20;
+    spec.width = 3;
+    std::string ping = "ping";
+    for (size_t i = 0; i < 3; ++i) {
+        auto slot =
+            run(*queue,
+                rawstor::Slot::create(*queue, rawstd::URI(dirs[i].uri())));
+        run(*queue,
+            slot->create(id, 0, spec, RAWSTOR_MEMBER_DATA, RawstdUUID{}));
+        run(*queue, slot->close());
+        std::fstream f(
+            dirs[i].path() / uuid / "0" / "data",
+            std::ios::binary | std::ios::in | std::ios::out
+        );
+        f.write(ping.data(), ping.size());
+    }
+    std::filesystem::remove_all(dirs[0].path() / uuid);
+
+    for (size_t i = 0; i < 3; ++i) {
+        start(i);
+    }
+    rawstor::Target target(uris);
+    auto object = run(*queue, target.open(*queue, 0));
+    servers[1].reset();
+    servers[2].reset();
+    EXPECT_THROW(
+        run(*queue, object->pwrite(ping.data(), ping.size(), 8, false)),
+        std::system_error
+    );
+
+    // The blank copy and one with data are no quorum of copies to trust.
+    start(2);
+    for (int i = 0; i < 10; ++i) {
+        pause(*queue);
+    }
+    EXPECT_TRUE(catches_up(*queue, dirs[2], uuid, 0, ping));
+
+    start(1);
+    for (size_t i = 0; i < 3; ++i) {
+        EXPECT_TRUE(catches_up(*queue, dirs[i], uuid, 0, ping)) << i;
+    }
+    std::string data(4, '\0');
+    EXPECT_EQ(
+        eventually(
+            *queue, [&] { return object->pread(data.data(), data.size(), 0); }
+        ),
+        0
+    );
+    EXPECT_EQ(data, ping);
 
     run(*queue, object->close());
 }

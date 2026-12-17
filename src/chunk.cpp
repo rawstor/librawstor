@@ -731,6 +731,8 @@ private:
     std::atomic<size_t> _reference{static_cast<size_t>(-1)};
     // Members a joint membership is taking out of the chunk.
     std::vector<bool> _leaving;
+    // Copies created empty that no resync has filled yet.
+    std::vector<bool> _blank;
     std::unique_ptr<MirrorResync> _resync;
     uint64_t _resync_generation = 0;
     uint64_t _resync_committed = 0;
@@ -784,6 +786,7 @@ public:
         _locations(locations),
         _unhealed(locations.size(), false),
         _leaving(locations.size(), false),
+        _blank(locations.size(), false),
         _proposer_id(random_sync_id()),
         _proposer(_proposer_id, locations.size()),
         _voters(std::make_shared<const Voters>(locations.size())) {
@@ -824,6 +827,14 @@ public:
     }
     void set_leaving_locked(const std::vector<bool>& leaving) {
         _leaving = leaving;
+    }
+    void set_blank(size_t member) {
+        std::lock_guard<std::mutex> guard(_mutex);
+        _blank[member] = true;
+    }
+    bool blank(size_t member) {
+        std::lock_guard<std::mutex> guard(_mutex);
+        return _blank[member];
     }
     bool leaving_locked(size_t member) const noexcept {
         return _leaving[member];
@@ -1245,6 +1256,7 @@ public:
             begin_exclusion_locked(member);
         } else {
             _states[member]->set(MemberState::IN_SYNC);
+            _blank[member] = false;
             if (_frozen.load(std::memory_order_acquire) && !_below_quorum()) {
                 rawstd_info(
                     "Mirror write quorum restored: unfreezing writes\n"
@@ -1393,6 +1405,11 @@ Chunk::Chunk(
             _control->initialize_single(_members.front().meta);
         } else {
             _reconcile_sync_set();
+        }
+    }
+    for (size_t i = 0; i < _members.size(); ++i) {
+        if (_members[i].recreated) {
+            _control->set_blank(i);
         }
     }
 }
@@ -5103,6 +5120,10 @@ rawstd::DetachedTask Chunk::_probe_tick() {
                 id, offset, spec,
                 data_io ? RAWSTOR_MEMBER_DATA : RAWSTOR_MEMBER_WITNESS, owner
             );
+            if (alive.expired() || _closing) {
+                co_return;
+            }
+            _control->set_blank(idx);
             meta = co_await open_member(
                 *slot, id, offset, 0, RawstdUUID{}, data_io, session
             );
@@ -5234,8 +5255,10 @@ rawstd::DetachedTask Chunk::_recover() {
                     found && same_spec(metas[i].spec, _spec, _mds.has_value());
                 if (found) {
                     m.meta = metas[i];
-                    // Judged by its record from now on, as at any open.
-                    m.recreated = false;
+                    // Judged by its record, as at any open, but for a copy
+                    // still empty in a set whose records cannot tell.
+                    m.recreated =
+                        c.blank(i) && metas[i].config.sync_history[0] == 0;
                 }
             }
             try {
