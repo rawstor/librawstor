@@ -13,7 +13,9 @@
 #include <stdlib.h>
 #include <unistd.h>
 
-RawstdMutex* rawstd_logging_mutex = NULL;
+// There from the moment the library is loaded and never deleted: a call may
+// log before rawstor_initialize() or after rawstor_terminate().
+RawstdMutex* rawstd_logging_mutex = rawstd_mutex_create();
 
 #ifdef RAWSTD_TRACE_EVENTS
 
@@ -63,18 +65,10 @@ std::vector<Event> events;
 #endif // RAWSTD_TRACE_EVENTS
 
 int rawstd_logging_initialize() {
-    rawstd_logging_mutex = rawstd_mutex_create();
-    if (rawstd_logging_mutex == NULL) {
-        int error = errno;
-        errno = 0;
-        return -error;
-    }
-
-    return 0;
+    return rawstd_logging_mutex != NULL ? 0 : -ENOMEM;
 }
 
 void rawstd_logging_terminate(void) {
-    rawstd_mutex_delete(rawstd_logging_mutex);
 }
 
 #ifdef RAWSTD_TRACE_EVENTS
