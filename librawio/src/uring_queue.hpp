@@ -140,6 +140,8 @@ public:
 
     rawio::Awaitable<void> cancel_all() override;
 
+    void submit_pending() noexcept override;
+
     void wait() override;
 
     void wait_timeout(unsigned int msec) override;
