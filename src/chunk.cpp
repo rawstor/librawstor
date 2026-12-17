@@ -1407,11 +1407,6 @@ Chunk::Chunk(
             _reconcile_sync_set();
         }
     }
-    for (size_t i = 0; i < _members.size(); ++i) {
-        if (_members[i].recreated) {
-            _control->set_blank(i);
-        }
-    }
 }
 
 // Counts one detached background coroutine in Chunk::_background for its
@@ -2065,6 +2060,11 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     std::vector<bool> recreate = missing;
     for (size_t i = 0; i < recreate.size(); ++i) {
         recreate[i] = recreate[i] && !leaving[i];
+    }
+    for (size_t i = 0; i < recreate.size(); ++i) {
+        if (recreate[i]) {
+            control->set_blank(i);
+        }
     }
     co_await recreate_missing(
         queue, locations, id, offset, flags, version_id, slots, metas, opened,
@@ -5116,14 +5116,13 @@ rawstd::DetachedTask Chunk::_probe_tick() {
             if (_below_write_quorum(_quorum_members())) {
                 RAWSTD_THROW_SYSTEM_ERROR(ENOTCONN);
             }
+            // Marked before the copy exists: a recovery may read it as soon
+            // as it does.
+            _control->set_blank(idx);
             co_await slot->create(
                 id, offset, spec,
                 data_io ? RAWSTOR_MEMBER_DATA : RAWSTOR_MEMBER_WITNESS, owner
             );
-            if (alive.expired() || _closing) {
-                co_return;
-            }
-            _control->set_blank(idx);
             meta = co_await open_member(
                 *slot, id, offset, 0, RawstdUUID{}, data_io, session
             );
