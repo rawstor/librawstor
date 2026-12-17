@@ -69,11 +69,11 @@ std::vector<Event> events;
 #endif // RAWSTD_TRACE_EVENTS
 
 // noexcept: an exception must not reach a C caller.
-void rawstd_logging_lock(void) noexcept {
+void rawstd_logging_lock(void) RAWSTD_NOEXCEPT {
     logging_mutex.lock();
 }
 
-void rawstd_logging_unlock(void) noexcept {
+void rawstd_logging_unlock(void) RAWSTD_NOEXCEPT {
     logging_mutex.unlock();
 }
 

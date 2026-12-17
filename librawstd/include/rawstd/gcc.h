@@ -11,6 +11,12 @@ extern "C" {
 #define RAWSTD_UNUSED
 #endif
 
+#ifdef __cplusplus
+#define RAWSTD_NOEXCEPT noexcept
+#else
+#define RAWSTD_NOEXCEPT
+#endif
+
 #ifdef __APPLE__
 #define RAWSTD_ON_MACOS
 #endif

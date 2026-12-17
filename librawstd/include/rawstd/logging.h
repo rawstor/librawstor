@@ -1,6 +1,7 @@
 #ifndef RAWSTD_LOGGING_H
 #define RAWSTD_LOGGING_H
 
+#include <rawstd/gcc.h>
 #include <rawstd/logging_config.h>
 
 #include <stdio.h>
@@ -10,16 +11,10 @@
 extern "C" {
 #endif
 
-#ifdef __cplusplus
-#define RAWSTD_LOGGING_NOEXCEPT noexcept
-#else
-#define RAWSTD_LOGGING_NOEXCEPT
-#endif
-
 /* One line at a time across threads; usable at any moment of the process. */
-void rawstd_logging_lock(void) RAWSTD_LOGGING_NOEXCEPT;
+void rawstd_logging_lock(void) RAWSTD_NOEXCEPT;
 
-void rawstd_logging_unlock(void) RAWSTD_LOGGING_NOEXCEPT;
+void rawstd_logging_unlock(void) RAWSTD_NOEXCEPT;
 
 #define rawstd_log(level, ...)                                                 \
     do {                                                                       \
