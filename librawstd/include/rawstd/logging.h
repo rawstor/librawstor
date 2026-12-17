@@ -10,10 +10,16 @@
 extern "C" {
 #endif
 
-/* One line at a time across threads; usable at any moment of the process. */
-void rawstd_logging_lock(void);
+#ifdef __cplusplus
+#define RAWSTD_LOGGING_NOEXCEPT noexcept
+#else
+#define RAWSTD_LOGGING_NOEXCEPT
+#endif
 
-void rawstd_logging_unlock(void);
+/* One line at a time across threads; usable at any moment of the process. */
+void rawstd_logging_lock(void) RAWSTD_LOGGING_NOEXCEPT;
+
+void rawstd_logging_unlock(void) RAWSTD_LOGGING_NOEXCEPT;
 
 #define rawstd_log(level, ...)                                                 \
     do {                                                                       \

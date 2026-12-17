@@ -3,11 +3,11 @@
 #include <rawstd/gpp.hpp>
 
 #include <algorithm>
+#include <mutex>
 #include <vector>
 
 #include <assert.h>
 #include <errno.h>
-#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,9 +15,9 @@
 
 namespace {
 
-// Statically initialized: a call may log before rawstor_initialize() and after
+// Constant-initialized: a call may log before rawstor_initialize() and after
 // rawstor_terminate().
-pthread_mutex_t logging_mutex = PTHREAD_MUTEX_INITIALIZER;
+std::mutex logging_mutex;
 
 } // namespace
 
@@ -68,22 +68,13 @@ std::vector<Event> events;
 
 #endif // RAWSTD_TRACE_EVENTS
 
-void rawstd_logging_lock(void) {
-    int res = pthread_mutex_lock(&logging_mutex);
-    if (res != 0) {
-        errno = res;
-        perror("pthread_mutex_lock() failed");
-        exit(errno);
-    }
+// noexcept: an exception must not reach a C caller.
+void rawstd_logging_lock(void) noexcept {
+    logging_mutex.lock();
 }
 
-void rawstd_logging_unlock(void) {
-    int res = pthread_mutex_unlock(&logging_mutex);
-    if (res != 0) {
-        errno = res;
-        perror("pthread_mutex_unlock() failed");
-        exit(errno);
-    }
+void rawstd_logging_unlock(void) noexcept {
+    logging_mutex.unlock();
 }
 
 #ifdef RAWSTD_TRACE_EVENTS
