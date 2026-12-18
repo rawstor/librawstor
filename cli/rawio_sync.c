@@ -73,7 +73,8 @@ ssize_t rawstor_cli_op_wait_interruptible(
 
     int noted = 0;
     while (!op->done) {
-        if (rawstor_cli_interrupted && !noted) {
+        if (__atomic_load_n(&rawstor_cli_interrupted, __ATOMIC_RELAXED) &&
+            !noted) {
             fprintf(stderr, "\n%s\n", notice);
             noted = 1;
         }

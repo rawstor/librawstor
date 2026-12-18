@@ -279,6 +279,8 @@ rawstd::Task<void> export_image(
     rawio::Queue* queue, std::shared_ptr<Progress> progress,
     rawstor::Target source, std::string path, int flags
 ) {
+    // Before the file is opened: that truncates it.
+    progress->check_cancel();
     RawstorObjectSpec sp = co_await source.spec(*queue);
     std::unique_ptr<rawstor::Object> object =
         co_await source.open(*queue, RAWSTOR_READONLY | flags);

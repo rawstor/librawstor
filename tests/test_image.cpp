@@ -748,3 +748,41 @@ TEST(ImageTest, a_call_cancelled_before_it_starts_creates_nothing) {
     );
     EXPECT_FALSE(std::filesystem::exists(dir.path() / id));
 }
+
+// An export cancelled before it starts leaves the file it would have written
+// as it was: opening it truncates it.
+TEST(ImageTest, an_export_cancelled_before_it_starts_keeps_the_file) {
+    rawstor::tests::TmpDir dir;
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(4);
+
+    write_file(dir.path() / "in.img", pattern(2 << 20));
+    std::string target = "file://" + dir.path().string() +
+                         "/018f4e2a-4000-7000-8000-00000000000f";
+    RawstorObjectSpec spec{};
+    spec.width = 1;
+    ASSERT_EQ(
+        target_create_from_file(
+            *queue, target, (dir.path() / "in.img").string(), spec
+        ),
+        0
+    );
+
+    std::string out = (dir.path() / "out.img").string();
+    write_file(out, "what was there");
+    volatile int cancel = 1;
+    EXPECT_EQ(
+        image_run(
+            *queue,
+            [&](auto cb, void* data) {
+                return rawstor_target_export(
+                    queue.get(), target.c_str(), out.c_str(), 0, &cancel, cb,
+                    data
+                );
+            }
+        ),
+        -ECANCELED
+    );
+    EXPECT_EQ(read_file(out), "what was there");
+
+    EXPECT_EQ(target_remove(*queue, target), 0);
+}
