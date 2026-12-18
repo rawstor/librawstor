@@ -153,7 +153,8 @@ public:
 
     // Stops the copy, as an error, once the caller has asked for it.
     void check_cancel() const {
-        if (_cancel != nullptr && *_cancel != 0) {
+        if (_cancel != nullptr &&
+            __atomic_load_n(_cancel, __ATOMIC_RELAXED) != 0) {
             RAWSTD_THROW_SYSTEM_ERROR(ECANCELED);
         }
     }

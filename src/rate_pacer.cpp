@@ -52,7 +52,8 @@ rawstd::Task<void> RatePacer::acquire(
     }
     const uint64_t start = _reserve(bytes);
     for (;;) {
-        if (cancel != nullptr && *cancel != 0) {
+        if (cancel != nullptr &&
+            __atomic_load_n(cancel, __ATOMIC_RELAXED) != 0) {
             RAWSTD_THROW_SYSTEM_ERROR(ECANCELED);
         }
         const uint64_t now = now_ns();

@@ -1255,10 +1255,12 @@ int rawstor_target_resize(
  * one of the two ends every operation that was started. The return value of a
  * call that is not the last one is ignored.
  *
- * Cancelling: @p cancel is read before each block is copied. Once it is not
- * zero no further block is, and the operation ends with @c -ECANCELED; a block
- * already in flight is finished first. A cancellation that comes after the
- * last block leaves nothing to stop: the operation reports success.
+ * Cancelling: @p cancel is read (atomically) before each block is copied; it
+ * may be set from a signal handler or another thread, with an atomic store.
+ * Once it is not zero no further block is, and the operation ends with @c
+ * -ECANCELED; a block already in flight is finished first. A cancellation that
+ * comes after the last block leaves nothing to stop: the operation reports
+ * success.
  *
  * @param queue   Queue used to drive the asynchronous export.
  * @param target  Object (or bound version) to export.
