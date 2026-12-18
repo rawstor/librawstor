@@ -222,8 +222,10 @@ volatile int rawstor_cli_interrupted = 0;
 static volatile int stop_on_second_signal = 0;
 
 static void sact_handler(int RAWSTD_UNUSED s) {
-    rawstor_cli_interrupted++;
-    if (stop_on_second_signal && rawstor_cli_interrupted > 1) {
+    /* A handler may run on any thread, two at once. */
+    int signals =
+        __atomic_add_fetch(&rawstor_cli_interrupted, 1, __ATOMIC_SEQ_CST);
+    if (stop_on_second_signal && signals > 1) {
         _exit(128 + SIGINT);
     }
 }

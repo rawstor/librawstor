@@ -311,7 +311,7 @@ int rawstor_cli_import(
     rawstor_cli_op_destroy(&op);
     rawstor_cli_progress_end((int)result);
     if (result == -ECANCELED) {
-        fprintf(stderr, "Interrupted: the new object was removed\n");
+        fprintf(stderr, "Interrupted: the new object was not completed\n");
         return 128 + SIGINT;
     }
     if (result < 0) {

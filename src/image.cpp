@@ -191,6 +191,9 @@ rawstd::Task<void> copy_object_to_file(
         progress.check_cancel();
         size_t n = block_at(offset, size);
         co_await pacer.acquire(queue, n);
+        // The wait for the rate can be long: a cancellation that came during
+        // it stops the block before it is read.
+        progress.check_cancel();
         co_await read_object(source, buf.data(), n, offset);
         if (!sparse || !is_zero(buf.data(), n)) {
             co_await write_file(queue, fd, buf.data(), n, offset);
