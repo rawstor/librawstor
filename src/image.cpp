@@ -149,6 +149,8 @@ public:
         _cb(cb),
         _data(data) {}
 
+    const volatile int* cancel_flag() const noexcept { return _cancel; }
+
     // Stops the copy, as an error, once the caller has asked for it.
     void check_cancel() const {
         if (_cancel != nullptr && *_cancel != 0) {
@@ -190,10 +192,9 @@ rawstd::Task<void> copy_object_to_file(
     for (uint64_t offset = 0; offset < size; offset += block_size) {
         progress.check_cancel();
         size_t n = block_at(offset, size);
-        co_await pacer.acquire(queue, n);
-        // The wait for the rate can be long: a cancellation that came during
-        // it stops the block before it is read.
-        progress.check_cancel();
+        // The wait for the rate can be long; it ends when the copy is
+        // cancelled, and then the block is not read.
+        co_await pacer.acquire(queue, n, progress.cancel_flag());
         co_await read_object(source, buf.data(), n, offset);
         if (!sparse || !is_zero(buf.data(), n)) {
             co_await write_file(queue, fd, buf.data(), n, offset);
