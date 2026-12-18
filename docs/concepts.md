@@ -397,6 +397,12 @@ the object through the ordinary `Object` path, so any backend, mirrored or
   does for an empty object: the id is generated unless `uuid` is given, and
   the new object's target is written into `target` before anything starts.
 
+Each of them takes a `cancel` flag (NULL for none) that the caller sets, from
+a signal handler for instance: it is read before every block, and once it is
+set no further block is copied and the callback ends with `-ECANCELED`. An
+import or a copy removes the object it had created; an export leaves its file
+incomplete.
+
 From the CLI: `rawstor object export TARGET FILE`, `rawstor version export
 TARGET/VERSION_ID FILE`, `rawstor object import FILE -m N` and
 `rawstor object copy(cp) SOURCE -m N` (`rawstor copy`/`cp` is the shorthand).
@@ -406,7 +412,9 @@ object create`: by `LOCATION` (`RAWSTOR_LOCATION` when none is given) with an
 optional `-u UUID`, a generated one otherwise, or by `-t TARGET`. The two
 `export` commands take `-f`/`--force`, which exports a mirror below its
 quorum from the members that are reachable; the file may then miss writes an
-unreachable member took.
+unreachable member took. Ctrl-C stops an export, an import or a copy as
+described above and exits with 130; Ctrl-C again leaves at once, with no
+cleanup.
 
 The three calls report progress through their one callback, which is called
 many times: `result` is the completion percentage, 0 to 100, each value at

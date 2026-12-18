@@ -6,6 +6,8 @@
 
 #include <rawstd/exitcode.h>
 
+#include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -49,11 +51,17 @@ int rawstor_cli_export(const char* target, const char* path, int force) {
     op.on_progress = rawstor_cli_progress;
     int sres = rawstor_target_export(
         op.queue, target, path, force ? RAWSTOR_FORCE : 0,
-        rawstor_cli_op_progress_cb, &op
+        &rawstor_cli_interrupted, rawstor_cli_op_progress_cb, &op
     );
-    ssize_t result = rawstor_cli_op_wait(&op, sres);
+    ssize_t result = rawstor_cli_op_wait_interruptible(
+        &op, sres, "Interrupted: stopping (Ctrl-C again to leave at once)"
+    );
     rawstor_cli_op_destroy(&op);
     rawstor_cli_progress_end((int)result);
+    if (result == -ECANCELED) {
+        fprintf(stderr, "Interrupted: %s is incomplete\n", path);
+        return 128 + SIGINT;
+    }
     if (result < 0) {
         fprintf(
             stderr, "rawstor_target_export() failed: %s\n",

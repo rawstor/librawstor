@@ -34,6 +34,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sysexits.h>
+#include <unistd.h>
 
 #define DEFAULT_QUEUE_SIZE 4096
 
@@ -216,7 +217,15 @@ static void version(void) {
     fprintf(stdout, "Rawstor CLI " PACKAGE_VERSION "\n");
 }
 
+volatile int rawstor_cli_interrupted = 0;
+/* Set by the commands that stop cleanly on the first signal. */
+static volatile int stop_on_second_signal = 0;
+
 static void sact_handler(int RAWSTD_UNUSED s) {
+    rawstor_cli_interrupted++;
+    if (stop_on_second_signal && rawstor_cli_interrupted > 1) {
+        _exit(128 + SIGINT);
+    }
 }
 
 /* Called by storage commands after parsing and validating their arguments. */
@@ -628,6 +637,9 @@ static void command_export_usage(enum TargetType type) {
         "Export a\n"
         "version (`rawstor version export`) for a consistent point.\n"
         "\n"
+        "Ctrl-C stops the export, leaving FILE incomplete. Ctrl-C again "
+        "leaves at once.\n"
+        "\n"
         "  TARGET                %s\n"
         "  FILE                  Destination file.\n"
         "\n"
@@ -706,6 +718,7 @@ static int command_export(int argc, char** argv, enum TargetType type) {
         return status;
     }
 
+    stop_on_second_signal = 1;
     return rawstor_cli_export(target, path, force);
 }
 
@@ -749,7 +762,9 @@ static void command_image_create_usage(enum ImageSourceType type) {
             "\n"
             "Creates a new object and fills it from a file. If anything "
             "fails once the\n"
-            "object exists, it is removed again.\n"
+            "object exists, or Ctrl-C stops the command, it is removed "
+            "again. Ctrl-C\n"
+            "again leaves at once.\n"
             "\n"
             "  FILE                  Source: a regular file or a block "
             "device.\n"
@@ -767,8 +782,9 @@ static void command_image_create_usage(enum ImageSourceType type) {
             "\n"
             "Creates a new object as a copy of another object or of one of "
             "its versions.\n"
-            "If anything fails once the new object exists, it is removed "
-            "again.\n"
+            "If anything fails once the new object exists, or Ctrl-C stops "
+            "the command,\n"
+            "it is removed again. Ctrl-C again leaves at once.\n"
             "\n"
             "  SOURCE                An object, or a version of one "
             "(TARGET/VERSION_ID). It may\n"
@@ -1060,6 +1076,7 @@ command_image_create(int argc, char** argv, enum ImageSourceType type) {
         goto done;
     }
 
+    stop_on_second_signal = 1;
     ret = rawstor_cli_import(
         target, location, uuid_arg, file, source, size, chunk_size, mirrors,
         failure_domain, stripe_width, &output_arg

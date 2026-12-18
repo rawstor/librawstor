@@ -18,6 +18,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <string>
@@ -34,21 +35,27 @@ const size_t chunk_size = 512ull << 10;
 // checks what the progress contract promises: percentages strictly increase
 // (so none repeats), nothing but the last call is 100 or negative, and
 // nothing follows the last call. Returns 0 when the last call is 100, else
-// its negative errno.
+// its negative errno. `on_call` sees every call as it arrives.
 template <typename F>
 ssize_t image_run(
-    rawio::Queue& queue, F&& submit, std::vector<ssize_t>* calls_out = nullptr
+    rawio::Queue& queue, F&& submit, std::vector<ssize_t>* calls_out = nullptr,
+    std::function<void(ssize_t)> on_call = nullptr
 ) {
     struct Op {
         std::vector<ssize_t> calls;
+        std::function<void(ssize_t)> on_call;
         bool done = false;
     } op;
+    op.on_call = std::move(on_call);
 
     int (*cb)(ssize_t, void*) = [](ssize_t result, void* data) -> int {
         Op* op = static_cast<Op*>(data);
         EXPECT_FALSE(op->done) << "a call after the last one: " << result;
         op->calls.push_back(result);
         op->done = result < 0 || result == 100;
+        if (op->on_call) {
+            op->on_call(result);
+        }
         return 0;
     };
 
@@ -97,7 +104,7 @@ ssize_t target_create_from_file(
         queue,
         [&](auto cb, void* data) {
             return rawstor_target_create_from_file(
-                &queue, target.c_str(), path.c_str(), &spec, cb, data
+                &queue, target.c_str(), path.c_str(), &spec, nullptr, cb, data
             );
         },
         calls
@@ -112,7 +119,7 @@ ssize_t target_create_from_target(
         queue,
         [&](auto cb, void* data) {
             return rawstor_target_create_from_target(
-                &queue, target.c_str(), source.c_str(), &spec, cb, data
+                &queue, target.c_str(), source.c_str(), &spec, nullptr, cb, data
             );
         },
         calls
@@ -127,12 +134,29 @@ ssize_t target_export(
         queue,
         [&](auto cb, void* data) {
             return rawstor_target_export(
-                &queue, target.c_str(), path.c_str(), flags, cb, data
+                &queue, target.c_str(), path.c_str(), flags, nullptr, cb, data
             );
         },
         calls
     );
 }
+
+// A flag the call under test is cancelled with, set by the call that reports
+// `percent` or more.
+struct CancelAt {
+    volatile int cancel = 0;
+    ssize_t percent;
+
+    explicit CancelAt(ssize_t at) : percent(at) {}
+
+    std::function<void(ssize_t)> hook() {
+        return [this](ssize_t result) {
+            if (result >= percent) {
+                cancel = 1;
+            }
+        };
+    }
+};
 
 ssize_t target_spec(
     rawio::Queue& queue, const std::string& target, RawstorObjectSpec* spec
@@ -452,7 +476,7 @@ ssize_t location_create_from_file(
         [&](auto cb, void* data) {
             return rawstor_location_create_from_file(
                 &queue, location.c_str(), uuid, path.c_str(), &spec, target,
-                size, cb, data
+                size, nullptr, cb, data
             );
         },
         calls
@@ -469,7 +493,7 @@ ssize_t location_create_from_target(
         [&](auto cb, void* data) {
             return rawstor_location_create_from_target(
                 &queue, location.c_str(), uuid, source.c_str(), &spec, target,
-                size, cb, data
+                size, nullptr, cb, data
             );
         },
         calls
@@ -606,4 +630,121 @@ TEST(ImageTest, a_location_of_an_mds_rounds_a_size_left_to_the_file_up) {
     EXPECT_EQ(spec.size, 2 * chunk_size);
 
     EXPECT_EQ(target_remove(*queue, target), 0);
+}
+
+// A cancelled export stops between blocks, and the callback ends with
+// -ECANCELED rather than 100; the file written so far stays.
+TEST(ImageTest, a_cancelled_export_ends_with_ecanceled) {
+    rawstor::tests::TmpDir dir;
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(4);
+
+    write_file(dir.path() / "in.img", pattern(4 << 20));
+    std::string target = "file://" + dir.path().string() +
+                         "/018f4e2a-4000-7000-8000-00000000000a";
+    RawstorObjectSpec spec{};
+    spec.width = 1;
+    ASSERT_EQ(
+        target_create_from_file(
+            *queue, target, (dir.path() / "in.img").string(), spec
+        ),
+        0
+    );
+
+    CancelAt at(25);
+    std::string out = (dir.path() / "out.img").string();
+    std::vector<ssize_t> calls;
+    EXPECT_EQ(
+        image_run(
+            *queue,
+            [&](auto cb, void* data) {
+                return rawstor_target_export(
+                    queue.get(), target.c_str(), out.c_str(), 0, &at.cancel, cb,
+                    data
+                );
+            },
+            &calls, at.hook()
+        ),
+        -ECANCELED
+    );
+    EXPECT_EQ(calls.back(), -ECANCELED);
+    EXPECT_TRUE(std::filesystem::exists(out));
+
+    EXPECT_EQ(target_remove(*queue, target), 0);
+}
+
+// A cancelled import removes the object it had made, whether it was filled
+// from a file or from another object.
+TEST(ImageTest, a_cancelled_import_removes_the_new_object) {
+    rawstor::tests::TmpDir dir;
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(4);
+
+    write_file(dir.path() / "in.img", pattern(4 << 20));
+    std::string base = "file://" + dir.path().string() + "/";
+    std::string source = base + "018f4e2a-4000-7000-8000-00000000000b";
+    RawstorObjectSpec spec{};
+    spec.width = 1;
+    ASSERT_EQ(
+        target_create_from_file(
+            *queue, source, (dir.path() / "in.img").string(), spec
+        ),
+        0
+    );
+
+    for (bool from_file : {true, false}) {
+        std::string id = from_file ? "018f4e2a-4000-7000-8000-00000000000c"
+                                   : "018f4e2a-4000-7000-8000-00000000000d";
+        std::string target = base + id;
+        std::string path = (dir.path() / "in.img").string();
+        CancelAt at(25);
+        std::vector<ssize_t> calls;
+        EXPECT_EQ(
+            image_run(
+                *queue,
+                [&](auto cb, void* data) {
+                    return from_file
+                               ? rawstor_target_create_from_file(
+                                     queue.get(), target.c_str(), path.c_str(),
+                                     &spec, &at.cancel, cb, data
+                                 )
+                               : rawstor_target_create_from_target(
+                                     queue.get(), target.c_str(),
+                                     source.c_str(), &spec, &at.cancel, cb, data
+                                 );
+                },
+                &calls, at.hook()
+            ),
+            -ECANCELED
+        ) << from_file;
+        EXPECT_EQ(calls.back(), -ECANCELED);
+        EXPECT_FALSE(std::filesystem::exists(dir.path() / id)) << from_file;
+    }
+
+    EXPECT_EQ(target_remove(*queue, source), 0);
+}
+
+// A flag that is set before the call starts stops it before anything is made.
+TEST(ImageTest, a_call_cancelled_before_it_starts_creates_nothing) {
+    rawstor::tests::TmpDir dir;
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(4);
+
+    write_file(dir.path() / "in.img", pattern(2 << 20));
+    std::string id = "018f4e2a-4000-7000-8000-00000000000e";
+    std::string target = "file://" + dir.path().string() + "/" + id;
+    std::string path = (dir.path() / "in.img").string();
+    RawstorObjectSpec spec{};
+    spec.width = 1;
+    volatile int cancel = 1;
+    EXPECT_EQ(
+        image_run(
+            *queue,
+            [&](auto cb, void* data) {
+                return rawstor_target_create_from_file(
+                    queue.get(), target.c_str(), path.c_str(), &spec, &cancel,
+                    cb, data
+                );
+            }
+        ),
+        -ECANCELED
+    );
+    EXPECT_FALSE(std::filesystem::exists(dir.path() / id));
 }

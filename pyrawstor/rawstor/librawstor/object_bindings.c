@@ -1551,8 +1551,8 @@ PyObject* py_rawstor_object_export(PyObject* Py_UNUSED(self), PyObject* args) {
         return NULL;
     }
     int sres = rawstor_target_export(
-        image.op.queue, target, path, force ? RAWSTOR_FORCE : 0, image_op_cb,
-        &image
+        image.op.queue, target, path, force ? RAWSTOR_FORCE : 0, NULL,
+        image_op_cb, &image
     );
     ssize_t res = rawstor_sync_op_wait(&image.op, sres);
     return image_op_result(&image, res);
@@ -1565,7 +1565,7 @@ static PyObject* create_from(
     PyObject* args,
     int (*create)(
         RawIOQueue*, const char*, const char*, const struct RawstorObjectSpec*,
-        int (*)(ssize_t, void*), void*
+        const volatile int*, int (*)(ssize_t, void*), void*
     )
 ) {
     const char* target;
@@ -1600,8 +1600,9 @@ static PyObject* create_from(
         set_os_error(-ires);
         return NULL;
     }
-    int sres =
-        create(image.op.queue, target, source, &spec, image_op_cb, &image);
+    int sres = create(
+        image.op.queue, target, source, &spec, NULL, image_op_cb, &image
+    );
     ssize_t res = rawstor_sync_op_wait(&image.op, sres);
     return image_op_result(&image, res);
 }
@@ -1625,7 +1626,7 @@ static PyObject* create_at_from(
     PyObject* args, int (*create)(
                         RawIOQueue*, const char*, const char*, const char*,
                         const struct RawstorObjectSpec*, char*, size_t,
-                        int (*)(ssize_t, void*), void*
+                        const volatile int*, int (*)(ssize_t, void*), void*
                     )
 ) {
     const char* location;
@@ -1664,7 +1665,7 @@ static PyObject* create_at_from(
     }
     int sres = create(
         image.op.queue, location, uuid, source, &spec, target, sizeof(target),
-        image_op_cb, &image
+        NULL, image_op_cb, &image
     );
     ssize_t res = rawstor_sync_op_wait(&image.op, sres);
     PyObject* done = image_op_result(&image, res);

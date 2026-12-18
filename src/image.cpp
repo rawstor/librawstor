@@ -125,8 +125,10 @@ rawstd::Task<void> read_file(
 // are progress, 100 is success and the last call, a negative errno is
 // failure and the last call. The return value of a progress call is
 // ignored; the last call's is the usual completion callback contract.
+// It also carries the caller's cancellation flag, read between blocks.
 class Progress {
 private:
+    const volatile int* _cancel;
     int (*_cb)(ssize_t result, void* data);
     void* _data;
     int _last = -1;
@@ -139,9 +141,20 @@ private:
     }
 
 public:
-    Progress(int (*cb)(ssize_t result, void* data), void* data) noexcept :
+    Progress(
+        const volatile int* cancel, int (*cb)(ssize_t result, void* data),
+        void* data
+    ) noexcept :
+        _cancel(cancel),
         _cb(cb),
         _data(data) {}
+
+    // Stops the copy, as an error, once the caller has asked for it.
+    void check_cancel() const {
+        if (_cancel != nullptr && *_cancel != 0) {
+            RAWSTD_THROW_SYSTEM_ERROR(ECANCELED);
+        }
+    }
 
     // `done` of `total` bytes are copied. Never reaches 100: that is
     // reserved for finish(), once everything is flushed and closed.
@@ -175,6 +188,7 @@ rawstd::Task<void> copy_object_to_file(
     rawstor::RatePacer pacer(rawstor_opts_export_rate());
     std::vector<char> buf(block_size);
     for (uint64_t offset = 0; offset < size; offset += block_size) {
+        progress.check_cancel();
         size_t n = block_at(offset, size);
         co_await pacer.acquire(queue, n);
         co_await read_object(source, buf.data(), n, offset);
@@ -191,6 +205,7 @@ rawstd::Task<void> copy_file_to_object(
 ) {
     std::vector<char> buf(block_size);
     for (uint64_t offset = 0; offset < size; offset += block_size) {
+        progress.check_cancel();
         size_t n = block_at(offset, size);
         co_await read_file(queue, fd, buf.data(), n, offset);
         co_await write_object(destination, buf.data(), n, offset);
@@ -204,6 +219,7 @@ rawstd::Task<void> copy_object_to_object(
 ) {
     std::vector<char> buf(block_size);
     for (uint64_t offset = 0; offset < size; offset += block_size) {
+        progress.check_cancel();
         size_t n = block_at(offset, size);
         co_await read_object(source, buf.data(), n, offset);
         co_await write_object(destination, buf.data(), n, offset);
@@ -342,6 +358,7 @@ rawstd::Task<void> create_from(
     std::unique_ptr<rawstor::Object> object;
     if (!error) {
         try {
+            progress->check_cancel();
             co_await destination.create(*queue, sp);
             created = true;
             object = co_await destination.open(*queue, 0);
@@ -428,9 +445,12 @@ rawstd::DetachedTask launch_image_op_coro(
 // Common tail of the three entry points: validates and parses what can fail
 // synchronously, launches, and maps a synchronous failure to an errno.
 template <typename F>
-int submit(F&& make_task, int (*cb)(ssize_t, void*), void* data) {
+int submit(
+    F&& make_task, const volatile int* cancel, int (*cb)(ssize_t, void*),
+    void* data
+) {
     try {
-        auto progress = std::make_shared<Progress>(cb, data);
+        auto progress = std::make_shared<Progress>(cancel, cb, data);
         launch_image_op_coro(make_task(progress), progress);
         rawstd::DetachedTask::rethrow_if_pending();
         return 0;
@@ -451,7 +471,8 @@ int submit(F&& make_task, int (*cb)(ssize_t, void*), void* data) {
 
 int rawstor_target_export(
     RawIOQueue* queue, const char* target, const char* path, int flags,
-    int (*cb)(ssize_t result, void* data), void* data
+    const volatile int* cancel, int (*cb)(ssize_t result, void* data),
+    void* data
 ) noexcept {
     return submit(
         [&](std::shared_ptr<Progress> progress) {
@@ -463,7 +484,7 @@ int rawstor_target_export(
                 rawstor::Target(rawstd::URI::uriv(target)), path, flags
             );
         },
-        cb, data
+        cancel, cb, data
     );
 }
 
@@ -471,7 +492,8 @@ namespace rawstor {
 
 int image_create_from_file(
     RawIOQueue* queue, Target destination, const RawstorObjectSpec& spec,
-    const std::string& path, int (*cb)(ssize_t result, void* data), void* data
+    const std::string& path, const volatile int* cancel,
+    int (*cb)(ssize_t result, void* data), void* data
 ) noexcept {
     return submit(
         [&](std::shared_ptr<Progress> progress) {
@@ -480,13 +502,14 @@ int image_create_from_file(
                 std::move(destination), spec, ImageSource{path, std::nullopt}
             );
         },
-        cb, data
+        cancel, cb, data
     );
 }
 
 int image_create_from_target(
     RawIOQueue* queue, Target destination, const RawstorObjectSpec& spec,
-    Target source, int (*cb)(ssize_t result, void* data), void* data
+    Target source, const volatile int* cancel,
+    int (*cb)(ssize_t result, void* data), void* data
 ) noexcept {
     return submit(
         [&](std::shared_ptr<Progress> progress) {
@@ -496,7 +519,7 @@ int image_create_from_target(
                 ImageSource{std::string(), std::move(source)}
             );
         },
-        cb, data
+        cancel, cb, data
     );
 }
 
@@ -504,8 +527,8 @@ int image_create_from_target(
 
 int rawstor_target_create_from_file(
     RawIOQueue* queue, const char* target, const char* path,
-    const struct RawstorObjectSpec* spec, int (*cb)(ssize_t result, void* data),
-    void* data
+    const struct RawstorObjectSpec* spec, const volatile int* cancel,
+    int (*cb)(ssize_t result, void* data), void* data
 ) noexcept {
     try {
         if (path == nullptr) {
@@ -513,7 +536,8 @@ int rawstor_target_create_from_file(
         }
         return rawstor::image_create_from_file(
             queue, rawstor::Target(rawstd::URI::uriv(target)),
-            spec != nullptr ? *spec : RawstorObjectSpec{}, path, cb, data
+            spec != nullptr ? *spec : RawstorObjectSpec{}, path, cancel, cb,
+            data
         );
     } catch (const std::system_error& e) {
         return -e.code().value();
@@ -530,8 +554,8 @@ int rawstor_target_create_from_file(
 
 int rawstor_target_create_from_target(
     RawIOQueue* queue, const char* target, const char* source,
-    const struct RawstorObjectSpec* spec, int (*cb)(ssize_t result, void* data),
-    void* data
+    const struct RawstorObjectSpec* spec, const volatile int* cancel,
+    int (*cb)(ssize_t result, void* data), void* data
 ) noexcept {
     try {
         if (source == nullptr) {
@@ -540,7 +564,7 @@ int rawstor_target_create_from_target(
         return rawstor::image_create_from_target(
             queue, rawstor::Target(rawstd::URI::uriv(target)),
             spec != nullptr ? *spec : RawstorObjectSpec{},
-            rawstor::Target(rawstd::URI::uriv(source)), cb, data
+            rawstor::Target(rawstd::URI::uriv(source)), cancel, cb, data
         );
     } catch (const std::system_error& e) {
         return -e.code().value();

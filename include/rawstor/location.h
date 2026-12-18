@@ -420,6 +420,9 @@ int rawstor_location_create(
  *                  before this call returns. Size it as for
  *                  rawstor_location_create() (e.g. 65536 bytes).
  * @param size      Size of @p target in bytes, with the terminating null.
+ * @param cancel    NULL, or a flag the caller sets to stop the operation, see
+ *                  "Cancelling" at rawstor_target_export(). A cancelled
+ *                  operation removes the object it created.
  * @param cb        Callback, as described above.
  * @param data      Passed to @p cb.
  *
@@ -435,7 +438,8 @@ int rawstor_location_create(
 int rawstor_location_create_from_file(
     RawIOQueue* queue, const char* location, const char* uuid, const char* path,
     const struct RawstorObjectSpec* spec, char* target, size_t size,
-    int (*cb)(ssize_t result, void* data), void* data
+    const volatile int* cancel, int (*cb)(ssize_t result, void* data),
+    void* data
 ) RAWSTOR_NOEXCEPT;
 
 /**
@@ -453,6 +457,7 @@ int rawstor_location_create_from_file(
  * @param spec      The new object's shape. Only read during this call.
  * @param target    Output buffer for the new object's target string.
  * @param size      Size of @p target in bytes, with the terminating null.
+ * @param cancel    As for rawstor_location_create_from_file().
  * @param cb        Callback; see rawstor_location_create_from_file().
  * @param data      Passed to @p cb.
  *
@@ -464,7 +469,8 @@ int rawstor_location_create_from_file(
 int rawstor_location_create_from_target(
     RawIOQueue* queue, const char* location, const char* uuid,
     const char* source, const struct RawstorObjectSpec* spec, char* target,
-    size_t size, int (*cb)(ssize_t result, void* data), void* data
+    size_t size, const volatile int* cancel,
+    int (*cb)(ssize_t result, void* data), void* data
 ) RAWSTOR_NOEXCEPT;
 
 #ifdef __cplusplus
