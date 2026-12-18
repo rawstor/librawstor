@@ -160,14 +160,18 @@ static void version_usage(void) {
     );
 }
 
-/* Whether `target` names an object, rather than only a location. */
+/* 1 when `target` names an object, 0 when it is only a location, -errno when
+ * that cannot be told. */
 static int names_object(const char* target) {
     char uuid[64];
     char version_id[64];
-    rawstor_cli_target_ids(
+    int res = rawstor_cli_target_ids(
         target, uuid, sizeof(uuid), version_id, sizeof(version_id)
     );
-    return uuid[0] != '\0';
+    if (res == -EINVAL) {
+        return 0;
+    }
+    return res < 0 ? res : 1;
 }
 
 /* What a command may be given: the address of an object, or of a version of
@@ -181,9 +185,13 @@ enum TargetType {
 static int check_target_type(const char* target, enum TargetType type) {
     char uuid[64];
     char version_id[64];
-    rawstor_cli_target_ids(
+    int res = rawstor_cli_target_ids(
         target, uuid, sizeof(uuid), version_id, sizeof(version_id)
     );
+    if (res < 0) {
+        fprintf(stderr, "Invalid target: %s: %s\n", target, strerror(-res));
+        return res == -EINVAL ? EX_USAGE : EX_OSERR;
+    }
     int is_version = version_id[0] != '\0';
     if (type == TARGET_OBJECT && is_version) {
         fprintf(
@@ -950,12 +958,20 @@ command_image_create(int argc, char** argv, enum ImageSourceType type) {
             fprintf(stderr, "Unexpected argument: uuid\n");
             goto done;
         }
-        if (!names_object(target_arg)) {
-            fprintf(stderr, "target must include the UUID: %s\n", target_arg);
-            goto done;
-        }
         target = (char*)target_arg;
-    } else if (target == NULL || !names_object(target)) {
+    }
+
+    int named = target != NULL ? names_object(target) : 0;
+    if (named < 0) {
+        fprintf(stderr, "%s: %s\n", target, strerror(-named));
+        ret = EX_OSERR;
+        goto done;
+    }
+    if (target_arg != NULL && !named) {
+        fprintf(stderr, "target must include the UUID: %s\n", target_arg);
+        goto done;
+    }
+    if (!named) {
         /* A location -- the one given, or RAWSTOR_LOCATION -- and an id
          * generated unless -u names one. */
         location = target != NULL ? target : getenv("RAWSTOR_LOCATION");

@@ -1,8 +1,8 @@
 #ifndef RAWSTD_LOGGING_H
 #define RAWSTD_LOGGING_H
 
+#include <rawstd/gcc.h>
 #include <rawstd/logging_config.h>
-#include <rawstd/threading.h>
 
 #include <stdio.h>
 #include <unistd.h>
@@ -11,19 +11,18 @@
 extern "C" {
 #endif
 
-extern RawstdMutex* rawstd_logging_mutex;
+/* One line at a time across threads; usable at any moment of the process. */
+void rawstd_logging_lock(void) RAWSTD_NOEXCEPT;
 
-int rawstd_logging_initialize(void);
-
-void rawstd_logging_terminate(void);
+void rawstd_logging_unlock(void) RAWSTD_NOEXCEPT;
 
 #define rawstd_log(level, ...)                                                 \
     do {                                                                       \
-        rawstd_mutex_lock(rawstd_logging_mutex);                               \
+        rawstd_logging_lock();                                                 \
         rawstd_trace_event_dump();                                             \
         dprintf(STDERR_FILENO, "%s %s:%d ", level, __FILE__, __LINE__);        \
         dprintf(STDERR_FILENO, __VA_ARGS__);                                   \
-        rawstd_mutex_unlock(rawstd_logging_mutex);                             \
+        rawstd_logging_unlock();                                               \
     } while (0)
 
 #if RAWSTD_LOGLEVEL >= RAWSTD_LOGLEVEL_TRACE

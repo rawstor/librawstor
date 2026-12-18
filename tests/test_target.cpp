@@ -1,9 +1,12 @@
 #include "target.hpp"
 
+#include <rawstor/target.h>
+
 #include <rawstd/uuid.h>
 
 #include <gtest/gtest.h>
 
+#include <cerrno>
 #include <string>
 #include <system_error>
 
@@ -105,4 +108,19 @@ TEST(TargetParsePathTest, explicit_zero_offset_is_distinct_from_object_uri) {
     EXPECT_FALSE(object.explicit_offset);
     EXPECT_TRUE(chunk.explicit_offset);
     EXPECT_EQ(object.offset, chunk.offset);
+}
+
+// The id of a target is also how a caller asks whether a string names an
+// object at all: a location that does not is an answer, and nothing is logged.
+TEST(TargetIdTest, a_location_is_refused_quietly) {
+    char id[64];
+    for (const char* target : {"file:///tmp/nothing", "garbage"}) {
+        testing::internal::CaptureStderr();
+        const int id_res = rawstor_target_id(target, id, sizeof(id));
+        const int version_res =
+            rawstor_target_version_id(target, id, sizeof(id));
+        EXPECT_EQ(testing::internal::GetCapturedStderr(), "") << target;
+        EXPECT_EQ(id_res, -EINVAL) << target;
+        EXPECT_EQ(version_res, -EINVAL) << target;
+    }
 }

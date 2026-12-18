@@ -94,9 +94,9 @@ static inline RawstorCliCell rawstor_cli_cell_optional(const char* text) {
 }
 
 /* The object UUID and the bound version UUID of `target`, read off its path
- * without contacting a backend. `version` is empty for a live object, and
- * both are empty when `target` cannot be parsed. */
-void rawstor_cli_target_ids(
+ * without contacting a backend. `version` is empty for a live object. Returns
+ * 0, or -errno with both empty: -EINVAL for a target that does not parse. */
+int rawstor_cli_target_ids(
     const char* target, char* uuid, size_t uuid_size, char* version,
     size_t version_size
 );

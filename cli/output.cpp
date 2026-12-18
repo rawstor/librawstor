@@ -414,18 +414,20 @@ void print_values(
 
 extern "C" {
 
-void rawstor_cli_target_ids(
+int rawstor_cli_target_ids(
     const char* target, char* uuid, size_t uuid_size, char* version,
     size_t version_size
 ) {
-    uuid[0] = '\0';
-    version[0] = '\0';
-    if (rawstor_target_id(target, uuid, uuid_size) < 0) {
+    int res = rawstor_target_id(target, uuid, uuid_size);
+    if (res >= 0) {
+        res = rawstor_target_version_id(target, version, version_size);
+    }
+    if (res < 0) {
         uuid[0] = '\0';
-    }
-    if (rawstor_target_version_id(target, version, version_size) < 0) {
         version[0] = '\0';
+        return res;
     }
+    return 0;
 }
 
 void rawstor_cli_target_location(
