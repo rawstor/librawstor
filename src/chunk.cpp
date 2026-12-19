@@ -5172,6 +5172,9 @@ rawstd::DetachedTask Chunk::_recover() {
         co_return;
     }
     _recover_pending = true;
+    // Another open may recover the chunk, and lose its quorum again, while
+    // the answers are gathered: they describe the set only if none did.
+    const uint64_t recoveries = c.recoveries();
 
     std::weak_ptr<void> alive = _alive;
     // Copied out: the Chunk may be gone by the time a connect completes.
@@ -5227,7 +5230,8 @@ rawstd::DetachedTask Chunk::_recover() {
             }
         } locked{*this};
 
-        if (!_closing && c.frozen() && !c.superseded() && !c.resyncing()) {
+        if (!_closing && c.frozen() && !c.superseded() && !c.resyncing() &&
+            c.recoveries() == recoveries) {
             for (size_t i = 0; i < _members.size(); ++i) {
                 Member& m = _members[i];
                 before.emplace_back(m.meta, m.reachable);
