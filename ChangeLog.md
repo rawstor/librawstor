@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `rawstor` no longer crashes on a malformed target or on `object import LOCATION` and `object copy` given a location.
 - Reads now carry the chunk configuration epoch, so a copy with a newer configuration refuses them and the read is retried.
+- An open object recovers once the members return after a lost write quorum: reads no longer fail with `ESTALE`, and writes resume without reopening it.
 
 ## [0.3.8] - 2026-12-14
 

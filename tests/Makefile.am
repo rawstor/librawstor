@@ -73,6 +73,7 @@ test_all_SOURCES += object_env.cpp \
                     test_image.cpp \
                     test_tls_mds.cpp \
                     test_object.cpp \
+                    test_quorum_recovery.cpp \
                     test_resync_stress.cpp \
                     test_registration.cpp \
                     test_witness.cpp
