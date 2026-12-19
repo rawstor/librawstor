@@ -3120,6 +3120,8 @@ rawstd::Task<void> Chunk::_with_dirty() {
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
 
+    co_await _connect_missing();
+
     if (!_control->dirty()) {
         co_await _run_dirty_barrier();
     }
@@ -5146,14 +5148,17 @@ rawstd::DetachedTask Chunk::_probe_tick() {
 
 /*
  * A Chunk opened while a member was away has no Slot for it, and the member
- * may be back in the set by another Chunk's recovery: connected before the
- * write, which would otherwise count it as failed.
+ * may be back in the set by another Chunk's recovery: connected before any
+ * I/O, which would otherwise read without it, or count it as failed.
  */
 rawstd::Task<void> Chunk::_connect_missing() {
+    const uint64_t recoveries = _control->recoveries();
+    if (recoveries == _connected_recoveries || _control->frozen()) {
+        co_return;
+    }
     for (size_t i = 0; i < _members.size(); ++i) {
         Member& member = _members[i];
-        if (member.slot || _state(i) != MemberState::IN_SYNC ||
-            _control->frozen()) {
+        if (member.slot || _state(i) != MemberState::IN_SYNC) {
             continue;
         }
         std::unique_ptr<Slot> slot;
@@ -5180,6 +5185,8 @@ rawstd::Task<void> Chunk::_connect_missing() {
         member.probe_announced = false;
         _refresh_voters();
     }
+    // Only now: I/O arriving meanwhile connects for itself.
+    _connected_recoveries = recoveries;
 }
 
 rawstd::Task<void>
@@ -5419,6 +5426,7 @@ rawstd::Task<size_t> Chunk::_read(
 ) {
     // Keep the epoch captured by issue before replica selection, even if
     // the configuration changes while checking candidates.
+    co_await _connect_missing();
     std::vector<size_t> order;
     order.reserve(_members.size());
     for (size_t i = 0; i < _members.size(); ++i) {

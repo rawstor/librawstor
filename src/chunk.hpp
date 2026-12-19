@@ -456,6 +456,9 @@ private:
     // Called on every probe tick: brings a chunk frozen below its write
     // quorum back once its members answer again.
     rawstd::DetachedTask _recover();
+    // The recovery up to which this Chunk has connected the members counted
+    // in-sync that it had no Slot for.
+    uint64_t _connected_recoveries = 0;
     // Connects the members counted in-sync that this Chunk has no Slot for.
     rawstd::Task<void> _connect_missing();
     // Reads member `idx`'s record through the session it has, if that one
