@@ -540,7 +540,7 @@ protected:
     // The copy the object was created with, and the one it moves to.
     rawstd::URI _old = rawstd::URI("ost://127.0.0.1:8997");
     rawstd::URI _new;
-    RawstorFrameObjPlanPayload _plan{};
+    rawstor::mds::Plan _plan{};
     // The location the object leaves.
     RawstdUUID _from{};
     // The record of the old copy before the change.
@@ -650,28 +650,25 @@ protected:
         ASSERT_GE(layout.data.size(), at + sizeof(slot));
         memcpy(&slot, layout.data.data() + at, sizeof(slot));
 
-        RawstorFrameObjOperationPayload operation{};
-        copy(_id, operation.id);
-        copy(make_id(), operation.idempotency_key);
-        copy(make_id(), operation.operation_id);
-        memcpy(operation.from_ost, slot.ost_id, sizeof(operation.from_ost));
         memcpy(_from.bytes, slot.ost_id, sizeof(_from.bytes));
-        copy(_local.id, operation.to_ost);
-        operation.type = RAWSTOR_OBJ_OPERATION_MIGRATE;
-        ASSERT_GE(
-            mds.request(RAWSTOR_CMD_OBJ_OPERATION_START, operation).res, 0
+        plan(
+            {.id = _id,
+             .operation_id = make_id(),
+             .type = rawstor::mds::OperationType::MIGRATE,
+             .from_ost = _from,
+             .to_ost = _local.id}
         );
-        RawstorFrameObjPlanCreatePayload request{};
-        copy(_id, request.id);
-        copy(make_id(), request.idempotency_key);
-        memcpy(
-            request.operation_id, operation.operation_id,
-            sizeof(request.operation_id)
-        );
-        copy(make_id(), request.owner);
-        const Response plan = mds.request(RAWSTOR_CMD_OBJ_PLAN_CREATE, request);
-        ASSERT_GE(plan.res, 0);
-        _plan = plan.as<RawstorFrameObjPlanPayload>();
+    }
+
+    // The operation `ask` describes, and the plan of the object's chunk.
+    void plan(const rawstor::mds::OperationRequest& ask) {
+        auto mds =
+            run(*_queue,
+                rawstor::Slot::create(*_queue, rawstd::URI(_env.location())));
+        run(*_queue, mds->operation_start(ask));
+        _plan =
+            run(*_queue, mds->plan_create(_id, 0, ask.operation_id, make_id()));
+        run(*_queue, mds->close());
     }
 
     // The new copy made by hand, as an executor would.
@@ -702,17 +699,18 @@ protected:
             config.sync_history[0] = _before.config.sync_history[0] + 1;
         }
         memcpy(
-            config.revision, joint ? _plan.joint_revision : _plan.add_revision,
+            config.revision,
+            joint ? _plan.joint_revision.bytes : _plan.add_revision.bytes,
             sizeof(config.revision)
         );
         config.phase = phase;
-        memcpy(config.plan_id, _plan.plan_id, sizeof(config.plan_id));
+        memcpy(config.plan_id, _plan.plan_id.bytes, sizeof(config.plan_id));
         config.plan_gen = _plan.generation;
         config.source = _before.config.source;
         config.source.member = old;
         config.target = {};
         memcpy(
-            config.target.revision, _plan.joint_revision,
+            config.target.revision, _plan.joint_revision.bytes,
             sizeof(config.target.revision)
         );
         config.target.data = 1;
@@ -740,7 +738,8 @@ protected:
         RawstorObjectConfig config = held.config;
         config.epoch += 1;
         memcpy(
-            config.revision, _plan.settled_revision, sizeof(config.revision)
+            config.revision, _plan.settled_revision.bytes,
+            sizeof(config.revision)
         );
         config.phase = RAWSTOR_OBJECT_PHASE_SETTLED;
         config.source = config.target;
@@ -762,7 +761,9 @@ protected:
         for (RawstorCommandType cmd :
              {RAWSTOR_CMD_OBJ_PLAN_PUBLISH, RAWSTOR_CMD_OBJ_PLAN_CLOSE}) {
             ASSERT_GE(
-                mds.request(cmd, op(_plan.plan_id, {}, _plan.generation)).res, 0
+                mds.request(cmd, op(_plan.plan_id.bytes, {}, _plan.generation))
+                    .res,
+                0
             );
         }
     }
@@ -778,7 +779,7 @@ protected:
             const RawstorObjectMeta m = meta(location);
             EXPECT_EQ(
                 memcmp(
-                    m.config.revision, _plan.joint_revision,
+                    m.config.revision, _plan.joint_revision.bytes,
                     sizeof(m.config.revision)
                 ),
                 0
@@ -818,7 +819,7 @@ TEST_F(ExecutorTest, a_one_copy_chunk_is_moved_to_the_new_location) {
     EXPECT_EQ(held.config.phase, RAWSTOR_OBJECT_PHASE_SETTLED);
     EXPECT_EQ(
         memcmp(
-            held.config.revision, _plan.settled_revision,
+            held.config.revision, _plan.settled_revision.bytes,
             sizeof(held.config.revision)
         ),
         0
@@ -1171,7 +1172,7 @@ TEST_F(AbortTest, a_plan_after_its_add_is_given_up_over_the_old_voters) {
     decide(_old, RAWSTOR_OBJECT_PHASE_ADD, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     decide(_new, RAWSTOR_OBJECT_PHASE_ADD, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
     EXPECT_TRUE(abort_plan());
-    EXPECT_TRUE(revision_is(_old, _plan.abort_revision));
+    EXPECT_TRUE(revision_is(_old, _plan.abort_revision.bytes));
     EXPECT_EQ(meta(_old).config.phase, RAWSTOR_OBJECT_PHASE_SETTLED);
     EXPECT_TRUE(gone(_new));
     EXPECT_EQ(read(*_queue, object()), "before");
@@ -1184,7 +1185,7 @@ TEST_F(AbortTest, a_decided_commit_is_completed_instead) {
     decide(_old, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
     decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     EXPECT_FALSE(abort_plan());
-    EXPECT_TRUE(revision_is(_new, _plan.settled_revision));
+    EXPECT_TRUE(revision_is(_new, _plan.settled_revision.bytes));
     EXPECT_EQ(meta(_new).config.phase, RAWSTOR_OBJECT_PHASE_SETTLED);
     EXPECT_TRUE(gone(_old));
     EXPECT_EQ(read(*_queue, object()), "before");
@@ -1205,7 +1206,10 @@ TEST_F(AbortTest, a_half_decided_commit_waits_for_the_new_voters) {
     const auto layout = run(*_queue, mds->resolve_membership(_id, 0, {}));
     run(*_queue, mds->close());
     EXPECT_EQ(
-        memcmp(layout.membership.revision.bytes, _plan.source_revision, 16), 0
+        memcmp(
+            layout.membership.revision.bytes, _plan.source_revision.bytes, 16
+        ),
+        0
     );
 }
 
@@ -1214,14 +1218,13 @@ TEST_F(AbortTest, an_executor_that_lost_its_plan_does_not_abort_it) {
     auto mds =
         run(*_queue,
             rawstor::Slot::create(*_queue, rawstd::URI(_env.location())));
-    RawstdUUID operation_id;
-    memcpy(operation_id.bytes, _plan.operation_id, sizeof(operation_id.bytes));
     // Another run takes the plan over once its lease has lapsed.
-    RawstorFrameObjPlanPayload taken{};
+    rawstor::mds::Plan taken{};
     for (int tries = 1;; ++tries) {
         try {
             taken =
-                run(*_queue, mds->plan_create(_id, 0, operation_id, make_id()));
+                run(*_queue,
+                    mds->plan_create(_id, 0, _plan.operation_id, make_id()));
             break;
         } catch (const std::system_error& e) {
             ASSERT_EQ(e.code().value(), EBUSY);
@@ -1232,7 +1235,7 @@ TEST_F(AbortTest, an_executor_that_lost_its_plan_does_not_abort_it) {
     ASSERT_GT(taken.generation, _plan.generation);
 
     EXPECT_THROW(abort_plan(), std::system_error);
-    EXPECT_TRUE(revision_is(_old, _plan.source_revision));
+    EXPECT_TRUE(revision_is(_old, _plan.source_revision.bytes));
 }
 
 // A writer that left the added member out between its fill and the commit: the
@@ -1275,7 +1278,7 @@ TEST_F(ExecutorTest, a_member_left_out_after_the_fill_is_not_committed) {
     EXPECT_THROW(run(*_queue, executor.run(account())), std::system_error);
     EXPECT_TRUE(left_out);
     EXPECT_FALSE(
-        memcmp(meta(_new).config.revision, _plan.joint_revision, 16) == 0
+        memcmp(meta(_new).config.revision, _plan.joint_revision.bytes, 16) == 0
     );
 
     // Filled again, it is committed.
@@ -1292,15 +1295,9 @@ TEST_F(ExecutorTest, a_copy_left_behind_is_released_by_the_next_run) {
     auto mds =
         run(*_queue,
             rawstor::Slot::create(*_queue, rawstd::URI(_env.location())));
-    RawstdUUID plan_id;
-    memcpy(plan_id.bytes, _plan.plan_id, sizeof(plan_id.bytes));
-    run(*_queue, mds->plan_step(
-                     RAWSTOR_CMD_OBJ_PLAN_PUBLISH, plan_id, _plan.generation, {}
-                 ));
+    run(*_queue, mds->plan_publish(_plan.plan_id, _plan.generation));
     settle();
-    run(*_queue, mds->plan_step(
-                     RAWSTOR_CMD_OBJ_PLAN_CLOSE, plan_id, _plan.generation, {}
-                 ));
+    run(*_queue, mds->plan_close(_plan.plan_id, _plan.generation));
     ASSERT_EQ(run(*_queue, mds->plan_releases(_id)).size(), 1u);
     ASSERT_FALSE(gone(_old));
 
@@ -1339,21 +1336,14 @@ TEST_F(ExecutorTest, a_change_another_run_gave_up_is_not_reported_as_done) {
         auto mds =
             run(*queue,
                 rawstor::Slot::create(*queue, rawstd::URI(o.env.location())));
-        RawstorFrameObjOperationPayload ask{};
-        memcpy(ask.id, o.id.bytes, sizeof(ask.id));
-        const RawstdUUID key = make_id();
-        memcpy(ask.operation_id, key.bytes, sizeof(ask.operation_id));
-        ask.type = RAWSTOR_OBJ_OPERATION_MIRRORS;
-        ask.width = 2;
+        const rawstor::mds::OperationRequest ask{
+            .id = o.id,
+            .operation_id = make_id(),
+            .type = rawstor::mds::OperationType::MIRRORS,
+            .width = 2
+        };
         const auto operation = run(*queue, mds->operation_start(ask));
-        RawstdUUID operation_id;
-        memcpy(
-            operation_id.bytes, operation.operation_id,
-            sizeof(operation_id.bytes)
-        );
-        run(*queue, mds->operation_step(
-                        RAWSTOR_CMD_OBJ_OPERATION_ABORT, o.id, operation_id
-                    ));
+        run(*queue, mds->operation_abort(o.id, operation.operation_id));
         run(*queue, mds->close());
     };
     EXPECT_THROW(
@@ -1374,7 +1364,9 @@ protected:
 TEST_F(UnreachableTest, a_plan_is_given_up_without_its_added_member) {
     rawstor::ChunkMove executor(*_queue, rawstd::URI(_env.location()), _plan);
     EXPECT_TRUE(run(*_queue, executor.abort()));
-    EXPECT_EQ(memcmp(meta(_old).config.revision, _plan.abort_revision, 16), 0);
+    EXPECT_EQ(
+        memcmp(meta(_old).config.revision, _plan.abort_revision.bytes, 16), 0
+    );
     EXPECT_EQ(read(*_queue, object()), "before");
 }
 
@@ -1403,7 +1395,7 @@ TEST_F(ExecutorTest, a_half_sent_commit_is_completed) {
     decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
     ASSERT_NO_THROW(move());
     EXPECT_EQ(
-        memcmp(meta(_new).config.revision, _plan.settled_revision, 16), 0
+        memcmp(meta(_new).config.revision, _plan.settled_revision.bytes, 16), 0
     );
     EXPECT_EQ(read(*_queue, object()), "before");
     write(*_queue, object(), "after!");
@@ -1417,8 +1409,10 @@ TEST_F(ExecutorTest, a_plan_an_earlier_owner_aborted_is_given_up) {
     const RawstorObjectMeta held = meta(_old);
     RawstorObjectConfig config = held.config;
     config.epoch += 1;
-    memcpy(config.revision, _plan.abort_revision, sizeof(config.revision));
-    memcpy(config.plan_id, _plan.plan_id, sizeof(config.plan_id));
+    memcpy(
+        config.revision, _plan.abort_revision.bytes, sizeof(config.revision)
+    );
+    memcpy(config.plan_id, _plan.plan_id.bytes, sizeof(config.plan_id));
     config.plan_gen = _plan.generation;
     const RawstorObjectBallot ballot{
         std::max(held.promised.counter, held.accepted.counter) + 1, 1
@@ -1482,35 +1476,25 @@ TEST_F(MoveTest, the_slot_drives_a_plan_to_its_end) {
     auto mds =
         run(*_queue,
             rawstor::Slot::create(*_queue, rawstd::URI(_env.location())));
-    RawstdUUID operation_id, plan_id;
-    memcpy(operation_id.bytes, _plan.operation_id, sizeof(operation_id.bytes));
-    memcpy(plan_id.bytes, _plan.plan_id, sizeof(plan_id.bytes));
-    RawstdUUID owner;
-    memcpy(owner.bytes, _plan.owner, sizeof(owner.bytes));
-
     // The chunk has its plan already: the call answers with it.
-    const RawstorFrameObjPlanPayload again =
-        run(*_queue, mds->plan_create(_id, 0, operation_id, owner));
-    EXPECT_EQ(memcmp(again.plan_id, _plan.plan_id, 16), 0);
+    const rawstor::mds::Plan again =
+        run(*_queue, mds->plan_create(_id, 0, _plan.operation_id, _plan.owner));
+    EXPECT_EQ(rawstd_uuid_cmp(&again.plan_id, &_plan.plan_id), 0);
     EXPECT_EQ(again.generation, _plan.generation);
 
     EXPECT_EQ(
-        run(*_queue, mds->plan_renew(plan_id, _plan.generation)),
-        RAWSTOR_OBJ_OPERATION_RUNNING
+        run(*_queue, mds->plan_renew(_plan.plan_id, _plan.generation)),
+        rawstor::mds::OperationState::RUNNING
     );
     EXPECT_TRUE(run(*_queue, mds->plan_releases(_id)).empty());
 
     // An abort before the commit gives the plan up, and the operation ends.
-    const RawstorFrameObjPlanPayload aborted = run(
-        *_queue,
-        mds->plan_step(RAWSTOR_CMD_OBJ_PLAN_ABORT, plan_id, _plan.generation)
-    );
-    EXPECT_EQ(aborted.state, RAWSTOR_OBJ_PLAN_ABORTED);
-    const RawstorFrameObjOperationPayload done = run(
-        *_queue,
-        mds->operation_step(RAWSTOR_CMD_OBJ_OPERATION_FINISH, _id, operation_id)
-    );
-    EXPECT_EQ(done.state, RAWSTOR_OBJ_OPERATION_DONE);
+    const rawstor::mds::Plan aborted =
+        run(*_queue, mds->plan_abort(_plan.plan_id, _plan.generation));
+    EXPECT_EQ(aborted.state, rawstor::mds::PlanState::ABORTED);
+    const rawstor::mds::Operation done =
+        run(*_queue, mds->operation_finish(_id, _plan.operation_id));
+    EXPECT_EQ(done.state, rawstor::mds::OperationState::DONE);
     run(*_queue, mds->close());
 }
 
@@ -1554,8 +1538,8 @@ TEST_F(MoveTest, reconstruct_preserves_a_half_sent_commit_after_database_loss) {
     ASSERT_EQ(layout.chunks.at(0).size(), 2u);
     const auto& m = layout.memberships.at(0);
     EXPECT_EQ(m.phase, RAWSTOR_OBJECT_PHASE_JOINT);
-    EXPECT_EQ(memcmp(m.revision.bytes, _plan.joint_revision, 16), 0);
-    EXPECT_EQ(memcmp(m.plan_id.bytes, _plan.plan_id, 16), 0);
+    EXPECT_EQ(memcmp(m.revision.bytes, _plan.joint_revision.bytes, 16), 0);
+    EXPECT_EQ(memcmp(m.plan_id.bytes, _plan.plan_id.bytes, 16), 0);
     EXPECT_TRUE(m.slots[0].prev_voter);
     EXPECT_FALSE(m.slots[0].voter);
     EXPECT_FALSE(m.slots[1].prev_voter);
@@ -1813,7 +1797,7 @@ protected:
     std::unique_ptr<rawio::Queue> _queue = rawio::Queue::create(16);
     RawstorObjectSpec _spec{};
     RawstdUUID _id = make_id();
-    RawstorFrameObjPlanPayload _plan{};
+    rawstor::mds::Plan _plan{};
     // The members of the add record: the data ones, the witness last.
     rawstor::mds::WireChunkMembership _members;
     size_t _added = 0;
@@ -1887,35 +1871,28 @@ protected:
         run(*_queue, target.create(*_queue, _spec));
         write(*_queue, object(), "before");
 
-        Connection mds(8998);
-        RawstorFrameObjOperationPayload operation{};
-        copy(_id, operation.id);
-        copy(make_id(), operation.idempotency_key);
-        copy(make_id(), operation.operation_id);
-        operation.type = RAWSTOR_OBJ_OPERATION_MIRRORS;
-        operation.width = 3;
-        ASSERT_GE(
-            mds.request(RAWSTOR_CMD_OBJ_OPERATION_START, operation).res, 0
-        );
-        RawstorFrameObjPlanCreatePayload request{};
-        copy(_id, request.id);
-        copy(make_id(), request.idempotency_key);
-        memcpy(
-            request.operation_id, operation.operation_id,
-            sizeof(request.operation_id)
-        );
-        copy(make_id(), request.owner);
-        const Response plan = mds.request(RAWSTOR_CMD_OBJ_PLAN_CREATE, request);
-        ASSERT_GE(plan.res, 0);
-        _plan = plan.as<RawstorFrameObjPlanPayload>();
+        auto mds =
+            run(*_queue,
+                rawstor::Slot::create(*_queue, rawstd::URI(_env.location())));
+        const rawstor::mds::OperationRequest operation{
+            .id = _id,
+            .operation_id = make_id(),
+            .type = rawstor::mds::OperationType::MIRRORS,
+            .width = 3
+        };
+        run(*_queue, mds->operation_start(operation));
+        _plan =
+            run(*_queue,
+                mds->plan_create(_id, 0, operation.operation_id, make_id()));
+        run(*_queue, mds->close());
 
-        _members = members(_plan.add_revision);
+        _members = members(_plan.add_revision.bytes);
         ASSERT_EQ(_members.slots.size(), 4u);
         // Three data members, and the witness last.
         ASSERT_FALSE(witness(2));
         ASSERT_TRUE(witness(3));
         const rawstor::mds::WireChunkMembership before =
-            members(_plan.source_revision);
+            members(_plan.source_revision.bytes);
         ASSERT_EQ(before.slots.size(), 3u);
         for (size_t i = 0; i < _members.slots.size(); ++i) {
             bool stays = false;
@@ -1968,15 +1945,17 @@ protected:
             config.epoch += 1;
             memcpy(
                 config.revision,
-                joint ? _plan.joint_revision : _plan.settled_revision,
+                joint ? _plan.joint_revision.bytes
+                      : _plan.settled_revision.bytes,
                 sizeof(config.revision)
             );
             config.phase = phase;
-            memcpy(config.plan_id, _plan.plan_id, sizeof(config.plan_id));
+            memcpy(config.plan_id, _plan.plan_id.bytes, sizeof(config.plan_id));
             config.plan_gen = _plan.generation;
             RawstorObjectVoterSet target{};
             memcpy(
-                target.revision, _plan.joint_revision, sizeof(target.revision)
+                target.revision, _plan.joint_revision.bytes,
+                sizeof(target.revision)
             );
             target.data = 3;
             target.member = !gone;
@@ -2004,7 +1983,7 @@ protected:
         ASSERT_GE(
             mds.request(
                    RAWSTOR_CMD_OBJ_PLAN_PUBLISH,
-                   op(_plan.plan_id, {}, _plan.generation)
+                   op(_plan.plan_id.bytes, {}, _plan.generation)
             )
                 .res,
             0
@@ -2024,7 +2003,7 @@ protected:
 };
 
 TEST_F(MirrorsTest, an_unresolved_recovery_voter_preserves_the_quorum) {
-    auto record = members(_plan.source_revision);
+    auto record = members(_plan.source_revision.bytes);
     auto& witness = record.slots.back();
     witness.location.clear();
     witness.ost_id = {};
@@ -2059,8 +2038,8 @@ TEST_F(MirrorsTest, a_commit_and_its_publication_are_followed) {
     for (size_t i = 0; i < _members.slots.size(); ++i) {
         EXPECT_EQ(
             memcmp(
-                meta(i).config.revision, _plan.joint_revision,
-                sizeof(_plan.joint_revision)
+                meta(i).config.revision, _plan.joint_revision.bytes,
+                sizeof(_plan.joint_revision.bytes)
             ),
             0
         ) << _members.slots[i].location;

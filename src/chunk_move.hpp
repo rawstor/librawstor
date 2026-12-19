@@ -1,6 +1,7 @@
 #ifndef RAWSTOR_CHUNK_MOVE_HPP
 #define RAWSTOR_CHUNK_MOVE_HPP
 
+#include "mds_plan.hpp"
 #include "slot.hpp"
 
 #include <rawio/queue.hpp>
@@ -75,11 +76,7 @@ private:
 
     rawio::Queue& _queue;
     rawstd::URI _mds_uri;
-    RawstorFrameObjPlanPayload _plan;
-    RawstdUUID _object;
-    RawstdUUID _plan_id;
-    RawstdUUID _owner;
-    uint64_t _offset;
+    mds::Plan _plan;
     uint64_t _proposer_id;
     std::unique_ptr<Slot> _mds;
     // The records of the plan are retired: it is over.
@@ -110,9 +107,6 @@ private:
     rawstd::Task<void> _settle();
     rawstd::Task<void> _release();
 
-    // The state of the plan in the MDS.
-    rawstd::Task<RawstorFrameObjPlanPayload> _step(RawstorCommandType cmd);
-
     // Extends the lease; ECANCELED if the operation is no longer running.
     rawstd::Task<void> _renew();
 
@@ -122,8 +116,7 @@ public:
     // commit and while the fill waits: once it says yes, run() stops with
     // ECANCELED and nothing is left to undo but what abort() undoes.
     ChunkMove(
-        rawio::Queue& queue, const rawstd::URI& mds,
-        const RawstorFrameObjPlanPayload& plan,
+        rawio::Queue& queue, const rawstd::URI& mds, const mds::Plan& plan,
         std::function<bool()> cancelled = nullptr
     );
     ChunkMove(const ChunkMove&) = delete;

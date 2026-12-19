@@ -9,6 +9,7 @@
 #include <rawstd/uri.hpp>
 #include <rawstd/uuid.h>
 
+#include "mds_plan.hpp"
 #include "ost_registration.hpp"
 
 #include <rawstor/location.h>
@@ -270,35 +271,34 @@ public:
     );
 
     // The change of an object's members (docs/migration.md, "MDS side"):
-    // the operation of the object `ask` names (its id, the operation id, the
-    // type and what the type takes), the one the object has when that asks
+    // the operation `ask` describes, or the one the object has when that asks
     // for the same. A placement authority only; default: ENOTSUP.
-    virtual rawstd::Task<RawstorFrameObjOperationPayload>
-    operation_start(const RawstorFrameObjOperationPayload& ask);
+    virtual rawstd::Task<mds::Operation>
+    operation_start(const mds::OperationRequest& ask);
 
-    // OBJ_OPERATION_ABORT or OBJ_OPERATION_FINISH of `operation_id`.
-    virtual rawstd::Task<RawstorFrameObjOperationPayload> operation_step(
-        RawstorCommandType cmd, const RawstdUUID& id,
-        const RawstdUUID& operation_id
-    );
+    virtual rawstd::Task<mds::Operation>
+    operation_abort(const RawstdUUID& id, const RawstdUUID& operation_id);
+    virtual rawstd::Task<mds::Operation>
+    operation_finish(const RawstdUUID& id, const RawstdUUID& operation_id);
 
     // The plan of the chunk at `offset` of `id` under `operation_id`, owned by
     // `owner`: the one the chunk has, if it has one.
-    virtual rawstd::Task<RawstorFrameObjPlanPayload> plan_create(
+    virtual rawstd::Task<mds::Plan> plan_create(
         const RawstdUUID& id, uint64_t offset, const RawstdUUID& operation_id,
         const RawstdUUID& owner
     );
 
-    // OBJ_PLAN_CLAIM (`owner` the new one), OBJ_PLAN_PUBLISH, OBJ_PLAN_CLOSE
-    // or OBJ_PLAN_ABORT of `plan_id` under `generation`.
-    virtual rawstd::Task<RawstorFrameObjPlanPayload> plan_step(
-        RawstorCommandType cmd, const RawstdUUID& plan_id, uint64_t generation,
-        const RawstdUUID& owner
-    );
+    // The steps of the plan `plan_id` under `generation`.
+    virtual rawstd::Task<mds::Plan>
+    plan_publish(const RawstdUUID& plan_id, uint64_t generation);
+    virtual rawstd::Task<mds::Plan>
+    plan_close(const RawstdUUID& plan_id, uint64_t generation);
+    virtual rawstd::Task<mds::Plan>
+    plan_abort(const RawstdUUID& plan_id, uint64_t generation);
 
     // Extends the lease of `plan_id` held under `generation`; the state of
-    // the plan's operation (RAWSTOR_OBJ_OPERATION_RUNNING and others).
-    virtual rawstd::Task<uint8_t>
+    // the plan's operation.
+    virtual rawstd::Task<mds::OperationState>
     plan_renew(const RawstdUUID& plan_id, uint64_t generation);
 
     // The copies the ended plans of the object `id` leave to be released, and

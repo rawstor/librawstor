@@ -89,30 +89,41 @@ Backend::resolve_membership(const RawstdUUID&, uint64_t, const RawstdUUID&) {
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
 }
 
-rawstd::Task<RawstorFrameObjOperationPayload>
-Backend::operation_start(const RawstorFrameObjOperationPayload&) {
+rawstd::Task<mds::Operation>
+Backend::operation_start(const mds::OperationRequest&) {
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
 }
 
-rawstd::Task<RawstorFrameObjOperationPayload> Backend::operation_step(
-    RawstorCommandType, const RawstdUUID&, const RawstdUUID&
-) {
+rawstd::Task<mds::Operation>
+Backend::operation_abort(const RawstdUUID&, const RawstdUUID&) {
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
 }
 
-rawstd::Task<RawstorFrameObjPlanPayload> Backend::plan_create(
+rawstd::Task<mds::Operation>
+Backend::operation_finish(const RawstdUUID&, const RawstdUUID&) {
+    RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
+}
+
+rawstd::Task<mds::Plan> Backend::plan_create(
     const RawstdUUID&, uint64_t, const RawstdUUID&, const RawstdUUID&
 ) {
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
 }
 
-rawstd::Task<RawstorFrameObjPlanPayload> Backend::plan_step(
-    RawstorCommandType, const RawstdUUID&, uint64_t, const RawstdUUID&
-) {
+rawstd::Task<mds::Plan> Backend::plan_publish(const RawstdUUID&, uint64_t) {
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
 }
 
-rawstd::Task<uint8_t> Backend::plan_renew(const RawstdUUID&, uint64_t) {
+rawstd::Task<mds::Plan> Backend::plan_close(const RawstdUUID&, uint64_t) {
+    RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
+}
+
+rawstd::Task<mds::Plan> Backend::plan_abort(const RawstdUUID&, uint64_t) {
+    RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
+}
+
+rawstd::Task<mds::OperationState>
+Backend::plan_renew(const RawstdUUID&, uint64_t) {
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
 }
 

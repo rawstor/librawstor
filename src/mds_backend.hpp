@@ -114,16 +114,15 @@ private:
         bool resizing = false
     );
 
-    // OBJ_OPERATION_START of a RESIZE to `new_size`: the operation it
-    // started, or the one of that size the object has.
-    rawstd::Task<RawstorFrameObjOperationPayload> _obj_resize_start(
-        const RawstdUUID& id, const RawstdUUID& operation_id, uint64_t new_size
-    );
-
     // OBJ_OPERATION_ABORT or OBJ_OPERATION_FINISH.
-    rawstd::Task<RawstorFrameObjOperationPayload> _obj_operation_step(
+    rawstd::Task<Operation> _obj_operation_step(
         RawstorCommandType cmd, const RawstdUUID& id,
         const RawstdUUID& operation_id
+    );
+
+    // OBJ_PLAN_PUBLISH, OBJ_PLAN_CLOSE or OBJ_PLAN_ABORT.
+    rawstd::Task<Plan> _obj_plan_step(
+        RawstorCommandType cmd, const RawstdUUID& plan_id, uint64_t generation
     );
 
     // The volumes and registers of the chunks of `reserved` from `first` on,
@@ -212,25 +211,32 @@ public:
         const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision
     ) override;
 
-    rawstd::Task<RawstorFrameObjOperationPayload>
-    operation_start(const RawstorFrameObjOperationPayload& ask) override;
+    rawstd::Task<Operation>
+    operation_start(const OperationRequest& ask) override;
 
-    rawstd::Task<RawstorFrameObjOperationPayload> operation_step(
-        RawstorCommandType cmd, const RawstdUUID& id,
-        const RawstdUUID& operation_id
+    rawstd::Task<Operation> operation_abort(
+        const RawstdUUID& id, const RawstdUUID& operation_id
     ) override;
 
-    rawstd::Task<RawstorFrameObjPlanPayload> plan_create(
+    rawstd::Task<Operation> operation_finish(
+        const RawstdUUID& id, const RawstdUUID& operation_id
+    ) override;
+
+    rawstd::Task<Plan> plan_create(
         const RawstdUUID& id, uint64_t offset, const RawstdUUID& operation_id,
         const RawstdUUID& owner
     ) override;
 
-    rawstd::Task<RawstorFrameObjPlanPayload> plan_step(
-        RawstorCommandType cmd, const RawstdUUID& plan_id, uint64_t generation,
-        const RawstdUUID& owner
-    ) override;
+    rawstd::Task<Plan>
+    plan_publish(const RawstdUUID& plan_id, uint64_t generation) override;
 
-    rawstd::Task<uint8_t>
+    rawstd::Task<Plan>
+    plan_close(const RawstdUUID& plan_id, uint64_t generation) override;
+
+    rawstd::Task<Plan>
+    plan_abort(const RawstdUUID& plan_id, uint64_t generation) override;
+
+    rawstd::Task<OperationState>
     plan_renew(const RawstdUUID& plan_id, uint64_t generation) override;
 
     rawstd::Task<std::vector<mds::WireRelease>>

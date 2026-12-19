@@ -34,12 +34,6 @@ bool same(const uint8_t (&a)[16], const uint8_t (&b)[16]) {
     return memcmp(a, b, 16) == 0;
 }
 
-RawstdUUID uuid_of(const uint8_t (&bytes)[16]) {
-    RawstdUUID id;
-    memcpy(id.bytes, bytes, sizeof(id.bytes));
-    return id;
-}
-
 uint64_t random_id() {
     static thread_local std::mt19937_64 rng{std::random_device{}()};
     std::uniform_int_distribution<uint64_t> dist(
@@ -112,7 +106,7 @@ struct ChunkMove::Transport {
         }
         RawstorObjectMeta meta{};
         const bool ok = co_await member.slot->sync_prepare(
-            move._object, move._offset,
+            move._plan.object_id, move._plan.offset,
             RawstorObjectBallot{ballot.counter, ballot.proposer}, meta
         );
         member.meta = meta;
@@ -129,7 +123,7 @@ struct ChunkMove::Transport {
         }
         if (fenced) {
             co_await move._mds->plan_renew(
-                move._plan_id, move._plan.generation
+                move._plan.plan_id, move._plan.generation
             );
         }
         Value request = value;
@@ -152,7 +146,8 @@ struct ChunkMove::Transport {
         }
         RawstorObjectMeta meta{};
         const bool ok = co_await member.slot->sync_accept(
-            move._object, move._offset, static_cast<uint8_t>(index),
+            move._plan.object_id, move._plan.offset,
+            static_cast<uint8_t>(index),
             RawstorObjectBallot{ballot.counter, ballot.proposer},
             RawstorObjectBallot{next.counter, next.proposer}, request, meta
         );
@@ -197,16 +192,12 @@ struct ChunkMove::Transport {
 };
 
 ChunkMove::ChunkMove(
-    rawio::Queue& queue, const rawstd::URI& mds,
-    const RawstorFrameObjPlanPayload& plan, std::function<bool()> cancelled
+    rawio::Queue& queue, const rawstd::URI& mds, const mds::Plan& plan,
+    std::function<bool()> cancelled
 ) :
     _queue(queue),
     _mds_uri(mds),
     _plan(plan),
-    _object(uuid_of(plan.id)),
-    _plan_id(uuid_of(plan.plan_id)),
-    _owner(uuid_of(plan.owner)),
-    _offset(plan.offset),
     _proposer_id(random_id()),
     _cancelled(std::move(cancelled)) {
 }
@@ -219,15 +210,18 @@ void ChunkMove::_check_cancelled() const {
 
 rawstd::Task<void> ChunkMove::_open(bool giving_up) {
     _mds = co_await Slot::create(_queue, _mds_uri);
-    const RawstdUUID add_revision = uuid_of(_plan.add_revision);
-    const RawstdUUID joint_revision = uuid_of(_plan.joint_revision);
+    const RawstdUUID add_revision = _plan.add_revision;
+    const RawstdUUID joint_revision = _plan.joint_revision;
     mds::WireChunkMembership add;
     mds::WireChunkMembership joint;
     bool retired = false;
     try {
-        add = co_await _mds->resolve_membership(_object, _offset, add_revision);
-        joint =
-            co_await _mds->resolve_membership(_object, _offset, joint_revision);
+        add = co_await _mds->resolve_membership(
+            _plan.object_id, _plan.offset, add_revision
+        );
+        joint = co_await _mds->resolve_membership(
+            _plan.object_id, _plan.offset, joint_revision
+        );
     } catch (const std::system_error& e) {
         if (e.code().value() != ESTALE) {
             throw;
@@ -297,7 +291,8 @@ rawstd::Task<void> ChunkMove::_allocate(const RawstdUUID& account) {
     for (Member& member : _members) {
         if (member.source && member.slot) {
             try {
-                auto metas = co_await member.slot->meta(_object, _offset);
+                auto metas =
+                    co_await member.slot->meta(_plan.object_id, _plan.offset);
                 meta = metas.at(0);
                 known = &meta;
                 break;
@@ -327,7 +322,7 @@ rawstd::Task<void> ChunkMove::_allocate(const RawstdUUID& account) {
         bool exists = false;
         try {
             co_await member.slot->create(
-                _object, _offset, spec, member.role, account
+                _plan.object_id, _plan.offset, spec, member.role, account
             );
         } catch (const std::system_error& e) {
             if (e.code().value() != EEXIST) {
@@ -338,9 +333,10 @@ rawstd::Task<void> ChunkMove::_allocate(const RawstdUUID& account) {
         if (exists) {
             // The copy of an earlier run of this plan is the one to go on
             // with; one that belongs to anything else is not ours to take.
-            auto metas = co_await member.slot->meta(_object, _offset);
+            auto metas =
+                co_await member.slot->meta(_plan.object_id, _plan.offset);
             const RawstorObjectConfig& held = metas.at(0).config;
-            if (!same(held.plan_id, _plan.plan_id) &&
+            if (!same(held.plan_id, _plan.plan_id.bytes) &&
                 (!rawstor_object_uuid_nil(held.revision) || held.epoch != 0)) {
                 RAWSTD_THROW_SYSTEM_ERROR(EEXIST);
             }
@@ -382,7 +378,7 @@ ChunkMove::Decision ChunkMove::_decision_settle() const {
 }
 
 rawstd::Task<bool> ChunkMove::_add() {
-    const uint8_t (&add)[16] = _plan.add_revision;
+    const uint8_t (&add)[16] = _plan.add_revision.bytes;
     unsigned data = 0, witnesses = 0;
     for (const Member& m : _members) {
         if (m.target) {
@@ -402,23 +398,24 @@ rawstd::Task<bool> ChunkMove::_add() {
                         }};
     // Only the plan's owner writes its first value.
     transport.fenced = true;
-    const uint8_t (&source)[16] = _plan.source_revision;
+    const uint8_t (&source)[16] = _plan.source_revision.bytes;
     bool committed = false;
     try {
         co_await proposer.change(
             transport, [&](const Value& cur) -> std::optional<Value> {
-                const bool mine = same(cur.plan_id, _plan.plan_id);
+                const bool mine = same(cur.plan_id, _plan.plan_id.bytes);
                 if (mine && cur.plan_gen > _plan.generation) {
                     RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
                 }
-                if (mine && (same(cur.revision, _plan.joint_revision) ||
-                             same(cur.revision, _plan.settled_revision))) {
+                if (mine &&
+                    (same(cur.revision, _plan.joint_revision.bytes) ||
+                     same(cur.revision, _plan.settled_revision.bytes))) {
                     // The commit is under way: deciding it takes both voter
                     // sets, which this decision, of the old voters, must not
                     // stand in for.
                     throw Committed{};
                 }
-                if (mine && same(cur.revision, _plan.add_revision)) {
+                if (mine && same(cur.revision, _plan.add_revision.bytes)) {
                     return std::nullopt;
                 }
                 if (!(cur.phase == RAWSTOR_OBJECT_PHASE_SETTLED &&
@@ -429,14 +426,16 @@ rawstd::Task<bool> ChunkMove::_add() {
                 }
                 Value v = cur;
                 ++v.epoch;
-                memcpy(v.revision, _plan.add_revision, sizeof(v.revision));
+                memcpy(
+                    v.revision, _plan.add_revision.bytes, sizeof(v.revision)
+                );
                 v.phase = RAWSTOR_OBJECT_PHASE_ADD;
-                memcpy(v.plan_id, _plan.plan_id, sizeof(v.plan_id));
+                memcpy(v.plan_id, _plan.plan_id.bytes, sizeof(v.plan_id));
                 v.plan_gen = _plan.generation;
                 v.resync_owner = 0;
                 v.target = RawstorObjectVoterSet{};
                 memcpy(
-                    v.target.revision, _plan.joint_revision,
+                    v.target.revision, _plan.joint_revision.bytes,
                     sizeof(v.target.revision)
                 );
                 v.target.data = static_cast<uint8_t>(data);
@@ -464,7 +463,7 @@ rawstd::Task<void> ChunkMove::_commit() {
                majority(decision.target, acked);
     });
     Transport transport{
-        *this, decision, _plan.joint_revision, [](const Member& m) {
+        *this, decision, _plan.joint_revision.bytes, [](const Member& m) {
             // A leaving member takes no data and is fenced by the epoch; one
             // that was added is filled by now.
             if (m.leaving()) {
@@ -476,15 +475,15 @@ rawstd::Task<void> ChunkMove::_commit() {
     };
     co_await proposer.change(
         transport, [&](const Value& cur) -> std::optional<Value> {
-            const bool mine = same(cur.plan_id, _plan.plan_id);
+            const bool mine = same(cur.plan_id, _plan.plan_id.bytes);
             if (!mine || cur.plan_gen > _plan.generation) {
                 RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
             }
-            if (same(cur.revision, _plan.joint_revision) ||
-                same(cur.revision, _plan.settled_revision)) {
+            if (same(cur.revision, _plan.joint_revision.bytes) ||
+                same(cur.revision, _plan.settled_revision.bytes)) {
                 return std::nullopt;
             }
-            if (!same(cur.revision, _plan.add_revision)) {
+            if (!same(cur.revision, _plan.add_revision.bytes)) {
                 RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
             }
             // A writer that missed a write on an added member since its
@@ -500,7 +499,7 @@ rawstd::Task<void> ChunkMove::_commit() {
             }
             Value v = cur;
             ++v.epoch;
-            memcpy(v.revision, _plan.joint_revision, sizeof(v.revision));
+            memcpy(v.revision, _plan.joint_revision.bytes, sizeof(v.revision));
             v.phase = RAWSTOR_OBJECT_PHASE_JOINT;
             v.plan_gen = _plan.generation;
             v.resync_owner = 0;
@@ -517,24 +516,26 @@ rawstd::Task<void> ChunkMove::_settle() {
         return majority(decision.source, acked);
     });
     Transport transport{
-        *this, decision, _plan.settled_revision,
+        *this, decision, _plan.settled_revision.bytes,
         [](const Member& m) { return kept_role(m.meta); }
     };
     co_await proposer.change(
         transport, [&](const Value& cur) -> std::optional<Value> {
-            const bool mine = same(cur.plan_id, _plan.plan_id);
+            const bool mine = same(cur.plan_id, _plan.plan_id.bytes);
             if (!mine || cur.plan_gen > _plan.generation) {
                 RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
             }
-            if (same(cur.revision, _plan.settled_revision)) {
+            if (same(cur.revision, _plan.settled_revision.bytes)) {
                 return std::nullopt;
             }
-            if (!same(cur.revision, _plan.joint_revision)) {
+            if (!same(cur.revision, _plan.joint_revision.bytes)) {
                 RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
             }
             Value v = cur;
             ++v.epoch;
-            memcpy(v.revision, _plan.settled_revision, sizeof(v.revision));
+            memcpy(
+                v.revision, _plan.settled_revision.bytes, sizeof(v.revision)
+            );
             v.phase = RAWSTOR_OBJECT_PHASE_SETTLED;
             v.source = cur.target;
             v.target = RawstorObjectVoterSet{};
@@ -558,8 +559,8 @@ rawstd::Task<void> ChunkMove::_fill() {
     // member the add left out, as it does any other, and the other writers
     // of the object duplicate their writes onto it.
     std::unique_ptr<Chunk> chunk = co_await Chunk::create(
-        _queue, locations, _object, _offset, 0, RawstdUUID{}, _mds_uri,
-        uuid_of(_plan.source_revision), 0
+        _queue, locations, _plan.object_id, _plan.offset, 0, RawstdUUID{},
+        _mds_uri, _plan.source_revision, 0
     );
     std::exception_ptr error;
     try {
@@ -606,16 +607,10 @@ rawstd::Task<void> ChunkMove::_fill() {
     }
 }
 
-rawstd::Task<RawstorFrameObjPlanPayload>
-ChunkMove::_step(RawstorCommandType cmd) {
-    co_return co_await _mds->plan_step(
-        cmd, _plan_id, _plan.generation, RawstdUUID{}
-    );
-}
-
 rawstd::Task<void> ChunkMove::_renew() {
-    const uint8_t state = co_await _mds->plan_renew(_plan_id, _plan.generation);
-    if (state != RAWSTOR_OBJ_OPERATION_RUNNING) {
+    const mds::OperationState state =
+        co_await _mds->plan_renew(_plan.plan_id, _plan.generation);
+    if (state != mds::OperationState::RUNNING) {
         RAWSTD_THROW_SYSTEM_ERROR(ECANCELED);
     }
 }
@@ -627,7 +622,9 @@ rawstd::Task<void> ChunkMove::_release() {
         }
         bool done = false;
         try {
-            co_await member.slot->release(_object, _offset, _plan_id);
+            co_await member.slot->release(
+                _plan.object_id, _plan.offset, _plan.plan_id
+            );
             done = true;
         } catch (const std::system_error& e) {
             if (e.code().value() == ENOENT) {
@@ -643,7 +640,7 @@ rawstd::Task<void> ChunkMove::_release() {
             // The move is complete by now: a report that fails leaves the
             // release listed, for a later run to repeat.
             try {
-                co_await _mds->plan_released(_plan_id, member.ost);
+                co_await _mds->plan_released(_plan.plan_id, member.ost);
             } catch (const std::system_error& e) {
                 rawstd_warning(
                     "Release of %s not reported: %s\n",
@@ -655,14 +652,15 @@ rawstd::Task<void> ChunkMove::_release() {
 }
 
 rawstd::Task<bool> ChunkMove::_committed() {
-    const mds::WireChunkMembership now =
-        co_await _mds->resolve_membership(_object, _offset, RawstdUUID{});
-    co_return same(now.membership.revision.bytes, _plan.settled_revision);
+    const mds::WireChunkMembership now = co_await _mds->resolve_membership(
+        _plan.object_id, _plan.offset, RawstdUUID{}
+    );
+    co_return same(now.membership.revision.bytes, _plan.settled_revision.bytes);
 }
 
 rawstd::Task<void> ChunkMove::run(const RawstdUUID& account) {
-    if (_plan.state == RAWSTOR_OBJ_PLAN_CLOSED ||
-        _plan.state == RAWSTOR_OBJ_PLAN_ABORTED) {
+    if (_plan.state == mds::PlanState::CLOSED ||
+        _plan.state == mds::PlanState::ABORTED) {
         co_return;
     }
     std::exception_ptr error;
@@ -676,7 +674,7 @@ rawstd::Task<void> ChunkMove::run(const RawstdUUID& account) {
             co_await _close();
             co_return;
         }
-        if (_plan.state == RAWSTOR_OBJ_PLAN_CREATED) {
+        if (_plan.state == mds::PlanState::CREATED) {
             _check_cancelled();
             co_await _allocate(account);
             _check_cancelled();
@@ -690,10 +688,11 @@ rawstd::Task<void> ChunkMove::run(const RawstdUUID& account) {
             co_await _renew();
             _check_cancelled();
             co_await _commit();
-            _plan = co_await _step(RAWSTOR_CMD_OBJ_PLAN_PUBLISH);
+            _plan =
+                co_await _mds->plan_publish(_plan.plan_id, _plan.generation);
         }
         co_await _settle();
-        _plan = co_await _step(RAWSTOR_CMD_OBJ_PLAN_CLOSE);
+        _plan = co_await _mds->plan_close(_plan.plan_id, _plan.generation);
         co_await _release();
     } catch (...) {
         error = std::current_exception();
@@ -705,7 +704,7 @@ rawstd::Task<void> ChunkMove::run(const RawstdUUID& account) {
 }
 
 rawstd::Task<bool> ChunkMove::abort() {
-    if (_plan.state != RAWSTOR_OBJ_PLAN_CREATED) {
+    if (_plan.state != mds::PlanState::CREATED) {
         co_return false;
     }
     bool given_up = false;
@@ -729,7 +728,7 @@ rawstd::Task<bool> ChunkMove::abort() {
         proposer.set_quorum([&decision](const std::vector<bool>& acked) {
             return majority(decision.source, acked);
         });
-        const uint8_t (&abort_revision)[16] = _plan.abort_revision;
+        const uint8_t (&abort_revision)[16] = _plan.abort_revision.bytes;
         Transport transport{
             *this, decision, abort_revision,
             [](const Member& m) { return kept_role(m.meta); }
@@ -739,18 +738,20 @@ rawstd::Task<bool> ChunkMove::abort() {
         try {
             co_await proposer.change(
                 transport, [&](const Value& cur) -> std::optional<Value> {
-                    const bool mine = same(cur.plan_id, _plan.plan_id);
+                    const bool mine = same(cur.plan_id, _plan.plan_id.bytes);
                     if (mine && cur.plan_gen > _plan.generation) {
                         RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
                     }
-                    if (mine && (same(cur.revision, _plan.joint_revision) ||
-                                 same(cur.revision, _plan.settled_revision))) {
+                    if (mine &&
+                        (same(cur.revision, _plan.joint_revision.bytes) ||
+                         same(cur.revision, _plan.settled_revision.bytes))) {
                         // The commit is under way: it is completed, not undone.
                         // That takes a decision of both voter sets, which this
                         // one, of the old voters, must not stand in for.
                         throw Committed{};
                     }
-                    if (mine && same(cur.revision, _plan.abort_revision)) {
+                    if (mine &&
+                        same(cur.revision, _plan.abort_revision.bytes)) {
                         return std::nullopt;
                     }
                     // The members as they were are given the abort revision
@@ -758,17 +759,19 @@ rawstd::Task<bool> ChunkMove::abort() {
                     // it, and the register has to agree with what it publishes.
                     const bool untouched =
                         cur.phase == RAWSTOR_OBJECT_PHASE_SETTLED &&
-                        same(cur.revision, _plan.source_revision);
+                        same(cur.revision, _plan.source_revision.bytes);
                     if (!untouched &&
-                        (!mine || !same(cur.revision, _plan.add_revision))) {
+                        (!mine ||
+                         !same(cur.revision, _plan.add_revision.bytes))) {
                         RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
                     }
                     Value v = cur;
                     ++v.epoch;
-                    memcpy(v.plan_id, _plan.plan_id, sizeof(v.plan_id));
+                    memcpy(v.plan_id, _plan.plan_id.bytes, sizeof(v.plan_id));
                     v.plan_gen = _plan.generation;
                     memcpy(
-                        v.revision, _plan.abort_revision, sizeof(v.revision)
+                        v.revision, _plan.abort_revision.bytes,
+                        sizeof(v.revision)
                     );
                     v.phase = RAWSTOR_OBJECT_PHASE_SETTLED;
                     v.target = RawstorObjectVoterSet{};
@@ -781,25 +784,28 @@ rawstd::Task<bool> ChunkMove::abort() {
         }
         if (committed) {
             co_await _commit();
-            _plan = co_await _step(RAWSTOR_CMD_OBJ_PLAN_PUBLISH);
+            _plan =
+                co_await _mds->plan_publish(_plan.plan_id, _plan.generation);
             co_await _settle();
-            _plan = co_await _step(RAWSTOR_CMD_OBJ_PLAN_CLOSE);
+            _plan = co_await _mds->plan_close(_plan.plan_id, _plan.generation);
             co_await _release();
         } else {
-            _plan = co_await _step(RAWSTOR_CMD_OBJ_PLAN_ABORT);
+            _plan = co_await _mds->plan_abort(_plan.plan_id, _plan.generation);
             for (Member& member : _members) {
                 if (!member.added() || !member.slot) {
                     continue;
                 }
                 bool done = false;
                 try {
-                    co_await member.slot->release(_object, _offset, _plan_id);
+                    co_await member.slot->release(
+                        _plan.object_id, _plan.offset, _plan.plan_id
+                    );
                     done = true;
                 } catch (const std::system_error& e) {
                     done = e.code().value() == ENOENT;
                 }
                 if (done) {
-                    co_await _mds->plan_released(_plan_id, member.ost);
+                    co_await _mds->plan_released(_plan.plan_id, member.ost);
                 }
             }
             given_up = true;

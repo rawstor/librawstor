@@ -31,6 +31,10 @@ std::chrono::milliseconds version_freeze_lease(size_t chunks) {
     return std::chrono::milliseconds(std::min<uint64_t>(ms, 600000));
 }
 
+using rawstor::mds::Operation;
+using rawstor::mds::OperationState;
+using rawstor::mds::Plan;
+using rawstor::mds::PlanState;
 using rawstor::mds::WireLayout;
 using rawstor::mds::WireMembership;
 using rawstor::mds::WireSlot;
@@ -44,6 +48,41 @@ RawstdUUID uuid_from_bytes(const uint8_t bytes[16]) {
     RawstdUUID id;
     memcpy(id.bytes, bytes, 16);
     return id;
+}
+
+Operation decode_operation(const std::vector<unsigned char>& data) {
+    RawstorFrameObjOperationPayload payload;
+    if (data.size() != sizeof(payload)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+    }
+    memcpy(&payload, data.data(), sizeof(payload));
+    return {
+        .operation_id = uuid_from_bytes(payload.operation_id),
+        .account_id = uuid_from_bytes(payload.account_id),
+        .state = static_cast<OperationState>(payload.state),
+    };
+}
+
+Plan decode_plan(const std::vector<unsigned char>& data) {
+    RawstorFrameObjPlanPayload payload;
+    if (data.size() != sizeof(payload)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+    }
+    memcpy(&payload, data.data(), sizeof(payload));
+    return {
+        .plan_id = uuid_from_bytes(payload.plan_id),
+        .object_id = uuid_from_bytes(payload.id),
+        .operation_id = uuid_from_bytes(payload.operation_id),
+        .owner = uuid_from_bytes(payload.owner),
+        .offset = payload.offset,
+        .generation = payload.generation,
+        .source_revision = uuid_from_bytes(payload.source_revision),
+        .add_revision = uuid_from_bytes(payload.add_revision),
+        .joint_revision = uuid_from_bytes(payload.joint_revision),
+        .settled_revision = uuid_from_bytes(payload.settled_revision),
+        .abort_revision = uuid_from_bytes(payload.abort_revision),
+        .state = static_cast<PlanState>(payload.state),
+    };
 }
 
 // Reads `size` bytes of `data` at `off`: a truncated or malformed response
@@ -527,8 +566,7 @@ rawstd::Task<WireChunkMembership> Backend::resolve_membership(
     co_return ret;
 }
 
-rawstd::Task<RawstorFrameObjOperationPayload>
-Backend::operation_start(const RawstorFrameObjOperationPayload& ask) {
+rawstd::Task<Operation> Backend::operation_start(const OperationRequest& ask) {
     RawstorFrameObjOperation request{
         .head =
             {
@@ -536,35 +574,40 @@ Backend::operation_start(const RawstorFrameObjOperationPayload& ask) {
                 .cmd = RAWSTOR_CMD_OBJ_OPERATION_START,
                 .cid = 0,
             },
-        .payload = ask,
+        .payload = {},
     };
+    uuid_to_bytes(ask.id, request.payload.id);
     uuid_to_bytes(draw_key(), request.payload.idempotency_key);
-    request.payload.state = 0;
-    memset(request.payload.account_id, 0, sizeof(request.payload.account_id));
+    uuid_to_bytes(ask.operation_id, request.payload.operation_id);
+    uuid_to_bytes(ask.from_ost, request.payload.from_ost);
+    uuid_to_bytes(ask.to_ost, request.payload.to_ost);
+    request.payload.type = static_cast<uint8_t>(ask.type);
+    request.payload.width = ask.width;
+    request.payload.size = ask.size;
 
     std::vector<unsigned char> data = co_await exchange(
         &request, sizeof(request), RAWSTOR_CMD_OBJ_OPERATION_START,
         sizeof(RawstorFrameObjOperationPayload)
     );
-    if (data.size() != sizeof(RawstorFrameObjOperationPayload)) {
-        RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
-    }
-    RawstorFrameObjOperationPayload out;
-    memcpy(&out, data.data(), sizeof(out));
-    co_return out;
+    co_return decode_operation(data);
 }
 
-rawstd::Task<RawstorFrameObjOperationPayload> Backend::operation_step(
-    RawstorCommandType cmd, const RawstdUUID& id, const RawstdUUID& operation_id
+rawstd::Task<Operation>
+Backend::operation_abort(const RawstdUUID& id, const RawstdUUID& operation_id) {
+    co_return co_await _obj_operation_step(
+        RAWSTOR_CMD_OBJ_OPERATION_ABORT, id, operation_id
+    );
+}
+
+rawstd::Task<Operation> Backend::operation_finish(
+    const RawstdUUID& id, const RawstdUUID& operation_id
 ) {
-    if (cmd != RAWSTOR_CMD_OBJ_OPERATION_ABORT &&
-        cmd != RAWSTOR_CMD_OBJ_OPERATION_FINISH) {
-        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
-    }
-    co_return co_await _obj_operation_step(cmd, id, operation_id);
+    co_return co_await _obj_operation_step(
+        RAWSTOR_CMD_OBJ_OPERATION_FINISH, id, operation_id
+    );
 }
 
-rawstd::Task<RawstorFrameObjPlanPayload> Backend::plan_create(
+rawstd::Task<Plan> Backend::plan_create(
     const RawstdUUID& id, uint64_t offset, const RawstdUUID& operation_id,
     const RawstdUUID& owner
 ) {
@@ -587,24 +630,12 @@ rawstd::Task<RawstorFrameObjPlanPayload> Backend::plan_create(
         &request, sizeof(request), RAWSTOR_CMD_OBJ_PLAN_CREATE,
         sizeof(RawstorFrameObjPlanPayload)
     );
-    if (data.size() != sizeof(RawstorFrameObjPlanPayload)) {
-        RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
-    }
-    RawstorFrameObjPlanPayload out;
-    memcpy(&out, data.data(), sizeof(out));
-    co_return out;
+    co_return decode_plan(data);
 }
 
-rawstd::Task<RawstorFrameObjPlanPayload> Backend::plan_step(
-    RawstorCommandType cmd, const RawstdUUID& plan_id, uint64_t generation,
-    const RawstdUUID& owner
+rawstd::Task<Plan> Backend::_obj_plan_step(
+    RawstorCommandType cmd, const RawstdUUID& plan_id, uint64_t generation
 ) {
-    if (cmd != RAWSTOR_CMD_OBJ_PLAN_CLAIM &&
-        cmd != RAWSTOR_CMD_OBJ_PLAN_PUBLISH &&
-        cmd != RAWSTOR_CMD_OBJ_PLAN_CLOSE &&
-        cmd != RAWSTOR_CMD_OBJ_PLAN_ABORT) {
-        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
-    }
     RawstorFrameObjOp request{
         .head = {.magic = RAWSTOR_MAGIC, .cmd = cmd, .cid = 0},
         .payload = {
@@ -613,23 +644,36 @@ rawstd::Task<RawstorFrameObjPlanPayload> Backend::plan_step(
     };
     uuid_to_bytes(plan_id, request.payload.id);
     uuid_to_bytes(draw_key(), request.payload.idempotency_key);
-    if (cmd == RAWSTOR_CMD_OBJ_PLAN_CLAIM) {
-        uuid_to_bytes(owner, request.payload.version_id);
-    }
     request.payload.val = generation;
 
     std::vector<unsigned char> data = co_await exchange(
         &request, sizeof(request), cmd, sizeof(RawstorFrameObjPlanPayload)
     );
-    if (data.size() != sizeof(RawstorFrameObjPlanPayload)) {
-        RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
-    }
-    RawstorFrameObjPlanPayload out;
-    memcpy(&out, data.data(), sizeof(out));
-    co_return out;
+    co_return decode_plan(data);
 }
 
-rawstd::Task<uint8_t>
+rawstd::Task<Plan>
+Backend::plan_publish(const RawstdUUID& plan_id, uint64_t generation) {
+    co_return co_await _obj_plan_step(
+        RAWSTOR_CMD_OBJ_PLAN_PUBLISH, plan_id, generation
+    );
+}
+
+rawstd::Task<Plan>
+Backend::plan_close(const RawstdUUID& plan_id, uint64_t generation) {
+    co_return co_await _obj_plan_step(
+        RAWSTOR_CMD_OBJ_PLAN_CLOSE, plan_id, generation
+    );
+}
+
+rawstd::Task<Plan>
+Backend::plan_abort(const RawstdUUID& plan_id, uint64_t generation) {
+    co_return co_await _obj_plan_step(
+        RAWSTOR_CMD_OBJ_PLAN_ABORT, plan_id, generation
+    );
+}
+
+rawstd::Task<OperationState>
 Backend::plan_renew(const RawstdUUID& plan_id, uint64_t generation) {
     RawstorFrameObjOp request{
         .head =
@@ -654,7 +698,7 @@ Backend::plan_renew(const RawstdUUID& plan_id, uint64_t generation) {
     }
     RawstorFrameObjRenewedPayload out;
     memcpy(&out, data.data(), sizeof(out));
-    co_return out.operation_state;
+    co_return static_cast<OperationState>(out.operation_state);
 }
 
 rawstd::Task<std::vector<WireRelease>>
@@ -716,37 +760,7 @@ Backend::plan_released(const RawstdUUID& plan_id, const RawstdUUID& ost_id) {
     );
 }
 
-rawstd::Task<RawstorFrameObjOperationPayload> Backend::_obj_resize_start(
-    const RawstdUUID& id, const RawstdUUID& operation_id, uint64_t new_size
-) {
-    RawstorFrameObjOperation request{
-        .head =
-            {
-                .magic = RAWSTOR_MAGIC,
-                .cmd = RAWSTOR_CMD_OBJ_OPERATION_START,
-                .cid = 0,
-            },
-        .payload = {},
-    };
-    uuid_to_bytes(id, request.payload.id);
-    uuid_to_bytes(draw_key(), request.payload.idempotency_key);
-    uuid_to_bytes(operation_id, request.payload.operation_id);
-    request.payload.type = RAWSTOR_OBJ_OPERATION_RESIZE;
-    request.payload.size = new_size;
-
-    std::vector<unsigned char> data = co_await exchange(
-        &request, sizeof(request), RAWSTOR_CMD_OBJ_OPERATION_START,
-        sizeof(RawstorFrameObjOperationPayload)
-    );
-    if (data.size() != sizeof(RawstorFrameObjOperationPayload)) {
-        RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
-    }
-    RawstorFrameObjOperationPayload out;
-    memcpy(&out, data.data(), sizeof(out));
-    co_return out;
-}
-
-rawstd::Task<RawstorFrameObjOperationPayload> Backend::_obj_operation_step(
+rawstd::Task<Operation> Backend::_obj_operation_step(
     RawstorCommandType cmd, const RawstdUUID& id, const RawstdUUID& operation_id
 ) {
     RawstorFrameObjOp request{
@@ -762,12 +776,7 @@ rawstd::Task<RawstorFrameObjOperationPayload> Backend::_obj_operation_step(
     std::vector<unsigned char> data = co_await exchange(
         &request, sizeof(request), cmd, sizeof(RawstorFrameObjOperationPayload)
     );
-    if (data.size() != sizeof(RawstorFrameObjOperationPayload)) {
-        RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
-    }
-    RawstorFrameObjOperationPayload out;
-    memcpy(&out, data.data(), sizeof(out));
-    co_return out;
+    co_return decode_operation(data);
 }
 
 rawstd::Task<WireLayout>
@@ -1179,11 +1188,15 @@ rawstd::Task<void> Backend::resize(
     for (int round = 0; round < 2; ++round) {
         // An id of its own for every start: the copies a given up operation
         // may still release name that one, never its successor.
-        RawstorFrameObjOperationPayload operation =
-            co_await _obj_resize_start(id, draw_key(), new_size);
-        const RawstdUUID operation_id = uuid_from_bytes(operation.operation_id);
+        const Operation operation = co_await operation_start(
+            {.id = id,
+             .operation_id = draw_key(),
+             .type = OperationType::RESIZE,
+             .size = new_size}
+        );
+        const RawstdUUID operation_id = operation.operation_id;
         // The object has that size already.
-        if (operation.state == RAWSTOR_OBJ_OPERATION_DONE) {
+        if (operation.state == OperationState::DONE) {
             break;
         }
 
@@ -1204,7 +1217,7 @@ rawstd::Task<void> Backend::resize(
             break;
         }
 
-        if (operation.state == RAWSTOR_OBJ_OPERATION_ABORTING) {
+        if (operation.state == OperationState::ABORTING) {
             co_await _abandon_resize(id, operation_id, reserved, first);
             continue;
         }
@@ -1212,8 +1225,7 @@ rawstd::Task<void> Backend::resize(
         std::exception_ptr error;
         try {
             co_await _materialize_chunks(
-                reserved, first, uuid_from_bytes(operation.account_id),
-                operation_id
+                reserved, first, operation.account_id, operation_id
             );
         } catch (...) {
             error = std::current_exception();
@@ -1369,11 +1381,10 @@ rawstd::Task<void> Backend::_abandon_resize(
     const WireLayout& reserved, uint64_t first
 ) {
     // Once aborting, no finish publishes these chunks.
-    const RawstorFrameObjOperationPayload operation =
-        co_await _obj_operation_step(
-            RAWSTOR_CMD_OBJ_OPERATION_ABORT, id, operation_id
-        );
-    if (operation.state != RAWSTOR_OBJ_OPERATION_ABORTING) {
+    const Operation operation = co_await _obj_operation_step(
+        RAWSTOR_CMD_OBJ_OPERATION_ABORT, id, operation_id
+    );
+    if (operation.state != OperationState::ABORTING) {
         co_return;
     }
 

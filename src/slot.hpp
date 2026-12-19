@@ -314,25 +314,30 @@ public:
 
     // The change of an object's members: see Backend::operation_start() and
     // the others below it. Only an mds:// slot answers.
-    rawstd::Task<RawstorFrameObjOperationPayload>
-    operation_start(const RawstorFrameObjOperationPayload& ask);
+    rawstd::Task<mds::Operation>
+    operation_start(const mds::OperationRequest& ask);
 
-    rawstd::Task<RawstorFrameObjOperationPayload> operation_step(
-        RawstorCommandType cmd, const RawstdUUID& id,
-        const RawstdUUID& operation_id
-    );
+    rawstd::Task<mds::Operation>
+    operation_abort(const RawstdUUID& id, const RawstdUUID& operation_id);
 
-    rawstd::Task<RawstorFrameObjPlanPayload> plan_create(
+    rawstd::Task<mds::Operation>
+    operation_finish(const RawstdUUID& id, const RawstdUUID& operation_id);
+
+    rawstd::Task<mds::Plan> plan_create(
         const RawstdUUID& id, uint64_t offset, const RawstdUUID& operation_id,
         const RawstdUUID& owner
     );
 
-    rawstd::Task<RawstorFrameObjPlanPayload> plan_step(
-        RawstorCommandType cmd, const RawstdUUID& plan_id, uint64_t generation,
-        const RawstdUUID& owner = {}
-    );
+    rawstd::Task<mds::Plan>
+    plan_publish(const RawstdUUID& plan_id, uint64_t generation);
 
-    rawstd::Task<uint8_t>
+    rawstd::Task<mds::Plan>
+    plan_close(const RawstdUUID& plan_id, uint64_t generation);
+
+    rawstd::Task<mds::Plan>
+    plan_abort(const RawstdUUID& plan_id, uint64_t generation);
+
+    rawstd::Task<mds::OperationState>
     plan_renew(const RawstdUUID& plan_id, uint64_t generation);
 
     rawstd::Task<std::vector<mds::WireRelease>>

@@ -21,16 +21,6 @@ namespace rawstor {
 
 namespace {
 
-void copy_uuid(const RawstdUUID& id, uint8_t (&out)[16]) {
-    memcpy(out, id.bytes, sizeof(id.bytes));
-}
-
-RawstdUUID uuid_of(const uint8_t (&bytes)[16]) {
-    RawstdUUID id;
-    memcpy(id.bytes, bytes, sizeof(id.bytes));
-    return id;
-}
-
 RawstdUUID fresh_uuid() {
     RawstdUUID id;
     if (rawstd_uuid7_init(&id) < 0) {
@@ -88,7 +78,7 @@ rawstd::Task<Outcome> move_chunk(
     const RawstdUUID& owner, const RawstdUUID& account, unsigned int attempts,
     const std::function<bool()>& cancelled, bool& busy
 ) {
-    RawstorFrameObjPlanPayload plan{};
+    mds::Plan plan{};
     bool have_plan = false;
     // Not started: the chunk is left as it is.
     if (cancelled && cancelled()) {
@@ -170,7 +160,7 @@ rawstd::Task<Outcome> move_chunk(
             ChunkMove move(queue, mds, plan);
             // A plan found past its commit is completed, not given up.
             if (!co_await move.abort() &&
-                plan.state == RAWSTOR_OBJ_PLAN_CREATED) {
+                plan.state == mds::PlanState::CREATED) {
                 co_return Outcome::MOVED;
             }
         } catch (const std::system_error& e) {
@@ -191,24 +181,23 @@ namespace {
 // The operation `ask` describes, carried out on every chunk of the object.
 rawstd::Task<MigrateResult> run_operation(
     rawio::Queue& queue, const rawstd::URI& mds, const RawstdUUID& id,
-    RawstorFrameObjOperationPayload ask, unsigned int parallel,
-    unsigned int attempts, const std::function<bool()>& cancelled,
+    mds::OperationRequest ask, unsigned int parallel, unsigned int attempts,
+    const std::function<bool()>& cancelled,
     const std::function<void(uint64_t, uint64_t)>& progress
 ) {
     std::unique_ptr<Slot> slot = co_await Slot::create(queue, mds);
     MigrateResult result;
     std::exception_ptr error;
     try {
-        copy_uuid(id, ask.id);
-        copy_uuid(fresh_uuid(), ask.operation_id);
+        ask.id = id;
+        ask.operation_id = fresh_uuid();
         // The operation the object has, if it has one that asks for the same.
-        const RawstorFrameObjOperationPayload operation =
-            co_await slot->operation_start(ask);
-        const RawstdUUID operation_id = uuid_of(operation.operation_id);
+        const mds::Operation operation = co_await slot->operation_start(ask);
+        const RawstdUUID operation_id = operation.operation_id;
         const RawstdUUID owner = fresh_uuid();
         // Whose the object is; no transfer changes it while the operation is
         // there.
-        const RawstdUUID account = uuid_of(operation.account_id);
+        const RawstdUUID account = operation.account_id;
         // Frees the locations earlier plans have left before placing anew.
         co_await release_leftovers(queue, *slot, id);
 
@@ -271,14 +260,10 @@ rawstd::Task<MigrateResult> run_operation(
         const bool incomplete = !result.failed.empty() || result.cancelled;
         if (!busy || !incomplete) {
             try {
-                if (ask.type == RAWSTOR_OBJ_OPERATION_MIRRORS && incomplete) {
-                    co_await slot->operation_step(
-                        RAWSTOR_CMD_OBJ_OPERATION_ABORT, id, operation_id
-                    );
+                if (ask.type == mds::OperationType::MIRRORS && incomplete) {
+                    co_await slot->operation_abort(id, operation_id);
                 }
-                co_await slot->operation_step(
-                    RAWSTOR_CMD_OBJ_OPERATION_FINISH, id, operation_id
-                );
+                co_await slot->operation_finish(id, operation_id);
             } catch (const std::system_error& e) {
                 // Another operation follows ours.
                 if (e.code().value() != ESTALE) {
@@ -287,7 +272,7 @@ rawstd::Task<MigrateResult> run_operation(
             }
             // Another run of the same change may have given it up: its
             // FINISH answers as ours does, and the width tells them apart.
-            if (ask.type == RAWSTOR_OBJ_OPERATION_MIRRORS && !incomplete &&
+            if (ask.type == mds::OperationType::MIRRORS && !incomplete &&
                 (co_await slot->resolve_shape(id)).width != ask.width) {
                 RAWSTD_THROW_SYSTEM_ERROR(ECANCELED);
             }
@@ -311,10 +296,10 @@ rawstd::Task<MigrateResult> migrate_object(
     if (rawstd_uuid_is_nil(&options.from)) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
-    RawstorFrameObjOperationPayload ask{};
-    copy_uuid(options.from, ask.from_ost);
-    copy_uuid(options.to, ask.to_ost);
-    ask.type = RAWSTOR_OBJ_OPERATION_MIGRATE;
+    mds::OperationRequest ask{};
+    ask.from_ost = options.from;
+    ask.to_ost = options.to;
+    ask.type = mds::OperationType::MIGRATE;
     co_return co_await run_operation(
         queue, mds, id, ask, options.parallel, options.attempts,
         options.cancelled, options.progress
@@ -328,8 +313,8 @@ rawstd::Task<MigrateResult> mirrors_object(
     if (options.width == 0 || options.width > UINT8_MAX) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
-    RawstorFrameObjOperationPayload ask{};
-    ask.type = RAWSTOR_OBJ_OPERATION_MIRRORS;
+    mds::OperationRequest ask{};
+    ask.type = mds::OperationType::MIRRORS;
     ask.width = static_cast<uint8_t>(options.width);
     co_return co_await run_operation(
         queue, mds, id, ask, options.parallel, options.attempts,

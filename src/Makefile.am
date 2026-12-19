@@ -63,6 +63,7 @@ librawstor_la_SOURCES = 3rdparty/nlohmann/json.hpp \
                         lvm_backend.hpp \
                         mds_backend.cpp \
                         mds_backend.hpp \
+                        mds_plan.hpp \
                         object.cpp \
                         object.hpp \
                         opts.c \
