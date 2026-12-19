@@ -4418,6 +4418,7 @@ rawstd::Task<void> Chunk::_resync_finish(uint64_t generation) {
                 _member_str(_members[idx]).c_str(), strerror(error)
             );
             _members[idx].reachable = false;
+            ++_resync_failures;
         }
         c.finish_resync_locked(error != 0);
         _resync_attached = 0;
