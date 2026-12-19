@@ -371,7 +371,13 @@ bounded sequence of operations.
 To run more mixed histories or replay a single failing seed, use
 `librawlogstore/tests/test_all --history-seed 83`. For a larger sweep run
 `seq 1 1024 | xargs -P 8 -n 1 librawlogstore/tests/test_all --history-seed`.
-Each process uses its own in-memory device.
+Each process uses its own in-memory device. Each seed runs both the mixed
+transaction and snapshot history and a sparse-map history. The latter
+checks a 512-AU object against a byte array through map promotion,
+compaction and discard. It then mixes writes and discards across the
+region boundary. Every fourth wave simulates power loss before the device
+flush and continues on the recovered image. The recovered bytes must
+match either the previous durable image or the entire single-batch wave.
 
 A separate queue test runs every event order for one delayed read and
 two flushes with a snapshot between writes. It checks the recovered

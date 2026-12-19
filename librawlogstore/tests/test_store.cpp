@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <barrier>
 #include <cassert>
 #include <charconv>
 #include <chrono>
@@ -6027,6 +6028,240 @@ void test_shared_flush_failure() {
     }
     std::cout << "[PASS] test_shared_flush_failure\n";
 }
+
+void test_sparse_history(unsigned seed) {
+    history_seed = seed;
+    history_step = 0;
+    std::mt19937_64 ops(seed), faults(seed + 1000);
+    StoreFormatConfig cfg{4096, 64, 4ULL << 20};
+    auto dev = std::make_unique<FaultInjectDevice>(cfg.total_bytes);
+    auto store = Store::format(dev.get(), cfg);
+    assert(store && store->create_object(1, 512));
+    std::vector<uint8_t> model(512 * 4096), got(model.size());
+    auto check = [&] {
+        assert(store && store->read(1, 0, got.data(), 512) && got == model);
+        (void)store->stats(); // Reconstruct physical ownership in test builds.
+    };
+    auto put = [&](unsigned lba, unsigned count) {
+        auto data = make_pattern(4096, count, ops());
+        assert(write_aus(*store, 1, lba, data.data(), count));
+        std::copy(data.begin(), data.end(), model.begin() + lba * 4096);
+    };
+    for (unsigned i = 0; i < 80; ++i) {
+        ++history_step;
+        put(i * 2, 1);
+        assert(store->flush());
+    }
+    assert(
+        store->stats().dense_regions == 1 && store->stats().meta_segments > 1
+    );
+    check();
+    assert(store->compact_meta_log() && store->stats().meta_compactions);
+    check();
+    store.reset();
+    store = Store::open(dev.get());
+    check();
+    assert(store->discard(1, 0, 256) && store->flush());
+    std::fill_n(model.begin(), 256 * 4096, 0);
+    assert(!store->stats().dense_regions);
+    check();
+
+    for (unsigned wave = 0; wave < 32; ++wave) {
+        const auto prior = model;
+        for (unsigned i = 0; i < 4; ++i) {
+            ++history_step;
+            const auto count = 1 + ops() % 8;
+            const auto lba = i ? ops() % (513 - count) : 255;
+            if (ops() % 3) {
+                put(lba, count);
+            } else {
+                assert(store->discard(1, lba, count));
+                std::fill_n(model.begin() + lba * 4096, count * 4096, 0);
+            }
+        }
+        check();
+        if (wave % 4) {
+            assert(store->flush());
+            continue;
+        }
+        // Each wave fits in a single batch. Continue on the crashed image.
+        std::unique_ptr<FaultInjectDevice> crash;
+        dev->before_flush = [&] { crash = dev->simulate_power_loss(faults); };
+        assert(store->flush() && crash);
+        store.reset();
+        dev = std::move(crash);
+        store = Store::open(dev.get());
+        assert(store && store->read(1, 0, got.data(), 512));
+        if (got == prior)
+            model = prior;
+        check();
+    }
+    store.reset();
+    store = Store::open(dev.get());
+    check();
+    history_seed = history_step = 0;
+    std::cout << "[PASS] test_sparse_history\n";
+}
+
+void test_snapshot_reclamation_order() {
+    StoreFormatConfig cfg{4096, 64, 4ULL << 20};
+    MemBlockDevice dev(cfg.total_bytes);
+    auto store = Store::format(&dev, cfg);
+    assert(store && store->create_object(1, 8));
+    CrashModel model;
+    model.live.assign(8, CrashModel::Block(4096));
+    std::mt19937_64 rng(41);
+    for (unsigned i = 0; i < 32; ++i) {
+        const auto start = rng() % 6;
+        for (auto lba = start; lba < start + 3; ++lba) {
+            auto& block = model.live[lba];
+            block = make_pattern(4096, 1, i * 8 + lba);
+            assert(write_aus(*store, 1, lba, block.data(), 1));
+        }
+        uint64_t gen;
+        assert(store->create_snapshot(1, gen) && store->flush());
+        assert(model.snaps.emplace(gen, model.live).second);
+    }
+    assert(store->discard(1, 0, 8) && store->flush());
+    model.live.assign(8, CrashModel::Block(4096));
+    assert(model.matches(*store));
+    while (!model.snaps.empty()) {
+        auto it = model.snaps.begin();
+        std::advance(it, rng() % model.snaps.size());
+        assert(store->delete_snapshot(1, it->first) && store->flush());
+        model.snaps.erase(it);
+        assert(model.matches(*store));
+        store.reset();
+        store = Store::open(&dev);
+        assert(store && model.matches(*store));
+
+        // A shared version occupies one AU until its last snapshot is gone.
+        size_t versions = 0;
+        for (size_t lba = 0; lba < model.live.size(); ++lba) {
+            const CrashModel::Block* previous = &model.live[lba];
+            for (const auto& entry : model.snaps) {
+                const auto& block = entry.second[lba];
+                if (block != *previous)
+                    ++versions;
+                previous = &block;
+            }
+        }
+        const auto stats = store->stats();
+        assert(stats.live_aus == stats.meta_segments * cfg.seg_aus + versions);
+    }
+    std::cout << "[PASS] test_snapshot_reclamation_order\n";
+}
+
+void test_mixed_byte_paths() {
+    using Status = Store::DirectReadPlan::Status;
+    StoreFormatConfig cfg{65536, 64, 24ULL << 20};
+    MemBlockDevice dev(cfg.total_bytes);
+    auto store = Store::format(&dev, cfg);
+    assert(store && store->create_object(1, 2));
+    DeferredMemAsyncQueue q(&dev);
+    AlignedBuffer got(131072, 4096);
+    auto model = make_pattern(65536, 2, 32);
+    assert(write_aus(*store, 1, 0, model.data(), 2) && store->flush());
+    auto check = [&](bool flushed) {
+        for (size_t size : {4096, 65536, 131072}) {
+            for (size_t off = 0; off < model.size(); off += size) {
+                std::memset(got.ptr, 0, size);
+                bool done = false;
+                store->read_bytes_async(
+                    &q, 1, off, got.ptr, size, [&](bool ok) {
+                        assert(ok && !done);
+                        done = true;
+                    }
+                );
+                q.submit_and_poll(1);
+                assert(done && !std::memcmp(got.ptr, model.data() + off, size));
+            }
+        }
+        for (size_t off = 0; off < model.size(); off += cfg.au_size) {
+            std::memset(got.ptr, 0, cfg.au_size);
+            auto plan = store->begin_direct_read(1, off, got.ptr, cfg.au_size);
+            if (plan.status == Status::DiskRead) {
+                assert(plan.finish(
+                    dev.pread_exact(plan.disk_off, got.ptr, plan.bytes)
+                ));
+            } else if (plan.status == Status::Fallback) {
+                assert(
+                    !flushed && store->read_bytes(1, off, got.ptr, cfg.au_size)
+                );
+            } else {
+                assert(plan.status == Status::Done);
+            }
+            assert(!std::memcmp(got.ptr, model.data() + off, cfg.au_size));
+        }
+    };
+    for (size_t size : {512, 4096, 65536, 131072}) {
+        for (bool async : {false, true}) {
+            auto data = make_pattern(size, 1, size + async);
+            const size_t off = size < cfg.au_size ? cfg.au_size - size / 2 : 0;
+            if (async) {
+                bool done = false;
+                store->write_bytes_async(
+                    &q, 1, off, data.data(), size, [&](bool ok) {
+                        assert(ok && !done);
+                        done = true;
+                    }
+                );
+                q.submit_and_poll(1);
+                assert(done);
+            } else {
+                assert(store->write_bytes(1, off, data.data(), size));
+            }
+            std::copy(data.begin(), data.end(), model.begin() + off);
+            check(false);
+            assert(store->flush());
+            check(true);
+        }
+    }
+    std::cout << "[PASS] test_mixed_byte_paths\n";
+}
+
+void test_parallel_high_lba_overwrite() {
+    StoreFormatConfig cfg{4096, 64, 4ULL << 20};
+    MemBlockDevice dev(cfg.total_bytes);
+    auto store = Store::format(&dev, cfg);
+    assert(store && store->create_object(1, UINT32_MAX));
+    constexpr uint32_t base = (1u << 31) - 2;
+    auto expected = make_pattern(4096, 5, 1);
+    assert(write_aus(*store, 1, base, expected.data(), 5) && store->flush());
+    // Each writer owns one private AU and competes for the central AU.
+    std::barrier phase(3);
+    constexpr unsigned rounds = 64;
+    auto worker = [&](unsigned side) {
+        for (unsigned i = 0; i < rounds; ++i) {
+            auto data = make_pattern(4096, 2, 2 * i + side + 2);
+            phase.arrive_and_wait();
+            assert(write_aus(*store, 1, base + 1 + side, data.data(), 2));
+            phase.arrive_and_wait();
+        }
+    };
+    std::thread left(worker, 0), right(worker, 1);
+    std::vector<uint8_t> got(expected.size());
+    for (unsigned i = 0; i < rounds; ++i) {
+        auto a = make_pattern(4096, 2, 2 * i + 2);
+        auto b = make_pattern(4096, 2, 2 * i + 3);
+        phase.arrive_and_wait();
+        phase.arrive_and_wait();
+        assert(store->read(1, base, got.data(), 5));
+        std::copy(a.begin(), a.end(), expected.begin() + 4096);
+        std::copy(b.begin(), b.end(), expected.begin() + 8192);
+        if (got != expected)
+            std::copy(a.begin(), a.end(), expected.begin() + 4096);
+        assert(got == expected);
+        if (i % 8 == 7)
+            assert(store->flush());
+    }
+    left.join();
+    right.join();
+    store.reset();
+    store = Store::open(&dev);
+    assert(store && store->read(1, base, got.data(), 5) && got == expected);
+    std::cout << "[PASS] test_parallel_high_lba_overwrite\n";
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -6037,6 +6272,7 @@ int main(int argc, char** argv) {
         if (err != std::errc{} || end != arg.end() || !seed)
             return 2;
         test_mixed_recovery_histories({seed});
+        test_sparse_history(seed);
         return 0;
     }
     if (argc != 1)
@@ -6045,6 +6281,10 @@ int main(int argc, char** argv) {
     test_staging_rollover_replay();
     test_reclaim_after_enospc();
     test_shared_flush_failure();
+    test_sparse_history(83);
+    test_snapshot_reclamation_order();
+    test_mixed_byte_paths();
+    test_parallel_high_lba_overwrite();
     test_snapshot_generation_width();
     test_full_au_replaces_cached_slice();
     test_staging_budget();
