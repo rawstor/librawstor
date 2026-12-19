@@ -840,13 +840,10 @@ TEST_F(ExecutorTest, a_one_copy_chunk_is_moved_to_the_new_location) {
 // The command: the operation and the plan of the chunk are the ones the
 // fixture made, which the run takes over; a second run finds nothing to move.
 TEST_F(ExecutorTest, an_object_is_migrated_by_the_command_and_again_is_not) {
-    rawstor::MigrateOptions options;
-    options.from = _from;
-    options.to = _local.id;
-    options.attempts = 1;
     const rawstor::MigrateResult first =
         run(*_queue, rawstor::migrate_object(
-                         *_queue, rawstd::URI(_env.location()), _id, options
+                         *_queue, rawstd::URI(_env.location()), _id, _from,
+                         _local.id, 1, 1, {}, {}
                      ));
     EXPECT_EQ(first.moved, 1u);
     EXPECT_TRUE(first.failed.empty());
@@ -855,7 +852,8 @@ TEST_F(ExecutorTest, an_object_is_migrated_by_the_command_and_again_is_not) {
 
     const rawstor::MigrateResult second =
         run(*_queue, rawstor::migrate_object(
-                         *_queue, rawstd::URI(_env.location()), _id, options
+                         *_queue, rawstd::URI(_env.location()), _id, _from,
+                         _local.id, 1, 1, {}, {}
                      ));
     EXPECT_EQ(second.moved, 0u);
     EXPECT_EQ(second.skipped, 1u);
@@ -999,12 +997,10 @@ void mirrored_move(
     ASSERT_EQ(before.slots.size(), members);
     const RawstdUUID leaving = before.slots[leaving_index].ost_id;
 
-    rawstor::MigrateOptions options;
-    options.from = leaving;
-    options.attempts = 1;
     const rawstor::MigrateResult moved =
         run(*o.queue, rawstor::migrate_object(
-                          *o.queue, rawstd::URI(o.env.location()), o.id, options
+                          *o.queue, rawstd::URI(o.env.location()), o.id,
+                          leaving, RawstdUUID{}, 1, 1, {}, {}
                       ));
     EXPECT_EQ(moved.moved, 1u);
     EXPECT_TRUE(moved.failed.empty());
@@ -1023,12 +1019,10 @@ void mirrors_change(
     unsigned int mds_port
 ) {
     MirroredObject o(from_width, mds_port);
-    rawstor::MirrorsOptions options;
-    options.width = to_width;
-    options.attempts = 1;
     const rawstor::MigrateResult changed =
         run(*o.queue, rawstor::mirrors_object(
-                          *o.queue, rawstd::URI(o.env.location()), o.id, options
+                          *o.queue, rawstd::URI(o.env.location()), o.id,
+                          to_width, 1, 1, {}, {}
                       ));
     EXPECT_EQ(changed.moved, 1u);
     EXPECT_TRUE(changed.failed.empty());
@@ -1041,7 +1035,8 @@ void mirrors_change(
     // The width is the object's own now: the same call finds nothing to do.
     const rawstor::MigrateResult again =
         run(*o.queue, rawstor::mirrors_object(
-                          *o.queue, rawstd::URI(o.env.location()), o.id, options
+                          *o.queue, rawstd::URI(o.env.location()), o.id,
+                          to_width, 1, 1, {}, {}
                       ));
     EXPECT_EQ(again.moved, 0u);
     EXPECT_EQ(again.skipped, 1u);
@@ -1071,20 +1066,16 @@ TEST(MirrorMoveTest, a_copy_gives_way_to_a_witness) {
 TEST(MirrorMoveTest, a_cancelled_run_gives_its_plan_up_and_the_next_one_moves) {
     MirroredObject o(3, 8894);
     const RawstdUUID leaving = o.layout().slots[0].ost_id;
-    rawstor::MigrateOptions options;
-    options.from = leaving;
-    options.attempts = 1;
     unsigned int asked = 0;
-    options.cancelled = [&asked] { return ++asked > 1; };
+    std::function<bool()> cancelled = [&asked] { return ++asked > 1; };
     uint64_t seen_done = 0;
-    options.progress = [&seen_done](uint64_t done, uint64_t) {
-        seen_done = done;
-    };
+    std::function<void(uint64_t, uint64_t)> progress =
+        [&seen_done](uint64_t done, uint64_t) { seen_done = done; };
     const rawstor::MigrateResult stopped =
         run(*o.queue, rawstor::migrate_object(
-                          *o.queue, rawstd::URI(o.env.location()), o.id, options
+                          *o.queue, rawstd::URI(o.env.location()), o.id,
+                          leaving, RawstdUUID{}, 1, 1, cancelled, progress
                       ));
-    EXPECT_TRUE(stopped.cancelled);
     EXPECT_EQ(stopped.moved, 0u);
     EXPECT_EQ(stopped.left, 1u);
     EXPECT_TRUE(stopped.failed.empty());
@@ -1092,11 +1083,10 @@ TEST(MirrorMoveTest, a_cancelled_run_gives_its_plan_up_and_the_next_one_moves) {
     EXPECT_EQ(o.layout().membership.phase, RAWSTOR_OBJECT_PHASE_SETTLED);
     EXPECT_EQ(read(*o.queue, o.object), "mirror");
 
-    options.cancelled = nullptr;
-    options.progress = nullptr;
     const rawstor::MigrateResult again =
         run(*o.queue, rawstor::migrate_object(
-                          *o.queue, rawstd::URI(o.env.location()), o.id, options
+                          *o.queue, rawstd::URI(o.env.location()), o.id,
+                          leaving, RawstdUUID{}, 1, 1, {}, {}
                       ));
     EXPECT_EQ(again.moved, 1u);
     EXPECT_TRUE(again.failed.empty());
@@ -1106,15 +1096,13 @@ TEST(MirrorMoveTest, a_cancelled_run_gives_its_plan_up_and_the_next_one_moves) {
 // A flag set before the call: no chunk is started.
 TEST(MirrorMoveTest, a_run_cancelled_before_it_starts_changes_nothing) {
     MirroredObject o(3, 8898);
-    rawstor::MigrateOptions options;
-    options.from = o.layout().slots[0].ost_id;
-    options.attempts = 1;
-    options.cancelled = [] { return true; };
+    std::function<bool()> cancelled = [] { return true; };
     const rawstor::MigrateResult stopped =
-        run(*o.queue, rawstor::migrate_object(
-                          *o.queue, rawstd::URI(o.env.location()), o.id, options
-                      ));
-    EXPECT_TRUE(stopped.cancelled);
+        run(*o.queue,
+            rawstor::migrate_object(
+                *o.queue, rawstd::URI(o.env.location()), o.id,
+                o.layout().slots[0].ost_id, RawstdUUID{}, 1, 1, cancelled, {}
+            ));
     EXPECT_EQ(stopped.moved, 0u);
     EXPECT_EQ(stopped.left, 1u);
     o.check_whole(o.layout());
@@ -1306,12 +1294,10 @@ TEST_F(ExecutorTest, a_copy_left_behind_is_released_by_the_next_run) {
     ASSERT_EQ(run(*_queue, mds->plan_releases(_id)).size(), 1u);
     ASSERT_FALSE(gone(_old));
 
-    rawstor::MigrateOptions options;
-    options.from = _from;
-    options.to = _local.id;
     const rawstor::MigrateResult result =
         run(*_queue, rawstor::migrate_object(
-                         *_queue, rawstd::URI(_env.location()), _id, options
+                         *_queue, rawstd::URI(_env.location()), _id, _from,
+                         _local.id, 1, 3, {}, {}
                      ));
     EXPECT_TRUE(result.failed.empty());
     EXPECT_TRUE(run(*_queue, mds->plan_releases(_id)).empty());
@@ -1325,19 +1311,20 @@ TEST_F(ExecutorTest, a_target_bound_to_a_version_is_not_changed) {
     const RawstdUUID id = make_id();
     rawstd_uuid_to_string(&id, &version);
     rawstor::Target t(rawstd::URI::uriv((object() + "/" + version).c_str()));
-    rawstor::MigrateOptions options;
-    options.from = _from;
-    EXPECT_THROW(run(*_queue, t.migrate(*_queue, options)), std::system_error);
+    EXPECT_THROW(
+        run(*_queue, t.migrate(*_queue, _from, RawstdUUID{}, 1, 3, {}, {})),
+        std::system_error
+    );
 }
 
 // The operation of a change of mirrors is one for every run of it: a run does
 // not report a width that another one's giving up left the object without.
 TEST_F(ExecutorTest, a_change_another_run_gave_up_is_not_reported_as_done) {
     MirroredObject o(1, 8970);
-    rawstor::MirrorsOptions options;
-    options.width = 2;
     bool given_up = false;
-    options.progress = [&o, &given_up](uint64_t, uint64_t) {
+    std::function<void(uint64_t, uint64_t)> progress = [&o, &given_up](
+                                                           uint64_t, uint64_t
+                                                       ) {
         auto queue = rawio::Queue::create(16);
         auto mds =
             run(*queue,
@@ -1350,7 +1337,8 @@ TEST_F(ExecutorTest, a_change_another_run_gave_up_is_not_reported_as_done) {
     };
     try {
         run(*o.queue, rawstor::mirrors_object(
-                          *o.queue, rawstd::URI(o.env.location()), o.id, options
+                          *o.queue, rawstd::URI(o.env.location()), o.id, 2, 1,
+                          3, {}, progress
                       ));
         FAIL() << "the change was reported as done";
     } catch (const std::system_error& e) {
@@ -1382,17 +1370,13 @@ TEST_F(UnreachableTest, a_plan_is_given_up_without_its_added_member) {
 
 // Asked to stop while its tries fail, a run makes no further one.
 TEST_F(UnreachableTest, a_cancelled_run_does_not_try_again) {
-    rawstor::MigrateOptions options;
-    options.from = _from;
-    options.to = _local.id;
-    options.attempts = 3;
     unsigned int asked = 0;
-    options.cancelled = [&asked] { return ++asked > 1; };
+    std::function<bool()> cancelled = [&asked] { return ++asked > 1; };
     const rawstor::MigrateResult result =
         run(*_queue, rawstor::migrate_object(
-                         *_queue, rawstd::URI(_env.location()), _id, options
+                         *_queue, rawstd::URI(_env.location()), _id, _from,
+                         _local.id, 1, 3, cancelled, {}
                      ));
-    EXPECT_TRUE(result.cancelled);
     EXPECT_TRUE(result.failed.empty());
     EXPECT_EQ(result.left, 1u);
 }
@@ -1433,17 +1417,16 @@ TEST_F(ExecutorTest, a_plan_an_earlier_owner_aborted_is_given_up) {
         run(*_queue, t.sync_accept(*_queue, 0, ballot, {}, config, reply))
     );
 
-    rawstor::MigrateOptions options;
-    options.from = _from;
-    options.to = _local.id;
     const rawstor::MigrateResult first =
         run(*_queue, rawstor::migrate_object(
-                         *_queue, rawstd::URI(_env.location()), _id, options
+                         *_queue, rawstd::URI(_env.location()), _id, _from,
+                         _local.id, 1, 3, {}, {}
                      ));
     EXPECT_EQ(first.failed.size(), 1u);
     const rawstor::MigrateResult second =
         run(*_queue, rawstor::migrate_object(
-                         *_queue, rawstd::URI(_env.location()), _id, options
+                         *_queue, rawstd::URI(_env.location()), _id, _from,
+                         _local.id, 1, 3, {}, {}
                      ));
     EXPECT_EQ(second.moved, 1u);
     EXPECT_EQ(read(*_queue, object()), "before");
@@ -1456,13 +1439,10 @@ TEST_F(ExecutorTest, a_new_copy_belongs_to_the_owner_the_mds_names) {
     run(*_queue, old->set_owner(_id, 0, make_id()));
     run(*_queue, old->close());
 
-    rawstor::MigrateOptions options;
-    options.from = _from;
-    options.to = _local.id;
-    options.attempts = 1;
     const rawstor::MigrateResult result =
         run(*_queue, rawstor::migrate_object(
-                         *_queue, rawstd::URI(_env.location()), _id, options
+                         *_queue, rawstd::URI(_env.location()), _id, _from,
+                         _local.id, 1, 1, {}, {}
                      ));
     ASSERT_EQ(result.moved, 1u);
     EXPECT_EQ(

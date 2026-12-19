@@ -241,7 +241,6 @@ rawstd::Task<MigrateResult> run_operation(
                     result.failed.push_back(offsets[first + i]);
                     break;
                 case Outcome::CANCELLED:
-                    result.cancelled = true;
                     ++result.left;
                     break;
                 }
@@ -262,7 +261,7 @@ rawstd::Task<MigrateResult> run_operation(
         // migration is finished all the same. Either way the object takes a
         // resize again, and another run takes the chunks up. An operation
         // another run works on too is that run's to end.
-        const bool incomplete = !result.failed.empty() || result.cancelled;
+        const bool incomplete = !result.failed.empty() || result.left != 0;
         if (!busy || !incomplete) {
             try {
                 if (mirrors && incomplete) {
@@ -296,28 +295,31 @@ rawstd::Task<MigrateResult> run_operation(
 
 rawstd::Task<MigrateResult> migrate_object(
     rawio::Queue& queue, const rawstd::URI& mds, const RawstdUUID& id,
-    const MigrateOptions& options
+    const RawstdUUID& from, const RawstdUUID& to, unsigned int parallel,
+    unsigned int attempts, const std::function<bool()>& cancelled,
+    const std::function<void(uint64_t done, uint64_t total)>& progress
 ) {
-    if (rawstd_uuid_is_nil(&options.from)) {
+    if (rawstd_uuid_is_nil(&from)) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
     co_return co_await run_operation(
-        queue, mds, id, options.from, options.to, std::nullopt,
-        options.parallel, options.attempts, options.cancelled, options.progress
+        queue, mds, id, from, to, std::nullopt, parallel, attempts, cancelled,
+        progress
     );
 }
 
 rawstd::Task<MigrateResult> mirrors_object(
     rawio::Queue& queue, const rawstd::URI& mds, const RawstdUUID& id,
-    const MirrorsOptions& options
+    unsigned int width, unsigned int parallel, unsigned int attempts,
+    const std::function<bool()>& cancelled,
+    const std::function<void(uint64_t done, uint64_t total)>& progress
 ) {
-    if (options.width == 0 || options.width > UINT8_MAX) {
+    if (width == 0 || width > UINT8_MAX) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
     co_return co_await run_operation(
-        queue, mds, id, RawstdUUID{}, RawstdUUID{},
-        static_cast<uint8_t>(options.width), options.parallel, options.attempts,
-        options.cancelled, options.progress
+        queue, mds, id, RawstdUUID{}, RawstdUUID{}, static_cast<uint8_t>(width),
+        parallel, attempts, cancelled, progress
     );
 }
 

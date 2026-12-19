@@ -983,28 +983,27 @@ rawstd::DetachedTask launch_transfer_op_coro(
 // the number of mirrors) and reports it to `cb`: the number of chunks changed,
 // or -ECANCELED when some could not be.
 rawstd::DetachedTask launch_change_op_coro(
-    rawstor::Target t, rawio::Queue* queue, bool mirrors,
-    rawstor::MigrateOptions migrate, rawstor::MirrorsOptions mirror,
+    rawstor::Target t,
+    std::function<rawstd::Task<rawstor::MigrateResult>(const rawstor::Target&)>
+        change,
     int (*cb)(ssize_t result, void* data), void* data
 ) {
     ssize_t result = 0;
     try {
-        const rawstor::MigrateResult done =
-            mirrors ? co_await t.mirrors(*queue, mirror)
-                    : co_await t.migrate(*queue, migrate);
+        const rawstor::MigrateResult done = co_await change(t);
         for (uint64_t offset : done.failed) {
             rawstd_error(
                 "Chunk at %llu was not changed\n",
                 static_cast<unsigned long long>(offset)
             );
         }
-        if (done.cancelled) {
+        if (done.left != 0) {
             rawstd_error(
                 "Cancelled: %llu chunk(s) left as they were\n",
                 static_cast<unsigned long long>(done.left)
             );
         }
-        result = done.failed.empty() && !done.cancelled
+        result = done.failed.empty() && done.left == 0
                      ? static_cast<ssize_t>(done.moved)
                      : -ECANCELED;
     } catch (const std::system_error& e) {
@@ -2133,27 +2132,34 @@ Target::resize(rawio::Queue& queue, uint64_t new_size) const {
     });
 }
 
-rawstd::Task<MigrateResult>
-Target::migrate(rawio::Queue& queue, const MigrateOptions& options) const {
+rawstd::Task<MigrateResult> Target::migrate(
+    rawio::Queue& queue, const RawstdUUID& from, const RawstdUUID& to,
+    unsigned int parallel, unsigned int attempts,
+    const std::function<bool()>& cancelled,
+    const std::function<void(uint64_t done, uint64_t total)>& progress
+) const {
     if (is_logical_chunk(_uris) || _uris.size() != 1 ||
         _uris.front().scheme() != "mds" || !rawstd_uuid_is_nil(&_version_id)) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
     co_return co_await migrate_object(
-        queue, strip_path(_uris.front()), uuid_from_target(_uris.front()),
-        options
+        queue, strip_path(_uris.front()), uuid_from_target(_uris.front()), from,
+        to, parallel, attempts, cancelled, progress
     );
 }
 
-rawstd::Task<MigrateResult>
-Target::mirrors(rawio::Queue& queue, const MirrorsOptions& options) const {
+rawstd::Task<MigrateResult> Target::mirrors(
+    rawio::Queue& queue, unsigned int width, unsigned int parallel,
+    unsigned int attempts, const std::function<bool()>& cancelled,
+    const std::function<void(uint64_t done, uint64_t total)>& progress
+) const {
     if (is_logical_chunk(_uris) || _uris.size() != 1 ||
         _uris.front().scheme() != "mds" || !rawstd_uuid_is_nil(&_version_id)) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
     co_return co_await mirrors_object(
         queue, strip_path(_uris.front()), uuid_from_target(_uris.front()),
-        options
+        width, parallel, attempts, cancelled, progress
     );
 }
 
@@ -2398,30 +2404,38 @@ int rawstor_target_migrate(
     int (*cb)(ssize_t result, void* data), void* data
 ) noexcept {
     try {
-        rawstor::MigrateOptions options;
-        if (from == nullptr ||
-            rawstd_uuid_from_string(&options.from, from) < 0) {
+        RawstdUUID from_id{};
+        RawstdUUID to_id{};
+        if (from == nullptr || rawstd_uuid_from_string(&from_id, from) < 0) {
             return -EINVAL;
         }
-        if (to != nullptr && rawstd_uuid_from_string(&options.to, to) < 0) {
+        if (to != nullptr && rawstd_uuid_from_string(&to_id, to) < 0) {
             return -EINVAL;
         }
-        options.parallel = rawstor_opts_reconfigure_parallel();
-        options.attempts = rawstor_opts_reconfigure_attempts();
+        const unsigned int parallel = rawstor_opts_reconfigure_parallel();
+        const unsigned int attempts = rawstor_opts_reconfigure_attempts();
+        std::function<bool()> cancelled;
         if (cancel != nullptr) {
-            options.cancelled = [cancel] {
+            cancelled = [cancel] {
                 return __atomic_load_n(cancel, __ATOMIC_RELAXED) != 0;
             };
         }
+        std::function<void(uint64_t, uint64_t)> report;
         if (progress != nullptr) {
-            options.progress = [progress, data](uint64_t done, uint64_t total) {
+            report = [progress, data](uint64_t done, uint64_t total) {
                 progress(done, total, data);
             };
         }
         rawstor::Target t(rawstd::URI::uriv(target));
+        rawio::Queue* q = static_cast<rawio::Queue*>(queue);
         launch_change_op_coro(
-            std::move(t), static_cast<rawio::Queue*>(queue), false, options,
-            rawstor::MirrorsOptions{}, cb, data
+            std::move(t),
+            [=](const rawstor::Target& target) {
+                return target.migrate(
+                    *q, from_id, to_id, parallel, attempts, cancelled, report
+                );
+            },
+            cb, data
         );
         rawstd::DetachedTask::rethrow_if_pending();
         return 0;
@@ -2448,24 +2462,30 @@ int rawstor_target_mirrors(
         if (width == 0 || width > UINT8_MAX) {
             return -EINVAL;
         }
-        rawstor::MirrorsOptions options;
-        options.width = width;
-        options.parallel = rawstor_opts_reconfigure_parallel();
-        options.attempts = rawstor_opts_reconfigure_attempts();
+        const unsigned int parallel = rawstor_opts_reconfigure_parallel();
+        const unsigned int attempts = rawstor_opts_reconfigure_attempts();
+        std::function<bool()> cancelled;
         if (cancel != nullptr) {
-            options.cancelled = [cancel] {
+            cancelled = [cancel] {
                 return __atomic_load_n(cancel, __ATOMIC_RELAXED) != 0;
             };
         }
+        std::function<void(uint64_t, uint64_t)> report;
         if (progress != nullptr) {
-            options.progress = [progress, data](uint64_t done, uint64_t total) {
+            report = [progress, data](uint64_t done, uint64_t total) {
                 progress(done, total, data);
             };
         }
         rawstor::Target t(rawstd::URI::uriv(target));
+        rawio::Queue* q = static_cast<rawio::Queue*>(queue);
         launch_change_op_coro(
-            std::move(t), static_cast<rawio::Queue*>(queue), true,
-            rawstor::MigrateOptions{}, options, cb, data
+            std::move(t),
+            [=](const rawstor::Target& target) {
+                return target.mirrors(
+                    *q, width, parallel, attempts, cancelled, report
+                );
+            },
+            cb, data
         );
         rawstd::DetachedTask::rethrow_if_pending();
         return 0;

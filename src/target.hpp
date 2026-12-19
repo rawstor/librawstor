@@ -375,16 +375,23 @@ public:
     rawstd::Task<void> resize(rawio::Queue& queue, uint64_t new_size) const;
 
     // Moves the slots of every chunk of an mds:// object off the location
-    // `options.from` (docs/migration.md, "Migrating a disk"); EINVAL for any
-    // other target.
-    rawstd::Task<MigrateResult>
-    migrate(rawio::Queue& queue, const MigrateOptions& options) const;
+    // `from` (docs/migration.md, "Migrating a disk"); EINVAL for any other
+    // target. The arguments are migrate_object()'s.
+    rawstd::Task<MigrateResult> migrate(
+        rawio::Queue& queue, const RawstdUUID& from, const RawstdUUID& to,
+        unsigned int parallel, unsigned int attempts,
+        const std::function<bool()>& cancelled,
+        const std::function<void(uint64_t done, uint64_t total)>& progress
+    ) const;
 
-    // Gives every chunk of an mds:// object `options.width` data copies
+    // Gives every chunk of an mds:// object `width` data copies
     // (docs/migration.md, "Changing the number of mirrors"); EINVAL for any
     // other target.
-    rawstd::Task<MigrateResult>
-    mirrors(rawio::Queue& queue, const MirrorsOptions& options) const;
+    rawstd::Task<MigrateResult> mirrors(
+        rawio::Queue& queue, unsigned int width, unsigned int parallel,
+        unsigned int attempts, const std::function<bool()>& cancelled,
+        const std::function<void(uint64_t done, uint64_t total)>& progress
+    ) const;
 
     // Makes `account` the owner of the object (docs/accounts.md): of every
     // member's own record and the MDS layout for an mds:// target. EINVAL for
