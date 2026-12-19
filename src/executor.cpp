@@ -95,6 +95,13 @@ rawstd::Task<Outcome> move_chunk(
         co_return Outcome::CANCELLED;
     }
     bool stopped = false;
+    // Whether the chunk was found to be another run's, and that run may still
+    // be at work. A plan taken over from a lapsed lease says it is not.
+    struct Foreign {
+        bool& busy;
+        bool value = false;
+        ~Foreign() { busy = busy || value; }
+    } foreign{busy};
     std::optional<std::chrono::steady_clock::time_point> busy_until;
     for (unsigned int attempt = 0; attempt < std::max(1u, attempts);
          ++attempt) {
@@ -104,6 +111,9 @@ rawstd::Task<Outcome> move_chunk(
                 plan =
                     co_await slot.plan_create(id, offset, operation_id, owner);
                 have_plan = true;
+                if (plan.generation > 1) {
+                    foreign.value = false;
+                }
             }
             ChunkMove move(queue, mds, plan, cancelled);
             co_await move.run();
@@ -115,7 +125,7 @@ rawstd::Task<Outcome> move_chunk(
         // Wait for it to finish, or for the lease to lapse if it died; the
         // wait is not a failed attempt.
         if (!have_plan && error == EBUSY) {
-            busy = true;
+            foreign.value = true;
             const auto now = std::chrono::steady_clock::now();
             if (!busy_until) {
                 busy_until = now + busy_limit;
@@ -137,6 +147,11 @@ rawstd::Task<Outcome> move_chunk(
         // No slot of the chunk is on the location the object leaves.
         if (!have_plan && error == ENODATA) {
             co_return Outcome::SKIPPED;
+        }
+        // Asked to stop while the try failed: the next would fail as late.
+        if (cancelled && cancelled()) {
+            stopped = true;
+            break;
         }
         rawstd_warning(
             "Chunk at %llu: attempt %u failed: %s\n",
