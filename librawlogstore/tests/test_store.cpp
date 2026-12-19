@@ -5880,6 +5880,153 @@ void test_incarnation_rejects_replacement_object() {
     std::cout << "[PASS] test_incarnation_rejects_replacement_object\n";
 }
 
+void test_sub_au_replay_prefix() {
+    StoreFormatConfig cfg{65536, 64, 24ULL << 20};
+    FaultInjectDevice dev(cfg.total_bytes);
+    auto store = Store::format(&dev, cfg);
+    assert(store && store->create_object(1, 1));
+    auto first = make_pattern(cfg.au_size, 1, 7);
+    assert(write_aus(*store, 1, 0, first.data(), 1) && store->flush());
+    auto slice = make_pattern(4096, 1, 8);
+    assert(store->write_bytes(1, 4096, slice.data(), slice.size()));
+    std::copy(slice.begin(), slice.end(), first.begin() + 4096);
+    assert(store->flush());
+
+    auto second = first;
+    slice = make_pattern(4096, 1, 9);
+    assert(store->write_bytes(1, 61440, slice.data(), slice.size()));
+    std::copy(slice.begin(), slice.end(), second.begin() + 61440);
+    size_t cuts = 0;
+    dev.before_flush = [&] {
+        const auto count = dev.pending_sector_count();
+        assert(count == 17); // One 64 KiB replacement and its META sector.
+        for (size_t drop = 0; drop <= count; ++drop) {
+            auto disk =
+                dev.simulate_power_loss([&](size_t i) { return i != drop; });
+            auto recovered = Store::open(disk.get());
+            std::vector<uint8_t> got(first.size());
+            assert(recovered && recovered->read(1, 0, got.data(), 1));
+            assert(got == (drop == count ? second : first));
+            ++cuts;
+        }
+    };
+    assert(store->flush() && cuts == 18);
+    std::cout << "[PASS] test_sub_au_replay_prefix\n";
+}
+
+void test_staging_rollover_replay() {
+    StoreFormatConfig cfg{4096, 64, 8ULL << 20};
+    FaultInjectDevice dev(cfg.total_bytes);
+    auto store = Store::format(&dev, cfg);
+    assert(store && store->create_object(1, 1088) && store->flush());
+    // Fill the rest of the META segment and leave only 64 staging slots.
+    auto prefix = make_pattern(4096, 960, 11);
+    assert(write_aus(*store, 1, 0, prefix.data(), 960));
+    for (unsigned i = 0; i < 6250; ++i)
+        assert(store->discard(1, 960, 1));
+    auto data = make_pattern(4096, 128, 12);
+    assert(write_aus(*store, 1, 960, data.data(), 128));
+    auto prior = dev.pending_sector_count();
+    assert(prior >= 960);
+    size_t cuts = 0;
+    dev.before_flush = [&] {
+        auto count = dev.pending_sector_count();
+        assert(count == prior + 130); // DATA, LINK and PUT batch
+        for (size_t drop = prior; drop <= count; ++drop) {
+            auto disk =
+                dev.simulate_power_loss([&](size_t i) { return i != drop; });
+            auto recovered = Store::open(disk.get());
+            std::vector<uint8_t> got(prefix.size());
+            assert(recovered && recovered->read(1, 0, got.data(), 960));
+            assert(got == prefix);
+            got.resize(data.size());
+            assert(recovered->read(1, 960, got.data(), 128));
+            assert(
+                got ==
+                (drop == count ? data : std::vector<uint8_t>(data.size()))
+            );
+            ++cuts;
+        }
+    };
+    assert(store->flush() && cuts == 131);
+    std::cout << "[PASS] test_staging_rollover_replay\n";
+}
+
+void test_reclaim_after_enospc() {
+    for (bool snapshot : {false, true}) {
+        StoreFormatConfig cfg{4096, 64, 8192 + 4 * 64 * 4096};
+        MemBlockDevice dev(cfg.total_bytes);
+        auto store = Store::format(&dev, cfg);
+        assert(
+            store && store->create_object(1, 64) && store->create_object(2, 64)
+        );
+        auto data = make_pattern(4096, 64, 17);
+        assert(write_aus(*store, 1, 0, data.data(), 64) && store->flush());
+        uint64_t gen = 0;
+        if (snapshot) {
+            assert(store->create_snapshot(1, gen));
+            assert(store->discard(1, 0, 64) && store->flush());
+        }
+        assert(store->write_bytes(2, 0, data.data(), 4096).error == ENOSPC);
+        std::vector<uint8_t> got(data.size());
+        assert(
+            store->read(1, 0, got.data(), 64, snapshot ? gen : kGenInfinity)
+        );
+        assert(got == data);
+        assert(
+            snapshot ? store->delete_snapshot(1, gen) : store->delete_object(1)
+        );
+        assert(store->flush());
+        store.reset();
+        store = Store::open(&dev);
+        assert(store && store->stats().live_aus == cfg.seg_aus);
+        data = make_pattern(4096, 64, 18);
+        assert(write_aus(*store, 2, 0, data.data(), 64) && store->flush());
+        store.reset();
+        store = Store::open(&dev);
+        assert(store && store->read(2, 0, got.data(), 64) && got == data);
+    }
+    std::cout << "[PASS] test_reclaim_after_enospc\n";
+}
+
+void test_shared_flush_failure() {
+    // Two partial writes share one DATA write. Fail DATA, META or FSYNC.
+    for (unsigned fail = 0; fail < 3; ++fail) {
+        StoreFormatConfig cfg{4096, 64, 2ULL << 20};
+        FailInjectMemDevice dev(cfg.total_bytes);
+        auto store = Store::format(&dev, cfg);
+        assert(store && store->create_object(1, 1) && store->flush());
+        auto data = make_pattern(4096, 1, 27);
+        assert(store->write_bytes(1, 0, data.data(), 2048));
+        assert(store->write_bytes(1, 2048, data.data() + 2048, 2048));
+        DeferredMemAsyncQueue q(&dev);
+        bool done[3]{};
+        for (auto& completed : done) {
+            store->flush_async(&q, [&](bool ok) {
+                assert(!ok && store->faulted() && !completed);
+                completed = true;
+            });
+        }
+        assert(q.writes_submitted == 2 && q.ready() == 2);
+        if (fail == 2)
+            dev.fail_flush_number = 1;
+        else {
+            dev.fail_next_pwrite = true;
+            q.run_one(fail);
+        }
+        q.submit_and_poll(1);
+        assert(done[0] && done[1] && done[2] && !q.ready());
+        assert(!dev.fail_next_pwrite && !dev.fail_flush_number);
+        assert(!store->write_bytes(1, 0, data.data(), data.size()));
+        store.reset();
+        store = Store::open(&dev);
+        std::vector<uint8_t> got(4096);
+        assert(store && store->read(1, 0, got.data(), 1));
+        // The memory device retains every successful write even on FSYNC error.
+        assert(got == (fail == 2 ? data : std::vector<uint8_t>(4096)));
+    }
+    std::cout << "[PASS] test_shared_flush_failure\n";
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -5894,6 +6041,10 @@ int main(int argc, char** argv) {
     }
     if (argc != 1)
         return 2;
+    test_sub_au_replay_prefix();
+    test_staging_rollover_replay();
+    test_reclaim_after_enospc();
+    test_shared_flush_failure();
     test_snapshot_generation_width();
     test_full_au_replaces_cached_slice();
     test_staging_budget();
