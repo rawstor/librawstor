@@ -488,8 +488,8 @@ TEST(QuorumRecoveryTest, a_recreated_copy_counts_once_resynced) {
 }
 
 // A set with no sync id yet tells a recreated copy from one holding data by
-// nothing in its records: until resynced it has no vote.
-TEST(QuorumRecoveryTest, a_blank_copy_is_no_source_of_a_legacy_set) {
+// nothing in its records.
+TEST(QuorumRecoveryTest, a_set_with_no_sync_id_is_not_recovered) {
     auto queue = rawio::Queue::create(64);
     rawstor::tests::TmpDir dirs[3];
     const std::string uuid = "00000000-0000-7000-8000-000000000919";
@@ -538,17 +538,17 @@ TEST(QuorumRecoveryTest, a_blank_copy_is_no_source_of_a_legacy_set) {
         std::system_error
     );
 
-    // The blank copy and one with data are no quorum of copies to trust.
+    // Nothing tells the blank copy from the ones with data: the chunk stays
+    // frozen, and they keep it.
+    start(1);
     start(2);
-    for (int i = 0; i < 10; ++i) {
+    for (int i = 0; i < 20; ++i) {
         pause(*queue);
     }
-    EXPECT_TRUE(catches_up(*queue, dirs[2], uuid, 0, ping));
-
-    start(1);
-    for (size_t i = 0; i < 3; ++i) {
-        EXPECT_TRUE(catches_up(*queue, dirs[i], uuid, 0, ping)) << i;
-    }
+    EXPECT_THROW(
+        run(*queue, object->pwrite(ping.data(), ping.size(), 8, false)),
+        std::system_error
+    );
     std::string data(4, '\0');
     EXPECT_EQ(
         eventually(
@@ -557,6 +557,8 @@ TEST(QuorumRecoveryTest, a_blank_copy_is_no_source_of_a_legacy_set) {
         0
     );
     EXPECT_EQ(data, ping);
+    EXPECT_TRUE(catches_up(*queue, dirs[1], uuid, 0, ping));
+    EXPECT_TRUE(catches_up(*queue, dirs[2], uuid, 0, ping));
 
     run(*queue, object->close());
 }

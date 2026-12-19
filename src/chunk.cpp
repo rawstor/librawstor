@@ -731,8 +731,6 @@ private:
     std::atomic<size_t> _reference{static_cast<size_t>(-1)};
     // Members a joint membership is taking out of the chunk.
     std::vector<bool> _leaving;
-    // Copies created empty that no resync has filled yet.
-    std::vector<bool> _blank;
     std::unique_ptr<MirrorResync> _resync;
     uint64_t _resync_generation = 0;
     uint64_t _resync_committed = 0;
@@ -786,7 +784,6 @@ public:
         _locations(locations),
         _unhealed(locations.size(), false),
         _leaving(locations.size(), false),
-        _blank(locations.size(), false),
         _proposer_id(random_sync_id()),
         _proposer(_proposer_id, locations.size()),
         _voters(std::make_shared<const Voters>(locations.size())) {
@@ -827,14 +824,6 @@ public:
     }
     void set_leaving_locked(const std::vector<bool>& leaving) {
         _leaving = leaving;
-    }
-    void set_blank(size_t member) {
-        std::lock_guard<std::mutex> guard(_mutex);
-        _blank[member] = true;
-    }
-    bool blank(size_t member) {
-        std::lock_guard<std::mutex> guard(_mutex);
-        return _blank[member];
     }
     bool leaving_locked(size_t member) const noexcept {
         return _leaving[member];
@@ -1256,7 +1245,6 @@ public:
             begin_exclusion_locked(member);
         } else {
             _states[member]->set(MemberState::IN_SYNC);
-            _blank[member] = false;
             if (_frozen.load(std::memory_order_acquire) && !_below_quorum()) {
                 rawstd_info(
                     "Mirror write quorum restored: unfreezing writes\n"
@@ -2060,11 +2048,6 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     std::vector<bool> recreate = missing;
     for (size_t i = 0; i < recreate.size(); ++i) {
         recreate[i] = recreate[i] && !leaving[i];
-    }
-    for (size_t i = 0; i < recreate.size(); ++i) {
-        if (recreate[i]) {
-            control->set_blank(i);
-        }
     }
     co_await recreate_missing(
         queue, locations, id, offset, flags, version_id, slots, metas, opened,
@@ -5088,7 +5071,10 @@ rawstd::DetachedTask Chunk::_probe_tick() {
     const RawstdUUID session =
         _members[idx].slot ? _members[idx].slot->session_id() : RawstdUUID{};
 
+    const uint64_t recoveries = _control->recoveries();
+
     std::unique_ptr<Slot> slot;
+    RawstorObjectMeta meta;
     int error = 0;
     try {
         slot = co_await Slot::create(queue, location);
@@ -5097,7 +5083,6 @@ rawstd::DetachedTask Chunk::_probe_tick() {
         }
         // The probe only ever runs for a writable, live chunk (READONLY
         // never starts it, the constructor's own check).
-        RawstorObjectMeta meta;
         bool missing = false;
         try {
             meta = co_await open_member(
@@ -5116,9 +5101,6 @@ rawstd::DetachedTask Chunk::_probe_tick() {
             if (_below_write_quorum(_quorum_members())) {
                 RAWSTD_THROW_SYSTEM_ERROR(ENOTCONN);
             }
-            // Marked before the copy exists: a recovery may read it as soon
-            // as it does.
-            _control->set_blank(idx);
             co_await slot->create(
                 id, offset, spec,
                 data_io ? RAWSTOR_MEMBER_DATA : RAWSTOR_MEMBER_WITNESS, owner
@@ -5129,9 +5111,6 @@ rawstd::DetachedTask Chunk::_probe_tick() {
         }
         if (!same_spec(meta.spec, spec, managed)) {
             RAWSTD_THROW_SYSTEM_ERROR(ENOTRECOVERABLE);
-        }
-        if (!alive.expired() && !_closing) {
-            _members[idx].meta = meta;
         }
     } catch (const std::system_error& e) {
         error = e.code().value();
@@ -5147,10 +5126,13 @@ rawstd::DetachedTask Chunk::_probe_tick() {
     _probe_pending = false;
 
     // The next tick retries; a closing object's _members may already be
-    // gone.
-    if (error || _closing) {
+    // gone. A quorum lost meanwhile leaves the member to _recover(), whose
+    // verdict on the copy is the newer one.
+    if (error || _closing || _control->frozen() ||
+        _control->recoveries() != recoveries) {
         co_return;
     }
+    _members[idx].meta = meta;
 
     _install_slot(_members[idx], std::move(slot));
     _members[idx].reconnects_seen = 0;
@@ -5254,21 +5236,30 @@ rawstd::DetachedTask Chunk::_recover() {
                     found && same_spec(metas[i].spec, _spec, _mds.has_value());
                 if (found) {
                     m.meta = metas[i];
-                    // Judged by its record, as at any open, but for a copy
-                    // still empty in a set whose records cannot tell.
-                    m.recreated =
-                        c.blank(i) && metas[i].config.sync_history[0] == 0;
+                    // Judged by its record from now on, as at any open.
+                    m.recreated = false;
                 }
             }
+            // A copy made anew, by this process or another, has no sync
+            // id. A set none of whose answers carries one cannot tell it
+            // from a copy with data, and stays frozen.
+            bool identified = false;
+            for (const Member& m : _members) {
+                identified |=
+                    m.reachable && m.meta.config.sync_history[0] != 0 &&
+                    m.meta.config.role != RAWSTOR_OBJECT_MEMBER_SYNCING;
+            }
             try {
-                for (size_t i = 0; i < _members.size(); ++i) {
+                for (size_t i = 0; identified && i < _members.size(); ++i) {
                     if (_members[i].reachable &&
                         metas[i].config.epoch > c.epoch()) {
                         _expect_membership(MirrorConfig{metas[i].config, {}});
                     }
                 }
-                _reconcile_sync_set();
-                recovered = true;
+                if (identified) {
+                    _reconcile_sync_set();
+                    recovered = true;
+                }
             } catch (const std::exception& e) {
                 rawstd_debug(
                     "Mirror recovery not possible yet: %s\n", e.what()
