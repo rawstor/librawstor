@@ -39,6 +39,12 @@ deciding how to deploy.
   database owned by one `rawstor-mds` per cluster. It is not in the data path,
   and the layout can be rebuilt from the OSTs with `rawstor-mds --reconstruct`.
   See [MDS design](mds.md#mds-server-v1-single-instance).
+- **A finished migration is not checked against the layout.** A run reports
+  what its own pass over the chunks did, and the MDS does not verify that the
+  object left the location: a resize that finishes while another run of the
+  same migration still works can put a new chunk there. Give the location
+  weight 0 before migrating off it, and check it holds nothing of the object
+  before taking it away. See [Migration](migration.md#weight-0-and-draining).
 - **No migration with mTLS.** `rawstor object migrate` takes an `admin`
   certificate, and the command itself copies the data, which a provider may not
   read or write; so the new copy is not filled and the chunk stays where it was.
