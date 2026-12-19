@@ -59,7 +59,12 @@ int rawstor_cli_export(const char* target, const char* path, int force) {
     rawstor_cli_op_destroy(&op);
     rawstor_cli_progress_end((int)result);
     if (result == -ECANCELED) {
-        fprintf(stderr, "Interrupted: %s is incomplete\n", path);
+        fprintf(
+            stderr,
+            "Interrupted: the export did not complete; %s may be "
+            "incomplete\n",
+            path
+        );
         return 128 + SIGINT;
     }
     if (result < 0) {
