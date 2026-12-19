@@ -126,8 +126,8 @@ deciding how to deploy.
 ## Platform
 
 - **Linux with `io_uring`.** The default I/O engine needs a kernel that allows
-  it (`kernel.io_uring_disabled`); a build `--without-liburing` uses a `poll()`
-  fallback. Some Ubuntu kernels fail to register provided buffer rings; see
+  it (`kernel.io_uring_disabled`); a build `--without-liburing` uses the
+  `libc` engine instead (`poll()` and a thread pool for blocking calls). Some Ubuntu kernels fail to register provided buffer rings; see
   [Troubleshooting](troubleshooting.md).
 - **VDUSE is Linux-only** and needs the `vduse` kernel module and
   `CAP_NET_ADMIN` to attach the device to the vDPA bus.

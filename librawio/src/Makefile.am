@@ -37,11 +37,24 @@ if WITH_LIBURING
                            uring_queue.hpp
     librawio_la_LIBADD += $(LIBURING_LIBS)
 else
-    librawio_la_SOURCES += poll_event.cpp \
-                           poll_event.hpp \
-                           poll_queue.cpp \
-                           poll_queue.hpp \
-                           poll_session.cpp \
-                           poll_session.hpp \
-                           poll_stream_backend.hpp
+    AM_CFLAGS += -pthread
+    AM_CXXFLAGS += -pthread
+    librawio_la_SOURCES += libc_op.hpp \
+                           libc_pool.cpp \
+                           libc_pool.hpp \
+                           libc_queue.cpp \
+                           libc_queue.hpp \
+                           libc_stream.cpp \
+                           libc_stream.hpp
+    librawio_la_LIBADD += -lpthread
 endif
+
+
+# The poll() backend is not part of any build.
+EXTRA_DIST = poll_event.cpp \
+             poll_event.hpp \
+             poll_queue.cpp \
+             poll_queue.hpp \
+             poll_session.cpp \
+             poll_session.hpp \
+             poll_stream_backend.hpp

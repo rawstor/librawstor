@@ -42,7 +42,9 @@ The two headline consumers are:
 - **RawIO**: `librawio`'s internal async I/O abstraction (`rawio::Queue`),
   with two interchangeable backends selected at `configure` time:
   `rawio::uring` (io_uring, default, requires liburing >= 2.3) and
-  `rawio::poll` (`poll()`-based fallback, `--without-liburing`). Fully
+  `rawio::libc` (`poll()` plus a per-`Queue` thread pool for blocking
+  calls, `--without-liburing`; `librawio/src/poll_*` is kept in the tree
+  but not built). Fully
   C++20-coroutine-based: single-shot ops (`read`/`write`/`accept`/...)
   return a `co_await`-able `Queue::Awaitable<T>`; the 3 multishot ops
   (`poll_multishot`/`accept_multishot`/`recv_multishot`) return a
@@ -57,12 +59,12 @@ The two headline consumers are:
   (`include/rawstor/rawio.h`) is unchanged (function-pointer callbacks);
   `librawio/src/rawio.cpp` is a thin coroutine-to-callback adapter over
   the C++ API, using `rawstd::task<T>`/`rawstd::detached_task`
-  (`librawstd/include/rawstd/coro.hpp`) under the hood. Each backend keeps
-  a per-`Queue` `_dispatch_generation` counter so a multishot registration
-  can tell a real new event apart from a same-batch duplicate completion
-  (io_uring's `IORING_POLL_ADD_MULTI` and the `poll()` backend can
-  otherwise redeliver "readable" more than once per batch for a single
-  registration).
+  (`librawstd/include/rawstd/coro.hpp`) under the hood. A multishot
+  registration must not take the same readiness twice: io_uring's
+  `IORING_POLL_ADD_MULTI` can redeliver "readable" within one reap batch,
+  which the uring backend collapses with its per-`Queue`
+  `_dispatch_generation` counter, while the libc backend does not poll for a
+  registration whose completion is still undispatched.
 
 ## Layout
 
@@ -125,7 +127,7 @@ Notable `configure` flags:
 | `--enable-debug` / `--enable-trace` | raise `RAWSTD_LOGLEVEL` |
 | `--enable-asan` | build with `-fsanitize=address` |
 | `--disable-telemetry` | skip collecting/reporting I/O latency/queue-depth stats (collected by default, reported on `rawstor_terminate()`) |
-| `--without-liburing` | use librawio's `poll()` backend instead of io_uring |
+| `--without-liburing` | use librawio's `libc` backend instead of io_uring |
 | `--without-libxxhash` | disable xxhash support |
 | `--without-python3` | skip `pyrawstor` |
 | `--disable-tests` | skip building all `tests/` subdirs |
@@ -168,7 +170,7 @@ and builds/tests across the deb/rpm packaging matrix
 (Ubuntu 24.04/26.04, AlmaLinux 9/10); `perftest.yml` runs fio-based
 performance tests on every push against an `mds://` object whose one
 store is either a local `file://` directory or a `rawstor-ost`
-(the `file`/`ost` backends), across the io_uring/poll RawIO backends.
+(the `file`/`ost` backends), across the io_uring/libc RawIO backends.
 
 ## Code style
 
@@ -239,7 +241,7 @@ store is either a local `file://` directory or a `rawstor-ost`
 
 - macOS compatibility matters: everything outside `librawio`'s io_uring
   backend (`uring_queue.*`, inherently Linux-only) should stay buildable
-  on macOS, which means `--without-liburing` (the `poll()` backend) there.
+  on macOS, which means `--without-liburing` (the `libc` backend) there.
   Avoid Linux-only APIs (e.g. `eventfd()`/`<sys/eventfd.h>`, `pipe2()`) in
   portable code and tests — prefer a portable equivalent (e.g. a plain
   `pipe()` + `fcntl(O_NONBLOCK)`) when one exists. For the rare case where
@@ -273,7 +275,7 @@ store is either a local `file://` directory or a `rawstor-ost`
   published by the device side, or the driver can stop kicking
   permanently once it believes no one is listening.
 - A multishot poll registration (io_uring `IORING_POLL_ADD_MULTI`, or the
-  `poll` backend's multishot path) can legitimately deliver more than one
+  `libc` backend's multishot path) can legitimately deliver more than one
   "readable" completion per reap batch for the same fd (e.g. an eventfd
   written to multiple times before it's drained) — a stream consumer
   (`while (auto x = co_await stream.next())`) that reacts to every
