@@ -497,7 +497,7 @@ The reader can reopen the object to resolve the current membership.
 
 | Failure | Result |
 |---|---|
-| Executor dies before the commit | Its resync lease runs out; another writer excludes the added members, which stay non-voters. Its plan lease runs out; the same command resumes the plan (the resync starts over, F8); Ctrl-C of a live run drops it ([Stopping a run](#stopping-a-run)) |
+| Executor dies before the commit | Its resync lease runs out; another writer excludes the added members, which stay non-voters. Its plan lease runs out; the same command resumes the plan (the resync starts over, F8); Ctrl-C of that run drops it once the run has taken the plan over, and leaves it pending while the run still waits for the lease ([Stopping a run](#stopping-a-run)) |
 | Executor dies while sending the commit | Only added members hold it: void, `S` goes on. A member of `S` holds it: every added member does too, and the next reader that meets it completes it ([Completing a commit](#completing-a-commit)) |
 | Executor dies after the commit, before publish or close | The register has `S'`; writers already run on it. Resuming finds the commit in the value, publishes and closes the plan |
 | MDS unreachable | Plan creation and publish wait. Writers are affected only if they need to resolve an unknown membership revision |
@@ -963,14 +963,17 @@ stops it cleanly; a second one leaves at once.
 - No chunk is started after the signal.
 - A chunk that has not reached its commit is given up: the conditional abort
   decision, `OBJ_PLAN_ABORT`, then the added members' volumes are released.
-  The chunk is as it was.
+  The chunk is as it was. An abort that does not reach a majority of the old
+  voters fails: it is logged, and the plan stays for another run.
 - A chunk whose commit was decided is finished (publish, settle, close,
   release), as a decided commit cannot be undone. The command may take a few
   seconds after the signal for that.
-- A `mirrors` operation is aborted and finished, so that `width` stays what it
-  was; a `migrate` is finished, with the chunks moved so far left moved. The
-  exit status is nonzero and the chunks left as they were are counted. Moving
-  back is another `migrate`.
+- A run that leaves chunks unchanged ends its operation: a `mirrors` operation
+  is aborted and finished, so that `width` stays what it was; a `migrate` is
+  finished, with the chunks moved so far left moved. The exit status is
+  nonzero and the chunks left as they were are counted. Moving back is another
+  `migrate`. A signal that comes too late to leave any chunk unchanged lets
+  the run succeed.
 
 A run that cannot be stopped this way (`SIGKILL`, a lost host) leaves its plans
 until their leases lapse. Running the command again resumes them; the plan of
@@ -987,7 +990,7 @@ a chunk is not held against the operator longer than that.
 | An added member does not accept the commit, or a writer left it out after its fill | The executor sends nothing to `S`, the commit is void; it retries, then counts it as a failed attempt | As for a failing fill |
 | `S'` loses its majority after the commit | The chunk is not writable, as after any lost majority; the plan stays committed and cannot be aborted | Bring the members back; the run resumes and publishes |
 | The MDS is unreachable | Plan creation, claim, renewal and publish wait with backoff. A lease is counted by the MDS and survives its restart, so an executor that could not renew during an outage may find its plans claimed when the MDS is back | Nothing; the run goes on, or another one has taken over |
-| A leaving location cannot be released (dead, unreachable) | The plan stays in `releasing` and is retried by later runs of an operation on the object; the layout and the version records no longer name it, so drain status is 0 and the entry can leave the topology | Nothing, or remove the entry: its volume is garbage on a location that is gone |
+| A leaving location cannot be released (dead, unreachable) | The plan stays in `releasing` and is retried by later runs of an operation on the object; the layout and the version records no longer name it, so drain status is 0. The pending release keeps the location's entry in the topology until it is done | Bring the location back and run an operation on the object again; there is no command that drops the release of a location that is gone |
 | An `ALLOCATE` meets a copy of another plan | The executor stops on that chunk without touching the copy and records the error in the operation. On an OST the MDS binds the copy back or releases it after its member digest reports it ([A copy of an unknown plan](#idempotency)), and a later run goes on | On a `file://` location, or a copy the MDS keeps and reports: check the copy, bind it back or remove it with an unbounded `RELEASE`, run again |
 | Settle fails (`S'` briefly short of a majority) | Retried. Until it succeeds every decision needs both majorities ([Completing a commit](#completing-a-commit)) | Nothing |
 
