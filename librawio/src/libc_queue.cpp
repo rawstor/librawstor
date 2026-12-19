@@ -132,6 +132,31 @@ ssize_t pwritev_one(
 #endif
 }
 
+// Reads what the page cache holds, without waiting for the disk. Anything
+// short of the whole `length` is -EAGAIN: the pool then does the read as
+// asked, and reports what is wrong with it, if anything.
+ssize_t preadv_cached(
+    int fd, const iovec* iov, unsigned int niov, off_t offset, size_t length
+) noexcept {
+#if defined(RAWSTD_ON_LINUX)
+    if (offset >= 0) {
+        ssize_t res = rawio::libc::syscall_result(
+            ::preadv2(fd, iov, niov, offset, RWF_NOWAIT)
+        );
+        if (res >= 0 && static_cast<size_t>(res) == length) {
+            return res;
+        }
+    }
+#else
+    (void)fd;
+    (void)iov;
+    (void)niov;
+    (void)offset;
+    (void)length;
+#endif
+    return -EAGAIN;
+}
+
 } // namespace
 
 namespace rawio {
@@ -271,7 +296,8 @@ void Queue::_account(Op::Kind direction, int fd) {
 
 rawio::Awaitable<size_t> Queue::_submit_io(
     Op::Kind direction, int fd, size_t length,
-    const rawstd::TraceEvent& trace_event, std::function<ssize_t()>&& run
+    const rawstd::TraceEvent& trace_event, std::function<ssize_t()>&& run,
+    std::function<ssize_t()>&& try_now
 ) {
     _account(direction, fd);
 
@@ -283,6 +309,7 @@ rawio::Awaitable<size_t> Queue::_submit_io(
     op->mask = direction == Op::Kind::Read ? POLLIN : POLLOUT;
     if (is_disk(fd)) {
         op->kind = Op::Kind::Blocking;
+        op->try_now = std::move(try_now);
     }
     return _submit_one<size_t>(std::move(op));
 }
@@ -311,9 +338,15 @@ void Queue::_start(OpPtr op) {
         _complete(op, op->run());
         break;
 
-    case Op::Kind::Blocking:
-        _start_blocking(std::move(op));
+    case Op::Kind::Blocking: {
+        ssize_t res = op->try_now ? op->try_now() : -EAGAIN;
+        if (res == -EAGAIN) {
+            _start_blocking(std::move(op));
+        } else {
+            _complete(op, res);
+        }
         break;
+    }
 
     case Op::Kind::Close:
         if (_pool_fds.count(op->fd)) {
@@ -974,20 +1007,28 @@ Queue::pread(int fd, void* buf, size_t size, off_t offset) {
         ),
         [fd, buf, size, offset]() {
             return syscall_result(::pread(fd, buf, size, offset));
+        },
+        [fd, buf, size, offset]() {
+            iovec iov{.iov_base = buf, .iov_len = size};
+            return preadv_cached(fd, &iov, 1, offset, size);
         }
     );
 }
 
 rawio::Awaitable<size_t>
 Queue::preadv(int fd, iovec* iov, unsigned int niov, off_t offset) {
+    size_t size = rawstd_iovec_size(iov, niov);
     return _submit_io(
-        Op::Kind::Read, fd, rawstd_iovec_size(iov, niov),
+        Op::Kind::Read, fd, size,
         RAWSTD_TRACE_EVENT(
             '|', "fd = %d, niov = %u, offset = %jd\n", fd, niov,
             (intmax_t)offset
         ),
         [fd, iov, niov, offset]() {
             return syscall_result(::preadv(fd, iov, niov, offset));
+        },
+        [fd, iov, niov, offset, size]() {
+            return preadv_cached(fd, iov, niov, offset, size);
         }
     );
 }

@@ -52,6 +52,10 @@ struct Op {
     // -EAGAIN from a Read or a Write leaves it waiting for the fd.
     std::function<ssize_t()> run;
 
+    // Blocking reads only: does the operation on the queue's thread if it
+    // can without waiting for the disk, -EAGAIN if it can not.
+    std::function<ssize_t()> try_now;
+
     // Poll: the events asked for.
     unsigned int mask = 0;
 

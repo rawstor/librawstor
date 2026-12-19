@@ -25,7 +25,8 @@ namespace libc {
  * the submission queue and started by the next wait()/wait_timeout(), in
  * submission order. From there it either waits for its fd in ::poll() and
  * runs on the queue's thread, or runs on a thread of the queue's own pool,
- * if it can block (files, block devices, path operations). Either way its
+ * if it can block (files, block devices, path operations); a positional read
+ * the page cache can serve whole is done right away. Either way its
  * outcome goes to the completion queue, which wait()/wait_timeout()
  * dispatches.
  *
@@ -88,7 +89,8 @@ private:
     // the pool.
     rawio::Awaitable<size_t> _submit_io(
         Op::Kind direction, int fd, size_t length,
-        const rawstd::TraceEvent& trace_event, std::function<ssize_t()>&& run
+        const rawstd::TraceEvent& trace_event, std::function<ssize_t()>&& run,
+        std::function<ssize_t()>&& try_now = {}
     );
 
     void _account(Op::Kind direction, int fd);
