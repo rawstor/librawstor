@@ -1329,8 +1329,13 @@ static PyObject* move_op_wait(MoveOp* move, int sres) {
         while (!move->op.done) {
             int wres = rawio_wait(move->op.queue);
             if (wres < 0 && wres != -EINTR) {
+                // The run is told to stop and waited for, unless the queue
+                // fails again.
+                if (res < 0) {
+                    break;
+                }
                 res = wres;
-                break;
+                __atomic_store_n(&move->cancel, 1, __ATOMIC_RELAXED);
             }
             if (PyErr_CheckSignals() < 0) {
                 move_op_fail(move);

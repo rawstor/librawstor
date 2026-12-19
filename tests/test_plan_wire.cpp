@@ -303,6 +303,12 @@ protected:
             at += sizeof(release) + release.location_len;
             ret.push_back(release);
         }
+        // The records and their locations are the whole reply.
+        size_t taken = 0;
+        for (const RawstorFrameObjReleasePayload& release : ret) {
+            taken += sizeof(release) + release.location_len;
+        }
+        EXPECT_EQ(taken, response.data.size());
         return ret;
     }
 };
@@ -603,6 +609,9 @@ protected:
     // An object on the OST, holding "before", and a plan to move it.
     void SetUp() override {
         prepare();
+        if (HasFatalFailure()) {
+            return;
+        }
         allocate_new();
     }
 
@@ -1331,7 +1340,8 @@ TEST_F(ExecutorTest, a_change_another_run_gave_up_is_not_reported_as_done) {
     MirroredObject o(1, 8970);
     rawstor::MirrorsOptions options;
     options.width = 2;
-    options.progress = [&o](uint64_t, uint64_t) {
+    bool given_up = false;
+    options.progress = [&o, &given_up](uint64_t, uint64_t) {
         auto queue = rawio::Queue::create(16);
         auto mds =
             run(*queue,
@@ -1345,13 +1355,22 @@ TEST_F(ExecutorTest, a_change_another_run_gave_up_is_not_reported_as_done) {
         const auto operation = run(*queue, mds->operation_start(ask));
         run(*queue, mds->operation_abort(o.id, operation.operation_id));
         run(*queue, mds->close());
+        given_up = true;
     };
-    EXPECT_THROW(
+    try {
         run(*o.queue, rawstor::mirrors_object(
                           *o.queue, rawstd::URI(o.env.location()), o.id, options
-                      )),
-        std::system_error
-    );
+                      ));
+        FAIL() << "the change was reported as done";
+    } catch (const std::system_error& e) {
+        EXPECT_EQ(e.code().value(), ECANCELED);
+    }
+    EXPECT_TRUE(given_up);
+    auto mds =
+        run(*o.queue,
+            rawstor::Slot::create(*o.queue, rawstd::URI(o.env.location())));
+    EXPECT_EQ(run(*o.queue, mds->resolve_shape(o.id)).width, 1);
+    run(*o.queue, mds->close());
 }
 
 // The destination of the plan answers nobody.

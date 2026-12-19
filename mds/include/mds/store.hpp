@@ -574,8 +574,9 @@ public:
      * plan has another generation. ENOENT for an
      * unknown object, chunk or operation, ECANCELED for a chunk with no plan
      * unless the operation is running, ESTALE when the object has another one,
-     * ENODATA when the chunk has nothing to change, EBUSY when a member that
-     * would leave holds a version, EINVAL for a destination the chunk cannot
+     * ENODATA when the chunk has nothing to change, EBUSY while the plan of
+     * another owner holds its lease, ETXTBSY when a member that would leave
+     * holds a version, EINVAL for a destination the chunk cannot
      * take, for a placement that is unsatisfiable and for a change that needs
      * more than RAWSTOR_OBJECT_MAX_WIDTH members at once.
      */
