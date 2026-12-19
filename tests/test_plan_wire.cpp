@@ -788,6 +788,12 @@ protected:
         }
     }
 
+    RawstdUUID account() const {
+        RawstdUUID ret;
+        memcpy(ret.bytes, _before.account_id, sizeof(ret.bytes));
+        return ret;
+    }
+
     bool gone(const rawstd::URI& location) {
         return meta(location).state == RAWSTOR_OBJECT_SYNC_STATE_UNREACHABLE;
     }
@@ -802,7 +808,7 @@ protected:
         rawstor::ChunkMove executor(
             *_queue, rawstd::URI(_env.location()), _plan
         );
-        run(*_queue, executor.run());
+        run(*_queue, executor.run(account()));
     }
 };
 
@@ -1266,7 +1272,7 @@ TEST_F(ExecutorTest, a_member_left_out_after_the_fill_is_not_committed) {
     rawstor::ChunkMove executor(
         *_queue, rawstd::URI(_env.location()), _plan, leave_out
     );
-    EXPECT_THROW(run(*_queue, executor.run()), std::system_error);
+    EXPECT_THROW(run(*_queue, executor.run(account())), std::system_error);
     EXPECT_TRUE(left_out);
     EXPECT_FALSE(
         memcmp(meta(_new).config.revision, _plan.joint_revision, 16) == 0
@@ -1437,6 +1443,31 @@ TEST_F(ExecutorTest, a_plan_an_earlier_owner_aborted_is_given_up) {
                      ));
     EXPECT_EQ(second.moved, 1u);
     EXPECT_EQ(read(*_queue, object()), "before");
+}
+
+// The copy an operation makes is the owner's the MDS names, which a copy a
+// transfer has not reached does not say.
+TEST_F(ExecutorTest, a_new_copy_belongs_to_the_owner_the_mds_names) {
+    auto old = run(*_queue, rawstor::Slot::create(*_queue, _old));
+    run(*_queue, old->set_owner(_id, 0, make_id()));
+    run(*_queue, old->close());
+
+    rawstor::MigrateOptions options;
+    options.from = _from;
+    options.to = _local.id;
+    options.attempts = 1;
+    const rawstor::MigrateResult result =
+        run(*_queue, rawstor::migrate_object(
+                         *_queue, rawstd::URI(_env.location()), _id, options
+                     ));
+    ASSERT_EQ(result.moved, 1u);
+    EXPECT_EQ(
+        memcmp(
+            meta(_new).account_id, _before.account_id,
+            sizeof(_before.account_id)
+        ),
+        0
+    );
 }
 
 // A second run of the same plan finds it done.

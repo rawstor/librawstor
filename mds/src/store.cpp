@@ -3487,8 +3487,10 @@ RawstdUUID ObjectStore::transfer(
         // object is gone.
         return existing_owner(*_db, id);
     }
-    // The chunks a resize is making are written for the owner it was told.
-    if (resize_size(*_db, id)) {
+    // The chunk copies an operation is making are written for the owner it was
+    // told, and are not in the layout a transfer writes the owner to.
+    if (const std::optional<Operation> operation = load_operation(*_db, id);
+        operation && operation->state != OperationState::done) {
         RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
     }
     auto update = _db->prepare(

@@ -2398,7 +2398,7 @@ TEST_F(
     move.object = object;
     move.type = OperationType::migrate;
     move.from = slot_ost;
-    store.operation_start(RawstdUUID{}, move);
+    const Operation migration = store.operation_start(RawstdUUID{}, move);
     for (RawstorCommandType command :
          {RAWSTOR_CMD_OBJ_OPERATION_ABORT, RAWSTOR_CMD_OBJ_OPERATION_FINISH}) {
         SCOPED_TRACE(command);
@@ -2438,6 +2438,8 @@ TEST_F(
         store.authorize(&peer, RAWSTOR_CMD_RESOLVE_OBJECT, object).permissions,
         RAWSTOR_PERM_READ
     );
+    store.operation_abort(make_id(), object, migration.id);
+    store.operation_finish(make_id(), object, migration.id);
     store.transfer(make_id(), object, other);
     error(ENOENT, [&] {
         store.authorize(&peer, RAWSTOR_CMD_RESOLVE_OBJECT, object);
@@ -4332,4 +4334,28 @@ TEST_F(PlanTest, the_records_of_a_plan_are_not_members_of_the_object) {
     store.plan_publish(make_id(), plan.plan_id, 1);
     EXPECT_EQ(store.members_on(b).size(), 1u);
     EXPECT_TRUE(store.members_on(a).empty());
+}
+
+// An operation makes chunk copies for the owner the object has, and a transfer
+// writes only the published ones.
+TEST_F(ObjectStoreTest, an_object_is_not_transferred_while_it_is_changed) {
+    ObjectStore& store = make_store();
+    const RawstdUUID id = make_id();
+    const RawstdUUID other = make_id();
+    store.create(
+        RawstdUUID{}, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
+    );
+
+    const Operation started =
+        store.operation_start(make_id(), mirrors_of(id, 2));
+    EXPECT_EQ(
+        errno_of([&] { store.transfer(RawstdUUID{}, id, other); }), EBUSY
+    );
+    store.operation_abort(make_id(), id, started.id);
+    EXPECT_EQ(
+        errno_of([&] { store.transfer(RawstdUUID{}, id, other); }), EBUSY
+    );
+    store.operation_finish(make_id(), id, started.id);
+    const RawstdUUID owner = store.transfer(RawstdUUID{}, id, other);
+    EXPECT_EQ(rawstd_uuid_cmp(&owner, &other), 0);
 }

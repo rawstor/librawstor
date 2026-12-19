@@ -291,7 +291,7 @@ rawstd::Task<void> ChunkMove::_close() {
     }
 }
 
-rawstd::Task<void> ChunkMove::_allocate() {
+rawstd::Task<void> ChunkMove::_allocate(const RawstdUUID& account) {
     const RawstorObjectMeta* known = nullptr;
     RawstorObjectMeta meta{};
     for (Member& member : _members) {
@@ -317,9 +317,6 @@ rawstd::Task<void> ChunkMove::_allocate() {
     for (const Member& member : _members) {
         spec.width += member.target && member.role == RAWSTOR_MEMBER_DATA;
     }
-    RawstdUUID owner;
-    memcpy(owner.bytes, meta.account_id, sizeof(owner.bytes));
-
     for (Member& member : _members) {
         if (!member.added()) {
             continue;
@@ -330,7 +327,7 @@ rawstd::Task<void> ChunkMove::_allocate() {
         bool exists = false;
         try {
             co_await member.slot->create(
-                _object, _offset, spec, member.role, owner
+                _object, _offset, spec, member.role, account
             );
         } catch (const std::system_error& e) {
             if (e.code().value() != EEXIST) {
@@ -663,7 +660,7 @@ rawstd::Task<bool> ChunkMove::_committed() {
     co_return same(now.membership.revision.bytes, _plan.settled_revision);
 }
 
-rawstd::Task<void> ChunkMove::run() {
+rawstd::Task<void> ChunkMove::run(const RawstdUUID& account) {
     if (_plan.state == RAWSTOR_OBJ_PLAN_CLOSED ||
         _plan.state == RAWSTOR_OBJ_PLAN_ABORTED) {
         co_return;
@@ -681,7 +678,7 @@ rawstd::Task<void> ChunkMove::run() {
         }
         if (_plan.state == RAWSTOR_OBJ_PLAN_CREATED) {
             _check_cancelled();
-            co_await _allocate();
+            co_await _allocate(account);
             _check_cancelled();
             // A commit found under way has its members filled already.
             if (!co_await _add()) {

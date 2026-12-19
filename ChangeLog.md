@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `rawstor object transfer` of an mds:// object is refused (`-EBUSY`) while a migration or a change of mirrors is not done, as during a resize.
 - `rawstor_target_export()`, `rawstor_target_create_from_file()`, `rawstor_target_create_from_target()`, `rawstor_location_create_from_file()` and `rawstor_location_create_from_target()` take a `cancel` flag before the callback; incompatible: pass NULL to keep the old behaviour.
 
 ### Fixed

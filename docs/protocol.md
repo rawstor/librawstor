@@ -908,7 +908,8 @@ ObjCreated and ObjVersionCommitted are a single `uint64_t revision`.
 ### ObjTransferred — 16 bytes
 
 `OBJ_TRANSFER`'s reply: the `account_id` that owns the object when the MDS
-answers. A repeat of the request (the same `idempotency_key`) applies nothing
+answers (the request is refused with `-EBUSY` while the object has an operation
+that is not done). A repeat of the request (the same `idempotency_key`) applies nothing
 and reports the owner as it is then, which tells the client whether another
 transfer has come in since its own.
 

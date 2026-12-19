@@ -96,7 +96,7 @@ private:
     // it.
     rawstd::Task<bool> _committed();
     rawstd::Task<void> _close();
-    rawstd::Task<void> _allocate();
+    rawstd::Task<void> _allocate(const RawstdUUID& account);
     rawstd::Task<void> _fill();
 
     Decision _decision_add() const;
@@ -131,7 +131,9 @@ public:
 
     // Carries the plan to its end: add, fill, commit, publish, settle, close,
     // release. A plan that has ended answers nothing more than its releases.
-    rawstd::Task<void> run();
+    // The copies it makes are `account`'s, the owner the MDS names for the
+    // object: the members' records may not have caught up with a transfer.
+    rawstd::Task<void> run(const RawstdUUID& account);
 
     // Gives the plan up before its commit: the added members are dropped and
     // their copies released. A commit found decided in a majority is

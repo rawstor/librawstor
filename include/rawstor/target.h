@@ -1460,6 +1460,9 @@ int rawstor_target_create_from_target(
  * names @p account (see @ref rawstor_target_account); the old address still
  * finds it, since an object is found by its id.
  *
+ * An @c mds:// object that is being resized, migrated or given another number
+ * of copies is not transferred (@p result is -EBUSY) until that is done.
+ *
  * A failure part-way (an unreachable member) can leave members with different
  * owners; repeating the call finishes the job.
  *

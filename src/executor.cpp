@@ -85,7 +85,7 @@ release_leftovers(rawio::Queue& queue, Slot& mds, const RawstdUUID& id) {
 rawstd::Task<Outcome> move_chunk(
     rawio::Queue& queue, const rawstd::URI& mds, Slot& slot,
     const RawstdUUID& id, uint64_t offset, const RawstdUUID& operation_id,
-    const RawstdUUID& owner, unsigned int attempts,
+    const RawstdUUID& owner, const RawstdUUID& account, unsigned int attempts,
     const std::function<bool()>& cancelled, bool& busy
 ) {
     RawstorFrameObjPlanPayload plan{};
@@ -116,7 +116,7 @@ rawstd::Task<Outcome> move_chunk(
                 }
             }
             ChunkMove move(queue, mds, plan, cancelled);
-            co_await move.run();
+            co_await move.run(account);
             co_return Outcome::MOVED;
         } catch (const std::system_error& e) {
             error = e.code().value();
@@ -206,6 +206,9 @@ rawstd::Task<MigrateResult> run_operation(
             co_await slot->operation_start(ask);
         const RawstdUUID operation_id = uuid_of(operation.operation_id);
         const RawstdUUID owner = fresh_uuid();
+        // Whose the object is; no transfer changes it while the operation is
+        // there.
+        const RawstdUUID account = uuid_of(operation.account_id);
         // Frees the locations earlier plans have left before placing anew.
         co_await release_leftovers(queue, *slot, id);
 
@@ -229,7 +232,7 @@ rawstd::Task<MigrateResult> run_operation(
             co_await rawstd::gather(count, [&](size_t i) -> rawstd::Task<void> {
                 outcomes[i] = co_await move_chunk(
                     queue, mds, *slot, id, offsets[first + i], operation_id,
-                    owner, attempts, cancelled, busy
+                    owner, account, attempts, cancelled, busy
                 );
             });
             for (size_t i = 0; i < count; ++i) {

@@ -194,7 +194,8 @@ extern "C" {
 /* 0x47 and 0x48 are reserved. */
 /*
  * OBJ_TRANSFER: makes the account in `version_id` the owner of the object `id`
- * (-ENOENT for an unknown object). It rides
+ * (-ENOENT for an unknown object, -EBUSY while it has an operation that is not
+ * done). It rides
  * RawstorFrameObjOpPayload and carries an idempotency_key like every mutating
  * OBJ_* request. Its response is a
  * RawstorFrameObjTransferredPayload: the owner the object has when the MDS
