@@ -385,3 +385,16 @@ image at each successful flush callback. In test builds, `stats()`
 also reconstructs physical ownership from the META chain, live blocks,
 snapshot history, pending transactions and quarantine. It checks for
 duplicate owners and compares the result with allocator bookkeeping.
+
+For a longer run use `librawlogstore/tests/logstore_stress 83 8192`.
+The arguments are a positive seed and a wave count. The regular test target
+runs 256 waves. Each wave mixes writes, discards, snapshots and prepared
+transactions on one object. Two threads then write markers to disjoint
+blocks of a second object in the same batch. The seed drives operation and
+fault selection. Thread scheduling can vary across runs.
+
+The runner samples sector loss at flush, recovery and compaction barriers
+on a 2 MiB in-memory device. After a crash it checks the recovered state
+against the model, commits pending transactions on a disposable copy to
+verify their payloads and continues on the recovered device. The printed
+seed and failing step identify the history to replay.

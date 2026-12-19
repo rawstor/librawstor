@@ -1,4 +1,4 @@
-noinst_PROGRAMS = test_all
+noinst_PROGRAMS = test_all logstore_stress
 
 
 AM_CXXFLAGS = $(GENERIC_CXXFLAGS) \
@@ -18,7 +18,7 @@ if WITH_LIBURING
 endif
 
 
-test_all_SOURCES = test_store.cpp test_devices.cpp test_devices.hpp
+test_all_SOURCES = test_store.cpp history.hpp test_devices.cpp test_devices.hpp
 test_all_CXXFLAGS = $(AM_CXXFLAGS) -DRAWLOG_TESTING
 test_all_LDADD = $(top_builddir)/librawlogstore/src/librawlogstore_test.la \
                  $(top_builddir)/librawio/src/librawio.la \
@@ -30,7 +30,12 @@ if WITH_LIBURING
 endif
 
 
+logstore_stress_SOURCES = logstore_stress.cpp history.hpp test_devices.cpp test_devices.hpp
+logstore_stress_CXXFLAGS = $(test_all_CXXFLAGS)
+logstore_stress_LDADD = $(test_all_LDADD)
+
 test: all
 	./test_all
+	./logstore_stress 83 256
 
 .PHONY: test
