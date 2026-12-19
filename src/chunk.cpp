@@ -3522,6 +3522,7 @@ rawstd::Task<size_t> Chunk::_fan_out_write_once(
             }
         }
     } outcome{_write_failed};
+    co_await _connect_missing();
     const uint64_t recoveries = _control->recoveries();
 
     // Allocated before the write registers with the resync: nothing below
@@ -5141,6 +5142,44 @@ rawstd::DetachedTask Chunk::_probe_tick() {
     _members[idx].probe_announced = false;
     _refresh_voters();
     _resync_maybe_start();
+}
+
+/*
+ * A Chunk opened while a member was away has no Slot for it, and the member
+ * may be back in the set by another Chunk's recovery: connected before the
+ * write, which would otherwise count it as failed.
+ */
+rawstd::Task<void> Chunk::_connect_missing() {
+    for (size_t i = 0; i < _members.size(); ++i) {
+        Member& member = _members[i];
+        if (member.slot || _state(i) != MemberState::IN_SYNC ||
+            _control->frozen()) {
+            continue;
+        }
+        std::unique_ptr<Slot> slot;
+        RawstorObjectMeta meta;
+        try {
+            slot = co_await Slot::create(_queue, member.location);
+            meta = co_await open_member(
+                *slot, _id, _offset, 0, RawstdUUID{}, !member.witness,
+                RawstdUUID{}
+            );
+        } catch (const std::exception& e) {
+            rawstd_warning("%s\n", e.what());
+            continue;
+        }
+        // Another write may have connected it meanwhile.
+        if (member.slot || !same_spec(meta.spec, _spec, _mds.has_value())) {
+            continue;
+        }
+        _install_slot(member, std::move(slot));
+        member.meta = meta;
+        member.reconnects_seen = 0;
+        member.read_trusted = meta.state != RAWSTOR_OBJECT_SYNC_STATE_LOST;
+        member.reachable = true;
+        member.probe_announced = false;
+        _refresh_voters();
+    }
 }
 
 rawstd::Task<void>
