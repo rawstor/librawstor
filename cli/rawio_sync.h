@@ -46,6 +46,17 @@ int rawstor_cli_op_progress_cb(ssize_t result, void* data);
  * `res` unchanged without waiting). */
 ssize_t rawstor_cli_op_wait(RawstorCliOp* op, int res);
 
+/* Set (counting) by the signal handler on SIGINT and SIGTERM. */
+extern volatile int rawstor_cli_interrupted;
+
+/* Like rawstor_cli_op_wait(), for an operation that stops on its own when
+ * rawstor_cli_interrupted is set (it was given the flag to watch): a signal
+ * does not end the wait, which goes on until the operation has stopped and
+ * cleaned up. `notice` is printed once, when the signal is seen. */
+ssize_t rawstor_cli_op_wait_interruptible(
+    RawstorCliOp* op, int res, const char* notice
+);
+
 /* Addressable chunk targets in an owned string list; free with
  * rawstor_string_list_delete(). Returns the count or a negative errno. */
 ssize_t rawstor_cli_op_chunks(

@@ -1255,11 +1255,20 @@ int rawstor_target_resize(
  * one of the two ends every operation that was started. The return value of a
  * call that is not the last one is ignored.
  *
+ * Cancelling: @p cancel is read (atomically) before each block is copied; it
+ * may be set from a signal handler or another thread, with an atomic store.
+ * Once it is not zero no further block is, and the operation ends with @c
+ * -ECANCELED; a block already in flight is finished first. A cancellation that
+ * comes after the last block leaves nothing to stop: the operation reports
+ * success.
+ *
  * @param queue   Queue used to drive the asynchronous export.
  * @param target  Object (or bound version) to export.
  * @param path    Destination file; copied before this call returns.
  * @param flags   0, or @c RAWSTOR_FORCE; the open is always read-only.
  *                Anything else is @c -EINVAL.
+ * @param cancel  NULL, or a flag the caller sets (from a signal handler, say)
+ *                to stop the export, see "Cancelling" above.
  * @param cb      Called repeatedly with the progress, see "Progress" above;
  *                @p result is 0..99 while working, then 100 on success or
  *                a negative errno (@c -ENOENT, @c -EIO, @c -EACCES, ...) on
@@ -1268,13 +1277,15 @@ int rawstor_target_resize(
  *
  * @return 0 if the export was started; a negative errno otherwise, in which
  *         case @p cb is never invoked. A file that was already created and
- *         then failed to be filled is left in place, partial.
+ *         then failed to be filled, or was cancelled, is left in place,
+ *         partial.
  *
  * @see rawstor_target_create_from_file
  */
 int rawstor_target_export(
     RawIOQueue* queue, const char* target, const char* path, int flags,
-    int (*cb)(ssize_t result, void* data), void* data
+    const volatile int* cancel, int (*cb)(ssize_t result, void* data),
+    void* data
 ) RAWSTOR_NOEXCEPT;
 
 /**
@@ -1289,12 +1300,15 @@ int rawstor_target_export(
  * left to the file (0) is rounded up to @p spec->chunk_size, the tail reading
  * back as zero, while an explicit @p spec->size must be a multiple of it.
  *
- * If anything fails after the object exists, it is removed again.
+ * If anything fails after the object exists, or the operation is cancelled,
+ * the object is removed again.
  *
  * @param queue   Queue used to drive the asynchronous operation.
  * @param target  The new object, as for rawstor_target_create().
  * @param path    Source file; copied before this call returns.
  * @param spec    The object's shape. Only read during this call.
+ * @param cancel  NULL, or a flag the caller sets to stop the operation, see
+ *                "Cancelling" at rawstor_target_export().
  * @param cb      Called repeatedly with the progress, see "Progress" at
  *                rawstor_target_export();
  *                @p result is 0..99 while working, then 100 on success or
@@ -1310,8 +1324,8 @@ int rawstor_target_export(
  */
 int rawstor_target_create_from_file(
     RawIOQueue* queue, const char* target, const char* path,
-    const struct RawstorObjectSpec* spec, int (*cb)(ssize_t result, void* data),
-    void* data
+    const struct RawstorObjectSpec* spec, const volatile int* cancel,
+    int (*cb)(ssize_t result, void* data), void* data
 ) RAWSTOR_NOEXCEPT;
 
 /**
@@ -1330,6 +1344,8 @@ int rawstor_target_create_from_file(
  * @param target  The new object, as for rawstor_target_create().
  * @param source  Object (or bound version) to copy.
  * @param spec    The new object's shape. Only read during this call.
+ * @param cancel  NULL, or a flag the caller sets to stop the operation, see
+ *                "Cancelling" at rawstor_target_export().
  * @param cb      Called repeatedly with the progress, see "Progress" at
  *                rawstor_target_export();
  *                @p result is 0..99 while working, then 100 on success or
@@ -1344,8 +1360,8 @@ int rawstor_target_create_from_file(
  */
 int rawstor_target_create_from_target(
     RawIOQueue* queue, const char* target, const char* source,
-    const struct RawstorObjectSpec* spec, int (*cb)(ssize_t result, void* data),
-    void* data
+    const struct RawstorObjectSpec* spec, const volatile int* cancel,
+    int (*cb)(ssize_t result, void* data), void* data
 ) RAWSTOR_NOEXCEPT;
 
 /**

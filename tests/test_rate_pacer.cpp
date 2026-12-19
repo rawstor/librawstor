@@ -174,4 +174,25 @@ TEST(RatePacerTest, a_wait_is_cancelled) {
     }
 }
 
+TEST(RatePacerTest, a_wait_ends_when_its_flag_is_set) {
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(4);
+    // A block a thousand seconds long, the second of them.
+    rawstor::RatePacer pacer(kib);
+    volatile int cancel = 0;
+    rawstd::Task<void> first = pacer.acquire(*queue, mib, &cancel);
+    ASSERT_TRUE(first.done());
+    first.get();
+
+    rawstd::Task<void> t = pacer.acquire(*queue, mib, &cancel);
+    EXPECT_FALSE(run_for(*queue, t, std::chrono::milliseconds(50)));
+    cancel = 1;
+    ASSERT_TRUE(run_for(*queue, t, std::chrono::seconds(5)));
+    try {
+        t.get();
+        FAIL() << "a cancelled wait did not throw";
+    } catch (const std::system_error& e) {
+        EXPECT_EQ(e.code().value(), ECANCELED);
+    }
+}
+
 } // namespace

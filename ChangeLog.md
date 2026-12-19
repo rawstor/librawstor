@@ -9,7 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `rawstor object export`, `import` and `copy` stop on Ctrl-C: an import or a copy removes the object it had created, an export leaves its file incomplete.
 - `rawstor-mds --reconstruct` restores chunk membership, including the phase of an interrupted migration, from a read-only scan of the OSTs. Upgrade clients to 0.3.9 before reconstructing with missing members.
+
+### Changed
+
+- `rawstor_target_export()`, `rawstor_target_create_from_file()`, `rawstor_target_create_from_target()`, `rawstor_location_create_from_file()` and `rawstor_location_create_from_target()` take a `cancel` flag before the callback; incompatible: pass NULL to keep the old behaviour.
 
 ### Fixed
 

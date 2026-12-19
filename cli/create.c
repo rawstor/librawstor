@@ -8,6 +8,8 @@
 
 #include <rawstd/exitcode.h>
 
+#include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -277,30 +279,41 @@ int rawstor_cli_import(
     if (target != NULL && from_file != NULL) {
         call = "rawstor_target_create_from_file()";
         sres = rawstor_target_create_from_file(
-            op.queue, target, from_file, &spec, rawstor_cli_op_progress_cb, &op
+            op.queue, target, from_file, &spec, &rawstor_cli_interrupted,
+            rawstor_cli_op_progress_cb, &op
         );
     } else if (target != NULL) {
         call = "rawstor_target_create_from_target()";
         sres = rawstor_target_create_from_target(
-            op.queue, target, from_target, &spec, rawstor_cli_op_progress_cb,
-            &op
+            op.queue, target, from_target, &spec, &rawstor_cli_interrupted,
+            rawstor_cli_op_progress_cb, &op
         );
     } else if (from_file != NULL) {
         call = "rawstor_location_create_from_file()";
         sres = rawstor_location_create_from_file(
             op.queue, location, uuid, from_file, &spec, created,
-            sizeof(created), rawstor_cli_op_progress_cb, &op
+            sizeof(created), &rawstor_cli_interrupted,
+            rawstor_cli_op_progress_cb, &op
         );
     } else {
         call = "rawstor_location_create_from_target()";
         sres = rawstor_location_create_from_target(
             op.queue, location, uuid, from_target, &spec, created,
-            sizeof(created), rawstor_cli_op_progress_cb, &op
+            sizeof(created), &rawstor_cli_interrupted,
+            rawstor_cli_op_progress_cb, &op
         );
     }
-    ssize_t result = rawstor_cli_op_wait(&op, sres);
+    ssize_t result = rawstor_cli_op_wait_interruptible(
+        &op, sres,
+        "Interrupted: stopping and removing the new object (Ctrl-C again to "
+        "leave at once)"
+    );
     rawstor_cli_op_destroy(&op);
     rawstor_cli_progress_end((int)result);
+    if (result == -ECANCELED) {
+        fprintf(stderr, "Interrupted: the new object was not completed\n");
+        return 128 + SIGINT;
+    }
     if (result < 0) {
         fprintf(stderr, "%s failed: %s\n", call, strerror((int)-result));
         return rawstd_exitcode_for_errno((int)-result);

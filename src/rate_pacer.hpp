@@ -48,8 +48,13 @@ public:
      * move them. The wait is on `queue` and can be cancelled with
      * Task::cancel(): it throws then, as Queue::timeout() does, and the
      * caller is not to copy.
+     *
+     * With `cancel`, a flag the caller sets from anywhere, the wait looks at it
+     * every tenth of a second and throws ECANCELED once it is not zero.
      */
-    rawstd::Task<void> acquire(rawio::Queue& queue, size_t bytes);
+    rawstd::Task<void> acquire(
+        rawio::Queue& queue, size_t bytes, const volatile int* cancel = nullptr
+    );
 
     // Whether there is a rate: with none, acquire() never waits.
     bool limited() const noexcept { return _rate != 0; }

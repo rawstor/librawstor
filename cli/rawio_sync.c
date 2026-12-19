@@ -64,6 +64,29 @@ ssize_t rawstor_cli_op_wait(RawstorCliOp* op, int res) {
     return op->result;
 }
 
+ssize_t rawstor_cli_op_wait_interruptible(
+    RawstorCliOp* op, int res, const char* notice
+) {
+    if (res < 0) {
+        return res;
+    }
+
+    int noted = 0;
+    while (!op->done) {
+        if (__atomic_load_n(&rawstor_cli_interrupted, __ATOMIC_RELAXED) &&
+            !noted) {
+            fprintf(stderr, "\n%s\n", notice);
+            noted = 1;
+        }
+        int wres = rawio_wait(op->queue);
+        if (wres < 0 && wres != -EINTR) {
+            return wres;
+        }
+    }
+
+    return op->result;
+}
+
 ssize_t rawstor_cli_op_chunks(
     RawstorCliOp* op, const char* target, RawstorStringList** chunks
 ) {

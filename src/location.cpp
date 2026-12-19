@@ -904,7 +904,8 @@ int rawstor_location_create(
 int rawstor_location_create_from_file(
     RawIOQueue* queue, const char* location, const char* uuid, const char* path,
     const struct RawstorObjectSpec* spec, char* target, size_t size,
-    int (*cb)(ssize_t result, void* data), void* data
+    const volatile int* cancel, int (*cb)(ssize_t result, void* data),
+    void* data
 ) noexcept {
     if (path == nullptr) {
         return -EINVAL;
@@ -913,7 +914,7 @@ int rawstor_location_create_from_file(
         location, uuid, spec, target, size,
         [&](rawstor::Target destination, const RawstorObjectSpec& sp) {
             return rawstor::image_create_from_file(
-                queue, std::move(destination), sp, path, cb, data
+                queue, std::move(destination), sp, path, cancel, cb, data
             );
         }
     );
@@ -922,7 +923,8 @@ int rawstor_location_create_from_file(
 int rawstor_location_create_from_target(
     RawIOQueue* queue, const char* location, const char* uuid,
     const char* source, const struct RawstorObjectSpec* spec, char* target,
-    size_t size, int (*cb)(ssize_t result, void* data), void* data
+    size_t size, const volatile int* cancel,
+    int (*cb)(ssize_t result, void* data), void* data
 ) noexcept {
     if (source == nullptr) {
         return -EINVAL;
@@ -932,7 +934,7 @@ int rawstor_location_create_from_target(
         [&](rawstor::Target destination, const RawstorObjectSpec& sp) {
             return rawstor::image_create_from_target(
                 queue, std::move(destination), sp,
-                rawstor::Target(rawstd::URI::uriv(source)), cb, data
+                rawstor::Target(rawstd::URI::uriv(source)), cancel, cb, data
             );
         }
     );
