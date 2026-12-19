@@ -178,7 +178,9 @@ rawstd::Task<Outcome> move_chunk(
 
 namespace {
 
-// The operation `ask` describes, carried out on every chunk of the object.
+// A migration off `from` (to `to`, the MDS's choice when nil), or with
+// `mirrors` a change of the number of copies to it, carried out on every chunk
+// of the object.
 rawstd::Task<MigrateResult> run_operation(
     rawio::Queue& queue, const rawstd::URI& mds, const RawstdUUID& id,
     const RawstdUUID& from, const RawstdUUID& to,
