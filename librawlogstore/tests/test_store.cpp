@@ -5990,6 +5990,95 @@ void test_reclaim_after_enospc() {
     std::cout << "[PASS] test_reclaim_after_enospc\n";
 }
 
+void test_discard_between_partial_writes() {
+    StoreFormatConfig cfg{65536, 64, 24ULL << 20};
+    // A lost zero sector must be distinguishable from a persisted one.
+    FaultInjectDevice dev(std::vector<uint8_t>(cfg.total_bytes, 0xa5));
+    auto store = Store::format(&dev, cfg);
+    assert(store && store->create_object(1, 3));
+    auto original = make_pattern(cfg.au_size, 3, 21);
+    assert(write_aus(*store, 1, 0, original.data(), 3));
+    uint64_t gen;
+    assert(store->create_snapshot(1, gen) && store->flush());
+
+    const auto base = cfg.au_size;
+    auto slice = make_pattern(4096, 1, 22);
+    assert(store->write_bytes(1, base, slice.data(), slice.size()));
+    assert(store->discard(1, 1, 1));
+    slice = make_pattern(4096, 1, 23);
+    const auto end = 2 * base;
+    assert(
+        store->write_bytes(1, end - slice.size(), slice.data(), slice.size())
+    );
+    auto expected = original;
+    std::fill(expected.begin() + base, expected.begin() + end, 0);
+    std::copy(
+        slice.begin(), slice.end(), expected.begin() + end - slice.size()
+    );
+    std::vector<uint8_t> got(original.size());
+    assert(store->read_bytes(1, 0, got.data(), got.size()) && got == expected);
+
+    size_t cuts = 0;
+    dev.before_flush = [&] {
+        // Lose each sector of the single batch in turn, then keep it all.
+        const auto count = dev.pending_sector_count();
+        assert(count == 17);
+        for (size_t drop = 0; drop <= count; ++drop) {
+            auto disk =
+                dev.simulate_power_loss([&](size_t i) { return i != drop; });
+            auto reopened = Store::open(disk.get());
+            assert(reopened && reopened->read(1, 0, got.data(), 3));
+            assert(got == (drop == count ? expected : original));
+            assert(reopened->read(1, 0, got.data(), 3, gen) && got == original);
+            ++cuts;
+        }
+    };
+    assert(store->flush() && cuts == 18);
+    std::cout << "[PASS] test_discard_between_partial_writes\n";
+}
+
+void test_fragmented_reuse_after_enospc() {
+    // One DATA segment, one META segment and two reserved segments.
+    StoreFormatConfig cfg{4096, 64, 8192 + 4 * 64 * 4096};
+    MemBlockDevice dev(cfg.total_bytes);
+    auto store = Store::format(&dev, cfg);
+    assert(store && store->create_object(1, 65));
+    auto model = make_pattern(4096, 64, 31);
+    assert(write_aus(*store, 1, 0, model.data(), 64) && store->flush());
+    std::vector<uint8_t> got(model.size());
+    bool compacted = false;
+    for (unsigned round = 0; round < 8; ++round) {
+        uint64_t gen;
+        assert(store->create_snapshot(1, gen));
+        const auto snapshot = model;
+        for (unsigned i = round % 2; i < 64; i += 2) {
+            assert(store->discard(1, i, 1) && store->flush());
+            std::fill_n(model.begin() + i * 4096, 4096, 0);
+        }
+        assert(
+            store->write_bytes(1, 64 * 4096, model.data(), 4096).error == ENOSPC
+        );
+        assert(store->compact_meta_log());
+        compacted |= store->stats().meta_compactions != 0;
+        assert(store->read(1, 0, got.data(), 64, gen) && got == snapshot);
+        assert(store->delete_snapshot(1, gen) && store->flush());
+        store.reset();
+        store = Store::open(&dev);
+        assert(store && store->read(1, 0, got.data(), 64) && got == model);
+        const auto stats = store->stats();
+        assert(stats.live_aus == stats.meta_segments * cfg.seg_aus + 32);
+        for (unsigned i = round % 2; i < 64; i += 2) {
+            auto block = make_pattern(4096, 1, 100 + round * 64 + i);
+            assert(write_aus(*store, 1, i, block.data(), 1));
+            std::copy(block.begin(), block.end(), model.begin() + i * 4096);
+        }
+        assert(store->flush());
+        assert(store->read(1, 0, got.data(), 64) && got == model);
+    }
+    assert(compacted);
+    std::cout << "[PASS] test_fragmented_reuse_after_enospc\n";
+}
+
 void test_shared_flush_failure() {
     // Two partial writes share one DATA write. Fail DATA, META or FSYNC.
     for (unsigned fail = 0; fail < 3; ++fail) {
@@ -6277,6 +6366,8 @@ int main(int argc, char** argv) {
     }
     if (argc != 1)
         return 2;
+    test_fragmented_reuse_after_enospc();
+    test_discard_between_partial_writes();
     test_sub_au_replay_prefix();
     test_staging_rollover_replay();
     test_reclaim_after_enospc();
