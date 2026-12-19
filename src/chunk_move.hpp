@@ -103,7 +103,9 @@ private:
     Decision _decision_joint() const;
     Decision _decision_settle() const;
 
-    rawstd::Task<void> _add();
+    // Whether the plan's commit was found under way: nothing is decided then,
+    // and _commit() is what carries it on.
+    rawstd::Task<bool> _add();
     rawstd::Task<void> _commit();
     rawstd::Task<void> _settle();
     rawstd::Task<void> _release();

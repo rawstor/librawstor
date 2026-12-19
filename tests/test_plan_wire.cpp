@@ -1356,6 +1356,21 @@ TEST_F(UnreachableTest, a_plan_is_given_up_without_its_added_member) {
     EXPECT_EQ(read(*_queue, object()), "before");
 }
 
+// A commit that reached the added member alone is carried on to both voter
+// sets by the next run.
+TEST_F(ExecutorTest, a_half_sent_commit_is_completed) {
+    allocate_new();
+    decide(_old, RAWSTOR_OBJECT_PHASE_ADD, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    ASSERT_NO_THROW(move());
+    EXPECT_EQ(
+        memcmp(meta(_new).config.revision, _plan.settled_revision, 16), 0
+    );
+    EXPECT_EQ(read(*_queue, object()), "before");
+    write(*_queue, object(), "after!");
+    EXPECT_EQ(read(*_queue, object()), "after!");
+}
+
 // A plan whose register an abort of its earlier owner has already changed is
 // given up by the run that has it now, and the next run moves the chunk.
 TEST_F(ExecutorTest, a_plan_an_earlier_owner_aborted_is_given_up) {
