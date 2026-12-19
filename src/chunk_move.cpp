@@ -383,7 +383,7 @@ ChunkMove::Decision ChunkMove::_decision_settle() const {
     return d;
 }
 
-rawstd::Task<void> ChunkMove::_add() {
+rawstd::Task<bool> ChunkMove::_add() {
     const uint8_t (&add)[16] = _plan.add_revision;
     unsigned data = 0, witnesses = 0;
     for (const Member& m : _members) {
@@ -402,40 +402,54 @@ rawstd::Task<void> ChunkMove::_add() {
                             return m.added() ? RAWSTOR_OBJECT_MEMBER_EXCLUDED
                                              : kept_role(m.meta);
                         }};
+    // Only the plan's owner writes its first value.
+    transport.fenced = true;
     const uint8_t (&source)[16] = _plan.source_revision;
-    co_await proposer.change(
-        transport, [&](const Value& cur) -> std::optional<Value> {
-            const bool mine = same(cur.plan_id, _plan.plan_id);
-            if (mine && cur.plan_gen > _plan.generation) {
-                RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+    bool committed = false;
+    try {
+        co_await proposer.change(
+            transport, [&](const Value& cur) -> std::optional<Value> {
+                const bool mine = same(cur.plan_id, _plan.plan_id);
+                if (mine && cur.plan_gen > _plan.generation) {
+                    RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+                }
+                if (mine && (same(cur.revision, _plan.joint_revision) ||
+                             same(cur.revision, _plan.settled_revision))) {
+                    // The commit is under way: deciding it takes both voter
+                    // sets, which this decision, of the old voters, must not
+                    // stand in for.
+                    throw Committed{};
+                }
+                if (mine && same(cur.revision, _plan.add_revision)) {
+                    return std::nullopt;
+                }
+                if (!(cur.phase == RAWSTOR_OBJECT_PHASE_SETTLED &&
+                      same(cur.revision, source))) {
+                    // Another plan has changed the members, or is changing
+                    // them.
+                    RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+                }
+                Value v = cur;
+                ++v.epoch;
+                memcpy(v.revision, _plan.add_revision, sizeof(v.revision));
+                v.phase = RAWSTOR_OBJECT_PHASE_ADD;
+                memcpy(v.plan_id, _plan.plan_id, sizeof(v.plan_id));
+                v.plan_gen = _plan.generation;
+                v.resync_owner = 0;
+                v.target = RawstorObjectVoterSet{};
+                memcpy(
+                    v.target.revision, _plan.joint_revision,
+                    sizeof(v.target.revision)
+                );
+                v.target.data = static_cast<uint8_t>(data);
+                v.target.witnesses = static_cast<uint8_t>(witnesses);
+                return v;
             }
-            if (mine && (same(cur.revision, _plan.add_revision) ||
-                         same(cur.revision, _plan.joint_revision) ||
-                         same(cur.revision, _plan.settled_revision))) {
-                return std::nullopt;
-            }
-            if (!(cur.phase == RAWSTOR_OBJECT_PHASE_SETTLED &&
-                  same(cur.revision, source))) {
-                // Another plan has changed the members, or is changing them.
-                RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
-            }
-            Value v = cur;
-            ++v.epoch;
-            memcpy(v.revision, _plan.add_revision, sizeof(v.revision));
-            v.phase = RAWSTOR_OBJECT_PHASE_ADD;
-            memcpy(v.plan_id, _plan.plan_id, sizeof(v.plan_id));
-            v.plan_gen = _plan.generation;
-            v.resync_owner = 0;
-            v.target = RawstorObjectVoterSet{};
-            memcpy(
-                v.target.revision, _plan.joint_revision,
-                sizeof(v.target.revision)
-            );
-            v.target.data = static_cast<uint8_t>(data);
-            v.target.witnesses = static_cast<uint8_t>(witnesses);
-            return v;
-        }
-    );
+        );
+    } catch (const Committed&) {
+        committed = true;
+    }
+    co_return committed;
 }
 
 rawstd::Task<void> ChunkMove::_commit() {
@@ -621,7 +635,16 @@ rawstd::Task<void> ChunkMove::_release() {
             }
         }
         if (done) {
-            co_await _mds->plan_released(_plan_id, member.ost);
+            // The move is complete by now: a report that fails leaves the
+            // release listed, for a later run to repeat.
+            try {
+                co_await _mds->plan_released(_plan_id, member.ost);
+            } catch (const std::system_error& e) {
+                rawstd_warning(
+                    "Release of %s not reported: %s\n",
+                    member.location.str().c_str(), strerror(e.code().value())
+                );
+            }
         }
     }
 }
@@ -652,8 +675,10 @@ rawstd::Task<void> ChunkMove::run() {
             _check_cancelled();
             co_await _allocate();
             _check_cancelled();
-            co_await _add();
-            co_await _fill();
+            // A commit found under way has its members filled already.
+            if (!co_await _add()) {
+                co_await _fill();
+            }
             _check_cancelled();
             // The steps from here are short; a lease that is fresh at the
             // commit keeps another run off the chunk through them.
