@@ -26,9 +26,9 @@ The implementation stages below link to the corresponding PRs.
 | Feature | Stage | Status | Where |
 |---|---|---|---|
 | Non-blocking `submit_pending()` | 1 | ✅ | `librawio/src/uring_queue.cpp`, `librawio/tests/test_basics.cpp` |
-| `RAWLOGS1` format, `IoUringDevice` and `AdaptiveMap` | 2 | ✅ | `librawlogstore/include/rawlogstore/{types,block_device,adaptive_map}.hpp`, `librawlogstore/tests/test_primitives.cpp` |
+| `RAWLOGS1` format, `IoUringDevice` and `AdaptiveMap` | 2 | ✅ | `librawlogstore/include/rawlogstore/{types,block_device,adaptive_map}.hpp`, `librawlogstore/tests/test_store_core.cpp` |
 | Bounded TLA+ recovery and snapshot models with TLC CI | 3 | ✅ | `spec/RawLogStore*.tla`, `.github/workflows/logstore-tla.yml` |
-| Store lifecycle, allocation, object metadata, discard, group commit and crash recovery | 4a | ❌ | `librawlogstore/src/{store,io,flush,recovery}.cpp` |
+| Store lifecycle, allocation, object metadata, discard, group commit and crash recovery | 4a | ✅ | `librawlogstore/src/{store,io,flush,recovery}.cpp` |
 | O(1) snapshot creation and incremental metadata compaction | 4b | ❌ | `librawlogstore/src/{snapshot,compaction}.cpp` |
 | Sub-AU I/O, local two-phase EC primitives, fast paths and queue adapter | 4c | ❌ | `librawlogstore/src/{io,transaction}.cpp`, `librawlogstore/include/rawlogstore/rawio_adapter.hpp` |
 | `raw://` backend and OST integration | 5 | ❌ | `src/raw_backend.cpp`, `ost/src/main.cpp`, `tests/test_raw_backend.cpp` |
@@ -310,11 +310,11 @@ Formulas per OST disk (`seg_aus = 1024`, i.e. 4 MiB segments at 4K AU and 64 MiB
 
 - **Open — Mirror rollback detection.** A `CLEAN` copy can have the same `epoch` and `sync_id` as its peers while missing flushed writes. [Detecting this case before reads and repair](#recovery-and-mirroring) remains outside the current implementation plan.
 - **Planned (Stages 4a and 4b) — Dynamic META segments:** Replaces a fixed meta-log ring with dynamic `META` segments from the unified pool (`LINK_NEXT_SEG`, 2 reserved `FREE` segments) + incremental compaction of 1 oldest segment + `CompactDenseRegion` (2064 B per 256 AUs) + replay with a one-segment read buffer (decoded batches and the recovery reference array remain in RAM as described above).
-- **Planned (Stage 4a) — 32-bit PBA limit:** `uint32_t pba` caps a single device at 16 TiB with 4 KiB AU; `format()` and `open()` will reject configurations whose AU index space overflows (30-60 TiB QLC drives will need a 40-bit PBA or `au_size >= 8-16 KiB`).
+- **Implemented (Stage 4a) — 32-bit PBA limit:** `uint32_t pba` caps a single device at 16 TiB with 4 KiB AU; `format()` and `open()` reject configurations whose AU index space overflows (30-60 TiB QLC drives will need a 40-bit PBA or `au_size >= 8-16 KiB`).
 - **Planned (Stages 2 and 4b) — Snapshot history and dense maps.** A slab allocator stores history nodes. Dense regions use a shared generation base and per-AU deltas when possible. Full-region overwrites can convert dense mappings back to extents. Region descriptors are allocated on demand in 64-region pages.
 - **Open — Threaded-mode fragmentation:** Large sequential overwrites in Threaded mode can fragment across free holes; an optional idle defragmenter can be added later if needed.
 - **Planned (Stages 4a and 4b) — Discard / TRIM:** `Store::discard()` (`MetaOp::DISCARD`) will preserve blocks needed by active snapshots and auto-demote empty dense regions back to extent mode.
-- **Open — Read-path checksum verification:** `XXH3` data hashes are planned to be verified during crash recovery (`Store::open`), not on regular live `read()` calls (for bitrot / EC Stage 4).
+- **Open — Read-path checksum verification:** `XXH3` data hashes are verified during crash recovery (`Store::open`). Regular live reads skip this check.
 
 ## 5. Bounded replay checks
 
