@@ -46,9 +46,15 @@ deciding how to deploy.
   moved when an OST is added, or when an OST changes its failure domain.
 - **Grow-only resize.** `rawstor object resize` can grow an object by whole chunks;
   shrinking is refused.
-- **An interrupted resize holds the object.** Until a resize of the same size
-  finishes it, another resize, an ownership transfer and a change of members are
-  refused with `-EBUSY`.
+- **An interrupted operation holds the object.** Until the same resize,
+  migration or change of mirrors is run again and finishes it, another resize,
+  an ownership transfer and another change of members are refused with
+  `-EBUSY`.
+- **A transfer does not reach the copies still to be released.** A copy a
+  migration or a change of mirrors could not release, on a location that was out
+  of reach, keeps the owner it had until a later run releases it. The former
+  owner can still read it there: it holds nothing written after the copy left
+  the chunk. See [Migration](migration.md#when-a-run-gets-stuck).
 - **`--insecure` has no authentication.** A service run with `--insecure`
   speaks plaintext and serves anyone who can reach its port; without it every
   port requires mTLS ([Security](security.md)). Run insecure services on a
