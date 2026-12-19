@@ -114,14 +114,18 @@ private:
         bool resizing = false
     );
 
+    // OBJ_OPERATION_START of `payload`, under an idempotency key of its own.
+    rawstd::Task<Operation>
+    _obj_operation_start(RawstorFrameObjOperationPayload payload);
+
     // OBJ_OPERATION_ABORT or OBJ_OPERATION_FINISH.
-    rawstd::Task<Operation> _obj_operation_step(
+    rawstd::Task<OperationState> _obj_operation_step(
         RawstorCommandType cmd, const RawstdUUID& id,
         const RawstdUUID& operation_id
     );
 
     // OBJ_PLAN_PUBLISH, OBJ_PLAN_CLOSE or OBJ_PLAN_ABORT.
-    rawstd::Task<Plan> _obj_plan_step(
+    rawstd::Task<PlanState> _obj_plan_step(
         RawstorCommandType cmd, const RawstdUUID& plan_id, uint64_t generation
     );
 
@@ -211,14 +215,24 @@ public:
         const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision
     ) override;
 
-    rawstd::Task<Operation>
-    operation_start(const OperationRequest& ask) override;
+    rawstd::Task<Operation> operation_start_migrate(
+        const RawstdUUID& id, const RawstdUUID& operation_id,
+        const RawstdUUID& from_ost, const RawstdUUID& to_ost
+    ) override;
 
-    rawstd::Task<Operation> operation_abort(
+    rawstd::Task<Operation> operation_start_mirrors(
+        const RawstdUUID& id, const RawstdUUID& operation_id, uint8_t width
+    ) override;
+
+    rawstd::Task<Operation> operation_start_resize(
+        const RawstdUUID& id, const RawstdUUID& operation_id, uint64_t size
+    ) override;
+
+    rawstd::Task<OperationState> operation_abort(
         const RawstdUUID& id, const RawstdUUID& operation_id
     ) override;
 
-    rawstd::Task<Operation> operation_finish(
+    rawstd::Task<OperationState> operation_finish(
         const RawstdUUID& id, const RawstdUUID& operation_id
     ) override;
 
@@ -227,13 +241,13 @@ public:
         const RawstdUUID& owner
     ) override;
 
-    rawstd::Task<Plan>
+    rawstd::Task<PlanState>
     plan_publish(const RawstdUUID& plan_id, uint64_t generation) override;
 
-    rawstd::Task<Plan>
+    rawstd::Task<PlanState>
     plan_close(const RawstdUUID& plan_id, uint64_t generation) override;
 
-    rawstd::Task<Plan>
+    rawstd::Task<PlanState>
     plan_abort(const RawstdUUID& plan_id, uint64_t generation) override;
 
     rawstd::Task<OperationState>

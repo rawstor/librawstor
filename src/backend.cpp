@@ -89,17 +89,30 @@ Backend::resolve_membership(const RawstdUUID&, uint64_t, const RawstdUUID&) {
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
 }
 
-rawstd::Task<mds::Operation>
-Backend::operation_start(const mds::OperationRequest&) {
+rawstd::Task<mds::Operation> Backend::operation_start_migrate(
+    const RawstdUUID&, const RawstdUUID&, const RawstdUUID&, const RawstdUUID&
+) {
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
 }
 
-rawstd::Task<mds::Operation>
+rawstd::Task<mds::Operation> Backend::operation_start_mirrors(
+    const RawstdUUID&, const RawstdUUID&, uint8_t
+) {
+    RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
+}
+
+rawstd::Task<mds::Operation> Backend::operation_start_resize(
+    const RawstdUUID&, const RawstdUUID&, uint64_t
+) {
+    RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
+}
+
+rawstd::Task<mds::OperationState>
 Backend::operation_abort(const RawstdUUID&, const RawstdUUID&) {
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
 }
 
-rawstd::Task<mds::Operation>
+rawstd::Task<mds::OperationState>
 Backend::operation_finish(const RawstdUUID&, const RawstdUUID&) {
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
 }
@@ -110,15 +123,16 @@ rawstd::Task<mds::Plan> Backend::plan_create(
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
 }
 
-rawstd::Task<mds::Plan> Backend::plan_publish(const RawstdUUID&, uint64_t) {
+rawstd::Task<mds::PlanState>
+Backend::plan_publish(const RawstdUUID&, uint64_t) {
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
 }
 
-rawstd::Task<mds::Plan> Backend::plan_close(const RawstdUUID&, uint64_t) {
+rawstd::Task<mds::PlanState> Backend::plan_close(const RawstdUUID&, uint64_t) {
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
 }
 
-rawstd::Task<mds::Plan> Backend::plan_abort(const RawstdUUID&, uint64_t) {
+rawstd::Task<mds::PlanState> Backend::plan_abort(const RawstdUUID&, uint64_t) {
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
 }
 

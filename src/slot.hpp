@@ -314,13 +314,23 @@ public:
 
     // The change of an object's members: see Backend::operation_start() and
     // the others below it. Only an mds:// slot answers.
-    rawstd::Task<mds::Operation>
-    operation_start(const mds::OperationRequest& ask);
+    rawstd::Task<mds::Operation> operation_start_migrate(
+        const RawstdUUID& id, const RawstdUUID& operation_id,
+        const RawstdUUID& from_ost, const RawstdUUID& to_ost
+    );
 
-    rawstd::Task<mds::Operation>
+    rawstd::Task<mds::Operation> operation_start_mirrors(
+        const RawstdUUID& id, const RawstdUUID& operation_id, uint8_t width
+    );
+
+    rawstd::Task<mds::Operation> operation_start_resize(
+        const RawstdUUID& id, const RawstdUUID& operation_id, uint64_t size
+    );
+
+    rawstd::Task<mds::OperationState>
     operation_abort(const RawstdUUID& id, const RawstdUUID& operation_id);
 
-    rawstd::Task<mds::Operation>
+    rawstd::Task<mds::OperationState>
     operation_finish(const RawstdUUID& id, const RawstdUUID& operation_id);
 
     rawstd::Task<mds::Plan> plan_create(
@@ -328,13 +338,13 @@ public:
         const RawstdUUID& owner
     );
 
-    rawstd::Task<mds::Plan>
+    rawstd::Task<mds::PlanState>
     plan_publish(const RawstdUUID& plan_id, uint64_t generation);
 
-    rawstd::Task<mds::Plan>
+    rawstd::Task<mds::PlanState>
     plan_close(const RawstdUUID& plan_id, uint64_t generation);
 
-    rawstd::Task<mds::Plan>
+    rawstd::Task<mds::PlanState>
     plan_abort(const RawstdUUID& plan_id, uint64_t generation);
 
     rawstd::Task<mds::OperationState>

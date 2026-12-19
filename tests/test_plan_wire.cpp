@@ -547,6 +547,9 @@ protected:
     rawstd::URI _old = rawstd::URI("ost://127.0.0.1:8997");
     rawstd::URI _new;
     rawstor::mds::Plan _plan{};
+    // What the plan was made under.
+    RawstdUUID _operation_id{};
+    RawstdUUID _owner{};
     // The location the object leaves.
     RawstdUUID _from{};
     // The record of the old copy before the change.
@@ -660,24 +663,17 @@ protected:
         memcpy(&slot, layout.data.data() + at, sizeof(slot));
 
         memcpy(_from.bytes, slot.ost_id, sizeof(_from.bytes));
-        plan(
-            {.id = _id,
-             .operation_id = make_id(),
-             .type = rawstor::mds::OperationType::MIGRATE,
-             .from_ost = _from,
-             .to_ost = _local.id}
-        );
-    }
-
-    // The operation `ask` describes, and the plan of the object's chunk.
-    void plan(const rawstor::mds::OperationRequest& ask) {
-        auto mds =
+        auto moving =
             run(*_queue,
                 rawstor::Slot::create(*_queue, rawstd::URI(_env.location())));
-        run(*_queue, mds->operation_start(ask));
+        _operation_id = make_id();
+        _owner = make_id();
+        run(*_queue, moving->operation_start_migrate(
+                         _id, _operation_id, _from, _local.id
+                     ));
         _plan =
-            run(*_queue, mds->plan_create(_id, 0, ask.operation_id, make_id()));
-        run(*_queue, mds->close());
+            run(*_queue, moving->plan_create(_id, 0, _operation_id, _owner));
+        run(*_queue, moving->close());
     }
 
     // The new copy made by hand, as an executor would.
@@ -1233,7 +1229,7 @@ TEST_F(AbortTest, an_executor_that_lost_its_plan_does_not_abort_it) {
         try {
             taken =
                 run(*_queue,
-                    mds->plan_create(_id, 0, _plan.operation_id, make_id()));
+                    mds->plan_create(_id, 0, _operation_id, make_id()));
             break;
         } catch (const std::system_error& e) {
             ASSERT_EQ(e.code().value(), EBUSY);
@@ -1346,13 +1342,8 @@ TEST_F(ExecutorTest, a_change_another_run_gave_up_is_not_reported_as_done) {
         auto mds =
             run(*queue,
                 rawstor::Slot::create(*queue, rawstd::URI(o.env.location())));
-        const rawstor::mds::OperationRequest ask{
-            .id = o.id,
-            .operation_id = make_id(),
-            .type = rawstor::mds::OperationType::MIRRORS,
-            .width = 2
-        };
-        const auto operation = run(*queue, mds->operation_start(ask));
+        const auto operation =
+            run(*queue, mds->operation_start_mirrors(o.id, make_id(), 2));
         run(*queue, mds->operation_abort(o.id, operation.operation_id));
         run(*queue, mds->close());
         given_up = true;
@@ -1497,7 +1488,7 @@ TEST_F(MoveTest, the_slot_drives_a_plan_to_its_end) {
             rawstor::Slot::create(*_queue, rawstd::URI(_env.location())));
     // The chunk has its plan already: the call answers with it.
     const rawstor::mds::Plan again =
-        run(*_queue, mds->plan_create(_id, 0, _plan.operation_id, _plan.owner));
+        run(*_queue, mds->plan_create(_id, 0, _operation_id, _owner));
     EXPECT_EQ(rawstd_uuid_cmp(&again.plan_id, &_plan.plan_id), 0);
     EXPECT_EQ(again.generation, _plan.generation);
 
@@ -1508,12 +1499,12 @@ TEST_F(MoveTest, the_slot_drives_a_plan_to_its_end) {
     EXPECT_TRUE(run(*_queue, mds->plan_releases(_id)).empty());
 
     // An abort before the commit gives the plan up, and the operation ends.
-    const rawstor::mds::Plan aborted =
+    const rawstor::mds::PlanState aborted =
         run(*_queue, mds->plan_abort(_plan.plan_id, _plan.generation));
-    EXPECT_EQ(aborted.state, rawstor::mds::PlanState::ABORTED);
-    const rawstor::mds::Operation done =
-        run(*_queue, mds->operation_finish(_id, _plan.operation_id));
-    EXPECT_EQ(done.state, rawstor::mds::OperationState::DONE);
+    EXPECT_EQ(aborted, rawstor::mds::PlanState::ABORTED);
+    const rawstor::mds::OperationState done =
+        run(*_queue, mds->operation_finish(_id, _operation_id));
+    EXPECT_EQ(done, rawstor::mds::OperationState::DONE);
     run(*_queue, mds->close());
 }
 
@@ -1893,16 +1884,9 @@ protected:
         auto mds =
             run(*_queue,
                 rawstor::Slot::create(*_queue, rawstd::URI(_env.location())));
-        const rawstor::mds::OperationRequest operation{
-            .id = _id,
-            .operation_id = make_id(),
-            .type = rawstor::mds::OperationType::MIRRORS,
-            .width = 3
-        };
-        run(*_queue, mds->operation_start(operation));
-        _plan =
-            run(*_queue,
-                mds->plan_create(_id, 0, operation.operation_id, make_id()));
+        const RawstdUUID operation_id = make_id();
+        run(*_queue, mds->operation_start_mirrors(_id, operation_id, 3));
+        _plan = run(*_queue, mds->plan_create(_id, 0, operation_id, make_id()));
         run(*_queue, mds->close());
 
         _members = members(_plan.add_revision.bytes);

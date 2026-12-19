@@ -181,18 +181,21 @@ namespace {
 // The operation `ask` describes, carried out on every chunk of the object.
 rawstd::Task<MigrateResult> run_operation(
     rawio::Queue& queue, const rawstd::URI& mds, const RawstdUUID& id,
-    mds::OperationRequest ask, unsigned int parallel, unsigned int attempts,
-    const std::function<bool()>& cancelled,
+    const RawstdUUID& from, const RawstdUUID& to,
+    std::optional<uint8_t> mirrors, unsigned int parallel,
+    unsigned int attempts, const std::function<bool()>& cancelled,
     const std::function<void(uint64_t, uint64_t)>& progress
 ) {
     std::unique_ptr<Slot> slot = co_await Slot::create(queue, mds);
     MigrateResult result;
     std::exception_ptr error;
     try {
-        ask.id = id;
-        ask.operation_id = fresh_uuid();
         // The operation the object has, if it has one that asks for the same.
-        const mds::Operation operation = co_await slot->operation_start(ask);
+        const RawstdUUID asked = fresh_uuid();
+        const mds::Operation operation =
+            mirrors
+                ? co_await slot->operation_start_mirrors(id, asked, *mirrors)
+                : co_await slot->operation_start_migrate(id, asked, from, to);
         const RawstdUUID operation_id = operation.operation_id;
         const RawstdUUID owner = fresh_uuid();
         // Whose the object is; no transfer changes it while the operation is
@@ -260,7 +263,7 @@ rawstd::Task<MigrateResult> run_operation(
         const bool incomplete = !result.failed.empty() || result.cancelled;
         if (!busy || !incomplete) {
             try {
-                if (ask.type == mds::OperationType::MIRRORS && incomplete) {
+                if (mirrors && incomplete) {
                     co_await slot->operation_abort(id, operation_id);
                 }
                 co_await slot->operation_finish(id, operation_id);
@@ -272,8 +275,8 @@ rawstd::Task<MigrateResult> run_operation(
             }
             // Another run of the same change may have given it up: its
             // FINISH answers as ours does, and the width tells them apart.
-            if (ask.type == mds::OperationType::MIRRORS && !incomplete &&
-                (co_await slot->resolve_shape(id)).width != ask.width) {
+            if (mirrors && !incomplete &&
+                (co_await slot->resolve_shape(id)).width != *mirrors) {
                 RAWSTD_THROW_SYSTEM_ERROR(ECANCELED);
             }
         }
@@ -296,13 +299,9 @@ rawstd::Task<MigrateResult> migrate_object(
     if (rawstd_uuid_is_nil(&options.from)) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
-    mds::OperationRequest ask{};
-    ask.from_ost = options.from;
-    ask.to_ost = options.to;
-    ask.type = mds::OperationType::MIGRATE;
     co_return co_await run_operation(
-        queue, mds, id, ask, options.parallel, options.attempts,
-        options.cancelled, options.progress
+        queue, mds, id, options.from, options.to, std::nullopt,
+        options.parallel, options.attempts, options.cancelled, options.progress
     );
 }
 
@@ -313,11 +312,9 @@ rawstd::Task<MigrateResult> mirrors_object(
     if (options.width == 0 || options.width > UINT8_MAX) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
-    mds::OperationRequest ask{};
-    ask.type = mds::OperationType::MIRRORS;
-    ask.width = static_cast<uint8_t>(options.width);
     co_return co_await run_operation(
-        queue, mds, id, ask, options.parallel, options.attempts,
+        queue, mds, id, RawstdUUID{}, RawstdUUID{},
+        static_cast<uint8_t>(options.width), options.parallel, options.attempts,
         options.cancelled, options.progress
     );
 }

@@ -271,14 +271,26 @@ public:
     );
 
     // The change of an object's members (docs/migration.md, "MDS side"):
-    // the operation `ask` describes, or the one the object has when that asks
-    // for the same. A placement authority only; default: ENOTSUP.
-    virtual rawstd::Task<mds::Operation>
-    operation_start(const mds::OperationRequest& ask);
+    // the start of an operation on the object `id`, under `operation_id`, or
+    // the one the object has when that asks for the same. A placement
+    // authority only; default: ENOTSUP.
+    virtual rawstd::Task<mds::Operation> operation_start_migrate(
+        const RawstdUUID& id, const RawstdUUID& operation_id,
+        const RawstdUUID& from_ost, const RawstdUUID& to_ost
+    );
 
-    virtual rawstd::Task<mds::Operation>
+    virtual rawstd::Task<mds::Operation> operation_start_mirrors(
+        const RawstdUUID& id, const RawstdUUID& operation_id, uint8_t width
+    );
+
+    virtual rawstd::Task<mds::Operation> operation_start_resize(
+        const RawstdUUID& id, const RawstdUUID& operation_id, uint64_t size
+    );
+
+    virtual rawstd::Task<mds::OperationState>
     operation_abort(const RawstdUUID& id, const RawstdUUID& operation_id);
-    virtual rawstd::Task<mds::Operation>
+
+    virtual rawstd::Task<mds::OperationState>
     operation_finish(const RawstdUUID& id, const RawstdUUID& operation_id);
 
     // The plan of the chunk at `offset` of `id` under `operation_id`, owned by
@@ -288,12 +300,15 @@ public:
         const RawstdUUID& owner
     );
 
-    // The steps of the plan `plan_id` under `generation`.
-    virtual rawstd::Task<mds::Plan>
+    // The steps of the plan `plan_id` under `generation`; the state the plan
+    // is in after them.
+    virtual rawstd::Task<mds::PlanState>
     plan_publish(const RawstdUUID& plan_id, uint64_t generation);
-    virtual rawstd::Task<mds::Plan>
+
+    virtual rawstd::Task<mds::PlanState>
     plan_close(const RawstdUUID& plan_id, uint64_t generation);
-    virtual rawstd::Task<mds::Plan>
+
+    virtual rawstd::Task<mds::PlanState>
     plan_abort(const RawstdUUID& plan_id, uint64_t generation);
 
     // Extends the lease of `plan_id` held under `generation`; the state of

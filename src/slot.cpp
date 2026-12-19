@@ -2114,8 +2114,10 @@ rawstd::Task<mds::WireChunkMembership> Slot::resolve_membership(
     }
 }
 
-rawstd::Task<mds::Operation>
-Slot::operation_start(const mds::OperationRequest& ask) {
+rawstd::Task<mds::Operation> Slot::operation_start_migrate(
+    const RawstdUUID& id, const RawstdUUID& operation_id,
+    const RawstdUUID& from_ost, const RawstdUUID& to_ost
+) {
     const char* func_name = __FUNCTION__;
     rawstd::TraceEvent trace_event =
         RAWSTD_TRACE_EVENT('c', "%s()\n", func_name);
@@ -2123,7 +2125,8 @@ Slot::operation_start(const mds::OperationRequest& ask) {
 
     try {
         auto result = co_await _with_retry(
-            func_name, trace_event, &Backend::operation_start, ask
+            func_name, trace_event, &Backend::operation_start_migrate, id,
+            operation_id, from_ost, to_ost
         );
         _finish(t_call);
         co_return result;
@@ -2133,7 +2136,49 @@ Slot::operation_start(const mds::OperationRequest& ask) {
     }
 }
 
-rawstd::Task<mds::Operation>
+rawstd::Task<mds::Operation> Slot::operation_start_mirrors(
+    const RawstdUUID& id, const RawstdUUID& operation_id, uint8_t width
+) {
+    const char* func_name = __FUNCTION__;
+    rawstd::TraceEvent trace_event =
+        RAWSTD_TRACE_EVENT('c', "%s()\n", func_name);
+    rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
+
+    try {
+        auto result = co_await _with_retry(
+            func_name, trace_event, &Backend::operation_start_mirrors, id,
+            operation_id, width
+        );
+        _finish(t_call);
+        co_return result;
+    } catch (...) {
+        _finish(t_call);
+        throw;
+    }
+}
+
+rawstd::Task<mds::Operation> Slot::operation_start_resize(
+    const RawstdUUID& id, const RawstdUUID& operation_id, uint64_t size
+) {
+    const char* func_name = __FUNCTION__;
+    rawstd::TraceEvent trace_event =
+        RAWSTD_TRACE_EVENT('c', "%s()\n", func_name);
+    rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
+
+    try {
+        auto result = co_await _with_retry(
+            func_name, trace_event, &Backend::operation_start_resize, id,
+            operation_id, size
+        );
+        _finish(t_call);
+        co_return result;
+    } catch (...) {
+        _finish(t_call);
+        throw;
+    }
+}
+
+rawstd::Task<mds::OperationState>
 Slot::operation_abort(const RawstdUUID& id, const RawstdUUID& operation_id) {
     const char* func_name = __FUNCTION__;
     rawstd::TraceEvent trace_event =
@@ -2152,7 +2197,7 @@ Slot::operation_abort(const RawstdUUID& id, const RawstdUUID& operation_id) {
     }
 }
 
-rawstd::Task<mds::Operation>
+rawstd::Task<mds::OperationState>
 Slot::operation_finish(const RawstdUUID& id, const RawstdUUID& operation_id) {
     const char* func_name = __FUNCTION__;
     rawstd::TraceEvent trace_event =
@@ -2193,7 +2238,7 @@ rawstd::Task<mds::Plan> Slot::plan_create(
     }
 }
 
-rawstd::Task<mds::Plan>
+rawstd::Task<mds::PlanState>
 Slot::plan_publish(const RawstdUUID& plan_id, uint64_t generation) {
     const char* func_name = __FUNCTION__;
     rawstd::TraceEvent trace_event =
@@ -2212,7 +2257,7 @@ Slot::plan_publish(const RawstdUUID& plan_id, uint64_t generation) {
     }
 }
 
-rawstd::Task<mds::Plan>
+rawstd::Task<mds::PlanState>
 Slot::plan_close(const RawstdUUID& plan_id, uint64_t generation) {
     const char* func_name = __FUNCTION__;
     rawstd::TraceEvent trace_event =
@@ -2231,7 +2276,7 @@ Slot::plan_close(const RawstdUUID& plan_id, uint64_t generation) {
     }
 }
 
-rawstd::Task<mds::Plan>
+rawstd::Task<mds::PlanState>
 Slot::plan_abort(const RawstdUUID& plan_id, uint64_t generation) {
     const char* func_name = __FUNCTION__;
     rawstd::TraceEvent trace_event =

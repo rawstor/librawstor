@@ -688,11 +688,12 @@ rawstd::Task<void> ChunkMove::run(const RawstdUUID& account) {
             co_await _renew();
             _check_cancelled();
             co_await _commit();
-            _plan =
+            _plan.state =
                 co_await _mds->plan_publish(_plan.plan_id, _plan.generation);
         }
         co_await _settle();
-        _plan = co_await _mds->plan_close(_plan.plan_id, _plan.generation);
+        _plan.state =
+            co_await _mds->plan_close(_plan.plan_id, _plan.generation);
         co_await _release();
     } catch (...) {
         error = std::current_exception();
@@ -784,13 +785,15 @@ rawstd::Task<bool> ChunkMove::abort() {
         }
         if (committed) {
             co_await _commit();
-            _plan =
+            _plan.state =
                 co_await _mds->plan_publish(_plan.plan_id, _plan.generation);
             co_await _settle();
-            _plan = co_await _mds->plan_close(_plan.plan_id, _plan.generation);
+            _plan.state =
+                co_await _mds->plan_close(_plan.plan_id, _plan.generation);
             co_await _release();
         } else {
-            _plan = co_await _mds->plan_abort(_plan.plan_id, _plan.generation);
+            _plan.state =
+                co_await _mds->plan_abort(_plan.plan_id, _plan.generation);
             for (Member& member : _members) {
                 if (!member.added() || !member.slot) {
                     continue;
