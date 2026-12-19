@@ -3524,8 +3524,14 @@ rawstd::Task<size_t> Chunk::_fan_out_write_once(
             }
         }
     } outcome{_write_failed};
-    co_await _connect_missing();
     const uint64_t recoveries = _control->recoveries();
+    // A recovery takes DIRTY back, and may have since the caller recorded
+    // it; a flush (no size) writes nothing.
+    if (size != 0) {
+        co_await _with_dirty();
+    } else {
+        co_await _connect_missing();
+    }
 
     // Allocated before the write registers with the resync: nothing below
     // may throw until the guard that unregisters it is in place.
@@ -3540,6 +3546,16 @@ rawstd::Task<size_t> Chunk::_fan_out_write_once(
         co_await _resync_enter(offset, size, ticket);
     }
     st->has_syncing = ticket.syncing >= 0;
+
+    // Nothing is sent yet: a chunk recovered meanwhile takes this write on
+    // neither the members nor the record it was prepared for.
+    if (_control->recoveries() != recoveries ||
+        (size != 0 && _members.size() > 1 && !_control->dirty())) {
+        if (ticket.tracked) {
+            _resync_leave(ticket, offset, size, false, false);
+        }
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
 
     bool leaving = false;
     for (size_t i = 0; i < _members.size(); ++i) {
