@@ -67,48 +67,170 @@ void Store::Impl::apply_live_discard(
 }
 
 bool Store::Impl::create_snapshot(uint32_t obj_id, uint64_t& out_snap_gen) {
-    wait_if_compact_quiesced();
-    WriteGuard lk(mu_);
-    if (faulted())
-        return false;
-    auto it = objects_.find(obj_id);
-    if (it == objects_.end())
-        return false;
-    auto& obj = it->second;
-    if (obj.cur_gen >= UINT32_MAX)
-        return false;
+    for (;;) {
+        if (!flush_sub_au_cache())
+            return false;
+        wait_if_compact_quiesced();
+        WriteGuard lk(mu_);
+        if (faulted())
+            return false;
+        bool has_dirty = false;
+        {
+            std::lock_guard<std::mutex> slk(sub_au_mu_);
+            for (const auto& kv : sub_au_cache_) {
+                if (static_cast<uint32_t>(kv.first >> 32) == obj_id) {
+                    has_dirty = true;
+                    break;
+                }
+            }
+        }
+        if (has_dirty) {
+            lk.unlock();
+            continue;
+        }
+        auto it = objects_.find(obj_id);
+        if (it == objects_.end())
+            return false;
+        auto& obj = it->second;
+        if (obj.cur_gen >= UINT32_MAX)
+            return false;
 
-    uint32_t snap_gen = obj.cur_gen;
-    obj.alive_snaps.push_back(snap_gen);
-    obj.cur_gen++;
-    out_snap_gen = snap_gen;
+        uint32_t snap_gen = obj.cur_gen;
+        obj.alive_snaps.push_back(snap_gen);
+        obj.cur_gen++;
+        out_snap_gen = snap_gen;
 
-    MetaRecord rec{};
-    rec.op = static_cast<uint8_t>(MetaOp::SNAP_CREATE);
-    rec.obj_id = obj_id;
-    rec.aux0 = snap_gen;
-    auto& stg = staging_[active_staging_];
-    stg.meta.push_back(rec);
-    record_staged_seq_locked(stg);
-    return true;
+        MetaRecord rec{};
+        rec.op = static_cast<uint8_t>(MetaOp::SNAP_CREATE);
+        rec.obj_id = obj_id;
+        rec.aux0 = snap_gen;
+        auto& stg = staging_[active_staging_];
+        stg.meta.push_back(rec);
+        record_staged_seq_locked(stg);
+        return true;
+    }
 }
 
-bool Store::Impl::delete_snapshot(uint32_t obj_id, uint64_t snap_gen) {
+void Store::Impl::create_snapshot_async(
+    AsyncIoQueue* q, uint32_t obj_id,
+    std::function<void(bool ok, uint64_t snap_gen)> cb
+) {
+    if (!q) {
+        uint64_t snap_gen = 0;
+        bool ok = create_snapshot(obj_id, snap_gen);
+        cb(ok, snap_gen);
+        return;
+    }
+    (void)run_create_snapshot_async(q, obj_id, std::move(cb));
+    rawstd::DetachedTask::rethrow_if_pending();
+}
+
+rawstd::DetachedTask Store::Impl::run_create_snapshot_async(
+    AsyncIoQueue* q, uint32_t obj_id,
+    std::function<void(bool ok, uint64_t snap_gen)> cb
+) {
+    bool ok = false;
+    uint64_t snap_gen = 0;
+    try {
+        for (;;) {
+            if (compact_quiesce_.load(std::memory_order_acquire)) {
+                detail::AsyncOpAwaitable op;
+                on_writable(q, [&op]() { op.complete(0); });
+                (void)co_await op;
+                continue;
+            }
+            bool has_dirty = false;
+            if (sub_au_active_.load(std::memory_order_acquire) != 0) {
+                std::lock_guard<std::mutex> slk(sub_au_mu_);
+                for (const auto& kv : sub_au_cache_) {
+                    if (static_cast<uint32_t>(kv.first >> 32) == obj_id) {
+                        has_dirty = true;
+                        break;
+                    }
+                }
+            }
+            if (has_dirty) {
+                detail::AsyncOpAwaitable op;
+                auto completion =
+                    q->make_completion([&op](int err) { op.complete(err); });
+                try {
+                    submit_async(
+                        q, /*do_fsync=*/false, /*drain_sub_au=*/true, 0,
+                        [completion](bool drain_ok) {
+                            completion->complete(drain_ok ? 0 : -EIO);
+                        }
+                    );
+                } catch (...) {
+                    completion->complete(-EIO);
+                }
+                if (co_await op != 0)
+                    break;
+                continue;
+            }
+            WriteGuard lk(mu_);
+            if (compact_quiesce_.load(std::memory_order_acquire))
+                continue;
+            if (faulted())
+                break;
+            {
+                std::lock_guard<std::mutex> slk(sub_au_mu_);
+                for (const auto& kv : sub_au_cache_) {
+                    if (static_cast<uint32_t>(kv.first >> 32) == obj_id) {
+                        has_dirty = true;
+                        break;
+                    }
+                }
+            }
+            if (has_dirty)
+                continue;
+            auto it = objects_.find(obj_id);
+            if (it == objects_.end())
+                break;
+            auto& obj = it->second;
+            if (obj.cur_gen >= UINT32_MAX)
+                break;
+
+            uint32_t sg = obj.cur_gen;
+            obj.alive_snaps.push_back(sg);
+            obj.cur_gen++;
+            snap_gen = sg;
+
+            MetaRecord rec{};
+            rec.op = static_cast<uint8_t>(MetaOp::SNAP_CREATE);
+            rec.obj_id = obj_id;
+            rec.aux0 = sg;
+            auto& stg = staging_[active_staging_];
+            stg.meta.push_back(rec);
+            record_staged_seq_locked(stg);
+            ok = true;
+            break;
+        }
+    } catch (...) {
+        ok = false;
+    }
+    cb(ok, snap_gen);
+    co_return;
+}
+
+TryStatus Store::Impl::try_delete_snapshot(uint32_t obj_id, uint64_t snap_gen) {
     if (snap_gen >= UINT32_MAX)
-        return false;
-    wait_if_compact_quiesced();
+        return TryStatus::Error;
+    if (compact_quiesce_.load(std::memory_order_acquire))
+        return TryStatus::Busy;
     WriteGuard lk(mu_);
+    if (compact_quiesce_.load(std::memory_order_acquire))
+        return TryStatus::Busy;
     if (faulted())
-        return false;
+        return TryStatus::Error;
     auto it = objects_.find(obj_id);
     if (it == objects_.end())
-        return false;
+        return TryStatus::Error;
     auto& obj = it->second;
 
     uint32_t sg = static_cast<uint32_t>(snap_gen);
     auto sit = std::find(obj.alive_snaps.begin(), obj.alive_snaps.end(), sg);
     if (sit == obj.alive_snaps.end())
-        return false;
+        return TryStatus::Error;
 
     int64_t g_prev = (sit == obj.alive_snaps.begin())
                          ? -1
@@ -140,7 +262,16 @@ bool Store::Impl::delete_snapshot(uint32_t obj_id, uint64_t snap_gen) {
     auto& stg = staging_[active_staging_];
     stg.meta.push_back(rec);
     record_staged_seq_locked(stg);
-    return true;
+    return TryStatus::Ok;
+}
+
+bool Store::Impl::delete_snapshot(uint32_t obj_id, uint64_t snap_gen) {
+    for (;;) {
+        auto st = try_delete_snapshot(obj_id, snap_gen);
+        if (st != TryStatus::Busy)
+            return st == TryStatus::Ok;
+        wait_compact_quiesce_slow();
+    }
 }
 
 std::vector<uint64_t> Store::Impl::list_snapshots(uint32_t obj_id) const {

@@ -499,16 +499,20 @@ bool Store::Impl::alloc_aus_locked(uint16_t want_aus, SmallRuns& out_runs) {
     return true;
 }
 
-bool Store::Impl::create_object(uint32_t obj_id, uint32_t size_aus) {
-    wait_if_compact_quiesced();
+TryStatus Store::Impl::try_create_object(uint32_t obj_id, uint32_t size_aus) {
+    if (compact_quiesce_.load(std::memory_order_acquire))
+        return TryStatus::Busy;
     WriteGuard lk(mu_);
+    if (compact_quiesce_.load(std::memory_order_acquire))
+        return TryStatus::Busy;
     if (faulted())
-        return false;
+        return TryStatus::Error;
     if (objects_.contains(obj_id) || size_aus == 0)
-        return false;
+        return TryStatus::Error;
     ObjectState obj;
     obj.id = obj_id;
     obj.cur_gen = 0;
+    obj.incarnation = next_incarnation_++;
     obj.live.resize_aus(size_aus);
     objects_.emplace(obj_id, std::move(obj));
 
@@ -519,55 +523,174 @@ bool Store::Impl::create_object(uint32_t obj_id, uint32_t size_aus) {
     auto& stg = staging_[active_staging_];
     stg.meta.push_back(rec);
     record_staged_seq_locked(stg);
-    return true;
+    return TryStatus::Ok;
+}
+
+TryStatus Store::Impl::try_create_object_with_meta(
+    uint32_t obj_id, uint32_t size_aus, const void* data, uint32_t len,
+    uint64_t* sequence
+) {
+    if (len > seg_bytes_ - 2 * kBlockAlign)
+        return TryStatus::Error;
+    if (compact_quiesce_.load(std::memory_order_acquire))
+        return TryStatus::Busy;
+    WriteGuard lk(mu_);
+    if (compact_quiesce_.load(std::memory_order_acquire))
+        return TryStatus::Busy;
+    if (faulted())
+        return TryStatus::Error;
+    if (objects_.contains(obj_id) || size_aus == 0)
+        return TryStatus::Error;
+
+    ObjectState obj;
+    obj.id = obj_id;
+    obj.cur_gen = 0;
+    obj.incarnation = next_incarnation_++;
+    obj.live.resize_aus(size_aus);
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    obj.meta.blob.assign(bytes, bytes + len);
+    auto [it, inserted] = objects_.emplace(obj_id, std::move(obj));
+    (void)inserted;
+
+    MetaRecord rec{};
+    rec.op = static_cast<uint8_t>(MetaOp::OBJ_CREATE);
+    rec.obj_id = obj_id;
+    rec.aux1 = size_aus;
+    auto& stg = staging_[active_staging_];
+    stg.meta.push_back(rec);
+    stg.obj_metas[obj_id].blob = it->second.meta.blob;
+    record_staged_seq_locked(stg);
+    if (sequence)
+        *sequence = staged_seq_.load(std::memory_order_relaxed);
+    return TryStatus::Ok;
+}
+
+bool Store::Impl::create_object(uint32_t obj_id, uint32_t size_aus) {
+    for (;;) {
+        auto st = try_create_object(obj_id, size_aus);
+        if (st != TryStatus::Busy)
+            return st == TryStatus::Ok;
+        wait_compact_quiesce_slow();
+    }
+}
+
+TryStatus
+Store::Impl::try_delete_object(uint32_t obj_id, bool require_pristine) {
+    if (compact_quiesce_.load(std::memory_order_acquire))
+        return TryStatus::Busy;
+    std::vector<size_t> rmw_stripes;
+    if (sub_au_active_.load(std::memory_order_acquire) != 0) {
+        std::lock_guard<std::mutex> slk(sub_au_mu_);
+        for (const auto& [key, _] : sub_au_cache_) {
+            if (static_cast<uint32_t>(key >> 32) == obj_id) {
+                rmw_stripes.push_back(
+                    rmw_stripe(obj_id, static_cast<uint32_t>(key & 0xFFFFFFFFu))
+                );
+            }
+        }
+        std::sort(rmw_stripes.begin(), rmw_stripes.end());
+        rmw_stripes.erase(
+            std::unique(rmw_stripes.begin(), rmw_stripes.end()),
+            rmw_stripes.end()
+        );
+    }
+    RmwStripeSetLock rlk(rmw_locks_, std::move(rmw_stripes));
+    {
+        WriteGuard lk(mu_);
+        if (compact_quiesce_.load(std::memory_order_acquire))
+            return TryStatus::Busy;
+        if (faulted())
+            return TryStatus::Error;
+        auto it = objects_.find(obj_id);
+        if (it == objects_.end())
+            return TryStatus::Error;
+
+        auto& obj = it->second;
+        // A catalog create cannot have accepted data before publication.
+        // Fail closed on unexpected state during exclusive recovery.
+        if (require_pristine &&
+            (!obj.meta.blob.empty() || obj.cur_gen || obj.compact_bytes() ||
+             !pending_txs_.empty() || sub_au_active_.load()))
+            return TryStatus::Error;
+        obj.live.for_each_live([&](uint32_t, uint32_t pba, uint16_t len,
+                                   uint32_t) {
+            quarantine_run(pba, len, active_staging_);
+        });
+        obj.history.for_each([&](uint32_t, uint32_t pba, uint32_t, uint32_t) {
+            quarantine_run(pba, 1, active_staging_);
+        });
+        compact_bytes_ -= obj.compact_bytes();
+        objects_.erase(it);
+        for (auto& [tx_id, exts] : pending_txs_) {
+            (void)tx_id;
+            for (const auto& ext : exts) {
+                if (ext.obj_id == obj_id) {
+                    quarantine_run(ext.pba_au, ext.len_aus, active_staging_);
+                }
+            }
+            exts.erase(
+                std::remove_if(
+                    exts.begin(), exts.end(),
+                    [obj_id](const PendingTxExtent& ext) {
+                        return ext.obj_id == obj_id;
+                    }
+                ),
+                exts.end()
+            );
+        }
+
+        MetaRecord rec{};
+        rec.op = static_cast<uint8_t>(MetaOp::OBJ_DELETE);
+        rec.obj_id = obj_id;
+        auto& stg = staging_[active_staging_];
+        // Drop any pending OBJ_META for this deleted object in the same staging
+        // batch so replay cannot emit stale metadata after OBJ_DELETE.
+        stg.obj_metas.erase(obj_id);
+        stg.meta.push_back(rec);
+        record_staged_seq_locked(stg);
+        {
+            std::lock_guard<std::mutex> slk(sub_au_mu_);
+            for (auto it = sub_au_cache_.begin(); it != sub_au_cache_.end();) {
+                if (static_cast<uint32_t>(it->first >> 32) == obj_id) {
+                    sub_au_cache_bytes_ -= it->second.data.size();
+                    it = sub_au_cache_.erase(it);
+                    sub_au_active_.fetch_sub(1, std::memory_order_release);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        for (size_t s : rlk.stripes) {
+            rmw_gen_[s].fetch_add(1, std::memory_order_release);
+        }
+    }
+    return TryStatus::Ok;
 }
 
 bool Store::Impl::delete_object(uint32_t obj_id, bool require_pristine) {
-    wait_if_compact_quiesced();
-    WriteGuard lk(mu_);
-    if (faulted())
-        return false;
-    auto it = objects_.find(obj_id);
-    if (it == objects_.end())
-        return false;
-
-    auto& obj = it->second;
-    if (require_pristine &&
-        (!obj.meta.blob.empty() || obj.cur_gen || obj.compact_bytes()))
-        return false;
-    obj.live.for_each_live([&](uint32_t, uint32_t pba, uint16_t len, uint32_t) {
-        quarantine_run(pba, len, active_staging_);
-    });
-    obj.history.for_each([&](uint32_t, uint32_t pba, uint32_t, uint32_t) {
-        quarantine_run(pba, 1, active_staging_);
-    });
-    compact_bytes_ -= obj.compact_bytes();
-    objects_.erase(it);
-
-    MetaRecord rec{};
-    rec.op = static_cast<uint8_t>(MetaOp::OBJ_DELETE);
-    rec.obj_id = obj_id;
-    auto& stg = staging_[active_staging_];
-    // Drop any pending OBJ_META for this deleted object in the same staging
-    // batch so replay cannot emit stale metadata after OBJ_DELETE.
-    stg.obj_metas.erase(obj_id);
-    stg.meta.push_back(rec);
-    record_staged_seq_locked(stg);
-    return true;
+    for (;;) {
+        auto st = try_delete_object(obj_id, require_pristine);
+        if (st != TryStatus::Busy)
+            return st == TryStatus::Ok;
+        wait_compact_quiesce_slow();
+    }
 }
 
-bool Store::Impl::set_object_meta(
+TryStatus Store::Impl::try_set_object_meta(
     uint32_t obj_id, const void* data, uint32_t len, uint64_t* sequence
 ) {
     if (len > seg_bytes_ - 2 * kBlockAlign)
-        return false;
-    wait_if_compact_quiesced();
+        return TryStatus::Error;
+    if (compact_quiesce_.load(std::memory_order_acquire))
+        return TryStatus::Busy;
     WriteGuard lk(mu_);
+    if (compact_quiesce_.load(std::memory_order_acquire))
+        return TryStatus::Busy;
     if (faulted())
-        return false;
+        return TryStatus::Error;
     auto it = objects_.find(obj_id);
     if (it == objects_.end())
-        return false;
+        return TryStatus::Error;
 
     const auto* bytes = static_cast<const uint8_t*>(data);
     it->second.meta.blob.assign(bytes, bytes + len);
@@ -578,7 +701,18 @@ bool Store::Impl::set_object_meta(
     record_staged_seq_locked(stg);
     if (sequence)
         *sequence = staged_seq_.load(std::memory_order_relaxed);
-    return true;
+    return TryStatus::Ok;
+}
+
+bool Store::Impl::set_object_meta(
+    uint32_t obj_id, const void* data, uint32_t len, uint64_t* sequence
+) {
+    for (;;) {
+        auto st = try_set_object_meta(obj_id, data, len, sequence);
+        if (st != TryStatus::Busy)
+            return st == TryStatus::Ok;
+        wait_compact_quiesce_slow();
+    }
 }
 
 bool Store::Impl::get_object_meta(
@@ -631,6 +765,9 @@ bool Store::Impl::write_superblock() {
 
 StoreStats Store::Impl::stats() const {
     ReadGuard lk(mu_);
+#ifdef RAWLOG_TESTING
+    check_allocator();
+#endif
     StoreStats s = stats_;
     s.reads_total = reads_total_.load(std::memory_order_relaxed);
     s.meta_segments = meta_chain_.size();
@@ -676,19 +813,115 @@ bool Store::set_object_meta(
 ) {
     return impl_->set_object_meta(obj_id, data, len, sequence);
 }
+TryStatus Store::try_create_object(uint32_t obj_id, uint32_t size_aus) {
+    return impl_->try_create_object(obj_id, size_aus);
+}
+TryStatus Store::try_create_object_with_meta(
+    uint32_t obj_id, uint32_t size_aus, const void* data, uint32_t len,
+    uint64_t* sequence
+) {
+    return impl_->try_create_object_with_meta(
+        obj_id, size_aus, data, len, sequence
+    );
+}
+TryStatus Store::try_delete_object(uint32_t obj_id, bool require_pristine) {
+    return impl_->try_delete_object(obj_id, require_pristine);
+}
+TryStatus Store::try_set_object_meta(
+    uint32_t obj_id, const void* data, uint32_t len, uint64_t* sequence
+) {
+    return impl_->try_set_object_meta(obj_id, data, len, sequence);
+}
 bool Store::is_flushed(uint64_t sequence) const {
     return impl_->is_flushed(sequence);
 }
 bool Store::get_object_meta(uint32_t obj_id, std::vector<uint8_t>& out) const {
     return impl_->get_object_meta(obj_id, out);
 }
-bool Store::write(
-    uint32_t obj_id, uint32_t lba_au, const void* buf, uint16_t len_aus
+WriteResult Store::write_bytes(
+    uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len
 ) {
-    return impl_->write(obj_id, lba_au, buf, len_aus);
+    return impl_->write_bytes(obj_id, byte_off, buf, len);
+}
+bool Store::read_bytes(
+    uint32_t obj_id, uint64_t byte_off, void* buf, size_t len, uint64_t snap_gen
+) {
+    return impl_->read_bytes(obj_id, byte_off, buf, len, snap_gen);
+}
+void Store::write_bytes_async(
+    AsyncIoQueue* q, uint32_t obj_id, uint64_t byte_off, const void* buf,
+    size_t len, std::function<void(WriteResult)> cb
+) {
+    impl_->write_bytes_async(q, obj_id, byte_off, buf, len, std::move(cb));
+}
+std::optional<WriteResult> Store::try_write_bytes(
+    uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len
+) {
+    return impl_->try_write_bytes(obj_id, byte_off, buf, len);
+}
+void Store::read_bytes_async(
+    AsyncIoQueue* q, uint32_t obj_id, uint64_t byte_off, void* buf, size_t len,
+    std::function<void(IoResult)> cb, uint64_t snap_gen
+) {
+    impl_->read_bytes_async(
+        q, obj_id, byte_off, buf, len, std::move(cb), snap_gen
+    );
+}
+Store::DirectReadPlan::DirectReadPlan(DirectReadPlan&& o) noexcept :
+    status(o.status),
+    error(o.error),
+    disk_off(o.disk_off),
+    bytes(o.bytes),
+    owner_(o.owner_) {
+    o.owner_ = nullptr;
+    o.status = Status::Fallback;
+}
+Store::DirectReadPlan&
+Store::DirectReadPlan::operator=(DirectReadPlan&& o) noexcept {
+    if (this != &o) {
+        if (owner_) {
+            owner_->unpin_reader(/*async_reader=*/true);
+        }
+        status = o.status;
+        error = o.error;
+        disk_off = o.disk_off;
+        bytes = o.bytes;
+        owner_ = o.owner_;
+        o.owner_ = nullptr;
+        o.status = Status::Fallback;
+    }
+    return *this;
+}
+Store::DirectReadPlan::~DirectReadPlan() {
+    if (owner_) {
+        owner_->unpin_reader(/*async_reader=*/true);
+        owner_ = nullptr;
+    }
+}
+IoResult Store::DirectReadPlan::finish(bool io_ok) noexcept {
+    Store::Impl* owner = owner_;
+    if (!owner) {
+        return {io_ok ? 0 : EIO};
+    }
+    owner_ = nullptr;
+    owner->unpin_reader(/*async_reader=*/true);
+    bool ok = io_ok && !owner->faulted();
+    if (ok) {
+        owner->reads_total_.fetch_add(1, std::memory_order_relaxed);
+    }
+    return {ok ? 0 : EIO};
+}
+Store::DirectReadPlan Store::begin_direct_read(
+    uint32_t obj_id, uint64_t byte_off, void* buf, size_t len, uint64_t snap_gen
+) {
+    return impl_->begin_direct_read(obj_id, byte_off, buf, len, snap_gen);
 }
 bool Store::discard(uint32_t obj_id, uint32_t lba_au, uint16_t len_aus) {
     return impl_->discard(obj_id, lba_au, len_aus);
+}
+TryStatus
+Store::try_discard(uint32_t obj_id, uint32_t lba_au, uint16_t len_aus) {
+    return impl_->try_discard(obj_id, lba_au, len_aus);
 }
 bool Store::read(
     uint32_t obj_id, uint32_t lba_au, void* buf, uint16_t len_aus,
@@ -702,14 +935,55 @@ void Store::read_async(
 ) {
     impl_->read_async(q, obj_id, lba_au, buf, len_aus, std::move(cb), snap_gen);
 }
+bool Store::prepare(
+    uint64_t tx_id, uint32_t obj_id, uint32_t lba_au, const void* buf,
+    uint16_t len_aus
+) {
+    return impl_->prepare(tx_id, obj_id, lba_au, buf, len_aus);
+}
+bool Store::swap_write(
+    uint64_t tx_id, uint32_t obj_id, uint32_t lba_au, const void* new_buf,
+    uint16_t len_aus, void* out_delta_buf
+) {
+    return impl_->swap_write(
+        tx_id, obj_id, lba_au, new_buf, len_aus, out_delta_buf
+    );
+}
+bool Store::xor_apply(
+    uint64_t tx_id, uint32_t obj_id, uint32_t lba_au, const void* delta_buf,
+    uint16_t len_aus
+) {
+    return impl_->xor_apply(tx_id, obj_id, lba_au, delta_buf, len_aus);
+}
+bool Store::commit(uint64_t tx_id) {
+    return impl_->commit(tx_id);
+}
+bool Store::abort(uint64_t tx_id) {
+    return impl_->abort(tx_id);
+}
+std::vector<uint64_t> Store::list_pending_txs() const {
+    return impl_->list_pending_txs();
+}
 bool Store::create_snapshot(uint32_t obj_id, uint64_t& out_snap_gen) {
     return impl_->create_snapshot(obj_id, out_snap_gen);
+}
+void Store::create_snapshot_async(
+    AsyncIoQueue* q, uint32_t obj_id,
+    std::function<void(bool ok, uint64_t snap_gen)> cb
+) {
+    impl_->create_snapshot_async(q, obj_id, std::move(cb));
 }
 bool Store::delete_snapshot(uint32_t obj_id, uint64_t snap_gen) {
     return impl_->delete_snapshot(obj_id, snap_gen);
 }
+TryStatus Store::try_delete_snapshot(uint32_t obj_id, uint64_t snap_gen) {
+    return impl_->try_delete_snapshot(obj_id, snap_gen);
+}
 std::vector<uint64_t> Store::list_snapshots(uint32_t obj_id) const {
     return impl_->list_snapshots(obj_id);
+}
+void Store::on_writable(AsyncIoQueue* q, std::function<void()> cb) {
+    impl_->on_writable(q, std::move(cb));
 }
 bool Store::faulted() const {
     return impl_->faulted();

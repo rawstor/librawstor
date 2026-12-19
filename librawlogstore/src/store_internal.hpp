@@ -24,6 +24,31 @@
 
 namespace rawlog {
 
+#ifdef RAWLOG_TESTING
+namespace test_hooks {
+void rmw_lock_contended();
+}
+#endif
+
+class RmwMutex {
+public:
+    void lock() {
+#ifdef RAWLOG_TESTING
+        while (!mutex_.try_lock()) {
+            test_hooks::rmw_lock_contended();
+            std::this_thread::yield();
+        }
+#else
+        mutex_.lock();
+#endif
+    }
+
+    void unlock() { mutex_.unlock(); }
+
+private:
+    std::mutex mutex_;
+};
+
 // Writer-preferring RWLock (prevents reader floods from starving writers on
 // Linux/glibc)
 class WriterPrefRwLock {
@@ -82,12 +107,28 @@ struct WriteGuard {
 struct Store::Impl {
     Impl(BlockDevice* dev, const StoreFormatConfig& cfg);
 
+    // Format a fresh device with superblock pair and empty meta-log.
+
+    // Open and crash-recover an existing store from device.
+
     // Object / chunk lifecycle & per-chunk metadata blob (stored atomically in
     // meta-log)
     bool create_object(uint32_t obj_id, uint32_t size_aus);
     bool delete_object(uint32_t obj_id, bool require_pristine = false);
     std::vector<uint32_t> list_objects() const;
+    // The optional sequence identifies this exact update even when the
+    // subsequent flush fails during post-fsync maintenance.
     bool set_object_meta(
+        uint32_t obj_id, const void* data, uint32_t len,
+        uint64_t* sequence = nullptr
+    );
+    TryStatus try_create_object(uint32_t obj_id, uint32_t size_aus);
+    TryStatus try_create_object_with_meta(
+        uint32_t obj_id, uint32_t size_aus, const void* data, uint32_t len,
+        uint64_t* sequence = nullptr
+    );
+    TryStatus try_delete_object(uint32_t obj_id, bool require_pristine = false);
+    TryStatus try_set_object_meta(
         uint32_t obj_id, const void* data, uint32_t len,
         uint64_t* sequence = nullptr
     );
@@ -97,12 +138,40 @@ struct Store::Impl {
     }
     bool get_object_meta(uint32_t obj_id, std::vector<uint8_t>& out) const;
 
-    // AU-addressed RoW write
-    bool
-    write(uint32_t obj_id, uint32_t lba_au, const void* buf, uint16_t len_aus);
+    // Byte-addressed write with atomic read-modify-write for unaligned ranges
+    // and deferred sub-AU coalescing (e.g. 4 KiB on 64 KiB HDD).
+    // With 4 KiB AUs, aligned writes up to 4 MiB are staged as one unit
+    // and replayed in one metadata batch. Larger writes can leave a prefix.
+    // Success means buffered. A failed flush does not roll back the write.
+    WriteResult write_bytes(
+        uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len
+    );
+    // Byte-addressed read from 4 KiB-aligned ranges.
+    bool read_bytes(
+        uint32_t obj_id, uint64_t byte_off, void* buf, size_t len,
+        uint64_t snap_gen = kGenInfinity
+    );
+    void write_bytes_async(
+        AsyncIoQueue* q, uint32_t obj_id, uint64_t byte_off, const void* buf,
+        size_t len, std::function<void(WriteResult)> cb
+    );
+    std::optional<WriteResult> try_write_bytes(
+        uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len
+    );
+    void read_bytes_async(
+        AsyncIoQueue* q, uint32_t obj_id, uint64_t byte_off, void* buf,
+        size_t len, std::function<void(IoResult)> cb,
+        uint64_t snap_gen = kGenInfinity
+    );
+    Store::DirectReadPlan begin_direct_read(
+        uint32_t obj_id, uint64_t byte_off, void* buf, size_t len,
+        uint64_t snap_gen = kGenInfinity
+    );
 
-    // Unmap / TRIM logical range
+    // Unmap / TRIM logical range (frees physical AUs or preserves in active
+    // snapshot history)
     bool discard(uint32_t obj_id, uint32_t lba_au, uint16_t len_aus);
+    TryStatus try_discard(uint32_t obj_id, uint32_t lba_au, uint16_t len_aus);
 
     // Single read from live (snap_gen == kGenInfinity) or from a specific RO
     // snapshot
@@ -111,22 +180,58 @@ struct Store::Impl {
         uint64_t snap_gen = kGenInfinity
     );
 
-    // Non-blocking async read onto caller's AsyncIoQueue
+    // Non-blocking async read onto caller's AsyncIoQueue (plugs directly into
+    // rawstor-ost rawio::Queue)
     void read_async(
         AsyncIoQueue* q, uint32_t obj_id, uint32_t lba_au, void* buf,
         uint16_t len_aus, std::function<void(IoResult)> cb,
         uint64_t snap_gen = kGenInfinity
     );
 
+    // 2-phase staged writes & EC RMW primitives (write-hole-free, multi-attach
+    // safe)
+    bool prepare(
+        uint64_t tx_id, uint32_t obj_id, uint32_t lba_au, const void* buf,
+        uint16_t len_aus
+    );
+    bool swap_write(
+        uint64_t tx_id, uint32_t obj_id, uint32_t lba_au, const void* new_buf,
+        uint16_t len_aus, void* out_delta_buf
+    );
+    bool xor_apply(
+        uint64_t tx_id, uint32_t obj_id, uint32_t lba_au, const void* delta_buf,
+        uint16_t len_aus
+    );
+    bool commit(uint64_t tx_id);
+    bool abort(uint64_t tx_id);
+
+    // Inspect uncommitted prepared transactions (e.g., after crash recovery for
+    // EC_PENDING)
+    std::vector<uint64_t> list_pending_txs() const;
+
     // Linear RO snapshots (O(1) create, ZFS-style birth_gen/death_gen +
     // deadlist delete)
     bool create_snapshot(uint32_t obj_id, uint64_t& out_snap_gen);
+    void create_snapshot_async(
+        AsyncIoQueue* q, uint32_t obj_id,
+        std::function<void(bool ok, uint64_t snap_gen)> cb
+    );
     bool delete_snapshot(uint32_t obj_id, uint64_t snap_gen);
+    TryStatus try_delete_snapshot(uint32_t obj_id, uint64_t snap_gen);
     std::vector<uint64_t> list_snapshots(uint32_t obj_id) const;
+    void on_writable(AsyncIoQueue* q, std::function<void()> cb);
 
+    // A failed device write or barrier permanently stops mutations on this
+    // instance. Only reopening the device can establish a new recovery point.
     bool faulted() const { return faulted_.load(std::memory_order_acquire); }
 
+    // Durability flush: submits data + meta in parallel, then issues one FSYNC.
     bool flush();
+
+    // Non-blocking async flush onto caller's AsyncIoQueue (with automatic
+    // group-commit piggybacking). A piggybacked callback can run on the current
+    // flush leader's thread, so queue-bound continuations must marshal
+    // themselves back onto their own event loop.
     void flush_async(AsyncIoQueue* q, std::function<void(bool ok)> cb);
 
     // Explicit incremental meta-log compaction (also triggered automatically on
@@ -135,6 +240,10 @@ struct Store::Impl {
 
     const StoreFormatConfig& config() const { return cfg_; }
     StoreStats stats() const;
+
+#ifdef RAWLOG_TESTING
+    void check_allocator() const;
+#endif
 
     // Flat slab pool for snapshot history, with no per-entry allocation.
     class HistoryPool {
@@ -177,7 +286,11 @@ struct Store::Impl {
                 uint32_t cur = buckets_[idx].head;
                 while (cur != kInvalidNode) {
                     auto& n = nodes_[cur];
+                    // COMPACT_HIST carries the actual lifetime. Replay can
+                    // infer a different birth after the last snapshot was
+                    // deleted, or a later death if PREPARE rotated away.
                     if (n.pba == pba && found) {
+                        // Only one incarnation can own the physical block.
                         n.death_gen = n.birth_gen;
                     } else if (n.pba == pba) {
                         n.birth_gen = birth_gen;
@@ -185,6 +298,10 @@ struct Store::Impl {
                         found = true;
                     } else if (n.birth_gen < death_gen &&
                                birth_gen < n.death_gen) {
+                        // A rotated PREPARE can leave a later PUT visible
+                        // past COMMIT. The compacted version supersedes that
+                        // inferred mapping. Replay prunes empty intervals
+                        // when rebuilding deadlists.
                         n.death_gen = std::max(n.birth_gen, birth_gen);
                     }
                     cur = n.next;
@@ -326,6 +443,7 @@ struct Store::Impl {
             uint32_t cur = (hole + 1) & mask;
             while (buckets_[cur].lba != kEmptyLba) {
                 uint32_t ideal = hash_lba(buckets_[cur].lba) & mask;
+                // Check if hole lies cyclically between ideal and cur
                 bool move = (hole <= cur) ? (ideal <= hole || ideal > cur)
                                           : (ideal <= hole && ideal > cur);
                 if (move) {
@@ -376,6 +494,7 @@ struct Store::Impl {
     struct ObjectState {
         uint32_t id = 0;
         uint32_t cur_gen = 0;
+        uint64_t incarnation = 0;
         AdaptiveMap live;
 
         bool contains(uint32_t lba, uint16_t count) const {
@@ -395,6 +514,7 @@ struct Store::Impl {
                 return current.pba;
             return history.lookup(lba, gen);
         }
+
         uint64_t compact_bytes() const {
             return live.compact_bytes() + history.size() * sizeof(MetaRecord);
         }
@@ -408,6 +528,36 @@ struct Store::Impl {
     struct PendingObjMeta {
         uint32_t obj_id = 0;
         std::vector<uint8_t> blob;
+    };
+
+    struct SubAuEntry {
+        std::vector<uint8_t> data;
+        std::vector<uint64_t>
+            dirty_words; // bit i = 4 KiB slice i within AU is dirty
+        uint32_t dirty_count = 0;
+        uint64_t generation = 0;
+
+        void init(uint32_t au_size, uint32_t slices_per_au) {
+            data.assign(au_size, 0);
+            dirty_words.assign((slices_per_au + 63) / 64, 0ULL);
+            dirty_count = 0;
+        }
+        bool test(uint32_t s) const {
+            return (dirty_words[s >> 6] & (1ULL << (s & 63))) != 0;
+        }
+        void apply_to(uint8_t* dst) const {
+            for (size_t off = 0; off < data.size(); off += kBlockAlign) {
+                if (test(off / kBlockAlign))
+                    std::memcpy(dst + off, data.data() + off, kBlockAlign);
+            }
+        }
+        void set(uint32_t s) {
+            uint64_t bit = 1ULL << (s & 63);
+            if ((dirty_words[s >> 6] & bit) == 0) {
+                dirty_words[s >> 6] |= bit;
+                ++dirty_count;
+            }
+        }
     };
 
     struct PhysRun {
@@ -586,6 +736,8 @@ struct Store::Impl {
         bool track_quarantine, uint8_t staging_idx
     );
 
+    // Double-buffered flush & incremental meta-segment compaction (caller owns
+    // flush lane)
     struct FilteredMetaSeg {
         std::vector<MetaRecord> coalesced_recs;
         std::vector<CompactDenseRegion> keep_dense;
@@ -609,12 +761,102 @@ struct Store::Impl {
         StagingBuffer& flushing, std::vector<IoRequest>& reqs
     ) const;
     Superblock make_superblock(const MetaSegEntry& tail);
+    struct StagingReservation {
+        uint64_t generation = 0;
+        uint32_t slot = UINT32_MAX;
+        unsigned misses = 0;
+    };
+    void reserve_retry(
+        StagingReservation& retry, uint64_t generation, uint16_t count
+    );
+    // Whole-AU staging is internal. Its caller owns the RMW stripe and
+    // coordinates replacement of any dirty slices for this AU.
+    bool
+    write(uint32_t obj_id, uint32_t lba_au, const void* buf, uint16_t len_aus);
+    enum class WriteAction { Error, NoSpace, Submit, Flush, Drain, Quiesced };
+    bool write(
+        uint32_t obj_id, uint32_t lba_au, const void* buf, uint16_t len_aus,
+        bool allow_sync_flush, WriteAction& action,
+        StagingReservation* reservation = nullptr,
+        uint64_t expected_incarnation = 0
+    );
+    bool valid_byte_range(
+        uint32_t obj_id, uint64_t offset, size_t len,
+        uint64_t* out_incarnation = nullptr, uint64_t expected_incarnation = 0
+    ) const;
+    bool write_bytes_impl(
+        uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len,
+        bool allow_sync_flush, WriteAction& action,
+        size_t* completed_bytes = nullptr,
+        StagingReservation* reservation = nullptr,
+        uint64_t expected_incarnation = 0, uint64_t* out_incarnation = nullptr
+    );
+    bool retry_sync_write_action(WriteAction action);
+    bool prepare_impl(
+        uint64_t tx_id, uint32_t obj_id, uint32_t lba_au, const void* buf,
+        uint16_t len_aus, bool allow_sync_flush, WriteAction& action,
+        bool reject_overlapping_pending = false
+    );
+    bool write_unaligned_bytes(
+        uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len,
+        WriteAction& action, uint64_t expected_incarnation = 0
+    );
+    rawstd::DetachedTask run_async_write_bytes(
+        AsyncIoQueue* q, uint32_t obj_id, uint64_t byte_off, const void* buf,
+        size_t len, size_t completed_bytes, WriteAction action,
+        std::function<void(WriteResult)> cb, uint64_t expected_incarnation
+    );
+    rawstd::DetachedTask run_async_write_unaligned(
+        AsyncIoQueue* q, uint32_t obj_id, uint64_t byte_off, const void* buf,
+        size_t len, std::function<void(WriteResult)> cb,
+        uint64_t expected_incarnation
+    );
+    rawstd::DetachedTask run_create_snapshot_async(
+        AsyncIoQueue* q, uint32_t obj_id,
+        std::function<void(bool ok, uint64_t snap_gen)> cb
+    );
+    rawstd::DetachedTask run_async_read_bytes(
+        AsyncIoQueue* q, uint32_t obj_id, uint64_t byte_off, void* buf,
+        size_t len, std::function<void(IoResult)> cb, uint64_t snap_gen,
+        uint64_t expected_incarnation
+    );
+    bool try_read_cached(
+        uint32_t obj_id, uint64_t byte_off, void* buf, size_t len,
+        uint64_t expected_incarnation = 0
+    ) const;
 
+    struct ReadOverlay {
+        struct Slice {
+            uint32_t offset;
+            uint8_t bytes[kBlockAlign];
+
+            Slice(uint32_t off, const uint8_t* src) : offset(off) {
+                std::memcpy(bytes, src, kBlockAlign);
+            }
+        };
+
+        uint32_t offset;
+        uint32_t length;
+        std::vector<Slice> slices;
+
+        void apply_to(uint8_t* dst) const {
+            for (const auto& slice : slices)
+                std::memcpy(dst + slice.offset, slice.bytes, kBlockAlign);
+        }
+    };
+
+    void capture_overlay_locked(
+        uint32_t obj_id, uint32_t lba_au, ReadOverlay& overlay
+    ) const;
     void read_async_impl(
         AsyncIoQueue* q, uint32_t obj_id, uint32_t lba_au, void* buf,
         uint16_t len_aus, std::function<void(IoResult)> cb, uint64_t snap_gen,
-        bool track_async_reader = true
+        ReadOverlay* overlay, bool track_async_reader = true,
+        uint64_t expected_incarnation = 0
     );
+    bool flush_sub_au_cache();
+    rawstd::Task<bool>
+    flush_sub_au_cache_async(AsyncIoQueue* q, bool holds_flush_lane = true);
     bool submit_pending_io(
         bool do_fsync, uint64_t want_seq = 0, bool reclaim_quarantine = false
     );
@@ -732,6 +974,8 @@ struct Store::Impl {
     // RAM metadata state
     uint64_t compact_bytes_ = 0;
     std::unordered_map<uint32_t, ObjectState> objects_;
+    uint64_t next_incarnation_ = 1;
+    std::unordered_map<uint64_t, std::vector<PendingTxExtent>> pending_txs_;
 
     // Double-buffered RAM write staging (4 KiB-aligned for O_DIRECT / io_uring)
     static constexpr uint32_t kMaxStagingSlots = 1024;
@@ -740,32 +984,125 @@ struct Store::Impl {
     StagingBuffer staging_[2];
     uint8_t active_staging_ = 0;
     std::atomic<uint64_t> staging_generation_{0};
+    uint32_t next_reserved_slots_ = 0; // protected by mu_
 
     int8_t retry_flushing_idx_ =
         -1; // >=0 when a failed flush batch is retained for retry
 
-    // Unified flush-lane coordinator (serializes sync flush() and non-blocking
-    // flush_async() without holding a mutex across async I/O)
+    // Striped per-LBA RMW locks for concurrent multi-attach EC swap_write /
+    // xor_apply and serializing sub-AU cache flushes with overlapping full-AU
+    // writes.
+    static constexpr size_t kNumRmwLocks = 2048;
+    std::array<RmwMutex, kNumRmwLocks> rmw_locks_;
+    std::array<std::atomic<uint64_t>, kNumRmwLocks> rmw_gen_{};
+    static size_t rmw_stripe(uint32_t obj_id, uint32_t lba_au) {
+        return (static_cast<size_t>(obj_id) * 31 + lba_au) & (kNumRmwLocks - 1);
+    }
+    void bump_rmw_gen(uint32_t obj_id, uint32_t lba_au, uint32_t count = 1) {
+        const uint32_t n =
+            std::min<uint32_t>(count, static_cast<uint32_t>(kNumRmwLocks));
+        for (uint32_t i = 0; i < n; ++i) {
+            rmw_gen_[rmw_stripe(obj_id, lba_au + i)].fetch_add(
+                1, std::memory_order_release
+            );
+        }
+    }
+    struct RmwRangeLock {
+        std::array<RmwMutex, kNumRmwLocks>* locks;
+        size_t first;
+        size_t main_end;
+        size_t wrap_end;
+
+        RmwRangeLock(
+            std::array<RmwMutex, kNumRmwLocks>& arr, size_t start, size_t count
+        ) :
+            locks(&arr),
+            first(start),
+            main_end(
+                std::min(start + std::min(count, kNumRmwLocks), kNumRmwLocks)
+            ),
+            wrap_end(
+                start + std::min(count, kNumRmwLocks) > kNumRmwLocks
+                    ? start + std::min(count, kNumRmwLocks) - kNumRmwLocks
+                    : 0
+            ) {
+            for (size_t i = 0; i < wrap_end; ++i)
+                (*locks)[i].lock();
+            for (size_t i = first; i < main_end; ++i)
+                (*locks)[i].lock();
+        }
+        RmwRangeLock(const RmwRangeLock&) = delete;
+        RmwRangeLock& operator=(const RmwRangeLock&) = delete;
+        ~RmwRangeLock() {
+            for (size_t i = main_end; i > first; --i)
+                (*locks)[i - 1].unlock();
+            for (size_t i = wrap_end; i > 0; --i)
+                (*locks)[i - 1].unlock();
+        }
+    };
+    RmwRangeLock lock_rmw_range(uint32_t obj_id, uint32_t lba, uint16_t count) {
+        return RmwRangeLock(rmw_locks_, rmw_stripe(obj_id, lba), count);
+    }
+    struct RmwStripeSetLock {
+        std::array<RmwMutex, kNumRmwLocks>* locks;
+        std::vector<size_t> stripes;
+
+        RmwStripeSetLock(
+            std::array<RmwMutex, kNumRmwLocks>& arr,
+            std::vector<size_t> sorted_unique_stripes
+        ) :
+            locks(&arr),
+            stripes(std::move(sorted_unique_stripes)) {
+            for (size_t s : stripes)
+                (*locks)[s].lock();
+        }
+        RmwStripeSetLock(const RmwStripeSetLock&) = delete;
+        RmwStripeSetLock& operator=(const RmwStripeSetLock&) = delete;
+        ~RmwStripeSetLock() {
+            for (auto it = stripes.rbegin(); it != stripes.rend(); ++it)
+                (*locks)[*it].unlock();
+        }
+    };
+
+    // Deferred sub-AU write-back coalescing cache (for au_size > 4 KiB, e.g. 64
+    // KiB HDD)
+    static constexpr size_t kMaxSubAuCacheBytes = 64ULL << 20;
+    mutable std::mutex sub_au_mu_;
+    std::unordered_map<uint64_t, SubAuEntry>
+        sub_au_cache_; // key = (obj_id << 32) | lba_au
+    size_t sub_au_cache_bytes_ = 0;
+    uint64_t next_sub_au_generation_ = 0;
+    std::atomic<size_t> sub_au_active_{0};
+
+    // Unified flush-lane coordinator (serializes sync flush(),
+    // compact_meta_log(), and non-blocking flush_async() without holding a
+    // mutex across async I/O)
     struct AsyncFlushWaiter {
         uint64_t want_seq = 0;
+        uint64_t min_wave_id = 0;
         AsyncIoQueue* q = nullptr;
         std::thread::id thread_id{};
         bool do_fsync = true;
+        bool drain_sub_au = true;
         std::function<void(bool)> cb;
         std::shared_ptr<AsyncCompletion> start_next;
+        std::shared_ptr<std::atomic<bool>> promoted;
     };
     std::mutex flush_lane_mu_;
     std::condition_variable flush_lane_cv_;
     bool flush_in_progress_ = false;
+    uint64_t active_flush_wave_id_ = 0;
     AsyncIoQueue* active_flush_q_ = nullptr;
     std::thread::id active_flush_thread_{};
     std::vector<AsyncFlushWaiter> async_flush_waiters_;
 
     // Brief write-quiesce gate used ONLY when urgent compaction must drain
-    // active staging.
+    // active staging Isolated on its own cache line to prevent false sharing
+    // with flush_lane_mu_ on 4T/8T writes.
     alignas(64) std::atomic<bool> compact_quiesce_{false};
     alignas(64) std::mutex quiesce_mu_;
     std::condition_variable quiesce_cv_;
+    std::vector<std::shared_ptr<AsyncCompletion>> quiesce_waiters_;
 
     struct LaneReleaseGuard {
         Impl* s;
@@ -780,17 +1117,20 @@ struct Store::Impl {
     bool acquire_sync_flush_lane(bool piggyback, uint64_t want_seq);
     void release_flush_lane(
         bool last_ok, uint64_t done_seq,
-        std::function<void(bool)> leader_cb = {}, bool did_fsync = true
+        std::function<void(bool)> leader_cb = {}, bool did_fsync = true,
+        bool did_drain_sub_au = false
     );
     rawstd::DetachedTask run_async_flush_wave(
-        AsyncIoQueue* q, bool do_fsync, std::function<void(bool)> cb
+        AsyncIoQueue* q, bool do_fsync, bool drain_sub_au,
+        std::function<void(bool)> cb
     );
     void submit_async(
-        AsyncIoQueue* q, bool do_fsync, uint64_t want_seq,
+        AsyncIoQueue* q, bool do_fsync, bool drain_sub_au, uint64_t want_seq,
         std::function<void(bool)> cb
     );
     void start_async_flush_wave(
-        AsyncIoQueue* q, bool do_fsync, std::function<void(bool)> cb
+        AsyncIoQueue* q, bool do_fsync, bool drain_sub_au,
+        std::function<void(bool)> cb
     );
 
     AlignedBuffer meta_io_buf_;
