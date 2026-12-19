@@ -1356,6 +1356,23 @@ TEST_F(UnreachableTest, a_plan_is_given_up_without_its_added_member) {
     EXPECT_EQ(read(*_queue, object()), "before");
 }
 
+// Asked to stop while its tries fail, a run makes no further one.
+TEST_F(UnreachableTest, a_cancelled_run_does_not_try_again) {
+    rawstor::MigrateOptions options;
+    options.from = _from;
+    options.to = _local.id;
+    options.attempts = 3;
+    unsigned int asked = 0;
+    options.cancelled = [&asked] { return ++asked > 1; };
+    const rawstor::MigrateResult result =
+        run(*_queue, rawstor::migrate_object(
+                         *_queue, rawstd::URI(_env.location()), _id, options
+                     ));
+    EXPECT_TRUE(result.cancelled);
+    EXPECT_TRUE(result.failed.empty());
+    EXPECT_EQ(result.left, 1u);
+}
+
 // A commit that reached the added member alone is carried on to both voter
 // sets by the next run.
 TEST_F(ExecutorTest, a_half_sent_commit_is_completed) {
