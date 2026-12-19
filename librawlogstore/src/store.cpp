@@ -500,6 +500,7 @@ bool Store::Impl::alloc_aus_locked(uint16_t want_aus, SmallRuns& out_runs) {
 }
 
 bool Store::Impl::create_object(uint32_t obj_id, uint32_t size_aus) {
+    wait_if_compact_quiesced();
     WriteGuard lk(mu_);
     if (faulted())
         return false;
@@ -522,6 +523,7 @@ bool Store::Impl::create_object(uint32_t obj_id, uint32_t size_aus) {
 }
 
 bool Store::Impl::delete_object(uint32_t obj_id, bool require_pristine) {
+    wait_if_compact_quiesced();
     WriteGuard lk(mu_);
     if (faulted())
         return false;
@@ -531,11 +533,15 @@ bool Store::Impl::delete_object(uint32_t obj_id, bool require_pristine) {
 
     auto& obj = it->second;
     if (require_pristine &&
-        (!obj.meta.blob.empty() || obj.cur_gen || obj.live.compact_bytes()))
+        (!obj.meta.blob.empty() || obj.cur_gen || obj.compact_bytes()))
         return false;
     obj.live.for_each_live([&](uint32_t, uint32_t pba, uint16_t len, uint32_t) {
         quarantine_run(pba, len, active_staging_);
     });
+    obj.history.for_each([&](uint32_t, uint32_t pba, uint32_t, uint32_t) {
+        quarantine_run(pba, 1, active_staging_);
+    });
+    compact_bytes_ -= obj.compact_bytes();
     objects_.erase(it);
 
     MetaRecord rec{};
@@ -550,37 +556,12 @@ bool Store::Impl::delete_object(uint32_t obj_id, bool require_pristine) {
     return true;
 }
 
-void Store::Impl::apply_live_overwrite(
-    ObjectState& obj, uint32_t lba_au, uint16_t len_aus, uint32_t pba_au,
-    uint32_t birth_gen, bool track_quarantine, uint8_t staging_idx
-) {
-    obj.live.set_range(
-        lba_au, len_aus, pba_au, birth_gen,
-        [&](uint32_t, uint32_t old_pba, uint16_t old_len, uint32_t) {
-            if (track_quarantine)
-                quarantine_run(old_pba, old_len, staging_idx);
-        }
-    );
-}
-
-void Store::Impl::apply_live_discard(
-    ObjectState& obj, uint32_t lba_au, uint16_t len_aus, bool track_quarantine,
-    uint8_t staging_idx
-) {
-    obj.live.clear_range(
-        lba_au, len_aus,
-        [&](uint32_t, uint32_t old_pba, uint16_t old_len, uint32_t) {
-            if (track_quarantine)
-                quarantine_run(old_pba, old_len, staging_idx);
-        }
-    );
-}
-
 bool Store::Impl::set_object_meta(
     uint32_t obj_id, const void* data, uint32_t len, uint64_t* sequence
 ) {
     if (len > seg_bytes_ - 2 * kBlockAlign)
         return false;
+    wait_if_compact_quiesced();
     WriteGuard lk(mu_);
     if (faulted())
         return false;
@@ -664,7 +645,14 @@ StoreStats Store::Impl::stats() const {
         s.extent_regions += ms.extent_regions;
         s.dense_regions += ms.dense_regions;
         s.map_ram_bytes += ms.ram_bytes;
+        s.history_entries += obj.history.size();
+        s.history_ram_bytes += obj.history.ram_bytes();
     }
+    assert(
+        compact_bytes_ == s.extent_regions * 256 +
+                              s.dense_regions * sizeof(CompactDenseRegion) +
+                              s.history_entries * sizeof(MetaRecord)
+    );
     return s;
 }
 
@@ -703,15 +691,25 @@ bool Store::discard(uint32_t obj_id, uint32_t lba_au, uint16_t len_aus) {
     return impl_->discard(obj_id, lba_au, len_aus);
 }
 bool Store::read(
-    uint32_t obj_id, uint32_t lba_au, void* buf, uint16_t len_aus
+    uint32_t obj_id, uint32_t lba_au, void* buf, uint16_t len_aus,
+    uint64_t snap_gen
 ) {
-    return impl_->read(obj_id, lba_au, buf, len_aus);
+    return impl_->read(obj_id, lba_au, buf, len_aus, snap_gen);
 }
 void Store::read_async(
     AsyncIoQueue* q, uint32_t obj_id, uint32_t lba_au, void* buf,
-    uint16_t len_aus, std::function<void(IoResult)> cb
+    uint16_t len_aus, std::function<void(IoResult)> cb, uint64_t snap_gen
 ) {
-    impl_->read_async(q, obj_id, lba_au, buf, len_aus, std::move(cb));
+    impl_->read_async(q, obj_id, lba_au, buf, len_aus, std::move(cb), snap_gen);
+}
+bool Store::create_snapshot(uint32_t obj_id, uint64_t& out_snap_gen) {
+    return impl_->create_snapshot(obj_id, out_snap_gen);
+}
+bool Store::delete_snapshot(uint32_t obj_id, uint64_t snap_gen) {
+    return impl_->delete_snapshot(obj_id, snap_gen);
+}
+std::vector<uint64_t> Store::list_snapshots(uint32_t obj_id) const {
+    return impl_->list_snapshots(obj_id);
 }
 bool Store::faulted() const {
     return impl_->faulted();
@@ -721,6 +719,9 @@ bool Store::flush() {
 }
 void Store::flush_async(AsyncIoQueue* q, std::function<void(bool ok)> cb) {
     impl_->flush_async(q, std::move(cb));
+}
+bool Store::compact_meta_log() {
+    return impl_->compact_meta_log();
 }
 const StoreFormatConfig& Store::config() const {
     return impl_->config();
