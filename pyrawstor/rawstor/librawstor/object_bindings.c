@@ -1398,9 +1398,14 @@ PyObject* py_rawstor_object_migrate(PyObject* Py_UNUSED(self), PyObject* args) {
 
 PyObject* py_rawstor_object_mirrors(PyObject* Py_UNUSED(self), PyObject* args) {
     const char* target;
-    unsigned int width;
+    long long width;
     PyObject* progress = NULL;
-    if (!PyArg_ParseTuple(args, "sIO", &target, &width, &progress)) {
+    // "L" refuses what does not fit, where "I" would truncate it.
+    if (!PyArg_ParseTuple(args, "sLO", &target, &width, &progress)) {
+        return NULL;
+    }
+    if (width < 1 || width > UINT8_MAX) {
+        PyErr_SetString(PyExc_ValueError, "width must be from 1 to 255");
         return NULL;
     }
 
@@ -1414,8 +1419,8 @@ PyObject* py_rawstor_object_mirrors(PyObject* Py_UNUSED(self), PyObject* args) {
         return NULL;
     }
     int sres = rawstor_target_mirrors(
-        move.op.queue, target, width, &move.cancel, move_op_progress,
-        rawstor_sync_op_cb, &move
+        move.op.queue, target, (unsigned int)width, &move.cancel,
+        move_op_progress, rawstor_sync_op_cb, &move
     );
     return move_op_wait(&move, sres);
 }
