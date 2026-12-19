@@ -206,7 +206,6 @@ private:
     // The shared resync sequence as the write path and the watcher last
     // saw it.
     uint64_t _resync_seen;
-    std::atomic<unsigned int> _resync_failures{0};
     uint64_t _watch_seen;
 
     // Periodic reconnect probe for unreachable members
@@ -608,8 +607,9 @@ public:
 
     bool member_reachable(const rawstd::URI& location) const noexcept;
 
-    // How many resyncs this Chunk has seen given up.
-    unsigned int resync_failures() const noexcept { return _resync_failures; }
+    // How many resyncs of the chunk have been given up in this process; only
+    // the difference between two calls means anything.
+    unsigned int resync_failures() const noexcept;
 
     rawstd::Task<size_t> pread(void* buf, size_t size, uint64_t offset);
 

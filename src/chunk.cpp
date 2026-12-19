@@ -735,6 +735,7 @@ private:
     uint64_t _resync_generation = 0;
     uint64_t _resync_committed = 0;
     std::atomic<uint64_t> _resync_seq{0};
+    std::atomic<unsigned int> _resync_failures{0};
     rawthread::Condition _resync_waiters;
     rawthread::Condition _watch_waiters;
     // The chunk's configuration register: every transition of a Chunk of
@@ -1242,6 +1243,7 @@ public:
         assert(_resync && _resync->committing());
         size_t member = _resync->member();
         if (failed) {
+            ++_resync_failures;
             begin_exclusion_locked(member);
         } else {
             _states[member]->set(MemberState::IN_SYNC);
@@ -1265,9 +1267,12 @@ public:
             exclude_locked(_resync->member());
         }
         _resync.reset();
+        ++_resync_failures;
         _resync_changed();
         return true;
     }
+    // How many resyncs of the chunk have been given up, by any Chunk.
+    unsigned int resync_failures() const noexcept { return _resync_failures; }
 };
 
 } // namespace rawstor
@@ -4487,7 +4492,6 @@ rawstd::Task<void> Chunk::_resync_finish(uint64_t generation) {
                 _member_str(_members[idx]).c_str(), strerror(error)
             );
             _members[idx].reachable = false;
-            ++_resync_failures;
         }
         c.finish_resync_locked(error != 0);
         _resync_attached = 0;
@@ -4590,7 +4594,6 @@ void Chunk::_resync_abort_locked(
     if (!c.abort_resync_locked(generation)) {
         return;
     }
-    ++_resync_failures;
     rawstd_error(
         "Mirror resync aborted: %s: %s\n",
         _member_str(_members[member]).c_str(), reason
@@ -6073,6 +6076,10 @@ rawstd::Task<void> Chunk::close(bool clean, bool replaced) {
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
     _members.clear();
+}
+
+unsigned int Chunk::resync_failures() const noexcept {
+    return _control->resync_failures();
 }
 
 } // namespace rawstor
