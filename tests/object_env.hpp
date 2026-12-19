@@ -75,6 +75,8 @@ public:
     // environment is built under this location.
     std::string location() const;
     void stop_mds();
+    // The OST stops answering: its connections drop and no new one is taken.
+    void stop_ost();
 };
 
 } // namespace tests

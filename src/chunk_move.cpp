@@ -250,9 +250,11 @@ rawstd::Task<void> ChunkMove::_open(bool giving_up) {
         try {
             member.slot = co_await Slot::create(_queue, member.location);
         } catch (const std::system_error& e) {
-            // A plan is given up by its old voters alone, and a member that
-            // leaves need not answer at all.
-            if (!giving_up && (!member.source || member.target)) {
+            // A plan is given up by its old voters alone, a published one is
+            // settled by a majority of the new ones, and a member that leaves
+            // need not answer at all.
+            if (!giving_up && _plan.state != mds::PlanState::PUBLISHED &&
+                (!member.source || member.target)) {
                 throw;
             }
             rawstd_warning(

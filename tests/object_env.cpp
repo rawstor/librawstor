@@ -167,20 +167,26 @@ ObjectEnv::~ObjectEnv() {
     // constructor doc comments: wake_fd is only ever read from, so the
     // one write byte each expects is exactly the "stop" signal
     // main.cpp's own SIGINT/SIGTERM handlers send in production.
+    stop_ost();
+    stop_mds();
+}
+
+void ObjectEnv::stop_ost() {
     char byte = 0;
     if (_ost_wake_write_fd != -1) {
         ssize_t ignored = write(_ost_wake_write_fd, &byte, 1);
         (void)ignored;
     }
-    stop_mds();
     if (_ost_thread.joinable()) {
         _ost_thread.join();
     }
     if (_ost_wake_write_fd != -1) {
         close(_ost_wake_write_fd);
+        _ost_wake_write_fd = -1;
     }
     if (_ost_listen_fd != -1) {
         close(_ost_listen_fd);
+        _ost_listen_fd = -1;
     }
 }
 

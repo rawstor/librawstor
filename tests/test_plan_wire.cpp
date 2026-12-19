@@ -1876,9 +1876,14 @@ protected:
         return ret;
     }
 
-    void SetUp() override {
+    // Creates the object, with its two copies.
+    virtual void create() {
         rawstor::Target target(rawstd::URI::uriv(object().c_str()));
         run(*_queue, target.create(*_queue, _spec));
+    }
+
+    void SetUp() override {
+        create();
         write(*_queue, object(), "before");
 
         auto mds =
@@ -2004,6 +2009,61 @@ protected:
         }
     }
 };
+
+// A chunk with one of the copies that stay on the OST, which can be stopped.
+class CopyOnOstTest : public MirrorsTest {
+protected:
+    // Placement is by the object's id: ids are drawn until one has a copy on
+    // the OST.
+    void create() override {
+        const int max_tries = 100;
+        for (int tries = 1; tries <= max_tries; ++tries) {
+            _id = make_id();
+            MirrorsTest::create();
+            auto mds = run(
+                *_queue,
+                rawstor::Slot::create(*_queue, rawstd::URI(_env.location()))
+            );
+            const std::vector<rawstd::URI> copies =
+                run(*_queue, mds->resolve_targets(_id));
+            run(*_queue, mds->close());
+            // The data copies come first, the witness last.
+            for (size_t i = 0; i < 2; ++i) {
+                if (copies.at(i).str().starts_with("ost://")) {
+                    return;
+                }
+            }
+            rawstor::Target target(rawstd::URI::uriv(object().c_str()));
+            run(*_queue, target.remove(*_queue));
+        }
+        FAIL() << "no object was placed on the OST";
+    }
+};
+
+// A published change is settled by a majority of the new copies.
+TEST_F(CopyOnOstTest, a_published_plan_is_finished_without_one_of_its_copies) {
+    decide(RAWSTOR_OBJECT_PHASE_JOINT);
+    auto mds =
+        run(*_queue,
+            rawstor::Slot::create(*_queue, rawstd::URI(_env.location())));
+    _plan.state =
+        run(*_queue, mds->plan_publish(_plan.plan_id, _plan.generation));
+    run(*_queue, mds->close());
+    const RawstorObjectMeta before = meta(_added);
+    RawstdUUID account;
+    memcpy(account.bytes, before.account_id, sizeof(account.bytes));
+
+    _env.stop_ost();
+    rawstor::ChunkMove executor(*_queue, rawstd::URI(_env.location()), _plan);
+    ASSERT_NO_THROW(run(*_queue, executor.run(account)));
+    EXPECT_EQ(
+        memcmp(
+            meta(_added).config.revision, _plan.settled_revision.bytes,
+            sizeof(_plan.settled_revision.bytes)
+        ),
+        0
+    );
+}
 
 TEST_F(MirrorsTest, an_unresolved_recovery_voter_preserves_the_quorum) {
     auto record = members(_plan.source_revision.bytes);

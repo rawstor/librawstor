@@ -1000,7 +1000,7 @@ a chunk is not held against the operator longer than that.
 | The MDS is unreachable | Plan creation, claim, renewal and publish wait with backoff. A lease is counted by the MDS and survives its restart, so an executor that could not renew during an outage may find its plans claimed when the MDS is back | Nothing; the run goes on, or another one has taken over |
 | A leaving location cannot be released (dead, unreachable) | The plan stays in `releasing` and is retried by later runs of an operation on the object; the layout and the version records no longer name it, so drain status is 0. The pending release keeps the location's entry in the topology until it is done | Bring the location back and run an operation on the object again; there is no command that drops the release of a location that is gone |
 | An `ALLOCATE` meets a copy of another plan | The executor stops on that chunk without touching the copy and records the error in the operation. On an OST the MDS binds the copy back or releases it after its member digest reports it ([A copy of an unknown plan](#idempotency)), and a later run goes on | On a `file://` location, or a copy the MDS keeps and reports: check the copy, bind it back or remove it with an unbounded `RELEASE`, run again |
-| Settle fails (`S'` briefly short of a majority) | Retried. Until it succeeds every decision needs both majorities ([Completing a commit](#completing-a-commit)) | Nothing |
+| Settle fails (`S'` briefly short of a majority) | Retried. Until it succeeds every decision needs both majorities ([Completing a commit](#completing-a-commit)); a published plan is finished with a majority of `S'`, the rest of it out of reach | Nothing |
 
 ## Breaking changes
 
