@@ -1378,6 +1378,8 @@ none for an OST the topology no longer has.
  32  |                                    uint64_t offset                                    |
      |                                                                                       |
      +---------------------------------------------------------------------------------------+
+ 40  |     location_len      |
+     +-----------------------+
 ```
 
 ### ObjRenewed — 1 byte

@@ -20,9 +20,10 @@ namespace rawstor {
 namespace {
 
 // How often a fill looks at its member, and how often it renews the lease of
-// its plan (60 s, docs/migration.md, "Ownership").
+// its plan (docs/migration.md, "Ownership"): every second, since the MDS may
+// be set to hold a plan for far less than its default 60 s.
 const unsigned int fill_poll_usec = 100 * 1000;
-const unsigned int fill_renew_polls = 200;
+const unsigned int fill_renew_polls = 10;
 
 // What ends a fill that gets nowhere, so that it costs an attempt: this many
 // resyncs given up, or the added member out of reach for this many polls.
@@ -576,7 +577,12 @@ rawstd::Task<void> ChunkMove::_fill() {
                         reachable && chunk->member_reachable(member.location);
                 }
             }
-            if (filled || chunk->superseded()) {
+            // The members have been changed under the fill: the plan is asked
+            // for again.
+            if (chunk->superseded()) {
+                RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+            }
+            if (filled) {
                 break;
             }
             _check_cancelled();

@@ -26,6 +26,7 @@
 
 #include <rawstor.h>
 
+#include <ctype.h>
 #include <errno.h>
 #include <getopt.h>
 #include <limits.h>
@@ -720,12 +721,12 @@ static int command_export(int argc, char** argv, enum TargetType type) {
         return checked;
     }
 
+    __atomic_store_n(&stop_on_second_signal, 1, __ATOMIC_RELAXED);
     int status = initialize_storage();
     if (status != EXIT_SUCCESS) {
         return status;
     }
 
-    __atomic_store_n(&stop_on_second_signal, 1, __ATOMIC_RELAXED);
     return rawstor_cli_export(target, path, force);
 }
 
@@ -1078,12 +1079,12 @@ command_image_create(int argc, char** argv, enum ImageSourceType type) {
         goto done;
     }
 
+    __atomic_store_n(&stop_on_second_signal, 1, __ATOMIC_RELAXED);
     ret = initialize_storage();
     if (ret != EXIT_SUCCESS) {
         goto done;
     }
 
-    __atomic_store_n(&stop_on_second_signal, 1, __ATOMIC_RELAXED);
     ret = rawstor_cli_import(
         target, location, uuid_arg, file, source, size, chunk_size, mirrors,
         failure_domain, stripe_width, &output_arg
@@ -1245,7 +1246,9 @@ static void command_migrate_usage(void) {
         "\n"
         "Ctrl-C stops the run: no chunk is started, the chunks not yet "
         "committed are\n"
-        "given up and the others finished. Ctrl-C again leaves at once.\n"
+        "given up and the others finished; a chunk that cannot be is logged "
+        "and left\n"
+        "for another run. Ctrl-C again leaves at once.\n"
         "  -h, --help            Show this help message and exit\n"
     );
 };
@@ -1310,12 +1313,12 @@ static int command_migrate(int argc, char** argv) {
         return EX_USAGE;
     }
 
+    __atomic_store_n(&stop_on_second_signal, 1, __ATOMIC_RELAXED);
     int status = initialize_storage();
     if (status != EXIT_SUCCESS) {
         return status;
     }
 
-    __atomic_store_n(&stop_on_second_signal, 1, __ATOMIC_RELAXED);
     return rawstor_cli_migrate(target_arg, from_arg, to_arg);
 }
 
@@ -1340,7 +1343,9 @@ static void command_mirrors_usage(void) {
         "\n"
         "Ctrl-C stops the run: no chunk is started, the chunks not yet "
         "committed are\n"
-        "given up and the others finished. Ctrl-C again leaves at once.\n"
+        "given up and the others finished; a chunk that cannot be is logged "
+        "and left\n"
+        "for another run. Ctrl-C again leaves at once.\n"
         "  -h, --help            Show this help message and exit\n"
     );
 };
@@ -1388,7 +1393,9 @@ static int command_mirrors(int argc, char** argv) {
     }
     char* end = NULL;
     unsigned long width = strtoul(argv[optind], &end, 10);
-    if (*argv[optind] == '\0' || *end != '\0' || width == 0 || width > 255) {
+    /* strtoul() takes a sign, and wraps a negative number around. */
+    if (!isdigit((unsigned char)*argv[optind]) || *end != '\0' || width == 0 ||
+        width > 255) {
         fprintf(stderr, "Invalid width: %s\n", argv[optind]);
         return EX_USAGE;
     }
@@ -1399,12 +1406,12 @@ static int command_mirrors(int argc, char** argv) {
         return EX_USAGE;
     }
 
+    __atomic_store_n(&stop_on_second_signal, 1, __ATOMIC_RELAXED);
     int status = initialize_storage();
     if (status != EXIT_SUCCESS) {
         return status;
     }
 
-    __atomic_store_n(&stop_on_second_signal, 1, __ATOMIC_RELAXED);
     return rawstor_cli_mirrors(target_arg, (unsigned int)width);
 }
 

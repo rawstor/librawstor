@@ -610,12 +610,16 @@ protected:
         // Placement is by the object's id: ids are drawn until one puts the
         // object on the OST. A destination that answers nobody fails a
         // creation placed on it.
-        for (;;) {
+        for (int tries = 1;; ++tries) {
             _id = make_id();
             rawstor::Target t(rawstd::URI::uriv(object().c_str()));
             try {
                 run(*_queue, t.create(*_queue, _spec));
             } catch (const std::system_error&) {
+                // An MDS that refuses every object is a failure to report.
+                if (tries >= 100) {
+                    throw;
+                }
                 continue;
             }
             auto mds = run(
@@ -1204,8 +1208,18 @@ TEST_F(AbortTest, an_executor_that_lost_its_plan_does_not_abort_it) {
             rawstor::Slot::create(*_queue, rawstd::URI(_env.location())));
     RawstdUUID operation_id;
     memcpy(operation_id.bytes, _plan.operation_id, sizeof(operation_id.bytes));
-    const auto taken =
-        run(*_queue, mds->plan_create(_id, 0, operation_id, make_id()));
+    // Another run takes the plan over once its lease has lapsed.
+    RawstorFrameObjPlanPayload taken{};
+    for (int tries = 1;; ++tries) {
+        try {
+            taken =
+                run(*_queue, mds->plan_create(_id, 0, operation_id, make_id()));
+            break;
+        } catch (const std::system_error& e) {
+            ASSERT_EQ(e.code().value(), EBUSY);
+            ASSERT_LT(tries, 1000);
+        }
+    }
     run(*_queue, mds->close());
     ASSERT_GT(taken.generation, _plan.generation);
 
