@@ -39,6 +39,11 @@ deciding how to deploy.
   database owned by one `rawstor-mds` per cluster. It is not in the data path,
   and the layout can be rebuilt from the OSTs with `rawstor-mds --reconstruct`.
   See [MDS design](mds.md#mds-server-v1-single-instance).
+- **No migration with mTLS.** `rawstor object migrate` takes an `admin`
+  certificate, and the command itself copies the data, which a provider may not
+  read or write; so the new copy is not filled and the chunk stays where it was.
+  Growing the mirrors works with a `manager` certificate of the account, not
+  with `admin`. See [Migration](migration.md#executor).
 - **Membership by heartbeat only.** The topology is the OSTs that register
   with the MDS; one that has not registered for three heartbeat intervals is
   unavailable, whether it is down or only cut off from the MDS. Any holder of
