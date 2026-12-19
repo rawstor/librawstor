@@ -205,6 +205,45 @@ class Target:
             raise ValueError("size cannot be negative")
         librawstor.object_resize(self._uri, size)
 
+    def migrate(
+        self, from_: str, to: str | None = None, *,
+        progress: Callable[[int, int], None] | None = None
+    ) -> int:
+        """Move this mds:// object off the location `from_`, chunk by chunk,
+        while it stays open and writable. `from_` and `to` are topology
+        ids (UUID strings); a `to` of None lets the MDS place the copies.
+        Returns the number of chunks moved. `progress(done, total)` is called
+        after each batch of chunks. RAWSTOR_OPTS_RECONFIGURE_PARALLEL and
+        RAWSTOR_OPTS_RECONFIGURE_ATTEMPTS set how many chunks are moved at a
+        time and how many times each is tried.
+
+        Ctrl-C (or an exception of `progress`) stops the run cleanly: no
+        chunk is started, the chunks not yet committed are given up and the
+        others finished (a chunk that cannot be is logged and left for
+        another run), and then the exception is raised. Raises OSError:
+        ECANCELED if some chunks could not be moved (each is logged; run it
+        again), EINVAL for an id that is not a UUID or a target that is not
+        an mds:// object. The call holds the GIL while it runs. See
+        rawstor_target_migrate(), <rawstor/target.h>."""
+        return librawstor.object_migrate(
+            self._uri, from_, to, progress)
+
+    def mirrors(
+        self, width: int, *,
+        progress: Callable[[int, int], None] | None = None
+    ) -> int:
+        """Give every chunk of this mds:// object `width` data copies (1 to
+        255): grow the chunks that have fewer, shrink the ones that have
+        more; a witness follows the parity of the width. Returns the number
+        of chunks changed. Stops, and raises, as for migrate(); a run that
+        fails or is stopped with chunks still to be changed leaves the
+        object's width as it was. See
+        rawstor_target_mirrors(), <rawstor/target.h>."""
+        if not 1 <= width <= 255:
+            raise ValueError("width must be between 1 and 255")
+        return librawstor.object_mirrors(
+            self._uri, width, progress)
+
     def transfer(self, account: str) -> None:
         """Make `account`, a UUID string, the owner of this object, with every
         copy of every chunk (and in the MDS, for an mds:// object). Raises

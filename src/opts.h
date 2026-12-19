@@ -25,6 +25,8 @@ extern "C" {
 //     unsigned int tls_handshake_limit;
 //     unsigned int mirror_resync_rate;
 //     unsigned int export_rate;
+//     unsigned int reconfigure_parallel;
+//     unsigned int reconfigure_attempts;
 // };
 
 int rawstor_opts_initialize(const struct RawstorOpts* opts);
@@ -32,6 +34,8 @@ int rawstor_opts_initialize(const struct RawstorOpts* opts);
 void rawstor_opts_terminate(void);
 
 unsigned int rawstor_opts_io_attempts(void);
+unsigned int rawstor_opts_reconfigure_parallel(void);
+unsigned int rawstor_opts_reconfigure_attempts(void);
 
 unsigned int rawstor_opts_so_sndtimeo(void);
 

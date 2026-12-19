@@ -47,6 +47,21 @@ struct WireChunkMembership {
     std::vector<WireSlot> slots;
 };
 
+/* A copy an ended plan left behind, of those PLAN_RELEASES reports. */
+struct WireRelease {
+    RawstdUUID plan_id;
+    uint64_t offset;
+    // The OST and its address; only these fields of the slot are set.
+    WireSlot slot;
+};
+
+struct WireShape {
+    uint64_t size;
+    uint64_t chunk_size;
+    // The number of data copies the object's chunks are to have.
+    uint8_t width;
+};
+
 struct WireLayout {
     RawstdUUID id;
     uint64_t logical_size;
@@ -197,6 +212,33 @@ public:
         const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision
     ) override;
 
+    rawstd::Task<RawstorFrameObjOperationPayload>
+    operation_start(const RawstorFrameObjOperationPayload& ask) override;
+
+    rawstd::Task<RawstorFrameObjOperationPayload> operation_step(
+        RawstorCommandType cmd, const RawstdUUID& id,
+        const RawstdUUID& operation_id
+    ) override;
+
+    rawstd::Task<RawstorFrameObjPlanPayload> plan_create(
+        const RawstdUUID& id, uint64_t offset, const RawstdUUID& operation_id,
+        const RawstdUUID& owner
+    ) override;
+
+    rawstd::Task<RawstorFrameObjPlanPayload> plan_step(
+        RawstorCommandType cmd, const RawstdUUID& plan_id, uint64_t generation,
+        const RawstdUUID& owner
+    ) override;
+
+    rawstd::Task<uint8_t>
+    plan_renew(const RawstdUUID& plan_id, uint64_t generation) override;
+
+    rawstd::Task<std::vector<mds::WireRelease>>
+    plan_releases(const RawstdUUID& id) override;
+
+    rawstd::Task<void>
+    plan_released(const RawstdUUID& plan_id, const RawstdUUID& ost_id) override;
+
     // Makes `owner` the owner of the whole object: the MDS first, then every
     // member's own record, one at a time, and again until the MDS still has the
     // owner they were written with, which another transfer meanwhile can
@@ -324,6 +366,8 @@ public:
     rawstd::Task<std::vector<rawstd::URI>> resolve_targets(
         const RawstdUUID& id, const RawstdUUID& version_id = {}
     ) override;
+
+    rawstd::Task<mds::WireShape> resolve_shape(const RawstdUUID& id) override;
 
     rawstd::Task<void> close() override;
 

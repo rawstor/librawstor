@@ -959,12 +959,14 @@ struct RawstorFrameObjPlanPayload {
 
 /*
  * One copy still to be released, of those PLAN_RELEASES answers with: the plan
- * that left it, its chunk and the OST it is on.
+ * that left it, its chunk and the OST it is on. location_len bytes of the OST's
+ * location follow, none for an OST the topology no longer has.
  */
 struct RawstorFrameObjReleasePayload {
     uint8_t plan_id[16];
     uint8_t ost_id[16];
     uint64_t offset;
+    uint16_t location_len;
 } RAWSTOR_PACKED;
 
 /* PLAN_RENEW response payload. */
@@ -1178,7 +1180,7 @@ RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjOperationPayload, 107);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjPlanCreatePayload, 72);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjPlanPayload, 161);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjRenewedPayload, 1);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjReleasePayload, 40);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjReleasePayload, 42);
 
 #ifdef __cplusplus
 }

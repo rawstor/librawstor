@@ -4,6 +4,7 @@
 #include <optional>
 
 #include "backend.hpp"
+#include "executor.hpp"
 
 #include <rawstor/target.h>
 
@@ -372,6 +373,18 @@ public:
     // single mds:// one (mds::Backend::resize()); see Backend::resize()'s
     // own doc comment.
     rawstd::Task<void> resize(rawio::Queue& queue, uint64_t new_size) const;
+
+    // Moves the slots of every chunk of an mds:// object off the location
+    // `options.from` (docs/migration.md, "Migrating a disk"); EINVAL for any
+    // other target.
+    rawstd::Task<MigrateResult>
+    migrate(rawio::Queue& queue, const MigrateOptions& options) const;
+
+    // Gives every chunk of an mds:// object `options.width` data copies
+    // (docs/migration.md, "Changing the number of mirrors"); EINVAL for any
+    // other target.
+    rawstd::Task<MigrateResult>
+    mirrors(rawio::Queue& queue, const MirrorsOptions& options) const;
 
     // Makes `account` the owner of the object (docs/accounts.md): of every
     // member's own record and the MDS layout for an mds:// target. EINVAL for

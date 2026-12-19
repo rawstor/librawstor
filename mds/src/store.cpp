@@ -1662,6 +1662,33 @@ Plan ObjectStore::plan_create(
     // Answered in an aborting operation too: the plan is there to be aborted,
     // and this is how an executor that did not make it learns of it.
     if (std::optional<Plan> current = load_chunk_plan(*_db, object, offset)) {
+        // One owner at a time: the plan of another run is not shared while its
+        // lease holds, and a run that finds the lease lapsed owns it from
+        // here on, under the next generation.
+        if (rawstd_uuid_cmp(&current->owner, &owner) != 0) {
+            uint64_t lease_until = 0;
+            load_plan(*_db, current->plan_id, &lease_until);
+            const uint64_t now = now_ms();
+            if (lease_until > now) {
+                RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
+            }
+            current->owner = owner;
+            ++current->generation;
+            auto update = _db->prepare(
+                "UPDATE plans SET owner = ?, generation = ?,"
+                " lease_until = ? WHERE plan_id = ?;"
+            );
+            update
+                ->bind_blob(
+                    1, current->owner.bytes, sizeof(current->owner.bytes)
+                )
+                .bind_int64(2, current->generation)
+                .bind_int64(3, now + _opts.plan_lease)
+                .bind_blob(
+                    4, current->plan_id.bytes, sizeof(current->plan_id.bytes)
+                )
+                .step();
+        }
         record_mutation(
             *_db, idempotency_key, MutationType::plan_create, object,
             ResultWriter()
@@ -1779,7 +1806,7 @@ Plan ObjectStore::plan_create(
         // A version is read from the members that held it.
         if (leaving[i] && holds_version(*_db, object, offset, members[i].ost)) {
             rawstd_error("A leaving member holds a version\n");
-            RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
+            RAWSTD_THROW_SYSTEM_ERROR(ETXTBSY);
         }
     }
 
@@ -2192,8 +2219,9 @@ std::vector<PendingRelease>
 ObjectStore::pending_releases(const RawstdUUID& object) {
     std::lock_guard<std::recursive_mutex> guard(_mutex);
     auto select = _db->prepare(
-        "SELECT r.plan_id, r.offset, c.ost_id FROM plan_changes c"
-        " JOIN plans r ON r.plan_id = c.plan_id"
+        "SELECT r.plan_id, r.offset, c.ost_id, IFNULL(o.location, '')"
+        " FROM plan_changes c JOIN plans r ON r.plan_id = c.plan_id"
+        " LEFT JOIN osts o ON o.id = c.ost_id"
         " WHERE r.object_id = ? AND " SQL_RELEASE_PENDING
         " ORDER BY r.offset, r.plan_id, c.ost_id;"
     );
@@ -2204,6 +2232,7 @@ ObjectStore::pending_releases(const RawstdUUID& object) {
         select->column_uuid(0, &release.plan_id);
         release.offset = select->column_int64(1);
         select->column_uuid(2, &release.ost);
+        release.location = select->column_text(3);
         ret.push_back(release);
     }
     return ret;

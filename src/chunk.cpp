@@ -732,6 +732,7 @@ private:
     uint64_t _resync_generation = 0;
     uint64_t _resync_committed = 0;
     std::atomic<uint64_t> _resync_seq{0};
+    std::atomic<unsigned int> _resync_failures{0};
     rawthread::Condition _resync_waiters;
     rawthread::Condition _watch_waiters;
     // The chunk's configuration register: every transition of a Chunk of
@@ -1225,6 +1226,7 @@ public:
         assert(_resync && _resync->committing());
         size_t member = _resync->member();
         if (failed) {
+            ++_resync_failures;
             begin_exclusion_locked(member);
         } else {
             _states[member]->set(MemberState::IN_SYNC);
@@ -1248,9 +1250,12 @@ public:
             exclude_locked(_resync->member());
         }
         _resync.reset();
+        ++_resync_failures;
         _resync_changed();
         return true;
     }
+    // How many resyncs of the chunk have been given up, by any Chunk.
+    unsigned int resync_failures() const noexcept { return _resync_failures; }
 };
 
 } // namespace rawstor
@@ -1301,6 +1306,25 @@ std::shared_ptr<rawstor::MirrorControl> shared_control(
 } // namespace
 
 namespace rawstor {
+
+bool Chunk::member_in_sync(const rawstd::URI& location) const noexcept {
+    for (size_t i = 0; i < _members.size(); ++i) {
+        if (_members[i].location.str() == location.str()) {
+            return _members[i].reachable &&
+                   _control->state(i) == MemberState::IN_SYNC;
+        }
+    }
+    return false;
+}
+
+bool Chunk::member_reachable(const rawstd::URI& location) const noexcept {
+    for (size_t i = 0; i < _members.size(); ++i) {
+        if (_members[i].location.str() == location.str()) {
+            return _members[i].reachable;
+        }
+    }
+    return false;
+}
 
 MemberState Chunk::_state(size_t idx) const noexcept {
     return _control->state(idx);
@@ -5755,6 +5779,10 @@ rawstd::Task<void> Chunk::close(bool clean, bool replaced) {
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
     _members.clear();
+}
+
+unsigned int Chunk::resync_failures() const noexcept {
+    return _control->resync_failures();
 }
 
 } // namespace rawstor

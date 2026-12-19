@@ -185,7 +185,8 @@ private:
     // references, and without this, deducing Args a second time from
     // the call arguments themselves (plain by-value here) would conflict
     // with what `method`'s own type already fixed them to.
-    template <typename Owner, typename T, typename... Args>
+    // `answer`: an errno that is this request's reply, not a failure to retry.
+    template <int answer = 0, typename Owner, typename T, typename... Args>
     rawstd::Task<T> _with_retry(
         const char* func_name, rawstd::TraceEvent& trace_event,
         rawstd::Task<T> (Owner::*method)(Args...),
@@ -305,9 +306,40 @@ public:
     rawstd::Task<std::vector<rawstd::URI>>
     resolve_targets(const RawstdUUID& id, const RawstdUUID& version_id = {});
 
+    rawstd::Task<mds::WireShape> resolve_shape(const RawstdUUID& id);
+
     rawstd::Task<mds::WireChunkMembership> resolve_membership(
         const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision
     );
+
+    // The change of an object's members: see Backend::operation_start() and
+    // the others below it. Only an mds:// slot answers.
+    rawstd::Task<RawstorFrameObjOperationPayload>
+    operation_start(const RawstorFrameObjOperationPayload& ask);
+
+    rawstd::Task<RawstorFrameObjOperationPayload> operation_step(
+        RawstorCommandType cmd, const RawstdUUID& id,
+        const RawstdUUID& operation_id
+    );
+
+    rawstd::Task<RawstorFrameObjPlanPayload> plan_create(
+        const RawstdUUID& id, uint64_t offset, const RawstdUUID& operation_id,
+        const RawstdUUID& owner
+    );
+
+    rawstd::Task<RawstorFrameObjPlanPayload> plan_step(
+        RawstorCommandType cmd, const RawstdUUID& plan_id, uint64_t generation,
+        const RawstdUUID& owner = {}
+    );
+
+    rawstd::Task<uint8_t>
+    plan_renew(const RawstdUUID& plan_id, uint64_t generation);
+
+    rawstd::Task<std::vector<mds::WireRelease>>
+    plan_releases(const RawstdUUID& id);
+
+    rawstd::Task<void>
+    plan_released(const RawstdUUID& plan_id, const RawstdUUID& ost_id);
 
     rawstd::Task<bool> sync_prepare(
         const RawstdUUID& id, uint64_t offset,

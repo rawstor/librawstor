@@ -10,6 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `rawstor object export`, `import` and `copy` stop on Ctrl-C: an import or a copy removes the object it had created, an export leaves its file incomplete.
+- `RAWSTOR_OPTS_RECONFIGURE_PARALLEL` and `RAWSTOR_OPTS_RECONFIGURE_ATTEMPTS` set how many chunks a migration or a change of mirrors works on at a time and how many times it tries each.
+- pyrawstor: `Target.migrate()` and `Target.mirrors()` move or re-mirror an object, with a `progress` callback; Ctrl-C stops them cleanly.
+- `rawstor object migrate` and `rawstor object mirrors` show their progress, and Ctrl-C stops them cleanly: the chunks not yet committed are given up and the others finished.
+- `rawstor object mirrors` changes the number of copies of an mds:// object while it stays open, and `rawstor_target_mirrors()` does the same from the library.
+- `rawstor object migrate` moves an mds:// object off a location while it stays open, one chunk at a time, and `rawstor_target_migrate()` does the same from the library.
 - `rawstor-mds --reconstruct` restores chunk membership, including the phase of an interrupted migration, from a read-only scan of the OSTs. Upgrade clients to 0.3.9 before reconstructing with missing members.
 
 ### Changed

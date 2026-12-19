@@ -3297,7 +3297,9 @@ TEST_F(PlanTest, migrating_the_one_copy_records_the_change) {
 }
 
 // A chunk has one plan: asking again gets it back, not a second placement.
-TEST_F(PlanTest, a_chunk_with_a_plan_answers_with_it) {
+// One owner at a time: the run that made the plan gets it again, another is
+// told to wait while the lease holds.
+TEST_F(PlanTest, a_chunk_with_a_plan_answers_its_owner_with_it) {
     ObjectStore& store = make_hosts_store(4);
     RawstdUUID id = make_object(store, 1);
     const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
@@ -3305,13 +3307,44 @@ TEST_F(PlanTest, a_chunk_with_a_plan_answers_with_it) {
         RawstdUUID{}, operation_on(id, OperationType::migrate, 0, a)
     );
     RawstdUUID key = make_id();
-    Plan first = store.plan_create(key, id, 0, op_of(store, id), make_id());
-    Plan replay = store.plan_create(key, id, 0, op_of(store, id), make_id());
-    Plan other =
-        store.plan_create(make_id(), id, 0, op_of(store, id), make_id());
+    const RawstdUUID owner = make_id();
+    Plan first = store.plan_create(key, id, 0, op_of(store, id), owner);
+    Plan replay = store.plan_create(key, id, 0, op_of(store, id), owner);
+    Plan again = store.plan_create(make_id(), id, 0, op_of(store, id), owner);
     EXPECT_TRUE(same(replay.plan_id, first.plan_id));
-    EXPECT_TRUE(same(other.plan_id, first.plan_id));
-    EXPECT_TRUE(same(other.owner, first.owner));
+    EXPECT_TRUE(same(again.plan_id, first.plan_id));
+    EXPECT_EQ(again.generation, first.generation);
+    EXPECT_EQ(
+        errno_of([&] {
+            store.plan_create(make_id(), id, 0, op_of(store, id), make_id());
+        }),
+        EBUSY
+    );
+}
+
+// A lapsed lease hands the plan to the run that asks, under the next
+// generation.
+TEST_F(PlanTest, a_plan_whose_lease_lapsed_passes_to_the_caller) {
+    Opts opts;
+    opts.plan_lease = 0;
+    ObjectStore& store = make_hosts_store(4, opts);
+    RawstdUUID id = make_object(store, 1);
+    const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
+    store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationType::migrate, 0, a)
+    );
+    const Plan first =
+        store.plan_create(make_id(), id, 0, op_of(store, id), make_id());
+    const RawstdUUID next = make_id();
+    const Plan taken =
+        store.plan_create(make_id(), id, 0, op_of(store, id), next);
+    EXPECT_TRUE(same(taken.plan_id, first.plan_id));
+    EXPECT_TRUE(same(taken.owner, next));
+    EXPECT_EQ(taken.generation, first.generation + 1);
+    EXPECT_EQ(
+        errno_of([&] { store.plan_renew(first.plan_id, first.generation); }),
+        ESTALE
+    );
 }
 
 TEST_F(PlanTest, a_destination_the_operation_names_is_taken) {
@@ -3835,7 +3868,7 @@ TEST_F(PlanTest, a_member_that_holds_a_version_does_not_leave) {
         errno_of([&] {
             store.plan_create(RawstdUUID{}, id, 0, op_of(store, id), make_id());
         }),
-        EBUSY
+        ETXTBSY
     );
     EXPECT_FALSE(store.chunk_plan(id, 0));
 
@@ -3980,11 +4013,11 @@ TEST_F(PlanTest, an_aborting_operation_answers_with_the_plan_of_a_chunk) {
     const Operation grow = store.operation_start(
         RawstdUUID{}, operation_on(id, OperationType::mirrors, 2)
     );
-    const Plan plan =
-        store.plan_create(RawstdUUID{}, id, 0, grow.id, make_id());
+    const RawstdUUID owner = make_id();
+    const Plan plan = store.plan_create(RawstdUUID{}, id, 0, grow.id, owner);
     store.operation_abort(make_id(), id, grow.id);
 
-    const Plan found = store.plan_create(make_id(), id, 0, grow.id, make_id());
+    const Plan found = store.plan_create(make_id(), id, 0, grow.id, owner);
     EXPECT_TRUE(same(found.plan_id, plan.plan_id));
     EXPECT_EQ(
         errno_of([&] {
@@ -4211,7 +4244,7 @@ TEST_F(PlanTest, a_claim_of_an_earlier_generation_is_not_repeated) {
 }
 
 // A begin answered under one generation does not hand out a later one, neither
-// to the one that made the plan nor to the one that found it.
+// to the one that made the plan nor to the one that took it over.
 TEST_F(PlanTest, a_begin_of_an_earlier_generation_is_not_repeated) {
     Opts opts;
     opts.plan_lease = 0;
@@ -4225,10 +4258,9 @@ TEST_F(PlanTest, a_begin_of_an_earlier_generation_is_not_repeated) {
     const RawstdUUID made = make_id();
     const RawstdUUID found = make_id();
     const Plan plan = store.plan_create(made, id, 0, grow.id, first);
-    store.plan_create(found, id, 0, grow.id, second);
-    EXPECT_EQ(store.plan_create(made, id, 0, grow.id, first).generation, 1u);
+    // The lease lapsed at once: the second run takes the plan over.
+    EXPECT_EQ(store.plan_create(found, id, 0, grow.id, second).generation, 2u);
 
-    store.plan_claim(make_id(), plan.plan_id, second);
     store.plan_claim(make_id(), plan.plan_id, first);
     EXPECT_EQ(
         errno_of([&] { store.plan_create(made, id, 0, grow.id, first); }),
