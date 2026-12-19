@@ -610,6 +610,7 @@ protected:
         // Placement is by the object's id: ids are drawn until one puts the
         // object on the OST. A destination that answers nobody fails a
         // creation placed on it.
+        const int max_tries = 100;
         for (int tries = 1;; ++tries) {
             _id = make_id();
             rawstor::Target t(rawstd::URI::uriv(object().c_str()));
@@ -617,7 +618,7 @@ protected:
                 run(*_queue, t.create(*_queue, _spec));
             } catch (const std::system_error&) {
                 // An MDS that refuses every object is a failure to report.
-                if (tries >= 100) {
+                if (tries >= max_tries) {
                     throw;
                 }
                 continue;
@@ -633,6 +634,7 @@ protected:
                 break;
             }
             run(*_queue, t.remove(*_queue));
+            ASSERT_LT(tries, max_tries) << "no object was placed on the OST";
         }
         write(*_queue, object(), "before");
         _before = meta(_old);
