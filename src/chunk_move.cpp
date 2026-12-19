@@ -566,6 +566,7 @@ rawstd::Task<void> ChunkMove::_fill() {
     );
     std::exception_ptr error;
     try {
+        const unsigned int failures_before = chunk->resync_failures();
         unsigned int unreachable = 0;
         for (unsigned int polls = 0;; ++polls) {
             bool filled = true;
@@ -590,7 +591,8 @@ rawstd::Task<void> ChunkMove::_fill() {
             if (unreachable >= fill_unreachable_polls) {
                 RAWSTD_THROW_SYSTEM_ERROR(ETIMEDOUT);
             }
-            if (chunk->resync_failures() >= fill_resync_failures) {
+            if (chunk->resync_failures() - failures_before >=
+                fill_resync_failures) {
                 RAWSTD_THROW_SYSTEM_ERROR(EIO);
             }
             if (polls % fill_renew_polls == fill_renew_polls - 1) {
