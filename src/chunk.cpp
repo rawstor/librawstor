@@ -5156,6 +5156,7 @@ rawstd::Task<void> Chunk::_connect_missing() {
     if (recoveries == _connected_recoveries || _control->frozen()) {
         co_return;
     }
+    bool all = true;
     for (size_t i = 0; i < _members.size(); ++i) {
         Member& member = _members[i];
         if (member.slot || _state(i) != MemberState::IN_SYNC) {
@@ -5171,10 +5172,15 @@ rawstd::Task<void> Chunk::_connect_missing() {
             );
         } catch (const std::exception& e) {
             rawstd_warning("%s\n", e.what());
+            all = false;
             continue;
         }
-        // Another write may have connected it meanwhile.
-        if (member.slot || !same_spec(meta.spec, _spec, _mds.has_value())) {
+        // Other I/O may have connected it meanwhile.
+        if (member.slot) {
+            continue;
+        }
+        if (!same_spec(meta.spec, _spec, _mds.has_value())) {
+            all = false;
             continue;
         }
         _install_slot(member, std::move(slot));
@@ -5185,8 +5191,11 @@ rawstd::Task<void> Chunk::_connect_missing() {
         member.probe_announced = false;
         _refresh_voters();
     }
-    // Only now: I/O arriving meanwhile connects for itself.
-    _connected_recoveries = recoveries;
+    // Only now: I/O arriving meanwhile connects for itself. A member left
+    // without a Slot is tried again by the next one.
+    if (all) {
+        _connected_recoveries = recoveries;
+    }
 }
 
 rawstd::Task<void>
