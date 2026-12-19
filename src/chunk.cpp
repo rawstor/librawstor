@@ -716,6 +716,9 @@ private:
     bool _valid = false;
     std::atomic<bool> _dirty{false};
     std::atomic<bool> _frozen{false};
+    // How many times the members were compared anew after a lost quorum: a
+    // write in flight across one is not acknowledged.
+    std::atomic<uint64_t> _recoveries{0};
     std::atomic<bool> _superseded{false};
     std::vector<std::unique_ptr<rawstd::Fsm<MemberState>>> _states;
     uint64_t _size = 0;
@@ -900,6 +903,21 @@ public:
     bool superseded() const noexcept {
         return _superseded.load(std::memory_order_acquire);
     }
+    uint64_t recoveries() const noexcept {
+        return _recoveries.load(std::memory_order_acquire);
+    }
+    bool resyncing() {
+        std::lock_guard<std::mutex> lock(_mutex);
+        return _resync != nullptr;
+    }
+    // Called once initialize_locked() has taken the members' records anew:
+    // writes stay frozen while a resync still has to restore the quorum.
+    // The counter moves first: a write that sees the chunk unfrozen sees it.
+    void complete_recovery_locked() noexcept {
+        _recoveries.fetch_add(1, std::memory_order_acq_rel);
+        _frozen.store(_below_quorum(), std::memory_order_release);
+        _resync_changed();
+    }
     RawstdUUID revision() {
         std::lock_guard<std::mutex> lock(_mutex);
         RawstdUUID ret;
@@ -924,7 +942,6 @@ public:
         const MirrorConfig& configuration, size_t unrecorded_stale
     ) {
         _dirty.store(false);
-        _frozen.store(false);
         for (size_t i = 0; i < states.size(); ++i) {
             _states[i]->reset(states[i]);
         }
@@ -1534,6 +1551,30 @@ rawstd::Task<RawstorObjectMeta> open_member(
         RAWSTD_THROW_SYSTEM_ERROR(ENOTRECOVERABLE);
     }
     co_return meta;
+}
+
+// Opens `slot` on a member that answered through no session, leaving it null
+// if the member is out of reach.
+rawstd::Task<void> connect_member(
+    rawio::Queue& queue, const rawstd::URI& location, const RawstdUUID& id,
+    uint64_t offset, bool data_io, const RawstdUUID& session, char answered,
+    RawstorObjectMeta& meta, std::unique_ptr<rawstor::Slot>& slot
+) {
+    if (answered) {
+        co_return;
+    }
+    try {
+        std::unique_ptr<rawstor::Slot> opened =
+            co_await rawstor::Slot::create(queue, location);
+        meta = co_await open_member(
+            *opened, id, offset, 0, RawstdUUID{}, data_io, session
+        );
+        slot = std::move(opened);
+    } catch (const std::system_error&) {
+        // The comparison goes without it.
+    } catch (const std::exception& e) {
+        rawstd_warning("%s\n", e.what());
+    }
 }
 
 // Recreate a missing member only with a majority of matching existing
@@ -3046,6 +3087,10 @@ void Chunk::_reconcile_sync_set() {
         );
     }
     c.set_unhealed_locked(unhealed, reference);
+    // Only now, with everything taken over, may writes go on.
+    if (c.frozen()) {
+        c.complete_recovery_locked();
+    }
 }
 
 const std::vector<rawstd::URI>& Chunk::locations() const noexcept {
@@ -3074,6 +3119,8 @@ rawstd::Task<void> Chunk::_with_dirty() {
     if (_control->frozen()) {
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
+
+    co_await _connect_missing();
 
     if (!_control->dirty()) {
         co_await _run_dirty_barrier();
@@ -3477,6 +3524,14 @@ rawstd::Task<size_t> Chunk::_fan_out_write_once(
             }
         }
     } outcome{_write_failed};
+    const uint64_t recoveries = _control->recoveries();
+    // A recovery takes DIRTY back, and may have since the caller recorded
+    // it; a flush (no size) writes nothing.
+    if (size != 0) {
+        co_await _with_dirty();
+    } else {
+        co_await _connect_missing();
+    }
 
     // Allocated before the write registers with the resync: nothing below
     // may throw until the guard that unregisters it is in place.
@@ -3491,6 +3546,16 @@ rawstd::Task<size_t> Chunk::_fan_out_write_once(
         co_await _resync_enter(offset, size, ticket);
     }
     st->has_syncing = ticket.syncing >= 0;
+
+    // Nothing is sent yet: a chunk recovered meanwhile takes this write on
+    // neither the members nor the record it was prepared for.
+    if (_control->recoveries() != recoveries ||
+        (size != 0 && _members.size() > 1 && !_control->dirty())) {
+        if (ticket.tracked) {
+            _resync_leave(ticket, offset, size, false, false);
+        }
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
 
     bool leaving = false;
     for (size_t i = 0; i < _members.size(); ++i) {
@@ -3584,7 +3649,8 @@ rawstd::Task<size_t> Chunk::_fan_out_write_once(
             outcome.done = true;
             RAWSTD_THROW_SYSTEM_ERROR(EIO);
         }
-        if (_control->frozen() || _below_write_quorum(_quorum_members())) {
+        if (_control->frozen() || _control->recoveries() != recoveries ||
+            _below_write_quorum(_quorum_members())) {
             RAWSTD_THROW_SYSTEM_ERROR(EIO);
         }
         outcome.done = true;
@@ -3619,6 +3685,9 @@ rawstd::Task<size_t> Chunk::_fan_out_write_once(
     }
 
     co_await _degrade(std::move(st->failed));
+    if (_control->recoveries() != recoveries) {
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
     outcome.done = true;
     co_return st->result;
 }
@@ -4941,6 +5010,7 @@ rawstd::DetachedTask Chunk::_probe_watch(std::weak_ptr<void> alive) {
                 if (alive.expired() || _closing) {
                     co_return;
                 }
+                _recover();
                 _heal_maybe_start();
                 _probe_tick();
                 _lease_watch();
@@ -4980,7 +5050,8 @@ rawstd::DetachedTask Chunk::_probe_tick() {
 
     // Not a BackgroundGuard user: the reconnect goes through a Slot of its
     // own, never through a member's, so close() need not wait for it.
-    if (_closing || _probe_pending || _resync_attached != 0) {
+    if (_closing || _probe_pending || _resync_attached != 0 ||
+        _control->frozen()) {
         co_return;
     }
 
@@ -5019,7 +5090,10 @@ rawstd::DetachedTask Chunk::_probe_tick() {
     const RawstdUUID session =
         _members[idx].slot ? _members[idx].slot->session_id() : RawstdUUID{};
 
+    const uint64_t recoveries = _control->recoveries();
+
     std::unique_ptr<Slot> slot;
+    RawstorObjectMeta meta;
     int error = 0;
     try {
         slot = co_await Slot::create(queue, location);
@@ -5028,7 +5102,6 @@ rawstd::DetachedTask Chunk::_probe_tick() {
         }
         // The probe only ever runs for a writable, live chunk (READONLY
         // never starts it, the constructor's own check).
-        RawstorObjectMeta meta;
         bool missing = false;
         try {
             meta = co_await open_member(
@@ -5058,9 +5131,6 @@ rawstd::DetachedTask Chunk::_probe_tick() {
         if (!same_spec(meta.spec, spec, managed)) {
             RAWSTD_THROW_SYSTEM_ERROR(ENOTRECOVERABLE);
         }
-        if (!alive.expired() && !_closing) {
-            _members[idx].meta = meta;
-        }
     } catch (const std::system_error& e) {
         error = e.code().value();
     } catch (const std::exception& e) {
@@ -5075,10 +5145,13 @@ rawstd::DetachedTask Chunk::_probe_tick() {
     _probe_pending = false;
 
     // The next tick retries; a closing object's _members may already be
-    // gone.
-    if (error || _closing) {
+    // gone. A quorum lost meanwhile leaves the member to _recover(), whose
+    // verdict on the copy is the newer one.
+    if (error || _closing || _control->frozen() ||
+        _control->recoveries() != recoveries) {
         co_return;
     }
+    _members[idx].meta = meta;
 
     _install_slot(_members[idx], std::move(slot));
     _members[idx].reconnects_seen = 0;
@@ -5087,6 +5160,215 @@ rawstd::DetachedTask Chunk::_probe_tick() {
     _members[idx].probe_announced = false;
     _refresh_voters();
     _resync_maybe_start();
+}
+
+/*
+ * A Chunk opened while a member was away has no Slot for it, and the member
+ * may be back in the set by another Chunk's recovery: connected before any
+ * I/O, which would otherwise read without it, or count it as failed.
+ */
+rawstd::Task<void> Chunk::_connect_missing() {
+    const uint64_t recoveries = _control->recoveries();
+    if (recoveries == _connected_recoveries || _control->frozen()) {
+        co_return;
+    }
+    bool all = true;
+    for (size_t i = 0; i < _members.size(); ++i) {
+        Member& member = _members[i];
+        if (member.slot || _state(i) != MemberState::IN_SYNC) {
+            continue;
+        }
+        std::unique_ptr<Slot> slot;
+        RawstorObjectMeta meta;
+        try {
+            slot = co_await Slot::create(_queue, member.location);
+            meta = co_await open_member(
+                *slot, _id, _offset, 0, RawstdUUID{}, !member.witness,
+                RawstdUUID{}
+            );
+        } catch (const std::exception& e) {
+            rawstd_warning("%s\n", e.what());
+            all = false;
+            continue;
+        }
+        // Other I/O may have connected it meanwhile.
+        if (member.slot) {
+            continue;
+        }
+        if (!same_spec(meta.spec, _spec, _mds.has_value())) {
+            all = false;
+            continue;
+        }
+        _install_slot(member, std::move(slot));
+        member.meta = meta;
+        member.reconnects_seen = 0;
+        member.read_trusted = meta.state != RAWSTOR_OBJECT_SYNC_STATE_LOST;
+        member.reachable = true;
+        member.probe_announced = false;
+        _refresh_voters();
+    }
+    // Only now: I/O arriving meanwhile connects for itself. A member left
+    // without a Slot is tried again by the next one.
+    if (all) {
+        _connected_recoveries = recoveries;
+    }
+}
+
+rawstd::Task<void>
+Chunk::_recover_ask(size_t idx, RawstorObjectMeta& meta, char& answered) {
+    // Only _recover() replaces the Slot of a frozen chunk's member.
+    Slot* slot = _members[idx].slot.get();
+    if (slot == nullptr) {
+        co_return;
+    }
+    try {
+        meta = (co_await slot->meta(_id, _offset, RawstdUUID{})).front();
+        answered = 1;
+    } catch (const std::system_error&) {
+        // A new session is tried next.
+    }
+}
+
+/*
+ * A chunk frozen below its write quorum cannot record anything, so what this
+ * process holds about the members may match no record of theirs: a decision
+ * cut short, or every member lost at once. Once enough of them answer again,
+ * they are reconnected and compared as at open (_reconcile_sync_set()).
+ */
+rawstd::DetachedTask Chunk::_recover() {
+    MirrorControl& c = *_control;
+    if (_closing || _readonly || _members.size() == 1 || _recover_pending ||
+        _resync_attached != 0 || !c.frozen() || c.superseded() ||
+        c.resyncing()) {
+        co_return;
+    }
+    _recover_pending = true;
+    // Clears the flag on every way out, or no later probe would try again.
+    // The Chunk may be gone by then.
+    struct Pending {
+        Chunk& chunk;
+        std::weak_ptr<void> alive;
+        ~Pending() {
+            if (!alive.expired()) {
+                chunk._recover_pending = false;
+            }
+        }
+    } pending{*this, _alive};
+    // Another open may recover the chunk, and lose its quorum again, while
+    // the answers are gathered: they describe the set only if none did.
+    const uint64_t recoveries = c.recoveries();
+
+    std::weak_ptr<void> alive = _alive;
+    // Copied out: the Chunk may be gone by the time a connect completes.
+    rawio::Queue& queue = _queue;
+    const RawstdUUID id = _id;
+    const uint64_t offset = _offset;
+    std::vector<rawstd::URI> locations;
+    std::vector<bool> witness;
+    std::vector<RawstdUUID> sessions;
+    for (const Member& m : _members) {
+        locations.push_back(m.location);
+        witness.push_back(m.witness);
+        sessions.push_back(m.slot ? m.slot->session_id() : RawstdUUID{});
+    }
+
+    std::vector<std::unique_ptr<Slot>> slots(locations.size());
+    std::vector<RawstorObjectMeta> metas(locations.size());
+    // A session that still answers is kept: a second one next to it would
+    // count as another writer of the copy, and nothing would be healed.
+    std::vector<char> answered(locations.size(), 0);
+    {
+        BackgroundGuard guard(*this);
+        co_await rawstd::gather(locations.size(), [&](size_t i) {
+            return _recover_ask(i, metas[i], answered[i]);
+        });
+    }
+    if (alive.expired() || _closing) {
+        co_return;
+    }
+    // All at once: a member that fails slowly delays none of the others.
+    co_await rawstd::gather(locations.size(), [&](size_t i) {
+        return connect_member(
+            queue, locations[i], id, offset, !witness[i], sessions[i],
+            answered[i], metas[i], slots[i]
+        );
+    });
+    if (alive.expired() || _closing) {
+        co_return;
+    }
+
+    BackgroundGuard guard(*this);
+    std::vector<std::pair<RawstorObjectMeta, bool>> before;
+    before.reserve(_members.size());
+    bool recovered = false;
+    co_await _lock();
+    {
+        // Releases the lock on every way out of this scope.
+        struct Locked {
+            Chunk& chunk;
+            ~Locked() { chunk._unlock(); }
+        } locked{*this};
+
+        if (!_closing && c.frozen() && !c.superseded() && !c.resyncing() &&
+            c.recoveries() == recoveries) {
+            for (size_t i = 0; i < _members.size(); ++i) {
+                Member& m = _members[i];
+                before.emplace_back(m.meta, m.reachable);
+                const bool found = answered[i] || slots[i];
+                m.reachable =
+                    found && same_spec(metas[i].spec, _spec, _mds.has_value());
+                if (found) {
+                    m.meta = metas[i];
+                    // Judged by its record from now on, as at any open.
+                    m.recreated = false;
+                }
+            }
+            // A copy made anew, by this process or another, has no sync
+            // id. A set none of whose answers carries one cannot tell it
+            // from a copy with data, and stays frozen.
+            bool identified = false;
+            for (const Member& m : _members) {
+                identified |=
+                    m.reachable && m.meta.config.sync_history[0] != 0 &&
+                    m.meta.config.role != RAWSTOR_OBJECT_MEMBER_SYNCING;
+            }
+            try {
+                for (size_t i = 0; identified && i < _members.size(); ++i) {
+                    if (_members[i].reachable &&
+                        metas[i].config.epoch > c.epoch()) {
+                        _expect_membership(MirrorConfig{metas[i].config, {}});
+                    }
+                }
+                if (identified) {
+                    _reconcile_sync_set();
+                    recovered = true;
+                }
+            } catch (const std::exception& e) {
+                rawstd_debug(
+                    "Mirror recovery not possible yet: %s\n", e.what()
+                );
+            }
+            for (size_t i = 0; i < _members.size(); ++i) {
+                Member& m = _members[i];
+                if (!recovered) {
+                    m.meta = before[i].first;
+                    m.reachable = before[i].second;
+                } else if (slots[i] || answered[i]) {
+                    if (slots[i]) {
+                        _install_slot(m, std::move(slots[i]));
+                    }
+                    m.probe_announced = false;
+                }
+            }
+        }
+    }
+
+    if (recovered) {
+        rawstd_info("Mirror members compared anew after a lost quorum\n");
+        _refresh_voters();
+        _heal_maybe_start();
+        _resync_maybe_start();
+    }
 }
 
 /*
@@ -5100,13 +5382,16 @@ rawstd::Task<void> Chunk::_read_trusted(size_t idx, char& trusted, int& error) {
     Member& member = _members[idx];
     trusted = 1;
     error = 0;
-    if (!_control->dirty()) {
+    // A recovery may have found any copy LOST, whatever this Chunk held.
+    const uint64_t recoveries = _control->recoveries();
+    const bool recovered = recoveries != member.recoveries_seen;
+    if (!recovered && !_control->dirty() && member.read_trusted) {
         // A clean close flushes before marking CLEAN: nothing a restart
         // could have lost.
         co_return;
     }
     const uint64_t reconnects = member.slot->reconnects();
-    if (reconnects == member.reconnects_seen) {
+    if (!recovered && reconnects == member.reconnects_seen) {
         trusted = member.read_trusted;
         co_return;
     }
@@ -5115,6 +5400,7 @@ rawstd::Task<void> Chunk::_read_trusted(size_t idx, char& trusted, int& error) {
             (co_await member.slot->meta(_id, _offset, RawstdUUID{})).front();
         member.meta.state = meta.state;
         member.reconnects_seen = reconnects;
+        member.recoveries_seen = recoveries;
         member.read_trusted = meta.state != RAWSTOR_OBJECT_SYNC_STATE_LOST;
     } catch (const std::system_error& e) {
         error = e.code().value() ? e.code().value() : EIO;
@@ -5173,6 +5459,7 @@ rawstd::Task<size_t> Chunk::_read(
 ) {
     // Keep the epoch captured by issue before replica selection, even if
     // the configuration changes while checking candidates.
+    co_await _connect_missing();
     std::vector<size_t> order;
     order.reserve(_members.size());
     for (size_t i = 0; i < _members.size(); ++i) {
