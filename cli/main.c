@@ -225,7 +225,8 @@ static void sact_handler(int RAWSTD_UNUSED s) {
     /* A handler may run on any thread, two at once. */
     int signals =
         __atomic_add_fetch(&rawstor_cli_interrupted, 1, __ATOMIC_SEQ_CST);
-    if (stop_on_second_signal && signals > 1) {
+    if (__atomic_load_n(&stop_on_second_signal, __ATOMIC_RELAXED) &&
+        signals > 1) {
         _exit(128 + SIGINT);
     }
 }
@@ -720,7 +721,7 @@ static int command_export(int argc, char** argv, enum TargetType type) {
         return status;
     }
 
-    stop_on_second_signal = 1;
+    __atomic_store_n(&stop_on_second_signal, 1, __ATOMIC_RELAXED);
     return rawstor_cli_export(target, path, force);
 }
 
@@ -1078,7 +1079,7 @@ command_image_create(int argc, char** argv, enum ImageSourceType type) {
         goto done;
     }
 
-    stop_on_second_signal = 1;
+    __atomic_store_n(&stop_on_second_signal, 1, __ATOMIC_RELAXED);
     ret = rawstor_cli_import(
         target, location, uuid_arg, file, source, size, chunk_size, mirrors,
         failure_domain, stripe_width, &output_arg
