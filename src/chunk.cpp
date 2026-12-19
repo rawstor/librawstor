@@ -5243,6 +5243,17 @@ rawstd::DetachedTask Chunk::_recover() {
         co_return;
     }
     _recover_pending = true;
+    // Clears the flag on every way out, or no later probe would try again.
+    // The Chunk may be gone by then.
+    struct Pending {
+        Chunk& chunk;
+        std::weak_ptr<void> alive;
+        ~Pending() {
+            if (!alive.expired()) {
+                chunk._recover_pending = false;
+            }
+        }
+    } pending{*this, _alive};
     // Another open may recover the chunk, and lose its quorum again, while
     // the answers are gathered: they describe the set only if none did.
     const uint64_t recoveries = c.recoveries();
@@ -5295,10 +5306,7 @@ rawstd::DetachedTask Chunk::_recover() {
         // Releases the lock on every way out of this scope.
         struct Locked {
             Chunk& chunk;
-            ~Locked() {
-                chunk._recover_pending = false;
-                chunk._unlock();
-            }
+            ~Locked() { chunk._unlock(); }
         } locked{*this};
 
         if (!_closing && c.frozen() && !c.superseded() && !c.resyncing() &&
