@@ -1250,8 +1250,11 @@ int rawstor_target_resize(
  *                  store. No chunk is started after that, the
  *                  plan of each chunk under way is given up if it has not
  *                  reached its commit and finished if it has, and the call
- *                  ends with -ECANCELED. The flag is read while the queue is
- *                  waited on, so a handler need only set it.
+ *                  ends with -ECANCELED. That is an attempt: a plan whose
+ *                  members do not answer, or one another run holds, is left
+ *                  as it is and logged, so -ECANCELED does not say that no
+ *                  plan is pending. The flag is read while the queue is waited
+ *                  on, so a handler need only set it.
  * @param progress  NULL, or called after each batch of chunks with the number
  *                  of chunks dealt with so far and the number the object has;
  *                  @p data is passed unchanged.
@@ -1265,7 +1268,10 @@ int rawstor_target_resize(
  * @param data      User-defined context pointer passed unchanged to @p cb.
  *
  * @return 0 if the operation was successfully queued; negative errno on
- *         immediate failure (in which case @p cb is never invoked).
+ *         immediate failure (in which case @p cb is never invoked). A failure
+ *         found before any I/O may be reported through @p cb before this call
+ *         returns; a negative value @p cb returns then is what this call
+ *         returns.
  */
 int rawstor_target_migrate(
     RawIOQueue* queue, const char* target, const char* from, const char* to,
@@ -1282,8 +1288,9 @@ int rawstor_target_migrate(
  * that have more, one plan per chunk (docs/migration.md). The witness follows
  * the parity of the width. A shrink removes members on closed locations
  * first, then the fullest. Chunks that have @p width copies are left alone.
- * A run that leaves chunks unchanged gives the operation up, so the width
- * the object was created with stays what it was.
+ * A run that fails or is cancelled with chunks still to be changed gives the
+ * operation up, so the object keeps the width it had. A successful run
+ * records @p width for the object, also when no chunk needed a change.
  *
  * @param queue     Queue used to drive the asynchronous operation.
  * @param target    An mds://host:port/<id> target; anything else fails with
@@ -1296,7 +1303,8 @@ int rawstor_target_migrate(
  * @param data      User-defined context pointer passed unchanged to @p cb.
  *
  * @return 0 if the operation was successfully queued; negative errno on
- *         immediate failure (in which case @p cb is never invoked).
+ *         immediate failure (in which case @p cb is never invoked), as for
+ *         rawstor_target_migrate().
  */
 int rawstor_target_mirrors(
     RawIOQueue* queue, const char* target, unsigned int width,

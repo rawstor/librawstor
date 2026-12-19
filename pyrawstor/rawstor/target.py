@@ -219,7 +219,8 @@ class Target:
 
         Ctrl-C (or an exception of `progress`) stops the run cleanly: no
         chunk is started, the chunks not yet committed are given up and the
-        others finished, and then the exception is raised. Raises OSError:
+        others finished (a chunk that cannot be is logged and left for
+        another run), and then the exception is raised. Raises OSError:
         ECANCELED if some chunks could not be moved (each is logged; run it
         again), EINVAL for an id that is not a UUID or a target that is not
         an mds:// object. The call holds the GIL while it runs. See
@@ -235,7 +236,8 @@ class Target:
         255): grow the chunks that have fewer, shrink the ones that have
         more; a witness follows the parity of the width. Returns the number
         of chunks changed. Stops, and raises, as for migrate(); a run that
-        leaves chunks unchanged leaves the object's width as it was. See
+        fails or is stopped with chunks still to be changed leaves the
+        object's width as it was. See
         rawstor_target_mirrors(), <rawstor/target.h>."""
         if not 1 <= width <= 255:
             raise ValueError("width must be between 1 and 255")
