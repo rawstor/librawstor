@@ -2409,7 +2409,9 @@ int rawstor_target_migrate(
         options.parallel = rawstor_opts_reconfigure_parallel();
         options.attempts = rawstor_opts_reconfigure_attempts();
         if (cancel != nullptr) {
-            options.cancelled = [cancel] { return *cancel != 0; };
+            options.cancelled = [cancel] {
+                return __atomic_load_n(cancel, __ATOMIC_RELAXED) != 0;
+            };
         }
         if (progress != nullptr) {
             options.progress = [progress, data](uint64_t done, uint64_t total) {
@@ -2451,7 +2453,9 @@ int rawstor_target_mirrors(
         options.parallel = rawstor_opts_reconfigure_parallel();
         options.attempts = rawstor_opts_reconfigure_attempts();
         if (cancel != nullptr) {
-            options.cancelled = [cancel] { return *cancel != 0; };
+            options.cancelled = [cancel] {
+                return __atomic_load_n(cancel, __ATOMIC_RELAXED) != 0;
+            };
         }
         if (progress != nullptr) {
             options.progress = [progress, data](uint64_t done, uint64_t total) {

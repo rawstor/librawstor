@@ -1315,7 +1315,7 @@ static int command_migrate(int argc, char** argv) {
         return status;
     }
 
-    stop_on_second_signal = 1;
+    __atomic_store_n(&stop_on_second_signal, 1, __ATOMIC_RELAXED);
     return rawstor_cli_migrate(target_arg, from_arg, to_arg);
 }
 
@@ -1404,7 +1404,7 @@ static int command_mirrors(int argc, char** argv) {
         return status;
     }
 
-    stop_on_second_signal = 1;
+    __atomic_store_n(&stop_on_second_signal, 1, __ATOMIC_RELAXED);
     return rawstor_cli_mirrors(target_arg, (unsigned int)width);
 }
 

@@ -1245,9 +1245,9 @@ int rawstor_target_resize(
  * @param to        The topology id of the location it goes to; NULL lets the
  *                  MDS place it.
  * @param cancel    NULL, or a flag the caller sets (from a signal handler,
- *                  say) to stop the run. It is read by the thread that drives
- *                  @p queue: set it from that thread or from a signal handler
- *                  run on it. No chunk is started after that, the
+ *                  say) to stop the run. It is read atomically: it may be set
+ *                  from a signal handler or another thread, with an atomic
+ *                  store. No chunk is started after that, the
  *                  plan of each chunk under way is given up if it has not
  *                  reached its commit and finished if it has, and the call
  *                  ends with -ECANCELED. The flag is read while the queue is
