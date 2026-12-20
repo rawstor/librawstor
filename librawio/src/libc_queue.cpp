@@ -409,21 +409,24 @@ void Queue::_stage(OpPtr op) {
 }
 
 void Queue::_flush() {
+    // Like _submit(): an operation leaves _staged once it has been handed
+    // on, so one that fails on the way is not lost.
     while (!_staged.empty()) {
-        OpPtr op = std::move(_staged.front());
-        _staged.pop_front();
+        OpPtr op = _staged.front();
         ssize_t res = op->try_now ? op->try_now() : -EAGAIN;
         if (res == -EAGAIN) {
-            _start_blocking(std::move(op));
+            _start_blocking(op);
+            _staged.pop_front();
             continue;
         }
         int fd = op->fd;
         _complete(op, res);
+        _staged.pop_front();
         _pool_job_gone(fd);
     }
 }
 
-void Queue::_start(OpPtr op, bool offload_close) {
+void Queue::_start(OpPtr op) {
     switch (op->type) {
     case Op::Type::Inline:
         _complete(op, op->run());
@@ -436,7 +439,7 @@ void Queue::_start(OpPtr op, bool offload_close) {
     case Op::Type::Close:
         if (_pool_fds.count(op->fd)) {
             _closes[op->fd].push_back(std::move(op));
-        } else if (offload_close || is_disk(mode_of(op->fd))) {
+        } else if (_offload_close || is_disk(mode_of(op->fd))) {
             _stage(std::move(op));
         } else {
             _complete(op, op->run());
@@ -472,11 +475,10 @@ void Queue::_start(OpPtr op, bool offload_close) {
     }
 }
 
-void Queue::_submit(bool offload_close) {
+void Queue::_submit() {
     while (!_sq.empty()) {
-        OpPtr op = std::move(_sq.front());
+        _start(_sq.front());
         _sq.pop_front();
-        _start(std::move(op), offload_close);
     }
     _flush();
 }
@@ -987,9 +989,15 @@ void Queue::_wait(int msec) {
 void Queue::submit() noexcept {
     // Starts what is in the submission queue the way wait() would, but
     // leaves the completion queue alone: nothing is dispatched here. A
-    // close() is handed to the pool, since it may block.
+    // close() is handed to the pool, since it may block. What fails to start
+    // stays queued for wait().
+    struct Offload {
+        bool& flag;
+        explicit Offload(bool& flag) : flag(flag) { flag = true; }
+        ~Offload() { flag = false; }
+    } offload(_offload_close);
     try {
-        _submit(/*offload_close=*/true);
+        _submit();
     } catch (const std::exception& e) {
         rawstd_warning("Failed to submit: %s\n", e.what());
     }
