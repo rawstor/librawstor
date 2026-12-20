@@ -350,7 +350,9 @@ that what it reads is decided), adopts the configuration -- the members it
 excludes turn stale here too, a syncing member is duplicated onto, a
 rejoined member is in-sync -- and writes again from the start, on the
 members the configuration names. What the first attempt wrote is written
-again to the same place. A transition of this writer that finds a
+again to the same place. A read refused the same way adopts the
+configuration and is repeated; a read-only session takes part in no
+decision and returns the error. A transition of this writer that finds a
 configuration newer than its own takes it over the same way and makes its
 change on top of it. A decided
 transition is accepted by a majority, and every write needs every member

@@ -5650,7 +5650,7 @@ rawstd::Task<size_t> Chunk::_read_fenced(
     uint64_t offset, std::function<rawstd::Task<size_t>(Slot&, uint64_t)> issue,
     std::function<void(std::vector<char>&, size_t)> copy_to
 ) {
-    for (;;) {
+    for (size_t attempt = 0; attempt < 16; ++attempt) {
         uint64_t epoch = _epoch();
         try {
             co_return co_await _read(
@@ -5664,16 +5664,26 @@ rawstd::Task<size_t> Chunk::_read_fenced(
             }
         }
         // This process may have raised the epoch of the copies while its
-        // configuration is still being persisted. Finish that transition
-        // before repeating the read with the new epoch. If nothing changed,
-        // the epoch is another writer's: the caller sees ESTALE.
+        // configuration is still being persisted: finish that transition
+        // first. An epoch that did not change is another writer's, whose
+        // decision is taken over. A READONLY chunk takes part in no
+        // decision, and a superseded one has none to take over: the caller
+        // sees ESTALE.
         co_await _lock();
-        uint64_t current = _epoch();
-        _unlock();
-        if (current == epoch) {
-            RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+        try {
+            if (_epoch() == epoch) {
+                if (_readonly || superseded()) {
+                    RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+                }
+                co_await _adopt();
+            }
+        } catch (...) {
+            _unlock();
+            throw;
         }
+        _unlock();
     }
+    RAWSTD_THROW_SYSTEM_ERROR(EIO);
 }
 
 rawstd::Task<size_t> Chunk::pread(void* buf, size_t size, uint64_t offset) {
