@@ -23,6 +23,8 @@ test_all_SOURCES = main.cpp \
                    socket.cpp \
                    test_basics.cpp \
                    test_cancel.cpp \
+                   test_file.cpp \
+                   test_flow.cpp \
                    test_multiplex.cpp \
                    test_multishot.cpp \
                    test_overflow.cpp \

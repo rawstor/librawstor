@@ -61,7 +61,7 @@ Useful `configure` flags for development:
 |------|--------|
 | `--enable-debug` / `--enable-trace` | More verbose logging. |
 | `--enable-asan` | Build with AddressSanitizer. |
-| `--without-liburing` | Use RawIO's portable `poll()` backend instead of io_uring. |
+| `--without-liburing` | Use RawIO's portable `libc` backend (`poll()` and a thread pool) instead of io_uring. |
 | `--disable-vduse-backend` | Skip `rawstor-vduse` (disabled automatically off Linux). |
 | `--disable-tests` | Skip building the test suites. |
 
