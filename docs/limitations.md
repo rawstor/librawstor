@@ -50,6 +50,11 @@ deciding how to deploy.
   read or write; so the new copy is not filled and the chunk stays where it was.
   Growing the mirrors works with a `manager` certificate of the account, not
   with `admin`. See [Migration](migration.md#executor).
+- **An object UUID is not reserved for its owner.** An account that knows the
+  UUID of another one's object can allocate a copy under it on an OST that holds
+  none, and the owner is then refused there: creating the object, or a migration
+  or a change of mirrors that places a copy on that OST, fails. See
+  [Accounts](accounts.md#planned-allocation-namespace-isolation).
 - **Membership by heartbeat only.** The topology is the OSTs that register
   with the MDS; one that has not registered for three heartbeat intervals is
   unavailable, whether it is down or only cut off from the MDS. Any holder of
