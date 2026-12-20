@@ -3284,6 +3284,13 @@ rawstd::Task<void> Chunk::_record(bool bump, size_t joining, bool* joined) {
     }
     size_t joiner = _members.size();
     bool joiner_votes = false;
+    // Whether the resync the member rejoins by has ended meanwhile; with
+    // c.mutex() held.
+    const auto rejoin_ended = [&] {
+        MirrorResync* r = c.resync_locked();
+        return r == nullptr ||
+               (_state(r->member()) != MemberState::SYNCING && !r->heal());
+    };
     for (;;) {
         std::vector<size_t> targets, leaving;
         std::vector<bool> accepting(_members.size(), false);
@@ -3303,10 +3310,7 @@ rawstd::Task<void> Chunk::_record(bool bump, size_t joining, bool* joined) {
                     accepting[i] = present[i] = c.leaving_locked(i);
                 }
             }
-            if (joining &&
-                (!c.resync_locked() ||
-                 (_state(c.resync_locked()->member()) != MemberState::SYNCING &&
-                  !c.resync_locked()->heal()))) {
+            if (joining && rejoin_ended()) {
                 joining = 0;
             }
             if (joining) {
@@ -3336,6 +3340,11 @@ rawstd::Task<void> Chunk::_record(bool bump, size_t joining, bool* joined) {
             // taken over: the change is made on top of it, unless it is
             // there already.
             std::lock_guard<std::mutex> guard(c.mutex());
+            // Settled before the record is rebuilt: one still joining names
+            // no owner, and would erase that of another writer's run.
+            if (joining && rejoin_ended()) {
+                joining = 0;
+            }
             configuration = c.configuration_locked(bump, joining > 0);
             if (bump && joining == 0 && c.decided_roles_locked(configuration)) {
                 already = true;
@@ -3359,10 +3368,7 @@ rawstd::Task<void> Chunk::_record(bool bump, size_t joining, bool* joined) {
                 }
             }
             if (failed.empty()) {
-                if (joining && (!c.resync_locked() ||
-                                (_state(c.resync_locked()->member()) !=
-                                     MemberState::SYNCING &&
-                                 !c.resync_locked()->heal()))) {
+                if (joining && rejoin_ended()) {
                     // The rejoin was aborted while these records were in
                     // flight. Record its exclusion before acknowledging.
                     joining = 0;
