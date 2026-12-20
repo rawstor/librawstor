@@ -2942,18 +2942,27 @@ TEST_F(ObjectStoreTest, an_object_has_no_operation_until_one_starts) {
     EXPECT_EQ(stored->state, OperationState::running);
 }
 
-// The same ask joins the running operation, whoever drew its id; another one
-// is refused until that is aborted and has finished.
-TEST_F(ObjectStoreTest, an_operation_is_joined_by_the_same_ask_only) {
+// The run that holds an operation is the only one it answers: the same ask
+// under another id waits for its lease, and another ask is refused until the
+// operation is aborted and has finished.
+TEST_F(ObjectStoreTest, an_operation_is_held_by_the_run_that_started_it) {
     ObjectStore& store = make_store();
     RawstdUUID id = make_id();
     store.create(
         RawstdUUID{}, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
     );
-    Operation first = store.operation_start(RawstdUUID{}, mirrors_of(id, 2));
+    const Operation ask = mirrors_of(id, 2);
+    Operation first = store.operation_start(RawstdUUID{}, ask);
 
-    Operation joined = store.operation_start(RawstdUUID{}, mirrors_of(id, 2));
-    EXPECT_EQ(rawstd_uuid_cmp(&joined.id, &first.id), 0);
+    Operation again = store.operation_start(RawstdUUID{}, ask);
+    EXPECT_EQ(rawstd_uuid_cmp(&again.id, &first.id), 0);
+
+    EXPECT_EQ(
+        errno_of([&] {
+            store.operation_start(RawstdUUID{}, mirrors_of(id, 2));
+        }),
+        EAGAIN
+    );
 
     EXPECT_EQ(
         errno_of([&] {
@@ -3322,6 +3331,50 @@ TEST_F(PlanTest, a_chunk_with_a_plan_answers_its_owner_with_it) {
         }),
         EBUSY
     );
+}
+
+// An operation whose lease lapsed passes to the run that asks, under its id:
+// the earlier one ends nothing any more.
+TEST_F(PlanTest, an_operation_whose_lease_lapsed_passes_to_the_caller) {
+    Opts opts;
+    opts.plan_lease = 0;
+    ObjectStore& store = make_hosts_store(4, opts);
+    RawstdUUID id = make_object(store, 1);
+    const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
+    const Operation ask = operation_on(id, OperationType::migrate, 0, a);
+    store.operation_start(RawstdUUID{}, ask);
+
+    const Operation next = operation_on(id, OperationType::migrate, 0, a);
+    const Operation taken = store.operation_start(RawstdUUID{}, next);
+    EXPECT_EQ(rawstd_uuid_cmp(&taken.id, &next.id), 0);
+    EXPECT_EQ(
+        errno_of([&] { store.operation_abort(RawstdUUID{}, id, ask.id); }),
+        ESTALE
+    );
+    EXPECT_EQ(
+        errno_of([&] { store.operation_finish(RawstdUUID{}, id, ask.id); }),
+        ESTALE
+    );
+    EXPECT_EQ(
+        errno_of([&] {
+            store.plan_create(make_id(), id, 0, ask.id, make_id());
+        }),
+        ESTALE
+    );
+}
+
+// The lease of a resize holds nothing back: whoever asks for it shares it.
+TEST_F(ObjectStoreTest, a_resize_is_shared_by_whoever_asks_for_it) {
+    ObjectStore& store = make_store();
+    RawstdUUID id = make_id();
+    store.create(
+        RawstdUUID{}, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
+    );
+    const Operation first =
+        store.operation_start(make_id(), resize_of(id, 2 * chunk_size));
+    const Operation second =
+        store.operation_start(make_id(), resize_of(id, 2 * chunk_size));
+    EXPECT_EQ(rawstd_uuid_cmp(&second.id, &first.id), 0);
 }
 
 // A lapsed lease hands the plan to the run that asks, under the next
@@ -3947,25 +4000,18 @@ TEST_F(PlanTest, an_ost_a_plan_places_on_stays_in_the_topology) {
     EXPECT_EQ(store.topology()->osts().size(), 2u);
 }
 
-// The same ask joins the operation, whatever became of its destination.
-TEST_F(PlanTest, an_operation_is_joined_after_its_destination_left) {
+// The run that holds the operation is answered, whatever became of its
+// destination.
+TEST_F(PlanTest, an_operation_is_answered_after_its_destination_left) {
     ObjectStore& store = make_hosts_store(2);
     RawstdUUID id = make_object(store, 1);
     const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
     const RawstdUUID b = other_than(2, a);
-    const Operation move = store.operation_start(
-        RawstdUUID{}, operation_on(id, OperationType::migrate, 0, a, b)
-    );
+    const Operation ask = operation_on(id, OperationType::migrate, 0, a, b);
+    const Operation move = store.operation_start(RawstdUUID{}, ask);
     leave(store, make_hosts(2).select({b}).osts().front());
     EXPECT_EQ(store.topology()->osts().size(), 1u);
-    EXPECT_TRUE(same(
-        store
-            .operation_start(
-                RawstdUUID{}, operation_on(id, OperationType::migrate, 0, a, b)
-            )
-            .id,
-        move.id
-    ));
+    EXPECT_TRUE(same(store.operation_start(RawstdUUID{}, ask).id, move.id));
 }
 
 // A retry answers for what it asked about, and only while the asker may

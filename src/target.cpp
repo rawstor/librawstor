@@ -1291,8 +1291,8 @@ RawstdUUID fresh_uuid() {
 
 enum class Outcome { MOVED, SKIPPED, FAILED, CANCELLED };
 
-// How long a chunk whose plan another run holds is waited for: the lease of
-// the plan (60 s by default) and then some.
+// How long an operation another run holds is waited for: its lease (60 s by
+// default) and then some.
 const unsigned int busy_poll_usec = 2000000;
 const std::chrono::seconds busy_limit{120};
 
@@ -1333,13 +1333,12 @@ rawstd::Task<void> release_leftovers(
     }
 }
 
-// One chunk: a plan, tried up to `attempts` times, then given up. `busy` is set
-// once the chunk is found to be another run's.
+// One chunk: a plan, tried up to `attempts` times, then given up.
 rawstd::Task<Outcome> move_chunk(
     rawio::Queue& queue, const rawstd::URI& mds, rawstor::Slot& slot,
     const RawstdUUID& id, uint64_t offset, const RawstdUUID& operation_id,
     const RawstdUUID& owner, const RawstdUUID& account, unsigned int attempts,
-    const std::function<bool()>& cancelled, bool& busy
+    const std::function<bool()>& cancelled
 ) {
     rawstor::mds::Plan plan{};
     bool have_plan = false;
@@ -1348,14 +1347,6 @@ rawstd::Task<Outcome> move_chunk(
         co_return Outcome::CANCELLED;
     }
     bool stopped = false;
-    // Whether the chunk was found to be another run's, and that run may still
-    // be at work. A plan taken over from a lapsed lease says it is not.
-    struct Foreign {
-        bool& busy;
-        bool value = false;
-        ~Foreign() { busy = busy || value; }
-    } foreign{busy};
-    std::optional<std::chrono::steady_clock::time_point> busy_until;
     for (unsigned int attempt = 0; attempt < std::max(1u, attempts);
          ++attempt) {
         int error = 0;
@@ -1364,33 +1355,12 @@ rawstd::Task<Outcome> move_chunk(
                 plan =
                     co_await slot.plan_create(id, offset, operation_id, owner);
                 have_plan = true;
-                if (plan.generation > 1) {
-                    foreign.value = false;
-                }
             }
             rawstor::ChunkMove move(queue, mds, plan, cancelled);
             co_await move.run(account);
             co_return Outcome::MOVED;
         } catch (const std::system_error& e) {
             error = e.code().value();
-        }
-        // The chunk's plan belongs to a run that is alive: its lease holds.
-        // Wait for it to finish, or for the lease to lapse if it died; the
-        // wait is not a failed attempt.
-        if (!have_plan && error == EBUSY) {
-            foreign.value = true;
-            const auto now = std::chrono::steady_clock::now();
-            if (!busy_until) {
-                busy_until = now + busy_limit;
-            }
-            if (cancelled && cancelled()) {
-                co_return Outcome::CANCELLED;
-            }
-            if (now < *busy_until) {
-                co_await queue.timeout(busy_poll_usec);
-                --attempt;
-                continue;
-            }
         }
         // Asked to stop, by the caller or by the operation: no further try.
         if (error == ECANCELED) {
@@ -1452,12 +1422,35 @@ rawstd::Task<rawstor::MigrateResult> run_operation(
     rawstor::MigrateResult result;
     std::exception_ptr error;
     try {
-        // The operation the object has, if it has one that asks for the same.
+        // The operation of this run: a new one, or the one the object has
+        // that asks for the same and no run holds any more. One that a run
+        // still holds is waited for.
         const RawstdUUID asked = fresh_uuid();
-        const rawstor::mds::Operation operation =
-            mirrors
-                ? co_await slot->operation_start_mirrors(id, asked, *mirrors)
-                : co_await slot->operation_start_migrate(id, asked, from, to);
+        const auto busy_until = std::chrono::steady_clock::now() + busy_limit;
+        rawstor::mds::Operation operation{};
+        while (true) {
+            try {
+                operation = mirrors ? co_await slot->operation_start_mirrors(
+                                          id, asked, *mirrors
+                                      )
+                                    : co_await slot->operation_start_migrate(
+                                          id, asked, from, to
+                                      );
+                break;
+            } catch (const std::system_error& e) {
+                if (e.code().value() != EAGAIN) {
+                    throw;
+                }
+            }
+            if (cancelled && cancelled()) {
+                RAWSTD_THROW_SYSTEM_ERROR(ECANCELED);
+            }
+            if (std::chrono::steady_clock::now() >= busy_until) {
+                rawstd_error("Another run carries the operation out\n");
+                RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
+            }
+            co_await queue.timeout(busy_poll_usec);
+        }
         const RawstdUUID operation_id = operation.operation_id;
         const RawstdUUID owner = fresh_uuid();
         // Whose the object is; no transfer changes it while the operation is
@@ -1473,8 +1466,6 @@ rawstd::Task<rawstor::MigrateResult> run_operation(
         if (chunk_size == 0 || size == 0) {
             RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
         }
-        // Whether a chunk was found to be another run's.
-        bool busy = false;
         std::vector<uint64_t> offsets;
         for (uint64_t offset = 0; offset < size; offset += chunk_size) {
             offsets.push_back(offset);
@@ -1486,7 +1477,7 @@ rawstd::Task<rawstor::MigrateResult> run_operation(
             co_await rawstd::gather(count, [&](size_t i) -> rawstd::Task<void> {
                 outcomes[i] = co_await move_chunk(
                     queue, mds, *slot, id, offsets[first + i], operation_id,
-                    owner, account, attempts, cancelled, busy
+                    owner, account, attempts, cancelled
                 );
             });
             for (size_t i = 0; i < count; ++i) {
@@ -1519,27 +1510,24 @@ rawstd::Task<rawstor::MigrateResult> run_operation(
         // A change of the number of mirrors that did not reach every chunk
         // is given up, so that the object keeps the width it had; a
         // migration is finished all the same. Either way the object takes a
-        // resize again, and another run takes the chunks up. An operation
-        // another run works on too is that run's to end.
+        // resize again, and another run takes the chunks up.
         const bool incomplete = !result.failed.empty() || result.left != 0;
-        if (!busy || !incomplete) {
-            try {
-                if (mirrors && incomplete) {
-                    co_await slot->operation_abort(id, operation_id);
-                }
-                co_await slot->operation_finish(id, operation_id);
-            } catch (const std::system_error& e) {
-                // Another operation follows ours.
-                if (e.code().value() != ESTALE) {
-                    throw;
-                }
+        try {
+            if (mirrors && incomplete) {
+                co_await slot->operation_abort(id, operation_id);
             }
-            // Another run of the same change may have given it up: its
-            // FINISH answers as ours does, and the width tells them apart.
-            if (mirrors && !incomplete &&
-                (co_await slot->resolve_shape(id)).width != *mirrors) {
-                RAWSTD_THROW_SYSTEM_ERROR(ECANCELED);
+            co_await slot->operation_finish(id, operation_id);
+        } catch (const std::system_error& e) {
+            // The operation is not this run's any more: another run took it
+            // over, or another operation follows it.
+            if (e.code().value() != ESTALE) {
+                throw;
             }
+        }
+        // A run that took it over may have given it up: the width tells.
+        if (mirrors && !incomplete &&
+            (co_await slot->resolve_shape(id)).width != *mirrors) {
+            RAWSTD_THROW_SYSTEM_ERROR(ECANCELED);
         }
     } catch (...) {
         error = std::current_exception();

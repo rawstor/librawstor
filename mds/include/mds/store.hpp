@@ -526,9 +526,13 @@ public:
 
     /*
      * Starts `ask` (its `state` is ignored) as the operation of the object
-     * `ask.object`, or returns the one the object has when it asks for the
-     * same, whoever drew its id. Another operation that is running or being
-     * aborted is EBUSY; a finished one is replaced. ENOENT for an unknown
+     * `ask.object`, or answers with the one the object has when it asks for
+     * the same. The id of an operation names the run that carries it out,
+     * which holds it for a plan lease, renewed by every call about a plan of
+     * it: the same ask under another id is EAGAIN while the lease holds, and
+     * takes the operation over, under its id, once it lapsed. A resize is
+     * held by nobody and keeps its id. Another operation that is running or
+     * being aborted is EBUSY; a finished one is replaced. ENOENT for an unknown
      * object or an entry the topology does not have, EINVAL for an ask that
      * does not fit its type.
      */

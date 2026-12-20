@@ -928,8 +928,10 @@ struct MirroredObject {
         return ret;
     }
 
-    MirroredObject(unsigned int width, unsigned int mds_port) :
-        env(mds_port, mds_port + 1, extra(dirs)) {
+    MirroredObject(
+        unsigned int width, unsigned int mds_port, unsigned int plan_lease = 0
+    ) :
+        env(mds_port, mds_port + 1, extra(dirs), plan_lease) {
         spec.size = chunk_size;
         spec.chunk_size = chunk_size;
         spec.width = width;
@@ -1304,14 +1306,16 @@ TEST_F(ExecutorTest, a_target_bound_to_a_version_is_not_changed) {
     );
 }
 
-// The operation of a change of mirrors is one for every run of it: a run does
-// not report a width that another one's giving up left the object without.
+// A run whose lease lapsed may be taken over: it does not report a width that
+// the new owner's giving up left the object without.
 TEST_F(ExecutorTest, a_change_another_run_gave_up_is_not_reported_as_done) {
-    MirroredObject o(1, 8970);
+    const unsigned int lease_msec = 1000;
+    MirroredObject o(1, 8970, lease_msec);
     bool given_up = false;
     std::function<void(uint64_t, uint64_t)> progress = [&o, &given_up](
                                                            uint64_t, uint64_t
                                                        ) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2 * lease_msec));
         auto queue = rawio::Queue::create(16);
         auto mds =
             run(*queue,
@@ -1335,6 +1339,39 @@ TEST_F(ExecutorTest, a_change_another_run_gave_up_is_not_reported_as_done) {
             rawstor::Slot::create(*o.queue, rawstd::URI(o.env.location())));
     EXPECT_EQ(run(*o.queue, mds->resolve_shape(o.id)).width, 1);
     run(*o.queue, mds->close());
+}
+
+// A run does not join one that holds the operation: cancelled while it waits,
+// it leaves the operation as it was.
+TEST_F(ExecutorTest, a_second_run_leaves_the_operation_of_the_first_alone) {
+    MirroredObject o(1, 8972);
+    const RawstdUUID first = make_id();
+    run(*o.queue, o.mds->operation_start_mirrors(o.id, first, 2));
+
+    std::function<bool()> cancelled = [] { return true; };
+    try {
+        run(*o.queue, rawstor::Target(rawstd::URI::uriv(o.object.c_str()))
+                          .mirrors(*o.queue, 2, 1, 3, cancelled, {}));
+        FAIL() << "the second run joined the first";
+    } catch (const std::system_error& e) {
+        EXPECT_EQ(e.code().value(), ECANCELED);
+    }
+
+    const auto operation =
+        run(*o.queue, o.mds->operation_start_mirrors(o.id, first, 2));
+    EXPECT_EQ(operation.state, rawstor::mds::OperationState::RUNNING);
+}
+
+// An operation a dead run holds is waited for, then taken over.
+TEST_F(ExecutorTest, an_operation_whose_lease_lapses_is_taken_over) {
+    MirroredObject o(1, 8974, 1000);
+    run(*o.queue, o.mds->operation_start_mirrors(o.id, make_id(), 2));
+
+    const rawstor::MigrateResult result =
+        run(*o.queue, rawstor::Target(rawstd::URI::uriv(o.object.c_str()))
+                          .mirrors(*o.queue, 2, 1, 1, {}, {}));
+    EXPECT_EQ(result.moved, 1u);
+    EXPECT_EQ(run(*o.queue, o.mds->resolve_shape(o.id)).width, 2);
 }
 
 // The destination of the plan answers nobody.

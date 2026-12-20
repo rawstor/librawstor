@@ -29,7 +29,7 @@ document's own numbering (see [Implementation stages](#implementation-stages));
 | `rawstor object migrate TARGET --from LOCATION [--to LOCATION]`, `rawstor_target_migrate()` | 3 | ✅ | `Target::migrate()` (`src/target.cpp`), `cli/migrate.c`; `ExecutorTest`, `MirrorMoveTest` (a copy of a mirror, the witness of an even width). A `LOCATION` is a topology id (UUID); a run resumes the operation of an earlier one and takes over its plans once their leases lapsed |
 | `rawstor object mirrors TARGET WIDTH`, `rawstor_target_mirrors()` | 3 | ✅ | `Target::mirrors()`; `MirrorMoveTest` (2 → 3 and 3 → 2: the witness follows the parity). A run that leaves chunks unchanged gives the operation up |
 | Stopping a run: Ctrl-C (`SIGINT`/`SIGTERM`) gives up the plans that have not reached their commit and finishes the ones that have | 3 | ✅ | `ChunkMove::abort()`, the `cancel` flag of `rawstor_target_migrate()`/`rawstor_target_mirrors()`; `AbortTest`, `MirrorMoveTest` (a run cancelled before its first step, then run again) ([Stopping a run](#stopping-a-run)) |
-| One owner per chunk plan: a plan whose lease holds is `-EBUSY` to another run, one whose lease lapsed passes to the run that asks, under the next generation | 3 | ✅ | `ObjectStore::plan_create`; the executor waits on `-EBUSY` up to two minutes ([Running a command again](#running-a-command-again)) |
+| One run per operation and one owner per chunk plan: a lease that holds keeps another run of the same command waiting, and a plan whose lease holds is `-EBUSY` to another run, one whose lease lapsed passes to the run that asks, under the next generation | 3 | ✅ | `ObjectStore::plan_create`; the executor waits on `-EBUSY` up to two minutes ([Running a command again](#running-a-command-again)) |
 | Plans of dead executors cleaned up by the MDS itself once their leases lapsed (a thread beside the `Reconciler`) | 3 | ❌ | Until then the same command run again resumes them |
 | Progress of the command: the chunks dealt with, out of the object's, after each batch | 3 | ✅ | `Target::migrate()` and `Target::mirrors()`, the `progress` argument of `rawstor_target_migrate()`; `cli/migrate.c` |
 | Progress of a chunk's fill, and the plans in `rawstor object chunks`; `RAWSTOR_OPTS_RECONFIGURE_RATE`; a `LOCATION` named by URI | 3 | ❌ | The MDS does not see a fill's position, and the reply of `object chunks` carries no plan; [Executor](#executor) |
@@ -656,7 +656,8 @@ these primitives into the following operation protocol and production plans:
   and `generation`; written in the same transaction as the mutation, like
   `applied_mutations`;
 - `OBJ_OPERATION_START` (creates the object's operation, or returns the one
-  that asks for the same; another one is `-EBUSY`), `OBJ_OPERATION_ABORT`
+  that asks for the same, `-EAGAIN` while another run holds it; another one is
+  `-EBUSY`), `OBJ_OPERATION_ABORT`
   (state `aborting`), `OBJ_OPERATION_FINISH` (state `done`: with no plan
   in flight). A request about an operation names its id and is refused `-ESTALE` once
   the object has another one;
@@ -847,7 +848,7 @@ reconstructed one are the same to this rule
 
 | Step | Lost reply, same call | Repeated by a later run or an old owner |
 |---|---|---|
-| `OBJ_OPERATION_START` | replay | The operation id is generated once per command; a later run with a new id gets the running operation if it asks for the same, `-EBUSY` otherwise |
+| `OBJ_OPERATION_START` | replay | The operation id is generated once per command; a later run with a new id takes the running operation over if it asks for the same and the lease of the earlier one lapsed, `-EAGAIN` while it holds; `-EBUSY` for another ask |
 | `OBJ_PLAN_CREATE` | replay; the reply carries the plan, its placement, `plan_id` and generation, which the caller needs to go on. `-ESTALE` once the plan has another generation | The chunk has a plan: its owner gets it again, another caller `-EBUSY` or, the lease lapsed, the plan under the next generation; never a second placement |
 | `OBJ_PLAN_CLAIM` | replay | The current owner claiming again gets its own generation back; another owner while the lease holds gets `-EBUSY` |
 | `OBJ_PLAN_RENEW` | sets the lease again | `-ESTALE` for an older generation |
@@ -926,7 +927,14 @@ an OST would need a registration that `file://` does not have.
 An operation is the object-level request (`migrate`, `mirrors`, a drain reaching
 the object), recorded in the MDS; its chunks are changed by per-chunk plans.
 The register keeps the change safe whoever runs it; the MDS records keep it
-orderly: one operation per object, one owner per chunk plan at a time.
+orderly: one operation per object, carried out by one run at a time, and one
+owner per chunk plan.
+
+A run names the operation by the `operation_id` it draws, and holds it for a
+lease of the plan's length, which every call about a plan of the operation
+extends. The same request of another run is `-EAGAIN` while the lease holds;
+once it lapsed, the operation passes to that run, under its `operation_id`, and
+whatever the earlier one asks about it is `-ESTALE`.
 
 **Ownership.** An executor draws a random id per run. It takes a chunk's plan by
 `OBJ_PLAN_CREATE`. A plan that another run owns, whose lease holds, is
@@ -951,15 +959,15 @@ intact, an unattended plan stays pending until an executor resumes or aborts it.
 
 | Second run | Result |
 |---|---|
-| The same command while the first runs | Finds the same operation (`OBJ_OPERATION_START` returns it) and is `-EBUSY` on every chunk whose plan the first holds. It waits for each, up to two minutes: a chunk the first finished has nothing left to do, one it was killed on frees itself when the lease lapses. Chunks the first has not reached are taken. The work is not shared on purpose: `RAWSTOR_OPTS_RECONFIGURE_PARALLEL` is the way to go faster |
-| The same command after the first died | Resumes: waits for the leases of its plans to lapse (60 s at most), takes them over, then the chunks not started |
+| The same command while the first runs | Waits for the operation, up to two minutes, then fails with `-EBUSY`, leaving it to the first. The work is not shared on purpose: `RAWSTOR_OPTS_RECONFIGURE_PARALLEL` is the way to go faster |
+| The same command after the first died | Resumes: waits for the lease of the operation to lapse (60 s at most), takes it over, then its plans and the chunks not started |
 | The same command after the first finished | Nothing to do: no chunk has a slot on `--from`, or every chunk has width `N`. Exit 0 |
 | Another operation on the object (`--to C` while `--to B` runs, `mirrors 3` while `mirrors 2` runs) | `-EBUSY`, naming the running operation. It is aborted first, or waited for |
 | A run that ends with chunks it could not change | A `mirrors` operation is aborted and finished, leaving `width` as it was; `migrate` and `drain` are finished. Either way the object takes a resize again |
 | Ctrl-C | See [Stopping a run](#stopping-a-run) |
 | A drain of `L` reaching an object whose operation removes `L` (`migrate --from L`) | Counts it as covered and goes on: the operation empties `L` |
 | A drain of `L` reaching an object with another operation | Skips it, reports it, and comes back to it on its next pass |
-| Two drains of one location | The same command twice: the second is `-EBUSY` on the chunks of the first, as above |
+| Two drains of one location | The same command twice: the second waits, as above |
 | Version, removal of the object | `-EBUSY` while one of its chunk plans is in flight (created, not closed); allowed between chunks. A scheduled snapshot retries |
 | Resize of the object | `-EBUSY` until the operation is `done` |
 

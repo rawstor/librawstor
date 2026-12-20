@@ -230,7 +230,8 @@ extern "C" {
  *
  * OPERATION_START takes RawstorFrameObjOperation and answers with the object's
  * operation, a RawstorFrameObjOperationPayload: the one it started, or the one
- * the object has when that asks for the same. OPERATION_ABORT and
+ * the object has when that asks for the same, -EAGAIN while the run another
+ * operation_id names holds it. OPERATION_ABORT and
  * OPERATION_FINISH answer with it too and ride RawstorFrameObjOpPayload
  * (version_id = the operation).
  *

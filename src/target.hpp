@@ -391,8 +391,9 @@ public:
     // `from` to `to` (nil: placed by the MDS), one plan per chunk
     // (docs/migration.md, "Migrating a disk"); EINVAL for any other target.
     // The operation is recorded in the MDS, so a command repeated after a
-    // kill resumes what the first one left: the plans it owned are taken over
-    // once their leases lapsed.
+    // kill resumes what the first one left, once the lease of the first run
+    // on the operation lapsed; while another run holds it, the call waits,
+    // and fails with EBUSY after two minutes.
     //
     // `parallel` chunks are changed at a time, and a chunk is tried `attempts`
     // times before its plan is given up. `cancelled`, unless empty, is asked
@@ -414,8 +415,8 @@ public:
     // (docs/migration.md, "Changing the number of mirrors"), skipping the ones
     // that have that many; EINVAL for any other target. A run that fails to
     // change a chunk, or is stopped, gives the operation up, so that the width
-    // of the object stays what it was; one that found another run at work
-    // leaves the operation to it. The rest of the arguments are migrate()'s.
+    // of the object stays what it was. The rest of the arguments are
+    // migrate()'s.
     rawstd::Task<MigrateResult> mirrors(
         rawio::Queue& queue, unsigned int width, unsigned int parallel,
         unsigned int attempts, const std::function<bool()>& cancelled,
