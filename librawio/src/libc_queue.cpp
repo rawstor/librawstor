@@ -68,6 +68,17 @@ bool would_block(ssize_t result) noexcept {
     return result == -EAGAIN || result == -EWOULDBLOCK || result == -EINTR;
 }
 
+bool is_stream_socket(int fd) noexcept {
+    int type = 0;
+    socklen_t len = sizeof(type);
+    if (::getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) == -1) {
+        // recv() itself reports what is wrong with the fd.
+        errno = 0;
+        return false;
+    }
+    return type == SOCK_STREAM;
+}
+
 // A listening socket is often polled by several queues at once (one per
 // server worker thread): every one of them sees it readable, but only one
 // wins the connection. accept() is only safe to try then on a non-blocking
@@ -272,6 +283,7 @@ Queue::~Queue() {
                     _complete(op, -ECANCELED);
                 }
             }
+            _flush();
 
             _cancel_some(SIZE_MAX);
             _cancel_timers();
@@ -297,8 +309,8 @@ Queue::~Queue() {
 }
 
 bool Queue::_busy() const noexcept {
-    return !_sq.empty() || !_cq.empty() || !_waiters.empty() ||
-           !_timers.empty() || !_closes.empty() ||
+    return !_sq.empty() || !_staged.empty() || !_cq.empty() ||
+           !_waiters.empty() || !_timers.empty() || !_closes.empty() ||
            (_pool != nullptr && !_pool->idle());
 }
 
@@ -314,7 +326,8 @@ rawio::Awaitable<T> Queue::_submit_one(OpPtr op) {
     return rawio::Awaitable<T>(this, event);
 }
 
-void Queue::_account(Op::Kind direction, int fd) {
+void Queue::_push_accounted(Op::Kind direction, const OpPtr& op) {
+    int fd = op->fd;
     // ::poll() skips a negative fd for good, so an operation on one would
     // never complete: it fails at once instead.
     if (fd < 0) {
@@ -328,6 +341,24 @@ void Queue::_account(Op::Kind direction, int fd) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOBUFS);
     }
     ++count;
+
+    try {
+        _sq.push_back(op);
+    } catch (...) {
+        _release(op->mask, fd);
+        throw;
+    }
+}
+
+// `mask` is POLLIN or POLLOUT, whichever way the slot was taken.
+void Queue::_release(short mask, int fd) {
+    auto it = _load.find(fd);
+    assert(it != _load.end());
+    Load& load = it->second;
+    --(mask == POLLIN ? load.reads : load.writes);
+    if (!load.reads && !load.writes) {
+        _load.erase(it);
+    }
 }
 
 rawio::Awaitable<size_t> Queue::_submit_io(
@@ -335,8 +366,6 @@ rawio::Awaitable<size_t> Queue::_submit_io(
     const rawstd::TraceEvent& trace_event, std::function<ssize_t()>&& run,
     std::function<ssize_t()>&& try_now, bool buffered_write
 ) {
-    _account(direction, fd);
-
     OpPtr op = _new_op(direction, fd, trace_event);
     op->run = std::move(run);
     op->length = length;
@@ -351,7 +380,8 @@ rawio::Awaitable<size_t> Queue::_submit_io(
         // more threads only fight for it.
         op->serial = buffered_write && S_ISREG(mode);
     }
-    return _submit_one<size_t>(std::move(op));
+    _push_accounted(direction, op);
+    return rawio::Awaitable<size_t>(this, static_cast<rawio::Event*>(op.get()));
 }
 
 void Queue::_start_blocking(OpPtr op) {
@@ -365,10 +395,31 @@ void Queue::_start_blocking(OpPtr op) {
         _pool->submit(op);
     } catch (const std::system_error& e) {
         _complete(op, -e.code().value());
-        return;
+        if (fd >= 0 && op->kind != Op::Kind::Close) {
+            _pool_job_gone(fd);
+        }
     }
-    if (fd >= 0 && op->kind != Op::Kind::Close) {
-        ++_pool_fds[fd];
+}
+
+void Queue::_stage(OpPtr op) {
+    if (op->fd >= 0 && op->kind != Op::Kind::Close) {
+        ++_pool_fds[op->fd];
+    }
+    _staged.push_back(std::move(op));
+}
+
+void Queue::_flush() {
+    while (!_staged.empty()) {
+        OpPtr op = std::move(_staged.front());
+        _staged.pop_front();
+        ssize_t res = op->try_now ? op->try_now() : -EAGAIN;
+        if (res == -EAGAIN) {
+            _start_blocking(std::move(op));
+            continue;
+        }
+        int fd = op->fd;
+        _complete(op, res);
+        _pool_job_gone(fd);
     }
 }
 
@@ -378,21 +429,15 @@ void Queue::_start(OpPtr op) {
         _complete(op, op->run());
         break;
 
-    case Op::Kind::Blocking: {
-        ssize_t res = op->try_now ? op->try_now() : -EAGAIN;
-        if (res == -EAGAIN) {
-            _start_blocking(std::move(op));
-        } else {
-            _complete(op, res);
-        }
+    case Op::Kind::Blocking:
+        _stage(std::move(op));
         break;
-    }
 
     case Op::Kind::Close:
         if (_pool_fds.count(op->fd)) {
             _closes[op->fd].push_back(std::move(op));
         } else if (is_disk(mode_of(op->fd))) {
-            _start_blocking(std::move(op));
+            _stage(std::move(op));
         } else {
             _complete(op, op->run());
         }
@@ -433,19 +478,14 @@ void Queue::_submit() {
         _sq.pop_front();
         _start(std::move(op));
     }
+    _flush();
 }
 
 void Queue::_complete(const OpPtr& op, ssize_t result) {
-    // `mask` is POLLIN or POLLOUT for whatever _account() counted.
+    // An operation without a slot has no mask here.
     if (op->kind == Op::Kind::Read || op->kind == Op::Kind::Write ||
         (op->kind == Op::Kind::Blocking && op->mask)) {
-        auto it = _load.find(op->fd);
-        assert(it != _load.end());
-        Load& load = it->second;
-        --(op->mask == POLLIN ? load.reads : load.writes);
-        if (!load.reads && !load.writes) {
-            _load.erase(it);
-        }
+        _release(op->mask, op->fd);
     }
 
     int error = result < 0 ? static_cast<int>(-result) : 0;
@@ -561,6 +601,15 @@ bool Queue::_cancel_op(const rawio::Event* event) {
         }
     }
 
+    size_t one = 1;
+    auto same = [event](const Op& op) {
+        return static_cast<const rawio::Event*>(&op) == event;
+    };
+    _cancel_staged(same, one);
+    if (!one) {
+        return true;
+    }
+
     if (_pool != nullptr) {
         OpPtr op = _pool->take([event](const Op& op) {
             return static_cast<const rawio::Event*>(&op) == event;
@@ -575,6 +624,31 @@ bool Queue::_cancel_op(const rawio::Event* event) {
     }
 
     return false;
+}
+
+// Cancels up to `room` staged operations; false if a matching one is left.
+bool Queue::_cancel_staged(
+    const std::function<bool(const Op&)>& match, size_t& room
+) {
+    while (true) {
+        auto it = std::find_if(
+            _staged.begin(), _staged.end(),
+            [&match](const OpPtr& op) { return match(*op); }
+        );
+        if (it == _staged.end()) {
+            return true;
+        }
+        if (!room) {
+            return false;
+        }
+        OpPtr op = std::move(*it);
+        _staged.erase(it);
+        _complete(op, -ECANCELED);
+        --room;
+        if (op->fd >= 0 && op->kind != Op::Kind::Close) {
+            _pool_job_gone(op->fd);
+        }
+    }
 }
 
 bool Queue::_cancel_waiters(Waiters& waiters, size_t& room) {
@@ -607,10 +681,13 @@ void Queue::_cancel_fd(int fd) {
         _waiters.erase(it);
     }
 
+    auto match = [fd](const Op& op) {
+        return op.fd == fd && op.kind != Op::Kind::Close;
+    };
+    size_t room = SIZE_MAX;
+    _cancel_staged(match, room);
+
     if (_pool != nullptr) {
-        auto match = [fd](const Op& op) {
-            return op.fd == fd && op.kind != Op::Kind::Close;
-        };
         while (OpPtr op = _pool->take(match)) {
             _complete(op, -ECANCELED);
             _pool_job_gone(fd);
@@ -624,6 +701,11 @@ bool Queue::_cancel_some(size_t room) {
             return false;
         }
         it = _waiters.erase(it);
+    }
+
+    auto staged = [](const Op& op) { return op.kind != Op::Kind::Close; };
+    if (!_cancel_staged(staged, room)) {
+        return false;
     }
 
     if (_pool != nullptr) {
@@ -980,19 +1062,18 @@ rawio::PollStream Queue::poll_multishot(int fd, unsigned int mask) {
 rawio::Awaitable<int>
 Queue::accept(int fd, sockaddr* addr, socklen_t* addrlen) {
     set_listen_nonblock(fd);
-    _account(Op::Kind::Read, fd);
     OpPtr op =
         _new_op(Op::Kind::Read, fd, RAWSTD_TRACE_EVENT('|', "fd = %d\n", fd));
     op->mask = POLLIN;
     op->run = [fd, addr, addrlen]() { return accept_one(fd, addr, addrlen); };
     // A descriptor is not a transfer length: one connection per readiness.
     op->length = SIZE_MAX;
-    return _submit_one<int>(std::move(op));
+    _push_accounted(Op::Kind::Read, op);
+    return rawio::Awaitable<int>(this, static_cast<rawio::Event*>(op.get()));
 }
 
 rawio::AcceptStream Queue::accept_multishot(int fd) {
     set_listen_nonblock(fd);
-    _account(Op::Kind::Read, fd);
     OpPtr op =
         _new_op(Op::Kind::Read, fd, RAWSTD_TRACE_EVENT('|', "fd = %d\n", fd));
     op->mask = POLLIN;
@@ -1003,7 +1084,7 @@ rawio::AcceptStream Queue::accept_multishot(int fd) {
     op->deliver = [stream](int result, int error) {
         stream->on_completion(result, error);
     };
-    _sq.push_back(std::move(op));
+    _push_accounted(Op::Kind::Read, op);
     return rawio::AcceptStream(std::move(stream));
 }
 
@@ -1090,7 +1171,6 @@ rawio::RecvStream Queue::recv_multishot(
     int fd, size_t entry_size, unsigned int entries, size_t size,
     unsigned int flags
 ) {
-    _account(Op::Kind::Read, fd);
     OpPtr op = _new_op(
         Op::Kind::Read, fd,
         RAWSTD_TRACE_EVENT(
@@ -1102,12 +1182,14 @@ rawio::RecvStream Queue::recv_multishot(
     );
     op->mask = POLLIN;
 
-    auto stream = std::make_shared<RecvBuffers>(*this, entry_size, entries);
+    auto stream = std::make_shared<RecvBuffers>(
+        *this, entry_size, entries, is_stream_socket(fd)
+    );
     stream->set_event(static_cast<rawio::Event*>(op.get()));
     op->ready = [stream]() { return stream->wants_data(); };
     op->run = [stream, fd, flags]() { return stream->fill(fd, flags); };
     op->deliver = [stream](int, int error) { stream->on_completion(error); };
-    _sq.push_back(std::move(op));
+    _push_accounted(Op::Kind::Read, op);
     return rawio::RecvStream(std::move(stream));
 }
 

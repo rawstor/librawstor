@@ -65,6 +65,9 @@ private:
     };
 
     std::deque<OpPtr> _sq;
+    // Blocking operations taken off _sq and not yet handed to the pool: a
+    // cancel() behind them in the queue still reaches them.
+    std::deque<OpPtr> _staged;
     std::deque<Completion> _cq;
 
     std::unordered_map<int, Waiters> _waiters;
@@ -93,7 +96,14 @@ private:
         std::function<ssize_t()>&& try_now = {}, bool buffered_write = false
     );
 
-    void _account(Op::Kind direction, int fd);
+    // Takes a slot of the fd for `op` and puts it on _sq.
+    void _push_accounted(Op::Kind direction, const OpPtr& op);
+    void _release(short mask, int fd);
+
+    void _stage(OpPtr op);
+    void _flush();
+    bool
+    _cancel_staged(const std::function<bool(const Op&)>& match, size_t& room);
 
     void _start(OpPtr op);
     void _start_blocking(OpPtr op);

@@ -165,6 +165,45 @@ TEST_F(FileTest, cancel_fd_with_writes_queued) {
 
 // A queue destroyed with I/O in flight resolves all of it and leaves the
 // buffers alone afterwards.
+// A cancel() queued behind a write reaches it before it starts.
+TEST_F(FileTest, cancel_right_after_write) {
+    if (rawio::Queue::engine_name() == "uring") {
+        GTEST_SKIP() << "io_uring starts a write as it is submitted";
+    }
+
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(8);
+    auto run = [&queue](rawstd::Task<void>& task) {
+        while (!task.done()) {
+            queue->wait_timeout(1000);
+        }
+    };
+    auto cancelling = [](rawio::Awaitable<void> aw) -> rawstd::Task<void> {
+        co_await aw;
+    };
+
+    // Leaves the pool with a thread ready to take the next job.
+    size_t warmed = 0;
+    rawstd::Task<void> warm =
+        transfer(queue->pwrite(_fd, "warm", 4, 0, true), &warmed);
+    run(warm);
+    ASSERT_EQ(ftruncate(_fd, 0), 0);
+
+    // Repeated: a write already handed to that thread wins only sometimes.
+    for (int i = 0; i < 200; ++i) {
+        size_t result = 0;
+        rawstd::Task<void> write =
+            transfer(queue->pwrite(_fd, "data", 4, 0, false), &result);
+        rawstd::Task<void> cancel = cancelling(queue->cancel(_fd));
+        run(write);
+        run(cancel);
+        ASSERT_EQ(result, (size_t)0) << i;
+    }
+
+    struct stat st;
+    ASSERT_EQ(fstat(_fd, &st), 0);
+    EXPECT_EQ(st.st_size, 0);
+}
+
 TEST_F(FileTest, destroy_with_pending_io) {
     if (rawio::Queue::engine_name() == "uring") {
         GTEST_SKIP() << "the uring queue does not wait for operations the "

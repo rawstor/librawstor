@@ -102,6 +102,10 @@ private:
     rawio::Queue& _q;
     size_t _entry_size;
     unsigned int _entries;
+    // Whether a buffer takes more than one recv(): only the bytes of a stream
+    // socket can be put next to each other, a message needs a buffer of its
+    // own.
+    bool _pack;
     std::shared_ptr<unsigned int> _buffer_count;
 
     // An Item shares the buffers it points into, so one stays alive after it
@@ -124,16 +128,21 @@ private:
 
     void _cancel_operation() noexcept;
 
+    inline bool _has_room() const noexcept {
+        return _pack && !_buffers.empty() && _buffers.back()->end < _entry_size;
+    }
+
 public:
-    RecvBuffers(rawio::Queue& q, size_t entry_size, unsigned int entries);
+    RecvBuffers(
+        rawio::Queue& q, size_t entry_size, unsigned int entries, bool pack
+    );
 
     inline void set_event(rawio::Event* event) noexcept { _event = event; }
 
     // True while there is room to receive into.
     inline bool wants_data() const noexcept {
         return !_closed && !_has_terminal &&
-               (*_buffer_count < _entries ||
-                (!_buffers.empty() && _buffers.back()->end < _entry_size));
+               (*_buffer_count < _entries || _has_room());
     }
 
     // Takes off the socket whatever there is room for. Returns -EAGAIN if

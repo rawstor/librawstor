@@ -143,11 +143,12 @@ template class SlotStream<rawio::AcceptStream::Backend, true>;
 template class SlotStream<rawio::TimeoutStream::Backend, false>;
 
 RecvBuffers::RecvBuffers(
-    rawio::Queue& q, size_t entry_size, unsigned int entries
+    rawio::Queue& q, size_t entry_size, unsigned int entries, bool pack
 ) :
     _q(q),
     _entry_size(entry_size),
     _entries(entries),
+    _pack(pack),
     _buffer_count(std::make_shared<unsigned int>(0)),
     _pending(0),
     _waiter(),
@@ -165,7 +166,7 @@ ssize_t RecvBuffers::fill(int fd, unsigned int flags) {
 
     while (wants_data()) {
         std::shared_ptr<Buffer> buffer;
-        if (!_buffers.empty() && _buffers.back()->end < _entry_size) {
+        if (_has_room()) {
             buffer = _buffers.back();
         } else {
             buffer = std::make_shared<Buffer>(_entry_size, _buffer_count);
@@ -191,8 +192,11 @@ ssize_t RecvBuffers::fill(int fd, unsigned int flags) {
         if (_buffers.empty() || _buffers.back() != buffer) {
             _buffers.push_back(buffer);
         }
-        buffer->end += res;
-        _pending += res;
+        // With MSG_TRUNC recv() tells the length of the message, not what of
+        // it is in the buffer.
+        size_t stored = std::min(static_cast<size_t>(res), room);
+        buffer->end += stored;
+        _pending += stored;
         ret = 0;
     }
 

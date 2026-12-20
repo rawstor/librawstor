@@ -4,6 +4,7 @@
 #include <rawio/stream.hpp>
 
 #include <rawstd/coro.hpp>
+#include <rawstd/iovec.h>
 
 #include <gtest/gtest.h>
 
@@ -12,6 +13,7 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <cstring>
 #include <system_error>
 #include <vector>
 
@@ -34,6 +36,19 @@ protected:
         }
         return task.done();
     }
+
+    void _drain() {
+        for (int i = 0; i < 5; ++i) {
+            try {
+                _queue->wait_timeout(0);
+            } catch (const std::system_error& e) {
+                if (e.code().value() != ETIME &&
+                    e.code().value() != ECANCELED) {
+                    throw;
+                }
+            }
+        }
+    }
 };
 
 // A buffer of the ring is not reused while an item points into it.
@@ -55,6 +70,60 @@ TEST_F(FlowTest, recv_holds_back_while_items_are_held) {
     }
     ASSERT_TRUE(_drive(second, 100));
     EXPECT_EQ(second.get().size(), (size_t)4);
+}
+
+// A message gets a buffer of its own: none is cut to fit behind another one.
+TEST_F(FlowTest, recv_multishot_keeps_datagrams_whole) {
+    int fds[2];
+    ASSERT_EQ(socketpair(AF_UNIX, SOCK_DGRAM, 0, fds), 0);
+    ASSERT_EQ(send(fds[1], "abc", 3, 0), 3);
+    ASSERT_EQ(send(fds[1], "def", 3, 0), 3);
+
+    {
+        rawio::RecvStream stream = _queue->recv_multishot(fds[0], 4, 4, 4, 0);
+        rawstd::Task<rawio::RecvStream::Item> item =
+            rawio::tests::wrap<rawio::RecvStream::Item>(stream.next(6));
+        ASSERT_TRUE(_drive(item, 100));
+        EXPECT_EQ(item.get().size(), (size_t)6);
+    }
+    _drain();
+
+    close(fds[0]);
+    close(fds[1]);
+}
+
+TEST_F(FlowTest, recv_multishot_truncated_datagram) {
+    if (rawio::Queue::engine_name() == "uring") {
+        GTEST_SKIP() << "the uring queue reports what the kernel does";
+    }
+
+    int fds[2];
+    ASSERT_EQ(socketpair(AF_UNIX, SOCK_DGRAM, 0, fds), 0);
+    ASSERT_EQ(send(fds[1], "01234567", 8, 0), 8);
+
+    {
+        rawio::RecvStream stream =
+            _queue->recv_multishot(fds[0], 4, 4, 4, MSG_TRUNC);
+        rawstd::Task<rawio::RecvStream::Item> first =
+            rawio::tests::wrap<rawio::RecvStream::Item>(stream.next(4));
+        ASSERT_TRUE(_drive(first, 100));
+        EXPECT_EQ(first.get().size(), (size_t)4);
+
+        // Nothing of the cut message is left behind.
+        ASSERT_EQ(send(fds[1], "xy", 2, 0), 2);
+        rawstd::Task<rawio::RecvStream::Item> second =
+            rawio::tests::wrap<rawio::RecvStream::Item>(stream.next(2));
+        ASSERT_TRUE(_drive(second, 100));
+        rawio::RecvStream::Item item = second.get();
+        ASSERT_EQ(item.size(), (size_t)2);
+        char out[2] = {};
+        rawstd_iovec_to_buf(item.iov(), item.niov(), 0, out, sizeof(out));
+        EXPECT_EQ(memcmp(out, "xy", 2), 0);
+    }
+    _drain();
+
+    close(fds[0]);
+    close(fds[1]);
 }
 
 // write() to a socket that takes it in parts completes with all of it.
