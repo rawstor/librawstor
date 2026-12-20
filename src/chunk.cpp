@@ -546,6 +546,11 @@ private:
     std::set<const Chunk*> _pending;
     rawstd::Fsm<Phase> _phase{Phase::JOINING, _phase_transitions};
     bool _announced = false;
+    // A heal whose completion is being recorded. close() waits for it rather
+    // than ending it: the record may reach the members before this Chunk
+    // learns of it, and a departure with the heal unfinished leaves them
+    // LOST. Whatever else ends a resync ends it still.
+    bool _finishing = false;
     // A heal copies onto a member that stays in the set and takes every
     // write as usual; it is never SYNCING and its abort excludes nobody.
     const bool _heal;
@@ -577,11 +582,16 @@ public:
     bool announced() const noexcept { return _announced; }
     bool heal() const noexcept { return _heal; }
     bool committing() const noexcept { return _phase.is(Phase::COMMITTING); }
+    bool finishing() const noexcept { return _finishing; }
     bool attached(const Chunk* chunk) const noexcept {
         return _attached.count(chunk) != 0;
     }
 
     void announce() noexcept { _announced = true; }
+    void begin_finish() noexcept {
+        assert(_heal);
+        _finishing = true;
+    }
     void attach(const Chunk* chunk, bool writes_pending) {
         _attached.insert(chunk);
         if (writes_pending) {
@@ -1458,7 +1468,8 @@ void Chunk::_abort_background() noexcept {
     }
 
     // A resync this Chunk owns ends with it, unless it is committing
-    // already (close() then waits for the commit): the interrupted copy
+    // already or is a heal being finished (close() then waits for it): the
+    // interrupted copy
     // stays SYNCING on the member, untrusted until a later resync
     // (docs/mirroring.md, case F8). One it only takes part in goes on
     // without it.
@@ -1466,7 +1477,7 @@ void Chunk::_abort_background() noexcept {
     _control->unregister_chunk_locked(this);
     MirrorResync* r = _control->resync_locked();
     if (r != nullptr) {
-        if (r->owned_by(this)) {
+        if (r->owned_by(this) && !r->finishing()) {
             _resync_abort_locked(r->generation(), "object closing");
         }
     }
@@ -1475,7 +1486,8 @@ void Chunk::_abort_background() noexcept {
 }
 
 rawstd::Task<void> Chunk::_stop_background() {
-    // A resync this Chunk is committing is waited for, retries included
+    // A resync this Chunk is committing, or a heal it is finishing, is waited
+    // for, retries included
     // (_abort_background()). Any other background work is abandoned, so
     // its operations are not retried either: on dead members each would
     // otherwise hold close() for a whole retry budget (docs/mirroring.md,
@@ -1484,7 +1496,8 @@ rawstd::Task<void> Chunk::_stop_background() {
     if (_control) {
         std::lock_guard<std::mutex> lock(_control->mutex());
         MirrorResync* r = _control->resync_locked();
-        committing = r != nullptr && r->owned_by(this) && r->committing();
+        committing = r != nullptr && r->owned_by(this) &&
+                     (r->committing() || r->finishing());
     }
     _abort_background();
 
@@ -3295,6 +3308,13 @@ rawstd::Task<void> Chunk::_record(bool bump, size_t joining, bool* joined) {
     }
     size_t joiner = _members.size();
     bool joiner_votes = false;
+    // Whether the resync the member rejoins by has ended meanwhile; with
+    // c.mutex() held.
+    const auto rejoin_ended = [&] {
+        MirrorResync* r = c.resync_locked();
+        return r == nullptr ||
+               (_state(r->member()) != MemberState::SYNCING && !r->heal());
+    };
     for (;;) {
         std::vector<size_t> targets, leaving;
         std::vector<bool> accepting(_members.size(), false);
@@ -3314,10 +3334,7 @@ rawstd::Task<void> Chunk::_record(bool bump, size_t joining, bool* joined) {
                     accepting[i] = present[i] = c.leaving_locked(i);
                 }
             }
-            if (joining &&
-                (!c.resync_locked() ||
-                 (_state(c.resync_locked()->member()) != MemberState::SYNCING &&
-                  !c.resync_locked()->heal()))) {
+            if (joining && rejoin_ended()) {
                 joining = 0;
             }
             if (joining) {
@@ -3347,6 +3364,11 @@ rawstd::Task<void> Chunk::_record(bool bump, size_t joining, bool* joined) {
             // taken over: the change is made on top of it, unless it is
             // there already.
             std::lock_guard<std::mutex> guard(c.mutex());
+            // Settled before the record is rebuilt: one still joining names
+            // no owner, and would erase that of another writer's run.
+            if (joining && rejoin_ended()) {
+                joining = 0;
+            }
             configuration = c.configuration_locked(bump, joining > 0);
             if (bump && joining == 0 && c.decided_roles_locked(configuration)) {
                 already = true;
@@ -3370,10 +3392,7 @@ rawstd::Task<void> Chunk::_record(bool bump, size_t joining, bool* joined) {
                 }
             }
             if (failed.empty()) {
-                if (joining && (!c.resync_locked() ||
-                                (_state(c.resync_locked()->member()) !=
-                                     MemberState::SYNCING &&
-                                 !c.resync_locked()->heal()))) {
+                if (joining && rejoin_ended()) {
                     // The rejoin was aborted while these records were in
                     // flight. Record its exclusion before acknowledging.
                     joining = 0;
@@ -4547,6 +4566,15 @@ rawstd::Task<void> Chunk::_heal_finish(uint64_t generation) {
             idx = r->member();
         }
         co_await _members[idx].slot->flush(_epoch());
+        {
+            std::lock_guard<std::mutex> lock(c.mutex());
+            MirrorResync* r = c.resync_locked();
+            if (!r || r->generation() != generation) {
+                _unlock();
+                co_return;
+            }
+            r->begin_finish();
+        }
         bool joined = false;
         co_await _record(false, 1, &joined);
         {
