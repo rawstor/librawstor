@@ -442,8 +442,6 @@ private:
     // committing: the member turns STALE, and every waiter on it wakes up.
     void _resync_abort(uint64_t generation, const char* reason) noexcept;
     void _resync_abort_locked(uint64_t generation, const char* reason) noexcept;
-    // The same for a committing heal that failed, with _control->mutex() held.
-    void _heal_fail_locked(const char* reason) noexcept;
 
     // Launches _probe_watch() as a detached loop, for as long as the
     // object is alive (a no-op for a single-target object). _probe_watch()

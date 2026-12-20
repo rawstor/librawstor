@@ -546,6 +546,11 @@ private:
     std::set<const Chunk*> _pending;
     rawstd::Fsm<Phase> _phase{Phase::JOINING, _phase_transitions};
     bool _announced = false;
+    // A heal whose completion is being recorded. close() waits for it rather
+    // than ending it: the record may reach the members before this Chunk
+    // learns of it, and a departure with the heal unfinished leaves them
+    // LOST. Whatever else ends a resync ends it still.
+    bool _finishing = false;
     // A heal copies onto a member that stays in the set and takes every
     // write as usual; it is never SYNCING and its abort excludes nobody.
     const bool _heal;
@@ -577,11 +582,16 @@ public:
     bool announced() const noexcept { return _announced; }
     bool heal() const noexcept { return _heal; }
     bool committing() const noexcept { return _phase.is(Phase::COMMITTING); }
+    bool finishing() const noexcept { return _finishing; }
     bool attached(const Chunk* chunk) const noexcept {
         return _attached.count(chunk) != 0;
     }
 
     void announce() noexcept { _announced = true; }
+    void begin_finish() noexcept {
+        assert(_heal);
+        _finishing = true;
+    }
     void attach(const Chunk* chunk, bool writes_pending) {
         _attached.insert(chunk);
         if (writes_pending) {
@@ -1238,13 +1248,6 @@ public:
     }
     bool begin_sweep_locked() { return _resync->begin_sweep(_chunks); }
     void begin_resync_commit_locked() { _resync->begin_commit(); }
-    // Ends a committing heal whose decision did not go through: the member
-    // stays to heal, and nobody is excluded.
-    void fail_heal_commit_locked() noexcept {
-        assert(_resync && _resync->heal() && _resync->committing());
-        _resync.reset();
-        _resync_changed();
-    }
     void finish_resync_locked(bool failed) {
         assert(_resync && _resync->committing());
         size_t member = _resync->member();
@@ -1441,7 +1444,8 @@ void Chunk::_abort_background() noexcept {
     }
 
     // A resync this Chunk owns ends with it, unless it is committing
-    // already (close() then waits for the commit): the interrupted copy
+    // already or is a heal being finished (close() then waits for it): the
+    // interrupted copy
     // stays SYNCING on the member, untrusted until a later resync
     // (docs/mirroring.md, case F8). One it only takes part in goes on
     // without it.
@@ -1449,7 +1453,7 @@ void Chunk::_abort_background() noexcept {
     _control->unregister_chunk_locked(this);
     MirrorResync* r = _control->resync_locked();
     if (r != nullptr) {
-        if (r->owned_by(this)) {
+        if (r->owned_by(this) && !r->finishing()) {
             _resync_abort_locked(r->generation(), "object closing");
         }
     }
@@ -1458,7 +1462,8 @@ void Chunk::_abort_background() noexcept {
 }
 
 rawstd::Task<void> Chunk::_stop_background() {
-    // A resync this Chunk is committing is waited for, retries included
+    // A resync this Chunk is committing, or a heal it is finishing, is waited
+    // for, retries included
     // (_abort_background()). Any other background work is abandoned, so
     // its operations are not retried either: on dead members each would
     // otherwise hold close() for a whole retry budget (docs/mirroring.md,
@@ -1467,7 +1472,8 @@ rawstd::Task<void> Chunk::_stop_background() {
     if (_control) {
         std::lock_guard<std::mutex> lock(_control->mutex());
         MirrorResync* r = _control->resync_locked();
-        committing = r != nullptr && r->owned_by(this) && r->committing();
+        committing = r != nullptr && r->owned_by(this) &&
+                     (r->committing() || r->finishing());
     }
     _abort_background();
 
@@ -4537,10 +4543,7 @@ rawstd::Task<void> Chunk::_heal_finish(uint64_t generation) {
                 _unlock();
                 co_return;
             }
-            // From here on close() waits for the heal instead of ending it:
-            // the record may reach the members before this Chunk learns of
-            // it, and a departure with the heal unfinished leaves them LOST.
-            c.begin_resync_commit_locked();
+            r->begin_finish();
         }
         bool joined = false;
         co_await _record(false, 1, &joined);
@@ -4549,7 +4552,7 @@ rawstd::Task<void> Chunk::_heal_finish(uint64_t generation) {
             MirrorResync* r = c.resync_locked();
             if (r && r->generation() == generation) {
                 if (!joined || c.healing_locked(idx)) {
-                    _heal_fail_locked("heal completion failed");
+                    _resync_abort_locked(generation, "heal completion failed");
                 } else {
                     c.finish_heal_locked();
                     _resync_attached = 0;
@@ -4559,31 +4562,11 @@ rawstd::Task<void> Chunk::_heal_finish(uint64_t generation) {
             }
         }
     } catch (const std::exception& e) {
-        {
-            std::lock_guard<std::mutex> lock(c.mutex());
-            MirrorResync* r = c.resync_locked();
-            if (r && r->generation() == generation) {
-                if (r->committing()) {
-                    _heal_fail_locked("heal completion failed");
-                } else {
-                    _resync_abort_locked(generation, "heal completion failed");
-                }
-            }
-        }
+        _resync_abort(generation, "heal completion failed");
         rawstd_error("Mirror heal: %s\n", e.what());
     }
     _unlock();
     _heal_maybe_start();
-}
-
-void Chunk::_heal_fail_locked(const char* reason) noexcept {
-    MirrorControl& c = *_control;
-    rawstd_error(
-        "Mirror resync aborted: %s: %s\n",
-        _member_str(_members[c.resync_locked()->member()]).c_str(), reason
-    );
-    c.fail_heal_commit_locked();
-    _resync_follow_locked();
 }
 
 void Chunk::_resync_abort(uint64_t generation, const char* reason) noexcept {
