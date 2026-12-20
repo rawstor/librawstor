@@ -9,7 +9,9 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 
+#include <fcntl.h>
 #include <poll.h>
+#include <unistd.h>
 
 #include <filesystem>
 #include <sstream>
@@ -171,6 +173,30 @@ TEST_F(BasicsTest, submit) {
         _server.wait();
         EXPECT_EQ(strcmp(server_buf, client_buf), 0);
     }
+}
+
+TEST_F(BasicsTest, submit_close) {
+    int fds[2];
+    ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+
+    int result = -1;
+    int error = 0;
+    rawstd::Task<void> t =
+        rawio::tests::await_into(_queue->close(fds[0]), &result, &error);
+
+    EXPECT_NO_THROW(_queue->submit());
+    // Only wait() delivers the outcome, however early the close() started.
+    EXPECT_EQ(result, -1);
+
+    while (!t.done()) {
+        _queue->wait_timeout(50);
+    }
+    EXPECT_EQ(result, 0);
+    EXPECT_EQ(error, 0);
+    EXPECT_EQ(fcntl(fds[0], F_GETFD), -1);
+    EXPECT_EQ(errno, EBADF);
+
+    close(fds[1]);
 }
 
 TEST_F(BasicsTest, send) {

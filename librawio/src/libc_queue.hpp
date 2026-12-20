@@ -105,9 +105,12 @@ private:
     bool
     _cancel_staged(const std::function<bool(const Op&)>& match, size_t& room);
 
-    void _start(OpPtr op);
+    void _start(OpPtr op, bool offload_close = false);
     void _start_blocking(OpPtr op);
-    void _submit();
+    // Starts everything in _sq, in order. With `offload_close` a close() of
+    // a socket goes to the pool as well: it can wait (SO_LINGER), which only
+    // a call that is meant to wait may do on the calling thread.
+    void _submit(bool offload_close = false);
 
     void _complete(const OpPtr& op, ssize_t result);
     // The outcome of one run of a multishot operation that stays armed.

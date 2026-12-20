@@ -423,7 +423,7 @@ void Queue::_flush() {
     }
 }
 
-void Queue::_start(OpPtr op) {
+void Queue::_start(OpPtr op, bool offload_close) {
     switch (op->type) {
     case Op::Type::Inline:
         _complete(op, op->run());
@@ -436,7 +436,7 @@ void Queue::_start(OpPtr op) {
     case Op::Type::Close:
         if (_pool_fds.count(op->fd)) {
             _closes[op->fd].push_back(std::move(op));
-        } else if (is_disk(mode_of(op->fd))) {
+        } else if (offload_close || is_disk(mode_of(op->fd))) {
             _stage(std::move(op));
         } else {
             _complete(op, op->run());
@@ -472,11 +472,11 @@ void Queue::_start(OpPtr op) {
     }
 }
 
-void Queue::_submit() {
+void Queue::_submit(bool offload_close) {
     while (!_sq.empty()) {
         OpPtr op = std::move(_sq.front());
         _sq.pop_front();
-        _start(std::move(op));
+        _start(std::move(op), offload_close);
     }
     _flush();
 }
@@ -986,9 +986,10 @@ void Queue::_wait(int msec) {
 
 void Queue::submit() noexcept {
     // Starts what is in the submission queue the way wait() would, but
-    // leaves the completion queue alone: nothing is dispatched here.
+    // leaves the completion queue alone: nothing is dispatched here. A
+    // close() is handed to the pool, since it may block.
     try {
-        _submit();
+        _submit(/*offload_close=*/true);
     } catch (const std::exception& e) {
         rawstd_warning("Failed to submit: %s\n", e.what());
     }
