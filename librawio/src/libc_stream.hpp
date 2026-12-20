@@ -47,6 +47,8 @@ private:
 
     void _discard(int value, int error) noexcept;
 
+    void _cancel_operation() noexcept;
+
 public:
     explicit SlotStream(rawio::Queue& q) noexcept;
     ~SlotStream() override;
@@ -69,10 +71,10 @@ using AcceptSlotStream = SlotStream<rawio::AcceptStream::Backend, true>;
 using TimeoutSlotStream = SlotStream<rawio::TimeoutStream::Backend, false>;
 
 /**
- * Pull side of recv_multishot(): up to `entries` * `entry_size` bytes are
- * taken off the socket ahead of the consumer, in buffers of `entry_size`.
- * With that much pending, the rest stays in the socket until the consumer
- * takes some.
+ * Pull side of recv_multishot(): there are up to `entries` buffers of
+ * `entry_size`, each in use until the stream has handed out all of it and
+ * every Item pointing into it is gone. With no buffer to receive into, the
+ * rest stays in the socket.
  */
 class RecvBuffers final : public rawio::RecvStream::Backend {
 private:
@@ -81,13 +83,26 @@ private:
         // [begin, end) is received and not handed out.
         size_t begin;
         size_t end;
+        // How many buffers of the stream exist: shared, as an Item may
+        // outlive the stream.
+        std::shared_ptr<unsigned int> count;
 
-        explicit Buffer(size_t size) : data(size), begin(0), end(0) {}
+        Buffer(size_t size, std::shared_ptr<unsigned int> count) :
+            data(size),
+            begin(0),
+            end(0),
+            count(std::move(count)) {
+            ++*this->count;
+        }
+        Buffer(const Buffer&) = delete;
+        Buffer& operator=(const Buffer&) = delete;
+        ~Buffer() { --*count; }
     };
 
     rawio::Queue& _q;
     size_t _entry_size;
-    size_t _capacity;
+    unsigned int _entries;
+    std::shared_ptr<unsigned int> _buffer_count;
 
     // An Item shares the buffers it points into, so one stays alive after it
     // left this list.
@@ -116,7 +131,9 @@ public:
 
     // True while there is room to receive into.
     inline bool wants_data() const noexcept {
-        return !_closed && !_has_terminal && _pending < _capacity;
+        return !_closed && !_has_terminal &&
+               (*_buffer_count < _entries ||
+                (!_buffers.empty() && _buffers.back()->end < _entry_size));
     }
 
     // Takes off the socket whatever there is room for. Returns -EAGAIN if

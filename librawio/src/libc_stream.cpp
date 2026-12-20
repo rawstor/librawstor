@@ -52,6 +52,16 @@ void SlotStream<Base, owns_fd>::_discard(int value, int error) noexcept {
 }
 
 template <typename Base, bool owns_fd>
+void SlotStream<Base, owns_fd>::_cancel_operation() noexcept {
+    if (_event != nullptr) {
+        try {
+            _q.cancel(_event);
+        } catch (...) {
+        }
+    }
+}
+
+template <typename Base, bool owns_fd>
 bool SlotStream<Base, owns_fd>::try_produce(int& out, int& error) noexcept {
     if (_has_pending) {
         out = _pending_value;
@@ -82,17 +92,17 @@ void SlotStream<Base, owns_fd>::set_waiter(
 template <typename Base, bool owns_fd>
 void SlotStream<Base, owns_fd>::close() noexcept {
     _closed = true;
-    if (_event != nullptr && !_terminated) {
-        try {
-            _q.cancel(_event);
-        } catch (...) {
-        }
+    // An overflow has cancelled the operation already.
+    if (!_terminated && !_overflow) {
+        _cancel_operation();
     }
 }
 
 template <typename Base, bool owns_fd>
 void SlotStream<Base, owns_fd>::on_completion(int value, int error) {
-    if (_closed) {
+    // After an overflow the stream takes nothing more, not even the end of
+    // its cancelled operation: it ends with ENOBUFS.
+    if (_closed || _overflow) {
         _discard(value, error);
         return;
     }
@@ -119,6 +129,7 @@ void SlotStream<Base, owns_fd>::on_completion(int value, int error) {
     if (_has_pending) {
         _overflow = true;
         _discard(value, error);
+        _cancel_operation();
         return;
     }
 
@@ -136,7 +147,8 @@ RecvBuffers::RecvBuffers(
 ) :
     _q(q),
     _entry_size(entry_size),
-    _capacity(entry_size * entries),
+    _entries(entries),
+    _buffer_count(std::make_shared<unsigned int>(0)),
     _pending(0),
     _waiter(),
     _waiter_want(0),
@@ -156,10 +168,10 @@ ssize_t RecvBuffers::fill(int fd, unsigned int flags) {
         if (!_buffers.empty() && _buffers.back()->end < _entry_size) {
             buffer = _buffers.back();
         } else {
-            buffer = std::make_shared<Buffer>(_entry_size);
+            buffer = std::make_shared<Buffer>(_entry_size, _buffer_count);
         }
 
-        size_t room = std::min(_entry_size - buffer->end, _capacity - _pending);
+        size_t room = _entry_size - buffer->end;
         ssize_t res = syscall_result(
             ::recv(
                 fd, buffer->data.data() + buffer->end, room,
@@ -227,9 +239,10 @@ bool RecvBuffers::try_produce(
         error = 0;
         return true;
     }
-    // More is wanted than can ever be pending at once: nothing would free
-    // any room.
-    if (!_has_terminal && want > _capacity && _pending == _capacity) {
+    // Every buffer is full or partly handed out and still the stream's own,
+    // and that is not enough for `want`: nothing can make room.
+    if (want > _pending && !_has_terminal && !_closed &&
+        _buffers.size() == _entries && !wants_data()) {
         _has_terminal = true;
         _terminal_error = ENOBUFS;
         _cancel_operation();

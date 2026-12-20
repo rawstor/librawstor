@@ -22,8 +22,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <functional>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 #include <cassert>
 #include <cerrno>
@@ -160,6 +162,35 @@ ssize_t preadv_cached(
     (void)length;
 #endif
     return -EAGAIN;
+}
+
+// The run() of a write() or a writev() that the poll loop serves: what a
+// socket or a pipe did not take stays at the head of its fd until it is
+// writable again, so the operation completes with the whole of it. An error
+// after a part went out completes it with that part.
+std::function<ssize_t()> write_whole(int fd, std::vector<iovec> iov) {
+    size_t first = 0;
+    ssize_t done = 0;
+    return [fd, iov = std::move(iov), first, done]() mutable -> ssize_t {
+        ssize_t res = rawio::libc::syscall_result(
+            ::writev(fd, iov.data() + first, iov.size() - first)
+        );
+        if (res < 0) {
+            return would_block(res) || !done ? res : done;
+        }
+        done += res;
+        size_t sent = res;
+        while (first < iov.size() && sent >= iov[first].iov_len) {
+            sent -= iov[first].iov_len;
+            ++first;
+        }
+        if (first == iov.size() || !res) {
+            return done;
+        }
+        iov[first].iov_base = static_cast<char*>(iov[first].iov_base) + sent;
+        iov[first].iov_len -= sent;
+        return -EAGAIN;
+    };
 }
 
 } // namespace
@@ -1096,7 +1127,11 @@ rawio::Awaitable<size_t> Queue::write(int fd, const void* buf, size_t size) {
     return _submit_io(
         Op::Kind::Write, fd, size,
         RAWSTD_TRACE_EVENT('|', "fd = %d, size = %zu\n", fd, size),
-        [fd, buf, size]() { return syscall_result(::write(fd, buf, size)); },
+        is_disk(mode_of(fd))
+            ? std::function<ssize_t()>([fd, buf, size]() {
+                  return syscall_result(::write(fd, buf, size));
+              })
+            : write_whole(fd, {{const_cast<void*>(buf), size}}),
         {}, true
     );
 }
@@ -1106,7 +1141,10 @@ Queue::writev(int fd, const iovec* iov, unsigned int niov) {
     return _submit_io(
         Op::Kind::Write, fd, rawstd_iovec_size(iov, niov),
         RAWSTD_TRACE_EVENT('|', "fd = %d, niov = %u\n", fd, niov),
-        [fd, iov, niov]() { return syscall_result(::writev(fd, iov, niov)); },
+        is_disk(mode_of(fd)) ? std::function<ssize_t()>([fd, iov, niov]() {
+            return syscall_result(::writev(fd, iov, niov));
+        })
+                             : write_whole(fd, {iov, iov + niov}),
         {}, true
     );
 }
