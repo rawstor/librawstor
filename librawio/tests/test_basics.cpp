@@ -9,7 +9,6 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 
-#include <fcntl.h>
 #include <poll.h>
 #include <unistd.h>
 
@@ -193,8 +192,10 @@ TEST_F(BasicsTest, submit_close) {
     }
     EXPECT_EQ(result, 0);
     EXPECT_EQ(error, 0);
-    EXPECT_EQ(fcntl(fds[0], F_GETFD), -1);
-    EXPECT_EQ(errno, EBADF);
+    // The peer sees the end of the stream. (The number of a closed fd may
+    // already belong to something else, so it proves nothing.)
+    char byte;
+    EXPECT_EQ(read(fds[1], &byte, 1), 0);
 
     close(fds[1]);
 }

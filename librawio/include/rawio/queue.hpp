@@ -200,8 +200,10 @@ public:
     // waiting or dispatching completions: it only makes them start earlier
     // than the next wait()/wait_timeout() would. Callers must keep driving
     // the queue to observe the outcome, and must not resubmit an operation
-    // on the assumption that this call failed to start it.
-    virtual void submit() noexcept = 0;
+    // on the assumption that this call failed to start it. Backends that
+    // can fail only for lack of memory throw it, as wait() does; the others
+    // leave what they could not submit for wait().
+    virtual void submit() = 0;
 };
 
 } // namespace rawio

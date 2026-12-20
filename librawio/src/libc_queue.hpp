@@ -113,8 +113,7 @@ private:
     // call that is meant to wait may do on the calling thread.
     bool _offload_close = false;
 
-    // Starts everything in _sq, in order. An operation leaves _sq only once
-    // it has started, so one that fails to start is left for the next call.
+    // Starts everything in _sq, in order.
     void _submit();
 
     void _complete(const OpPtr& op, ssize_t result);
@@ -241,7 +240,7 @@ public:
 
     rawio::Awaitable<void> cancel_all() override;
 
-    void submit() noexcept override;
+    void submit() override;
 
     void wait() override;
 

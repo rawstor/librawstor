@@ -409,19 +409,16 @@ void Queue::_stage(OpPtr op) {
 }
 
 void Queue::_flush() {
-    // Like _submit(): an operation leaves _staged once it has been handed
-    // on, so one that fails on the way is not lost.
     while (!_staged.empty()) {
-        OpPtr op = _staged.front();
+        OpPtr op = std::move(_staged.front());
+        _staged.pop_front();
         ssize_t res = op->try_now ? op->try_now() : -EAGAIN;
         if (res == -EAGAIN) {
-            _start_blocking(op);
-            _staged.pop_front();
+            _start_blocking(std::move(op));
             continue;
         }
         int fd = op->fd;
         _complete(op, res);
-        _staged.pop_front();
         _pool_job_gone(fd);
     }
 }
@@ -477,8 +474,9 @@ void Queue::_start(OpPtr op) {
 
 void Queue::_submit() {
     while (!_sq.empty()) {
-        _start(_sq.front());
+        OpPtr op = std::move(_sq.front());
         _sq.pop_front();
+        _start(std::move(op));
     }
     _flush();
 }
@@ -986,21 +984,18 @@ void Queue::_wait(int msec) {
     }
 }
 
-void Queue::submit() noexcept {
+void Queue::submit() {
     // Starts what is in the submission queue the way wait() would, but
     // leaves the completion queue alone: nothing is dispatched here. A
-    // close() is handed to the pool, since it may block. What fails to start
-    // stays queued for wait().
+    // close() is handed to the pool, since it may block. A failure is thrown
+    // like wait() does, not swallowed: an operation that failed halfway can
+    // not be retried, so the caller must hear about it.
     struct Offload {
         bool& flag;
         explicit Offload(bool& flag) : flag(flag) { flag = true; }
         ~Offload() { flag = false; }
     } offload(_offload_close);
-    try {
-        _submit();
-    } catch (const std::exception& e) {
-        rawstd_warning("Failed to submit: %s\n", e.what());
-    }
+    _submit();
 }
 
 void Queue::wait() {
