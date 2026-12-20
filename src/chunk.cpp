@@ -1238,6 +1238,13 @@ public:
     }
     bool begin_sweep_locked() { return _resync->begin_sweep(_chunks); }
     void begin_resync_commit_locked() { _resync->begin_commit(); }
+    // Ends a committing heal whose decision did not go through: the member
+    // stays to heal, and nobody is excluded.
+    void fail_heal_commit_locked() noexcept {
+        assert(_resync && _resync->heal() && _resync->committing());
+        _resync.reset();
+        _resync_changed();
+    }
     void finish_resync_locked(bool failed) {
         assert(_resync && _resync->committing());
         size_t member = _resync->member();
@@ -4523,6 +4530,18 @@ rawstd::Task<void> Chunk::_heal_finish(uint64_t generation) {
             idx = r->member();
         }
         co_await _members[idx].slot->flush(_epoch());
+        {
+            std::lock_guard<std::mutex> lock(c.mutex());
+            MirrorResync* r = c.resync_locked();
+            if (!r || r->generation() != generation) {
+                _unlock();
+                co_return;
+            }
+            // From here on close() waits for the heal instead of ending it:
+            // the record may reach the members before this Chunk learns of
+            // it, and a departure with the heal unfinished leaves them LOST.
+            c.begin_resync_commit_locked();
+        }
         bool joined = false;
         co_await _record(false, 1, &joined);
         {
@@ -4530,7 +4549,7 @@ rawstd::Task<void> Chunk::_heal_finish(uint64_t generation) {
             MirrorResync* r = c.resync_locked();
             if (r && r->generation() == generation) {
                 if (!joined || c.healing_locked(idx)) {
-                    _resync_abort_locked(generation, "heal completion failed");
+                    _heal_fail_locked("heal completion failed");
                 } else {
                     c.finish_heal_locked();
                     _resync_attached = 0;
@@ -4540,11 +4559,31 @@ rawstd::Task<void> Chunk::_heal_finish(uint64_t generation) {
             }
         }
     } catch (const std::exception& e) {
-        _resync_abort(generation, "heal completion failed");
+        {
+            std::lock_guard<std::mutex> lock(c.mutex());
+            MirrorResync* r = c.resync_locked();
+            if (r && r->generation() == generation) {
+                if (r->committing()) {
+                    _heal_fail_locked("heal completion failed");
+                } else {
+                    _resync_abort_locked(generation, "heal completion failed");
+                }
+            }
+        }
         rawstd_error("Mirror heal: %s\n", e.what());
     }
     _unlock();
     _heal_maybe_start();
+}
+
+void Chunk::_heal_fail_locked(const char* reason) noexcept {
+    MirrorControl& c = *_control;
+    rawstd_error(
+        "Mirror resync aborted: %s: %s\n",
+        _member_str(_members[c.resync_locked()->member()]).c_str(), reason
+    );
+    c.fail_heal_commit_locked();
+    _resync_follow_locked();
 }
 
 void Chunk::_resync_abort(uint64_t generation, const char* reason) noexcept {
