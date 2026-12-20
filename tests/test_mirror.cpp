@@ -1991,6 +1991,45 @@ TEST(MirrorQuorumTest, write_takes_over_another_writers_decision) {
     object_close_clean(queue, object);
 }
 
+// A read refused for another writer's epoch takes that writer's decision over
+// and is served by the members it names.
+TEST(MirrorQuorumTest, read_takes_over_another_writers_decision) {
+    Queue queue(16);
+    Members members(3, "00000000-0000-7000-8000-0000000000d8");
+    RawstorObjectSpec spec{
+        .size = 1ull << 20,
+        .width = 3,
+        .chunk_size = 0,
+        .stripe_width = 0,
+        .failure_domain = 0,
+    };
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+
+    RawstorObject* object = nullptr;
+    ASSERT_EQ(target_open(queue, members.target_all(), &object), 0);
+    std::string first = "first";
+    object_write(queue, object, first.data(), first.size(), 0, 0);
+
+    // The other writer excludes the last member; the one reads prefer
+    // records the decision and refuses the old epoch.
+    RawstorObjectMeta before{};
+    ASSERT_EQ(target_meta(queue, members.target(0), &before), 0);
+    rawstor::tests::Configuration decided = before.config;
+    ++decided.config.epoch;
+    decided.config.sync_history[1] = decided.config.sync_history[0];
+    decided.config.sync_history[0] = 0x5353535353535353ull;
+    decided.roles.assign(3, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    decided.roles[2] = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
+    for (size_t i : {0, 1}) {
+        ASSERT_EQ(target_set_config(queue, members.target(i), decided, i), 0);
+    }
+
+    std::string data(first.size(), '\0');
+    object_read(queue, object, data.data(), data.size(), 0);
+    EXPECT_EQ(data, first);
+    object_close_clean(queue, object);
+}
+
 // A member this writer is excluding stays excluded when another writer's
 // decision names it in-sync: its writes failed here, and none may be
 // acknowledged without it in the set. The exclusion is recorded on top of the
