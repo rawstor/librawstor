@@ -82,7 +82,7 @@ private:
     std::unordered_map<int, unsigned int> _pool_fds;
     std::unordered_map<int, std::deque<OpPtr>> _closes;
 
-    OpPtr _new_op(Op::Kind kind, int fd, const rawstd::TraceEvent& trace_event);
+    OpPtr _new_op(Op::Type type, int fd, const rawstd::TraceEvent& trace_event);
 
     template <typename T>
     rawio::Awaitable<T> _submit_one(OpPtr op);
@@ -91,13 +91,13 @@ private:
     // that direction already, and sends a regular file or a block device to
     // the pool.
     rawio::Awaitable<size_t> _submit_io(
-        Op::Kind direction, int fd, size_t length,
+        Op::Type direction, int fd, size_t length,
         const rawstd::TraceEvent& trace_event, std::function<ssize_t()>&& run,
         std::function<ssize_t()>&& try_now = {}, bool buffered_write = false
     );
 
     // Takes a slot of the fd for `op` and puts it on _sq.
-    void _push_accounted(Op::Kind direction, const OpPtr& op);
+    void _push_accounted(Op::Type direction, const OpPtr& op);
     void _release(short mask, int fd);
 
     void _stage(OpPtr op);

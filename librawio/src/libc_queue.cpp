@@ -276,8 +276,8 @@ Queue::~Queue() {
                 _sq.pop_front();
                 // cancel() and close() still do their job: the rest
                 // is not started.
-                if (op->kind == Op::Kind::Inline ||
-                    op->kind == Op::Kind::Close) {
+                if (op->type == Op::Type::Inline ||
+                    op->type == Op::Type::Close) {
                     _start(std::move(op));
                 } else {
                     _complete(op, -ECANCELED);
@@ -315,8 +315,8 @@ bool Queue::_busy() const noexcept {
 }
 
 Queue::OpPtr
-Queue::_new_op(Op::Kind kind, int fd, const rawstd::TraceEvent& trace_event) {
-    return std::make_shared<Op>(kind, fd, trace_event);
+Queue::_new_op(Op::Type type, int fd, const rawstd::TraceEvent& trace_event) {
+    return std::make_shared<Op>(type, fd, trace_event);
 }
 
 template <typename T>
@@ -326,7 +326,7 @@ rawio::Awaitable<T> Queue::_submit_one(OpPtr op) {
     return rawio::Awaitable<T>(this, event);
 }
 
-void Queue::_push_accounted(Op::Kind direction, const OpPtr& op) {
+void Queue::_push_accounted(Op::Type direction, const OpPtr& op) {
     int fd = op->fd;
     // ::poll() skips a negative fd for good, so an operation on one would
     // never complete: it fails at once instead.
@@ -336,7 +336,7 @@ void Queue::_push_accounted(Op::Kind direction, const OpPtr& op) {
 
     Load& load = _load[fd];
     unsigned int& count =
-        direction == Op::Kind::Read ? load.reads : load.writes;
+        direction == Op::Type::Read ? load.reads : load.writes;
     if (count >= depth()) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOBUFS);
     }
@@ -362,7 +362,7 @@ void Queue::_release(short mask, int fd) {
 }
 
 rawio::Awaitable<size_t> Queue::_submit_io(
-    Op::Kind direction, int fd, size_t length,
+    Op::Type direction, int fd, size_t length,
     const rawstd::TraceEvent& trace_event, std::function<ssize_t()>&& run,
     std::function<ssize_t()>&& try_now, bool buffered_write
 ) {
@@ -371,10 +371,10 @@ rawio::Awaitable<size_t> Queue::_submit_io(
     op->length = length;
     // The direction stays in `mask` for _complete() to release the slot of
     // an operation the pool runs.
-    op->mask = direction == Op::Kind::Read ? POLLIN : POLLOUT;
+    op->mask = direction == Op::Type::Read ? POLLIN : POLLOUT;
     mode_t mode = mode_of(fd);
     if (is_disk(mode)) {
-        op->kind = Op::Kind::Blocking;
+        op->type = Op::Type::Blocking;
         op->try_now = std::move(try_now);
         // Buffered writes to one file take turns on its inode lock anyway:
         // more threads only fight for it.
@@ -395,14 +395,14 @@ void Queue::_start_blocking(OpPtr op) {
         _pool->submit(op);
     } catch (const std::system_error& e) {
         _complete(op, -e.code().value());
-        if (fd >= 0 && op->kind != Op::Kind::Close) {
+        if (fd >= 0 && op->type != Op::Type::Close) {
             _pool_job_gone(fd);
         }
     }
 }
 
 void Queue::_stage(OpPtr op) {
-    if (op->fd >= 0 && op->kind != Op::Kind::Close) {
+    if (op->fd >= 0 && op->type != Op::Type::Close) {
         ++_pool_fds[op->fd];
     }
     _staged.push_back(std::move(op));
@@ -424,16 +424,16 @@ void Queue::_flush() {
 }
 
 void Queue::_start(OpPtr op) {
-    switch (op->kind) {
-    case Op::Kind::Inline:
+    switch (op->type) {
+    case Op::Type::Inline:
         _complete(op, op->run());
         break;
 
-    case Op::Kind::Blocking:
+    case Op::Type::Blocking:
         _stage(std::move(op));
         break;
 
-    case Op::Kind::Close:
+    case Op::Type::Close:
         if (_pool_fds.count(op->fd)) {
             _closes[op->fd].push_back(std::move(op));
         } else if (is_disk(mode_of(op->fd))) {
@@ -443,19 +443,19 @@ void Queue::_start(OpPtr op) {
         }
         break;
 
-    case Op::Kind::Poll:
+    case Op::Type::Poll:
         _waiters[op->fd].polls.push_back(std::move(op));
         break;
 
-    case Op::Kind::Read:
+    case Op::Type::Read:
         _waiters[op->fd].reads.push_back(std::move(op));
         break;
 
-    case Op::Kind::Write:
+    case Op::Type::Write:
         _waiters[op->fd].writes.push_back(std::move(op));
         break;
 
-    case Op::Kind::Connect: {
+    case Op::Type::Connect: {
         ssize_t res = op->run();
         if (res == -EINPROGRESS || res == -EINTR) {
             op->mask = POLLOUT;
@@ -466,7 +466,7 @@ void Queue::_start(OpPtr op) {
         break;
     }
 
-    case Op::Kind::Timer:
+    case Op::Type::Timer:
         _timers.emplace(op->deadline, std::move(op));
         break;
     }
@@ -483,8 +483,8 @@ void Queue::_submit() {
 
 void Queue::_complete(const OpPtr& op, ssize_t result) {
     // An operation without a slot has no mask here.
-    if (op->kind == Op::Kind::Read || op->kind == Op::Kind::Write ||
-        (op->kind == Op::Kind::Blocking && op->mask)) {
+    if (op->type == Op::Type::Read || op->type == Op::Type::Write ||
+        (op->type == Op::Type::Blocking && op->mask)) {
         _release(op->mask, op->fd);
     }
 
@@ -521,7 +521,7 @@ void Queue::_reap_pool() {
     }
     for (Pool::Done& done : _pool->reap()) {
         _complete(done.op, done.result);
-        if (done.op->fd >= 0 && done.op->kind != Op::Kind::Close) {
+        if (done.op->fd >= 0 && done.op->type != Op::Type::Close) {
             _pool_job_gone(done.op->fd);
         }
     }
@@ -616,7 +616,7 @@ bool Queue::_cancel_op(const rawio::Event* event) {
         });
         if (op != nullptr) {
             _complete(op, -ECANCELED);
-            if (op->fd >= 0 && op->kind != Op::Kind::Close) {
+            if (op->fd >= 0 && op->type != Op::Type::Close) {
                 _pool_job_gone(op->fd);
             }
             return true;
@@ -645,7 +645,7 @@ bool Queue::_cancel_staged(
         _staged.erase(it);
         _complete(op, -ECANCELED);
         --room;
-        if (op->fd >= 0 && op->kind != Op::Kind::Close) {
+        if (op->fd >= 0 && op->type != Op::Type::Close) {
             _pool_job_gone(op->fd);
         }
     }
@@ -682,7 +682,7 @@ void Queue::_cancel_fd(int fd) {
     }
 
     auto match = [fd](const Op& op) {
-        return op.fd == fd && op.kind != Op::Kind::Close;
+        return op.fd == fd && op.type != Op::Type::Close;
     };
     size_t room = SIZE_MAX;
     _cancel_staged(match, room);
@@ -703,14 +703,14 @@ bool Queue::_cancel_some(size_t room) {
         it = _waiters.erase(it);
     }
 
-    auto staged = [](const Op& op) { return op.kind != Op::Kind::Close; };
+    auto staged = [](const Op& op) { return op.type != Op::Type::Close; };
     if (!_cancel_staged(staged, room)) {
         return false;
     }
 
     if (_pool != nullptr) {
         // A close() still runs: it releases the fd.
-        auto match = [](const Op& op) { return op.kind != Op::Kind::Close; };
+        auto match = [](const Op& op) { return op.type != Op::Type::Close; };
         while (room) {
             OpPtr op = _pool->take(match);
             if (op == nullptr) {
@@ -774,7 +774,7 @@ void Queue::_process_polls(Waiters& waiters, short revents) {
             continue;
         }
 
-        if (op->kind == Op::Kind::Connect) {
+        if (op->type == Op::Type::Connect) {
             int err = 0;
             socklen_t len = sizeof(err);
             ssize_t res = syscall_result(
@@ -1003,7 +1003,7 @@ void Queue::_attach(
 
 rawio::Awaitable<int> Queue::open(const char* path, int flags, mode_t mode) {
     OpPtr op = _new_op(
-        Op::Kind::Blocking, -1,
+        Op::Type::Blocking, -1,
         RAWSTD_TRACE_EVENT('|', "flags = %d, mode = %d\n", flags, mode)
     );
     op->run = [path = std::string(path), flags, mode]() {
@@ -1014,14 +1014,14 @@ rawio::Awaitable<int> Queue::open(const char* path, int flags, mode_t mode) {
 
 rawio::Awaitable<int> Queue::close(int fd) {
     OpPtr op =
-        _new_op(Op::Kind::Close, fd, RAWSTD_TRACE_EVENT('|', "fd = %d\n", fd));
+        _new_op(Op::Type::Close, fd, RAWSTD_TRACE_EVENT('|', "fd = %d\n", fd));
     op->run = [fd]() { return syscall_result(::close(fd)); };
     return _submit_one<int>(std::move(op));
 }
 
 rawio::Awaitable<int> Queue::shutdown(int fd, int how) {
     OpPtr op = _new_op(
-        Op::Kind::Inline, fd,
+        Op::Type::Inline, fd,
         RAWSTD_TRACE_EVENT('|', "fd = %d, how = %d\n", fd, how)
     );
     op->run = [fd, how]() { return syscall_result(::shutdown(fd, how)); };
@@ -1033,7 +1033,7 @@ rawio::Awaitable<int> Queue::poll(int fd, unsigned int mask) {
         RAWSTD_THROW_SYSTEM_ERROR(EBADF);
     }
     OpPtr op = _new_op(
-        Op::Kind::Poll, fd,
+        Op::Type::Poll, fd,
         RAWSTD_TRACE_EVENT('|', "fd = %d, mask = %u\n", fd, mask)
     );
     op->mask = mask;
@@ -1045,7 +1045,7 @@ rawio::PollStream Queue::poll_multishot(int fd, unsigned int mask) {
         RAWSTD_THROW_SYSTEM_ERROR(EBADF);
     }
     OpPtr op = _new_op(
-        Op::Kind::Poll, fd,
+        Op::Type::Poll, fd,
         RAWSTD_TRACE_EVENT('|', "fd = %d, mask = %u\n", fd, mask)
     );
     op->mask = mask;
@@ -1063,19 +1063,19 @@ rawio::Awaitable<int>
 Queue::accept(int fd, sockaddr* addr, socklen_t* addrlen) {
     set_listen_nonblock(fd);
     OpPtr op =
-        _new_op(Op::Kind::Read, fd, RAWSTD_TRACE_EVENT('|', "fd = %d\n", fd));
+        _new_op(Op::Type::Read, fd, RAWSTD_TRACE_EVENT('|', "fd = %d\n", fd));
     op->mask = POLLIN;
     op->run = [fd, addr, addrlen]() { return accept_one(fd, addr, addrlen); };
     // A descriptor is not a transfer length: one connection per readiness.
     op->length = SIZE_MAX;
-    _push_accounted(Op::Kind::Read, op);
+    _push_accounted(Op::Type::Read, op);
     return rawio::Awaitable<int>(this, static_cast<rawio::Event*>(op.get()));
 }
 
 rawio::AcceptStream Queue::accept_multishot(int fd) {
     set_listen_nonblock(fd);
     OpPtr op =
-        _new_op(Op::Kind::Read, fd, RAWSTD_TRACE_EVENT('|', "fd = %d\n", fd));
+        _new_op(Op::Type::Read, fd, RAWSTD_TRACE_EVENT('|', "fd = %d\n", fd));
     op->mask = POLLIN;
     op->run = [fd]() { return accept_one(fd, nullptr, nullptr); };
 
@@ -1084,7 +1084,7 @@ rawio::AcceptStream Queue::accept_multishot(int fd) {
     op->deliver = [stream](int result, int error) {
         stream->on_completion(result, error);
     };
-    _push_accounted(Op::Kind::Read, op);
+    _push_accounted(Op::Type::Read, op);
     return rawio::AcceptStream(std::move(stream));
 }
 
@@ -1094,7 +1094,7 @@ Queue::connect(int fd, const sockaddr* addr, socklen_t addrlen) {
         RAWSTD_THROW_SYSTEM_ERROR(EBADF);
     }
     OpPtr op = _new_op(
-        Op::Kind::Connect, fd, RAWSTD_TRACE_EVENT('|', "fd = %d\n", fd)
+        Op::Type::Connect, fd, RAWSTD_TRACE_EVENT('|', "fd = %d\n", fd)
     );
     op->run = [fd, addr, addrlen]() {
         return connect_start(fd, addr, addrlen);
@@ -1104,7 +1104,7 @@ Queue::connect(int fd, const sockaddr* addr, socklen_t addrlen) {
 
 rawio::Awaitable<size_t> Queue::read(int fd, void* buf, size_t size) {
     return _submit_io(
-        Op::Kind::Read, fd, size,
+        Op::Type::Read, fd, size,
         RAWSTD_TRACE_EVENT('|', "fd = %d, size = %zu\n", fd, size),
         [fd, buf, size]() { return syscall_result(::read(fd, buf, size)); }
     );
@@ -1112,7 +1112,7 @@ rawio::Awaitable<size_t> Queue::read(int fd, void* buf, size_t size) {
 
 rawio::Awaitable<size_t> Queue::readv(int fd, iovec* iov, unsigned int niov) {
     return _submit_io(
-        Op::Kind::Read, fd, rawstd_iovec_size(iov, niov),
+        Op::Type::Read, fd, rawstd_iovec_size(iov, niov),
         RAWSTD_TRACE_EVENT('|', "fd = %d, niov = %u\n", fd, niov),
         [fd, iov, niov]() { return syscall_result(::readv(fd, iov, niov)); }
     );
@@ -1121,7 +1121,7 @@ rawio::Awaitable<size_t> Queue::readv(int fd, iovec* iov, unsigned int niov) {
 rawio::Awaitable<size_t>
 Queue::pread(int fd, void* buf, size_t size, off_t offset) {
     return _submit_io(
-        Op::Kind::Read, fd, size,
+        Op::Type::Read, fd, size,
         RAWSTD_TRACE_EVENT(
             '|', "fd = %d, size = %zu, offset = %jd\n", fd, size,
             (intmax_t)offset
@@ -1140,7 +1140,7 @@ rawio::Awaitable<size_t>
 Queue::preadv(int fd, iovec* iov, unsigned int niov, off_t offset) {
     size_t size = rawstd_iovec_size(iov, niov);
     return _submit_io(
-        Op::Kind::Read, fd, size,
+        Op::Type::Read, fd, size,
         RAWSTD_TRACE_EVENT(
             '|', "fd = %d, niov = %u, offset = %jd\n", fd, niov,
             (intmax_t)offset
@@ -1157,7 +1157,7 @@ Queue::preadv(int fd, iovec* iov, unsigned int niov, off_t offset) {
 rawio::Awaitable<size_t>
 Queue::recv(int fd, void* buf, size_t size, unsigned int flags) {
     return _submit_io(
-        Op::Kind::Read, fd, size,
+        Op::Type::Read, fd, size,
         RAWSTD_TRACE_EVENT(
             '|', "fd = %d, size = %zu, flags = %u\n", fd, size, flags
         ),
@@ -1172,7 +1172,7 @@ rawio::RecvStream Queue::recv_multishot(
     unsigned int flags
 ) {
     OpPtr op = _new_op(
-        Op::Kind::Read, fd,
+        Op::Type::Read, fd,
         RAWSTD_TRACE_EVENT(
             '|',
             "fd = %d, entry_size = %zu, entries = %u, size = %zu, "
@@ -1189,14 +1189,14 @@ rawio::RecvStream Queue::recv_multishot(
     op->ready = [stream]() { return stream->wants_data(); };
     op->run = [stream, fd, flags]() { return stream->fill(fd, flags); };
     op->deliver = [stream](int, int error) { stream->on_completion(error); };
-    _push_accounted(Op::Kind::Read, op);
+    _push_accounted(Op::Type::Read, op);
     return rawio::RecvStream(std::move(stream));
 }
 
 rawio::Awaitable<size_t>
 Queue::recvmsg(int fd, msghdr* msg, unsigned int flags) {
     return _submit_io(
-        Op::Kind::Read, fd, rawstd_iovec_size(msg->msg_iov, msg->msg_iovlen),
+        Op::Type::Read, fd, rawstd_iovec_size(msg->msg_iov, msg->msg_iovlen),
         RAWSTD_TRACE_EVENT(
             '|', "fd = %d, niov = %u, flags = %u\n", fd,
             (unsigned int)msg->msg_iovlen, flags
@@ -1207,7 +1207,7 @@ Queue::recvmsg(int fd, msghdr* msg, unsigned int flags) {
 
 rawio::Awaitable<size_t> Queue::write(int fd, const void* buf, size_t size) {
     return _submit_io(
-        Op::Kind::Write, fd, size,
+        Op::Type::Write, fd, size,
         RAWSTD_TRACE_EVENT('|', "fd = %d, size = %zu\n", fd, size),
         is_disk(mode_of(fd))
             ? std::function<ssize_t()>([fd, buf, size]() {
@@ -1221,7 +1221,7 @@ rawio::Awaitable<size_t> Queue::write(int fd, const void* buf, size_t size) {
 rawio::Awaitable<size_t>
 Queue::writev(int fd, const iovec* iov, unsigned int niov) {
     return _submit_io(
-        Op::Kind::Write, fd, rawstd_iovec_size(iov, niov),
+        Op::Type::Write, fd, rawstd_iovec_size(iov, niov),
         RAWSTD_TRACE_EVENT('|', "fd = %d, niov = %u\n", fd, niov),
         is_disk(mode_of(fd)) ? std::function<ssize_t()>([fd, iov, niov]() {
             return syscall_result(::writev(fd, iov, niov));
@@ -1234,7 +1234,7 @@ Queue::writev(int fd, const iovec* iov, unsigned int niov) {
 rawio::Awaitable<size_t>
 Queue::pwrite(int fd, const void* buf, size_t size, off_t offset, bool sync) {
     return _submit_io(
-        Op::Kind::Write, fd, size,
+        Op::Type::Write, fd, size,
         RAWSTD_TRACE_EVENT(
             '|', "fd = %d, size = %zu, offset = %jd, sync = %d\n", fd, size,
             (intmax_t)offset, sync
@@ -1254,7 +1254,7 @@ rawio::Awaitable<size_t> Queue::pwritev(
     int fd, const iovec* iov, unsigned int niov, off_t offset, bool sync
 ) {
     return _submit_io(
-        Op::Kind::Write, fd, rawstd_iovec_size(iov, niov),
+        Op::Type::Write, fd, rawstd_iovec_size(iov, niov),
         RAWSTD_TRACE_EVENT(
             '|', "fd = %d, niov = %u, offset = %jd, sync = %d\n", fd, niov,
             (intmax_t)offset, sync
@@ -1268,7 +1268,7 @@ rawio::Awaitable<size_t> Queue::pwritev(
 
 rawio::Awaitable<int> Queue::fsync(int fd, bool datasync) {
     OpPtr op = _new_op(
-        Op::Kind::Blocking, fd,
+        Op::Type::Blocking, fd,
         RAWSTD_TRACE_EVENT('|', "fd = %d, datasync = %d\n", fd, datasync)
     );
     op->run = [fd, datasync]() -> ssize_t {
@@ -1286,7 +1286,7 @@ rawio::Awaitable<int> Queue::fsync(int fd, bool datasync) {
 
 rawio::Awaitable<int> Queue::stat(const char* path, struct stat* buf) {
     OpPtr op =
-        _new_op(Op::Kind::Blocking, -1, RAWSTD_TRACE_EVENT('|', "%s\n", path));
+        _new_op(Op::Type::Blocking, -1, RAWSTD_TRACE_EVENT('|', "%s\n", path));
     op->run = [path = std::string(path), buf]() {
         return syscall_result(::stat(path.c_str(), buf));
     };
@@ -1295,7 +1295,7 @@ rawio::Awaitable<int> Queue::stat(const char* path, struct stat* buf) {
 
 rawio::Awaitable<int> Queue::unlink(const char* path) {
     OpPtr op =
-        _new_op(Op::Kind::Blocking, -1, RAWSTD_TRACE_EVENT('|', "%s\n", path));
+        _new_op(Op::Type::Blocking, -1, RAWSTD_TRACE_EVENT('|', "%s\n", path));
     op->run = [path = std::string(path)]() {
         return syscall_result(::unlink(path.c_str()));
     };
@@ -1305,7 +1305,7 @@ rawio::Awaitable<int> Queue::unlink(const char* path) {
 rawio::Awaitable<int>
 Queue::fallocate(int fd, int mode, off_t offset, off_t len) {
     OpPtr op = _new_op(
-        Op::Kind::Blocking, fd,
+        Op::Type::Blocking, fd,
         RAWSTD_TRACE_EVENT(
             '|', "fd = %d, mode = %d, offset = %jd, len = %jd\n", fd, mode,
             (intmax_t)offset, (intmax_t)len
@@ -1334,7 +1334,7 @@ Queue::fallocate(int fd, int mode, off_t offset, off_t len) {
 rawio::Awaitable<size_t>
 Queue::send(int fd, const void* buf, size_t size, unsigned int flags) {
     return _submit_io(
-        Op::Kind::Write, fd, size,
+        Op::Type::Write, fd, size,
         RAWSTD_TRACE_EVENT(
             '|', "fd = %d, size = %zu, flags = %u\n", fd, size, flags
         ),
@@ -1347,7 +1347,7 @@ Queue::send(int fd, const void* buf, size_t size, unsigned int flags) {
 rawio::Awaitable<size_t>
 Queue::sendmsg(int fd, const msghdr* msg, unsigned int flags) {
     return _submit_io(
-        Op::Kind::Write, fd, rawstd_iovec_size(msg->msg_iov, msg->msg_iovlen),
+        Op::Type::Write, fd, rawstd_iovec_size(msg->msg_iov, msg->msg_iovlen),
         RAWSTD_TRACE_EVENT(
             '|', "fd = %d, niov = %u, flags = %u\n", fd,
             (unsigned int)msg->msg_iovlen, flags
@@ -1358,7 +1358,7 @@ Queue::sendmsg(int fd, const msghdr* msg, unsigned int flags) {
 
 rawio::Awaitable<void> Queue::timeout(unsigned int usec) {
     OpPtr op = _new_op(
-        Op::Kind::Timer, -1, RAWSTD_TRACE_EVENT('|', "usec = %u\n", usec)
+        Op::Type::Timer, -1, RAWSTD_TRACE_EVENT('|', "usec = %u\n", usec)
     );
     // The clock starts now, not when the timer is submitted.
     op->deadline =
@@ -1368,7 +1368,7 @@ rawio::Awaitable<void> Queue::timeout(unsigned int usec) {
 
 rawio::TimeoutStream Queue::timeout_multishot(unsigned int usec) {
     OpPtr op = _new_op(
-        Op::Kind::Timer, -1, RAWSTD_TRACE_EVENT('|', "usec = %u\n", usec)
+        Op::Type::Timer, -1, RAWSTD_TRACE_EVENT('|', "usec = %u\n", usec)
     );
     op->interval = std::chrono::microseconds(usec);
     op->deadline = std::chrono::steady_clock::now() + op->interval;
@@ -1384,7 +1384,7 @@ rawio::TimeoutStream Queue::timeout_multishot(unsigned int usec) {
 
 rawio::Awaitable<void> Queue::cancel(rawio::Event* e) {
     OpPtr op = _new_op(
-        Op::Kind::Inline, -1, RAWSTD_TRACE_EVENT('|', "event = %p\n", e)
+        Op::Type::Inline, -1, RAWSTD_TRACE_EVENT('|', "event = %p\n", e)
     );
     op->run = [this, e]() -> ssize_t {
         _cancel_op(e);
@@ -1395,7 +1395,7 @@ rawio::Awaitable<void> Queue::cancel(rawio::Event* e) {
 
 rawio::Awaitable<void> Queue::cancel(int fd) {
     OpPtr op =
-        _new_op(Op::Kind::Inline, -1, RAWSTD_TRACE_EVENT('|', "fd = %d\n", fd));
+        _new_op(Op::Type::Inline, -1, RAWSTD_TRACE_EVENT('|', "fd = %d\n", fd));
     op->run = [this, fd]() -> ssize_t {
         _cancel_fd(fd);
         return 0;
@@ -1405,7 +1405,7 @@ rawio::Awaitable<void> Queue::cancel(int fd) {
 
 rawio::Awaitable<void> Queue::cancel_all() {
     OpPtr op =
-        _new_op(Op::Kind::Inline, -1, RAWSTD_TRACE_EVENT('|', "%s\n", "all"));
+        _new_op(Op::Type::Inline, -1, RAWSTD_TRACE_EVENT('|', "%s\n", "all"));
     op->run = [this]() -> ssize_t {
         size_t room = depth() > _cq.size() ? depth() - _cq.size() : 0;
         bool all = _cancel_some(room);

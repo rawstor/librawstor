@@ -29,7 +29,7 @@ inline ssize_t syscall_result(ssize_t res) noexcept {
 // the fd and timer tables, the thread pool and the completion queue all share
 // it.
 struct Op {
-    enum class Kind {
+    enum class Type {
         // Executed by the submission itself: never waits for anything.
         Inline,
         // Executed by a thread of the pool.
@@ -45,7 +45,7 @@ struct Op {
         Timer,
     };
 
-    Kind kind;
+    Type type;
     int fd;
 
     // The operation itself: non-negative on success, -errno on failure.
@@ -89,8 +89,8 @@ struct Op {
 
     rawstd::TraceEvent trace_event;
 
-    Op(Kind kind, int fd, const rawstd::TraceEvent& trace_event) :
-        kind(kind),
+    Op(Type type, int fd, const rawstd::TraceEvent& trace_event) :
+        type(type),
         fd(fd),
         trace_event(trace_event) {}
     Op(const Op&) = delete;
