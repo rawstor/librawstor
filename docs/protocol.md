@@ -1162,7 +1162,8 @@ or the one the object has when that asks for the same; `-EBUSY` for another
 one. `operation_id` names the run that carries the operation out, which holds
 it for a plan lease, extended by the calls about its plans: the same ask under
 another id is `-EAGAIN` while the lease holds, and once it has lapsed takes the
-operation over under its id, after which the earlier one is `-ESTALE`. A resize
+operation over under its id, after which the earlier one is `-ESTALE`: the
+plans in flight get the next `generation`, with no lease. A resize
 is held by nobody and keeps its id. A migration and a drain are started, aborted and finished by an
 administrator only (`-EACCES`). `OBJ_OPERATION_ABORT` and `_FINISH` answer with
 it too; `_FINISH` is

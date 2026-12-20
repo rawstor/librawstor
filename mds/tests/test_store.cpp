@@ -3363,6 +3363,47 @@ TEST_F(PlanTest, an_operation_whose_lease_lapsed_passes_to_the_caller) {
     );
 }
 
+// The plans of an operation go to the run that takes it over: the earlier one
+// does nothing with them any more, and holds no lease the new one would wait
+// for.
+TEST_F(PlanTest, a_takeover_fences_the_plans_of_the_operation) {
+    Opts opts;
+    opts.plan_lease = 0;
+    ObjectStore& store = make_hosts_store(4, opts);
+    RawstdUUID id = make_object(store, 1);
+    const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
+    store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationType::migrate, 0, a)
+    );
+    const RawstdUUID earlier = make_id();
+    const Plan plan =
+        store.plan_create(make_id(), id, 0, op_of(store, id), earlier);
+
+    store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationType::migrate, 0, a)
+    );
+    EXPECT_EQ(
+        errno_of([&] { store.plan_renew(plan.plan_id, plan.generation); }),
+        ESTALE
+    );
+    EXPECT_EQ(
+        errno_of([&] {
+            store.plan_publish(make_id(), plan.plan_id, plan.generation);
+        }),
+        ESTALE
+    );
+    EXPECT_EQ(
+        errno_of([&] {
+            store.plan_abort(make_id(), plan.plan_id, plan.generation);
+        }),
+        ESTALE
+    );
+    const Plan taken =
+        store.plan_create(make_id(), id, 0, op_of(store, id), make_id());
+    EXPECT_EQ(rawstd_uuid_cmp(&taken.plan_id, &plan.plan_id), 0);
+    EXPECT_GT(taken.generation, plan.generation);
+}
+
 // The lease of a resize holds nothing back: whoever asks for it shares it.
 TEST_F(ObjectStoreTest, a_resize_is_shared_by_whoever_asks_for_it) {
     ObjectStore& store = make_store();

@@ -1218,6 +1218,16 @@ Operation ObjectStore::operation_start(
             update->bind_blob(1, ask.id.bytes, sizeof(ask.id.bytes))
                 .bind_blob(2, ask.object.bytes, sizeof(ask.object.bytes))
                 .step();
+            // Its plans pass along, under a generation the earlier run does
+            // not have, and held by no run until this one asks for them.
+            auto fence = _db->prepare(
+                "UPDATE plans SET operation_id = ?,"
+                " generation = generation + 1, lease_until = 0"
+                " WHERE object_id = ? AND state IN (1, 2);"
+            );
+            fence->bind_blob(1, ask.id.bytes, sizeof(ask.id.bytes))
+                .bind_blob(2, ask.object.bytes, sizeof(ask.object.bytes))
+                .step();
         }
     } else {
         if (plan_in_flight(*_db, ask.object)) {
@@ -1749,22 +1759,6 @@ Plan ObjectStore::plan_create(
                 .bind_int64(3, now + _opts.plan_lease)
                 .bind_blob(
                     4, current->plan_id.bytes, sizeof(current->plan_id.bytes)
-                )
-                .step();
-        }
-        // The plan goes with the operation to the run that has it now.
-        if (rawstd_uuid_cmp(&current->operation, &operation->id) != 0) {
-            current->operation = operation->id;
-            auto update = _db->prepare(
-                "UPDATE plans SET operation_id = ? WHERE plan_id = ?;"
-            );
-            update
-                ->bind_blob(
-                    1, current->operation.bytes,
-                    sizeof(current->operation.bytes)
-                )
-                .bind_blob(
-                    2, current->plan_id.bytes, sizeof(current->plan_id.bytes)
                 )
                 .step();
         }

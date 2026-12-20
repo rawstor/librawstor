@@ -934,7 +934,9 @@ A run names the operation by the `operation_id` it draws, and holds it for a
 lease of the plan's length, which every call about a plan of the operation
 extends. The same request of another run is `-EAGAIN` while the lease holds;
 once it lapsed, the operation passes to that run, under its `operation_id`, and
-whatever the earlier one asks about it is `-ESTALE`.
+whatever the earlier one asks about it is `-ESTALE`. Its plans in flight pass
+along under the next `generation`, with no lease, so that the earlier run can
+neither renew nor move them.
 
 **Ownership.** An executor draws a random id per run. It takes a chunk's plan by
 `OBJ_PLAN_CREATE`. A plan that another run owns, whose lease holds, is
