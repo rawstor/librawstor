@@ -1227,6 +1227,93 @@ int rawstor_target_resize(
 ) RAWSTOR_NOEXCEPT;
 
 /**
+ * @brief Asynchronously move the slots of an mds:// object off a location.
+ *
+ * Replaces, in every chunk of the object that has a slot on the location
+ * @p from, that slot by one on another location, one plan per chunk
+ * (docs/migration.md). The object stays open and writable meanwhile. The
+ * operation is recorded in the MDS, so the same call repeated after the
+ * process was killed takes up what the first one left. How many chunks are
+ * changed at a time and how many times each is tried are the process's
+ * settings (RawstorOpts::reconfigure_parallel and reconfigure_attempts); a
+ * chunk that fails every attempt has its plan given up and is reported.
+ *
+ * @param queue     Queue used to drive the asynchronous operation.
+ * @param target    An mds://host:port/<id> target; anything else fails with
+ *                  -EINVAL.
+ * @param from      The topology id (UUID) of the location the object leaves.
+ * @param to        The topology id of the location it goes to; NULL lets the
+ *                  MDS place it.
+ * @param cancel    NULL, or a flag the caller sets (from a signal handler,
+ *                  say) to stop the run. It is read atomically: it may be set
+ *                  from a signal handler or another thread, with an atomic
+ *                  store. No chunk is started after that, the
+ *                  plan of each chunk under way is given up if it has not
+ *                  reached its commit and finished if it has, and the call
+ *                  ends with -ECANCELED. That is an attempt: a plan whose
+ *                  members do not answer, or one another run holds, is left
+ *                  as it is and logged, so -ECANCELED does not say that no
+ *                  plan is pending. The flag is read while the queue is waited
+ *                  on, so a handler need only set it.
+ * @param progress  NULL, or called after each batch of chunks with the number
+ *                  of chunks dealt with so far and the number the object has;
+ *                  @p data is passed unchanged.
+ * @param cb        Callback invoked on completion.
+ *                  - @p result is the number of chunks changed, or a negative
+ *                    errno: -ECANCELED when some chunk could not be changed
+ *                    or a cancelled run left some unchanged (each failure
+ *                    is logged), and the object takes another run. A run
+ *                    cancelled too late to leave any reports success.
+ *                  - @p data is the same pointer passed as @p data below.
+ * @param data      User-defined context pointer passed unchanged to @p cb.
+ *
+ * @return 0 if the operation was successfully queued; negative errno on
+ *         immediate failure (in which case @p cb is never invoked). A failure
+ *         found before any I/O may be reported through @p cb before this call
+ *         returns; a negative value @p cb returns then is what this call
+ *         returns.
+ */
+int rawstor_target_migrate(
+    RawIOQueue* queue, const char* target, const char* from, const char* to,
+    const volatile int* cancel,
+    void (*progress)(uint64_t done, uint64_t total, void* data),
+    int (*cb)(ssize_t result, void* data), void* data
+) RAWSTOR_NOEXCEPT;
+
+/**
+ * @brief Asynchronously give every chunk of an mds:// object a number of
+ * copies.
+ *
+ * Grows the chunks that have fewer than @p width data copies and shrinks those
+ * that have more, one plan per chunk (docs/migration.md). The witness follows
+ * the parity of the width. A shrink removes members on closed locations
+ * first, then the fullest. Chunks that have @p width copies are left alone.
+ * A run that fails or is cancelled with chunks still to be changed gives the
+ * operation up, so the object keeps the width it had. A successful run
+ * records @p width for the object, also when no chunk needed a change.
+ *
+ * @param queue     Queue used to drive the asynchronous operation.
+ * @param target    An mds://host:port/<id> target; anything else fails with
+ *                  -EINVAL.
+ * @param width     The number of data copies, 1 to 255.
+ * @param cancel    As for rawstor_target_migrate().
+ * @param progress  As for rawstor_target_migrate().
+ * @param cb        Callback invoked on completion, as for
+ *                  rawstor_target_migrate().
+ * @param data      User-defined context pointer passed unchanged to @p cb.
+ *
+ * @return 0 if the operation was successfully queued; negative errno on
+ *         immediate failure (in which case @p cb is never invoked), as for
+ *         rawstor_target_migrate().
+ */
+int rawstor_target_mirrors(
+    RawIOQueue* queue, const char* target, unsigned int width,
+    const volatile int* cancel,
+    void (*progress)(uint64_t done, uint64_t total, void* data),
+    int (*cb)(ssize_t result, void* data), void* data
+) RAWSTOR_NOEXCEPT;
+
+/**
  * @brief Asynchronously export an object, or one of its versions, to a file.
  *
  * Reads the whole of @p target, opened read-only, into the file @p path:
@@ -1372,6 +1459,9 @@ int rawstor_target_create_from_target(
  * name the current owner. Afterwards the object is addressed by a target that
  * names @p account (see @ref rawstor_target_account); the old address still
  * finds it, since an object is found by its id.
+ *
+ * An @c mds:// object that is being resized, migrated or given another number
+ * of copies is not transferred (@p result is -EBUSY) until that is done.
  *
  * A failure part-way (an unreachable member) can leave members with different
  * owners; repeating the call finishes the job.

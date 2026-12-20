@@ -75,6 +75,17 @@ struct RawstorOpts {
      * RAWSTOR_OPTS_EXPORT_RATE or its default, which is no limit.
      */
     unsigned int export_rate;
+    /**
+     * How many chunks of an object a change of its members
+     * (rawstor_target_migrate(), rawstor_target_mirrors()) works on at a
+     * time. Zero takes RAWSTOR_OPTS_RECONFIGURE_PARALLEL or its default.
+     */
+    unsigned int reconfigure_parallel;
+    /**
+     * How many times such a change tries a chunk before giving its plan up.
+     * Zero takes RAWSTOR_OPTS_RECONFIGURE_ATTEMPTS or its default.
+     */
+    unsigned int reconfigure_attempts;
 };
 
 /**

@@ -1,6 +1,7 @@
 #ifndef RAWSTOR_CHUNK_HPP
 #define RAWSTOR_CHUNK_HPP
 
+#include <atomic>
 #include <rawstor/object.h>
 #include <rawstor/target.h>
 
@@ -598,6 +599,17 @@ public:
     // Set once the chunk's membership is no longer the one this Chunk was
     // opened on: it takes no write, and the chunk is to be opened anew.
     bool superseded() const noexcept;
+
+    // Whether the member at `location` is reachable and in sync: what a
+    // change of members waits for once a resync has been started onto the
+    // member it added. False for a location this chunk has no member at.
+    bool member_in_sync(const rawstd::URI& location) const noexcept;
+
+    bool member_reachable(const rawstd::URI& location) const noexcept;
+
+    // How many resyncs of the chunk have been given up in this process; only
+    // the difference between two calls means anything.
+    unsigned int resync_failures() const noexcept;
 
     rawstd::Task<size_t> pread(void* buf, size_t size, uint64_t offset);
 

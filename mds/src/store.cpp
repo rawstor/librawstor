@@ -123,7 +123,9 @@ constexpr const char* SCHEMA =
     /*
      * The operation of an object (docs/migration.md, "MDS side"), at most
      * one: `type`, `from_ost`, `to_ost` and `width` are what it asks for,
-     * `state` an OperationState.
+     * `state` an OperationState and `lease_until` the time the lease of the
+     * run its id names ends, in milliseconds since the epoch; 0 for one held
+     * by nobody.
      */
     "CREATE TABLE IF NOT EXISTS operations ("
     "  object_id BLOB PRIMARY KEY"
@@ -134,7 +136,8 @@ constexpr const char* SCHEMA =
     "  to_ost BLOB NOT NULL,"
     "  width INTEGER NOT NULL,"
     "  size INTEGER NOT NULL,"
-    "  state INTEGER NOT NULL"
+    "  state INTEGER NOT NULL,"
+    "  lease_until INTEGER NOT NULL DEFAULT 0"
     ") WITHOUT ROWID;"
     /*
      * The plan that changes the members of one chunk (docs/migration.md,
@@ -1114,6 +1117,49 @@ bool well_formed(const Operation& ask) {
     return false;
 }
 
+uint64_t now_ms() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()
+        )
+            .count()
+    );
+}
+
+// Whether the run the operation's id names still holds it.
+bool operation_held(Database& db, const RawstdUUID& object) {
+    auto select =
+        db.prepare("SELECT lease_until FROM operations WHERE object_id = ?;");
+    select->bind_blob(1, object.bytes, sizeof(object.bytes));
+    return select->step() &&
+           static_cast<uint64_t>(select->column_int64(0)) > now_ms();
+}
+
+void hold_operation(
+    Database& db, const RawstdUUID& object, unsigned int lease
+) {
+    auto update = db.prepare(
+        "UPDATE operations SET lease_until = ? WHERE object_id = ?;"
+    );
+    update->bind_int64(1, now_ms() + lease)
+        .bind_blob(2, object.bytes, sizeof(object.bytes))
+        .step();
+}
+
+// Extends the lease of the operation `operation_id`, if the object still has it
+// under that id.
+void renew_operation(
+    Database& db, const RawstdUUID& object, const RawstdUUID& operation_id,
+    unsigned int lease
+) {
+    const std::optional<Operation> current = load_operation(db, object);
+    if (current && current->state != OperationState::done &&
+        current->type != OperationType::resize &&
+        rawstd_uuid_cmp(&current->id, &operation_id) == 0) {
+        hold_operation(db, object, lease);
+    }
+}
+
 } // namespace
 
 Operation ObjectStore::operation_start(
@@ -1157,6 +1203,32 @@ Operation ObjectStore::operation_start(
             RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
         }
         ret = *current;
+        // A run of its own for every id: the operation passes to this one
+        // only once the lease of the other has lapsed. A resize has no run
+        // that renews a lease, and is shared by whoever asks for it.
+        if (ask.type != OperationType::resize &&
+            rawstd_uuid_cmp(&current->id, &ask.id) != 0) {
+            if (operation_held(*_db, ask.object)) {
+                RAWSTD_THROW_SYSTEM_ERROR(EAGAIN);
+            }
+            ret.id = ask.id;
+            auto update = _db->prepare(
+                "UPDATE operations SET operation_id = ? WHERE object_id = ?;"
+            );
+            update->bind_blob(1, ask.id.bytes, sizeof(ask.id.bytes))
+                .bind_blob(2, ask.object.bytes, sizeof(ask.object.bytes))
+                .step();
+            // Its plans pass along, under a generation the earlier run does
+            // not have, and held by no run until this one asks for them.
+            auto fence = _db->prepare(
+                "UPDATE plans SET operation_id = ?,"
+                " generation = generation + 1, lease_until = 0"
+                " WHERE object_id = ? AND state IN (1, 2);"
+            );
+            fence->bind_blob(1, ask.id.bytes, sizeof(ask.id.bytes))
+                .bind_blob(2, ask.object.bytes, sizeof(ask.object.bytes))
+                .step();
+        }
     } else {
         if (plan_in_flight(*_db, ask.object)) {
             RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
@@ -1196,6 +1268,9 @@ Operation ObjectStore::operation_start(
             .bind_int64(7, static_cast<uint64_t>(ret.state))
             .bind_int64(8, ask.size)
             .step();
+    }
+    if (ret.type != OperationType::resize) {
+        hold_operation(*_db, ask.object, _opts.plan_lease);
     }
     record_mutation(
         *_db, idempotency_key, MutationType::operation_start, ask.object,
@@ -1381,15 +1456,6 @@ std::optional<uint64_t> resize_size(Database& db, const RawstdUUID& object) {
         return std::nullopt;
     }
     return operation->size;
-}
-
-uint64_t now_ms() {
-    return static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::system_clock::now().time_since_epoch()
-        )
-            .count()
-    );
 }
 
 RawstdUUID draw_uuid() {
@@ -1618,6 +1684,13 @@ Plan ObjectStore::plan_create(
     uint64_t offset, const RawstdUUID& operation_id, const RawstdUUID& owner
 ) {
     std::lock_guard<std::recursive_mutex> guard(_mutex);
+    {
+        // On its own: the run is alive whatever the chunk answers it, a
+        // refusal included.
+        Transaction renewal(*_db);
+        renew_operation(*_db, object, operation_id, _opts.plan_lease);
+        renewal.commit();
+    }
     Transaction tx(*_db);
     if (std::optional<std::vector<unsigned char>> recorded = replay_mutation(
             *_db, idempotency_key, MutationType::plan_create, object
@@ -1662,6 +1735,33 @@ Plan ObjectStore::plan_create(
     // Answered in an aborting operation too: the plan is there to be aborted,
     // and this is how an executor that did not make it learns of it.
     if (std::optional<Plan> current = load_chunk_plan(*_db, object, offset)) {
+        // One owner at a time: the plan of another run is not shared while its
+        // lease holds, and a run that finds the lease lapsed owns it from
+        // here on, under the next generation.
+        if (rawstd_uuid_cmp(&current->owner, &owner) != 0) {
+            uint64_t lease_until = 0;
+            load_plan(*_db, current->plan_id, &lease_until);
+            const uint64_t now = now_ms();
+            if (lease_until > now) {
+                RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
+            }
+            current->owner = owner;
+            ++current->generation;
+            auto update = _db->prepare(
+                "UPDATE plans SET owner = ?, generation = ?,"
+                " lease_until = ? WHERE plan_id = ?;"
+            );
+            update
+                ->bind_blob(
+                    1, current->owner.bytes, sizeof(current->owner.bytes)
+                )
+                .bind_int64(2, current->generation)
+                .bind_int64(3, now + _opts.plan_lease)
+                .bind_blob(
+                    4, current->plan_id.bytes, sizeof(current->plan_id.bytes)
+                )
+                .step();
+        }
         record_mutation(
             *_db, idempotency_key, MutationType::plan_create, object,
             ResultWriter()
@@ -1779,7 +1879,7 @@ Plan ObjectStore::plan_create(
         // A version is read from the members that held it.
         if (leaving[i] && holds_version(*_db, object, offset, members[i].ost)) {
             rawstd_error("A leaving member holds a version\n");
-            RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
+            RAWSTD_THROW_SYSTEM_ERROR(ETXTBSY);
         }
     }
 
@@ -2075,6 +2175,7 @@ ObjectStore::plan_renew(const RawstdUUID& plan_id, uint64_t generation) {
     update->bind_int64(1, now_ms() + _opts.plan_lease)
         .bind_blob(2, plan_id.bytes, sizeof(plan_id.bytes))
         .step();
+    renew_operation(*_db, plan->object, plan->operation, _opts.plan_lease);
     std::optional<Operation> operation = load_operation(*_db, plan->object);
     tx.commit();
     return operation ? operation->state : OperationState::done;
@@ -2093,6 +2194,7 @@ Plan ObjectStore::plan_publish(
     if (plan->generation != generation) {
         RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
     }
+    renew_operation(*_db, plan->object, plan->operation, _opts.plan_lease);
     if (replay_mutation(
             *_db, idempotency_key, MutationType::plan_publish, plan_id
         )) {
@@ -2126,6 +2228,7 @@ Plan ObjectStore::plan_close(
     if (plan->generation != generation) {
         RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
     }
+    renew_operation(*_db, plan->object, plan->operation, _opts.plan_lease);
     if (replay_mutation(
             *_db, idempotency_key, MutationType::plan_close, plan_id
         )) {
@@ -2163,6 +2266,7 @@ Plan ObjectStore::plan_abort(
     if (plan->generation != generation) {
         RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
     }
+    renew_operation(*_db, plan->object, plan->operation, _opts.plan_lease);
     if (replay_mutation(
             *_db, idempotency_key, MutationType::plan_abort, plan_id
         )) {
@@ -2192,8 +2296,9 @@ std::vector<PendingRelease>
 ObjectStore::pending_releases(const RawstdUUID& object) {
     std::lock_guard<std::recursive_mutex> guard(_mutex);
     auto select = _db->prepare(
-        "SELECT r.plan_id, r.offset, c.ost_id FROM plan_changes c"
-        " JOIN plans r ON r.plan_id = c.plan_id"
+        "SELECT r.plan_id, r.offset, c.ost_id, IFNULL(o.location, '')"
+        " FROM plan_changes c JOIN plans r ON r.plan_id = c.plan_id"
+        " LEFT JOIN osts o ON o.id = c.ost_id"
         " WHERE r.object_id = ? AND " SQL_RELEASE_PENDING
         " ORDER BY r.offset, r.plan_id, c.ost_id;"
     );
@@ -2204,6 +2309,7 @@ ObjectStore::pending_releases(const RawstdUUID& object) {
         select->column_uuid(0, &release.plan_id);
         release.offset = select->column_int64(1);
         select->column_uuid(2, &release.ost);
+        release.location = select->column_text(3);
         ret.push_back(release);
     }
     return ret;
@@ -3458,8 +3564,10 @@ RawstdUUID ObjectStore::transfer(
         // object is gone.
         return existing_owner(*_db, id);
     }
-    // The chunks a resize is making are written for the owner it was told.
-    if (resize_size(*_db, id)) {
+    // The chunk copies an operation is making are written for the owner it was
+    // told, and are not in the layout a transfer writes the owner to.
+    if (const std::optional<Operation> operation = load_operation(*_db, id);
+        operation && operation->state != OperationState::done) {
         RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
     }
     auto update = _db->prepare(

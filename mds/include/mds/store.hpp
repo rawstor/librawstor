@@ -164,6 +164,8 @@ struct PendingRelease {
     RawstdUUID plan_id{};
     uint64_t offset = 0;
     RawstdUUID ost{};
+    // Empty for an OST the topology no longer has.
+    std::string location;
 };
 
 /* One live member the layout places on an OST: a chunk of an object. */
@@ -524,9 +526,14 @@ public:
 
     /*
      * Starts `ask` (its `state` is ignored) as the operation of the object
-     * `ask.object`, or returns the one the object has when it asks for the
-     * same, whoever drew its id. Another operation that is running or being
-     * aborted is EBUSY; a finished one is replaced. ENOENT for an unknown
+     * `ask.object`, or answers with the one the object has when it asks for
+     * the same. The id of an operation names the run that carries it out,
+     * which holds it for a plan lease, renewed by every call about a plan of
+     * it: the same ask under another id is EAGAIN while the lease holds, and
+     * takes the operation over, under its id, once it lapsed, with the
+     * generation of its plans raised. A resize is held by nobody and keeps its
+     * id. Another operation that is running or being aborted is EBUSY; a
+     * finished one is replaced. ENOENT for an unknown
      * object or an entry the topology does not have, EINVAL for an ask that
      * does not fit its type.
      */
@@ -572,8 +579,9 @@ public:
      * plan has another generation. ENOENT for an
      * unknown object, chunk or operation, ECANCELED for a chunk with no plan
      * unless the operation is running, ESTALE when the object has another one,
-     * ENODATA when the chunk has nothing to change, EBUSY when a member that
-     * would leave holds a version, EINVAL for a destination the chunk cannot
+     * ENODATA when the chunk has nothing to change, EBUSY while the plan of
+     * another owner holds its lease, ETXTBSY when a member that would leave
+     * holds a version, EINVAL for a destination the chunk cannot
      * take, for a placement that is unsatisfiable and for a change that needs
      * more than RAWSTOR_OBJECT_MAX_WIDTH members at once.
      */

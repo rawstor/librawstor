@@ -908,7 +908,8 @@ ObjCreated and ObjVersionCommitted are a single `uint64_t revision`.
 ### ObjTransferred — 16 bytes
 
 `OBJ_TRANSFER`'s reply: the `account_id` that owns the object when the MDS
-answers. A repeat of the request (the same `idempotency_key`) applies nothing
+answers (the request is refused with `-EBUSY` while the object has an operation
+that is not done). A repeat of the request (the same `idempotency_key`) applies nothing
 and reports the owner as it is then, which tells the client whether another
 transfer has come in since its own.
 
@@ -1158,7 +1159,12 @@ executor drives.
 
 `OBJ_OPERATION_START` answers with the object's operation: the one it started,
 or the one the object has when that asks for the same; `-EBUSY` for another
-one. A migration and a drain are started, aborted and finished by an
+one. `operation_id` names the run that carries the operation out, which holds
+it for a plan lease, extended by the calls about its plans: the same ask under
+another id is `-EAGAIN` while the lease holds, and once it has lapsed takes the
+operation over under its id, after which the earlier one is `-ESTALE`: the
+plans in flight get the next `generation`, with no lease. A resize
+is held by nobody and keeps its id. A migration and a drain are started, aborted and finished by an
 administrator only (`-EACCES`). `OBJ_OPERATION_ABORT` and `_FINISH` answer with
 it too; `_FINISH` is
 `-EBUSY` while a plan is in flight, and `-EINVAL` for a running `MIRRORS` that
@@ -1167,7 +1173,10 @@ A `RESIZE` to the size the object has is answered with `state` done and starts
 nothing.
 
 `OBJ_PLAN_CREATE` answers with the chunk's new plan, or with the one it has,
-in an aborting operation too; `-ECANCELED` for a chunk with none then. The requests about a
+in an aborting operation too; `-ECANCELED` for a chunk with none then. A plan
+of another `owner` whose lease holds is `-EBUSY`; one whose lease has run out
+is answered to the caller, who owns it from then on under the next
+`generation`. The requests about a
 plan name it in ObjOp's `id`: `CLAIM` takes it over once its lease has run out
 (`-EBUSY` before that), `RENEW` extends the lease and tells the operation's
 state, `PUBLISH`, `CLOSE` and `ABORT` move the plan on, all four with the
@@ -1351,10 +1360,11 @@ revisions of the membership record it starts from and of those of the change.
      +-------+
 ```
 
-### ObjRelease — 40 bytes
+### ObjRelease — 42 bytes + location
 
 A copy `OBJ_PLAN_RELEASES` reports: the plan that left it behind, the OST it is
-on and the chunk's `offset`.
+on and the chunk's `offset`. `location_len` bytes of the OST's location follow,
+none for an OST the topology no longer has.
 
 ```text
      +0         +1         +2         +3         +4         +5         +6         +7
@@ -1374,6 +1384,8 @@ on and the chunk's `offset`.
  32  |                                    uint64_t offset                                    |
      |                                                                                       |
      +---------------------------------------------------------------------------------------+
+ 40  |     location_len      |
+     +-----------------------+
 ```
 
 ### ObjRenewed — 1 byte

@@ -497,8 +497,9 @@ sequenceDiagram
 - A resize to the size the object already has is answered `done` at its
   start: there is no operation to run or to wait for, whatever else the object
   is in the middle of.
-- The owner does not change while the operation runs (`OBJ_TRANSFER` is
-  `-EBUSY`), and a removal takes the reserved chunks with it.
+- The owner does not change while an operation of any type is not done
+  (`OBJ_TRANSFER` is `-EBUSY`): the copies it makes are not in the layout a
+  transfer writes the owner to. A removal takes the reserved chunks with it.
 
 
 ## Wire protocol: one protocol, role subsets

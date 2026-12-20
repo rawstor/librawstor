@@ -70,7 +70,8 @@ void enter_topology(
 
 ObjectEnv::ObjectEnv(
     unsigned int mds_port, unsigned int ost_port,
-    const std::vector<mdsserver::TopologyOST>& extra_backends
+    const std::vector<mdsserver::TopologyOST>& extra_backends,
+    unsigned int plan_lease
 ) :
     _ost_listen_fd(-1),
     _ost_wake_write_fd(-1),
@@ -138,10 +139,14 @@ ObjectEnv::ObjectEnv(
 
     std::string mds_db = "sqlite://" + (_mds_dir.path() / "mds.db").string();
     _mds_thread = spawn_server(
-        [fd = _mds_listen_fd, mds_db, topology,
+        [fd = _mds_listen_fd, mds_db, topology, plan_lease,
          mds_wake_read_fd](std::shared_ptr<std::promise<void>> ready) mutable {
             try {
-                mdsserver::ObjectStore store(mds_db, test_mds_opts());
+                mdsserver::Opts opts = test_mds_opts();
+                if (plan_lease != 0) {
+                    opts.plan_lease = plan_lease;
+                }
+                mdsserver::ObjectStore store(mds_db, opts);
                 enter_topology(store, topology, RawstorLocationInfo{123, 456});
                 mdsserver::Server s(256, fd, store, mds_wake_read_fd);
                 ready->set_value();
@@ -162,20 +167,26 @@ ObjectEnv::~ObjectEnv() {
     // constructor doc comments: wake_fd is only ever read from, so the
     // one write byte each expects is exactly the "stop" signal
     // main.cpp's own SIGINT/SIGTERM handlers send in production.
+    stop_ost();
+    stop_mds();
+}
+
+void ObjectEnv::stop_ost() {
     char byte = 0;
     if (_ost_wake_write_fd != -1) {
         ssize_t ignored = write(_ost_wake_write_fd, &byte, 1);
         (void)ignored;
     }
-    stop_mds();
     if (_ost_thread.joinable()) {
         _ost_thread.join();
     }
     if (_ost_wake_write_fd != -1) {
         close(_ost_wake_write_fd);
+        _ost_wake_write_fd = -1;
     }
     if (_ost_listen_fd != -1) {
         close(_ost_listen_fd);
+        _ost_listen_fd = -1;
     }
 }
 

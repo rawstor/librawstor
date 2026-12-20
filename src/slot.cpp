@@ -156,7 +156,9 @@ RawstdUUID new_idempotency_key() {
 // ECONNABORTED instead, which stays retryable).
 // A stale epoch (ESTALE) also rejects the request permanently: reconnecting
 // cannot make that epoch current. EILSEQ marks malformed persisted metadata;
-// reconnecting cannot repair its encoding. A refusal for lack of rights (EPERM,
+// reconnecting cannot repair its encoding. The MDS answers ENODATA when a plan
+// has nothing to change in a chunk: asking again finds the same. A refusal for
+// lack of rights (EPERM,
 // EACCES) is the server's answer to what was asked, not a fault of the
 // connection: asking again changes nothing. The same goes for a backend out
 // of space (ENOSPC): it stays full until someone frees space, and every retry
@@ -173,7 +175,8 @@ bool is_permanent_backend_error(int error) {
     return error == ENOENT || error == EEXIST || error == EINVAL ||
            error == ENOTSUP || error == EOPNOTSUPP || error == ENOSYS ||
            error == ECANCELED || error == ESTALE || error == EILSEQ ||
-           error == EPERM || error == EACCES || error == ENOSPC;
+           error == EPERM || error == EACCES || error == ENOSPC ||
+           error == ENODATA;
 }
 
 } // namespace rawstor
@@ -872,7 +875,7 @@ void Slot::_finish(rawstor::telemetry::TimePoint t_call) {
     rawstor::telemetry::record_lat(lat);
 }
 
-template <typename Owner, typename T, typename... Args>
+template <int... answers, typename Owner, typename T, typename... Args>
 rawstd::Task<T> Slot::_with_retry(
     const char* func_name, rawstd::TraceEvent& trace_event,
     rawstd::Task<T> (Owner::*method)(Args...),
@@ -983,6 +986,10 @@ rawstd::Task<T> Slot::_with_retry(
                 RAWSTD_TRACE_EVENT_MESSAGE(
                     trace_event, "result = 0, error = %d\n", error
                 );
+            }
+
+            if (((error == answers) || ...)) {
+                throw;
             }
 
             if (is_permanent_backend_error(error)) {
@@ -2068,6 +2075,24 @@ Slot::resolve_targets(const RawstdUUID& id, const RawstdUUID& version_id) {
     }
 }
 
+rawstd::Task<mds::WireShape> Slot::resolve_shape(const RawstdUUID& id) {
+    const char* func_name = __FUNCTION__;
+    rawstd::TraceEvent trace_event =
+        RAWSTD_TRACE_EVENT('c', "%s()\n", func_name);
+    rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
+
+    try {
+        mds::WireShape result = co_await _with_retry(
+            func_name, trace_event, &Backend::resolve_shape, id
+        );
+        _finish(t_call);
+        co_return result;
+    } catch (...) {
+        _finish(t_call);
+        throw;
+    }
+}
+
 rawstd::Task<mds::WireChunkMembership> Slot::resolve_membership(
     const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision
 ) {
@@ -2083,6 +2108,243 @@ rawstd::Task<mds::WireChunkMembership> Slot::resolve_membership(
         );
         _finish(t_call);
         co_return result;
+    } catch (...) {
+        _finish(t_call);
+        throw;
+    }
+}
+
+rawstd::Task<mds::Operation> Slot::operation_start_migrate(
+    const RawstdUUID& id, const RawstdUUID& operation_id,
+    const RawstdUUID& from_ost, const RawstdUUID& to_ost
+) {
+    const char* func_name = __FUNCTION__;
+    rawstd::TraceEvent trace_event =
+        RAWSTD_TRACE_EVENT('c', "%s()\n", func_name);
+    rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
+
+    try {
+        auto result = co_await _with_retry<EAGAIN, EBUSY>(
+            func_name, trace_event, &Backend::operation_start_migrate, id,
+            operation_id, from_ost, to_ost
+        );
+        _finish(t_call);
+        co_return result;
+    } catch (...) {
+        _finish(t_call);
+        throw;
+    }
+}
+
+rawstd::Task<mds::Operation> Slot::operation_start_mirrors(
+    const RawstdUUID& id, const RawstdUUID& operation_id, uint8_t width
+) {
+    const char* func_name = __FUNCTION__;
+    rawstd::TraceEvent trace_event =
+        RAWSTD_TRACE_EVENT('c', "%s()\n", func_name);
+    rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
+
+    try {
+        auto result = co_await _with_retry<EAGAIN, EBUSY>(
+            func_name, trace_event, &Backend::operation_start_mirrors, id,
+            operation_id, width
+        );
+        _finish(t_call);
+        co_return result;
+    } catch (...) {
+        _finish(t_call);
+        throw;
+    }
+}
+
+rawstd::Task<mds::Operation> Slot::operation_start_resize(
+    const RawstdUUID& id, const RawstdUUID& operation_id, uint64_t size
+) {
+    const char* func_name = __FUNCTION__;
+    rawstd::TraceEvent trace_event =
+        RAWSTD_TRACE_EVENT('c', "%s()\n", func_name);
+    rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
+
+    try {
+        auto result = co_await _with_retry<EBUSY>(
+            func_name, trace_event, &Backend::operation_start_resize, id,
+            operation_id, size
+        );
+        _finish(t_call);
+        co_return result;
+    } catch (...) {
+        _finish(t_call);
+        throw;
+    }
+}
+
+rawstd::Task<mds::OperationState>
+Slot::operation_abort(const RawstdUUID& id, const RawstdUUID& operation_id) {
+    const char* func_name = __FUNCTION__;
+    rawstd::TraceEvent trace_event =
+        RAWSTD_TRACE_EVENT('c', "%s()\n", func_name);
+    rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
+
+    try {
+        auto result = co_await _with_retry(
+            func_name, trace_event, &Backend::operation_abort, id, operation_id
+        );
+        _finish(t_call);
+        co_return result;
+    } catch (...) {
+        _finish(t_call);
+        throw;
+    }
+}
+
+rawstd::Task<mds::OperationState>
+Slot::operation_finish(const RawstdUUID& id, const RawstdUUID& operation_id) {
+    const char* func_name = __FUNCTION__;
+    rawstd::TraceEvent trace_event =
+        RAWSTD_TRACE_EVENT('c', "%s()\n", func_name);
+    rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
+
+    try {
+        auto result = co_await _with_retry(
+            func_name, trace_event, &Backend::operation_finish, id, operation_id
+        );
+        _finish(t_call);
+        co_return result;
+    } catch (...) {
+        _finish(t_call);
+        throw;
+    }
+}
+
+rawstd::Task<mds::Plan> Slot::plan_create(
+    const RawstdUUID& id, uint64_t offset, const RawstdUUID& operation_id,
+    const RawstdUUID& owner
+) {
+    const char* func_name = __FUNCTION__;
+    rawstd::TraceEvent trace_event =
+        RAWSTD_TRACE_EVENT('c', "%s()\n", func_name);
+    rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
+
+    try {
+        auto result = co_await _with_retry<EBUSY>(
+            func_name, trace_event, &Backend::plan_create, id, offset,
+            operation_id, owner
+        );
+        _finish(t_call);
+        co_return result;
+    } catch (...) {
+        _finish(t_call);
+        throw;
+    }
+}
+
+rawstd::Task<mds::PlanState>
+Slot::plan_publish(const RawstdUUID& plan_id, uint64_t generation) {
+    const char* func_name = __FUNCTION__;
+    rawstd::TraceEvent trace_event =
+        RAWSTD_TRACE_EVENT('c', "%s()\n", func_name);
+    rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
+
+    try {
+        auto result = co_await _with_retry(
+            func_name, trace_event, &Backend::plan_publish, plan_id, generation
+        );
+        _finish(t_call);
+        co_return result;
+    } catch (...) {
+        _finish(t_call);
+        throw;
+    }
+}
+
+rawstd::Task<mds::PlanState>
+Slot::plan_close(const RawstdUUID& plan_id, uint64_t generation) {
+    const char* func_name = __FUNCTION__;
+    rawstd::TraceEvent trace_event =
+        RAWSTD_TRACE_EVENT('c', "%s()\n", func_name);
+    rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
+
+    try {
+        auto result = co_await _with_retry(
+            func_name, trace_event, &Backend::plan_close, plan_id, generation
+        );
+        _finish(t_call);
+        co_return result;
+    } catch (...) {
+        _finish(t_call);
+        throw;
+    }
+}
+
+rawstd::Task<mds::PlanState>
+Slot::plan_abort(const RawstdUUID& plan_id, uint64_t generation) {
+    const char* func_name = __FUNCTION__;
+    rawstd::TraceEvent trace_event =
+        RAWSTD_TRACE_EVENT('c', "%s()\n", func_name);
+    rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
+
+    try {
+        auto result = co_await _with_retry(
+            func_name, trace_event, &Backend::plan_abort, plan_id, generation
+        );
+        _finish(t_call);
+        co_return result;
+    } catch (...) {
+        _finish(t_call);
+        throw;
+    }
+}
+
+rawstd::Task<mds::OperationState>
+Slot::plan_renew(const RawstdUUID& plan_id, uint64_t generation) {
+    const char* func_name = __FUNCTION__;
+    rawstd::TraceEvent trace_event =
+        RAWSTD_TRACE_EVENT('c', "%s()\n", func_name);
+    rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
+
+    try {
+        auto result = co_await _with_retry(
+            func_name, trace_event, &Backend::plan_renew, plan_id, generation
+        );
+        _finish(t_call);
+        co_return result;
+    } catch (...) {
+        _finish(t_call);
+        throw;
+    }
+}
+
+rawstd::Task<std::vector<mds::WireRelease>>
+Slot::plan_releases(const RawstdUUID& id) {
+    const char* func_name = __FUNCTION__;
+    rawstd::TraceEvent trace_event =
+        RAWSTD_TRACE_EVENT('c', "%s()\n", func_name);
+    rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
+
+    try {
+        std::vector<mds::WireRelease> result = co_await _with_retry(
+            func_name, trace_event, &Backend::plan_releases, id
+        );
+        _finish(t_call);
+        co_return result;
+    } catch (...) {
+        _finish(t_call);
+        throw;
+    }
+}
+
+rawstd::Task<void>
+Slot::plan_released(const RawstdUUID& plan_id, const RawstdUUID& ost_id) {
+    const char* func_name = __FUNCTION__;
+    rawstd::TraceEvent trace_event =
+        RAWSTD_TRACE_EVENT('c', "%s()\n", func_name);
+    rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
+
+    try {
+        co_await _with_retry(
+            func_name, trace_event, &Backend::plan_released, plan_id, ost_id
+        );
+        _finish(t_call);
     } catch (...) {
         _finish(t_call);
         throw;

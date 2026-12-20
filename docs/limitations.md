@@ -39,6 +39,22 @@ deciding how to deploy.
   database owned by one `rawstor-mds` per cluster. It is not in the data path,
   and the layout can be rebuilt from the OSTs with `rawstor-mds --reconstruct`.
   See [MDS design](mds.md#mds-server-v1-single-instance).
+- **A finished migration is not checked against the layout.** A run reports
+  what its own pass over the chunks did, and the MDS does not verify that the
+  object left the location: a resize that finishes while another run of the
+  same migration still works can put a new chunk there. Give the location
+  weight 0 before migrating off it, and check it holds nothing of the object
+  before taking it away. See [Migration](migration.md#weight-0-and-draining).
+- **No migration with mTLS.** `rawstor object migrate` takes an `admin`
+  certificate, and the command itself copies the data, which a provider may not
+  read or write; so the new copy is not filled and the chunk stays where it was.
+  Growing the mirrors works with a `manager` certificate of the account, not
+  with `admin`. See [Migration](migration.md#executor).
+- **An object UUID is not reserved for its owner.** An account that knows the
+  UUID of another one's object can allocate a copy under it on an OST that holds
+  none, and the owner is then refused there: creating the object, or a migration
+  or a change of mirrors that places a copy on that OST, fails. See
+  [Accounts](accounts.md#planned-allocation-namespace-isolation).
 - **Membership by heartbeat only.** The topology is the OSTs that register
   with the MDS; one that has not registered for three heartbeat intervals is
   unavailable, whether it is down or only cut off from the MDS. Any holder of
@@ -46,9 +62,15 @@ deciding how to deploy.
   moved when an OST is added, or when an OST changes its failure domain.
 - **Grow-only resize.** `rawstor object resize` can grow an object by whole chunks;
   shrinking is refused.
-- **An interrupted resize holds the object.** Until a resize of the same size
-  finishes it, another resize, an ownership transfer and a change of members are
-  refused with `-EBUSY`.
+- **An interrupted operation holds the object.** Until the same resize,
+  migration or change of mirrors is run again and finishes it, another resize,
+  an ownership transfer and another change of members are refused with
+  `-EBUSY`.
+- **A transfer does not reach the copies still to be released.** A copy a
+  migration or a change of mirrors could not release, on a location that was out
+  of reach, keeps the owner it had until a later run releases it. The former
+  owner can still read it there: it holds nothing written after the copy left
+  the chunk. See [Migration](migration.md#when-a-run-gets-stuck).
 - **`--insecure` has no authentication.** A service run with `--insecure`
   speaks plaintext and serves anyone who can reach its port; without it every
   port requires mTLS ([Security](security.md)). Run insecure services on a

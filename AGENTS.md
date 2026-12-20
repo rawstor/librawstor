@@ -226,8 +226,6 @@ store is either a local `file://` directory or a `rawstor-ost`
   internal refactors, test-only changes, or comment/doc tweaks. Keep each
   entry to one short sentence; save the "why" and implementation detail
   for the commit message, not the changelog.
-- Never push, including to a new branch. Commit locally and stop there —
-  the user reviews what's about to be pushed and pushes it themselves.
 - Do not add a `Claude-Session:` (or similar session/tool attribution)
   trailer to commit messages in this repo.
 - Never make Claude (or any AI tool) an author or co-author of a commit:

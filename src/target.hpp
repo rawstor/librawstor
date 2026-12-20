@@ -14,11 +14,25 @@
 #include <rawstd/uuid.h>
 
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
 
 namespace rawstor {
+
+// What a change of an object's chunks has done: a migration, or a change of the
+// number of mirrors.
+struct MigrateResult {
+    uint64_t moved = 0;
+    // The chunks with no slot on the location the object leaves.
+    uint64_t skipped = 0;
+    // The offsets of the chunks that could not be changed.
+    std::vector<uint64_t> failed;
+    // The chunks a cancellation left as they were: the ones not started and
+    // the ones whose plan it gave up.
+    uint64_t left = 0;
+};
 
 // A target URI's own trailing path identity, in one of three shapes:
 // - Physical, with a bound version: `/<uuid>/<offset>/<version_id>`
@@ -372,6 +386,42 @@ public:
     // single mds:// one (mds::Backend::resize()); see Backend::resize()'s
     // own doc comment.
     rawstd::Task<void> resize(rawio::Queue& queue, uint64_t new_size) const;
+
+    // Moves the slots of every chunk of an mds:// object off the location
+    // `from` to `to` (nil: placed by the MDS), one plan per chunk
+    // (docs/migration.md, "Migrating a disk"); EINVAL for any other target.
+    // The operation is recorded in the MDS, so a command repeated after a
+    // kill resumes what the first one left, once the lease of the first run
+    // on the operation lapsed; while another run holds it, the call waits,
+    // and fails with EBUSY after two minutes.
+    //
+    // `parallel` chunks are changed at a time, and a chunk is tried `attempts`
+    // times before its plan is given up. `cancelled`, unless empty, is asked
+    // between chunks and while a fill waits; once it says yes no chunk is
+    // started, the plans under way before their commit are given up and the
+    // ones past it are finished (docs/migration.md, "Stopping a run").
+    // `progress`, unless empty, is called after each batch of chunks with the
+    // number of chunks dealt with (changed, skipped, failed or left) and the
+    // number of the object's chunks.
+    rawstd::Task<MigrateResult> migrate(
+        rawio::Queue& queue, const RawstdUUID& from, const RawstdUUID& to,
+        unsigned int parallel, unsigned int attempts,
+        const std::function<bool()>& cancelled,
+        const std::function<void(uint64_t done, uint64_t total)>& progress
+    ) const;
+
+    // Gives every chunk of an mds:// object `width` data copies: grows the
+    // chunks that have fewer and shrinks the ones that have more
+    // (docs/migration.md, "Changing the number of mirrors"), skipping the ones
+    // that have that many; EINVAL for any other target. A run that fails to
+    // change a chunk, or is stopped, gives the operation up, so that the width
+    // of the object stays what it was. The rest of the arguments are
+    // migrate()'s.
+    rawstd::Task<MigrateResult> mirrors(
+        rawio::Queue& queue, unsigned int width, unsigned int parallel,
+        unsigned int attempts, const std::function<bool()>& cancelled,
+        const std::function<void(uint64_t done, uint64_t total)>& progress
+    ) const;
 
     // Makes `account` the owner of the object (docs/accounts.md): of every
     // member's own record and the MDS layout for an mds:// target. EINVAL for

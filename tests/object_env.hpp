@@ -59,7 +59,10 @@ public:
     // comment on how.
     ObjectEnv(
         unsigned int mds_port, unsigned int ost_port,
-        const std::vector<mdsserver::TopologyOST>& extra_backends = {}
+        const std::vector<mdsserver::TopologyOST>& extra_backends = {},
+        // How long the MDS holds a chunk plan for its owner; 0 keeps the
+        // default.
+        unsigned int plan_lease = 0
     );
     ObjectEnv(const ObjectEnv&) = delete;
     ObjectEnv(ObjectEnv&&) = delete;
@@ -72,6 +75,8 @@ public:
     // environment is built under this location.
     std::string location() const;
     void stop_mds();
+    // The OST stops answering: its connections drop and no new one is taken.
+    void stop_ost();
 };
 
 } // namespace tests

@@ -2,9 +2,11 @@
 // rawstor-mds (include/rawstor/protocol.h), against a real server.
 
 #include "chunk.hpp"
+#include "chunk_move.hpp"
 #include "mds_backend.hpp"
 #include "object.hpp"
 #include "object_env.hpp"
+#include "opts.h"
 #include "rawio_sync.hpp"
 #include "slot.hpp"
 #include "target.hpp"
@@ -292,12 +294,21 @@ protected:
         const Response response =
             _mds.request(RAWSTOR_CMD_OBJ_PLAN_RELEASES, op(_id));
         EXPECT_GE(response.res, 0);
-        std::vector<RawstorFrameObjReleasePayload> ret(
-            response.data.size() / sizeof(RawstorFrameObjReleasePayload)
-        );
-        if (!ret.empty()) {
-            memcpy(ret.data(), response.data.data(), response.data.size());
+        std::vector<RawstorFrameObjReleasePayload> ret;
+        for (size_t at = 0; at + sizeof(RawstorFrameObjReleasePayload) <=
+                            response.data.size();) {
+            RawstorFrameObjReleasePayload release{};
+            memcpy(&release, response.data.data() + at, sizeof(release));
+            EXPECT_GT(release.location_len, 0);
+            at += sizeof(release) + release.location_len;
+            ret.push_back(release);
         }
+        // The records and their locations are the whole reply.
+        size_t taken = 0;
+        for (const RawstorFrameObjReleasePayload& release : ret) {
+            taken += sizeof(release) + release.location_len;
+        }
+        EXPECT_EQ(taken, response.data.size());
         return ret;
     }
 };
@@ -535,7 +546,12 @@ protected:
     // The copy the object was created with, and the one it moves to.
     rawstd::URI _old = rawstd::URI("ost://127.0.0.1:8997");
     rawstd::URI _new;
-    RawstorFrameObjPlanPayload _plan{};
+    rawstor::mds::Plan _plan{};
+    // What the plan was made under.
+    RawstdUUID _operation_id{};
+    RawstdUUID _owner{};
+    // The location the object leaves.
+    RawstdUUID _from{};
     // The record of the old copy before the change.
     RawstorObjectMeta _before{};
 
@@ -556,10 +572,20 @@ protected:
         return ost;
     }
 
-    MoveTest() :
-        _local(local(_dir)),
-        _env(8996, 8997, {_local}),
-        _new(_dir.uri()) {
+    static rawstor::mdsserver::TopologyOST
+    at(rawstor::mdsserver::TopologyOST ost, const std::string& location) {
+        if (!location.empty()) {
+            ost.location = location;
+        }
+        return ost;
+    }
+
+    // `destination` is the address of the location the plan moves to; empty
+    // means a directory of the test's own.
+    explicit MoveTest(const std::string& destination = {}) :
+        _local(at(local(_dir), destination)),
+        _env(8996, 8997, {_local}, 1),
+        _new(_local.location) {
         _spec.size = chunk_size;
         _spec.chunk_size = chunk_size;
         _spec.width = 1;
@@ -585,21 +611,42 @@ protected:
 
     // An object on the OST, holding "before", and a plan to move it.
     void SetUp() override {
-        std::vector<rawstd::URI> copies;
-        while (copies.empty() || copies.front().scheme() != "ost") {
-            if (!copies.empty()) {
-                rawstor::Target t(rawstd::URI::uriv(object().c_str()));
-                run(*_queue, t.remove(*_queue));
-            }
+        prepare();
+        if (HasFatalFailure()) {
+            return;
+        }
+        allocate_new();
+    }
+
+    void prepare() {
+        // Placement is by the object's id: ids are drawn until one puts the
+        // object on the OST. A destination that answers nobody fails a
+        // creation placed on it.
+        const int max_tries = 100;
+        for (int tries = 1;; ++tries) {
             _id = make_id();
             rawstor::Target t(rawstd::URI::uriv(object().c_str()));
-            run(*_queue, t.create(*_queue, _spec));
+            try {
+                run(*_queue, t.create(*_queue, _spec));
+            } catch (const std::system_error&) {
+                // An MDS that refuses every object is a failure to report.
+                if (tries >= max_tries) {
+                    throw;
+                }
+                continue;
+            }
             auto mds = run(
                 *_queue,
                 rawstor::Slot::create(*_queue, rawstd::URI(_env.location()))
             );
-            copies = run(*_queue, mds->resolve_targets(_id));
+            const std::vector<rawstd::URI> copies =
+                run(*_queue, mds->resolve_targets(_id));
             run(*_queue, mds->close());
+            if (copies.front().str().starts_with(_old.str())) {
+                break;
+            }
+            run(*_queue, t.remove(*_queue));
+            ASSERT_LT(tries, max_tries) << "no object was placed on the OST";
         }
         write(*_queue, object(), "before");
         _before = meta(_old);
@@ -615,28 +662,22 @@ protected:
         ASSERT_GE(layout.data.size(), at + sizeof(slot));
         memcpy(&slot, layout.data.data() + at, sizeof(slot));
 
-        RawstorFrameObjOperationPayload operation{};
-        copy(_id, operation.id);
-        copy(make_id(), operation.idempotency_key);
-        copy(make_id(), operation.operation_id);
-        memcpy(operation.from_ost, slot.ost_id, sizeof(operation.from_ost));
-        copy(_local.id, operation.to_ost);
-        operation.type = RAWSTOR_OBJ_OPERATION_MIGRATE;
-        ASSERT_GE(
-            mds.request(RAWSTOR_CMD_OBJ_OPERATION_START, operation).res, 0
-        );
-        RawstorFrameObjPlanCreatePayload request{};
-        copy(_id, request.id);
-        copy(make_id(), request.idempotency_key);
-        memcpy(
-            request.operation_id, operation.operation_id,
-            sizeof(request.operation_id)
-        );
-        copy(make_id(), request.owner);
-        const Response plan = mds.request(RAWSTOR_CMD_OBJ_PLAN_CREATE, request);
-        ASSERT_GE(plan.res, 0);
-        _plan = plan.as<RawstorFrameObjPlanPayload>();
+        memcpy(_from.bytes, slot.ost_id, sizeof(_from.bytes));
+        auto moving =
+            run(*_queue,
+                rawstor::Slot::create(*_queue, rawstd::URI(_env.location())));
+        _operation_id = make_id();
+        _owner = make_id();
+        run(*_queue, moving->operation_start_migrate(
+                         _id, _operation_id, _from, _local.id
+                     ));
+        _plan =
+            run(*_queue, moving->plan_create(_id, 0, _operation_id, _owner));
+        run(*_queue, moving->close());
+    }
 
+    // The new copy made by hand, as an executor would.
+    void allocate_new() {
         RawstdUUID owner;
         memcpy(owner.bytes, _before.account_id, sizeof(owner.bytes));
         auto added = run(*_queue, rawstor::Slot::create(*_queue, _new));
@@ -663,17 +704,18 @@ protected:
             config.sync_history[0] = _before.config.sync_history[0] + 1;
         }
         memcpy(
-            config.revision, joint ? _plan.joint_revision : _plan.add_revision,
+            config.revision,
+            joint ? _plan.joint_revision.bytes : _plan.add_revision.bytes,
             sizeof(config.revision)
         );
         config.phase = phase;
-        memcpy(config.plan_id, _plan.plan_id, sizeof(config.plan_id));
+        memcpy(config.plan_id, _plan.plan_id.bytes, sizeof(config.plan_id));
         config.plan_gen = _plan.generation;
         config.source = _before.config.source;
         config.source.member = old;
         config.target = {};
         memcpy(
-            config.target.revision, _plan.joint_revision,
+            config.target.revision, _plan.joint_revision.bytes,
             sizeof(config.target.revision)
         );
         config.target.data = 1;
@@ -701,7 +743,8 @@ protected:
         RawstorObjectConfig config = held.config;
         config.epoch += 1;
         memcpy(
-            config.revision, _plan.settled_revision, sizeof(config.revision)
+            config.revision, _plan.settled_revision.bytes,
+            sizeof(config.revision)
         );
         config.phase = RAWSTOR_OBJECT_PHASE_SETTLED;
         config.source = config.target;
@@ -723,7 +766,9 @@ protected:
         for (RawstorCommandType cmd :
              {RAWSTOR_CMD_OBJ_PLAN_PUBLISH, RAWSTOR_CMD_OBJ_PLAN_CLOSE}) {
             ASSERT_GE(
-                mds.request(cmd, op(_plan.plan_id, {}, _plan.generation)).res, 0
+                mds.request(cmd, op(_plan.plan_id.bytes, {}, _plan.generation))
+                    .res,
+                0
             );
         }
     }
@@ -739,7 +784,7 @@ protected:
             const RawstorObjectMeta m = meta(location);
             EXPECT_EQ(
                 memcmp(
-                    m.config.revision, _plan.joint_revision,
+                    m.config.revision, _plan.joint_revision.bytes,
                     sizeof(m.config.revision)
                 ),
                 0
@@ -748,7 +793,750 @@ protected:
                 << location.str();
         }
     }
+
+    RawstdUUID account() const {
+        RawstdUUID ret;
+        memcpy(ret.bytes, _before.account_id, sizeof(ret.bytes));
+        return ret;
+    }
+
+    bool gone(const rawstd::URI& location) {
+        return meta(location).state == RAWSTOR_OBJECT_SYNC_STATE_UNREACHABLE;
+    }
 };
+
+// The same move, carried out by the executor instead of by hand.
+class ExecutorTest : public MoveTest {
+protected:
+    void SetUp() override { prepare(); }
+
+    void move() {
+        rawstor::ChunkMove executor(
+            *_queue, rawstd::URI(_env.location()), _plan
+        );
+        run(*_queue, executor.run(account()));
+    }
+};
+
+TEST_F(ExecutorTest, a_one_copy_chunk_is_moved_to_the_new_location) {
+    move();
+    const RawstorObjectMeta held = meta(_new);
+    EXPECT_EQ(held.config.phase, RAWSTOR_OBJECT_PHASE_SETTLED);
+    EXPECT_EQ(
+        memcmp(
+            held.config.revision, _plan.settled_revision.bytes,
+            sizeof(held.config.revision)
+        ),
+        0
+    );
+    EXPECT_EQ(held.config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    EXPECT_EQ(read(*_queue, copy_target(_new)), "before");
+    EXPECT_EQ(read(*_queue, object()), "before");
+    write(*_queue, object(), "after!");
+    EXPECT_EQ(read(*_queue, object()), "after!");
+    EXPECT_EQ(read(*_queue, copy_target(_new)), "after!");
+}
+
+// The command: the operation and the plan of the chunk are the ones the
+// fixture made, which the run takes over; a second run finds nothing to move.
+TEST_F(ExecutorTest, an_object_is_migrated_by_the_command_and_again_is_not) {
+    const rawstor::MigrateResult first =
+        run(*_queue, rawstor::Target(rawstd::URI::uriv(object().c_str()))
+                         .migrate(*_queue, _from, _local.id, 1, 1, {}, {}));
+    EXPECT_EQ(first.moved, 1u);
+    EXPECT_TRUE(first.failed.empty());
+    EXPECT_EQ(read(*_queue, copy_target(_new)), "before");
+    EXPECT_EQ(read(*_queue, object()), "before");
+
+    const rawstor::MigrateResult second =
+        run(*_queue, rawstor::Target(rawstd::URI::uriv(object().c_str()))
+                         .migrate(*_queue, _from, _local.id, 1, 1, {}, {}));
+    EXPECT_EQ(second.moved, 0u);
+    EXPECT_EQ(second.skipped, 1u);
+    EXPECT_TRUE(second.failed.empty());
+}
+
+// What the progress callback of the public call was told last.
+std::pair<uint64_t, uint64_t> last_progress;
+
+// The same through the public call, which the CLI makes.
+TEST_F(ExecutorTest, the_public_call_migrates_an_object) {
+    RawstdUUIDString from, to;
+    rawstd_uuid_to_string(&_from, &from);
+    rawstd_uuid_to_string(&_local.id, &to);
+    const std::string target = object();
+    EXPECT_EQ(
+        rawstor::tests::sync_run(
+            _queue.get(),
+            [&](auto cb, void* data) {
+                return rawstor_target_migrate(
+                    _queue.get(), target.c_str(), from, to, nullptr,
+                    [](uint64_t done, uint64_t total, void*) {
+                        last_progress = {done, total};
+                    },
+                    cb, data
+                );
+            }
+        ),
+        1
+    );
+    EXPECT_EQ(last_progress, (std::pair<uint64_t, uint64_t>{1, 1}));
+    EXPECT_EQ(read(*_queue, copy_target(_new)), "before");
+    // What is not a UUID is refused before anything is asked of the MDS.
+    EXPECT_EQ(
+        rawstor_target_migrate(
+            _queue.get(), target.c_str(), "not-a-uuid", nullptr, nullptr,
+            nullptr, [](ssize_t, void*) { return 0; }, nullptr
+        ),
+        -EINVAL
+    );
+}
+
+// An object of one chunk, `width` copies, on four locations (the OST of the
+// environment and three directories), holding "mirror".
+struct MirroredObject {
+    rawstor::tests::TmpDir dirs[3];
+    rawstor::tests::ObjectEnv env;
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(16);
+    RawstorObjectSpec spec{};
+    RawstdUUID id = make_id();
+    RawstdUUIDString text{};
+    std::string object;
+    std::unique_ptr<rawstor::Slot> mds;
+
+    static std::vector<rawstor::mdsserver::TopologyOST>
+    extra(const rawstor::tests::TmpDir (&dirs)[3]) {
+        const char* ids[3] = {
+            "018f4e2a-0000-7000-8000-000000000011",
+            "018f4e2a-0000-7000-8000-000000000012",
+            "018f4e2a-0000-7000-8000-000000000013"
+        };
+        const char* hosts[3] = {"host2", "host3", "host4"};
+        std::vector<rawstor::mdsserver::TopologyOST> ret;
+        for (size_t i = 0; i < 3; ++i) {
+            rawstor::mdsserver::TopologyOST ost{};
+            if (rawstd_uuid_from_string(&ost.id, ids[i]) < 0) {
+                RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+            }
+            ost.location = dirs[i].uri();
+            ost.weight = 100;
+            ost.path[0] = "dc1";
+            ost.path[1] = "row1";
+            ost.path[2] = "rack1";
+            ost.path[3] = hosts[i];
+            ret.push_back(ost);
+        }
+        return ret;
+    }
+
+    MirroredObject(
+        unsigned int width, unsigned int mds_port, unsigned int plan_lease = 0
+    ) :
+        env(mds_port, mds_port + 1, extra(dirs), plan_lease) {
+        spec.size = chunk_size;
+        spec.chunk_size = chunk_size;
+        spec.width = width;
+        spec.failure_domain = RAWSTOR_OBJ_DOMAIN_OST;
+        rawstd_uuid_to_string(&id, &text);
+        object = env.location() + "/" + text;
+        rawstor::Target t(rawstd::URI::uriv(object.c_str()));
+        run(*queue, t.create(*queue, spec));
+        write(*queue, object, "mirror");
+        mds =
+            run(*queue,
+                rawstor::Slot::create(*queue, rawstd::URI(env.location())));
+    }
+
+    ~MirroredObject() { run(*queue, mds->close()); }
+
+    rawstor::mds::WireChunkMembership layout() {
+        return run(*queue, mds->resolve_membership(id, 0, {}));
+    }
+
+    static size_t data_slots(const rawstor::mds::WireChunkMembership& m) {
+        return static_cast<size_t>(
+            std::count_if(m.slots.begin(), m.slots.end(), [](const auto& slot) {
+                return slot.member_role == RAWSTOR_MEMBER_DATA;
+            })
+        );
+    }
+
+    // Every copy holds what was written, and the object takes writes.
+    void check_whole(const rawstor::mds::WireChunkMembership& m) {
+        EXPECT_EQ(m.membership.phase, RAWSTOR_OBJECT_PHASE_SETTLED);
+        for (const auto& slot : m.slots) {
+            if (slot.member_role != RAWSTOR_MEMBER_DATA) {
+                continue;
+            }
+            const std::string location =
+                rawstor::mds::slot_location(slot).str();
+            EXPECT_EQ(
+                read(
+                    *queue, location + "/" + text,
+                    RAWSTOR_FORCE | RAWSTOR_READONLY
+                ),
+                "mirror"
+            ) << location;
+        }
+        EXPECT_EQ(read(*queue, object), "mirror");
+        write(*queue, object, "again!");
+        EXPECT_EQ(read(*queue, object), "again!");
+    }
+};
+
+// A mirrored chunk on four locations: its member `leaving_index` is replaced,
+// whether a copy or the witness of an even width.
+void mirrored_move(
+    unsigned int width, size_t members, size_t leaving_index,
+    unsigned int mds_port
+) {
+    MirroredObject o(width, mds_port);
+    const auto before = o.layout();
+    ASSERT_EQ(before.slots.size(), members);
+    const RawstdUUID leaving = before.slots[leaving_index].ost_id;
+
+    const rawstor::MigrateResult moved =
+        run(*o.queue,
+            rawstor::Target(rawstd::URI::uriv(o.object.c_str()))
+                .migrate(*o.queue, leaving, RawstdUUID{}, 1, 1, {}, {}));
+    EXPECT_EQ(moved.moved, 1u);
+    EXPECT_TRUE(moved.failed.empty());
+
+    const auto after = o.layout();
+    ASSERT_EQ(after.slots.size(), members);
+    for (const auto& slot : after.slots) {
+        EXPECT_NE(rawstd_uuid_cmp(&slot.ost_id, &leaving), 0);
+    }
+    o.check_whole(after);
+}
+
+// The number of data copies changed: the witness follows the parity.
+void mirrors_change(
+    unsigned int from_width, unsigned int to_width, size_t members_after,
+    unsigned int mds_port
+) {
+    MirroredObject o(from_width, mds_port);
+    const rawstor::MigrateResult changed =
+        run(*o.queue, rawstor::Target(rawstd::URI::uriv(o.object.c_str()))
+                          .mirrors(*o.queue, to_width, 1, 1, {}, {}));
+    EXPECT_EQ(changed.moved, 1u);
+    EXPECT_TRUE(changed.failed.empty());
+
+    const auto after = o.layout();
+    EXPECT_EQ(after.slots.size(), members_after);
+    EXPECT_EQ(MirroredObject::data_slots(after), to_width);
+    o.check_whole(after);
+
+    // The width is the object's own now: the same call finds nothing to do.
+    const rawstor::MigrateResult again =
+        run(*o.queue, rawstor::Target(rawstd::URI::uriv(o.object.c_str()))
+                          .mirrors(*o.queue, to_width, 1, 1, {}, {}));
+    EXPECT_EQ(again.moved, 0u);
+    EXPECT_EQ(again.skipped, 1u);
+}
+
+TEST(MirrorMoveTest, a_member_of_a_mirrored_chunk_is_replaced) {
+    mirrored_move(3, 3, 0, 8884);
+}
+
+// An even width has a witness: it moves like a copy, with nothing to fill.
+TEST(MirrorMoveTest, the_witness_of_a_mirrored_chunk_is_replaced) {
+    mirrored_move(2, 3, 2, 8886);
+}
+
+// 2 -> 3 copies: a copy is added and the witness, not needed any more, goes.
+TEST(MirrorMoveTest, a_third_copy_replaces_the_witness) {
+    mirrors_change(2, 3, 3, 8888);
+}
+
+// 3 -> 2 copies: a copy goes and a witness comes.
+TEST(MirrorMoveTest, a_copy_gives_way_to_a_witness) {
+    mirrors_change(3, 2, 3, 8890);
+}
+
+// A stop asked for once the plan exists, before its first step: the plan is
+// given up, the chunk is as it was, and the next plain run moves it.
+TEST(MirrorMoveTest, a_cancelled_run_gives_its_plan_up_and_the_next_one_moves) {
+    MirroredObject o(3, 8894);
+    const RawstdUUID leaving = o.layout().slots[0].ost_id;
+    unsigned int asked = 0;
+    std::function<bool()> cancelled = [&asked] { return ++asked > 1; };
+    uint64_t seen_done = 0;
+    std::function<void(uint64_t, uint64_t)> progress =
+        [&seen_done](uint64_t done, uint64_t) { seen_done = done; };
+    const rawstor::MigrateResult stopped = run(
+        *o.queue,
+        rawstor::Target(rawstd::URI::uriv(o.object.c_str()))
+            .migrate(*o.queue, leaving, RawstdUUID{}, 1, 1, cancelled, progress)
+    );
+    EXPECT_EQ(stopped.moved, 0u);
+    EXPECT_EQ(stopped.left, 1u);
+    EXPECT_TRUE(stopped.failed.empty());
+    EXPECT_EQ(seen_done, 1u);
+    EXPECT_EQ(o.layout().membership.phase, RAWSTOR_OBJECT_PHASE_SETTLED);
+    EXPECT_EQ(read(*o.queue, o.object), "mirror");
+
+    const rawstor::MigrateResult again =
+        run(*o.queue,
+            rawstor::Target(rawstd::URI::uriv(o.object.c_str()))
+                .migrate(*o.queue, leaving, RawstdUUID{}, 1, 1, {}, {}));
+    EXPECT_EQ(again.moved, 1u);
+    EXPECT_TRUE(again.failed.empty());
+    o.check_whole(o.layout());
+}
+
+// A flag set before the call: no chunk is started.
+TEST(MirrorMoveTest, a_run_cancelled_before_it_starts_changes_nothing) {
+    MirroredObject o(3, 8898);
+    std::function<bool()> cancelled = [] { return true; };
+    const rawstor::MigrateResult stopped =
+        run(*o.queue, rawstor::Target(rawstd::URI::uriv(o.object.c_str()))
+                          .migrate(
+                              *o.queue, o.layout().slots[0].ost_id,
+                              RawstdUUID{}, 1, 1, cancelled, {}
+                          ));
+    EXPECT_EQ(stopped.moved, 0u);
+    EXPECT_EQ(stopped.left, 1u);
+    o.check_whole(o.layout());
+}
+
+// The same through the public call, which the CLI makes.
+TEST(MirrorMoveTest, the_public_call_changes_the_number_of_copies) {
+    MirroredObject o(2, 8892);
+    EXPECT_EQ(
+        rawstor::tests::sync_run(
+            o.queue.get(),
+            [&](auto cb, void* data) {
+                return rawstor_target_mirrors(
+                    o.queue.get(), o.object.c_str(), 3, nullptr, nullptr, cb,
+                    data
+                );
+            }
+        ),
+        1
+    );
+    const auto after = o.layout();
+    EXPECT_EQ(MirroredObject::data_slots(after), 3u);
+    o.check_whole(after);
+    EXPECT_EQ(
+        rawstor_target_mirrors(
+            o.queue.get(), o.object.c_str(), 0, nullptr, nullptr,
+            [](ssize_t, void*) { return 0; }, nullptr
+        ),
+        -EINVAL
+    );
+}
+
+// Giving a plan up, from the three places it can stand in.
+class AbortTest : public MoveTest {
+protected:
+    bool abort_plan() {
+        rawstor::ChunkMove executor(
+            *_queue, rawstd::URI(_env.location()), _plan
+        );
+        return run(*_queue, executor.abort());
+    }
+
+    bool
+    revision_is(const rawstd::URI& location, const uint8_t (&revision)[16]) {
+        return memcmp(meta(location).config.revision, revision, 16) == 0;
+    }
+};
+
+TEST_F(
+    AbortTest, a_plan_that_decided_nothing_is_given_up_and_its_copy_released
+) {
+    EXPECT_TRUE(abort_plan());
+    EXPECT_TRUE(gone(_new));
+    EXPECT_EQ(read(*_queue, object()), "before");
+    write(*_queue, object(), "after!");
+    EXPECT_EQ(read(*_queue, object()), "after!");
+}
+
+TEST_F(AbortTest, a_plan_after_its_add_is_given_up_over_the_old_voters) {
+    decide(_old, RAWSTOR_OBJECT_PHASE_ADD, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    decide(_new, RAWSTOR_OBJECT_PHASE_ADD, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    EXPECT_TRUE(abort_plan());
+    EXPECT_TRUE(revision_is(_old, _plan.abort_revision.bytes));
+    EXPECT_EQ(meta(_old).config.phase, RAWSTOR_OBJECT_PHASE_SETTLED);
+    EXPECT_TRUE(gone(_new));
+    EXPECT_EQ(read(*_queue, object()), "before");
+    write(*_queue, object(), "after!");
+    EXPECT_EQ(read(*_queue, object()), "after!");
+}
+
+// A commit that a majority holds is completed, never undone.
+TEST_F(AbortTest, a_decided_commit_is_completed_instead) {
+    decide(_old, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    EXPECT_FALSE(abort_plan());
+    EXPECT_TRUE(revision_is(_new, _plan.settled_revision.bytes));
+    EXPECT_EQ(meta(_new).config.phase, RAWSTOR_OBJECT_PHASE_SETTLED);
+    EXPECT_TRUE(gone(_old));
+    EXPECT_EQ(read(*_queue, object()), "before");
+}
+
+// A joint value that not every voter set accepted is not published on the word
+// of the old voters alone.
+TEST_F(AbortTest, a_half_decided_commit_waits_for_the_new_voters) {
+    decide(_old, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    decide(_new, RAWSTOR_OBJECT_PHASE_ADD, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    rawstor::Target added(rawstd::URI::uriv(copy_target(_new).c_str()));
+    run(*_queue, added.remove(*_queue));
+
+    EXPECT_THROW(abort_plan(), std::system_error);
+    auto mds =
+        run(*_queue,
+            rawstor::Slot::create(*_queue, rawstd::URI(_env.location())));
+    const auto layout = run(*_queue, mds->resolve_membership(_id, 0, {}));
+    run(*_queue, mds->close());
+    EXPECT_EQ(
+        memcmp(
+            layout.membership.revision.bytes, _plan.source_revision.bytes, 16
+        ),
+        0
+    );
+}
+
+// An executor whose plan another run took over decides nothing any more.
+TEST_F(AbortTest, an_executor_that_lost_its_plan_does_not_abort_it) {
+    auto mds =
+        run(*_queue,
+            rawstor::Slot::create(*_queue, rawstd::URI(_env.location())));
+    // Another run takes the plan over once its lease has lapsed.
+    rawstor::mds::Plan taken{};
+    for (int tries = 1;; ++tries) {
+        try {
+            taken =
+                run(*_queue,
+                    mds->plan_create(_id, 0, _operation_id, make_id()));
+            break;
+        } catch (const std::system_error& e) {
+            ASSERT_EQ(e.code().value(), EBUSY);
+            ASSERT_LT(tries, 1000);
+        }
+    }
+    run(*_queue, mds->close());
+    ASSERT_GT(taken.generation, _plan.generation);
+
+    EXPECT_THROW(abort_plan(), std::system_error);
+    EXPECT_TRUE(revision_is(_old, _plan.source_revision.bytes));
+}
+
+// A writer that left the added member out between its fill and the commit: the
+// member is not made a voter with what it missed.
+TEST_F(ExecutorTest, a_member_left_out_after_the_fill_is_not_committed) {
+    bool left_out = false;
+    auto leave_out = [this, &left_out] {
+        auto queue = rawio::Queue::create(16);
+        rawstor::Target added(rawstd::URI::uriv(copy_target(_new).c_str()));
+        RawstorObjectMeta filled{};
+        try {
+            filled = run(*queue, added.meta(*queue)).at(0);
+        } catch (const std::system_error&) {
+            return false;
+        }
+        if (left_out || filled.config.role != RAWSTOR_OBJECT_MEMBER_IN_SYNC) {
+            return false;
+        }
+        // What the writer records on the members that have its writes.
+        rawstor::Target old(rawstd::URI::uriv(copy_target(_old).c_str()));
+        const RawstorObjectMeta held = run(*queue, old.meta(*queue)).at(0);
+        RawstorObjectConfig config = held.config;
+        config.epoch += 1;
+        memmove(
+            config.sync_history + 1, config.sync_history,
+            sizeof(config.sync_history) - sizeof(config.sync_history[0])
+        );
+        config.sync_history[0] += 1;
+        const RawstorObjectBallot ballot{
+            std::max(held.promised.counter, held.accepted.counter) + 1, 7
+        };
+        RawstorObjectMeta reply{};
+        left_out =
+            run(*queue, old.sync_accept(*queue, 0, ballot, {}, config, reply));
+        return false;
+    };
+    rawstor::ChunkMove executor(
+        *_queue, rawstd::URI(_env.location()), _plan, leave_out
+    );
+    EXPECT_THROW(run(*_queue, executor.run(account())), std::system_error);
+    EXPECT_TRUE(left_out);
+    EXPECT_FALSE(
+        memcmp(meta(_new).config.revision, _plan.joint_revision.bytes, 16) == 0
+    );
+
+    // Filled again, it is committed.
+    move();
+    EXPECT_EQ(read(*_queue, copy_target(_new)), "before");
+    EXPECT_EQ(read(*_queue, object()), "before");
+}
+
+// The copy a plan closed without releasing is released by the next run.
+TEST_F(ExecutorTest, a_copy_left_behind_is_released_by_the_next_run) {
+    allocate_new();
+    decide(_old, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    auto mds =
+        run(*_queue,
+            rawstor::Slot::create(*_queue, rawstd::URI(_env.location())));
+    run(*_queue, mds->plan_publish(_plan.plan_id, _plan.generation));
+    settle();
+    run(*_queue, mds->plan_close(_plan.plan_id, _plan.generation));
+    ASSERT_EQ(run(*_queue, mds->plan_releases(_id)).size(), 1u);
+    ASSERT_FALSE(gone(_old));
+
+    const rawstor::MigrateResult result =
+        run(*_queue, rawstor::Target(rawstd::URI::uriv(object().c_str()))
+                         .migrate(*_queue, _from, _local.id, 1, 3, {}, {}));
+    EXPECT_TRUE(result.failed.empty());
+    EXPECT_TRUE(run(*_queue, mds->plan_releases(_id)).empty());
+    EXPECT_TRUE(gone(_old));
+    run(*_queue, mds->close());
+}
+
+// A version is read only: neither operation changes the live object through it.
+TEST_F(ExecutorTest, a_target_bound_to_a_version_is_not_changed) {
+    RawstdUUIDString version;
+    const RawstdUUID id = make_id();
+    rawstd_uuid_to_string(&id, &version);
+    rawstor::Target t(rawstd::URI::uriv((object() + "/" + version).c_str()));
+    EXPECT_THROW(
+        run(*_queue, t.migrate(*_queue, _from, RawstdUUID{}, 1, 3, {}, {})),
+        std::system_error
+    );
+}
+
+// A run whose lease lapsed may be taken over: it does not report a width that
+// the new owner's giving up left the object without.
+TEST_F(ExecutorTest, a_change_another_run_gave_up_is_not_reported_as_done) {
+    const unsigned int lease_msec = 1000;
+    MirroredObject o(1, 8970, lease_msec);
+    bool given_up = false;
+    std::function<void(uint64_t, uint64_t)> progress = [&o, &given_up](
+                                                           uint64_t, uint64_t
+                                                       ) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2 * lease_msec));
+        auto queue = rawio::Queue::create(16);
+        auto mds =
+            run(*queue,
+                rawstor::Slot::create(*queue, rawstd::URI(o.env.location())));
+        const auto operation =
+            run(*queue, mds->operation_start_mirrors(o.id, make_id(), 2));
+        run(*queue, mds->operation_abort(o.id, operation.operation_id));
+        run(*queue, mds->close());
+        given_up = true;
+    };
+    try {
+        run(*o.queue, rawstor::Target(rawstd::URI::uriv(o.object.c_str()))
+                          .mirrors(*o.queue, 2, 1, 3, {}, progress));
+        FAIL() << "the change was reported as done";
+    } catch (const std::system_error& e) {
+        EXPECT_EQ(e.code().value(), ECANCELED);
+    }
+    EXPECT_TRUE(given_up);
+    auto mds =
+        run(*o.queue,
+            rawstor::Slot::create(*o.queue, rawstd::URI(o.env.location())));
+    EXPECT_EQ(run(*o.queue, mds->resolve_shape(o.id)).width, 1);
+    run(*o.queue, mds->close());
+}
+
+// A run does not join one that holds the operation: cancelled while it waits,
+// it leaves the operation as it was.
+TEST_F(ExecutorTest, a_second_run_leaves_the_operation_of_the_first_alone) {
+    MirroredObject o(1, 8972);
+    const RawstdUUID first = make_id();
+    run(*o.queue, o.mds->operation_start_mirrors(o.id, first, 2));
+
+    std::function<bool()> cancelled = [] { return true; };
+    try {
+        run(*o.queue, rawstor::Target(rawstd::URI::uriv(o.object.c_str()))
+                          .mirrors(*o.queue, 2, 1, 3, cancelled, {}));
+        FAIL() << "the second run joined the first";
+    } catch (const std::system_error& e) {
+        EXPECT_EQ(e.code().value(), ECANCELED);
+    }
+
+    const auto operation =
+        run(*o.queue, o.mds->operation_start_mirrors(o.id, first, 2));
+    EXPECT_EQ(operation.state, rawstor::mds::OperationState::RUNNING);
+}
+
+// The refusal of a held operation and of another one is the MDS's answer: it
+// is not retried, which would keep a cancellation and the run's own limit
+// waiting behind the backoff.
+TEST_F(ExecutorTest, a_refused_operation_is_answered_without_a_retry) {
+    MirroredObject o(1, 8976);
+    run(*o.queue, o.mds->operation_start_mirrors(o.id, make_id(), 2));
+
+    RawstorOpts opts{};
+    opts.insecure = 1;
+    opts.io_attempts = 2;
+    opts.io_retry_backoff_base = 10000;
+    rawstor_opts_initialize(&opts);
+    struct Restore {
+        ~Restore() { rawstor_opts_initialize(nullptr); }
+    } restore;
+
+    std::function<bool()> cancelled = [] { return true; };
+    const auto before = std::chrono::steady_clock::now();
+    for (const auto& [width, error] :
+         {std::pair<unsigned int, int>{2, ECANCELED}, {3, EBUSY}}) {
+        try {
+            run(*o.queue, rawstor::Target(rawstd::URI::uriv(o.object.c_str()))
+                              .mirrors(*o.queue, width, 1, 3, cancelled, {}));
+            FAIL() << "width " << width << " was accepted";
+        } catch (const std::system_error& e) {
+            EXPECT_EQ(e.code().value(), error);
+        }
+    }
+    // A retry would wait 5 seconds at the least.
+    EXPECT_LT(
+        std::chrono::steady_clock::now() - before, std::chrono::seconds(4)
+    );
+}
+
+// An operation a dead run holds is waited for, then taken over.
+TEST_F(ExecutorTest, an_operation_whose_lease_lapses_is_taken_over) {
+    MirroredObject o(1, 8974, 1000);
+    run(*o.queue, o.mds->operation_start_mirrors(o.id, make_id(), 2));
+
+    const rawstor::MigrateResult result =
+        run(*o.queue, rawstor::Target(rawstd::URI::uriv(o.object.c_str()))
+                          .mirrors(*o.queue, 2, 1, 1, {}, {}));
+    EXPECT_EQ(result.moved, 1u);
+    EXPECT_EQ(run(*o.queue, o.mds->resolve_shape(o.id)).width, 2);
+}
+
+// The destination of the plan answers nobody.
+class UnreachableTest : public MoveTest {
+protected:
+    UnreachableTest() : MoveTest("ost://127.0.0.1:1") {}
+    void SetUp() override { prepare(); }
+};
+
+TEST_F(UnreachableTest, a_plan_is_given_up_without_its_added_member) {
+    rawstor::ChunkMove executor(*_queue, rawstd::URI(_env.location()), _plan);
+    EXPECT_TRUE(run(*_queue, executor.abort()));
+    EXPECT_EQ(
+        memcmp(meta(_old).config.revision, _plan.abort_revision.bytes, 16), 0
+    );
+    EXPECT_EQ(read(*_queue, object()), "before");
+}
+
+// Asked to stop while its tries fail, a run makes no further one.
+TEST_F(UnreachableTest, a_cancelled_run_does_not_try_again) {
+    unsigned int asked = 0;
+    std::function<bool()> cancelled = [&asked] { return ++asked > 1; };
+    const rawstor::MigrateResult result =
+        run(*_queue,
+            rawstor::Target(rawstd::URI::uriv(object().c_str()))
+                .migrate(*_queue, _from, _local.id, 1, 3, cancelled, {}));
+    EXPECT_TRUE(result.failed.empty());
+    EXPECT_EQ(result.left, 1u);
+}
+
+// A commit that reached the added member alone is carried on to both voter
+// sets by the next run.
+TEST_F(ExecutorTest, a_half_sent_commit_is_completed) {
+    allocate_new();
+    decide(_old, RAWSTOR_OBJECT_PHASE_ADD, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    ASSERT_NO_THROW(move());
+    EXPECT_EQ(
+        memcmp(meta(_new).config.revision, _plan.settled_revision.bytes, 16), 0
+    );
+    EXPECT_EQ(read(*_queue, object()), "before");
+    write(*_queue, object(), "after!");
+    EXPECT_EQ(read(*_queue, object()), "after!");
+}
+
+// A plan whose register an abort of its earlier owner has already changed is
+// given up by the run that has it now, and the next run moves the chunk.
+TEST_F(ExecutorTest, a_plan_an_earlier_owner_aborted_is_given_up) {
+    allocate_new();
+    const RawstorObjectMeta held = meta(_old);
+    RawstorObjectConfig config = held.config;
+    config.epoch += 1;
+    memcpy(
+        config.revision, _plan.abort_revision.bytes, sizeof(config.revision)
+    );
+    memcpy(config.plan_id, _plan.plan_id.bytes, sizeof(config.plan_id));
+    config.plan_gen = _plan.generation;
+    const RawstorObjectBallot ballot{
+        std::max(held.promised.counter, held.accepted.counter) + 1, 1
+    };
+    rawstor::Target t(rawstd::URI::uriv(copy_target(_old).c_str()));
+    RawstorObjectMeta reply{};
+    ASSERT_TRUE(
+        run(*_queue, t.sync_accept(*_queue, 0, ballot, {}, config, reply))
+    );
+
+    const rawstor::MigrateResult first =
+        run(*_queue, rawstor::Target(rawstd::URI::uriv(object().c_str()))
+                         .migrate(*_queue, _from, _local.id, 1, 3, {}, {}));
+    EXPECT_EQ(first.failed.size(), 1u);
+    const rawstor::MigrateResult second =
+        run(*_queue, rawstor::Target(rawstd::URI::uriv(object().c_str()))
+                         .migrate(*_queue, _from, _local.id, 1, 3, {}, {}));
+    EXPECT_EQ(second.moved, 1u);
+    EXPECT_EQ(read(*_queue, object()), "before");
+}
+
+// The copy an operation makes is the owner's the MDS names, which a copy a
+// transfer has not reached does not say.
+TEST_F(ExecutorTest, a_new_copy_belongs_to_the_owner_the_mds_names) {
+    auto old = run(*_queue, rawstor::Slot::create(*_queue, _old));
+    run(*_queue, old->set_owner(_id, 0, make_id()));
+    run(*_queue, old->close());
+
+    const rawstor::MigrateResult result =
+        run(*_queue, rawstor::Target(rawstd::URI::uriv(object().c_str()))
+                         .migrate(*_queue, _from, _local.id, 1, 1, {}, {}));
+    ASSERT_EQ(result.moved, 1u);
+    EXPECT_EQ(
+        memcmp(
+            meta(_new).account_id, _before.account_id,
+            sizeof(_before.account_id)
+        ),
+        0
+    );
+}
+
+// A second run of the same plan finds it done.
+TEST_F(ExecutorTest, a_finished_plan_is_done_again_without_harm) {
+    move();
+    EXPECT_NO_THROW(move());
+    EXPECT_EQ(read(*_queue, object()), "before");
+}
+
+// The calls an executor makes of the MDS, through the slot of its location.
+TEST_F(MoveTest, the_slot_drives_a_plan_to_its_end) {
+    auto mds =
+        run(*_queue,
+            rawstor::Slot::create(*_queue, rawstd::URI(_env.location())));
+    // The chunk has its plan already: the call answers with it.
+    const rawstor::mds::Plan again =
+        run(*_queue, mds->plan_create(_id, 0, _operation_id, _owner));
+    EXPECT_EQ(rawstd_uuid_cmp(&again.plan_id, &_plan.plan_id), 0);
+    EXPECT_EQ(again.generation, _plan.generation);
+
+    EXPECT_EQ(
+        run(*_queue, mds->plan_renew(_plan.plan_id, _plan.generation)),
+        rawstor::mds::OperationState::RUNNING
+    );
+    EXPECT_TRUE(run(*_queue, mds->plan_releases(_id)).empty());
+
+    // An abort before the commit gives the plan up, and the operation ends.
+    const rawstor::mds::PlanState aborted =
+        run(*_queue, mds->plan_abort(_plan.plan_id, _plan.generation));
+    EXPECT_EQ(aborted, rawstor::mds::PlanState::ABORTED);
+    const rawstor::mds::OperationState done =
+        run(*_queue, mds->operation_finish(_id, _operation_id));
+    EXPECT_EQ(done, rawstor::mds::OperationState::DONE);
+    run(*_queue, mds->close());
+}
 
 TEST_F(MoveTest, an_open_follows_a_committed_move) {
     decide(_old, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
@@ -790,8 +1578,8 @@ TEST_F(MoveTest, reconstruct_preserves_a_half_sent_commit_after_database_loss) {
     ASSERT_EQ(layout.chunks.at(0).size(), 2u);
     const auto& m = layout.memberships.at(0);
     EXPECT_EQ(m.phase, RAWSTOR_OBJECT_PHASE_JOINT);
-    EXPECT_EQ(memcmp(m.revision.bytes, _plan.joint_revision, 16), 0);
-    EXPECT_EQ(memcmp(m.plan_id.bytes, _plan.plan_id, 16), 0);
+    EXPECT_EQ(memcmp(m.revision.bytes, _plan.joint_revision.bytes, 16), 0);
+    EXPECT_EQ(memcmp(m.plan_id.bytes, _plan.plan_id.bytes, 16), 0);
     EXPECT_TRUE(m.slots[0].prev_voter);
     EXPECT_FALSE(m.slots[0].voter);
     EXPECT_FALSE(m.slots[1].prev_voter);
@@ -1049,7 +1837,7 @@ protected:
     std::unique_ptr<rawio::Queue> _queue = rawio::Queue::create(16);
     RawstorObjectSpec _spec{};
     RawstdUUID _id = make_id();
-    RawstorFrameObjPlanPayload _plan{};
+    rawstor::mds::Plan _plan{};
     // The members of the add record: the data ones, the witness last.
     rawstor::mds::WireChunkMembership _members;
     size_t _added = 0;
@@ -1118,40 +1906,31 @@ protected:
         return ret;
     }
 
-    void SetUp() override {
+    // Creates the object, with its two copies.
+    virtual void create() {
         rawstor::Target target(rawstd::URI::uriv(object().c_str()));
         run(*_queue, target.create(*_queue, _spec));
+    }
+
+    void SetUp() override {
+        create();
         write(*_queue, object(), "before");
 
-        Connection mds(8998);
-        RawstorFrameObjOperationPayload operation{};
-        copy(_id, operation.id);
-        copy(make_id(), operation.idempotency_key);
-        copy(make_id(), operation.operation_id);
-        operation.type = RAWSTOR_OBJ_OPERATION_MIRRORS;
-        operation.width = 3;
-        ASSERT_GE(
-            mds.request(RAWSTOR_CMD_OBJ_OPERATION_START, operation).res, 0
-        );
-        RawstorFrameObjPlanCreatePayload request{};
-        copy(_id, request.id);
-        copy(make_id(), request.idempotency_key);
-        memcpy(
-            request.operation_id, operation.operation_id,
-            sizeof(request.operation_id)
-        );
-        copy(make_id(), request.owner);
-        const Response plan = mds.request(RAWSTOR_CMD_OBJ_PLAN_CREATE, request);
-        ASSERT_GE(plan.res, 0);
-        _plan = plan.as<RawstorFrameObjPlanPayload>();
+        auto mds =
+            run(*_queue,
+                rawstor::Slot::create(*_queue, rawstd::URI(_env.location())));
+        const RawstdUUID operation_id = make_id();
+        run(*_queue, mds->operation_start_mirrors(_id, operation_id, 3));
+        _plan = run(*_queue, mds->plan_create(_id, 0, operation_id, make_id()));
+        run(*_queue, mds->close());
 
-        _members = members(_plan.add_revision);
+        _members = members(_plan.add_revision.bytes);
         ASSERT_EQ(_members.slots.size(), 4u);
         // Three data members, and the witness last.
         ASSERT_FALSE(witness(2));
         ASSERT_TRUE(witness(3));
         const rawstor::mds::WireChunkMembership before =
-            members(_plan.source_revision);
+            members(_plan.source_revision.bytes);
         ASSERT_EQ(before.slots.size(), 3u);
         for (size_t i = 0; i < _members.slots.size(); ++i) {
             bool stays = false;
@@ -1204,15 +1983,17 @@ protected:
             config.epoch += 1;
             memcpy(
                 config.revision,
-                joint ? _plan.joint_revision : _plan.settled_revision,
+                joint ? _plan.joint_revision.bytes
+                      : _plan.settled_revision.bytes,
                 sizeof(config.revision)
             );
             config.phase = phase;
-            memcpy(config.plan_id, _plan.plan_id, sizeof(config.plan_id));
+            memcpy(config.plan_id, _plan.plan_id.bytes, sizeof(config.plan_id));
             config.plan_gen = _plan.generation;
             RawstorObjectVoterSet target{};
             memcpy(
-                target.revision, _plan.joint_revision, sizeof(target.revision)
+                target.revision, _plan.joint_revision.bytes,
+                sizeof(target.revision)
             );
             target.data = 3;
             target.member = !gone;
@@ -1240,7 +2021,7 @@ protected:
         ASSERT_GE(
             mds.request(
                    RAWSTOR_CMD_OBJ_PLAN_PUBLISH,
-                   op(_plan.plan_id, {}, _plan.generation)
+                   op(_plan.plan_id.bytes, {}, _plan.generation)
             )
                 .res,
             0
@@ -1259,8 +2040,63 @@ protected:
     }
 };
 
+// A chunk with one of the copies that stay on the OST, which can be stopped.
+class CopyOnOstTest : public MirrorsTest {
+protected:
+    // Placement is by the object's id: ids are drawn until one has a copy on
+    // the OST.
+    void create() override {
+        const int max_tries = 100;
+        for (int tries = 1; tries <= max_tries; ++tries) {
+            _id = make_id();
+            MirrorsTest::create();
+            auto mds = run(
+                *_queue,
+                rawstor::Slot::create(*_queue, rawstd::URI(_env.location()))
+            );
+            const std::vector<rawstd::URI> copies =
+                run(*_queue, mds->resolve_targets(_id));
+            run(*_queue, mds->close());
+            // The data copies come first, the witness last.
+            for (size_t i = 0; i < 2; ++i) {
+                if (copies.at(i).str().starts_with("ost://")) {
+                    return;
+                }
+            }
+            rawstor::Target target(rawstd::URI::uriv(object().c_str()));
+            run(*_queue, target.remove(*_queue));
+        }
+        FAIL() << "no object was placed on the OST";
+    }
+};
+
+// A published change is settled by a majority of the new copies.
+TEST_F(CopyOnOstTest, a_published_plan_is_finished_without_one_of_its_copies) {
+    decide(RAWSTOR_OBJECT_PHASE_JOINT);
+    auto mds =
+        run(*_queue,
+            rawstor::Slot::create(*_queue, rawstd::URI(_env.location())));
+    _plan.state =
+        run(*_queue, mds->plan_publish(_plan.plan_id, _plan.generation));
+    run(*_queue, mds->close());
+    const RawstorObjectMeta before = meta(_added);
+    RawstdUUID account;
+    memcpy(account.bytes, before.account_id, sizeof(account.bytes));
+
+    _env.stop_ost();
+    rawstor::ChunkMove executor(*_queue, rawstd::URI(_env.location()), _plan);
+    ASSERT_NO_THROW(run(*_queue, executor.run(account)));
+    EXPECT_EQ(
+        memcmp(
+            meta(_added).config.revision, _plan.settled_revision.bytes,
+            sizeof(_plan.settled_revision.bytes)
+        ),
+        0
+    );
+}
+
 TEST_F(MirrorsTest, an_unresolved_recovery_voter_preserves_the_quorum) {
-    auto record = members(_plan.source_revision);
+    auto record = members(_plan.source_revision.bytes);
     auto& witness = record.slots.back();
     witness.location.clear();
     witness.ost_id = {};
@@ -1295,8 +2131,8 @@ TEST_F(MirrorsTest, a_commit_and_its_publication_are_followed) {
     for (size_t i = 0; i < _members.slots.size(); ++i) {
         EXPECT_EQ(
             memcmp(
-                meta(i).config.revision, _plan.joint_revision,
-                sizeof(_plan.joint_revision)
+                meta(i).config.revision, _plan.joint_revision.bytes,
+                sizeof(_plan.joint_revision.bytes)
             ),
             0
         ) << _members.slots[i].location;

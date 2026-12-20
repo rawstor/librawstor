@@ -107,8 +107,10 @@ one chunk at a time by plans
 ([Migration](migration.md#mds-side)).
 
 `operations` holds at most one row per object: what is asked for (`type`:
-`1` migrate, `2` mirrors, `3` drain; `from_ost`, `to_ost`, `width`) and its
-`state` (`1` running, `2` aborting, `3` done).
+`1` migrate, `2` mirrors, `3` drain; `from_ost`, `to_ost`, `width`), its
+`state` (`1` running, `2` aborting, `3` done) and `lease_until`, the end of the
+lease of the run `operation_id` names (milliseconds since the epoch; 0 for a
+resize, which no run holds).
 
 `plans` holds the plans of the chunks, one per `plan_id`. A plan
 names the `operation_id` it carries out, its `owner` with the `generation`
@@ -151,6 +153,7 @@ classDiagram
       width
       size
       state
+      lease_until
     }
     class plans {
       plan_id PK

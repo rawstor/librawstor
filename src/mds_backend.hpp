@@ -47,6 +47,21 @@ struct WireChunkMembership {
     std::vector<WireSlot> slots;
 };
 
+/* A copy an ended plan left behind, of those PLAN_RELEASES reports. */
+struct WireRelease {
+    RawstdUUID plan_id;
+    uint64_t offset;
+    // The OST and its address; only these fields of the slot are set.
+    WireSlot slot;
+};
+
+struct WireShape {
+    uint64_t size;
+    uint64_t chunk_size;
+    // The number of data copies the object's chunks are to have.
+    uint8_t width;
+};
+
 struct WireLayout {
     RawstdUUID id;
     uint64_t logical_size;
@@ -99,16 +114,19 @@ private:
         bool resizing = false
     );
 
-    // OBJ_OPERATION_START of a RESIZE to `new_size`: the operation it
-    // started, or the one of that size the object has.
-    rawstd::Task<RawstorFrameObjOperationPayload> _obj_resize_start(
-        const RawstdUUID& id, const RawstdUUID& operation_id, uint64_t new_size
-    );
+    // OBJ_OPERATION_START of `payload`, under an idempotency key of its own.
+    rawstd::Task<Operation>
+    _obj_operation_start(RawstorFrameObjOperationPayload payload);
 
     // OBJ_OPERATION_ABORT or OBJ_OPERATION_FINISH.
-    rawstd::Task<RawstorFrameObjOperationPayload> _obj_operation_step(
+    rawstd::Task<OperationState> _obj_operation_step(
         RawstorCommandType cmd, const RawstdUUID& id,
         const RawstdUUID& operation_id
+    );
+
+    // OBJ_PLAN_PUBLISH, OBJ_PLAN_CLOSE or OBJ_PLAN_ABORT.
+    rawstd::Task<PlanState> _obj_plan_step(
+        RawstorCommandType cmd, const RawstdUUID& plan_id, uint64_t generation
     );
 
     // The volumes and registers of the chunks of `reserved` from `first` on,
@@ -196,6 +214,50 @@ public:
     rawstd::Task<WireChunkMembership> resolve_membership(
         const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision
     ) override;
+
+    rawstd::Task<Operation> operation_start_migrate(
+        const RawstdUUID& id, const RawstdUUID& operation_id,
+        const RawstdUUID& from_ost, const RawstdUUID& to_ost
+    ) override;
+
+    rawstd::Task<Operation> operation_start_mirrors(
+        const RawstdUUID& id, const RawstdUUID& operation_id, uint8_t width
+    ) override;
+
+    rawstd::Task<Operation> operation_start_resize(
+        const RawstdUUID& id, const RawstdUUID& operation_id, uint64_t size
+    ) override;
+
+    rawstd::Task<OperationState> operation_abort(
+        const RawstdUUID& id, const RawstdUUID& operation_id
+    ) override;
+
+    rawstd::Task<OperationState> operation_finish(
+        const RawstdUUID& id, const RawstdUUID& operation_id
+    ) override;
+
+    rawstd::Task<Plan> plan_create(
+        const RawstdUUID& id, uint64_t offset, const RawstdUUID& operation_id,
+        const RawstdUUID& owner
+    ) override;
+
+    rawstd::Task<PlanState>
+    plan_publish(const RawstdUUID& plan_id, uint64_t generation) override;
+
+    rawstd::Task<PlanState>
+    plan_close(const RawstdUUID& plan_id, uint64_t generation) override;
+
+    rawstd::Task<PlanState>
+    plan_abort(const RawstdUUID& plan_id, uint64_t generation) override;
+
+    rawstd::Task<OperationState>
+    plan_renew(const RawstdUUID& plan_id, uint64_t generation) override;
+
+    rawstd::Task<std::vector<mds::WireRelease>>
+    plan_releases(const RawstdUUID& id) override;
+
+    rawstd::Task<void>
+    plan_released(const RawstdUUID& plan_id, const RawstdUUID& ost_id) override;
 
     // Makes `owner` the owner of the whole object: the MDS first, then every
     // member's own record, one at a time, and again until the MDS still has the
@@ -324,6 +386,8 @@ public:
     rawstd::Task<std::vector<rawstd::URI>> resolve_targets(
         const RawstdUUID& id, const RawstdUUID& version_id = {}
     ) override;
+
+    rawstd::Task<mds::WireShape> resolve_shape(const RawstdUUID& id) override;
 
     rawstd::Task<void> close() override;
 

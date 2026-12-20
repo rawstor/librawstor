@@ -194,7 +194,8 @@ extern "C" {
 /* 0x47 and 0x48 are reserved. */
 /*
  * OBJ_TRANSFER: makes the account in `version_id` the owner of the object `id`
- * (-ENOENT for an unknown object). It rides
+ * (-ENOENT for an unknown object, -EBUSY while it has an operation that is not
+ * done). It rides
  * RawstorFrameObjOpPayload and carries an idempotency_key like every mutating
  * OBJ_* request. Its response is a
  * RawstorFrameObjTransferredPayload: the owner the object has when the MDS
@@ -229,7 +230,8 @@ extern "C" {
  *
  * OPERATION_START takes RawstorFrameObjOperation and answers with the object's
  * operation, a RawstorFrameObjOperationPayload: the one it started, or the one
- * the object has when that asks for the same. OPERATION_ABORT and
+ * the object has when that asks for the same, -EAGAIN while the run another
+ * operation_id names holds it. OPERATION_ABORT and
  * OPERATION_FINISH answer with it too and ride RawstorFrameObjOpPayload
  * (version_id = the operation).
  *
@@ -959,12 +961,14 @@ struct RawstorFrameObjPlanPayload {
 
 /*
  * One copy still to be released, of those PLAN_RELEASES answers with: the plan
- * that left it, its chunk and the OST it is on.
+ * that left it, its chunk and the OST it is on. location_len bytes of the OST's
+ * location follow, none for an OST the topology no longer has.
  */
 struct RawstorFrameObjReleasePayload {
     uint8_t plan_id[16];
     uint8_t ost_id[16];
     uint64_t offset;
+    uint16_t location_len;
 } RAWSTOR_PACKED;
 
 /* PLAN_RENEW response payload. */
@@ -1178,7 +1182,7 @@ RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjOperationPayload, 107);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjPlanCreatePayload, 72);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjPlanPayload, 161);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjRenewedPayload, 1);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjReleasePayload, 40);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjReleasePayload, 42);
 
 #ifdef __cplusplus
 }

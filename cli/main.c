@@ -5,6 +5,7 @@
 #include "info.h"
 #include "list.h"
 #include "locations.h"
+#include "migrate.h"
 #include "output.h"
 #include "pki.h"
 #include "rawio_sync.h"
@@ -25,6 +26,7 @@
 
 #include <rawstor.h>
 
+#include <ctype.h>
 #include <errno.h>
 #include <getopt.h>
 #include <limits.h>
@@ -112,6 +114,9 @@ static void object_usage(void) {
         "  export                Write an object to a file\n"
         "  import                Create an object from a file\n"
         "  list(ls)              List rawstor objects\n"
+        "  migrate               Move an mds:// object off a location\n"
+        "  mirrors               Change the number of copies of an mds:// "
+        "object\n"
         "  remove(rm)            Remove rawstor object\n"
         "  resize                Grow an mds:// object\n"
         "  resolve               Resolve a mirrored object's split brain\n"
@@ -716,12 +721,12 @@ static int command_export(int argc, char** argv, enum TargetType type) {
         return checked;
     }
 
+    __atomic_store_n(&stop_on_second_signal, 1, __ATOMIC_RELAXED);
     int status = initialize_storage();
     if (status != EXIT_SUCCESS) {
         return status;
     }
 
-    __atomic_store_n(&stop_on_second_signal, 1, __ATOMIC_RELAXED);
     return rawstor_cli_export(target, path, force);
 }
 
@@ -1074,12 +1079,12 @@ command_image_create(int argc, char** argv, enum ImageSourceType type) {
         goto done;
     }
 
+    __atomic_store_n(&stop_on_second_signal, 1, __ATOMIC_RELAXED);
     ret = initialize_storage();
     if (ret != EXIT_SUCCESS) {
         goto done;
     }
 
-    __atomic_store_n(&stop_on_second_signal, 1, __ATOMIC_RELAXED);
     ret = rawstor_cli_import(
         target, location, uuid_arg, file, source, size, chunk_size, mirrors,
         failure_domain, stripe_width, &output_arg
@@ -1215,6 +1220,200 @@ static const char* location_or_default(const char* arg) {
         fprintf(stderr, "location required\n");
     }
     return arg;
+}
+
+static void command_migrate_usage(void) {
+    fprintf(
+        stdout,
+        "Rawstor CLI " PACKAGE_VERSION "\n"
+        "\n"
+        "usage: rawstor [options] object migrate TARGET --from LOCATION "
+        "[command_options]\n"
+        "\n"
+        "Moves the slots of an mds:// object off a location, chunk by chunk,\n"
+        "while the object stays open and writable. The command can be run "
+        "again\n"
+        "after it was killed: it takes up what the first run left.\n"
+        "\n"
+        "  TARGET                An mds://host:port/<id> target.\n"
+        "  --from LOCATION       Topology id (UUID) of the location the "
+        "object leaves.\n"
+        "\n"
+        "command options:\n"
+        "  --to LOCATION         Topology id of the location it goes to; "
+        "placed by the\n"
+        "                        MDS if omitted.\n"
+        "\n"
+        "Ctrl-C stops the run: no chunk is started, the chunks not yet "
+        "committed are\n"
+        "given up and the others finished; a chunk that cannot be is logged "
+        "and left\n"
+        "for another run. Ctrl-C again leaves at once.\n"
+        "  -h, --help            Show this help message and exit\n"
+    );
+};
+
+static int command_migrate(int argc, char** argv) {
+    enum { opt_from = 1000, opt_to };
+    const char* optstring = "h";
+    struct option longopts[] = {
+        {"help", no_argument, NULL, 'h'},
+        {"from", required_argument, NULL, opt_from},
+        {"to", required_argument, NULL, opt_to},
+        {},
+    };
+
+    char* target_arg = NULL;
+    const char* from_arg = NULL;
+    const char* to_arg = NULL;
+    optind = 0;
+    while (1) {
+        int c = getopt_long(argc, argv, optstring, longopts, NULL);
+        if (c == -1) {
+            break;
+        }
+
+        switch (c) {
+        case 'h':
+            command_migrate_usage();
+            return EXIT_SUCCESS;
+
+        case opt_from:
+            from_arg = optarg;
+            break;
+
+        case opt_to:
+            to_arg = optarg;
+            break;
+
+        default:
+            return EX_USAGE;
+        }
+    }
+
+    if (optind < argc) {
+        int tres = take_target(argc, argv, &target_arg);
+        if (tres != 0) {
+            return tres;
+        }
+    }
+
+    if (optind < argc) {
+        fprintf(stderr, "Unexpected argument: %s\n", argv[optind]);
+        return EX_USAGE;
+    }
+
+    if (target_arg == NULL) {
+        fprintf(stderr, "target required\n");
+        return EX_USAGE;
+    }
+
+    if (from_arg == NULL) {
+        fprintf(stderr, "--from required\n");
+        return EX_USAGE;
+    }
+
+    __atomic_store_n(&stop_on_second_signal, 1, __ATOMIC_RELAXED);
+    int status = initialize_storage();
+    if (status != EXIT_SUCCESS) {
+        return status;
+    }
+
+    return rawstor_cli_migrate(target_arg, from_arg, to_arg);
+}
+
+static void command_mirrors_usage(void) {
+    fprintf(
+        stdout,
+        "Rawstor CLI " PACKAGE_VERSION "\n"
+        "\n"
+        "usage: rawstor [options] object mirrors TARGET WIDTH "
+        "[command_options]\n"
+        "\n"
+        "Gives every chunk of an mds:// object WIDTH data copies, chunk by "
+        "chunk,\n"
+        "while the object stays open and writable. The witness follows "
+        "the\n"
+        "parity of the width. A run that fails or is stopped with chunks "
+        "still to be\n"
+        "changed gives the change up, so the object keeps the width it "
+        "had.\n"
+        "\n"
+        "  TARGET                An mds://host:port/<id> target.\n"
+        "  WIDTH                 The number of data copies (1 to 255).\n"
+        "\n"
+        "Ctrl-C stops the run: no chunk is started, the chunks not yet "
+        "committed are\n"
+        "given up and the others finished; a chunk that cannot be is logged "
+        "and left\n"
+        "for another run. Ctrl-C again leaves at once.\n"
+        "  -h, --help            Show this help message and exit\n"
+    );
+};
+
+static int command_mirrors(int argc, char** argv) {
+    const char* optstring = "h";
+    struct option longopts[] = {
+        {"help", no_argument, NULL, 'h'},
+        {},
+    };
+
+    char* target_arg = NULL;
+    optind = 0;
+    while (1) {
+        int c = getopt_long(argc, argv, optstring, longopts, NULL);
+        if (c == -1) {
+            break;
+        }
+
+        switch (c) {
+        case 'h':
+            command_mirrors_usage();
+            return EXIT_SUCCESS;
+
+        default:
+            return EX_USAGE;
+        }
+    }
+
+    if (optind < argc) {
+        int tres = take_target(argc, argv, &target_arg);
+        if (tres != 0) {
+            return tres;
+        }
+    }
+
+    if (target_arg == NULL) {
+        fprintf(stderr, "target required\n");
+        return EX_USAGE;
+    }
+
+    if (optind >= argc) {
+        fprintf(stderr, "width required\n");
+        return EX_USAGE;
+    }
+    char* end = NULL;
+    unsigned long width = strtoul(argv[optind], &end, 10);
+    /* strtoul() takes a sign, and wraps a negative number around. */
+    if (!isdigit((unsigned char)*argv[optind]) || *end != '\0' || width == 0 ||
+        width > 255) {
+        fprintf(stderr, "Invalid width: %s\n", argv[optind]);
+        return EX_USAGE;
+    }
+    optind++;
+
+    if (optind < argc) {
+        fprintf(stderr, "Unexpected argument: %s\n", argv[optind]);
+        return EX_USAGE;
+    }
+
+    __atomic_store_n(&stop_on_second_signal, 1, __ATOMIC_RELAXED);
+    int status = initialize_storage();
+    if (status != EXIT_SUCCESS) {
+        return status;
+    }
+
+    return rawstor_cli_mirrors(target_arg, (unsigned int)width);
 }
 
 static void command_resize_usage(void) {
@@ -2590,6 +2789,10 @@ static int run_object(int argc, char** argv) {
         return command_import(argc, argv);
     } else if (strcmp(sub, "list") == 0 || strcmp(sub, "ls") == 0) {
         return command_list(argc, argv);
+    } else if (strcmp(sub, "migrate") == 0) {
+        return command_migrate(argc, argv);
+    } else if (strcmp(sub, "mirrors") == 0) {
+        return command_mirrors(argc, argv);
     } else if (strcmp(sub, "remove") == 0 || strcmp(sub, "rm") == 0) {
         return command_remove(argc, argv, TARGET_OBJECT);
     } else if (strcmp(sub, "resize") == 0) {

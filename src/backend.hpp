@@ -9,10 +9,12 @@
 #include <rawstd/uri.hpp>
 #include <rawstd/uuid.h>
 
+#include "mds_plan.hpp"
 #include "ost_registration.hpp"
 
 #include <rawstor/location.h>
 #include <rawstor/object.h>
+#include <rawstor/protocol.h>
 #include <rawstor/target.h>
 
 #include <memory>
@@ -22,6 +24,8 @@
 namespace rawstor {
 namespace mds {
 struct WireChunkMembership;
+struct WireRelease;
+struct WireShape;
 } // namespace mds
 
 // One list_chunks() entry: an id and every offset this one backend holds
@@ -250,6 +254,10 @@ public:
     virtual rawstd::Task<std::vector<rawstd::URI>>
     resolve_targets(const RawstdUUID& id, const RawstdUUID& version_id = {});
 
+    // The size and the chunk size of the object `id`, as the placement
+    // authority records them: no member is asked. Default: ENOTSUP.
+    virtual rawstd::Task<mds::WireShape> resolve_shape(const RawstdUUID& id);
+
     // The membership record of the live chunk at `offset` of `id` by its exact
     // `revision` (docs/migration.md, "Resolving slots during a change"): its
     // ordered slots, the data ones first, with their roles, addresses and
@@ -261,6 +269,59 @@ public:
     virtual rawstd::Task<mds::WireChunkMembership> resolve_membership(
         const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision
     );
+
+    // The change of an object's members (docs/migration.md, "MDS side"):
+    // the start of an operation on the object `id`, under `operation_id`, or
+    // the one the object has when that asks for the same. A placement
+    // authority only; default: ENOTSUP.
+    virtual rawstd::Task<mds::Operation> operation_start_migrate(
+        const RawstdUUID& id, const RawstdUUID& operation_id,
+        const RawstdUUID& from_ost, const RawstdUUID& to_ost
+    );
+
+    virtual rawstd::Task<mds::Operation> operation_start_mirrors(
+        const RawstdUUID& id, const RawstdUUID& operation_id, uint8_t width
+    );
+
+    virtual rawstd::Task<mds::Operation> operation_start_resize(
+        const RawstdUUID& id, const RawstdUUID& operation_id, uint64_t size
+    );
+
+    virtual rawstd::Task<mds::OperationState>
+    operation_abort(const RawstdUUID& id, const RawstdUUID& operation_id);
+
+    virtual rawstd::Task<mds::OperationState>
+    operation_finish(const RawstdUUID& id, const RawstdUUID& operation_id);
+
+    // The plan of the chunk at `offset` of `id` under `operation_id`, owned by
+    // `owner`: the one the chunk has, if it has one.
+    virtual rawstd::Task<mds::Plan> plan_create(
+        const RawstdUUID& id, uint64_t offset, const RawstdUUID& operation_id,
+        const RawstdUUID& owner
+    );
+
+    // The steps of the plan `plan_id` under `generation`; the state the plan
+    // is in after them.
+    virtual rawstd::Task<mds::PlanState>
+    plan_publish(const RawstdUUID& plan_id, uint64_t generation);
+
+    virtual rawstd::Task<mds::PlanState>
+    plan_close(const RawstdUUID& plan_id, uint64_t generation);
+
+    virtual rawstd::Task<mds::PlanState>
+    plan_abort(const RawstdUUID& plan_id, uint64_t generation);
+
+    // Extends the lease of `plan_id` held under `generation`; the state of
+    // the plan's operation.
+    virtual rawstd::Task<mds::OperationState>
+    plan_renew(const RawstdUUID& plan_id, uint64_t generation);
+
+    // The copies the ended plans of the object `id` leave to be released, and
+    // the report that one of them, of `plan_id` on `ost_id`, is gone.
+    virtual rawstd::Task<std::vector<mds::WireRelease>>
+    plan_releases(const RawstdUUID& id);
+    virtual rawstd::Task<void>
+    plan_released(const RawstdUUID& plan_id, const RawstdUUID& ost_id);
 
     // The two requests of the chunk's configuration register
     // (docs/multiattach.md, "The register"), applied to this copy's record
