@@ -12,8 +12,10 @@
 #include <poll.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <filesystem>
 #include <sstream>
+#include <system_error>
 
 #include <cerrno>
 
@@ -187,9 +189,19 @@ TEST_F(BasicsTest, submit_close) {
     // Only wait() delivers the outcome, however early the close() started.
     EXPECT_EQ(result, -1);
 
-    while (!t.done()) {
-        _queue->wait_timeout(50);
+    // A pool worker may take a while to finish the close().
+    std::chrono::steady_clock::time_point stop =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!t.done() && std::chrono::steady_clock::now() < stop) {
+        try {
+            _queue->wait_timeout(50);
+        } catch (const std::system_error& e) {
+            if (e.code().value() != ETIME) {
+                throw;
+            }
+        }
     }
+    ASSERT_TRUE(t.done());
     EXPECT_EQ(result, 0);
     EXPECT_EQ(error, 0);
     // The peer sees the end of the stream. (The number of a closed fd may
