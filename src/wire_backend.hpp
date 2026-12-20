@@ -139,7 +139,7 @@ protected:
 
     rawstd::Task<void> _wire_list_locations(
         unsigned int limit, std::vector<std::string>& locations,
-        RawstdUUID& token
+        std::vector<RawstdUUID>& ids, RawstdUUID& token
     );
 
     rawstd::Task<void> _wire_set_owner(

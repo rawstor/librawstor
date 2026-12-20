@@ -444,6 +444,7 @@ struct RawstorFrameLocationPage {
 } RAWSTOR_PACKED;
 
 struct RawstorFrameLocationEntry {
+    uint8_t ost_id[16]; /* the topology id of the location */
     uint16_t location_len;
 } RAWSTOR_PACKED;
 
@@ -1156,7 +1157,7 @@ RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameListEntry, 48);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameVersionEntry, 16);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameListLocationsPayload, 20);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameLocationPage, 16);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameLocationEntry, 2);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameLocationEntry, 18);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameOstRegisterPayload, 64);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameOstRegisteredPayload, 16);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameIOPayload, 29);

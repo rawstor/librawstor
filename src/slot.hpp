@@ -261,7 +261,7 @@ public:
 
     rawstd::Task<void> list_locations(
         unsigned int limit, std::vector<std::string>& locations,
-        RawstdUUID& token
+        std::vector<RawstdUUID>& ids, RawstdUUID& token
     );
 
     rawstd::Task<OstRegistered>

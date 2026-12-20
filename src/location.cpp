@@ -385,7 +385,8 @@ rawstd::DetachedTask launch_topology_op_coro(
     RawstorStringList* list = nullptr;
     try {
         std::vector<std::string> found;
-        co_await loc.locations(*queue, limit, found, *token);
+        std::vector<RawstdUUID> found_ids;
+        co_await loc.locations(*queue, limit, found, found_ids, *token);
 
         list = (RawstorStringList*)rawstd_list_create(sizeof(const char*));
         if (list == nullptr) {
@@ -420,6 +421,52 @@ rawstd::DetachedTask launch_topology_op_coro(
     } catch (...) {
         rawstd_error("Unexpected error\n");
         rawstor_string_list_delete(list);
+        result = -EINVAL;
+    }
+    int res = cb(result, data);
+    if (res < 0) {
+        RAWSTD_THROW_SYSTEM_ERROR(-res);
+    }
+}
+
+// rawstor_location_drain(): the number of chunks moved, or -ECANCELED when
+// some could not be.
+rawstd::DetachedTask launch_drain_op_coro(
+    rawstor::Location loc, rawio::Queue* queue, std::string from,
+    unsigned int parallel, unsigned int attempts,
+    std::function<bool()> cancelled,
+    std::function<void(uint64_t, uint64_t)> progress,
+    int (*cb)(ssize_t result, void* data), void* data
+) {
+    ssize_t result = 0;
+    try {
+        const rawstor::MigrateResult done = co_await loc.drain(
+            *queue, from, parallel, attempts, cancelled, progress
+        );
+        for (uint64_t offset : done.failed) {
+            rawstd_error(
+                "Chunk at %llu was not moved\n",
+                static_cast<unsigned long long>(offset)
+            );
+        }
+        if (done.left != 0) {
+            rawstd_error(
+                "Stopped: %llu chunk(s) or object(s) left as they were\n",
+                static_cast<unsigned long long>(done.left)
+            );
+        }
+        result = done.failed.empty() && done.left == 0
+                     ? static_cast<ssize_t>(done.moved)
+                     : -ECANCELED;
+    } catch (const std::system_error& e) {
+        result = -e.code().value();
+    } catch (const std::bad_alloc&) {
+        result = -ENOMEM;
+    } catch (const std::exception& e) {
+        rawstd_error("%s\n", e.what());
+        result = -EINVAL;
+    } catch (...) {
+        rawstd_error("Unexpected error\n");
         result = -EINVAL;
     }
     int res = cb(result, data);
@@ -542,7 +589,8 @@ namespace rawstor {
 
 rawstd::Task<void> Location::locations(
     rawio::Queue& queue, unsigned int limit,
-    std::vector<std::string>& locations, RawstorPaginationToken& token
+    std::vector<std::string>& locations, std::vector<RawstdUUID>& ids,
+    RawstorPaginationToken& token
 ) const {
     if (_uris.size() != 1 || _uris.front().scheme() != "mds") {
         RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
@@ -558,7 +606,7 @@ rawstd::Task<void> Location::locations(
         co_await rawstor::Slot::create(queue, _uris.front());
     std::exception_ptr error;
     try {
-        co_await slot->list_locations(limit, locations, token_id);
+        co_await slot->list_locations(limit, locations, ids, token_id);
     } catch (...) {
         error = std::current_exception();
     }
@@ -571,6 +619,69 @@ rawstd::Task<void> Location::locations(
         location = rawstd::URI(location).str();
     }
     encode_token(token_id, token);
+}
+
+rawstd::Task<MigrateResult> Location::drain(
+    rawio::Queue& queue, const std::string& from, unsigned int parallel,
+    unsigned int attempts, const std::function<bool()>& cancelled,
+    const std::function<void(uint64_t done, uint64_t total)>& progress
+) const {
+    // The entry: by id when `from` is a UUID, else by the URI it prints as.
+    RawstdUUID wanted{};
+    const bool by_id = rawstd_uuid_from_string(&wanted, from.c_str()) == 0;
+    std::string uri;
+    RawstdUUID id{};
+    bool found = false;
+    RawstorPaginationToken token{};
+    do {
+        std::vector<std::string> locations;
+        std::vector<RawstdUUID> ids;
+        co_await this->locations(queue, 0, locations, ids, token);
+        for (size_t i = 0; !found && i < locations.size(); ++i) {
+            found = by_id ? rawstd_uuid_cmp(&ids[i], &wanted) == 0
+                          : locations[i] == rawstd::URI(from).str();
+            if (found) {
+                uri = locations[i];
+                id = ids[i];
+            }
+        }
+    } while (!found && !rawstor_pagination_token_empty(&token));
+    if (!found) {
+        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+    }
+
+    // The objects it holds, all of them before the first moves: a move
+    // changes what a later page of the listing returns.
+    std::vector<Target> objects;
+    token = {};
+    do {
+        std::list<Target> page;
+        co_await list(queue, 0, page, token, uri);
+        for (Target& target : page) {
+            objects.push_back(std::move(target));
+        }
+    } while (!rawstor_pagination_token_empty(&token));
+
+    MigrateResult total;
+    for (size_t i = 0; i < objects.size(); ++i) {
+        if (cancelled && cancelled()) {
+            total.left += objects.size() - i;
+            break;
+        }
+        MigrateResult one = co_await objects[i].migrate(
+            queue, id, RawstdUUID{}, parallel, attempts, cancelled, {}
+        );
+        total.moved += one.moved;
+        total.skipped += one.skipped;
+        total.left += one.left;
+        total.failed.insert(
+            total.failed.end(), one.failed.begin(), one.failed.end()
+        );
+        if (progress) {
+            progress(i + 1, objects.size());
+        }
+    }
+    co_return total;
 }
 
 Location::Location(const std::vector<rawstd::URI>& uris) : _uris(uris) {
@@ -793,6 +904,50 @@ int rawstor_location_list_held(
             std::move(loc), static_cast<rawio::Queue*>(queue), limit,
             std::string(held_by), targets, token, cb, data
         );
+        return 0;
+    } catch (const std::system_error& e) {
+        return -e.code().value();
+    } catch (const std::bad_alloc& e) {
+        return -ENOMEM;
+    } catch (const std::exception& e) {
+        rawstd_error("%s\n", e.what());
+        return -EINVAL;
+    } catch (...) {
+        rawstd_error("Unexpected error\n");
+        return -EINVAL;
+    }
+}
+
+int rawstor_location_drain(
+    RawIOQueue* queue, const char* location, const char* from,
+    const volatile int* cancel,
+    void (*progress)(uint64_t done, uint64_t total, void* data),
+    int (*cb)(ssize_t result, void* data), void* data
+) noexcept {
+    try {
+        if (from == nullptr || from[0] == '\0') {
+            return -EINVAL;
+        }
+        const unsigned int parallel = rawstor_opts_reconfigure_parallel();
+        const unsigned int attempts = rawstor_opts_reconfigure_attempts();
+        std::function<bool()> cancelled;
+        if (cancel != nullptr) {
+            cancelled = [cancel] {
+                return __atomic_load_n(cancel, __ATOMIC_RELAXED) != 0;
+            };
+        }
+        std::function<void(uint64_t, uint64_t)> report;
+        if (progress != nullptr) {
+            report = [progress, data](uint64_t done, uint64_t total) {
+                progress(done, total, data);
+            };
+        }
+        rawstor::Location loc(rawstd::URI::uriv(location));
+        launch_drain_op_coro(
+            std::move(loc), static_cast<rawio::Queue*>(queue),
+            std::string(from), parallel, attempts, cancelled, report, cb, data
+        );
+        rawstd::DetachedTask::rethrow_if_pending();
         return 0;
     } catch (const std::system_error& e) {
         return -e.code().value();

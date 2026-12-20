@@ -1030,7 +1030,8 @@ rawstd::Task<void> Backend::_wire_list_chunks(
 // A page of the topology is one response: the token that resumes after it,
 // then a record per location, each followed by the bytes of its location.
 rawstd::Task<void> Backend::_wire_list_locations(
-    unsigned int limit, std::vector<std::string>& locations, RawstdUUID& token
+    unsigned int limit, std::vector<std::string>& locations,
+    std::vector<RawstdUUID>& ids, RawstdUUID& token
 ) {
     constexpr size_t max_response = 1 << 20;
     RawstorFrameListLocations request{
@@ -1042,6 +1043,7 @@ rawstd::Task<void> Backend::_wire_list_locations(
     };
     memcpy(request.payload.token, token.bytes, sizeof(token.bytes));
     locations.clear();
+    ids.clear();
 
     std::vector<unsigned char> response;
     try {
@@ -1071,6 +1073,9 @@ rawstd::Task<void> Backend::_wire_list_locations(
         if (response.size() - at < length) {
             RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
         }
+        RawstdUUID id;
+        memcpy(id.bytes, record.ost_id, sizeof(id.bytes));
+        ids.push_back(id);
         locations.emplace_back(
             reinterpret_cast<const char*>(response.data() + at), length
         );

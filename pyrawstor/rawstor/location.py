@@ -122,6 +122,26 @@ class Location:
             if token is None:
                 break
 
+    def drain(
+        self, from_: str, *,
+        progress: Callable[[int, int], None] | None = None
+    ) -> int:
+        """Move every slot off one location of the topology of the MDS this
+        location names, object by object, while the objects stay open and
+        writable. `from_` is that location's URI, as locations() yields it,
+        or its topology id (a UUID string). Give it weight 0 first, or the
+        MDS may place chunks back on it. Returns the number of chunks moved.
+        `progress(done, total)` is called after each object. The call can be
+        repeated after it was stopped or failed: it takes up what is left.
+
+        Ctrl-C (or an exception of `progress`) stops the run cleanly, as for
+        Target.migrate(), and then the exception is raised. Raises OSError:
+        ENOENT for a location the topology does not have, ECANCELED if some
+        chunks could not be moved (each is logged; run it again), ENOTSUP for
+        a location that is not an mds:// one. The call holds the GIL while it
+        runs. See rawstor_location_drain(), <rawstor/location.h>."""
+        return librawstor.location_drain(self._uri, from_, progress)
+
     def objects(self, held_by: str | None = None) -> Iterator[Target]:
         """Yield the objects of this location, a page at a time. A location
         that names an account yields that account's objects, any other every

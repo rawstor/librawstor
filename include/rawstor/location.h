@@ -293,6 +293,47 @@ int rawstor_location_list_held(
 ) RAWSTOR_NOEXCEPT;
 
 /**
+ * @brief Asynchronously move every slot off one location of an MDS topology.
+ *
+ * Migrates each object that has a slot or a version member on the entry
+ * @p from names, one after another (docs/migration.md): the MDS places the new
+ * members and the objects stay open and writable. Repeating the call after it
+ * was stopped or killed takes up what is left. Close the entry to new
+ * placement first (`--weight 0` on its OST), or the MDS may place chunks back
+ * on it. How many chunks change at a time and how many times each is tried
+ * are the process's settings (RawstorOpts::reconfigure_parallel and
+ * reconfigure_attempts).
+ *
+ * @param queue     Queue used to drive the asynchronous operation.
+ * @param location  Exactly one `mds://` location.
+ * @param from      The entry to empty, by its location URI as
+ *                  @ref rawstor_location_topology lists it, or by its
+ *                  topology id (UUID).
+ * @param cancel    NULL, or a flag the caller sets (from a signal handler,
+ *                  say) to stop the run, with an atomic store: no object is
+ *                  started after that, and the chunk plans under way are given
+ *                  up or finished as for @ref rawstor_target_migrate.
+ * @param progress  NULL, or called after each object with the number of
+ *                  objects dealt with and the number the location held when
+ *                  the run began; @p data is passed unchanged.
+ * @param cb        Completion callback.
+ *                  - @p result is the number of chunks moved, or a negative
+ *                    errno: -ENOENT for an entry the topology does not have,
+ *                    -ECANCELED when a chunk could not be moved or a stopped
+ *                    run left some where they were (each failure is logged;
+ *                    another call takes it up).
+ * @param data      Context pointer passed unchanged to @p cb and @p progress.
+ *
+ * @return 0 if @p cb will be invoked, a negative errno on immediate failure.
+ */
+int rawstor_location_drain(
+    RawIOQueue* queue, const char* location, const char* from,
+    const volatile int* cancel,
+    void (*progress)(uint64_t done, uint64_t total, void* data),
+    int (*cb)(ssize_t result, void* data), void* data
+) RAWSTOR_NOEXCEPT;
+
+/**
  * @brief Asynchronously create an empty object at the specified location
  *        with optional UUID, and return the constructed target string.
  *

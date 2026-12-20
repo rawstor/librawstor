@@ -822,6 +822,7 @@ rawstd::Task<void> Client::_dispatch(
                     RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
                 }
                 RawstorFrameLocationEntry entry{};
+                memcpy(entry.ost_id, ost.id.bytes, sizeof(entry.ost_id));
                 entry.location_len = static_cast<uint16_t>(location.size());
                 const size_t at = data.size();
                 data.resize(at + sizeof(entry) + location.size());

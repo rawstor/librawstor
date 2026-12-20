@@ -706,7 +706,8 @@ in no particular order. An empty payload means the object has no versions
 
 `LIST_LOCATIONS`' answer starts with the 16-byte `token` that resumes the
 listing after the page, all 0 once nothing is left. A record follows for each
-location of the page: its 2-byte `location_len`, then that many bytes of the
+location of the page: its 16-byte `ost_id`, the topology id the location is
+known by, its 2-byte `location_len`, then that many bytes of the
 location, a rawstor location URI such as `ost://host:port`, not
 null-terminated. An OST answers `-ENOSYS`.
 
@@ -719,7 +720,13 @@ null-terminated. An OST answers `-ENOSYS`.
   8  |                                                                                       |
      |                                                                                       |
      +---------------------+-----------------------------------------------------------------+
- 16  |uint16_t location_len|
+ 16  |                                                                                       |
+     |                                     uint8_t ost_id[16]                                |
+     |                                                                                       |
+ 24  |                                                                                       |
+     |                                                                                       |
+     +---------------------+-----------------------------------------------------------------+
+ 32  |uint16_t location_len|
      |                     |
      +---------------------+
 ```

@@ -13,7 +13,9 @@
 #include <rawstd/uri.hpp>
 #include <rawstd/uuid.h>
 
+#include <functional>
 #include <list>
+#include <string>
 #include <vector>
 
 namespace rawstor {
@@ -52,9 +54,27 @@ public:
     // names (exactly one mds:// URI; ENOTSUP otherwise), in ascending order of
     // their topology ids. `token` resumes the listing like list()'s: empty to
     // start, and empty again on return once nothing is left.
+    // `ids` receives the topology id of each, in the same order.
     rawstd::Task<void> locations(
         rawio::Queue& queue, unsigned int limit,
-        std::vector<std::string>& locations, RawstorPaginationToken& token
+        std::vector<std::string>& locations, std::vector<RawstdUUID>& ids,
+        RawstorPaginationToken& token
+    ) const;
+
+    // Moves every slot off the entry of the topology that `from` names, by its
+    // location URI or its topology id (UUID): each object that has a slot or a
+    // version member there is migrated, with the MDS placing the new members.
+    // The result adds up the objects' own, as Target::migrate() reports them;
+    // `failed` holds the offsets of the chunks of every object, and an object
+    // whose versions are on the location is reported by its chunks that did
+    // not move. A run that was stopped or interrupted is repeated by calling
+    // again. `progress` is told the number of objects dealt with and the
+    // number found. ENOENT for an entry the topology does not have, ENOTSUP
+    // for a location that is not one MDS.
+    rawstd::Task<MigrateResult> drain(
+        rawio::Queue& queue, const std::string& from, unsigned int parallel,
+        unsigned int attempts, const std::function<bool()>& cancelled,
+        const std::function<void(uint64_t done, uint64_t total)>& progress
     ) const;
 
     // Creates a new object at this location under a fresh UUID v7 and

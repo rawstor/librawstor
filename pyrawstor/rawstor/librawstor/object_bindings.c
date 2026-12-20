@@ -1401,6 +1401,30 @@ PyObject* py_rawstor_object_migrate(PyObject* Py_UNUSED(self), PyObject* args) {
     return move_op_wait(&move, sres);
 }
 
+PyObject* py_rawstor_location_drain(PyObject* Py_UNUSED(self), PyObject* args) {
+    const char* location;
+    const char* from;
+    PyObject* progress = NULL;
+    if (!PyArg_ParseTuple(args, "ssO", &location, &from, &progress)) {
+        return NULL;
+    }
+
+    MoveOp move = {.progress = NULL, .exception = NULL, .cancel = 0};
+    if (move_progress_arg(progress, &move.progress) < 0) {
+        return NULL;
+    }
+    int ires = rawstor_sync_op_init(&move.op);
+    if (ires < 0) {
+        set_os_error(-ires);
+        return NULL;
+    }
+    int sres = rawstor_location_drain(
+        move.op.queue, location, from, &move.cancel, move_op_progress,
+        rawstor_sync_op_cb, &move
+    );
+    return move_op_wait(&move, sres);
+}
+
 PyObject* py_rawstor_object_mirrors(PyObject* Py_UNUSED(self), PyObject* args) {
     const char* target;
     long long width;

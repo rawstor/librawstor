@@ -618,6 +618,9 @@ protected:
         allocate_new();
     }
 
+    // Whether prepare() starts the operation and the plan of the chunk.
+    bool _start_operation = true;
+
     void prepare() {
         // Placement is by the object's id: ids are drawn until one puts the
         // object on the OST. A destination that answers nobody fails a
@@ -663,6 +666,9 @@ protected:
         memcpy(&slot, layout.data.data() + at, sizeof(slot));
 
         memcpy(_from.bytes, slot.ost_id, sizeof(_from.bytes));
+        if (!_start_operation) {
+            return;
+        }
         auto moving =
             run(*_queue,
                 rawstor::Slot::create(*_queue, rawstd::URI(_env.location())));
@@ -887,6 +893,111 @@ TEST_F(ExecutorTest, the_public_call_migrates_an_object) {
         rawstor_target_migrate(
             _queue.get(), target.c_str(), "not-a-uuid", nullptr, nullptr,
             nullptr, [](ssize_t, void*) { return 0; }, nullptr
+        ),
+        -EINVAL
+    );
+}
+
+// An object with no operation started: the drain starts its own.
+class DrainTest : public ExecutorTest {
+protected:
+    void SetUp() override {
+        _start_operation = false;
+        prepare();
+    }
+
+    // What drain() of the C API answers for `from`, and the progress it told.
+    ssize_t drain(const std::string& from) {
+        last_progress = {};
+        return rawstor::tests::sync_run(_queue.get(), [&](auto cb, void* data) {
+            return rawstor_location_drain(
+                _queue.get(), _env.location().c_str(), from.c_str(), nullptr,
+                [](uint64_t done, uint64_t total, void*) {
+                    last_progress = {done, total};
+                },
+                cb, data
+            );
+        });
+    }
+
+    size_t held_by(const rawstd::URI& location) {
+        size_t held = 0;
+        RawstorPaginationToken token{};
+        do {
+            RawstorStringList* list = nullptr;
+            EXPECT_EQ(
+                rawstor::tests::sync_run(
+                    _queue.get(),
+                    [&](auto cb, void* data) {
+                        return rawstor_location_list_held(
+                            _queue.get(), _env.location().c_str(),
+                            location.str().c_str(), 0, &list, &token, cb, data
+                        );
+                    }
+                ),
+                0
+            );
+            for (const char** it = rawstor_string_list_iter(list);
+                 it != nullptr; it = rawstor_string_list_next(it)) {
+                ++held;
+            }
+            rawstor_string_list_delete(list);
+        } while (!rawstor_pagination_token_empty(&token));
+        return held;
+    }
+};
+
+TEST_F(DrainTest, a_location_is_drained_by_its_topology_id) {
+    ASSERT_EQ(held_by(_old), 1u);
+    RawstdUUIDString from;
+    rawstd_uuid_to_string(&_from, &from);
+    EXPECT_EQ(drain(from), 1);
+    EXPECT_EQ(last_progress, (std::pair<uint64_t, uint64_t>{1, 1}));
+    EXPECT_EQ(held_by(_old), 0u);
+    EXPECT_EQ(held_by(_new), 1u);
+    EXPECT_EQ(read(*_queue, copy_target(_new)), "before");
+    EXPECT_EQ(read(*_queue, object()), "before");
+
+    // Nothing left: another call moves nothing.
+    EXPECT_EQ(drain(from), 0);
+}
+
+TEST_F(DrainTest, a_location_is_drained_by_its_uri) {
+    EXPECT_EQ(drain(_old.str()), 1);
+    EXPECT_EQ(held_by(_old), 0u);
+    EXPECT_EQ(read(*_queue, object()), "before");
+}
+
+// A flag set before the run starts no object: it ends with -ECANCELED and the
+// location still holds what it did, for a later call to move.
+TEST_F(DrainTest, a_cancelled_drain_starts_no_object) {
+    static volatile int cancel;
+    cancel = 1;
+    EXPECT_EQ(
+        rawstor::tests::sync_run(
+            _queue.get(),
+            [&](auto cb, void* data) {
+                return rawstor_location_drain(
+                    _queue.get(), _env.location().c_str(), _old.str().c_str(),
+                    &cancel, nullptr, cb, data
+                );
+            }
+        ),
+        -ECANCELED
+    );
+    EXPECT_EQ(held_by(_old), 1u);
+    EXPECT_EQ(drain(_old.str()), 1);
+    EXPECT_EQ(held_by(_old), 0u);
+}
+
+TEST_F(DrainTest, a_location_the_topology_does_not_have_is_refused) {
+    EXPECT_EQ(drain("ost://127.0.0.1:1"), -ENOENT);
+    EXPECT_EQ(drain("018f4e2a-0000-7000-8000-0000000000ff"), -ENOENT);
+    EXPECT_EQ(held_by(_old), 1u);
+    EXPECT_EQ(
+        rawstor_location_drain(
+            _queue.get(), _env.location().c_str(), "", nullptr, nullptr,
+            [](ssize_t, void*) { return 0; }, nullptr
         ),
         -EINVAL
     );

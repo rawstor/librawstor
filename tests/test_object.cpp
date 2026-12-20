@@ -471,8 +471,10 @@ TEST(ObjectListTest, lists_the_locations_of_an_mds) {
         run(*queue,
             rawstor::Backend::create(*queue, rawstd::URI(env.location())));
     std::vector<std::string> raw;
+    std::vector<RawstdUUID> raw_ids;
     RawstdUUID token{};
-    run(*queue, backend->list_locations(0, raw, token));
+    run(*queue, backend->list_locations(0, raw, raw_ids, token));
+    EXPECT_EQ(raw_ids.size(), raw.size());
     EXPECT_EQ(raw, expected);
 }
 
@@ -512,7 +514,8 @@ TEST(ObjectListTest, a_failed_page_keeps_its_token) {
     env.reset();
     expect_untouched(mds->list_chunks({}, 0, chunks, token));
     std::vector<std::string> locations;
-    expect_untouched(mds->list_locations(0, locations, token));
+    std::vector<RawstdUUID> location_ids;
+    expect_untouched(mds->list_locations(0, locations, location_ids, token));
 }
 
 // LIST against the MDS limited to the objects held by one location of its

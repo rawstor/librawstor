@@ -1005,9 +1005,10 @@ rawstd::Task<void> Backend::list_chunks(
 }
 
 rawstd::Task<void> Backend::list_locations(
-    unsigned int limit, std::vector<std::string>& locations, RawstdUUID& token
+    unsigned int limit, std::vector<std::string>& locations,
+    std::vector<RawstdUUID>& ids, RawstdUUID& token
 ) {
-    return _wire_list_locations(limit, locations, token);
+    return _wire_list_locations(limit, locations, ids, token);
 }
 
 // The payload, then the bytes of the location and of the domain.

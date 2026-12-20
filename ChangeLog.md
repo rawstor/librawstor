@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `rawstor location drain` moves every slot off a location of an MDS topology while the objects stay open, `rawstor_location_drain()` does the same from the library, and pyrawstor has `Location.drain()`.
 - `rawstor object export`, `import` and `copy` stop on Ctrl-C: an import or a copy removes the object it had created, an export leaves its file incomplete.
 - `RAWSTOR_OPTS_RECONFIGURE_PARALLEL` and `RAWSTOR_OPTS_RECONFIGURE_ATTEMPTS` set how many chunks a migration or a change of mirrors works on at a time and how many times it tries each.
 - pyrawstor: `Target.migrate()` and `Target.mirrors()` move or re-mirror an object, with a `progress` callback; Ctrl-C stops them cleanly.
@@ -19,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `LIST_LOCATIONS` entries carry the topology id of each location; incompatible: upgrade `rawstor-mds` and clients together.
 - `rawstor object transfer` of an mds:// object is refused (`-EBUSY`) while a migration or a change of mirrors is not done, as during a resize.
 - A build `--without-liburing` uses the new `libc` I/O engine, with blocking calls on a thread pool, instead of the `poll()` one.
 - `rawstor_target_export()`, `rawstor_target_create_from_file()`, `rawstor_target_create_from_target()`, `rawstor_location_create_from_file()` and `rawstor_location_create_from_target()` take a `cancel` flag before the callback; incompatible: pass NULL to keep the old behaviour.

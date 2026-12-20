@@ -2725,6 +2725,86 @@ static int command_location_list(int argc, char** argv) {
     return rawstor_cli_location_list(location, &output_arg);
 }
 
+static void command_location_drain_usage(void) {
+    fprintf(
+        stdout,
+        "Rawstor CLI " PACKAGE_VERSION "\n"
+        "\n"
+        "usage: rawstor [options] location drain MDS LOCATION\n"
+        "\n"
+        "Moves every slot off a location of the topology of the MDS, object "
+        "by\n"
+        "object, while the objects stay open and writable. The command can "
+        "be run\n"
+        "again after it was killed: it takes up what the first run left. "
+        "Give the\n"
+        "location weight 0 first, or the MDS may place chunks back on it.\n"
+        "\n"
+        "  MDS                   An mds:// location. If omitted, falls back "
+        "to the\n"
+        "                        RAWSTOR_LOCATION environment variable.\n"
+        "  LOCATION              The entry to empty: its URI as `rawstor "
+        "location\n"
+        "                        list` prints it, or its topology id "
+        "(UUID).\n"
+        "\n"
+        "Ctrl-C stops the run: no object is started, the chunks not yet "
+        "committed are\n"
+        "given up and the others finished. Ctrl-C again leaves at once.\n"
+        "  -h, --help            Show this help message and exit\n"
+    );
+}
+
+static int command_location_drain(int argc, char** argv) {
+    const char* optstring = "h";
+    struct option longopts[] = {
+        {"help", no_argument, NULL, 'h'},
+        {},
+    };
+
+    optind = 0;
+    while (1) {
+        int c = getopt_long(argc, argv, optstring, longopts, NULL);
+        if (c == -1) {
+            break;
+        }
+
+        switch (c) {
+        case 'h':
+            command_location_drain_usage();
+            return EXIT_SUCCESS;
+
+        default:
+            return EX_USAGE;
+        }
+    }
+
+    char* args[2] = {NULL, NULL};
+    int res = positional_args(argc, argv, args, 2);
+    if (res != 0) {
+        return res;
+    }
+    /* One argument is the entry, the MDS then comes from the environment. */
+    const char* mds = args[1] != NULL ? args[0] : NULL;
+    const char* from = args[1] != NULL ? args[1] : args[0];
+    if (from == NULL) {
+        fprintf(stderr, "location required\n");
+        return EX_USAGE;
+    }
+    mds = location_or_default(mds);
+    if (mds == NULL) {
+        return EX_USAGE;
+    }
+
+    __atomic_store_n(&stop_on_second_signal, 1, __ATOMIC_RELAXED);
+    int status = initialize_storage();
+    if (status != EXIT_SUCCESS) {
+        return status;
+    }
+
+    return rawstor_cli_drain(mds, from);
+}
+
 static void location_usage(void) {
     fprintf(
         stdout,
@@ -2734,6 +2814,8 @@ static void location_usage(void) {
         "[command_options]\n"
         "\n"
         "subcommand:\n"
+        "  drain                 Move every slot off a location of an MDS "
+        "topology\n"
         "  info                  Show used, available and total space of "
         "a location\n"
         "  list(ls)              List the locations of an MDS topology\n"
@@ -2755,7 +2837,9 @@ static int run_location(int argc, char** argv) {
     }
     argc--;
     argv++;
-    if (strcmp(sub, "info") == 0) {
+    if (strcmp(sub, "drain") == 0) {
+        return command_location_drain(argc, argv);
+    } else if (strcmp(sub, "info") == 0) {
         return command_info(argc, argv);
     } else if (strcmp(sub, "list") == 0 || strcmp(sub, "ls") == 0) {
         return command_location_list(argc, argv);
