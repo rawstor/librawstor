@@ -321,29 +321,66 @@ rawstd::Task<void> ChunkMove::_allocate(const RawstdUUID& account) {
         if (!member.slot) {
             RAWSTD_THROW_SYSTEM_ERROR(ENOTCONN);
         }
-        bool exists = false;
-        try {
-            co_await member.slot->create(
-                _plan.object_id, _plan.offset, spec, member.role, account
-            );
-        } catch (const std::system_error& e) {
-            if (e.code().value() != EEXIST) {
-                throw;
+        for (;;) {
+            bool exists = false;
+            try {
+                co_await member.slot->create(
+                    _plan.object_id, _plan.offset, spec, member.role, account
+                );
+            } catch (const std::system_error& e) {
+                if (e.code().value() != EEXIST) {
+                    throw;
+                }
+                exists = true;
             }
-            exists = true;
-        }
-        if (exists) {
+            if (!exists) {
+                break;
+            }
             // The copy of an earlier run of this plan is the one to go on
             // with; one that belongs to anything else is not ours to take.
             auto metas =
                 co_await member.slot->meta(_plan.object_id, _plan.offset);
             const RawstorObjectConfig& held = metas.at(0).config;
-            if (!same(held.plan_id, _plan.plan_id.bytes) &&
-                (!rawstor_object_uuid_nil(held.revision) || held.epoch != 0)) {
+            if (same(held.plan_id, _plan.plan_id.bytes) ||
+                (rawstor_object_uuid_nil(held.revision) && held.epoch == 0)) {
+                break;
+            }
+            // A copy that a plan the MDS has finished or aborted left is
+            // released under that plan's id and allocated again. Any other
+            // is left alone: this plan is over.
+            if (!co_await _release_leftover(member, held.plan_id)) {
                 RAWSTD_THROW_SYSTEM_ERROR(EEXIST);
             }
         }
     }
+}
+
+rawstd::Task<bool>
+ChunkMove::_release_leftover(Member& member, const uint8_t (&held_plan)[16]) {
+    const auto releases = co_await _mds->plan_releases(_plan.object_id);
+    for (const mds::WireRelease& release : releases) {
+        if (release.offset != _plan.offset ||
+            !same(release.slot.ost_id.bytes, member.ost.bytes) ||
+            !same(release.plan_id.bytes, held_plan)) {
+            continue;
+        }
+        try {
+            co_await member.slot->release(
+                _plan.object_id, _plan.offset, release.plan_id
+            );
+        } catch (const std::system_error& e) {
+            if (e.code().value() != ENOENT) {
+                rawstd_warning(
+                    "Leftover of %s not released: %s\n",
+                    member.location.str().c_str(), strerror(e.code().value())
+                );
+                co_return false;
+            }
+        }
+        co_await _mds->plan_released(release.plan_id, member.ost);
+        co_return true;
+    }
+    co_return false;
 }
 
 ChunkMove::Decision ChunkMove::_decision_add() const {

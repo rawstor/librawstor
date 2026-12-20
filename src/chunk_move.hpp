@@ -94,6 +94,10 @@ private:
     rawstd::Task<bool> _committed();
     rawstd::Task<void> _close();
     rawstd::Task<void> _allocate(const RawstdUUID& account);
+    // Releases the copy a plan the MDS has ended left on `member`; false when
+    // the copy is not listed as one.
+    rawstd::Task<bool>
+    _release_leftover(Member& member, const uint8_t (&held_plan)[16]);
     rawstd::Task<void> _fill();
 
     Decision _decision_add() const;
