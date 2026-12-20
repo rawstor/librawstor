@@ -1297,14 +1297,31 @@ const unsigned int busy_poll_usec = 2000000;
 const std::chrono::seconds busy_limit{120};
 
 // Releases the copies ended plans of the object have left behind, whoever ran
-// them. A copy that cannot be released now stays listed for a later run.
+// them. A copy that cannot be released now stays listed for a later run. The
+// copies on `dead`, a location that is gone, are reported released without
+// being asked.
 rawstd::Task<void> release_leftovers(
-    rawio::Queue& queue, rawstor::Slot& mds, const RawstdUUID& id
+    rawio::Queue& queue, rawstor::Slot& mds, const RawstdUUID& id,
+    const RawstdUUID& dead
 ) {
     for (const rawstor::mds::WireRelease& release :
          co_await mds.plan_releases(id)) {
         // An OST the topology no longer has cannot be asked.
         if (release.slot.location.empty()) {
+            continue;
+        }
+        if (!rawstd_uuid_is_nil(&dead) &&
+            rawstd_uuid_cmp(&release.slot.ost_id, &dead) == 0) {
+            try {
+                co_await mds.plan_released(
+                    release.plan_id, release.slot.ost_id
+                );
+            } catch (const std::system_error& e) {
+                rawstd_warning(
+                    "Release at %s not reported: %s\n",
+                    release.slot.location.c_str(), strerror(e.code().value())
+                );
+            }
             continue;
         }
         std::unique_ptr<rawstor::Slot> member;
@@ -1338,13 +1355,45 @@ rawstd::Task<Outcome> move_chunk(
     rawio::Queue& queue, const rawstd::URI& mds, rawstor::Slot& slot,
     const RawstdUUID& id, uint64_t offset, const RawstdUUID& operation_id,
     const RawstdUUID& owner, const RawstdUUID& account, unsigned int attempts,
-    const std::function<bool()>& cancelled
+    const std::function<bool()>& cancelled, const RawstdUUID& dead
 ) {
     rawstor::mds::Plan plan{};
     bool have_plan = false;
     // Not started: the chunk is left as it is.
     if (cancelled && cancelled()) {
         co_return Outcome::CANCELLED;
+    }
+    // A chunk whose voters that stay are not a majority of the ones it has
+    // cannot commit a change without the dead location, and a plan that was
+    // started could not be given up either: it is not started.
+    if (!rawstd_uuid_is_nil(&dead)) {
+        try {
+            const rawstor::mds::WireChunkMembership layout =
+                co_await slot.resolve_membership(id, offset, RawstdUUID{});
+            size_t voters = 0;
+            size_t gone = 0;
+            for (const rawstor::mds::WireSlot& ws : layout.slots) {
+                if (ws.voter) {
+                    ++voters;
+                    gone += rawstd_uuid_cmp(&ws.ost_id, &dead) == 0;
+                }
+            }
+            if (gone != 0 && (voters - gone) * 2 <= voters) {
+                rawstd_warning(
+                    "Chunk at %llu: %zu of its %zu voters are left, not a "
+                    "majority\n",
+                    static_cast<unsigned long long>(offset), voters - gone,
+                    voters
+                );
+                co_return Outcome::FAILED;
+            }
+        } catch (const std::system_error& e) {
+            rawstd_warning(
+                "Chunk at %llu: its members are not known: %s\n",
+                static_cast<unsigned long long>(offset),
+                strerror(e.code().value())
+            );
+        }
     }
     bool stopped = false;
     for (unsigned int attempt = 0; attempt < std::max(1u, attempts);
@@ -1356,7 +1405,7 @@ rawstd::Task<Outcome> move_chunk(
                     co_await slot.plan_create(id, offset, operation_id, owner);
                 have_plan = true;
             }
-            rawstor::ChunkMove move(queue, mds, plan, cancelled);
+            rawstor::ChunkMove move(queue, mds, plan, cancelled, dead);
             co_await move.run(account);
             co_return Outcome::MOVED;
         } catch (const std::system_error& e) {
@@ -1390,7 +1439,7 @@ rawstd::Task<Outcome> move_chunk(
     }
     if (have_plan) {
         try {
-            rawstor::ChunkMove move(queue, mds, plan);
+            rawstor::ChunkMove move(queue, mds, plan, nullptr, dead);
             // A plan found past its commit is completed, not given up.
             if (!co_await move.abort() &&
                 plan.state == rawstor::mds::PlanState::CREATED) {
@@ -1409,14 +1458,16 @@ rawstd::Task<Outcome> move_chunk(
 
 // A migration off `from` (to `to`, the MDS's choice when nil), or with
 // `mirrors` a change of the number of copies to it, carried out on every chunk
-// of the object.
+// of the object. With `dead`, `from` is a location that is gone: it is never
+// asked.
 rawstd::Task<rawstor::MigrateResult> run_operation(
     rawio::Queue& queue, const rawstd::URI& mds, const RawstdUUID& id,
     const RawstdUUID& from, const RawstdUUID& to,
     std::optional<uint8_t> mirrors, unsigned int parallel,
     unsigned int attempts, const std::function<bool()>& cancelled,
-    const std::function<void(uint64_t, uint64_t)>& progress
+    const std::function<void(uint64_t, uint64_t)>& progress, bool dead
 ) {
+    const RawstdUUID gone = dead ? from : RawstdUUID{};
     std::unique_ptr<rawstor::Slot> slot =
         co_await rawstor::Slot::create(queue, mds);
     rawstor::MigrateResult result;
@@ -1457,7 +1508,7 @@ rawstd::Task<rawstor::MigrateResult> run_operation(
         // there.
         const RawstdUUID account = operation.account_id;
         // Frees the locations earlier plans have left before placing anew.
-        co_await release_leftovers(queue, *slot, id);
+        co_await release_leftovers(queue, *slot, id, gone);
 
         // Read once the operation is there: no resize changes it from here.
         const rawstor::mds::WireShape shape = co_await slot->resolve_shape(id);
@@ -1477,7 +1528,7 @@ rawstd::Task<rawstor::MigrateResult> run_operation(
             co_await rawstd::gather(count, [&](size_t i) -> rawstd::Task<void> {
                 outcomes[i] = co_await move_chunk(
                     queue, mds, *slot, id, offsets[first + i], operation_id,
-                    owner, account, attempts, cancelled
+                    owner, account, attempts, cancelled, gone
                 );
             });
             for (size_t i = 0; i < count; ++i) {
@@ -1505,7 +1556,7 @@ rawstd::Task<rawstor::MigrateResult> run_operation(
             }
         }
 
-        co_await release_leftovers(queue, *slot, id);
+        co_await release_leftovers(queue, *slot, id, gone);
 
         // A change of the number of mirrors that did not reach every chunk
         // is given up, so that the object keeps the width it had; a
@@ -2399,7 +2450,8 @@ rawstd::Task<MigrateResult> Target::migrate(
     rawio::Queue& queue, const RawstdUUID& from, const RawstdUUID& to,
     unsigned int parallel, unsigned int attempts,
     const std::function<bool()>& cancelled,
-    const std::function<void(uint64_t done, uint64_t total)>& progress
+    const std::function<void(uint64_t done, uint64_t total)>& progress,
+    bool dead
 ) const {
     if (is_logical_chunk(_uris) || _uris.size() != 1 ||
         _uris.front().scheme() != "mds" || !rawstd_uuid_is_nil(&_version_id)) {
@@ -2410,7 +2462,7 @@ rawstd::Task<MigrateResult> Target::migrate(
     }
     co_return co_await run_operation(
         queue, strip_path(_uris.front()), uuid_from_target(_uris.front()), from,
-        to, std::nullopt, parallel, attempts, cancelled, progress
+        to, std::nullopt, parallel, attempts, cancelled, progress, dead
     );
 }
 
@@ -2429,7 +2481,7 @@ rawstd::Task<MigrateResult> Target::mirrors(
     co_return co_await run_operation(
         queue, strip_path(_uris.front()), uuid_from_target(_uris.front()),
         RawstdUUID{}, RawstdUUID{}, static_cast<uint8_t>(width), parallel,
-        attempts, cancelled, progress
+        attempts, cancelled, progress, false
     );
 }
 

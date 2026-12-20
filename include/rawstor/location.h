@@ -309,6 +309,13 @@ int rawstor_location_list_held(
  * @param from      The entry to empty, by its location URI as
  *                  @ref rawstor_location_topology lists it, or by its
  *                  topology id (UUID).
+ * @param dead      Non-zero when the entry is gone for good and will not
+ *                  come back: its copies are never asked, never a source of
+ *                  data and not released, and the members of each chunk that
+ *                  stay must be a majority of the voters it had, or the chunk
+ *                  is left as it is, logged, and the call ends with
+ *                  -ECANCELED. A chunk whose only copy was there has no data
+ *                  to move and fails the same way. Zero asks every member.
  * @param cancel    NULL, or a flag the caller sets (from a signal handler,
  *                  say) to stop the run, with an atomic store: no object is
  *                  started after that, and the chunk plans under way are given
@@ -327,7 +334,7 @@ int rawstor_location_list_held(
  * @return 0 if @p cb will be invoked, a negative errno on immediate failure.
  */
 int rawstor_location_drain(
-    RawIOQueue* queue, const char* location, const char* from,
+    RawIOQueue* queue, const char* location, const char* from, int dead,
     const volatile int* cancel,
     void (*progress)(uint64_t done, uint64_t total, void* data),
     int (*cb)(ssize_t result, void* data), void* data

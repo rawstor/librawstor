@@ -123,14 +123,17 @@ class Location:
                 break
 
     def drain(
-        self, from_: str, *,
+        self, from_: str, *, dead: bool = False,
         progress: Callable[[int, int], None] | None = None
     ) -> int:
         """Move every slot off one location of the topology of the MDS this
         location names, object by object, while the objects stay open and
         writable. `from_` is that location's URI, as locations() yields it,
         or its topology id (a UUID string). Give it weight 0 first, or the
-        MDS may place chunks back on it. Returns the number of chunks moved.
+        MDS may place chunks back on it. `dead` says the location is gone for
+        good: its copies are never asked, read or released, and a chunk whose
+        other members are not a majority of its voters is left as it is and
+        reported (ECANCELED). Returns the number of chunks moved.
         `progress(done, total)` is called after each object. The call can be
         repeated after it was stopped or failed: it takes up what is left.
 
@@ -140,7 +143,8 @@ class Location:
         chunks could not be moved (each is logged; run it again), ENOTSUP for
         a location that is not an mds:// one. The call holds the GIL while it
         runs. See rawstor_location_drain(), <rawstor/location.h>."""
-        return librawstor.location_drain(self._uri, from_, progress)
+        return librawstor.location_drain(
+            self._uri, from_, 1 if dead else 0, progress)
 
     def objects(self, held_by: str | None = None) -> Iterator[Target]:
         """Yield the objects of this location, a page at a time. A location

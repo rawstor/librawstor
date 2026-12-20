@@ -70,10 +70,10 @@ static void show_drain_progress(uint64_t done, uint64_t total, void* data) {
     fflush(stderr);
 }
 
-int rawstor_cli_drain(const char* location, const char* from) {
+int rawstor_cli_drain(const char* location, const char* from, int dead) {
     char shown[4096];
     rawstor_cli_uri_display(from, shown, sizeof(shown));
-    fprintf(stderr, "Draining %s\n", shown);
+    fprintf(stderr, "Draining %s%s\n", shown, dead ? " (dead)" : "");
 
     RawstorCliOp op;
     int res = rawstor_cli_op_init(&op);
@@ -83,8 +83,8 @@ int rawstor_cli_drain(const char* location, const char* from) {
     }
 
     int sres = rawstor_location_drain(
-        op.queue, location, from, &rawstor_cli_interrupted, show_drain_progress,
-        rawstor_cli_op_cb, &op
+        op.queue, location, from, dead, &rawstor_cli_interrupted,
+        show_drain_progress, rawstor_cli_op_cb, &op
     );
     ssize_t result =
         rawstor_cli_op_wait_interruptible(&op, sres, interrupted_notice);

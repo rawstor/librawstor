@@ -2730,7 +2730,8 @@ static void command_location_drain_usage(void) {
         stdout,
         "Rawstor CLI " PACKAGE_VERSION "\n"
         "\n"
-        "usage: rawstor [options] location drain MDS LOCATION\n"
+        "usage: rawstor [options] location drain MDS LOCATION "
+        "[command_options]\n"
         "\n"
         "Moves every slot off a location of the topology of the MDS, object "
         "by\n"
@@ -2748,6 +2749,15 @@ static void command_location_drain_usage(void) {
         "                        list` prints it, or its topology id "
         "(UUID).\n"
         "\n"
+        "command options:\n"
+        "  --dead                The location is gone for good: its copies are "
+        "never\n"
+        "                        asked, read or released, and a chunk whose "
+        "other\n"
+        "                        members are not a majority of its voters is "
+        "left\n"
+        "                        as it is and reported.\n"
+        "\n"
         "Ctrl-C stops the run: no object is started, the chunks not yet "
         "committed are\n"
         "given up and the others finished. Ctrl-C again leaves at once.\n"
@@ -2756,12 +2766,15 @@ static void command_location_drain_usage(void) {
 }
 
 static int command_location_drain(int argc, char** argv) {
+    enum { opt_dead = 1000 };
     const char* optstring = "h";
     struct option longopts[] = {
         {"help", no_argument, NULL, 'h'},
+        {"dead", no_argument, NULL, opt_dead},
         {},
     };
 
+    int dead = 0;
     optind = 0;
     while (1) {
         int c = getopt_long(argc, argv, optstring, longopts, NULL);
@@ -2773,6 +2786,10 @@ static int command_location_drain(int argc, char** argv) {
         case 'h':
             command_location_drain_usage();
             return EXIT_SUCCESS;
+
+        case opt_dead:
+            dead = 1;
+            break;
 
         default:
             return EX_USAGE;
@@ -2802,7 +2819,7 @@ static int command_location_drain(int argc, char** argv) {
         return status;
     }
 
-    return rawstor_cli_drain(mds, from);
+    return rawstor_cli_drain(mds, from, dead);
 }
 
 static void location_usage(void) {

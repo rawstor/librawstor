@@ -432,7 +432,7 @@ rawstd::DetachedTask launch_topology_op_coro(
 // rawstor_location_drain(): the number of chunks moved, or -ECANCELED when
 // some could not be.
 rawstd::DetachedTask launch_drain_op_coro(
-    rawstor::Location loc, rawio::Queue* queue, std::string from,
+    rawstor::Location loc, rawio::Queue* queue, std::string from, bool dead,
     unsigned int parallel, unsigned int attempts,
     std::function<bool()> cancelled,
     std::function<void(uint64_t, uint64_t)> progress,
@@ -441,7 +441,7 @@ rawstd::DetachedTask launch_drain_op_coro(
     ssize_t result = 0;
     try {
         const rawstor::MigrateResult done = co_await loc.drain(
-            *queue, from, parallel, attempts, cancelled, progress
+            *queue, from, parallel, attempts, cancelled, progress, dead
         );
         for (uint64_t offset : done.failed) {
             rawstd_error(
@@ -624,7 +624,8 @@ rawstd::Task<void> Location::locations(
 rawstd::Task<MigrateResult> Location::drain(
     rawio::Queue& queue, const std::string& from, unsigned int parallel,
     unsigned int attempts, const std::function<bool()>& cancelled,
-    const std::function<void(uint64_t done, uint64_t total)>& progress
+    const std::function<void(uint64_t done, uint64_t total)>& progress,
+    bool dead
 ) const {
     // The entry: by id when `from` is a UUID, else by the URI it prints as.
     RawstdUUID wanted{};
@@ -669,7 +670,7 @@ rawstd::Task<MigrateResult> Location::drain(
             break;
         }
         MigrateResult one = co_await objects[i].migrate(
-            queue, id, RawstdUUID{}, parallel, attempts, cancelled, {}
+            queue, id, RawstdUUID{}, parallel, attempts, cancelled, {}, dead
         );
         total.moved += one.moved;
         total.skipped += one.skipped;
@@ -919,7 +920,7 @@ int rawstor_location_list_held(
 }
 
 int rawstor_location_drain(
-    RawIOQueue* queue, const char* location, const char* from,
+    RawIOQueue* queue, const char* location, const char* from, int dead,
     const volatile int* cancel,
     void (*progress)(uint64_t done, uint64_t total, void* data),
     int (*cb)(ssize_t result, void* data), void* data
@@ -945,7 +946,8 @@ int rawstor_location_drain(
         rawstor::Location loc(rawstd::URI::uriv(location));
         launch_drain_op_coro(
             std::move(loc), static_cast<rawio::Queue*>(queue),
-            std::string(from), parallel, attempts, cancelled, report, cb, data
+            std::string(from), dead != 0, parallel, attempts, cancelled, report,
+            cb, data
         );
         rawstd::DetachedTask::rethrow_if_pending();
         return 0;

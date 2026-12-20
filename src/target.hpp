@@ -403,11 +403,16 @@ public:
     // `progress`, unless empty, is called after each batch of chunks with the
     // number of chunks dealt with (changed, skipped, failed or left) and the
     // number of the object's chunks.
+    // `dead` says that `from` is a location that is gone for good: it is never
+    // asked, never a source and its copies are not released, and a chunk whose
+    // other members are not a majority of its voters is left as it is and
+    // reported (docs/migration.md, "Dead location").
     rawstd::Task<MigrateResult> migrate(
         rawio::Queue& queue, const RawstdUUID& from, const RawstdUUID& to,
         unsigned int parallel, unsigned int attempts,
         const std::function<bool()>& cancelled,
-        const std::function<void(uint64_t done, uint64_t total)>& progress
+        const std::function<void(uint64_t done, uint64_t total)>& progress,
+        bool dead = false
     ) const;
 
     // Gives every chunk of an mds:// object `width` data copies: grows the

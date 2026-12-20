@@ -31,6 +31,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <utility>
@@ -911,7 +912,7 @@ protected:
         last_progress = {};
         return rawstor::tests::sync_run(_queue.get(), [&](auto cb, void* data) {
             return rawstor_location_drain(
-                _queue.get(), _env.location().c_str(), from.c_str(), nullptr,
+                _queue.get(), _env.location().c_str(), from.c_str(), 0, nullptr,
                 [](uint64_t done, uint64_t total, void*) {
                     last_progress = {done, total};
                 },
@@ -979,7 +980,7 @@ TEST_F(DrainTest, a_cancelled_drain_starts_no_object) {
             [&](auto cb, void* data) {
                 return rawstor_location_drain(
                     _queue.get(), _env.location().c_str(), _old.str().c_str(),
-                    &cancel, nullptr, cb, data
+                    0, &cancel, nullptr, cb, data
                 );
             }
         ),
@@ -996,7 +997,7 @@ TEST_F(DrainTest, a_location_the_topology_does_not_have_is_refused) {
     EXPECT_EQ(held_by(_old), 1u);
     EXPECT_EQ(
         rawstor_location_drain(
-            _queue.get(), _env.location().c_str(), "", nullptr, nullptr,
+            _queue.get(), _env.location().c_str(), "", 0, nullptr, nullptr,
             [](ssize_t, void*) { return 0; }, nullptr
         ),
         -EINVAL
@@ -1236,6 +1237,101 @@ TEST(MirrorMoveTest, the_public_call_changes_the_number_of_copies) {
         ),
         -EINVAL
     );
+}
+
+// The slot of the chunk on a directory location of the fixture, which a test
+// can then make unreachable; none for the one on the OST of the environment.
+const rawstor::mds::WireSlot* slot_on_directory(
+    const MirroredObject& o, const rawstor::mds::WireChunkMembership& layout
+) {
+    for (const auto& slot : layout.slots) {
+        const std::string location = rawstor::mds::slot_location(slot).str();
+        for (const auto& dir : o.dirs) {
+            if (location == dir.uri()) {
+                return &slot;
+            }
+        }
+    }
+    return nullptr;
+}
+
+// What rawstor_location_drain() answers for `from` given by its topology id.
+ssize_t drain_by_id(MirroredObject& o, const RawstdUUID& from, bool dead) {
+    RawstdUUIDString text;
+    rawstd_uuid_to_string(&from, &text);
+    return rawstor::tests::sync_run(o.queue.get(), [&](auto cb, void* data) {
+        return rawstor_location_drain(
+            o.queue.get(), o.env.location().c_str(), text, dead ? 1 : 0,
+            nullptr, nullptr, cb, data
+        );
+    });
+}
+
+// A location declared dead is not asked: its copy is neither read as a source
+// nor released, and the MDS is told it is gone, so no release stays listed.
+TEST(MirrorMoveTest, a_dead_location_is_left_out_and_its_copy_not_released) {
+    MirroredObject o(3, 8934);
+    const auto before = o.layout();
+    const auto* gone = slot_on_directory(o, before);
+    ASSERT_NE(gone, nullptr);
+    const RawstdUUID dead = gone->ost_id;
+    const std::string held =
+        rawstor::mds::slot_location(*gone).str() + "/" + std::string(o.text);
+
+    EXPECT_EQ(drain_by_id(o, dead, true), 1);
+
+    const auto after = o.layout();
+    for (const auto& slot : after.slots) {
+        EXPECT_NE(rawstd_uuid_cmp(&slot.ost_id, &dead), 0);
+    }
+    o.check_whole(after);
+    // Not released: the copy is where it was.
+    EXPECT_EQ(read(*o.queue, held, RAWSTOR_FORCE | RAWSTOR_READONLY), "mirror");
+    // Reported gone: nothing is left to release.
+    EXPECT_TRUE(run(*o.queue, o.mds->plan_releases(o.id)).empty());
+}
+
+// The same, with the location really gone.
+TEST(MirrorMoveTest, a_location_that_is_gone_is_drained_as_dead) {
+    MirroredObject o(3, 8936);
+    const auto before = o.layout();
+    const auto* gone = slot_on_directory(o, before);
+    ASSERT_NE(gone, nullptr);
+    const RawstdUUID dead = gone->ost_id;
+    std::filesystem::path dir;
+    for (const auto& d : o.dirs) {
+        if (d.uri() == rawstor::mds::slot_location(*gone).str()) {
+            dir = d.path();
+        }
+    }
+    ASSERT_FALSE(dir.empty());
+    const std::filesystem::path moved_away = dir.string() + ".gone";
+    std::filesystem::rename(dir, moved_away);
+
+    EXPECT_EQ(drain_by_id(o, dead, true), 1);
+    std::filesystem::rename(moved_away, dir);
+
+    const auto after = o.layout();
+    for (const auto& slot : after.slots) {
+        EXPECT_NE(rawstd_uuid_cmp(&slot.ost_id, &dead), 0);
+    }
+    o.check_whole(after);
+}
+
+// With one copy there is nothing to take the data from: the chunk is left as it
+// is and reported, whatever the flag.
+TEST(MirrorMoveTest, a_chunk_whose_only_copy_is_dead_is_left_as_it_is) {
+    MirroredObject o(1, 8944);
+    const auto before = o.layout();
+    ASSERT_EQ(before.slots.size(), 1u);
+    const RawstdUUID dead = before.slots.front().ost_id;
+
+    EXPECT_EQ(drain_by_id(o, dead, true), -ECANCELED);
+
+    const auto after = o.layout();
+    ASSERT_EQ(after.slots.size(), 1u);
+    EXPECT_EQ(rawstd_uuid_cmp(&after.slots.front().ost_id, &dead), 0);
+    EXPECT_EQ(read(*o.queue, o.object), "mirror");
 }
 
 // Giving a plan up, from the three places it can stand in.

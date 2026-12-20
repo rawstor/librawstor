@@ -13,6 +13,9 @@ class TestLocation(unittest.TestCase):
             with self.assertRaises(OSError) as cm:
                 location.drain("ost://127.0.0.1:1")
             self.assertEqual(cm.exception.errno, errno.ENOTSUP)
+            with self.assertRaises(OSError) as cm:
+                location.drain("ost://127.0.0.1:1", dead=True)
+            self.assertEqual(cm.exception.errno, errno.ENOTSUP)
             with self.assertRaises(TypeError):
                 location.drain("ost://127.0.0.1:1", progress=1)
 

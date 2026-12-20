@@ -33,7 +33,7 @@ document's own numbering (see [Implementation stages](#implementation-stages));
 | Plans of dead executors cleaned up by the MDS itself once their leases lapsed (a thread beside the `Reconciler`) | 3 | ❌ | Until then the same command run again resumes them |
 | Progress of the command: the chunks dealt with, out of the object's, after each batch | 3 | ✅ | `Target::migrate()` and `Target::mirrors()`, the `progress` argument of `rawstor_target_migrate()`; `cli/migrate.c` |
 | `rawstor location drain MDS LOCATION`, `rawstor_location_drain()`, pyrawstor `Location.drain()` | 4 | ✅ | `Location::drain()` (`src/location.cpp`): the entry by its URI or its topology id (`LIST_LOCATIONS` carries the id), every object it holds migrated off it one after another with the MDS placing the new members; progress per object, Ctrl-C and `cancel` as for `object migrate`, a repeated call takes up what is left; `DrainTest`. Weight 0 first: [Draining a location](#draining-a-location) |
-| `rawstor location drain --dead` | 4 | ❌ | [Dead location](#dead-location): the executor still asks every member |
+| `rawstor location drain MDS LOCATION --dead`, the `dead` argument of `rawstor_location_drain()` and `Location.drain()` | 4 | ✅ | `ChunkMove` (`src/chunk_move.cpp`) never connects to the member on that location, and tells the MDS its release is done instead of sending it; `move_chunk()` (`src/target.cpp`) leaves a chunk whose voters that stay are not a majority as it is, before a plan is made; `MirrorMoveTest` (a location that is declared dead, one that is really gone, a one-copy chunk) |
 | Slots and version members left on a location, in `rawstor location info MDS LOCATION` | 4 | ❌ | `rawstor object list --held-by` shows the objects meanwhile |
 | Progress of a chunk's fill, and the plans in `rawstor object chunks`; `RAWSTOR_OPTS_RECONFIGURE_RATE`; a `LOCATION` named by URI | 3 | ❌ | The MDS does not see a fill's position, and the reply of `object chunks` carries no plan; [Executor](#executor) |
 | Versions copied to a new member | 5 | ❌ | [Versions](#versions) |
@@ -587,6 +587,14 @@ survivors provide when the chunk had more than one voter; that majority also
 fences any writer still reaching the dead location. A chunk whose survivors are not a
 majority of `S` stays as it is and is reported. A one-copy chunk on a dead location
 has no source: that is a data loss no mechanism repairs.
+
+The check of the majority is made before a plan exists: with one voter, or two
+without a witness, losing one leaves no majority, and a plan could not be given
+up either, since its abort is a decision of the same voters. Such a chunk is
+logged and counted as failed, and the command ends with `-ECANCELED`. The copy
+on a dead location is not removed, and the MDS is told it is released: if the
+location returns, the copy is one of a plan that is over
+([a copy of an unknown plan](#idempotency)).
 
 This is the `updatePlacement` of [the MDS API](mds.md#mds-api), for recovery
 and rebalancing alike.

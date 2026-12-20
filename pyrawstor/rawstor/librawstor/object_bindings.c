@@ -1404,8 +1404,9 @@ PyObject* py_rawstor_object_migrate(PyObject* Py_UNUSED(self), PyObject* args) {
 PyObject* py_rawstor_location_drain(PyObject* Py_UNUSED(self), PyObject* args) {
     const char* location;
     const char* from;
+    int dead = 0;
     PyObject* progress = NULL;
-    if (!PyArg_ParseTuple(args, "ssO", &location, &from, &progress)) {
+    if (!PyArg_ParseTuple(args, "ssiO", &location, &from, &dead, &progress)) {
         return NULL;
     }
 
@@ -1419,7 +1420,7 @@ PyObject* py_rawstor_location_drain(PyObject* Py_UNUSED(self), PyObject* args) {
         return NULL;
     }
     int sres = rawstor_location_drain(
-        move.op.queue, location, from, &move.cancel, move_op_progress,
+        move.op.queue, location, from, dead, &move.cancel, move_op_progress,
         rawstor_sync_op_cb, &move
     );
     return move_op_wait(&move, sres);

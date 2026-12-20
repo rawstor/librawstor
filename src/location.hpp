@@ -70,11 +70,13 @@ public:
     // not move. A run that was stopped or interrupted is repeated by calling
     // again. `progress` is told the number of objects dealt with and the
     // number found. ENOENT for an entry the topology does not have, ENOTSUP
-    // for a location that is not one MDS.
+    // for a location that is not one MDS. With `dead` the entry is gone for
+    // good (Target::migrate()): its copies are left where they are.
     rawstd::Task<MigrateResult> drain(
         rawio::Queue& queue, const std::string& from, unsigned int parallel,
         unsigned int attempts, const std::function<bool()>& cancelled,
-        const std::function<void(uint64_t done, uint64_t total)>& progress
+        const std::function<void(uint64_t done, uint64_t total)>& progress,
+        bool dead = false
     ) const;
 
     // Creates a new object at this location under a fresh UUID v7 and
