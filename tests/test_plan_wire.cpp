@@ -6,6 +6,7 @@
 #include "mds_backend.hpp"
 #include "object.hpp"
 #include "object_env.hpp"
+#include "opts.h"
 #include "rawio_sync.hpp"
 #include "slot.hpp"
 #include "target.hpp"
@@ -1360,6 +1361,40 @@ TEST_F(ExecutorTest, a_second_run_leaves_the_operation_of_the_first_alone) {
     const auto operation =
         run(*o.queue, o.mds->operation_start_mirrors(o.id, first, 2));
     EXPECT_EQ(operation.state, rawstor::mds::OperationState::RUNNING);
+}
+
+// The refusal of a held operation and of another one is the MDS's answer: it
+// is not retried, which would keep a cancellation and the run's own limit
+// waiting behind the backoff.
+TEST_F(ExecutorTest, a_refused_operation_is_answered_without_a_retry) {
+    MirroredObject o(1, 8976);
+    run(*o.queue, o.mds->operation_start_mirrors(o.id, make_id(), 2));
+
+    RawstorOpts opts{};
+    opts.insecure = 1;
+    opts.io_attempts = 2;
+    opts.io_retry_backoff_base = 10000;
+    rawstor_opts_initialize(&opts);
+    struct Restore {
+        ~Restore() { rawstor_opts_initialize(nullptr); }
+    } restore;
+
+    std::function<bool()> cancelled = [] { return true; };
+    const auto before = std::chrono::steady_clock::now();
+    for (const auto& [width, error] :
+         {std::pair<unsigned int, int>{2, ECANCELED}, {3, EBUSY}}) {
+        try {
+            run(*o.queue, rawstor::Target(rawstd::URI::uriv(o.object.c_str()))
+                              .mirrors(*o.queue, width, 1, 3, cancelled, {}));
+            FAIL() << "width " << width << " was accepted";
+        } catch (const std::system_error& e) {
+            EXPECT_EQ(e.code().value(), error);
+        }
+    }
+    // A retry would wait 5 seconds at the least.
+    EXPECT_LT(
+        std::chrono::steady_clock::now() - before, std::chrono::seconds(4)
+    );
 }
 
 // An operation a dead run holds is waited for, then taken over.

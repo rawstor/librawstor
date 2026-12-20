@@ -875,7 +875,7 @@ void Slot::_finish(rawstor::telemetry::TimePoint t_call) {
     rawstor::telemetry::record_lat(lat);
 }
 
-template <int answer, typename Owner, typename T, typename... Args>
+template <int... answers, typename Owner, typename T, typename... Args>
 rawstd::Task<T> Slot::_with_retry(
     const char* func_name, rawstd::TraceEvent& trace_event,
     rawstd::Task<T> (Owner::*method)(Args...),
@@ -988,7 +988,7 @@ rawstd::Task<T> Slot::_with_retry(
                 );
             }
 
-            if (answer != 0 && error == answer) {
+            if (((error == answers) || ...)) {
                 throw;
             }
 
@@ -2124,7 +2124,7 @@ rawstd::Task<mds::Operation> Slot::operation_start_migrate(
     rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
 
     try {
-        auto result = co_await _with_retry(
+        auto result = co_await _with_retry<EAGAIN, EBUSY>(
             func_name, trace_event, &Backend::operation_start_migrate, id,
             operation_id, from_ost, to_ost
         );
@@ -2145,7 +2145,7 @@ rawstd::Task<mds::Operation> Slot::operation_start_mirrors(
     rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
 
     try {
-        auto result = co_await _with_retry(
+        auto result = co_await _with_retry<EAGAIN, EBUSY>(
             func_name, trace_event, &Backend::operation_start_mirrors, id,
             operation_id, width
         );
@@ -2166,7 +2166,7 @@ rawstd::Task<mds::Operation> Slot::operation_start_resize(
     rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
 
     try {
-        auto result = co_await _with_retry(
+        auto result = co_await _with_retry<EBUSY>(
             func_name, trace_event, &Backend::operation_start_resize, id,
             operation_id, size
         );

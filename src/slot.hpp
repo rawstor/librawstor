@@ -185,8 +185,8 @@ private:
     // references, and without this, deducing Args a second time from
     // the call arguments themselves (plain by-value here) would conflict
     // with what `method`'s own type already fixed them to.
-    // `answer`: an errno that is this request's reply, not a failure to retry.
-    template <int answer = 0, typename Owner, typename T, typename... Args>
+    // `answers`: errnos that are this request's reply, not a failure to retry.
+    template <int... answers, typename Owner, typename T, typename... Args>
     rawstd::Task<T> _with_retry(
         const char* func_name, rawstd::TraceEvent& trace_event,
         rawstd::Task<T> (Owner::*method)(Args...),
