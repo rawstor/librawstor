@@ -56,6 +56,10 @@ struct Op {
     // can without waiting for the disk, -EAGAIN if it can not.
     std::function<ssize_t()> try_now;
 
+    // Blocking only: the pool runs the operations of an fd that have this
+    // one at a time, in submission order.
+    bool serial = false;
+
     // Poll: the events asked for.
     unsigned int mask = 0;
 

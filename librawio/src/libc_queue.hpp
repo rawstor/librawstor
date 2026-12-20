@@ -90,7 +90,7 @@ private:
     rawio::Awaitable<size_t> _submit_io(
         Op::Kind direction, int fd, size_t length,
         const rawstd::TraceEvent& trace_event, std::function<ssize_t()>&& run,
-        std::function<ssize_t()>&& try_now = {}
+        std::function<ssize_t()>&& try_now = {}, bool buffered_write = false
     );
 
     void _account(Op::Kind direction, int fd);

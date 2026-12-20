@@ -74,6 +74,11 @@ void Pool::_worker() {
         ssize_t result = op->run();
         lock.lock();
 
+        // This thread takes it itself unless other jobs are ahead.
+        if (op->serial) {
+            _next_serial(op->fd);
+        }
+
         bool wake = _done.empty();
         _done.push_back({std::move(op), result});
         _progress.notify_all();
@@ -87,10 +92,29 @@ void Pool::_worker() {
     }
 }
 
+void Pool::_next_serial(int fd) {
+    auto it = _serial.find(fd);
+    if (it->second.empty()) {
+        _serial.erase(it);
+        return;
+    }
+    _jobs.push_back(std::move(it->second.front()));
+    it->second.pop_front();
+}
+
 void Pool::submit(std::shared_ptr<Op> op) {
     bool starved;
     {
         std::lock_guard<std::mutex> lock(_mutex);
+        // One waiting behind another of its fd needs no thread of its own.
+        if (op->serial) {
+            auto it = _serial.find(op->fd);
+            if (it != _serial.end()) {
+                it->second.push_back(std::move(op));
+                ++_outstanding;
+                return;
+            }
+        }
         starved = _jobs.size() >= _idle;
     }
     if (starved && _threads.size() < _max_threads) {
@@ -106,6 +130,10 @@ void Pool::submit(std::shared_ptr<Op> op) {
 
     {
         std::lock_guard<std::mutex> lock(_mutex);
+        // Only this thread adds to _serial, so the fd is still not there.
+        if (op->serial) {
+            _serial.try_emplace(op->fd);
+        }
         _jobs.push_back(std::move(op));
     }
     ++_outstanding;
@@ -114,25 +142,45 @@ void Pool::submit(std::shared_ptr<Op> op) {
 
 std::shared_ptr<Op> Pool::take(const std::function<bool(const Op&)>& match) {
     std::lock_guard<std::mutex> lock(_mutex);
-    auto it = std::find_if(
-        _jobs.begin(), _jobs.end(),
-        [&match](const std::shared_ptr<Op>& op) { return match(*op); }
-    );
+    auto matches = [&match](const std::shared_ptr<Op>& op) {
+        return match(*op);
+    };
+
+    // The waiting ones first: taking the one in _jobs lets the next go.
+    for (auto& [fd, waiting] : _serial) {
+        auto it = std::find_if(waiting.begin(), waiting.end(), matches);
+        if (it != waiting.end()) {
+            std::shared_ptr<Op> op = std::move(*it);
+            waiting.erase(it);
+            --_outstanding;
+            return op;
+        }
+    }
+
+    auto it = std::find_if(_jobs.begin(), _jobs.end(), matches);
     if (it == _jobs.end()) {
         return nullptr;
     }
     std::shared_ptr<Op> op = std::move(*it);
     _jobs.erase(it);
     --_outstanding;
+    if (op->serial) {
+        _next_serial(op->fd);
+    }
     return op;
 }
 
 bool Pool::queued(const std::function<bool(const Op&)>& match) {
     std::lock_guard<std::mutex> lock(_mutex);
-    return std::any_of(
-        _jobs.begin(), _jobs.end(),
-        [&match](const std::shared_ptr<Op>& op) { return match(*op); }
-    );
+    auto matches = [&match](const std::shared_ptr<Op>& op) {
+        return match(*op);
+    };
+    if (std::any_of(_jobs.begin(), _jobs.end(), matches)) {
+        return true;
+    }
+    return std::any_of(_serial.begin(), _serial.end(), [&matches](auto& it) {
+        return std::any_of(it.second.begin(), it.second.end(), matches);
+    });
 }
 
 std::vector<Pool::Done> Pool::reap() {

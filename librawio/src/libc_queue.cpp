@@ -37,15 +37,20 @@ std::string engine_name = "libc";
 
 const unsigned int max_pool_threads = 16;
 
-// Whether I/O on the fd can block no matter what ::poll() says about it.
-bool is_disk(int fd) noexcept {
+mode_t mode_of(int fd) noexcept {
     struct stat st;
     if (::fstat(fd, &st) == -1) {
         // The operation itself reports what is wrong with the fd.
         errno = 0;
-        return false;
+        return 0;
     }
-    return S_ISREG(st.st_mode) || S_ISBLK(st.st_mode) || S_ISDIR(st.st_mode);
+    return st.st_mode;
+}
+
+// Whether I/O on a file of this mode can block no matter what ::poll() says
+// about it.
+bool is_disk(mode_t mode) noexcept {
+    return S_ISREG(mode) || S_ISBLK(mode) || S_ISDIR(mode);
 }
 
 bool is_nonblock(int fd) noexcept {
@@ -297,7 +302,7 @@ void Queue::_account(Op::Kind direction, int fd) {
 rawio::Awaitable<size_t> Queue::_submit_io(
     Op::Kind direction, int fd, size_t length,
     const rawstd::TraceEvent& trace_event, std::function<ssize_t()>&& run,
-    std::function<ssize_t()>&& try_now
+    std::function<ssize_t()>&& try_now, bool buffered_write
 ) {
     _account(direction, fd);
 
@@ -307,9 +312,13 @@ rawio::Awaitable<size_t> Queue::_submit_io(
     // The direction stays in `mask` for _complete() to release the slot of
     // an operation the pool runs.
     op->mask = direction == Op::Kind::Read ? POLLIN : POLLOUT;
-    if (is_disk(fd)) {
+    mode_t mode = mode_of(fd);
+    if (is_disk(mode)) {
         op->kind = Op::Kind::Blocking;
         op->try_now = std::move(try_now);
+        // Buffered writes to one file take turns on its inode lock anyway:
+        // more threads only fight for it.
+        op->serial = buffered_write && S_ISREG(mode);
     }
     return _submit_one<size_t>(std::move(op));
 }
@@ -351,7 +360,7 @@ void Queue::_start(OpPtr op) {
     case Op::Kind::Close:
         if (_pool_fds.count(op->fd)) {
             _closes[op->fd].push_back(std::move(op));
-        } else if (is_disk(op->fd)) {
+        } else if (is_disk(mode_of(op->fd))) {
             _start_blocking(std::move(op));
         } else {
             _complete(op, op->run());
@@ -1087,7 +1096,8 @@ rawio::Awaitable<size_t> Queue::write(int fd, const void* buf, size_t size) {
     return _submit_io(
         Op::Kind::Write, fd, size,
         RAWSTD_TRACE_EVENT('|', "fd = %d, size = %zu\n", fd, size),
-        [fd, buf, size]() { return syscall_result(::write(fd, buf, size)); }
+        [fd, buf, size]() { return syscall_result(::write(fd, buf, size)); },
+        {}, true
     );
 }
 
@@ -1096,7 +1106,8 @@ Queue::writev(int fd, const iovec* iov, unsigned int niov) {
     return _submit_io(
         Op::Kind::Write, fd, rawstd_iovec_size(iov, niov),
         RAWSTD_TRACE_EVENT('|', "fd = %d, niov = %u\n", fd, niov),
-        [fd, iov, niov]() { return syscall_result(::writev(fd, iov, niov)); }
+        [fd, iov, niov]() { return syscall_result(::writev(fd, iov, niov)); },
+        {}, true
     );
 }
 
@@ -1114,7 +1125,8 @@ Queue::pwrite(int fd, const void* buf, size_t size, off_t offset, bool sync) {
             }
             iovec iov{.iov_base = const_cast<void*>(buf), .iov_len = size};
             return pwritev_one(fd, &iov, 1, offset, sync);
-        }
+        },
+        {}, !sync
     );
 }
 
@@ -1129,7 +1141,8 @@ rawio::Awaitable<size_t> Queue::pwritev(
         ),
         [fd, iov, niov, offset, sync]() {
             return pwritev_one(fd, iov, niov, offset, sync);
-        }
+        },
+        {}, !sync
     );
 }
 

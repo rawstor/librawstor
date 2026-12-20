@@ -128,6 +128,41 @@ TEST_F(FileTest, close_after_pending_writes) {
     EXPECT_EQ(st.st_size, static_cast<off_t>(8u << 20));
 }
 
+// Cancelling an fd with writes queued up resolves every one of them, and the
+// fd stays usable.
+TEST_F(FileTest, cancel_fd_with_writes_queued) {
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(64);
+
+    std::vector<char> data(1u << 20, 'z');
+    std::vector<size_t> written(64, 0);
+    std::vector<rawstd::Task<void>> tasks;
+    for (unsigned int i = 0; i < 64; ++i) {
+        tasks.push_back(transfer(
+            queue->pwrite(_fd, data.data(), data.size(), 0, false), &written[i]
+        ));
+    }
+    try {
+        queue->wait_timeout(0);
+    } catch (const std::system_error& e) {
+        EXPECT_EQ(e.code().value(), ETIME);
+    }
+    queue->cancel(_fd);
+    for (rawstd::Task<void>& task : tasks) {
+        while (!task.done()) {
+            queue->wait_timeout(1000);
+        }
+    }
+
+    size_t result = 0;
+    rawstd::Task<void> after = transfer(
+        queue->pwrite(_fd, data.data(), data.size(), 0, false), &result
+    );
+    while (!after.done()) {
+        queue->wait_timeout(1000);
+    }
+    EXPECT_EQ(result, data.size());
+}
+
 // A queue destroyed with I/O in flight resolves all of it and leaves the
 // buffers alone afterwards.
 TEST_F(FileTest, destroy_with_pending_io) {

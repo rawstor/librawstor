@@ -12,12 +12,14 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace rawio {
 namespace libc {
 
-// The threads one Queue runs its blocking calls on. Everything public is
+// The threads one Queue runs its blocking calls on. Jobs run in any order,
+// except the serial ones of one fd (see Op::serial). Everything public is
 // called from the queue's thread. A worker only runs Op::run and hands the
 // result back; it touches nothing else of the Op.
 class Pool final {
@@ -37,6 +39,9 @@ private:
     std::condition_variable _work;
     std::condition_variable _progress;
     std::deque<std::shared_ptr<Op>> _jobs;
+    // An fd is here while one of its serial jobs is in _jobs or on a thread;
+    // the rest of them wait in order.
+    std::unordered_map<int, std::deque<std::shared_ptr<Op>>> _serial;
     std::vector<Done> _done;
     unsigned int _idle;
     bool _stop;
@@ -49,6 +54,10 @@ private:
     void _start_thread();
 
     void _worker();
+
+    // Lets the next serial job of the fd go. Called with _mutex held, once
+    // the one before it is done or taken back.
+    void _next_serial(int fd);
 
 public:
     explicit Pool(unsigned int max_threads);
