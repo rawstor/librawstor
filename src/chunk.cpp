@@ -3049,7 +3049,18 @@ void Chunk::_reconcile_sync_set() {
                    _members[i].meta.config.role !=
                        RAWSTOR_OBJECT_MEMBER_HEALING;
         };
-        for (size_t i = 0; !other_writers && i < _members.size(); ++i) {
+        // A heal another writer owns is its business. One that was released
+        // is taken up here, other writers or not: it was decided already,
+        // and its copy takes their writes.
+        bool healing = false;
+        for (const Member& m : _members) {
+            healing |= m.meta.config.role == RAWSTOR_OBJECT_MEMBER_HEALING;
+        }
+        const bool foreign_heal =
+            healing && current && current->resync_owner != 0;
+        const bool released_heal = healing && !foreign_heal;
+        for (size_t i = 0;
+             (!other_writers || released_heal) && i < _members.size(); ++i) {
             if (data(i) &&
                 (reference == static_cast<size_t>(-1) ||
                  (_members[reference].meta.state !=
@@ -3058,16 +3069,17 @@ void Chunk::_reconcile_sync_set() {
                 reference = i;
             }
         }
-        bool foreign_heal = false;
-        for (const Member& m : _members) {
-            foreign_heal |= m.meta.config.role == RAWSTOR_OBJECT_MEMBER_HEALING;
-        }
         for (size_t i = 0;
              !foreign_heal && reference != static_cast<size_t>(-1) &&
              i < _members.size();
              ++i) {
-            if (data(i) && i != reference &&
-                _members[i].meta.state != RAWSTOR_OBJECT_SYNC_STATE_CLEAN) {
+            if (state[i] != MemberState::IN_SYNC || _members[i].witness ||
+                i == reference) {
+                continue;
+            }
+            if (_members[i].meta.config.role == RAWSTOR_OBJECT_MEMBER_HEALING ||
+                (!other_writers &&
+                 _members[i].meta.state != RAWSTOR_OBJECT_SYNC_STATE_CLEAN)) {
                 unhealed.push_back(i);
             }
         }
@@ -4649,18 +4661,63 @@ rawstd::Task<void> Chunk::_resync_release() {
         co_return;
     }
     size_t idx = std::exchange(_owned_syncing, static_cast<size_t>(-1));
-    // An interrupted heal retains its quorum vote. Its next owner restarts
-    // the protected sweep after the lease instead of excluding a healthy copy.
-    if (_state(idx) == MemberState::IN_SYNC) {
-        co_return;
-    }
     try {
-        co_await _exclude_syncing(idx, true);
+        // An interrupted heal retains its quorum vote: the copy is not
+        // excluded, only the heal is given up, so the next writer restarts it
+        // without waiting out the lease.
+        if (_state(idx) == MemberState::IN_SYNC) {
+            co_await _release_heal(idx);
+        } else {
+            co_await _exclude_syncing(idx, true);
+        }
     } catch (const std::system_error& e) {
         rawstd_warning(
             "Mirror resync: releasing the member failed: %s\n",
             strerror(e.code().value())
         );
+    }
+}
+
+/*
+ * Gives up the heal of the member `idx`, with the transition lock held: the
+ * member stays healing, under no owner. Nothing is changed if the register
+ * names another writer's heal, or if another open of this process runs one.
+ */
+rawstd::Task<void> Chunk::_release_heal(size_t idx) {
+    MirrorControl& c = *_control;
+    std::vector<bool> accepting(_members.size(), false);
+    {
+        std::lock_guard<std::mutex> guard(c.mutex());
+        if (c.frozen() || c.resync_locked() != nullptr ||
+            !c.healing_locked(idx)) {
+            co_return;
+        }
+        for (size_t i = 0; i < _members.size(); ++i) {
+            accepting[i] =
+                _state(i) == MemberState::IN_SYNC || c.leaving_locked(i);
+        }
+    }
+    RegisterTransport transport{
+        *this, accepting, std::vector<bool>(_members.size(), false)
+    };
+    const size_t n = _members.size();
+    MirrorConfig decided = co_await c.proposer().change(
+        transport,
+        [&](const MirrorConfig& current) -> std::optional<MirrorConfig> {
+            if (current.roles.size() != n ||
+                current.roles[idx] != RAWSTOR_OBJECT_MEMBER_HEALING ||
+                !c.owns(current.config.resync_owner)) {
+                return std::nullopt;
+            }
+            MirrorConfig next = current;
+            ++next.config.epoch;
+            next.config.resync_owner = 0;
+            return next;
+        }
+    );
+    std::lock_guard<std::mutex> guard(c.mutex());
+    if (decided.config.epoch > c.epoch_locked()) {
+        _adopt_locked(decided);
     }
 }
 
@@ -4844,23 +4901,26 @@ rawstd::DetachedTask Chunk::_lease_watch() {
         RawstorObjectMeta meta =
             (co_await _members[source].slot->meta(_id, _offset, RawstdUUID{}))
                 .front();
-        auto now = std::chrono::steady_clock::now();
-        if (idx != _lease_member ||
-            meta.accepted.counter != _lease_ballot.counter ||
-            meta.accepted.proposer != _lease_ballot.proposer) {
-            _lease_member = idx;
-            _lease_ballot = meta.accepted;
-            _lease_at = now;
-            co_return;
+        // A heal its writer released has nobody to wait for.
+        if (!c.healing(idx) || meta.config.resync_owner != 0) {
+            auto now = std::chrono::steady_clock::now();
+            if (idx != _lease_member ||
+                meta.accepted.counter != _lease_ballot.counter ||
+                meta.accepted.proposer != _lease_ballot.proposer) {
+                _lease_member = idx;
+                _lease_ballot = meta.accepted;
+                _lease_at = now;
+                co_return;
+            }
+            if (now - _lease_at <
+                std::chrono::milliseconds(rawstor_opts_mirror_resync_lease())) {
+                co_return;
+            }
+            rawstd_warning(
+                "Mirror recovery: the writer running it is silent: %s\n",
+                _member_str(_members[idx]).c_str()
+            );
         }
-        if (now - _lease_at <
-            std::chrono::milliseconds(rawstor_opts_mirror_resync_lease())) {
-            co_return;
-        }
-        rawstd_warning(
-            "Mirror recovery: the writer running it is silent: %s\n",
-            _member_str(_members[idx]).c_str()
-        );
         _lease_member = static_cast<size_t>(-1);
         if (c.healing(idx)) {
             size_t reference = _members.size();

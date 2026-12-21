@@ -698,8 +698,11 @@ Writers adopt the role and owner at their next `-ESTALE`. The owner renews
 the register during the copy. If its ballot stops moving for a whole
 `mirror_resync_lease`, another writer restarts the heal with a new owner
 and epoch. The new run resets the target's record of client writes and
-copies from the beginning. An interrupted `HEALING` copy remains in the
-quorum but cannot serve reads or act as a source. If prepare cannot
+copies from the beginning. An owner that closes before its heal is over gives
+it up: the copy stays `HEALING` with no owner, and the next open, or a writer
+that goes on, restarts the heal without waiting out the lease. An interrupted
+`HEALING` copy remains in the quorum but cannot serve reads or act as a
+source. If prepare cannot
 reconstruct a complete configuration from matching local records, recovery
 excludes both `SYNCING` and `HEALING` copies at a higher epoch and starts a
 fresh resync.

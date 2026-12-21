@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A heal interrupted by a clean close of its writer is restarted by the next open or another writer at once, instead of after `mirror_resync_lease`: a copy could stay `LOST` / `HEALING` after the writers were gone.
 - A copy removed from an `lvm://` or `zfs://` member is reported as missing and recreated, instead of failing with an I/O error.
 - `rawstor` no longer crashes on a malformed target or on `object import LOCATION` and `object copy` given a location.
 - Reads now carry the chunk configuration epoch, so a copy with a newer configuration refuses them and the read is retried.

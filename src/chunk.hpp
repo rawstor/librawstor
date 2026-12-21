@@ -122,8 +122,10 @@ private:
     struct RegisterTransport;
     void _adopt_locked(const MirrorConfig& v);
     // With the transition lock held: records that the member this Chunk
-    // brought back, if its resync ended without the rejoin, is excluded.
+    // brought back, if its resync ended without the rejoin, is excluded; the
+    // heal of one still in the set is given up (_release_heal()).
     rawstd::Task<void> _resync_release();
+    rawstd::Task<void> _release_heal(size_t idx);
     rawstd::Task<void> _exclude_syncing(size_t idx, bool own);
     // Renews the register under which the resync `generation` runs.
     rawstd::Task<bool> _resync_renew(uint64_t generation);

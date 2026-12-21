@@ -2778,6 +2778,54 @@ TEST(MirrorResyncTest, closing_a_healer_preserves_the_two_member_quorum) {
     object_close_clean(queue, writer);
 }
 
+// A healer that closes cleanly releases its heal: the next open restarts it
+// without waiting out the lease.
+TEST(MirrorResyncTest, a_heal_released_by_close_restarts_at_the_next_open) {
+    ScopedLease restore(50, 30000);
+    RawstorOpts opts{};
+    opts.mirror_probe_interval = 50;
+    opts.mirror_resync_lease = 30000;
+    opts.mirror_resync_rate = 1024;
+    ASSERT_EQ(rawstor_opts_initialize(&opts), 0);
+    Queue queue(16);
+    Members members(2, "00000000-0000-7000-8000-0000000000ed");
+    RawstorObjectSpec spec{};
+    spec.size = 6ull << 20;
+    spec.width = 2;
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+    RawstorObject* writer = nullptr;
+    ASSERT_EQ(target_open(queue, members.target_all(), &writer), 0);
+    const std::string expected = "acknowledged";
+    object_write(queue, writer, expected.data(), expected.size(), 0, 0);
+    vanished_writer(queue, members, 1, 4096, "unacknowledged");
+    RawstorObjectMeta meta{};
+    const auto until =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    do {
+        rawio_wait_timeout(queue, 10);
+        ASSERT_EQ(target_meta(queue, members.target(1), &meta), 0);
+    } while (meta.config.role != RAWSTOR_OBJECT_MEMBER_HEALING &&
+             std::chrono::steady_clock::now() < until);
+    ASSERT_EQ(meta.config.role, RAWSTOR_OBJECT_MEMBER_HEALING);
+    EXPECT_NE(meta.config.resync_owner, 0u);
+    object_close_clean(queue, writer);
+    ASSERT_EQ(target_meta(queue, members.target(1), &meta), 0);
+    EXPECT_EQ(meta.config.role, RAWSTOR_OBJECT_MEMBER_HEALING);
+    EXPECT_EQ(meta.config.resync_owner, 0u);
+
+    opts.mirror_resync_rate = 0;
+    ASSERT_EQ(rawstor_opts_initialize(&opts), 0);
+    ASSERT_EQ(target_open(queue, members.target_all(), &writer), 0);
+    const auto recovered =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!healed(queue, members, 2) &&
+           std::chrono::steady_clock::now() < recovered) {
+        rawio_wait_timeout(queue, 10);
+    }
+    EXPECT_TRUE(healed(queue, members, 2));
+    object_close_clean(queue, writer);
+}
+
 TEST(MirrorResyncTest, healing_preserves_the_two_member_write_quorum) {
     ScopedLease lease(50, 30000);
     Queue queue(16);
@@ -3068,6 +3116,111 @@ TEST(MirrorResyncTest, a_vanished_healer_is_replaced_by_a_writer_that_goes_on) {
     ASSERT_EQ(target_meta(queue, members.target(0), &after), 0);
     EXPECT_EQ(after.config.resync_owner, 0u);
     object_close_clean(queue, object);
+}
+
+TEST(MirrorResyncTest, a_released_heal_is_taken_over_by_a_writer_that_goes_on) {
+    ScopedLease lease(50, 30000);
+    Queue queue(16);
+    Members members(3, "00000000-0000-7000-8000-0000000000ee");
+    RawstorObjectSpec spec{
+        .size = 1ull << 20,
+        .width = 3,
+        .chunk_size = 0,
+        .stripe_width = 0,
+        .failure_domain = 0,
+    };
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+
+    RawstorObject* object = nullptr;
+    ASSERT_EQ(target_open(queue, members.target_all(), &object), 0);
+    std::string first = "first";
+    object_write(queue, object, first.data(), first.size(), 0, 0);
+
+    vanished_writer(queue, members, 1, 4096, "unacknowledged");
+
+    // The healer got as far as the start of the resync, and released it.
+    RawstorObjectMeta before{};
+    ASSERT_EQ(target_meta(queue, members.target(0), &before), 0);
+    rawstor::tests::Configuration decided = before.config;
+    decided.roles.resize(3);
+    std::fill(
+        decided.roles.begin(), decided.roles.end(),
+        RAWSTOR_OBJECT_MEMBER_IN_SYNC
+    );
+    ++decided.config.epoch;
+    decided.roles[1] = RAWSTOR_OBJECT_MEMBER_HEALING;
+    decided.config.resync_owner = 0;
+    for (size_t i : {0, 1, 2}) {
+        ASSERT_EQ(target_set_config(queue, members.target(i), decided, i), 0);
+    }
+    std::string second = "second";
+    object_write(queue, object, second.data(), second.size(), 16, 0);
+
+    const auto until =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!healed(queue, members, 3) &&
+           std::chrono::steady_clock::now() < until) {
+        rawio_wait_timeout(queue, 10);
+    }
+    EXPECT_TRUE(healed(queue, members, 3));
+    RawstorObjectMeta after{};
+    ASSERT_EQ(target_meta(queue, members.target(0), &after), 0);
+    EXPECT_EQ(after.config.resync_owner, 0u);
+    object_close_clean(queue, object);
+}
+
+TEST(MirrorResyncTest, a_released_heal_restarts_at_an_open_beside_a_writer) {
+    ScopedLease lease(30000, 30000);
+    Queue queue(16);
+    Members members(3, "00000000-0000-7000-8000-0000000000ef");
+    RawstorObjectSpec spec{
+        .size = 1ull << 20,
+        .width = 3,
+        .chunk_size = 0,
+        .stripe_width = 0,
+        .failure_domain = 0,
+    };
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+
+    vanished_writer(queue, members, 1, 4096, "unacknowledged");
+
+    // The healer got as far as the start of the resync, and released it.
+    RawstorObjectMeta before{};
+    ASSERT_EQ(target_meta(queue, members.target(0), &before), 0);
+    rawstor::tests::Configuration decided = before.config;
+    decided.roles.resize(3);
+    std::fill(
+        decided.roles.begin(), decided.roles.end(),
+        RAWSTOR_OBJECT_MEMBER_IN_SYNC
+    );
+    ++decided.config.epoch;
+    decided.roles[1] = RAWSTOR_OBJECT_MEMBER_HEALING;
+    decided.config.resync_owner = 0;
+    for (size_t i : {0, 1, 2}) {
+        ASSERT_EQ(target_set_config(queue, members.target(i), decided, i), 0);
+    }
+    // A session open for writing on a copy, as one that left without LEAVE
+    // still is for a moment.
+    RawstorObject* other = nullptr;
+    ASSERT_EQ(target_open(queue, members.target(1), &other), 0);
+    std::string second = "second";
+    object_write(queue, other, second.data(), second.size(), 16, 0);
+
+    RawstorObject* object = nullptr;
+    ASSERT_EQ(target_open(queue, members.target_all(), &object), 0);
+
+    const auto until =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!healed(queue, members, 3) &&
+           std::chrono::steady_clock::now() < until) {
+        rawio_wait_timeout(queue, 10);
+    }
+    EXPECT_TRUE(healed(queue, members, 3));
+    RawstorObjectMeta after{};
+    ASSERT_EQ(target_meta(queue, members.target(0), &after), 0);
+    EXPECT_EQ(after.config.resync_owner, 0u);
+    object_close_clean(queue, object);
+    object_close_clean(queue, other);
 }
 
 // The writer closes while the member it brings back takes the decision that
