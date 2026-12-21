@@ -15,6 +15,7 @@
 #include <cstring>
 #include <ctime>
 
+#include <chrono>
 #include <exception>
 #include <system_error>
 
@@ -1261,19 +1262,33 @@ void Queue::wait() {
 }
 
 void Queue::wait_timeout(unsigned int msec) {
-    io_uring_cqe* cqe;
-    __kernel_timespec ts = {
-        .tv_sec = msec / 1000, .tv_nsec = 1000000u * (msec % 1000)
-    };
-    rawstd_trace("io_uring_submit_and_wait_timeout()\n");
-    int res = io_uring_submit_and_wait_timeout(&_ring, &cqe, 1, &ts, nullptr);
-    rawstd_trace("io_uring_submit_and_wait_timeout(): res = %d\n", res);
-    if (res < 0) {
-        RAWSTD_THROW_SYSTEM_ERROR(-res);
-    }
+    const std::chrono::steady_clock::time_point deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(msec);
+    std::chrono::nanoseconds left = std::chrono::milliseconds(msec);
+    for (;;) {
+        const std::chrono::seconds sec =
+            std::chrono::duration_cast<std::chrono::seconds>(left);
+        __kernel_timespec ts = {
+            .tv_sec = sec.count(), .tv_nsec = (left - sec).count()
+        };
+        io_uring_cqe* cqe = nullptr;
+        rawstd_trace("io_uring_submit_and_wait_timeout()\n");
+        int res =
+            io_uring_submit_and_wait_timeout(&_ring, &cqe, 1, &ts, nullptr);
+        rawstd_trace("io_uring_submit_and_wait_timeout(): res = %d\n", res);
+        if (res < 0) {
+            RAWSTD_THROW_SYSTEM_ERROR(-res);
+        }
+        if (cqe != nullptr) {
+            break;
+        }
 
-    if (cqe == nullptr) {
-        RAWSTD_THROW_SYSTEM_ERROR(ETIME);
+        // A wait that had something to submit reports how much it did, not
+        // why it ended: it may have been interrupted well before its time.
+        left = deadline - std::chrono::steady_clock::now();
+        if (left <= std::chrono::nanoseconds::zero()) {
+            RAWSTD_THROW_SYSTEM_ERROR(ETIME);
+        }
     }
 
     _dispatch();
