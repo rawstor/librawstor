@@ -804,6 +804,41 @@ rawstd::Task<RawstorLocationInfo> Backend::info() {
     co_return ret;
 }
 
+rawstd::Task<bool> Backend::_lv_missing(const std::string& path) {
+    const std::string name = path.substr(path.rfind('/') + 1);
+
+    // See list_chunks()'s own comment on this GCC 13 ICE workaround.
+    std::vector<std::string> argv = {"lvs",      "--config",
+                                     lvm_config, "--reportformat",
+                                     "json",     "-o",
+                                     "lv_name",  _vg_name};
+    std::string output;
+    try {
+        output = co_await rawstor::run_command_capture(_queue, std::move(argv));
+    } catch (const std::system_error& e) {
+        rawstd_error(
+            "lvm: failed to list VG %s: %s\n", _vg_name.c_str(), e.what()
+        );
+        co_return false;
+    }
+
+    try {
+        nlohmann::json parsed = nlohmann::json::parse(output);
+        for (const auto& lv : parsed.at("report").at(0).at("lv")) {
+            if (lv.at("lv_name").get<std::string>() == name) {
+                co_return false;
+            }
+        }
+    } catch (const std::exception& e) {
+        rawstd_error(
+            "lvm: failed to parse lvs JSON output for VG %s: %s\n",
+            _vg_name.c_str(), e.what()
+        );
+        co_return false;
+    }
+    co_return true;
+}
+
 // Shared by meta()/_write_meta() below: the current comma-separated tag
 // list on the LV at `path`, as reported by `lvs -o lv_tags`.
 rawstd::Task<std::string> Backend::_lv_tags(const std::string& path) {
@@ -812,13 +847,22 @@ rawstd::Task<std::string> Backend::_lv_tags(const std::string& path) {
                                      "json",     "-o",
                                      "lv_tags",  path};
     std::string output;
+    std::exception_ptr eptr;
     try {
         output = co_await rawstor::run_command_capture(_queue, std::move(argv));
     } catch (const std::system_error& e) {
         rawstd_error(
             "lvm: failed to read tags of %s: %s\n", path.c_str(), e.what()
         );
-        throw;
+        eptr = std::current_exception();
+    }
+    // No co_await inside a catch block, hence the check here.
+    if (eptr) {
+        if (co_await _lv_missing(path)) {
+            rawstd_error("lvm: LV %s does not exist\n", path.c_str());
+            RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+        }
+        std::rethrow_exception(eptr);
     }
 
     try {

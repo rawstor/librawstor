@@ -33,6 +33,7 @@ test_all_SOURCES = main.cpp \
                    tmp_dir.cpp \
                    tmp_dir.hpp \
                    test_blk_backend.cpp \
+                   test_blk_missing.cpp \
                    test_chunk.cpp \
                    test_io.cpp \
                    test_lifecycle.cpp \

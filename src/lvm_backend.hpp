@@ -72,8 +72,13 @@ private:
     // plus reconnects).
     rawstd::Task<void> _cleanup_staging_lvs();
 
+    // True only if the VG could be listed and the LV at `path` is not in
+    // it: what tells a missing copy (ENOENT) from a failed read.
+    rawstd::Task<bool> _lv_missing(const std::string& path);
+
     // Shared by meta()/_write_meta(): the current comma-separated tag
-    // list on the LV at `path`, as reported by `lvs -o lv_tags`.
+    // list on the LV at `path`, as reported by `lvs -o lv_tags`. Throws
+    // ENOENT if there is no such LV.
     rawstd::Task<std::string> _lv_tags(const std::string& path);
 
     // A version's snapshot LV is named by the version and the offset only,
