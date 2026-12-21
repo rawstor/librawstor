@@ -639,7 +639,6 @@ rawstd::Task<MigrateResult> Location::drain(
     // Credentials, a trailing slash and the like do not tell two URIs apart.
     const std::string canonical =
         by_id ? std::string() : rawstd::URI(from).canonical();
-    std::string uri;
     RawstdUUID id{};
     bool found = false;
     RawstorPaginationToken token{};
@@ -647,18 +646,33 @@ rawstd::Task<MigrateResult> Location::drain(
         std::vector<std::string> locations;
         std::vector<RawstdUUID> ids;
         co_await this->locations(queue, 0, locations, ids, token);
-        for (size_t i = 0; !found && i < locations.size(); ++i) {
-            found = by_id ? rawstd_uuid_cmp(&ids[i], &wanted) == 0
-                          : rawstd::URI(locations[i]).canonical() == canonical;
-            if (found) {
-                uri = locations[i];
-                id = ids[i];
+        for (size_t i = 0; i < locations.size(); ++i) {
+            const bool matches =
+                by_id ? rawstd_uuid_cmp(&ids[i], &wanted) == 0
+                      : rawstd::URI(locations[i]).canonical() == canonical;
+            if (!matches) {
+                continue;
             }
+            if (found) {
+                rawstd_error(
+                    "Several entries of the topology are at this location: "
+                    "name the one to drain by its id\n"
+                );
+                RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+            }
+            found = true;
+            id = ids[i];
         }
-    } while (!found && !rawstor_pagination_token_empty(&token));
+        // A URI is looked for to the end: another entry may be at it too.
+    } while (!(by_id && found) && !rawstor_pagination_token_empty(&token));
     if (!found) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
     }
+
+    // The entry alone, by its id: another one may be at the same location.
+    RawstdUUIDString id_text;
+    rawstd_uuid_to_string(&id, &id_text);
+    const std::string entry = id_text;
 
     // The objects it holds, all of them before the first moves: a move
     // changes what a later page of the listing returns. A location that names
@@ -668,7 +682,7 @@ rawstd::Task<MigrateResult> Location::drain(
         RawstorPaginationToken page_token{};
         do {
             std::list<Target> page;
-            co_await list(queue, 0, page, page_token, uri);
+            co_await list(queue, 0, page, page_token, entry);
             for (Target& target : page) {
                 ret.push_back(std::move(target));
             }

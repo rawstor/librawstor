@@ -353,10 +353,12 @@ stamped write or `RESYNC` request with `-EOPNOTSUPP`.
 says which objects are listed ([Accounts](accounts.md)): 0 (`ALL`) every object
 the peer can see, `account_id` ignored (send it all 0); 1 (`ACCOUNT`) the
 objects that account owns, the nil UUID being an account like any other. Any
-other `scope` is refused with `-EINVAL`. `reserved` is all 0. `held_by_len` bytes follow the 40: a location URI of
-the topology of an MDS, not null-terminated, such as `ost://host:port` (the
-password of its user information, if any, is not part of it), which limits the
-listing to the objects that have a slot or a version member on that location;
+other `scope` is refused with `-EINVAL`. `reserved` is all 0. `held_by_len`
+bytes follow the 40, not null-terminated: the topology id (UUID) of one entry
+of an MDS's topology, or a location URI such as `ost://host:port` (the password
+of its user information, if any, is not part of it), which stands for every
+entry at it. They limit the listing to the objects that have a slot or a
+version member there;
 0 and no bytes is no limit. Only an MDS answers a limit (`-ENOENT` for a
 location its topology does not have); an OST reads the bytes and refuses it
 with `-EINVAL`.

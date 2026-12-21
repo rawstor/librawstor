@@ -2382,15 +2382,20 @@ std::vector<ChunkEntry> ObjectStore::list_chunks(
     /* The entries of the topology at the location, normally one. */
     std::vector<RawstdUUID> holders;
     if (!held_by.empty()) {
+        // One entry by its topology id, or every entry at a location URI.
+        RawstdUUID wanted_id{};
+        const bool by_id =
+            rawstd_uuid_from_string(&wanted_id, held_by.c_str()) == 0;
         std::string wanted;
         try {
-            wanted = rawstd::URI(held_by).canonical();
+            wanted = by_id ? std::string() : rawstd::URI(held_by).canonical();
         } catch (const std::system_error&) {
             RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
         }
         const Topology topology = _load_topology();
         for (const TopologyOST& ost : topology.osts()) {
-            if (rawstd::URI(ost.location).canonical() == wanted) {
+            if (by_id ? rawstd_uuid_cmp(&ost.id, &wanted_id) == 0
+                      : rawstd::URI(ost.location).canonical() == wanted) {
                 holders.push_back(ost.id);
             }
         }

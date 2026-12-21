@@ -818,6 +818,8 @@ protected:
 // The same move, carried out by the executor instead of by hand.
 class ExecutorTest : public MoveTest {
 protected:
+    using MoveTest::MoveTest;
+
     void SetUp() override { prepare(); }
 
     void move() {
@@ -905,6 +907,8 @@ TEST_F(ExecutorTest, the_public_call_migrates_an_object) {
 // An object with no operation started: the drain starts its own.
 class DrainTest : public ExecutorTest {
 protected:
+    using ExecutorTest::ExecutorTest;
+
     void SetUp() override {
         _start_operation = false;
         prepare();
@@ -1045,6 +1049,37 @@ TEST_F(DrainTest, a_location_with_an_account_leaves_the_objects_of_others) {
         0
     );
     EXPECT_EQ(held_by(_old), 1u);
+}
+
+// Two entries of the topology at one address: the OST's, and another id there.
+class SharedAddressDrainTest : public DrainTest {
+protected:
+    SharedAddressDrainTest() : DrainTest("ost://127.0.0.1:8997") {}
+
+    void SetUp() override {
+        _start_operation = false;
+        prepare();
+    }
+};
+
+// The URI does not say which entry to empty; the id of the one that holds
+// nothing is drained at once, whatever the other one holds.
+TEST_F(SharedAddressDrainTest, an_entry_is_drained_by_its_id_alone) {
+    EXPECT_EQ(drain(_old.str()), -EINVAL);
+
+    RawstdUUID empty = _local.id;
+    if (rawstd_uuid_cmp(&_from, &_local.id) == 0) {
+        // The environment's own OST.
+        ASSERT_EQ(
+            rawstd_uuid_from_string(
+                &empty, "018f4e2a-0000-7000-8000-000000000001"
+            ),
+            0
+        );
+    }
+    RawstdUUIDString text;
+    rawstd_uuid_to_string(&empty, &text);
+    EXPECT_EQ(drain(text), 0);
 }
 
 TEST_F(DrainTest, a_location_the_topology_does_not_have_is_refused) {
