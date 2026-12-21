@@ -572,11 +572,14 @@ rawstd::Task<void> Backend::create(
     std::string staging_name = std::string(staging_uuid_str) + staging_suffix;
     std::string staging_path = _device_path_for_name(staging_name);
 
-    // lvcreate rounds the size up to the VG extent size itself.
+    // lvcreate takes a size in bytes only as a multiple of 512, and rounds
+    // it up to the VG extent size itself. A witness holds no data, so it
+    // asks for the smallest size there is.
+    const uint64_t witness_size = 512;
     char size_buf[32];
     snprintf(
         size_buf, sizeof(size_buf), "%" PRIu64 "b",
-        member_role == RAWSTOR_MEMBER_WITNESS ? uint64_t{1} : sp.size
+        member_role == RAWSTOR_MEMBER_WITNESS ? witness_size : sp.size
     );
 
     // A fresh copy starts with sync_id 0: it has never been part of an
