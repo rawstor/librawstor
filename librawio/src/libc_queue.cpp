@@ -436,7 +436,7 @@ void Queue::_start(OpPtr op) {
     case Op::Type::Close:
         if (_pool_fds.count(op->fd)) {
             _closes[op->fd].push_back(std::move(op));
-        } else if (is_disk(mode_of(op->fd))) {
+        } else if (_offload_close || is_disk(mode_of(op->fd))) {
             _stage(std::move(op));
         } else {
             _complete(op, op->run());
@@ -982,6 +982,20 @@ void Queue::_wait(int msec) {
         _cq.pop_front();
         _dispatch(completion);
     }
+}
+
+void Queue::submit() {
+    // Starts what is in the submission queue the way wait() would, but
+    // leaves the completion queue alone: nothing is dispatched here. A
+    // close() is handed to the pool, since it may block. A failure is thrown
+    // like wait() does, not swallowed: an operation that failed halfway can
+    // not be retried, so the caller must hear about it.
+    struct Offload {
+        bool& flag;
+        explicit Offload(bool& flag) : flag(flag) { flag = true; }
+        ~Offload() { flag = false; }
+    } offload(_offload_close);
+    _submit();
 }
 
 void Queue::wait() {

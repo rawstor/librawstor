@@ -1236,6 +1236,15 @@ rawio::Awaitable<void> Queue::cancel_all() {
     );
 }
 
+void Queue::submit() noexcept {
+    // Callers have already attached their buffers and continuations. Leave
+    // unconsumed SQEs for wait() to retry after a short submit or an error.
+    if (io_uring_sq_ready(&_ring)) {
+        [[maybe_unused]] int res = io_uring_submit(&_ring);
+        rawstd_trace("io_uring_submit(): res = %d\n", res);
+    }
+}
+
 void Queue::wait() {
     rawstd_trace("io_uring_submit_and_wait()\n");
     // Ideally used with a ring setup with

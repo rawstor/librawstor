@@ -181,6 +181,11 @@ public:
 
     rawio::Awaitable<void> cancel_all() override;
 
+    // Operations are registered with their sessions when they are created
+    // and polled by wait()/wait_timeout(): there is no submission queue to
+    // flush.
+    void submit() noexcept override {}
+
     void wait() override;
 
     void wait_timeout(unsigned int msec) override;

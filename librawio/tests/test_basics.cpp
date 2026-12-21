@@ -10,9 +10,12 @@
 #include <sys/un.h>
 
 #include <poll.h>
+#include <unistd.h>
 
+#include <chrono>
 #include <filesystem>
 #include <sstream>
+#include <system_error>
 
 #include <cerrno>
 
@@ -137,6 +140,76 @@ TEST_F(BasicsTest, write) {
 
     EXPECT_EQ(result, sizeof(client_buf));
     EXPECT_EQ(strcmp(server_buf, client_buf), 0);
+}
+
+TEST_F(BasicsTest, submit) {
+    // No-op when the submission queue is empty.
+    EXPECT_NO_THROW(_queue->submit());
+
+    char client_buf[] = "data";
+    size_t result = 0;
+    rawstd::Task<void> t = rawio::tests::await_into(
+        _queue->write(_fd, client_buf, sizeof(client_buf)), &result
+    );
+
+    // Flushes the SQ without dispatching completions.
+    EXPECT_NO_THROW(_queue->submit());
+    EXPECT_EQ(result, (size_t)0);
+
+    if (rawio::Queue::engine_name() == "uring") {
+        // The kernel has already received the write SQE before wait().
+        char server_buf[sizeof(client_buf)] = {};
+        _server.read(server_buf, sizeof(server_buf));
+        _server.wait();
+        EXPECT_EQ(strcmp(server_buf, client_buf), 0);
+        EXPECT_EQ(result, (size_t)0);
+    }
+
+    _queue->wait_timeout(0);
+    EXPECT_EQ(result, sizeof(client_buf));
+
+    if (rawio::Queue::engine_name() != "uring") {
+        char server_buf[sizeof(client_buf)] = {};
+        _server.read(server_buf, sizeof(server_buf));
+        _server.wait();
+        EXPECT_EQ(strcmp(server_buf, client_buf), 0);
+    }
+}
+
+TEST_F(BasicsTest, submit_close) {
+    int fds[2];
+    ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+
+    int result = -1;
+    int error = 0;
+    rawstd::Task<void> t =
+        rawio::tests::await_into(_queue->close(fds[0]), &result, &error);
+
+    EXPECT_NO_THROW(_queue->submit());
+    // Only wait() delivers the outcome, however early the close() started.
+    EXPECT_EQ(result, -1);
+
+    // A pool worker may take a while to finish the close().
+    std::chrono::steady_clock::time_point stop =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!t.done() && std::chrono::steady_clock::now() < stop) {
+        try {
+            _queue->wait_timeout(50);
+        } catch (const std::system_error& e) {
+            if (e.code().value() != ETIME) {
+                throw;
+            }
+        }
+    }
+    ASSERT_TRUE(t.done());
+    EXPECT_EQ(result, 0);
+    EXPECT_EQ(error, 0);
+    // The peer sees the end of the stream. (The number of a closed fd may
+    // already belong to something else, so it proves nothing.)
+    char byte;
+    EXPECT_EQ(read(fds[1], &byte, 1), 0);
+
+    close(fds[1]);
 }
 
 TEST_F(BasicsTest, send) {

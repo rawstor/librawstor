@@ -107,6 +107,13 @@ private:
 
     void _start(OpPtr op);
     void _start_blocking(OpPtr op);
+    // Set while submit() runs: a close() of a socket, wherever it comes
+    // from (_sq, or a deferred one released by _pool_job_gone()), goes to the
+    // pool instead of running here. It can wait (SO_LINGER), which only a
+    // call that is meant to wait may do on the calling thread.
+    bool _offload_close = false;
+
+    // Starts everything in _sq, in order.
     void _submit();
 
     void _complete(const OpPtr& op, ssize_t result);
@@ -232,6 +239,8 @@ public:
     rawio::Awaitable<void> cancel(int fd) override;
 
     rawio::Awaitable<void> cancel_all() override;
+
+    void submit() override;
 
     void wait() override;
 
