@@ -74,6 +74,15 @@ private:
         const std::string& path, bool want_present, int timeout_ms = 5000
     );
 
+    // True only if `_parent_dataset` could be listed and `dataset` (a zvol
+    // or a snapshot of one) is not there: what tells a missing copy
+    // (ENOENT) from a failed read.
+    rawstd::Task<bool> _dataset_missing(const std::string& dataset);
+
+    // The rawstor:meta property of `dataset`, without the trailing newline.
+    // Throws ENOENT if there is no such dataset.
+    rawstd::Task<std::string> _read_property(const std::string& dataset);
+
 public:
     Backend(Private p, rawio::Queue& queue, const rawstd::URI& location);
 

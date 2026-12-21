@@ -436,6 +436,64 @@ rawstd::Task<RawstorLocationInfo> Backend::info() {
     co_return ret;
 }
 
+rawstd::Task<bool> Backend::_dataset_missing(const std::string& dataset) {
+    // Depth 2 reaches the zvols under the parent and their snapshots.
+    std::vector<std::string> argv = {
+        "zfs", "list", "-H",           "-o", "name", "-t", "volume,snapshot",
+        "-d",  "2",    _parent_dataset
+    };
+    std::string output;
+    try {
+        output = co_await rawstor::run_command_capture(_queue, std::move(argv));
+    } catch (const std::system_error& e) {
+        rawstd_error(
+            "zfs: failed to list %s: %s\n", _parent_dataset.c_str(), e.what()
+        );
+        co_return false;
+    }
+
+    std::istringstream iss(output);
+    std::string line;
+    while (std::getline(iss, line)) {
+        if (line == dataset) {
+            co_return false;
+        }
+    }
+    co_return true;
+}
+
+// Shared by meta()/_write_meta() below.
+rawstd::Task<std::string> Backend::_read_property(const std::string& dataset) {
+    std::vector<std::string> argv = {"zfs",  "get",   "-H",
+                                     "-o",   "value", rawstor_property,
+                                     dataset};
+    std::string output;
+    std::exception_ptr eptr;
+    try {
+        output = co_await rawstor::run_command_capture(_queue, std::move(argv));
+    } catch (const std::system_error& e) {
+        rawstd_error(
+            "zfs: failed to read mirror state of %s: %s\n", dataset.c_str(),
+            e.what()
+        );
+        eptr = std::current_exception();
+    }
+    // No co_await inside a catch block, hence the check here.
+    if (eptr) {
+        if (co_await _dataset_missing(dataset)) {
+            rawstd_error("zfs: %s does not exist\n", dataset.c_str());
+            RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+        }
+        std::rethrow_exception(eptr);
+    }
+
+    while (!output.empty() &&
+           (output.back() == '\n' || output.back() == '\r')) {
+        output.pop_back();
+    }
+    co_return output;
+}
+
 rawstd::Task<std::vector<RawstorObjectMeta>> Backend::meta(
     const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id
 ) {
@@ -444,24 +502,7 @@ rawstd::Task<std::vector<RawstorObjectMeta>> Backend::meta(
     // zvol's.
     std::string dataset = _dataset(id, offset, version_id);
 
-    std::vector<std::string> argv = {"zfs",  "get",   "-H",
-                                     "-o",   "value", rawstor_property,
-                                     dataset};
-    std::string output;
-    try {
-        output = co_await rawstor::run_command_capture(_queue, std::move(argv));
-    } catch (const std::system_error& e) {
-        rawstd_error(
-            "zfs: failed to read mirror state of %s: %s\n", dataset.c_str(),
-            e.what()
-        );
-        throw;
-    }
-
-    while (!output.empty() &&
-           (output.back() == '\n' || output.back() == '\r')) {
-        output.pop_back();
-    }
+    std::string output = co_await _read_property(dataset);
 
     // "-" (or an empty value) means the property was never set: a zvol
     // created before this feature, or by something else. Must not be
@@ -553,16 +594,8 @@ rawstd::Task<void> Backend::_write_meta(
 
     // Preserve the declared logical size and placement identity.
     // Missing or unreadable metadata is rejected instead of zeroing it.
-    std::vector<std::string> get_argv = {"zfs",  "get",   "-H",
-                                         "-o",   "value", rawstor_property,
-                                         dataset};
     Backend::ChunkIdentity identity;
-    std::string old_output =
-        co_await rawstor::run_command_capture(_queue, std::move(get_argv));
-    while (!old_output.empty() &&
-           (old_output.back() == '\n' || old_output.back() == '\r')) {
-        old_output.pop_back();
-    }
+    std::string old_output = co_await _read_property(dataset);
     RawstorObjectSyncStateValue old_record_state{};
     RawstorObjectConfig old_record_config{};
     RawstorObjectBallot old_record_promised{};
