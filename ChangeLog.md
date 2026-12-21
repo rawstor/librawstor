@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reads of a writable object no longer fail with `ESTALE` after another writer changes the chunk configuration.
 - An open object recovers once the members return after a lost write quorum: reads no longer fail with `ESTALE`, and writes resume without reopening it.
 - Closing an object while a heal completes no longer leaves its copies to be healed again at the next open.
+- A witness can be created on an `lvm://` location.
 
 ## [0.3.8] - 2026-12-14
 
