@@ -55,7 +55,7 @@ test_all_SOURCES = main.cpp \
                    test_register.cpp \
                    test_rate_pacer.cpp \
                    test_target.cpp
-test_all_LDADD = $(top_builddir)/src/librawstor.la
+test_all_LDADD =
 
 # Object::create_version()/version_remove()'s real MDS+OST wire path
 # needs a live rawstor::mdsserver::Server + rawstor::ostserver::Server pair
@@ -80,8 +80,15 @@ test_all_SOURCES += object_env.cpp \
                     test_witness.cpp
 test_all_LDADD += $(top_builddir)/ost/src/libost.la \
                   $(top_builddir)/mds/src/libmds.la \
-                  $(top_builddir)/mds/src/libmdsstore.la \
-                  $(SQLITE3_LIBS) \
+                  $(top_builddir)/mds/src/libmdsstore.la
+endif
+
+# After the server libraries, which take symbols from it: a static link
+# (--disable-shared) resolves them left to right.
+test_all_LDADD += $(top_builddir)/src/librawstor.la
+
+if WITH_SQLITE3
+test_all_LDADD += $(SQLITE3_LIBS) \
                   -lstdc++
 endif
 
