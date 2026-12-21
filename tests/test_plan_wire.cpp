@@ -26,6 +26,9 @@
 #include <gtest/gtest.h>
 
 #include <arpa/inet.h>
+#ifdef RAWSTD_ON_LINUX
+#include <sys/inotify.h>
+#endif
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -991,6 +994,59 @@ TEST_F(DrainTest, a_cancelled_drain_starts_no_object) {
     EXPECT_EQ(held_by(_old), 0u);
 }
 
+TEST_F(DrainTest, a_trailing_slash_names_the_same_location) {
+    EXPECT_EQ(drain(_old.str() + "/"), 1);
+    EXPECT_EQ(held_by(_old), 0u);
+}
+
+// A version keeps its copy where it is: the run is not reported as done.
+TEST_F(DrainTest, a_location_with_a_version_on_it_is_not_reported_drained) {
+    ASSERT_GT(create_version(*_queue, object()), 0);
+    EXPECT_EQ(drain(_old.str()), -ECANCELED);
+    EXPECT_EQ(held_by(_old), 1u);
+}
+
+// An object another operation holds is skipped, and the ones after it move.
+TEST_F(DrainTest, an_object_another_operation_holds_does_not_stop_the_drain) {
+    // A second object on the same location, listed after the first.
+    const RawstdUUID busy = _id;
+    prepare();
+    ASSERT_EQ(held_by(_old), 2u);
+    auto mds =
+        run(*_queue,
+            rawstor::Slot::create(*_queue, rawstd::URI(_env.location())));
+    run(*_queue, mds->operation_start_mirrors(busy, make_id(), 2));
+    run(*_queue, mds->close());
+
+    EXPECT_EQ(drain(_old.str()), -ECANCELED);
+    EXPECT_EQ(last_progress, (std::pair<uint64_t, uint64_t>{2, 2}));
+    EXPECT_EQ(held_by(_old), 1u);
+    EXPECT_EQ(read(*_queue, object()), "before");
+}
+
+// An MDS location that names an account drains that account's objects only.
+TEST_F(DrainTest, a_location_with_an_account_leaves_the_objects_of_others) {
+    RawstdUUIDString account;
+    const RawstdUUID other = make_id();
+    rawstd_uuid_to_string(&other, &account);
+    std::string mds = _env.location();
+    mds.insert(mds.find("://") + 3, std::string(account) + "@");
+
+    EXPECT_EQ(
+        rawstor::tests::sync_run(
+            _queue.get(),
+            [&](auto cb, void* data) {
+                return rawstor_location_drain(
+                    _queue.get(), mds.c_str(), _old.str().c_str(), 0, nullptr,
+                    nullptr, cb, data
+                );
+            }
+        ),
+        0
+    );
+    EXPECT_EQ(held_by(_old), 1u);
+}
+
 TEST_F(DrainTest, a_location_the_topology_does_not_have_is_refused) {
     EXPECT_EQ(drain("ost://127.0.0.1:1"), -ENOENT);
     EXPECT_EQ(drain("018f4e2a-0000-7000-8000-0000000000ff"), -ENOENT);
@@ -1290,6 +1346,44 @@ TEST(MirrorMoveTest, a_dead_location_is_left_out_and_its_copy_not_released) {
     // Reported gone: nothing is left to release.
     EXPECT_TRUE(run(*o.queue, o.mds->plan_releases(o.id)).empty());
 }
+
+#ifdef RAWSTD_ON_LINUX
+// Nothing on a location declared dead is even opened: its directory sees no
+// access while it is drained, the fill's own opens included.
+TEST(MirrorMoveTest, a_dead_location_is_not_touched) {
+    MirroredObject o(3, 8938);
+    const auto before = o.layout();
+    const auto* gone = slot_on_directory(o, before);
+    ASSERT_NE(gone, nullptr);
+    std::filesystem::path dir;
+    for (const auto& d : o.dirs) {
+        if (d.uri() == rawstor::mds::slot_location(*gone).str()) {
+            dir = d.path();
+        }
+    }
+    ASSERT_FALSE(dir.empty());
+
+    const int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    ASSERT_GE(inotify_add_watch(fd, dir.c_str(), IN_OPEN), 0);
+    for (const auto& entry :
+         std::filesystem::recursive_directory_iterator(dir)) {
+        if (entry.is_directory()) {
+            ASSERT_GE(inotify_add_watch(fd, entry.path().c_str(), IN_OPEN), 0);
+        }
+    }
+    // What walking the tree has just opened.
+    alignas(inotify_event) char events[4096];
+    while (::read(fd, events, sizeof(events)) > 0) {
+    }
+
+    EXPECT_EQ(drain_by_id(o, gone->ost_id, true), 1);
+
+    EXPECT_EQ(::read(fd, events, sizeof(events)), -1);
+    EXPECT_EQ(errno, EAGAIN);
+    close(fd);
+}
+#endif
 
 // The same, with the location really gone.
 TEST(MirrorMoveTest, a_location_that_is_gone_is_drained_as_dead) {

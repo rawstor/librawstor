@@ -759,6 +759,11 @@ rawstd::Task<void> Backend::_ensure_large_receive_ring() {
     if (_large_receive_ring) {
         co_return;
     }
+    // A backend closed in place has no connection to restart a ring on: the
+    // request fails as on any dead connection, and its Slot reconnects.
+    if (!_transport) {
+        RAWSTD_THROW_SYSTEM_ERROR(ENOTCONN);
+    }
     // Restart only at a frame boundary, before submitting the operation
     // that needs the larger ring. Other callers retry once their current
     // metadata operations have completed.
@@ -1033,7 +1038,10 @@ rawstd::Task<void> Backend::_wire_list_locations(
     unsigned int limit, std::vector<std::string>& locations,
     std::vector<RawstdUUID>& ids, RawstdUUID& token
 ) {
-    constexpr size_t max_response = 1 << 20;
+    // 1 MiB of location URIs, and the records of as many entries as the
+    // server puts in a page.
+    constexpr size_t max_response =
+        (1 << 20) + 1024 * sizeof(RawstorFrameLocationEntry);
     RawstorFrameListLocations request{
         .head =
             {.magic = RAWSTOR_MAGIC,

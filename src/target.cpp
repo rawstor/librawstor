@@ -1393,6 +1393,7 @@ rawstd::Task<Outcome> move_chunk(
                 static_cast<unsigned long long>(offset),
                 strerror(e.code().value())
             );
+            co_return Outcome::FAILED;
         }
     }
     bool stopped = false;
@@ -1481,12 +1482,15 @@ rawstd::Task<rawstor::MigrateResult> run_operation(
         rawstor::mds::Operation operation{};
         while (true) {
             try {
-                operation = mirrors ? co_await slot->operation_start_mirrors(
-                                          id, asked, *mirrors
-                                      )
-                                    : co_await slot->operation_start_migrate(
-                                          id, asked, from, to
-                                      );
+                if (mirrors) {
+                    operation = co_await slot->operation_start_mirrors(
+                        id, asked, *mirrors
+                    );
+                } else {
+                    operation = co_await slot->operation_start_migrate(
+                        id, asked, from, to
+                    );
+                }
                 break;
             } catch (const std::system_error& e) {
                 if (e.code().value() != EAGAIN) {

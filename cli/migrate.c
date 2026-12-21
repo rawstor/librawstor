@@ -74,6 +74,19 @@ int rawstor_cli_drain(const char* location, const char* from, int dead) {
     char shown[4096];
     rawstor_cli_uri_display(from, shown, sizeof(shown));
     fprintf(stderr, "Draining %s%s\n", shown, dead ? " (dead)" : "");
+    /* mds://<account>@host: the listing is the account's own. */
+    const char* authority = strstr(location, "://");
+    if (authority != NULL) {
+        authority += 3;
+        const size_t length = strcspn(authority, "/");
+        const char* at = memchr(authority, '@', length);
+        if (at != NULL) {
+            fprintf(
+                stderr, "Objects of account %.*s only\n",
+                (int)strcspn(authority, ":@"), authority
+            );
+        }
+    }
 
     RawstorCliOp op;
     int res = rawstor_cli_op_init(&op);

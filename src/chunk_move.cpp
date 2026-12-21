@@ -560,12 +560,13 @@ rawstd::Task<void> ChunkMove::_settle() {
 rawstd::Task<void> ChunkMove::_fill() {
     bool any = false;
     std::vector<rawstd::URI> locations;
+    std::optional<rawstd::URI> gone;
     for (const Member& member : _members) {
-        // A dead location is not opened, so that no read is made from it.
-        if (!_is_dead(member)) {
-            locations.push_back(member.location);
-        }
+        locations.push_back(member.location);
         any = any || member.added();
+        if (_is_dead(member)) {
+            gone = member.location;
+        }
     }
     if (!any) {
         co_return;
@@ -575,7 +576,7 @@ rawstd::Task<void> ChunkMove::_fill() {
     // of the object duplicate their writes onto it.
     std::unique_ptr<Chunk> chunk = co_await Chunk::create(
         _queue, locations, _plan.object_id, _plan.offset, 0, RawstdUUID{},
-        _mds_uri, _plan.source_revision, 0
+        _mds_uri, _plan.source_revision, 0, gone
     );
     std::exception_ptr error;
     try {

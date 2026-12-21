@@ -304,6 +304,10 @@ int rawstor_location_list_held(
  * are the process's settings (RawstorOpts::reconfigure_parallel and
  * reconfigure_attempts).
  *
+ * A @p location that names an account (docs/accounts.md) moves the objects
+ * of that account only, one that names none moves every object: the entry
+ * holds nothing only once the latter has run.
+ *
  * @param queue     Queue used to drive the asynchronous operation.
  * @param location  Exactly one `mds://` location.
  * @param from      The entry to empty, by its location URI as
@@ -326,9 +330,10 @@ int rawstor_location_list_held(
  * @param cb        Completion callback.
  *                  - @p result is the number of chunks moved, or a negative
  *                    errno: -ENOENT for an entry the topology does not have,
- *                    -ECANCELED when a chunk could not be moved or a stopped
- *                    run left some where they were (each failure is logged;
- *                    another call takes it up).
+ *                    -ECANCELED when a chunk could not be moved, a stopped
+ *                    run left some where they were, or the entry still holds
+ *                    an object (a busy one, or versions): each is logged and
+ *                    another call takes it up.
  * @param data      Context pointer passed unchanged to @p cb and @p progress.
  *
  * @return 0 if @p cb will be invoked, a negative errno on immediate failure.

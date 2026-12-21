@@ -105,6 +105,8 @@ private:
     // membership revision; none for a chunk not opened through an mds://
     // target.
     std::optional<rawstd::URI> _mds;
+    // The member location that is never connected to (create()).
+    std::optional<rawstd::URI> _excluded;
     // The settled membership the MDS had published for the chunk when it
     // was opened, as one record per member (empty when there is none): the
     // set it names and whether that member is a voter of it.
@@ -555,13 +557,16 @@ public:
     // `version_id` is nil for the live version, or a version id previously
     // registered via Target::create_version() (docs/mds.md, "Versions") -- only
     // ever opened with READONLY (Target::open()'s own check). The I/O range
-    // is the physical chunk size reported by its members.
+    // is the physical chunk size reported by its members. The member at
+    // `excluded`, a location that is gone, is never connected to: it stays a
+    // member, unreachable.
     static rawstd::Task<std::unique_ptr<Chunk>> create(
         rawio::Queue& queue, const std::vector<rawstd::URI>& locations,
         const RawstdUUID& id, uint64_t offset, int flags,
         const RawstdUUID& version_id,
         std::optional<rawstd::URI> mds = std::nullopt,
-        const RawstdUUID& published = {}, unsigned int followed = 0
+        const RawstdUUID& published = {}, unsigned int followed = 0,
+        std::optional<rawstd::URI> excluded = std::nullopt
     );
 
     Chunk(

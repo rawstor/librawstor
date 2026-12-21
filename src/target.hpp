@@ -32,6 +32,8 @@ struct MigrateResult {
     // The chunks a cancellation left as they were: the ones not started and
     // the ones whose plan it gave up.
     uint64_t left = 0;
+    // Of a drain: the objects the location still holds after the run.
+    uint64_t held = 0;
 };
 
 // A target URI's own trailing path identity, in one of three shapes:

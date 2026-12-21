@@ -577,6 +577,12 @@ an entry keeps reporting the aggregate it reports now. Step 2 walks the objects
 that `LIST` of the MDS reports for the entry ([MDS side](#mds-side)). It is resumable, and runs while the VMs run. A
 chunk whose versions are on the location blocks it until stage 5.
 
+An `MDS` location that names an account ([accounts](accounts.md)) drains that
+account's objects only, so that accounts can be moved one at a time; the entry
+holds nothing only once a drain without an account has run. A run succeeds only
+if the listing is empty when it ends: an object another operation holds is
+skipped and reported, and so is one that only has versions there.
+
 ### Dead location
 
 `rawstor location drain MDS LOCATION --dead` drains a location that will not

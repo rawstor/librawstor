@@ -142,7 +142,10 @@ class Location:
         ENOENT for a location the topology does not have, ECANCELED if some
         chunks could not be moved (each is logged; run it again), ENOTSUP for
         a location that is not an mds:// one. The call holds the GIL while it
-        runs. See rawstor_location_drain(), <rawstor/location.h>."""
+        runs. See rawstor_location_drain(), <rawstor/location.h>.
+
+        A location that names an account moves that account's objects only,
+        one that names none every object."""
         return librawstor.location_drain(
             self._uri, from_, 1 if dead else 0, progress)
 

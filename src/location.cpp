@@ -455,7 +455,13 @@ rawstd::DetachedTask launch_drain_op_coro(
                 static_cast<unsigned long long>(done.left)
             );
         }
-        result = done.failed.empty() && done.left == 0
+        if (done.held != 0) {
+            rawstd_error(
+                "The location still holds %llu object(s)\n",
+                static_cast<unsigned long long>(done.held)
+            );
+        }
+        result = done.failed.empty() && done.left == 0 && done.held == 0
                      ? static_cast<ssize_t>(done.moved)
                      : -ECANCELED;
     } catch (const std::system_error& e) {
@@ -630,6 +636,9 @@ rawstd::Task<MigrateResult> Location::drain(
     // The entry: by id when `from` is a UUID, else by the URI it prints as.
     RawstdUUID wanted{};
     const bool by_id = rawstd_uuid_from_string(&wanted, from.c_str()) == 0;
+    // Credentials, a trailing slash and the like do not tell two URIs apart.
+    const std::string canonical =
+        by_id ? std::string() : rawstd::URI(from).canonical();
     std::string uri;
     RawstdUUID id{};
     bool found = false;
@@ -640,7 +649,7 @@ rawstd::Task<MigrateResult> Location::drain(
         co_await this->locations(queue, 0, locations, ids, token);
         for (size_t i = 0; !found && i < locations.size(); ++i) {
             found = by_id ? rawstd_uuid_cmp(&ids[i], &wanted) == 0
-                          : locations[i] == rawstd::URI(from).str();
+                          : rawstd::URI(locations[i]).canonical() == canonical;
             if (found) {
                 uri = locations[i];
                 id = ids[i];
@@ -652,16 +661,21 @@ rawstd::Task<MigrateResult> Location::drain(
     }
 
     // The objects it holds, all of them before the first moves: a move
-    // changes what a later page of the listing returns.
-    std::vector<Target> objects;
-    token = {};
-    do {
-        std::list<Target> page;
-        co_await list(queue, 0, page, token, uri);
-        for (Target& target : page) {
-            objects.push_back(std::move(target));
-        }
-    } while (!rawstor_pagination_token_empty(&token));
+    // changes what a later page of the listing returns. A location that names
+    // an account lists that account's objects only.
+    auto held = [&]() -> rawstd::Task<std::vector<Target>> {
+        std::vector<Target> ret;
+        RawstorPaginationToken page_token{};
+        do {
+            std::list<Target> page;
+            co_await list(queue, 0, page, page_token, uri);
+            for (Target& target : page) {
+                ret.push_back(std::move(target));
+            }
+        } while (!rawstor_pagination_token_empty(&page_token));
+        co_return ret;
+    };
+    const std::vector<Target> objects = co_await held();
 
     MigrateResult total;
     for (size_t i = 0; i < objects.size(); ++i) {
@@ -669,18 +683,38 @@ rawstd::Task<MigrateResult> Location::drain(
             total.left += objects.size() - i;
             break;
         }
-        MigrateResult one = co_await objects[i].migrate(
-            queue, id, RawstdUUID{}, parallel, attempts, cancelled, {}, dead
-        );
-        total.moved += one.moved;
-        total.skipped += one.skipped;
-        total.left += one.left;
-        total.failed.insert(
-            total.failed.end(), one.failed.begin(), one.failed.end()
-        );
+        try {
+            MigrateResult one = co_await objects[i].migrate(
+                queue, id, RawstdUUID{}, parallel, attempts, cancelled, {}, dead
+            );
+            total.moved += one.moved;
+            total.skipped += one.skipped;
+            total.left += one.left;
+            total.failed.insert(
+                total.failed.end(), one.failed.begin(), one.failed.end()
+            );
+        } catch (const std::system_error& e) {
+            // An object another operation holds is left for a later run, and
+            // one removed meanwhile holds nothing: the rest go on. The
+            // listing below tells what stayed.
+            const int error = e.code().value();
+            const bool stopped = error == ECANCELED && cancelled && cancelled();
+            if (error != EBUSY && error != ENOENT && !stopped) {
+                throw;
+            }
+            rawstd_warning(
+                "Object %zu of %zu was not moved: %s\n", i + 1, objects.size(),
+                strerror(error)
+            );
+        }
         if (progress) {
             progress(i + 1, objects.size());
         }
+    }
+    // A run that moved all it could is done only if nothing is left there: an
+    // object whose versions alone are on it has no chunk to move.
+    if (total.left == 0) {
+        total.held = (co_await held()).size();
     }
     co_return total;
 }
