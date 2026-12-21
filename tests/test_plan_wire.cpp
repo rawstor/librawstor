@@ -195,12 +195,12 @@ protected:
 
     // An OST no server answers for, in a failure domain of its own.
     static rawstor::mdsserver::TopologyOST
-    absent_ost(const char* id, const char* host) {
+    absent_ost(const char* id, const char* host, unsigned int port) {
         rawstor::mdsserver::TopologyOST ost{};
         if (rawstd_uuid_from_string(&ost.id, id) < 0) {
             RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
         }
-        ost.location = "ost://127.0.0.1:1";
+        ost.location = "ost://127.0.0.1:" + std::to_string(port);
         ost.weight = 100;
         ost.path[0] = "dc1";
         ost.path[1] = "row1";
@@ -210,14 +210,14 @@ protected:
     }
 
     static rawstor::mdsserver::TopologyOST second_ost() {
-        return absent_ost("018f4e2a-0000-7000-8000-000000000002", "host2");
+        return absent_ost("018f4e2a-0000-7000-8000-000000000002", "host2", 1);
     }
 
     PlanWireTest() :
         _env(
             8990, 8991,
             {second_ost(),
-             absent_ost("018f4e2a-0000-7000-8000-000000000003", "host3")}
+             absent_ost("018f4e2a-0000-7000-8000-000000000003", "host3", 2)}
         ),
         _mds(8990),
         _to(second_ost().id) {

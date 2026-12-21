@@ -585,6 +585,10 @@ skipped and reported, and so is one that only has versions there.
 
 ### Dead location
 
+A chunk tells its members apart by their location, so no entry at the location
+of a member is a destination: a server that replaces a dead one needs an
+address of its own to take over the chunks of the dead one.
+
 `rawstor location drain MDS LOCATION --dead` drains a location that will not
 come back: its
 members are left out of `S'` without being asked, are never a resync source,

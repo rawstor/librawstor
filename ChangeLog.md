@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `rawstor` no longer crashes on a malformed target or on `object import LOCATION` and `object copy` given a location.
+- A chunk is no longer placed on a topology entry at the address of one of its members, which could never be opened.
 - A command no longer crashes on the request that follows one which failed all its attempts, as `rawstor object migrate` of an object with a version did.
 - Reads now carry the chunk configuration epoch, so a copy with a newer configuration refuses them and the read is retried.
 - Reads of a writable object no longer fail with `ESTALE` after another writer changes the chunk configuration.

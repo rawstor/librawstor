@@ -3652,6 +3652,39 @@ TEST_F(PlanTest, a_migrate_off_an_entry_the_chunk_is_not_on_changes_nothing) {
     EXPECT_FALSE(store.chunk_plan(id, 0));
 }
 
+// A chunk tells its members apart by their location: an entry at the address of
+// one of them is no destination, the leaving one's replacement included.
+TEST_F(PlanTest, a_migrate_is_not_placed_at_the_address_of_a_member) {
+    _store = std::make_unique<ObjectStore>(dir.db_uri(), Opts());
+    Topology topology = make_hosts(3);
+    Topology shared;
+    for (TopologyOST ost : topology.osts()) {
+        if (shared.osts().size() == 1) {
+            ost.location = shared.osts()[0].location;
+        }
+        shared.add(ost);
+    }
+    register_all(*_store, shared);
+    ObjectStore& store = *_store;
+
+    // Every object on one of the two entries that share an address.
+    for (int i = 0; i < 16; ++i) {
+        RawstdUUID id = make_object(store, 1);
+        const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
+        if (same(a, shared.osts()[2].id)) {
+            continue;
+        }
+        store.operation_start(
+            RawstdUUID{}, operation_on(id, OperationType::migrate, 0, a)
+        );
+        Plan plan =
+            store.plan_create(RawstdUUID{}, id, 0, op_of(store, id), make_id());
+        const MembershipRecord settled = store.membership(id, 0, plan.settled);
+        ASSERT_EQ(settled.slots.size(), 1u);
+        EXPECT_TRUE(same(settled.slots[0].ost_id, shared.osts()[2].id));
+    }
+}
+
 // No OST left to place the change on: nothing is recorded.
 TEST_F(PlanTest, an_unsatisfiable_placement_records_nothing) {
     ObjectStore& store = make_hosts_store(2);
