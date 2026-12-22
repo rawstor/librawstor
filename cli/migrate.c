@@ -33,8 +33,10 @@ int rawstor_cli_migrate(
 ) {
     char shown[4096];
     rawstor_cli_uri_display(target, shown, sizeof(shown));
+    char shown_from[4096];
+    rawstor_cli_uri_display(from, shown_from, sizeof(shown_from));
     fprintf(
-        stderr, "Migrating object %s off %s%s\n", shown, from,
+        stderr, "Migrating object %s off %s%s\n", shown, shown_from,
         dead ? " (dead)" : ""
     );
 
