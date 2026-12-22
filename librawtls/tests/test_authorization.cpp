@@ -46,49 +46,46 @@ public:
 using Cert = std::unique_ptr<X509, decltype(&X509_free)>;
 } // namespace
 
-TEST(
-    AuthorizationTest, provider_admin_can_manage_membership_without_data_writes
-) {
+TEST(AuthorizationTest, provider_admin_reads_and_writes_data) {
     Connection connection;
     rawtls::Authorization authorization;
     connection.identity =
         rawtls::SpiffeId("spiffe://cluster.example/admin/operator");
-    for (auto command : {RAWSTOR_CMD_SYNC_PREPARE, RAWSTOR_CMD_SYNC_ACCEPT}) {
+    for (auto command :
+         {RAWSTOR_CMD_SET_OBJECT, RAWSTOR_CMD_READ, RAWSTOR_CMD_LIST_VERSIONS,
+          RAWSTOR_CMD_WRITE, RAWSTOR_CMD_DISCARD, RAWSTOR_CMD_WRITE_ZEROES,
+          RAWSTOR_CMD_FLUSH, RAWSTOR_CMD_LEAVE, RAWSTOR_CMD_SYNC_PREPARE,
+          RAWSTOR_CMD_SYNC_ACCEPT}) {
         EXPECT_EQ(
             authorization.check(connection, command, nullptr, nullptr), 0
         );
         EXPECT_FALSE(rawtls::provider_member(rawtls::Type::mds, command));
         EXPECT_FALSE(rawtls::provider_member(rawtls::Type::ost, command));
     }
-    for (auto command :
-         {RAWSTOR_CMD_WRITE, RAWSTOR_CMD_DISCARD, RAWSTOR_CMD_WRITE_ZEROES,
-          RAWSTOR_CMD_FLUSH, RAWSTOR_CMD_LEAVE}) {
-        EXPECT_EQ(
-            authorization.check(connection, command, nullptr, nullptr), EACCES
-        );
-    }
+    RawstdUUID version{};
+    ASSERT_EQ(rawstd_uuid7_init(&version), 0);
+    EXPECT_EQ(
+        authorization.check(
+            connection, RAWSTOR_CMD_SET_OBJECT, nullptr, version.bytes,
+            RAWSTOR_READONLY
+        ),
+        0
+    );
+    EXPECT_EQ(
+        authorization.check(
+            connection, RAWSTOR_CMD_WRITE, nullptr, version.bytes
+        ),
+        EACCES
+    );
 }
 
-TEST(AuthorizationTest, providers_read_metadata_but_no_data) {
+TEST(AuthorizationTest, providers_read_metadata) {
     for (auto type : {rawtls::Type::admin, rawtls::Type::mds}) {
         for (auto command :
              {RAWSTOR_CMD_META, RAWSTOR_CMD_LIST, RAWSTOR_CMD_LOCATION_INFO}) {
             EXPECT_TRUE(rawtls::provider_member(type, command));
         }
-        for (auto command :
-             {RAWSTOR_CMD_SET_OBJECT, RAWSTOR_CMD_READ,
-              RAWSTOR_CMD_LIST_VERSIONS}) {
-            EXPECT_FALSE(rawtls::provider_member(type, command));
-        }
     }
-    Connection connection;
-    rawtls::Authorization authorization;
-    connection.identity =
-        rawtls::SpiffeId("spiffe://cluster.example/admin/operator");
-    EXPECT_EQ(
-        authorization.check(connection, RAWSTOR_CMD_READ, nullptr, nullptr),
-        EACCES
-    );
 }
 
 TEST(AuthorizationTest, object_masks_override_role_defaults) {

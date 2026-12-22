@@ -63,6 +63,9 @@ document's own numbering (see [Implementation stages](#implementation-stages)).
   rawstor processes, and can connect to any listening port.
 - An account is untrusted: it must not read, write, list or delete another
   account's objects, and must not learn that they exist.
+- The provider's `admin` principal is trusted with the data of every account:
+  it reads and writes any object, which is what a migration or a drain needs.
+  Its key deserves the protection of all the data it opens.
 - An OST/MDS host administrator (or someone who steals a disk) is untrusted
   with respect to account **data** (stage 6). They are trusted with
   availability and with metadata. Integrity of encrypted data is not
@@ -341,13 +344,13 @@ OST commands:
 | Command | Account principal: certificate permission | `mds` | `admin` |
 |---|---|---|---|
 | `HANDSHAKE` | any | any | any |
-| `SET_OBJECT` | `RAWSTOR_READONLY` needs `read`, a read-write open needs `write` | — | — |
-| `READ`, `LIST_VERSIONS` | `read` | — | — |
+| `SET_OBJECT` | `RAWSTOR_READONLY` needs `read`, a read-write open needs `write` | — | yes |
+| `READ`, `LIST_VERSIONS` | `read` | — | yes |
 | `META` | `read` | yes | yes |
-| `WRITE`, `FLUSH`, `LEAVE` | `write` | — | — |
+| `WRITE`, `FLUSH`, `LEAVE` | `write` | — | yes |
 | `SYNC_PREPARE`, `SYNC_ACCEPT` (the chunk membership register, including witnesses) | `write` | — | yes |
-| `DISCARD`, `WRITE_ZEROES` with `UNMAP` | `write` | — | — |
-| `WRITE_ZEROES` without `UNMAP` | `write` | — | — |
+| `DISCARD`, `WRITE_ZEROES` with `UNMAP` | `write` | — | yes |
+| `WRITE_ZEROES` without `UNMAP` | `write` | — | yes |
 | `ALLOCATE`, `RELEASE`, `CREATE_VERSION`, `FREEZE`, `THAW` | `manage` | — | yes |
 | `SET_OWNER` (records the owner in one member; `rawstor object transfer` sends it to every member) | — | — | yes |
 | `LIST` | `read`, filtered to the certificate account and readable objects | yes | yes |
@@ -370,11 +373,13 @@ MDS commands:
 | `OBJ_TRANSFER` (changes the owner of an object) | — | — | — | yes |
 | `OST_REGISTER` (enters the OST in the topology) | — | yes: its own id only | — | — |
 
-Provider admins also use the membership register to initialize newly created
-objects and manage their copies. This grants metadata control, not data access:
-a provider never opens an object, so neither `admin` nor `mds` reads or writes
-data. Reading an account's data takes a client certificate of that account,
-issued for it.
+A provider `admin` has the data access of a writer to the objects of every
+account: a migration or a drain copies data as one more writer of the chunk
+([Migration](migration.md#executor)), and the same certificate reads and writes
+any object outside of one. Snapshots stay immutable for it too. `ost` and `mds`
+principals never open an object, so they read and write no data. `admin` also
+uses the membership register to initialize newly created objects and to manage
+their copies.
 
 `SYNC_PREPARE` and `SYNC_ACCEPT` are how a writer records which copies are in
 sync, excludes one and takes it back, so every writer needs them and a

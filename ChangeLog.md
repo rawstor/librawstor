@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- An `admin` certificate reads and writes the data of every account, so `rawstor object migrate` and `rawstor location drain` work with TLS; upgrade `rawstor-ost` to get it.
 - `sqlite3` is a build dependency: the `--without-sqlite3` option is gone, and `rawstor-mds` is always built.
 - `rawstor object transfer` of an mds:// object is refused (`-EBUSY`) while a migration or a change of mirrors is not done, as during a resize.
 - A build `--without-liburing` uses the new `libc` I/O engine, with blocking calls on a thread pool, instead of the `poll()` one.
