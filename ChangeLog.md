@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- An `admin` certificate reads and writes the data of every account, so `rawstor object migrate` and `rawstor location drain` work with TLS; upgrade `rawstor-ost` to get it.
 - `sqlite3` is a build dependency: the `--without-sqlite3` option is gone, and `rawstor-mds` is always built.
 - The request that starts an operation on an mds:// object, a resize included, has changed; incompatible: upgrade `rawstor-mds` and clients together.
 - `rawstor object transfer` of an mds:// object is refused (`-EBUSY`) while a migration or a change of mirrors is not done, as during a resize.

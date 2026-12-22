@@ -806,13 +806,12 @@ multi-attach lets it run beside the VM's own process. It is a set of
 balancer daemon over the same code would be a later consumer, not another
 mechanism.
 
-**Not yet with mTLS.** The executor fills a new copy itself, so it needs the
-data access of a writer (`SET_OBJECT`, `READ`, `WRITE`), which no provider
-principal has ([Security](security.md)). A migration or a drain takes an
-`admin` certificate, so with mTLS it cannot fill a copy: the attempt fails and
-its plan is given up. A change of mirrors may also be run with a `manager`
-certificate of the account, which can fill. A change that adds no member fills
-nothing. Only `--insecure` services take a migration.
+With mTLS the executor needs the data access of a writer (`SET_OBJECT`,
+`READ`, `WRITE`), since it fills a new copy itself. A migration or a drain
+takes an `admin` certificate, which has it for the objects of every account
+([Security](security.md#roles-and-permissions-per-command)); a change of
+mirrors may also be run with a `manager` certificate of the account. An added
+copy belongs to the account of the object, whoever runs the command.
 
 - A bounded number of chunks in flight (`RAWSTOR_OPTS_RECONFIGURE_PARALLEL`); every step idempotent,
   so a killed executor is resumed by the same command from the plan in the MDS

@@ -221,10 +221,10 @@ rawstor pki issue --ca ca --cert client.crt --key client.key \
 adds writes and discards, and `manager` adds creation, deletion and version
 management. The role is that of a client in its account; the `type` column of
 `pki show` tells an account from the processes that have no role. Provider
-`admin` certificates manage objects and ownership; `mds` certificates
-scan OST metadata and probe the space of OSTs. Neither provider type may open
-an object, read or write data, and OST certificates grant no provider
-permissions.
+`admin` certificates manage objects and ownership, and read and write the data
+of every account, as a migration needs; `mds` certificates scan OST metadata and
+probe the space of OSTs. `mds` certificates may not open an object, read or
+write data, and OST certificates grant no provider permissions.
 
 To set explicit object permissions, repeat `--object-permissions UUID:rwx` when
 issuing the certificate (at most 128 entries). The permissions override the role's defaults:

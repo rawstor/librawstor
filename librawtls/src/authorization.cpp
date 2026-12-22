@@ -99,11 +99,20 @@ bool provider_member(Type type, RawstorCommandType command) {
     switch (command) {
     case RAWSTOR_CMD_HANDSHAKE:
         return true;
-    // Metadata only: a provider never opens an object, so it reads no data.
     case RAWSTOR_CMD_META:
     case RAWSTOR_CMD_LIST:
     case RAWSTOR_CMD_LOCATION_INFO:
         return type == Type::admin || type == Type::mds;
+    // The data of every account: a migration or a drain copies it as one more
+    // writer of the chunk.
+    case RAWSTOR_CMD_SET_OBJECT:
+    case RAWSTOR_CMD_READ:
+    case RAWSTOR_CMD_LIST_VERSIONS:
+    case RAWSTOR_CMD_WRITE:
+    case RAWSTOR_CMD_FLUSH:
+    case RAWSTOR_CMD_LEAVE:
+    case RAWSTOR_CMD_DISCARD:
+    case RAWSTOR_CMD_WRITE_ZEROES:
     case RAWSTOR_CMD_SYNC_PREPARE:
     case RAWSTOR_CMD_SYNC_ACCEPT:
     case RAWSTOR_CMD_ALLOCATE:
@@ -266,15 +275,16 @@ int Authorization::check(
     if (connection.peer_expiry() <= static_cast<uint64_t>(time(nullptr))) {
         return EACCES;
     }
+    uint32_t required = member_permission(command, flags);
     if (peer->type() != Type::account) {
-        return provider_member(peer->type(), command) ? 0 : EACCES;
-    }
-    uint32_t required = member_permission(command, flags),
-             mask = peer->permissions().mask(id);
-    if (!required || (mask & required) != required) {
+        if (!provider_member(peer->type(), command)) {
+            return EACCES;
+        }
+    } else if (!required ||
+               (peer->permissions().mask(id) & required) != required) {
         return EACCES;
     }
-    // Snapshots are immutable, even when the certificate grants live writes.
+    // Snapshots are immutable, whoever may write the live object.
     RawstdUUID selected{};
     if (version) {
         memcpy(selected.bytes, version, sizeof(selected.bytes));

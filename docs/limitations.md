@@ -45,11 +45,6 @@ deciding how to deploy.
   same migration still works can put a new chunk there. Give the location
   weight 0 before migrating off it, and check it holds nothing of the object
   before taking it away. See [Migration](migration.md#weight-0-and-draining).
-- **No migration with mTLS.** `rawstor object migrate` takes an `admin`
-  certificate, and the command itself copies the data, which a provider may not
-  read or write; so the new copy is not filled and the chunk stays where it was.
-  Growing the mirrors works with a `manager` certificate of the account, not
-  with `admin`. See [Migration](migration.md#executor).
 - **An object UUID is not reserved for its owner.** An account that knows the
   UUID of another one's object can allocate a copy under it on an OST that holds
   none, and the owner is then refused there: creating the object, or a migration
