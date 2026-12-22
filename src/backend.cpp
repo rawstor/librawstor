@@ -151,6 +151,17 @@ Backend::plan_released(const RawstdUUID&, const RawstdUUID&) {
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
 }
 
+rawstd::Task<std::vector<mds::WireHolder>>
+Backend::plan_versions(const RawstdUUID&) {
+    RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
+}
+
+rawstd::Task<void> Backend::plan_version_copied(
+    const RawstdUUID&, uint64_t, const RawstdUUID&, const RawstdUUID&
+) {
+    RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
+}
+
 rawstd::Task<void>
 Backend::list_locations(unsigned int, std::vector<std::string>&, RawstdUUID&) {
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);

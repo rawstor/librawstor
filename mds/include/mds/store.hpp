@@ -168,6 +168,14 @@ struct PendingRelease {
     std::string location;
 };
 
+/* A chunk copy that holds a version. */
+struct VersionHolder {
+    RawstdUUID version_id{};
+    RawstdUUID ost{};
+    // Empty for an OST the topology no longer has.
+    std::string location;
+};
+
 /* One live member the layout places on an OST: a chunk of an object. */
 struct Member {
     RawstdUUID id;
@@ -652,6 +660,23 @@ public:
      * ENOENT for an unknown plan, EINVAL for one still in flight.
      */
     void plan_released(const RawstdUUID& plan_id, const RawstdUUID& ost);
+
+    /*
+     * The copies that hold the versions of the plan's chunk, the oldest
+     * version first. ENOENT for an unknown plan.
+     */
+    std::vector<VersionHolder> plan_versions(const RawstdUUID& plan_id);
+
+    /*
+     * Records that the member the plan adds on `ost` holds `version_id` too;
+     * a repeat does nothing. ENOENT for an unknown plan or a version the chunk
+     * does not have, ESTALE for another generation, EINVAL for a plan past its
+     * commit or an OST the plan does not add.
+     */
+    void plan_version_copied(
+        const RawstdUUID& plan_id, uint64_t generation,
+        const RawstdUUID& version_id, const RawstdUUID& ost
+    );
 
     /* The plan by its id, none for an unknown one. */
     std::optional<Plan> find_plan(const RawstdUUID& plan_id);

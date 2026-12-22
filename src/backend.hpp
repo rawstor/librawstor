@@ -24,6 +24,7 @@
 namespace rawstor {
 namespace mds {
 struct WireChunkMembership;
+struct WireHolder;
 struct WireRelease;
 struct WireShape;
 } // namespace mds
@@ -322,6 +323,15 @@ public:
     plan_releases(const RawstdUUID& id);
     virtual rawstd::Task<void>
     plan_released(const RawstdUUID& plan_id, const RawstdUUID& ost_id);
+
+    // The copies that hold the versions of the chunk of the plan, and the
+    // report that the member it adds on `ost_id` holds one too.
+    virtual rawstd::Task<std::vector<mds::WireHolder>>
+    plan_versions(const RawstdUUID& plan_id);
+    virtual rawstd::Task<void> plan_version_copied(
+        const RawstdUUID& plan_id, uint64_t generation,
+        const RawstdUUID& version_id, const RawstdUUID& ost_id
+    );
 
     // The two requests of the chunk's configuration register
     // (docs/multiattach.md, "The register"), applied to this copy's record

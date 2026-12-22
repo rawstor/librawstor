@@ -36,7 +36,7 @@ document's own numbering (see [Implementation stages](#implementation-stages));
 | `rawstor location drain MDS LOCATION --dead` and `rawstor object migrate TARGET --from LOCATION --dead`, the `dead` argument of `rawstor_location_drain()`, `rawstor_target_migrate()`, `Location.drain()` and `Target.migrate()` | 4 | ✅ | `ChunkMove` (`src/chunk_move.cpp`) never connects to the member on that location, and tells the MDS its release is done instead of sending it; `move_chunk()` (`src/target.cpp`) leaves a chunk whose voters that stay are not a majority as it is, before a plan is made; `MirrorMoveTest` (a location that is declared dead, one that is really gone, a one-copy chunk) |
 | Slots and version members left on a location, in `rawstor location info MDS LOCATION` | 4 | ❌ | `rawstor object list --held-by` shows the objects meanwhile |
 | Progress of a chunk's fill, and the plans in `rawstor object chunks`; `RAWSTOR_OPTS_RECONFIGURE_RATE` | 3 | ❌ | The MDS does not see a fill's position, and the reply of `object chunks` carries no plan; [Executor](#executor) |
-| Versions copied to a new member | 5 | ❌ | [Versions](#versions) |
+| Versions copied to a new member | 5 | ✅ | `ChunkMove::_copy_versions()` (`src/chunk_move.cpp`), `OBJ_PLAN_VERSIONS` and `OBJ_PLAN_VERSION_COPIED` (`ObjectStore::plan_version_copied()`, `mds/src/store.cpp`); `PlanTest`, `DrainTest`; [Versions](#versions) |
 | Backend / `chunk_meta` format change by migration | 6 | ❌ | [Changing backend or format](#changing-backend-or-metadata-format) |
 
 Four operations are wanted, and they are one mechanism:
@@ -577,8 +577,8 @@ the entry by its URI, as `rawstor location list MDS` prints it. A URI that
 several entries are at does not say which one to empty, and is refused.
 `rawstor location info mds://…` without
 an entry keeps reporting the aggregate it reports now. Step 2 walks the objects
-that `LIST` of the MDS reports for the entry ([MDS side](#mds-side)). It is resumable, and runs while the VMs run. A
-chunk whose versions are on the location blocks it until stage 5.
+that `LIST` of the MDS reports for the entry ([MDS side](#mds-side)). It is resumable, and runs while the VMs run.
+Versions on the location move with their chunks ([Versions](#versions)).
 
 An `MDS` location that names an account ([accounts](accounts.md)) drains that
 account's objects only, so that accounts can be moved one at a time; the entry
@@ -639,21 +639,30 @@ A chunk's versions are native snapshots on the members that held it
 ([Versions](mds.md#versions-stage-2)); `versions[version_id].members` names
 those locations.
 
-- **Until stage 5: refuse.** A change that removes a member holding a version is
-  refused (`-EBUSY`) unless the versions are removed first. Adding a member is
-  allowed: the new member holds the live chunk only, and the version records
-  keep their members, as a degraded object's versions already may.
-- **Stage 5: copy, before the member takes live writes** (step 2 above). The
-  allocated blank volume is written with the oldest version's content (read
-  through `SET_OBJECT(id, version_id)` from a member holding it), snapshotted
+- **Copy, before the member takes live writes** (step 2 above). Every added
+  data member gets every version of the chunk, a witness none. The allocated
+  blank volume is written with the oldest version's content (read through
+  `SET_OBJECT(id, version_id)` from any member holding it), snapshotted
   natively as `s<version_id>`, then written with the next version, and so on.
-  Versions are immutable, so no barrier is needed. Each copied version is added
-  to `versions[version_id].members` as it is done (a reader may use it from
-  then on). Publishing removes the leaving members from those records in the
-  same transaction that moves the layout, so no record names a member that is
-  about to be released; the release comes after it, and a crash in between
-  leaves volumes no record refers to, garbage to collect. Drain status counts
-  version records, so it reaches 0 only after the publish.
+  Versions are immutable, so no barrier is needed. The executor learns the
+  versions and their holders by `OBJ_PLAN_VERSIONS`, and reports each copy it
+  took by `OBJ_PLAN_VERSION_COPIED`, which adds the member to
+  `versions[version_id].members` (a reader may use it from then on). A version
+  already reported is not copied again, so a resumed run writes nothing over a
+  member that takes live writes.
+- **Each copy is compared with its source** once it is taken. A snapshot never
+  changes, so this settles what it holds even if an earlier owner of the plan
+  woke up and wrote the volume meanwhile; one that differs is removed and the
+  attempt fails.
+- **Publishing removes the leaving members from those records** in the same
+  transaction that moves the layout, so no record names a member that is about
+  to be released; the release comes after it and destroys the volume with its
+  versions. An abort removes the added members from the records. Drain status
+  counts version records, so it reaches 0 only after the publish.
+- **The last copy of a version does not leave.** A change that adds no data
+  member is refused (`-ETXTBSY`) if some version of the chunk is held only by
+  members that leave. A version whose only holder is on a dead location cannot
+  be copied: the chunk stays as it is until the version is removed.
 
 The copy writes whole versions, not differences, and the live resync after it
 rewrites every block again. On `zfs://` that breaks block sharing between the
@@ -873,7 +882,7 @@ reconstructed one are the same to this rule
 | `OBJ_PLAN_CREATE` | replay; the reply carries the plan, its placement, `plan_id` and generation, which the caller needs to go on. `-ESTALE` once the plan has another generation | The chunk has a plan: its owner gets it again, another caller `-EBUSY` or, the lease lapsed, the plan under the next generation; never a second placement |
 | `OBJ_PLAN_RENEW` | sets the lease again | `-ESTALE` for an older generation |
 | `ALLOCATE` of an added member | `EEXIST`, and the new record names this plan: done (as for *resize*) | `EEXIST` with a record of **another plan** (the physical name `<id>/<offset>` is the same on a location a plan used before): the caller stops on that chunk without touching the copy, and the MDS decides what it is. A plan it finished or aborted left it: it is released with that plan's id (below) and allocated again, so a leftover is never adopted as a blank copy. A plan it is running, or one it does not know, is not released by this one: this plan is over, or the copy is kept and reported as described below under *A copy of an unknown plan* (`file://`: by the operator) |
-| Version copy | a version whose snapshot `s<version_id>` exists is done; the content written before it is redone | same; versions are immutable, so a snapshot of a version id has its content whoever took it |
+| Version copy | one already reported is done; otherwise written again, an existing snapshot `s<version_id>` kept and compared | same: a snapshot that differs from its source is removed and taken anew |
 | Add, commit, settle, abort decisions | the register request is idempotent | the table above |
 | Fill | restarts from scratch (F8) | same, under the new resync owner |
 | `OBJ_PLAN_PUBLISH` | replay | A published plan answers success; an aborted one `-EINVAL` |

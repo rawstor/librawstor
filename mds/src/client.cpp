@@ -247,6 +247,23 @@ std::vector<unsigned char> serve_change(
         }
         return data;
     }
+    case RAWSTOR_CMD_OBJ_PLAN_VERSIONS: {
+        std::vector<unsigned char> data;
+        for (const auto& holder : store.plan_versions(id)) {
+            RawstorFrameObjHolderPayload out{};
+            memcpy(
+                out.version_id, holder.version_id.bytes, sizeof(out.version_id)
+            );
+            memcpy(out.ost_id, holder.ost.bytes, sizeof(out.ost_id));
+            if (holder.location.size() > UINT16_MAX) {
+                RAWSTD_THROW_SYSTEM_ERROR(ENAMETOOLONG);
+            }
+            out.location_len = static_cast<uint16_t>(holder.location.size());
+            append(data, &out, sizeof(out));
+            append(data, holder.location.data(), holder.location.size());
+        }
+        return data;
+    }
     case RAWSTOR_CMD_OBJ_PLAN_RELEASED:
         store.plan_released(id, argument);
         return {};
@@ -1110,7 +1127,8 @@ rawstd::Task<void> Client::_dispatch(
     case RAWSTOR_CMD_OBJ_PLAN_CLOSE:
     case RAWSTOR_CMD_OBJ_PLAN_ABORT:
     case RAWSTOR_CMD_OBJ_PLAN_RELEASES:
-    case RAWSTOR_CMD_OBJ_PLAN_RELEASED: {
+    case RAWSTOR_CMD_OBJ_PLAN_RELEASED:
+    case RAWSTOR_CMD_OBJ_PLAN_VERSIONS: {
         RawstorFrameObjOpPayload payload;
         co_await recv_all(stream, &payload, sizeof(payload));
         int32_t res = 0;
@@ -1138,6 +1156,27 @@ rawstd::Task<void> Client::_dispatch(
                 data.data(), data.size()
             );
         }
+        break;
+    }
+    case RAWSTOR_CMD_OBJ_PLAN_VERSION_COPIED: {
+        RawstorFrameObjVersionCopiedPayload payload;
+        co_await recv_all(stream, &payload, sizeof(payload));
+        int32_t res = 0;
+        try {
+            const RawstdUUID plan_id = uuid_of(payload.plan_id);
+            const std::optional<Plan> plan = store.find_plan(plan_id);
+            auto access = store.authorize(
+                client->_transport->peer(), head.cmd,
+                plan ? plan->object : RawstdUUID{}, {}
+            );
+            store.plan_version_copied(
+                plan_id, payload.generation, uuid_of(payload.version_id),
+                uuid_of(payload.ost_id)
+            );
+        } catch (const std::system_error& e) {
+            res = -e.code().value();
+        }
+        co_await client->_send_response(head.cmd, head.cid, res);
         break;
     }
     default:

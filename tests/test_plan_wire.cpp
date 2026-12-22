@@ -1034,11 +1034,34 @@ TEST_F(DrainTest, a_trailing_slash_names_the_same_location) {
     EXPECT_EQ(held_by(_old), 0u);
 }
 
-// A version keeps its copy where it is: the run is not reported as done.
-TEST_F(DrainTest, a_location_with_a_version_on_it_is_not_reported_drained) {
-    ASSERT_GT(create_version(*_queue, object()), 0);
-    EXPECT_EQ(drain(_old.str()), -ECANCELED);
-    EXPECT_EQ(held_by(_old), 1u);
+// The versions of a chunk move with it, each with what it held: a block of
+// zeros included, which is written over the version copied before.
+TEST_F(DrainTest, the_versions_on_a_location_move_with_the_object) {
+    std::vector<std::pair<std::string, std::string>> versions;
+    for (const std::string& held :
+         {std::string("before"), std::string(6, '\0'), std::string("third!")}) {
+        write(*_queue, object(), held);
+        const RawstdUUID id = make_id();
+        RawstdUUIDString version;
+        rawstd_uuid_to_string(&id, &version);
+        ASSERT_GT(create_version(*_queue, object() + "/" + version), 0);
+        versions.emplace_back(version, held);
+    }
+    write(*_queue, object(), "after!");
+
+    EXPECT_EQ(drain(_old.str()), 1);
+    EXPECT_EQ(held_by(_old), 0u);
+    EXPECT_TRUE(gone(_old));
+    EXPECT_EQ(read(*_queue, object()), "after!");
+    for (const auto& [version, held] : versions) {
+        EXPECT_EQ(
+            read(*_queue, object() + "/" + version, RAWSTOR_READONLY), held
+        );
+        EXPECT_EQ(
+            read(*_queue, copy_target(_new) + "/" + version, RAWSTOR_READONLY),
+            held
+        );
+    }
 }
 
 // An object another operation holds is skipped, and the ones after it move.

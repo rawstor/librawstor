@@ -51,6 +51,7 @@ using rawstor::mdsserver::ScanRecord;
 using rawstor::mdsserver::STRIPE_ALL;
 using rawstor::mdsserver::Topology;
 using rawstor::mdsserver::TopologyOST;
+using rawstor::mdsserver::VersionHolder;
 using rawstor::mdsserver::VersionMember;
 
 constexpr uint64_t chunk_size = 1ull << 16;
@@ -4036,16 +4037,99 @@ TEST_F(PlanTest, finishing_a_change_of_mirrors_sets_the_width) {
     EXPECT_EQ(store.open(id, RawstdUUID{}).chunks[2].size(), 3u);
 }
 
-// A version is read from the members that held it, so they stay.
-TEST_F(PlanTest, a_member_that_holds_a_version_does_not_leave) {
+// A version moves with its chunk: its copy is recorded on the added member
+// before the change is published, which drops the one that leaves.
+TEST_F(PlanTest, a_version_is_published_on_the_member_that_holds_its_copy) {
     ObjectStore& store = make_hosts_store(4);
     RawstdUUID id = make_object(store, 1);
     const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
+    const RawstdUUID version_id = make_id();
     store.commit_version(
-        RawstdUUID{}, id, make_id(), {copy_of(store, id, 0, a)}
+        RawstdUUID{}, id, version_id, {copy_of(store, id, 0, a)}
     );
-    const Operation move = store.operation_start(
+    store.operation_start(
         RawstdUUID{}, operation_on(id, OperationType::migrate, 0, a)
+    );
+    const Plan plan =
+        store.plan_create(RawstdUUID{}, id, 0, op_of(store, id), make_id());
+    const std::vector<VersionHolder> held = store.plan_versions(plan.plan_id);
+    ASSERT_EQ(held.size(), 1u);
+    EXPECT_EQ(rawstd_uuid_cmp(&held[0].version_id, &version_id), 0);
+    EXPECT_EQ(rawstd_uuid_cmp(&held[0].ost, &a), 0);
+
+    // Not without the copy.
+    EXPECT_EQ(
+        errno_of([&] { store.plan_publish(make_id(), plan.plan_id, 1); }),
+        ETXTBSY
+    );
+
+    const RawstdUUID b = store.membership(id, 0, plan.settled).slots[0].ost_id;
+    EXPECT_EQ(
+        errno_of([&] {
+            store.plan_version_copied(plan.plan_id, 2, version_id, b);
+        }),
+        ESTALE
+    );
+    EXPECT_EQ(
+        errno_of([&] {
+            store.plan_version_copied(plan.plan_id, 1, version_id, a);
+        }),
+        EINVAL
+    );
+    EXPECT_EQ(
+        errno_of([&] {
+            store.plan_version_copied(plan.plan_id, 1, make_id(), b);
+        }),
+        ENOENT
+    );
+    store.plan_version_copied(plan.plan_id, 1, version_id, b);
+    store.plan_version_copied(plan.plan_id, 1, version_id, b);
+    EXPECT_EQ(store.plan_versions(plan.plan_id).size(), 2u);
+
+    store.plan_publish(make_id(), plan.plan_id, 1);
+    const ObjectLayout version = store.open(id, version_id);
+    ASSERT_EQ(version.chunks[0].size(), 1u);
+    EXPECT_EQ(rawstd_uuid_cmp(&version.chunks[0][0].ost_id, &b), 0);
+    EXPECT_EQ(version.chunks[0][0].slot_index, 0);
+}
+
+// A plan given up takes the copies it recorded with it.
+TEST_F(PlanTest, an_aborted_plan_drops_the_version_copies_it_made) {
+    ObjectStore& store = make_hosts_store(4);
+    RawstdUUID id = make_object(store, 1);
+    const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
+    const RawstdUUID version_id = make_id();
+    store.commit_version(
+        RawstdUUID{}, id, version_id, {copy_of(store, id, 0, a)}
+    );
+    store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationType::migrate, 0, a)
+    );
+    const Plan plan =
+        store.plan_create(RawstdUUID{}, id, 0, op_of(store, id), make_id());
+    store.plan_version_copied(
+        plan.plan_id, 1, version_id,
+        store.membership(id, 0, plan.settled).slots[0].ost_id
+    );
+    store.plan_abort(make_id(), plan.plan_id, 1);
+
+    const ObjectLayout version = store.open(id, version_id);
+    ASSERT_EQ(version.chunks[0].size(), 1u);
+    EXPECT_EQ(rawstd_uuid_cmp(&version.chunks[0][0].ost_id, &a), 0);
+}
+
+// With no member added there is nowhere to copy to: the last copy of a
+// version does not leave.
+TEST_F(PlanTest, the_last_copy_of_a_version_is_not_dropped_by_a_shrink) {
+    ObjectStore& store = make_hosts_store(4);
+    RawstdUUID id = make_object(store, 2);
+    // Of equal members the one placed last leaves first.
+    const RawstdUUID last = store.open(id, RawstdUUID{}).chunks[0][1].ost_id;
+    store.commit_version(
+        RawstdUUID{}, id, make_id(), {copy_of(store, id, 0, last)}
+    );
+    store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationType::mirrors, 1)
     );
     EXPECT_EQ(
         errno_of([&] {
@@ -4054,13 +4138,6 @@ TEST_F(PlanTest, a_member_that_holds_a_version_does_not_leave) {
         ETXTBSY
     );
     EXPECT_FALSE(store.chunk_plan(id, 0));
-
-    // Adding a member is allowed.
-    store.operation_finish(RawstdUUID{}, id, move.id);
-    store.operation_start(
-        RawstdUUID{}, operation_on(id, OperationType::mirrors, 2)
-    );
-    store.plan_create(RawstdUUID{}, id, 0, op_of(store, id), make_id());
 }
 
 // A copy that is still to be released keeps its OST out of the chunk, and

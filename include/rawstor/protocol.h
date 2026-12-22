@@ -243,6 +243,13 @@ extern "C" {
  * with RawstorFrameObjRenewedPayload;
  * RELEASED (version_id = the OST) with nothing. RELEASES, with id = the object,
  * answers with `res` bytes of RawstorFrameObjReleasePayload records.
+ *
+ * PLAN_VERSIONS rides RawstorFrameObjOpPayload (id = the plan) and answers
+ * with `res` bytes of RawstorFrameObjHolderPayload records, each followed by
+ * its location: the copies that hold the versions of the plan's chunk, the
+ * oldest version first. PLAN_VERSION_COPIED takes
+ * RawstorFrameObjVersionCopied and answers with nothing: a member the plan
+ * adds holds the version now.
  */
 #define RAWSTOR_CMD_OBJ_OPERATION_START 0x4c
 #define RAWSTOR_CMD_OBJ_OPERATION_ABORT 0x4d
@@ -254,6 +261,8 @@ extern "C" {
 #define RAWSTOR_CMD_OBJ_PLAN_ABORT 0x54
 #define RAWSTOR_CMD_OBJ_PLAN_RELEASES 0x55
 #define RAWSTOR_CMD_OBJ_PLAN_RELEASED 0x56
+#define RAWSTOR_CMD_OBJ_PLAN_VERSIONS 0x57
+#define RAWSTOR_CMD_OBJ_PLAN_VERSION_COPIED 0x58
 
 typedef uint16_t RawstorCommandType;
 
@@ -976,6 +985,26 @@ struct RawstorFrameObjReleasePayload {
     uint16_t location_len;
 } RAWSTOR_PACKED;
 
+/* A copy that holds a version, as PLAN_VERSIONS reports it. */
+struct RawstorFrameObjHolderPayload {
+    uint8_t version_id[16];
+    uint8_t ost_id[16];
+    uint16_t location_len;
+} RAWSTOR_PACKED;
+
+/* PLAN_VERSION_COPIED request. */
+struct RawstorFrameObjVersionCopiedPayload {
+    uint8_t plan_id[16];
+    uint8_t version_id[16];
+    uint8_t ost_id[16];
+    uint64_t generation;
+} RAWSTOR_PACKED;
+
+struct RawstorFrameObjVersionCopied {
+    struct RawstorFrameHead head;
+    struct RawstorFrameObjVersionCopiedPayload payload;
+} RAWSTOR_PACKED;
+
 /* PLAN_RENEW response payload. */
 struct RawstorFrameObjRenewedPayload {
     uint8_t operation_state; /* RAWSTOR_OBJ_OPERATION_RUNNING and others */
@@ -1188,6 +1217,8 @@ RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjPlanCreatePayload, 72);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjPlanPayload, 161);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjRenewedPayload, 1);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjReleasePayload, 42);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjHolderPayload, 34);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjVersionCopiedPayload, 56);
 
 #ifdef __cplusplus
 }
