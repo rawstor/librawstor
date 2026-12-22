@@ -7,6 +7,18 @@ import tempfile
 
 
 class TestLocation(unittest.TestCase):
+    def test_drain_needs_an_mds(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            location = rawstor.Location(f"file://{temp_dir}")
+            with self.assertRaises(OSError) as cm:
+                location.drain("ost://127.0.0.1:1")
+            self.assertEqual(cm.exception.errno, errno.ENOTSUP)
+            with self.assertRaises(OSError) as cm:
+                location.drain("ost://127.0.0.1:1", dead=True)
+            self.assertEqual(cm.exception.errno, errno.ENOTSUP)
+            with self.assertRaises(TypeError):
+                location.drain("ost://127.0.0.1:1", progress=1)
+
     def test_create(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             location = rawstor.Location(f"file://{temp_dir}")

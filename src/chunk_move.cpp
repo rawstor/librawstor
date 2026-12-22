@@ -193,13 +193,19 @@ struct ChunkMove::Transport {
 
 ChunkMove::ChunkMove(
     rawio::Queue& queue, const rawstd::URI& mds, const mds::Plan& plan,
-    std::function<bool()> cancelled
+    std::function<bool()> cancelled, const RawstdUUID& dead
 ) :
     _queue(queue),
     _mds_uri(mds),
     _plan(plan),
     _proposer_id(random_id()),
-    _cancelled(std::move(cancelled)) {
+    _cancelled(std::move(cancelled)),
+    _dead(dead) {
+}
+
+bool ChunkMove::_is_dead(const Member& member) const noexcept {
+    return !rawstd_uuid_is_nil(&_dead) &&
+           rawstd_uuid_cmp(&member.ost, &_dead) == 0;
 }
 
 void ChunkMove::_check_cancelled() const {
@@ -248,6 +254,10 @@ rawstd::Task<void> ChunkMove::_open(bool giving_up) {
                       joint.slots[i].voter,   nullptr,
                       RawstorObjectMeta{}};
         try {
+            if (_is_dead(member)) {
+                // Never asked: a member that stays or is added has to answer.
+                RAWSTD_THROW_SYSTEM_ERROR(ENOTCONN);
+            }
             member.slot = co_await Slot::create(_queue, member.location);
         } catch (const std::system_error& e) {
             // A plan is given up by its old voters alone, a published one is
@@ -587,9 +597,13 @@ rawstd::Task<void> ChunkMove::_settle() {
 rawstd::Task<void> ChunkMove::_fill() {
     bool any = false;
     std::vector<rawstd::URI> locations;
+    std::optional<rawstd::URI> gone;
     for (const Member& member : _members) {
         locations.push_back(member.location);
         any = any || member.added();
+        if (_is_dead(member)) {
+            gone = member.location;
+        }
     }
     if (!any) {
         co_return;
@@ -599,7 +613,7 @@ rawstd::Task<void> ChunkMove::_fill() {
     // of the object duplicate their writes onto it.
     std::unique_ptr<Chunk> chunk = co_await Chunk::create(
         _queue, locations, _plan.object_id, _plan.offset, 0, RawstdUUID{},
-        _mds_uri, _plan.source_revision, 0
+        _mds_uri, _plan.source_revision, 0, gone
     );
     std::exception_ptr error;
     try {
@@ -656,6 +670,19 @@ rawstd::Task<void> ChunkMove::_renew() {
 
 rawstd::Task<void> ChunkMove::_release() {
     for (Member& member : _members) {
+        if (member.leaving() && _is_dead(member)) {
+            // Its copy is not asked for: the MDS is told it is gone, so that
+            // no run waits for it.
+            try {
+                co_await _mds->plan_released(_plan.plan_id, member.ost);
+            } catch (const std::system_error& e) {
+                rawstd_warning(
+                    "Release of %s not reported: %s\n",
+                    member.location.str().c_str(), strerror(e.code().value())
+                );
+            }
+            continue;
+        }
         if (!member.leaving() || !member.slot) {
             continue;
         }

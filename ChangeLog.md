@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `rawstor object migrate --dead` moves an object off a location that is gone, and `rawstor_target_migrate()` takes a `dead` argument for it.
+- `rawstor location drain` moves every slot off a location of an MDS topology while the objects stay open, `--dead` does it for a location that is gone without asking it, `rawstor_location_drain()` does the same from the library, and pyrawstor has `Location.drain()`.
 - `rawstor object export`, `import` and `copy` stop on Ctrl-C: an import or a copy removes the object it had created, an export leaves its file incomplete.
 - `RAWSTOR_OPTS_RECONFIGURE_PARALLEL` and `RAWSTOR_OPTS_RECONFIGURE_ATTEMPTS` set how many chunks a migration or a change of mirrors works on at a time and how many times it tries each.
 - pyrawstor: `Target.migrate()` and `Target.mirrors()` move or re-mirror an object, with a `progress` callback; Ctrl-C stops them cleanly.
@@ -30,6 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Queue::wait_timeout()` of the io_uring backend no longer fails with `ETIME` before its time when the wait is interrupted: the operations still in flight were given up, which could crash the process.
 - A copy removed from an `lvm://` or `zfs://` member is reported as missing and recreated, instead of failing with an I/O error.
 - `rawstor` no longer crashes on a malformed target or on `object import LOCATION` and `object copy` given a location.
+- A chunk is no longer placed on a topology entry at the address of one of its members, which could never be opened.
+- A command no longer crashes on the request that follows one which failed all its attempts, as `rawstor object migrate` of an object with a version did.
 - Reads now carry the chunk configuration epoch, so a copy with a newer configuration refuses them and the read is retried.
 - Reads of a writable object no longer fail with `ESTALE` after another writer changes the chunk configuration.
 - An open object recovers once the members return after a lost write quorum: reads no longer fail with `ESTALE`, and writes resume without reopening it.

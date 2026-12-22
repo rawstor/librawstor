@@ -428,6 +428,58 @@ rawstd::DetachedTask launch_topology_op_coro(
     }
 }
 
+// rawstor_location_drain(): the number of chunks moved, or -ECANCELED when
+// some could not be.
+rawstd::DetachedTask launch_drain_op_coro(
+    rawstor::Location loc, rawio::Queue* queue, std::string from, bool dead,
+    unsigned int parallel, unsigned int attempts,
+    std::function<bool()> cancelled,
+    std::function<void(uint64_t, uint64_t)> progress,
+    int (*cb)(ssize_t result, void* data), void* data
+) {
+    ssize_t result = 0;
+    try {
+        const rawstor::MigrateResult done = co_await loc.drain(
+            *queue, from, parallel, attempts, cancelled, progress, dead
+        );
+        for (uint64_t offset : done.failed) {
+            rawstd_error(
+                "Chunk at %llu was not moved\n",
+                static_cast<unsigned long long>(offset)
+            );
+        }
+        if (done.left != 0) {
+            rawstd_error(
+                "Stopped: %llu chunk(s) or object(s) left as they were\n",
+                static_cast<unsigned long long>(done.left)
+            );
+        }
+        if (done.held != 0) {
+            rawstd_error(
+                "The location still holds %llu object(s)\n",
+                static_cast<unsigned long long>(done.held)
+            );
+        }
+        result = done.failed.empty() && done.left == 0 && done.held == 0
+                     ? static_cast<ssize_t>(done.moved)
+                     : -ECANCELED;
+    } catch (const std::system_error& e) {
+        result = -e.code().value();
+    } catch (const std::bad_alloc&) {
+        result = -ENOMEM;
+    } catch (const std::exception& e) {
+        rawstd_error("%s\n", e.what());
+        result = -EINVAL;
+    } catch (...) {
+        rawstd_error("Unexpected error\n");
+        result = -EINVAL;
+    }
+    int res = cb(result, data);
+    if (res < 0) {
+        RAWSTD_THROW_SYSTEM_ERROR(-res);
+    }
+}
+
 // C ABI adapter for rawstor_location_create()'s actual object-creation
 // step, once the target string is already known to fit the caller's
 // buffer (see rawstor_location_create() itself for the synchronous,
@@ -571,6 +623,105 @@ rawstd::Task<void> Location::locations(
         location = rawstd::URI(location).str();
     }
     encode_token(token_id, token);
+}
+
+rawstd::Task<MigrateResult> Location::drain(
+    rawio::Queue& queue, const std::string& from, unsigned int parallel,
+    unsigned int attempts, const std::function<bool()>& cancelled,
+    const std::function<void(uint64_t done, uint64_t total)>& progress,
+    bool dead
+) const {
+    // Credentials, a trailing slash and the like do not tell two URIs apart.
+    const std::string canonical = rawstd::URI(from).canonical();
+    size_t entries = 0;
+    RawstorPaginationToken token{};
+    do {
+        std::vector<std::string> locations;
+        co_await this->locations(queue, 0, locations, token);
+        for (const std::string& location : locations) {
+            entries += rawstd::URI(location).canonical() == canonical;
+        }
+    } while (!rawstor_pagination_token_empty(&token));
+    if (entries == 0) {
+        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+    }
+    if (entries > 1) {
+        rawstd_error(
+            "Several entries of the topology are at this location: only one "
+            "may be there to drain it\n"
+        );
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+
+    // The objects it holds, all of them before the first moves: a move
+    // changes what a later page of the listing returns. A location that names
+    // an account lists that account's objects only.
+    auto held = [&]() -> rawstd::Task<std::vector<Target>> {
+        std::vector<Target> ret;
+        RawstorPaginationToken page_token{};
+        do {
+            std::list<Target> page;
+            co_await list(queue, 0, page, page_token, from);
+            for (Target& target : page) {
+                ret.push_back(std::move(target));
+            }
+        } while (!rawstor_pagination_token_empty(&page_token));
+        co_return ret;
+    };
+    const std::vector<Target> objects = co_await held();
+
+    MigrateResult total;
+    for (size_t i = 0; i < objects.size(); ++i) {
+        if (cancelled && cancelled()) {
+            total.left += objects.size() - i;
+            break;
+        }
+        try {
+            const RawstdUUID id =
+                co_await objects[i].member_at(queue, canonical);
+            // Asked to stop meanwhile: no operation is started.
+            if (cancelled && cancelled()) {
+                total.left += objects.size() - i;
+                break;
+            }
+            // No chunk of it is there to move: its versions only.
+            MigrateResult one;
+            if (!rawstd_uuid_is_nil(&id)) {
+                one = co_await objects[i].migrate(
+                    queue, id, RawstdUUID{}, parallel, attempts, cancelled, {},
+                    dead
+                );
+            }
+            total.moved += one.moved;
+            total.skipped += one.skipped;
+            total.left += one.left;
+            total.failed.insert(
+                total.failed.end(), one.failed.begin(), one.failed.end()
+            );
+        } catch (const std::system_error& e) {
+            // An object another operation holds is left for a later run, and
+            // one removed meanwhile holds nothing: the rest go on. The
+            // listing below tells what stayed.
+            const int error = e.code().value();
+            const bool stopped = error == ECANCELED && cancelled && cancelled();
+            if (error != EBUSY && error != ENOENT && !stopped) {
+                throw;
+            }
+            rawstd_warning(
+                "Object %zu of %zu was not moved: %s\n", i + 1, objects.size(),
+                strerror(error)
+            );
+        }
+        if (progress) {
+            progress(i + 1, objects.size());
+        }
+    }
+    // A run that moved all it could is done only if nothing is left there: an
+    // object whose versions alone are on it has no chunk to move.
+    if (total.left == 0) {
+        total.held = (co_await held()).size();
+    }
+    co_return total;
 }
 
 Location::Location(const std::vector<rawstd::URI>& uris) : _uris(uris) {
@@ -793,6 +944,51 @@ int rawstor_location_list_held(
             std::move(loc), static_cast<rawio::Queue*>(queue), limit,
             std::string(held_by), targets, token, cb, data
         );
+        return 0;
+    } catch (const std::system_error& e) {
+        return -e.code().value();
+    } catch (const std::bad_alloc& e) {
+        return -ENOMEM;
+    } catch (const std::exception& e) {
+        rawstd_error("%s\n", e.what());
+        return -EINVAL;
+    } catch (...) {
+        rawstd_error("Unexpected error\n");
+        return -EINVAL;
+    }
+}
+
+int rawstor_location_drain(
+    RawIOQueue* queue, const char* location, const char* from, int dead,
+    const volatile int* cancel,
+    void (*progress)(uint64_t done, uint64_t total, void* data),
+    int (*cb)(ssize_t result, void* data), void* data
+) noexcept {
+    try {
+        if (from == nullptr || from[0] == '\0') {
+            return -EINVAL;
+        }
+        const unsigned int parallel = rawstor_opts_reconfigure_parallel();
+        const unsigned int attempts = rawstor_opts_reconfigure_attempts();
+        std::function<bool()> cancelled;
+        if (cancel != nullptr) {
+            cancelled = [cancel] {
+                return __atomic_load_n(cancel, __ATOMIC_RELAXED) != 0;
+            };
+        }
+        std::function<void(uint64_t, uint64_t)> report;
+        if (progress != nullptr) {
+            report = [progress, data](uint64_t done, uint64_t total) {
+                progress(done, total, data);
+            };
+        }
+        rawstor::Location loc(rawstd::URI::uriv(location));
+        launch_drain_op_coro(
+            std::move(loc), static_cast<rawio::Queue*>(queue),
+            std::string(from), dead != 0, parallel, attempts, cancelled, report,
+            cb, data
+        );
+        rawstd::DetachedTask::rethrow_if_pending();
         return 0;
     } catch (const std::system_error& e) {
         return -e.code().value();

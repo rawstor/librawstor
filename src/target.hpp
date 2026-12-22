@@ -32,6 +32,8 @@ struct MigrateResult {
     // The chunks a cancellation left as they were: the ones not started and
     // the ones whose plan it gave up.
     uint64_t left = 0;
+    // Of a drain: the objects the location still holds after the run.
+    uint64_t held = 0;
 };
 
 // A target URI's own trailing path identity, in one of three shapes:
@@ -387,6 +389,12 @@ public:
     // own doc comment.
     rawstd::Task<void> resize(rawio::Queue& queue, uint64_t new_size) const;
 
+    // The topology id an mds:// object's chunks know the location of
+    // `canonical` (rawstd::URI::canonical()) by; nil when none has a member
+    // there.
+    rawstd::Task<RawstdUUID>
+    member_at(rawio::Queue& queue, std::string canonical) const;
+
     // Moves the slots of every chunk of an mds:// object off the location
     // `from` to `to` (nil: placed by the MDS), one plan per chunk
     // (docs/migration.md, "Migrating a disk"); EINVAL for any other target.
@@ -403,11 +411,16 @@ public:
     // `progress`, unless empty, is called after each batch of chunks with the
     // number of chunks dealt with (changed, skipped, failed or left) and the
     // number of the object's chunks.
+    // `dead` says that `from` is a location that is gone for good: it is never
+    // asked, never a source and its copies are not released, and a chunk whose
+    // other members are not a majority of its voters is left as it is and
+    // reported (docs/migration.md, "Dead location").
     rawstd::Task<MigrateResult> migrate(
         rawio::Queue& queue, const RawstdUUID& from, const RawstdUUID& to,
         unsigned int parallel, unsigned int attempts,
         const std::function<bool()>& cancelled,
-        const std::function<void(uint64_t done, uint64_t total)>& progress
+        const std::function<void(uint64_t done, uint64_t total)>& progress,
+        bool dead = false
     ) const;
 
     // Gives every chunk of an mds:// object `width` data copies: grows the

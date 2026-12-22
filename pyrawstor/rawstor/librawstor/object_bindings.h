@@ -39,6 +39,8 @@ PyObject* py_rawstor_object_migrate(PyObject* self, PyObject* args);
 
 PyObject* py_rawstor_object_mirrors(PyObject* self, PyObject* args);
 
+PyObject* py_rawstor_location_drain(PyObject* self, PyObject* args);
+
 PyObject* py_rawstor_object_transfer(PyObject* self, PyObject* args);
 
 PyObject* py_rawstor_location_topology(PyObject* self, PyObject* args);

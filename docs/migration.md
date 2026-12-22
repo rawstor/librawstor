@@ -32,6 +32,9 @@ document's own numbering (see [Implementation stages](#implementation-stages));
 | One run per operation and one owner per chunk plan: a lease that holds keeps another run of the same command waiting, and a plan whose lease holds is `-EBUSY` to another run, one whose lease lapsed passes to the run that asks, under the next generation | 3 | ✅ | `ObjectStore::plan_create`; the executor waits on `-EBUSY` up to two minutes ([Running a command again](#running-a-command-again)) |
 | Plans of dead executors cleaned up by the MDS itself once their leases lapsed (a thread beside the `Reconciler`) | 3 | ❌ | Until then the same command run again resumes them |
 | Progress of the command: the chunks dealt with, out of the object's, after each batch | 3 | ✅ | `Target::migrate()` and `Target::mirrors()`, the `progress` argument of `rawstor_target_migrate()`; `cli/migrate.c` |
+| `rawstor location drain MDS LOCATION`, `rawstor_location_drain()`, pyrawstor `Location.drain()` | 4 | ✅ | `Location::drain()` (`src/location.cpp`): the entry by its URI, the topology id of it taken from each object's layout, every object it holds migrated off it one after another with the MDS placing the new members; progress per object, Ctrl-C and `cancel` as for `object migrate`, a repeated call takes up what is left; `DrainTest`. Weight 0 first: [Draining a location](#draining-a-location) |
+| `rawstor location drain MDS LOCATION --dead` and `rawstor object migrate TARGET --from LOCATION --dead`, the `dead` argument of `rawstor_location_drain()`, `rawstor_target_migrate()`, `Location.drain()` and `Target.migrate()` | 4 | ✅ | `ChunkMove` (`src/chunk_move.cpp`) never connects to the member on that location, and tells the MDS its release is done instead of sending it; `move_chunk()` (`src/target.cpp`) leaves a chunk whose voters that stay are not a majority as it is, before a plan is made; `MirrorMoveTest` (a location that is declared dead, one that is really gone, a one-copy chunk) |
+| Slots and version members left on a location, in `rawstor location info MDS LOCATION` | 4 | ❌ | `rawstor object list --held-by` shows the objects meanwhile |
 | Progress of a chunk's fill, and the plans in `rawstor object chunks`; `RAWSTOR_OPTS_RECONFIGURE_RATE`; a `LOCATION` named by URI | 3 | ❌ | The MDS does not see a fill's position, and the reply of `object chunks` carries no plan; [Executor](#executor) |
 | Versions copied to a new member | 5 | ❌ | [Versions](#versions) |
 | Backend / `chunk_meta` format change by migration | 6 | ❌ | [Changing backend or format](#changing-backend-or-metadata-format) |
@@ -568,22 +571,40 @@ The object stays open and writable; the VM is not stopped.
 ```
 
 `MDS` is the `mds://` location whose topology has the entry; `LOCATION` names
-the entry by its URI or its topology id; `rawstor location list MDS` prints the URIs.
+the entry by its URI, as `rawstor location list MDS` prints it. A URI that
+several entries are at does not say which one to empty, and is refused.
 `rawstor location info mds://…` without
 an entry keeps reporting the aggregate it reports now. Step 2 walks the objects
 that `LIST` of the MDS reports for the entry ([MDS side](#mds-side)). It is resumable, and runs while the VMs run. A
 chunk whose versions are on the location blocks it until stage 5.
 
+An `MDS` location that names an account ([accounts](accounts.md)) drains that
+account's objects only, so that accounts can be moved one at a time; the entry
+holds nothing only once a drain without an account has run. A run succeeds only
+if the listing is empty when it ends: an object another operation holds is
+skipped and reported, and so is one that only has versions there.
+
 ### Dead location
 
-`rawstor location drain MDS LOCATION --dead` drains a location that will not
-come back: its
-members are left out of `S'` without being asked, are never a resync source,
-and are not released. The commit still needs a majority of `S`, which the
+A chunk tells its members apart by their location, so no entry at the location
+of a member is a destination: a server that replaces a dead one needs an
+address of its own to take over the chunks of the dead one.
+
+`--dead`, of `rawstor location drain` and of `rawstor object migrate`, is for a
+location that will not come back: its members are left out of `S'` without
+being asked, are never a resync source, and are not released. The commit still needs a majority of `S`, which the
 survivors provide when the chunk had more than one voter; that majority also
 fences any writer still reaching the dead location. A chunk whose survivors are not a
 majority of `S` stays as it is and is reported. A one-copy chunk on a dead location
 has no source: that is a data loss no mechanism repairs.
+
+The check of the majority is made before a plan exists: with one voter, or two
+without a witness, losing one leaves no majority, and a plan could not be given
+up either, since its abort is a decision of the same voters. Such a chunk is
+logged and counted as failed, and the command ends with `-ECANCELED`. The copy
+on a dead location is not removed, and the MDS is told it is released: if the
+location returns, the copy is one of a plan that is over
+([a copy of an unknown plan](#idempotency)).
 
 This is the `updatePlacement` of [the MDS API](mds.md#mds-api), for recovery
 and rebalancing alike.

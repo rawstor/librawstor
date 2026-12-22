@@ -1904,12 +1904,22 @@ Plan ObjectStore::plan_create(
     // placement of a new chunk around the members that stay. An OST is placed
     // on only if it is available and has no copy of the chunk to give up: not
     // one that holds a member that leaves, nor one where a release is pending.
+    // A chunk tells its members apart by their location, so another entry at
+    // the location of a member is none either.
     PlacementPolicy policy = descriptor.policy;
     policy.width = width;
     const Topology loaded = _load_topology();
     const Clock::time_point now = Clock::now();
     const std::vector<RawstdUUID> pending =
         releases_of_chunk(*_db, object, offset);
+    std::set<std::string> member_locations;
+    for (const TopologyOST& ost : loaded.osts()) {
+        for (const Entry& member : members) {
+            if (rawstd_uuid_cmp(&member.ost, &ost.id) == 0) {
+                member_locations.insert(rawstd::URI(ost.location).canonical());
+            }
+        }
+    }
     std::vector<RawstdUUID> pool_ids;
     for (const TopologyOST& ost : loaded.osts()) {
         bool leaves = false;
@@ -1925,7 +1935,11 @@ Plan ObjectStore::plan_create(
                 return rawstd_uuid_cmp(&id, &ost.id) == 0;
             }
         );
-        if (!leaves && !releasing && (stays || _alive(ost.id, now))) {
+        const bool shares =
+            !stays &&
+            member_locations.contains(rawstd::URI(ost.location).canonical());
+        if (!leaves && !releasing && !shares &&
+            (stays || _alive(ost.id, now))) {
             pool_ids.push_back(ost.id);
         }
     }

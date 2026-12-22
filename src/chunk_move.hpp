@@ -84,6 +84,11 @@ private:
     std::vector<Member> _members;
 
     std::function<bool()> _cancelled;
+    // The topology id of a location that will not answer, nil for none: its
+    // member is never connected to, never a source, and not released.
+    RawstdUUID _dead;
+
+    bool _is_dead(const Member& member) const noexcept;
 
     // ECANCELED once a cancellation was asked for.
     void _check_cancelled() const;
@@ -119,9 +124,15 @@ public:
     // `cancelled`, if given, is asked before every step that precedes the
     // commit and while the fill waits: once it says yes, run() stops with
     // ECANCELED and nothing is left to undo but what abort() undoes.
+    // `dead`, if not nil, names a location of the topology that is gone for
+    // good: the plan leaves its member out without asking it, never takes data
+    // from it and does not release its copy, which the MDS is told is gone.
+    // The commit still needs a majority of the members the chunk had, so a
+    // chunk whose survivors are not one fails with ENOTCONN.
     ChunkMove(
         rawio::Queue& queue, const rawstd::URI& mds, const mds::Plan& plan,
-        std::function<bool()> cancelled = nullptr
+        std::function<bool()> cancelled = nullptr,
+        const RawstdUUID& dead = RawstdUUID{}
     );
     ChunkMove(const ChunkMove&) = delete;
     ChunkMove& operator=(const ChunkMove&) = delete;

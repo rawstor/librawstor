@@ -1590,19 +1590,32 @@ rawstd::Task<RawstorObjectMeta> open_member(
     co_return meta;
 }
 
+// Slot::create() for a member, ENOTCONN without a connection for the location
+// the open excludes.
+rawstd::Task<std::unique_ptr<rawstor::Slot>> connect_slot(
+    rawio::Queue& queue, rawstd::URI location,
+    std::optional<rawstd::URI> excluded
+) {
+    if (excluded && excluded->str() == location.str()) {
+        RAWSTD_THROW_SYSTEM_ERROR(ENOTCONN);
+    }
+    co_return co_await rawstor::Slot::create(queue, location);
+}
+
 // Opens `slot` on a member that answered through no session, leaving it null
 // if the member is out of reach.
 rawstd::Task<void> connect_member(
     rawio::Queue& queue, const rawstd::URI& location, const RawstdUUID& id,
     uint64_t offset, bool data_io, const RawstdUUID& session, char answered,
-    RawstorObjectMeta& meta, std::unique_ptr<rawstor::Slot>& slot
+    RawstorObjectMeta& meta, std::unique_ptr<rawstor::Slot>& slot,
+    const std::optional<rawstd::URI>& excluded
 ) {
     if (answered) {
         co_return;
     }
     try {
         std::unique_ptr<rawstor::Slot> opened =
-            co_await rawstor::Slot::create(queue, location);
+            co_await connect_slot(queue, location, excluded);
         meta = co_await open_member(
             *opened, id, offset, 0, RawstdUUID{}, data_io, session
         );
@@ -1764,7 +1777,8 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     rawio::Queue& queue, const std::vector<rawstd::URI>& locations,
     const RawstdUUID& id, uint64_t offset, int flags,
     const RawstdUUID& version_id, std::optional<rawstd::URI> mds,
-    const RawstdUUID& published, unsigned int followed
+    const RawstdUUID& published, unsigned int followed,
+    std::optional<rawstd::URI> excluded
 ) {
     if ((flags & ~(RAWSTOR_READONLY | RAWSTOR_FORCE)) != 0 ||
         (!rawstd_uuid_is_nil(&version_id) && (flags & RAWSTOR_READONLY) == 0)) {
@@ -1827,7 +1841,7 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     std::vector<rawstd::Task<std::unique_ptr<Slot>>> connect_tasks;
     connect_tasks.reserve(locations.size());
     for (const auto& location : locations) {
-        connect_tasks.push_back(Slot::create(queue, location));
+        connect_tasks.push_back(connect_slot(queue, location, excluded));
     }
 
     // A connect failure Slot::create() itself classifies as
@@ -1970,7 +1984,7 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
             membership->membership.phase == RAWSTOR_OBJECT_PHASE_SETTLED
                 ? membership->membership.revision
                 : published,
-            followed + 1
+            followed + 1, std::move(excluded)
         );
     }
     if (!reachable) {
@@ -2190,6 +2204,7 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
         (flags & RAWSTOR_FORCE) != 0, std::move(spec), owner,
         std::move(members), control, std::move(mds), std::move(record)
     );
+    chunk->_excluded = excluded;
     open_guard.opened = true;
 
     if (other &&
@@ -2204,7 +2219,7 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
         }
         co_return co_await create(
             queue, locations, id, offset, flags, version_id, chunk->_mds,
-            published, followed + 1
+            published, followed + 1, chunk->_excluded
         );
     }
 
@@ -4095,7 +4110,7 @@ rawstd::Task<void> Chunk::_resync_attach(uint64_t generation, size_t idx) {
         std::unique_ptr<Slot> slot;
         int error = 0;
         try {
-            slot = co_await Slot::create(_queue, member.location);
+            slot = co_await connect_slot(_queue, member.location, _excluded);
             member.meta = co_await open_member(
                 *slot, _id, _offset, 0, RawstdUUID{}, !member.witness, session
             );
@@ -5208,7 +5223,7 @@ rawstd::DetachedTask Chunk::_probe_tick() {
     RawstorObjectMeta meta;
     int error = 0;
     try {
-        slot = co_await Slot::create(queue, location);
+        slot = co_await connect_slot(queue, location, _excluded);
         if (alive.expired() || _closing) {
             co_return;
         }
@@ -5293,7 +5308,7 @@ rawstd::Task<void> Chunk::_connect_missing() {
         std::unique_ptr<Slot> slot;
         RawstorObjectMeta meta;
         try {
-            slot = co_await Slot::create(_queue, member.location);
+            slot = co_await connect_slot(_queue, member.location, _excluded);
             meta = co_await open_member(
                 *slot, _id, _offset, 0, RawstdUUID{}, !member.witness,
                 RawstdUUID{}
@@ -5402,7 +5417,7 @@ rawstd::DetachedTask Chunk::_recover() {
     co_await rawstd::gather(locations.size(), [&](size_t i) {
         return connect_member(
             queue, locations[i], id, offset, !witness[i], sessions[i],
-            answered[i], metas[i], slots[i]
+            answered[i], metas[i], slots[i], _excluded
         );
     });
     if (alive.expired() || _closing) {

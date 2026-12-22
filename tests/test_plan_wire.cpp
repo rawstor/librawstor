@@ -26,11 +26,15 @@
 #include <gtest/gtest.h>
 
 #include <arpa/inet.h>
+#ifdef RAWSTD_ON_LINUX
+#include <sys/inotify.h>
+#endif
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <utility>
@@ -191,12 +195,12 @@ protected:
 
     // An OST no server answers for, in a failure domain of its own.
     static rawstor::mdsserver::TopologyOST
-    absent_ost(const char* id, const char* host) {
+    absent_ost(const char* id, const char* host, unsigned int port) {
         rawstor::mdsserver::TopologyOST ost{};
         if (rawstd_uuid_from_string(&ost.id, id) < 0) {
             RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
         }
-        ost.location = "ost://127.0.0.1:1";
+        ost.location = "ost://127.0.0.1:" + std::to_string(port);
         ost.weight = 100;
         ost.path[0] = "dc1";
         ost.path[1] = "row1";
@@ -206,14 +210,14 @@ protected:
     }
 
     static rawstor::mdsserver::TopologyOST second_ost() {
-        return absent_ost("018f4e2a-0000-7000-8000-000000000002", "host2");
+        return absent_ost("018f4e2a-0000-7000-8000-000000000002", "host2", 1);
     }
 
     PlanWireTest() :
         _env(
             8990, 8991,
             {second_ost(),
-             absent_ost("018f4e2a-0000-7000-8000-000000000003", "host3")}
+             absent_ost("018f4e2a-0000-7000-8000-000000000003", "host3", 2)}
         ),
         _mds(8990),
         _to(second_ost().id) {
@@ -618,6 +622,9 @@ protected:
         allocate_new();
     }
 
+    // Whether prepare() starts the operation and the plan of the chunk.
+    bool _start_operation = true;
+
     void prepare() {
         // Placement is by the object's id: ids are drawn until one puts the
         // object on the OST. A destination that answers nobody fails a
@@ -663,6 +670,9 @@ protected:
         memcpy(&slot, layout.data.data() + at, sizeof(slot));
 
         memcpy(_from.bytes, slot.ost_id, sizeof(_from.bytes));
+        if (!_start_operation) {
+            return;
+        }
         auto moving =
             run(*_queue,
                 rawstor::Slot::create(*_queue, rawstd::URI(_env.location())));
@@ -808,6 +818,8 @@ protected:
 // The same move, carried out by the executor instead of by hand.
 class ExecutorTest : public MoveTest {
 protected:
+    using MoveTest::MoveTest;
+
     void SetUp() override { prepare(); }
 
     void move() {
@@ -870,7 +882,7 @@ TEST_F(ExecutorTest, the_public_call_migrates_an_object) {
             _queue.get(),
             [&](auto cb, void* data) {
                 return rawstor_target_migrate(
-                    _queue.get(), target.c_str(), from, to, nullptr,
+                    _queue.get(), target.c_str(), from, to, 0, nullptr,
                     [](uint64_t done, uint64_t total, void*) {
                         last_progress = {done, total};
                     },
@@ -885,8 +897,182 @@ TEST_F(ExecutorTest, the_public_call_migrates_an_object) {
     // What is not a UUID is refused before anything is asked of the MDS.
     EXPECT_EQ(
         rawstor_target_migrate(
-            _queue.get(), target.c_str(), "not-a-uuid", nullptr, nullptr,
+            _queue.get(), target.c_str(), "not-a-uuid", nullptr, 0, nullptr,
             nullptr, [](ssize_t, void*) { return 0; }, nullptr
+        ),
+        -EINVAL
+    );
+}
+
+// An object with no operation started: the drain starts its own.
+class DrainTest : public ExecutorTest {
+protected:
+    using ExecutorTest::ExecutorTest;
+
+    void SetUp() override {
+        _start_operation = false;
+        prepare();
+    }
+
+    // What drain() of the C API answers for `from`, and the progress it told.
+    ssize_t drain(const std::string& from) {
+        last_progress = {};
+        return rawstor::tests::sync_run(_queue.get(), [&](auto cb, void* data) {
+            return rawstor_location_drain(
+                _queue.get(), _env.location().c_str(), from.c_str(), 0, nullptr,
+                [](uint64_t done, uint64_t total, void*) {
+                    last_progress = {done, total};
+                },
+                cb, data
+            );
+        });
+    }
+
+    size_t held_by(const rawstd::URI& location) {
+        size_t held = 0;
+        RawstorPaginationToken token{};
+        do {
+            RawstorStringList* list = nullptr;
+            EXPECT_EQ(
+                rawstor::tests::sync_run(
+                    _queue.get(),
+                    [&](auto cb, void* data) {
+                        return rawstor_location_list_held(
+                            _queue.get(), _env.location().c_str(),
+                            location.str().c_str(), 0, &list, &token, cb, data
+                        );
+                    }
+                ),
+                0
+            );
+            for (const char** it = rawstor_string_list_iter(list);
+                 it != nullptr; it = rawstor_string_list_next(it)) {
+                ++held;
+            }
+            rawstor_string_list_delete(list);
+        } while (!rawstor_pagination_token_empty(&token));
+        return held;
+    }
+};
+
+TEST_F(DrainTest, a_location_is_drained_of_its_object) {
+    ASSERT_EQ(held_by(_old), 1u);
+    EXPECT_EQ(drain(_old.str()), 1);
+    EXPECT_EQ(last_progress, (std::pair<uint64_t, uint64_t>{1, 1}));
+    EXPECT_EQ(held_by(_old), 0u);
+    EXPECT_EQ(held_by(_new), 1u);
+    EXPECT_EQ(read(*_queue, copy_target(_new)), "before");
+    EXPECT_EQ(read(*_queue, object()), "before");
+
+    // Nothing left: another call moves nothing.
+    EXPECT_EQ(drain(_old.str()), 0);
+}
+
+TEST_F(DrainTest, a_location_is_drained_by_its_uri) {
+    EXPECT_EQ(drain(_old.str()), 1);
+    EXPECT_EQ(held_by(_old), 0u);
+    EXPECT_EQ(read(*_queue, object()), "before");
+}
+
+// A flag set before the run starts no object: it ends with -ECANCELED and the
+// location still holds what it did, for a later call to move.
+TEST_F(DrainTest, a_cancelled_drain_starts_no_object) {
+    static volatile int cancel;
+    cancel = 1;
+    EXPECT_EQ(
+        rawstor::tests::sync_run(
+            _queue.get(),
+            [&](auto cb, void* data) {
+                return rawstor_location_drain(
+                    _queue.get(), _env.location().c_str(), _old.str().c_str(),
+                    0, &cancel, nullptr, cb, data
+                );
+            }
+        ),
+        -ECANCELED
+    );
+    EXPECT_EQ(held_by(_old), 1u);
+    EXPECT_EQ(drain(_old.str()), 1);
+    EXPECT_EQ(held_by(_old), 0u);
+}
+
+TEST_F(DrainTest, a_trailing_slash_names_the_same_location) {
+    EXPECT_EQ(drain(_old.str() + "/"), 1);
+    EXPECT_EQ(held_by(_old), 0u);
+}
+
+// A version keeps its copy where it is: the run is not reported as done.
+TEST_F(DrainTest, a_location_with_a_version_on_it_is_not_reported_drained) {
+    ASSERT_GT(create_version(*_queue, object()), 0);
+    EXPECT_EQ(drain(_old.str()), -ECANCELED);
+    EXPECT_EQ(held_by(_old), 1u);
+}
+
+// An object another operation holds is skipped, and the ones after it move.
+TEST_F(DrainTest, an_object_another_operation_holds_does_not_stop_the_drain) {
+    // A second object on the same location, listed after the first.
+    const RawstdUUID busy = _id;
+    prepare();
+    ASSERT_EQ(held_by(_old), 2u);
+    auto mds =
+        run(*_queue,
+            rawstor::Slot::create(*_queue, rawstd::URI(_env.location())));
+    run(*_queue, mds->operation_start_mirrors(busy, make_id(), 2));
+    run(*_queue, mds->close());
+
+    EXPECT_EQ(drain(_old.str()), -ECANCELED);
+    EXPECT_EQ(last_progress, (std::pair<uint64_t, uint64_t>{2, 2}));
+    EXPECT_EQ(held_by(_old), 1u);
+    EXPECT_EQ(read(*_queue, object()), "before");
+}
+
+// An MDS location that names an account drains that account's objects only.
+TEST_F(DrainTest, a_location_with_an_account_leaves_the_objects_of_others) {
+    RawstdUUIDString account;
+    const RawstdUUID other = make_id();
+    rawstd_uuid_to_string(&other, &account);
+    std::string mds = _env.location();
+    mds.insert(mds.find("://") + 3, std::string(account) + "@");
+
+    EXPECT_EQ(
+        rawstor::tests::sync_run(
+            _queue.get(),
+            [&](auto cb, void* data) {
+                return rawstor_location_drain(
+                    _queue.get(), mds.c_str(), _old.str().c_str(), 0, nullptr,
+                    nullptr, cb, data
+                );
+            }
+        ),
+        0
+    );
+    EXPECT_EQ(held_by(_old), 1u);
+}
+
+// Two entries of the topology at one address: the OST's, and another id there.
+class SharedAddressDrainTest : public DrainTest {
+protected:
+    SharedAddressDrainTest() : DrainTest("ost://127.0.0.1:8997") {}
+
+    void SetUp() override {
+        _start_operation = false;
+        prepare();
+    }
+};
+
+// The URI does not say which entry to empty.
+TEST_F(SharedAddressDrainTest, a_uri_of_two_entries_is_refused) {
+    EXPECT_EQ(drain(_old.str()), -EINVAL);
+    EXPECT_EQ(held_by(_old), 1u);
+}
+
+TEST_F(DrainTest, a_location_the_topology_does_not_have_is_refused) {
+    EXPECT_EQ(drain("ost://127.0.0.1:1"), -ENOENT);
+    EXPECT_EQ(held_by(_old), 1u);
+    EXPECT_EQ(
+        rawstor_location_drain(
+            _queue.get(), _env.location().c_str(), "", 0, nullptr, nullptr,
+            [](ssize_t, void*) { return 0; }, nullptr
         ),
         -EINVAL
     );
@@ -1125,6 +1311,171 @@ TEST(MirrorMoveTest, the_public_call_changes_the_number_of_copies) {
         ),
         -EINVAL
     );
+}
+
+// The slot of the chunk on a directory location of the fixture, which a test
+// can then make unreachable; none for the one on the OST of the environment.
+const rawstor::mds::WireSlot* slot_on_directory(
+    const MirroredObject& o, const rawstor::mds::WireChunkMembership& layout
+) {
+    for (const auto& slot : layout.slots) {
+        const std::string location = rawstor::mds::slot_location(slot).str();
+        for (const auto& dir : o.dirs) {
+            if (location == dir.uri()) {
+                return &slot;
+            }
+        }
+    }
+    return nullptr;
+}
+
+// What rawstor_location_drain() answers for the location of `from`.
+ssize_t
+drain_slot(MirroredObject& o, const rawstor::mds::WireSlot& from, bool dead) {
+    const std::string location = rawstor::mds::slot_location(from).str();
+    return rawstor::tests::sync_run(o.queue.get(), [&](auto cb, void* data) {
+        return rawstor_location_drain(
+            o.queue.get(), o.env.location().c_str(), location.c_str(),
+            dead ? 1 : 0, nullptr, nullptr, cb, data
+        );
+    });
+}
+
+// A location declared dead is not asked: its copy is neither read as a source
+// nor released, and the MDS is told it is gone, so no release stays listed.
+TEST(MirrorMoveTest, a_dead_location_is_left_out_and_its_copy_not_released) {
+    MirroredObject o(3, 8934);
+    const auto before = o.layout();
+    const auto* gone = slot_on_directory(o, before);
+    ASSERT_NE(gone, nullptr);
+    const RawstdUUID dead = gone->ost_id;
+    const std::string held =
+        rawstor::mds::slot_location(*gone).str() + "/" + std::string(o.text);
+
+    EXPECT_EQ(drain_slot(o, *gone, true), 1);
+
+    const auto after = o.layout();
+    for (const auto& slot : after.slots) {
+        EXPECT_NE(rawstd_uuid_cmp(&slot.ost_id, &dead), 0);
+    }
+    o.check_whole(after);
+    // Not released: the copy is where it was.
+    EXPECT_EQ(read(*o.queue, held, RAWSTOR_FORCE | RAWSTOR_READONLY), "mirror");
+    // Reported gone: nothing is left to release.
+    EXPECT_TRUE(run(*o.queue, o.mds->plan_releases(o.id)).empty());
+}
+
+#ifdef RAWSTD_ON_LINUX
+// Nothing on a location declared dead is even opened: its directory sees no
+// access while it is drained, the fill's own opens included.
+// One object is taken off a dead location by itself, with no drain.
+TEST(MirrorMoveTest, an_object_is_migrated_off_a_location_that_is_gone) {
+    MirroredObject o(3, 8940);
+    const auto before = o.layout();
+    const auto* gone = slot_on_directory(o, before);
+    ASSERT_NE(gone, nullptr);
+    RawstdUUIDString from;
+    rawstd_uuid_to_string(&gone->ost_id, &from);
+    const std::filesystem::path dir(
+        rawstor::mds::slot_location(*gone).path().str()
+    );
+    const std::filesystem::path moved_away = dir.string() + ".gone";
+    std::filesystem::rename(dir, moved_away);
+
+    EXPECT_EQ(
+        rawstor::tests::sync_run(
+            o.queue.get(),
+            [&](auto cb, void* data) {
+                return rawstor_target_migrate(
+                    o.queue.get(), o.object.c_str(), from, nullptr, 1, nullptr,
+                    nullptr, cb, data
+                );
+            }
+        ),
+        1
+    );
+    for (const auto& slot : o.layout().slots) {
+        EXPECT_NE(rawstd_uuid_cmp(&slot.ost_id, &gone->ost_id), 0);
+    }
+    std::filesystem::rename(moved_away, dir);
+}
+
+TEST(MirrorMoveTest, a_dead_location_is_not_touched) {
+    MirroredObject o(3, 8938);
+    const auto before = o.layout();
+    const auto* gone = slot_on_directory(o, before);
+    ASSERT_NE(gone, nullptr);
+    std::filesystem::path dir;
+    for (const auto& d : o.dirs) {
+        if (d.uri() == rawstor::mds::slot_location(*gone).str()) {
+            dir = d.path();
+        }
+    }
+    ASSERT_FALSE(dir.empty());
+
+    const int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    ASSERT_GE(inotify_add_watch(fd, dir.c_str(), IN_OPEN), 0);
+    for (const auto& entry :
+         std::filesystem::recursive_directory_iterator(dir)) {
+        if (entry.is_directory()) {
+            ASSERT_GE(inotify_add_watch(fd, entry.path().c_str(), IN_OPEN), 0);
+        }
+    }
+    // What walking the tree has just opened.
+    alignas(inotify_event) char events[4096];
+    while (::read(fd, events, sizeof(events)) > 0) {
+    }
+
+    EXPECT_EQ(drain_slot(o, *gone, true), 1);
+
+    EXPECT_EQ(::read(fd, events, sizeof(events)), -1);
+    EXPECT_EQ(errno, EAGAIN);
+    close(fd);
+}
+#endif
+
+// The same, with the location really gone.
+TEST(MirrorMoveTest, a_location_that_is_gone_is_drained_as_dead) {
+    MirroredObject o(3, 8936);
+    const auto before = o.layout();
+    const auto* gone = slot_on_directory(o, before);
+    ASSERT_NE(gone, nullptr);
+    const RawstdUUID dead = gone->ost_id;
+    std::filesystem::path dir;
+    for (const auto& d : o.dirs) {
+        if (d.uri() == rawstor::mds::slot_location(*gone).str()) {
+            dir = d.path();
+        }
+    }
+    ASSERT_FALSE(dir.empty());
+    const std::filesystem::path moved_away = dir.string() + ".gone";
+    std::filesystem::rename(dir, moved_away);
+
+    EXPECT_EQ(drain_slot(o, *gone, true), 1);
+    std::filesystem::rename(moved_away, dir);
+
+    const auto after = o.layout();
+    for (const auto& slot : after.slots) {
+        EXPECT_NE(rawstd_uuid_cmp(&slot.ost_id, &dead), 0);
+    }
+    o.check_whole(after);
+}
+
+// With one copy there is nothing to take the data from: the chunk is left as it
+// is and reported, whatever the flag.
+TEST(MirrorMoveTest, a_chunk_whose_only_copy_is_dead_is_left_as_it_is) {
+    MirroredObject o(1, 8944);
+    const auto before = o.layout();
+    ASSERT_EQ(before.slots.size(), 1u);
+    const RawstdUUID dead = before.slots.front().ost_id;
+
+    EXPECT_EQ(drain_slot(o, before.slots.front(), true), -ECANCELED);
+
+    const auto after = o.layout();
+    ASSERT_EQ(after.slots.size(), 1u);
+    EXPECT_EQ(rawstd_uuid_cmp(&after.slots.front().ost_id, &dead), 0);
+    EXPECT_EQ(read(*o.queue, o.object), "mirror");
 }
 
 // Giving a plan up, from the three places it can stand in.
