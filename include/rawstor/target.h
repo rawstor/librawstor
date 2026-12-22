@@ -1244,6 +1244,13 @@ int rawstor_target_resize(
  * @param from      The topology id (UUID) of the location the object leaves.
  * @param to        The topology id of the location it goes to; NULL lets the
  *                  MDS place it.
+ * @param dead      Non-zero when @p from is gone for good and will not come
+ *                  back: its copies are never asked, never a source of data
+ *                  and not released, and the members of each chunk that stay
+ *                  must be a majority of the voters it had, or the chunk is
+ *                  left as it is, logged, and the call ends with -ECANCELED. A
+ *                  chunk whose only copy was there has no data to move and
+ *                  fails the same way. Zero asks every member.
  * @param cancel    NULL, or a flag the caller sets (from a signal handler,
  *                  say) to stop the run. It is read atomically: it may be set
  *                  from a signal handler or another thread, with an atomic
@@ -1275,7 +1282,7 @@ int rawstor_target_resize(
  */
 int rawstor_target_migrate(
     RawIOQueue* queue, const char* target, const char* from, const char* to,
-    const volatile int* cancel,
+    int dead, const volatile int* cancel,
     void (*progress)(uint64_t done, uint64_t total, void* data),
     int (*cb)(ssize_t result, void* data), void* data
 ) RAWSTOR_NOEXCEPT;

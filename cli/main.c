@@ -1243,6 +1243,13 @@ static void command_migrate_usage(void) {
         "  --to LOCATION         Topology id of the location it goes to; "
         "placed by the\n"
         "                        MDS if omitted.\n"
+        "  --dead                The --from location is gone for good: its "
+        "copies are\n"
+        "                        never asked, read or released, and a chunk "
+        "whose\n"
+        "                        other members are not a majority of its "
+        "voters is\n"
+        "                        left as it is and reported.\n"
         "\n"
         "Ctrl-C stops the run: no chunk is started, the chunks not yet "
         "committed are\n"
@@ -1254,18 +1261,20 @@ static void command_migrate_usage(void) {
 };
 
 static int command_migrate(int argc, char** argv) {
-    enum { opt_from = 1000, opt_to };
+    enum { opt_from = 1000, opt_to, opt_dead };
     const char* optstring = "h";
     struct option longopts[] = {
         {"help", no_argument, NULL, 'h'},
         {"from", required_argument, NULL, opt_from},
         {"to", required_argument, NULL, opt_to},
+        {"dead", no_argument, NULL, opt_dead},
         {},
     };
 
     char* target_arg = NULL;
     const char* from_arg = NULL;
     const char* to_arg = NULL;
+    int dead = 0;
     optind = 0;
     while (1) {
         int c = getopt_long(argc, argv, optstring, longopts, NULL);
@@ -1284,6 +1293,10 @@ static int command_migrate(int argc, char** argv) {
 
         case opt_to:
             to_arg = optarg;
+            break;
+
+        case opt_dead:
+            dead = 1;
             break;
 
         default:
@@ -1319,7 +1332,7 @@ static int command_migrate(int argc, char** argv) {
         return status;
     }
 
-    return rawstor_cli_migrate(target_arg, from_arg, to_arg);
+    return rawstor_cli_migrate(target_arg, from_arg, to_arg, dead);
 }
 
 static void command_mirrors_usage(void) {

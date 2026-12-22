@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `rawstor object migrate --dead` moves an object off a location that is gone, and `rawstor_target_migrate()` takes a `dead` argument for it.
 - `rawstor location drain` moves every slot off a location of an MDS topology while the objects stay open, `--dead` does it for a location that is gone without asking it, `rawstor_location_drain()` does the same from the library, and pyrawstor has `Location.drain()`.
 - `rawstor object export`, `import` and `copy` stop on Ctrl-C: an import or a copy removes the object it had created, an export leaves its file incomplete.
 - `RAWSTOR_OPTS_RECONFIGURE_PARALLEL` and `RAWSTOR_OPTS_RECONFIGURE_ATTEMPTS` set how many chunks a migration or a change of mirrors works on at a time and how many times it tries each.

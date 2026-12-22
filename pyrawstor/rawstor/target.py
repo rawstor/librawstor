@@ -206,12 +206,15 @@ class Target:
         librawstor.object_resize(self._uri, size)
 
     def migrate(
-        self, from_: str, to: str | None = None, *,
+        self, from_: str, to: str | None = None, *, dead: bool = False,
         progress: Callable[[int, int], None] | None = None
     ) -> int:
         """Move this mds:// object off the location `from_`, chunk by chunk,
         while it stays open and writable. `from_` and `to` are topology
         ids (UUID strings); a `to` of None lets the MDS place the copies.
+        `dead` says `from_` is gone for good: its copies are never asked,
+        read or released, and a chunk whose other members are not a majority
+        of its voters is left as it is and reported (ECANCELED).
         Returns the number of chunks moved. `progress(done, total)` is called
         after each batch of chunks. RAWSTOR_OPTS_RECONFIGURE_PARALLEL and
         RAWSTOR_OPTS_RECONFIGURE_ATTEMPTS set how many chunks are moved at a
@@ -226,7 +229,7 @@ class Target:
         an mds:// object. The call holds the GIL while it runs. See
         rawstor_target_migrate(), <rawstor/target.h>."""
         return librawstor.object_migrate(
-            self._uri, from_, to, progress)
+            self._uri, from_, to, 1 if dead else 0, progress)
 
     def mirrors(
         self, width: int, *,

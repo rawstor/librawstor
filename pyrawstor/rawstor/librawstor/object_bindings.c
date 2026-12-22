@@ -1380,8 +1380,11 @@ PyObject* py_rawstor_object_migrate(PyObject* Py_UNUSED(self), PyObject* args) {
     const char* target;
     const char* from;
     const char* to;
+    int dead = 0;
     PyObject* progress = NULL;
-    if (!PyArg_ParseTuple(args, "szzO", &target, &from, &to, &progress)) {
+    if (!PyArg_ParseTuple(
+            args, "szziO", &target, &from, &to, &dead, &progress
+        )) {
         return NULL;
     }
 
@@ -1395,7 +1398,7 @@ PyObject* py_rawstor_object_migrate(PyObject* Py_UNUSED(self), PyObject* args) {
         return NULL;
     }
     int sres = rawstor_target_migrate(
-        move.op.queue, target, from, to, &move.cancel, move_op_progress,
+        move.op.queue, target, from, to, dead, &move.cancel, move_op_progress,
         rawstor_sync_op_cb, &move
     );
     return move_op_wait(&move, sres);

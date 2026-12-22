@@ -882,7 +882,7 @@ TEST_F(ExecutorTest, the_public_call_migrates_an_object) {
             _queue.get(),
             [&](auto cb, void* data) {
                 return rawstor_target_migrate(
-                    _queue.get(), target.c_str(), from, to, nullptr,
+                    _queue.get(), target.c_str(), from, to, 0, nullptr,
                     [](uint64_t done, uint64_t total, void*) {
                         last_progress = {done, total};
                     },
@@ -897,7 +897,7 @@ TEST_F(ExecutorTest, the_public_call_migrates_an_object) {
     // What is not a UUID is refused before anything is asked of the MDS.
     EXPECT_EQ(
         rawstor_target_migrate(
-            _queue.get(), target.c_str(), "not-a-uuid", nullptr, nullptr,
+            _queue.get(), target.c_str(), "not-a-uuid", nullptr, 0, nullptr,
             nullptr, [](ssize_t, void*) { return 0; }, nullptr
         ),
         -EINVAL
@@ -1368,6 +1368,38 @@ TEST(MirrorMoveTest, a_dead_location_is_left_out_and_its_copy_not_released) {
 #ifdef RAWSTD_ON_LINUX
 // Nothing on a location declared dead is even opened: its directory sees no
 // access while it is drained, the fill's own opens included.
+// One object is taken off a dead location by itself, with no drain.
+TEST(MirrorMoveTest, an_object_is_migrated_off_a_location_that_is_gone) {
+    MirroredObject o(3, 8940);
+    const auto before = o.layout();
+    const auto* gone = slot_on_directory(o, before);
+    ASSERT_NE(gone, nullptr);
+    RawstdUUIDString from;
+    rawstd_uuid_to_string(&gone->ost_id, &from);
+    const std::filesystem::path dir(
+        rawstor::mds::slot_location(*gone).path().str()
+    );
+    const std::filesystem::path moved_away = dir.string() + ".gone";
+    std::filesystem::rename(dir, moved_away);
+
+    EXPECT_EQ(
+        rawstor::tests::sync_run(
+            o.queue.get(),
+            [&](auto cb, void* data) {
+                return rawstor_target_migrate(
+                    o.queue.get(), o.object.c_str(), from, nullptr, 1, nullptr,
+                    nullptr, cb, data
+                );
+            }
+        ),
+        1
+    );
+    for (const auto& slot : o.layout().slots) {
+        EXPECT_NE(rawstd_uuid_cmp(&slot.ost_id, &gone->ost_id), 0);
+    }
+    std::filesystem::rename(moved_away, dir);
+}
+
 TEST(MirrorMoveTest, a_dead_location_is_not_touched) {
     MirroredObject o(3, 8938);
     const auto before = o.layout();

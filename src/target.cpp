@@ -2762,7 +2762,7 @@ int rawstor_target_resize(
 
 int rawstor_target_migrate(
     RawIOQueue* queue, const char* target, const char* from, const char* to,
-    const volatile int* cancel,
+    int dead, const volatile int* cancel,
     void (*progress)(uint64_t done, uint64_t total, void* data),
     int (*cb)(ssize_t result, void* data), void* data
 ) noexcept {
@@ -2795,7 +2795,8 @@ int rawstor_target_migrate(
             std::move(t),
             [=](const rawstor::Target& target) {
                 return target.migrate(
-                    *q, from_id, to_id, parallel, attempts, cancelled, report
+                    *q, from_id, to_id, parallel, attempts, cancelled, report,
+                    dead != 0
                 );
             },
             cb, data

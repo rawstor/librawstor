@@ -28,10 +28,15 @@ static const char* const interrupted_notice =
     "Interrupted: stopping, giving up the chunks not yet committed (Ctrl-C "
     "again to leave at once)";
 
-int rawstor_cli_migrate(const char* target, const char* from, const char* to) {
+int rawstor_cli_migrate(
+    const char* target, const char* from, const char* to, int dead
+) {
     char shown[4096];
     rawstor_cli_uri_display(target, shown, sizeof(shown));
-    fprintf(stderr, "Migrating object %s off %s\n", shown, from);
+    fprintf(
+        stderr, "Migrating object %s off %s%s\n", shown, from,
+        dead ? " (dead)" : ""
+    );
 
     RawstorCliOp op;
     int res = rawstor_cli_op_init(&op);
@@ -41,8 +46,8 @@ int rawstor_cli_migrate(const char* target, const char* from, const char* to) {
     }
 
     int sres = rawstor_target_migrate(
-        op.queue, target, from, to, &rawstor_cli_interrupted, show_progress,
-        rawstor_cli_op_cb, &op
+        op.queue, target, from, to, dead, &rawstor_cli_interrupted,
+        show_progress, rawstor_cli_op_cb, &op
     );
     ssize_t result =
         rawstor_cli_op_wait_interruptible(&op, sres, interrupted_notice);
