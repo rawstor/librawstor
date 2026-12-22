@@ -55,13 +55,10 @@ test_all_SOURCES = main.cpp \
                    test_register.cpp \
                    test_rate_pacer.cpp \
                    test_target.cpp
-test_all_LDADD =
 
 # Object::create_version()/version_remove()'s real MDS+OST wire path
 # needs a live rawstor::mdsserver::Server + rawstor::ostserver::Server pair
-# (object_env.*) -- the OST side is always built, but mds/ (and its
-# rawstor::mdsserver::Server) only exists with sqlite3 (--without-sqlite3).
-if WITH_SQLITE3
+# (object_env.*).
 AM_CXXFLAGS += -pthread \
                -I$(top_srcdir)/ost/include \
                -I$(top_srcdir)/mds/include \
@@ -78,19 +75,15 @@ test_all_SOURCES += object_env.cpp \
                     test_resync_stress.cpp \
                     test_registration.cpp \
                     test_witness.cpp
-test_all_LDADD += $(top_builddir)/ost/src/libost.la \
-                  $(top_builddir)/mds/src/libmds.la \
-                  $(top_builddir)/mds/src/libmdsstore.la
-endif
 
-# After the server libraries, which take symbols from it: a static link
-# (--disable-shared) resolves them left to right.
-test_all_LDADD += $(top_builddir)/src/librawstor.la
-
-if WITH_SQLITE3
-test_all_LDADD += $(SQLITE3_LIBS) \
-                  -lstdc++
-endif
+# The server libraries come before librawstor, which they take symbols from:
+# a static link (--disable-shared) resolves them left to right.
+test_all_LDADD = $(top_builddir)/ost/src/libost.la \
+                 $(top_builddir)/mds/src/libmds.la \
+                 $(top_builddir)/mds/src/libmdsstore.la \
+                 $(top_builddir)/src/librawstor.la \
+                 $(SQLITE3_LIBS) \
+                 -lstdc++
 
 
 test: all

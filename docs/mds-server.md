@@ -67,7 +67,7 @@ goes once nothing is placed on it.
 ## Packaging and systemd instances
 
 `rawstor-mds` ships in its own `rawstor-mds` deb/rpm package (needs
-`sqlite3`; skip building it with `--without-sqlite3`), along with the
+`sqlite3`), along with the
 `rawstor-mds@.service` systemd template. One instance serves one cluster,
 named after the cluster's id and configured by `/etc/rawstor/mds/<uuid>.conf`.
 Installing the package starts nothing; an instance without its config refuses

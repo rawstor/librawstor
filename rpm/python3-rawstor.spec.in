@@ -10,6 +10,7 @@ Source0: librawstor-@PACKAGE_VERSION@.tar.gz
 BuildRequires: librawstor-devel >= @PACKAGE_VERSION_MAJOR@.@PACKAGE_VERSION_MINOR@.0
 BuildRequires: librawstor-devel < @PACKAGE_VERSION_MAJOR@.@PACKAGE_VERSION_MINOR_NEXT@.0
 BuildRequires: python3-devel
+BuildRequires: sqlite-devel
 BuildRequires: python3-rpm-macros
 BuildRequires: python3-pip
 BuildRequires: python3-wheel
@@ -30,7 +31,7 @@ Rawstor python bindings.
 # Only pyrawstor/config.py is needed from this -- librawstor itself is
 # already installed via the librawstor-devel BuildRequires above, so skip
 # the checks for its own build dependencies (liburing, libxxhash, gtest).
-%configure --without-liburing --without-libxxhash --without-sqlite3 --disable-tests
+%configure --without-liburing --without-libxxhash --disable-tests
 
 %install
 rm -rf %{buildroot}

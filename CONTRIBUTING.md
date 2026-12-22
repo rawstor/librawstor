@@ -24,7 +24,7 @@ Rawstor builds with GNU Autotools and a C++20 compiler. It needs:
 - `liburing` >= 2.3 (optional, see `--without-liburing` below; Ubuntu 22.04's
   2.1 is too old);
 - `libxxhash` (optional, `--without-libxxhash`);
-- `sqlite3` for `rawstor-mds` (optional, `--without-sqlite3`);
+- `sqlite3`, for `rawstor-mds`;
 - GoogleTest for the test suites (optional, `--disable-tests`);
 - Python 3 for the `pyrawstor` bindings (optional, `--without-python3`).
 

@@ -139,15 +139,7 @@ AC_SUBST([OPENSSL_MIN_VERSION], ["3.0"])
 PKG_CHECK_MODULES([OPENSSL], [openssl >= $OPENSSL_MIN_VERSION])
 
 
-AC_ARG_WITH([sqlite3], [AS_HELP_STRING([--without-sqlite3],
-    [disable sqlite3 support (also disables the MDS server, which needs it)])],
-    [with_sqlite3=$withval],
-    [with_sqlite3="yes"])
-AM_CONDITIONAL([WITH_SQLITE3], [test "x$with_sqlite3" = "xyes"])
-AC_SUBST([WITH_SQLITE3], [$with_sqlite3])
-AS_IF([test "x$with_sqlite3" = "xyes"], [
-    PKG_CHECK_MODULES([SQLITE3], [sqlite3])
-])
+PKG_CHECK_MODULES([SQLITE3], [sqlite3])
 
 
 AS_CASE([$host_os],

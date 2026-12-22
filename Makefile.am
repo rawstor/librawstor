@@ -6,19 +6,15 @@ SUBDIRS = librawstd \
           cli \
           vhost \
           vhost-qemu \
-          ost
+          ost \
+          mds
 
 if ENABLE_VDUSE_BACKEND
     SUBDIRS += vduse
 endif
 
-if WITH_SQLITE3
-    SUBDIRS += mds
-endif
-
-# After ost/mds: tests/ links against ost's libost.la unconditionally,
-# and mds's libmds.la/libmdsstore.la when sqlite3 is enabled
-# (mds::Backend's real MDS+OST wire path,
+# After ost/mds: tests/ links against ost's libost.la and mds's
+# libmds.la/libmdsstore.la (mds::Backend's real MDS+OST wire path,
 # tests/object_env.*).
 if ENABLE_TESTS
     SUBDIRS += tests
@@ -112,9 +108,7 @@ test: all
 	fi
 	make -C tests test
 	make -C ost test
-	@if [ "x$(WITH_SQLITE3)" = "xyes" ]; then \
-	  make -C mds test; \
-	fi
+	make -C mds test
 	@if [ "x$(WITH_PYTHON3)" = "xyes" ]; then \
 	  make -C pyrawstor test; \
 	fi
