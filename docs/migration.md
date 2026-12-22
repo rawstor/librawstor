@@ -32,7 +32,7 @@ document's own numbering (see [Implementation stages](#implementation-stages));
 | One run per operation and one owner per chunk plan: a lease that holds keeps another run of the same command waiting, and a plan whose lease holds is `-EBUSY` to another run, one whose lease lapsed passes to the run that asks, under the next generation | 3 | ✅ | `ObjectStore::plan_create`; the executor waits on `-EBUSY` up to two minutes ([Running a command again](#running-a-command-again)) |
 | Plans of dead executors cleaned up by the MDS itself once their leases lapsed (a thread beside the `Reconciler`) | 3 | ❌ | Until then the same command run again resumes them |
 | Progress of the command: the chunks dealt with, out of the object's, after each batch | 3 | ✅ | `Target::migrate()` and `Target::mirrors()`, the `progress` argument of `rawstor_target_migrate()`; `cli/migrate.c` |
-| `rawstor location drain MDS LOCATION`, `rawstor_location_drain()`, pyrawstor `Location.drain()` | 4 | ✅ | `Location::drain()` (`src/location.cpp`): the entry by its URI or its topology id (`LIST_LOCATIONS` carries the id), every object it holds migrated off it one after another with the MDS placing the new members; progress per object, Ctrl-C and `cancel` as for `object migrate`, a repeated call takes up what is left; `DrainTest`. Weight 0 first: [Draining a location](#draining-a-location) |
+| `rawstor location drain MDS LOCATION`, `rawstor_location_drain()`, pyrawstor `Location.drain()` | 4 | ✅ | `Location::drain()` (`src/location.cpp`): the entry by its URI, the topology id of it taken from each object's layout, every object it holds migrated off it one after another with the MDS placing the new members; progress per object, Ctrl-C and `cancel` as for `object migrate`, a repeated call takes up what is left; `DrainTest`. Weight 0 first: [Draining a location](#draining-a-location) |
 | `rawstor location drain MDS LOCATION --dead`, the `dead` argument of `rawstor_location_drain()` and `Location.drain()` | 4 | ✅ | `ChunkMove` (`src/chunk_move.cpp`) never connects to the member on that location, and tells the MDS its release is done instead of sending it; `move_chunk()` (`src/target.cpp`) leaves a chunk whose voters that stay are not a majority as it is, before a plan is made; `MirrorMoveTest` (a location that is declared dead, one that is really gone, a one-copy chunk) |
 | Slots and version members left on a location, in `rawstor location info MDS LOCATION` | 4 | ❌ | `rawstor object list --held-by` shows the objects meanwhile |
 | Progress of a chunk's fill, and the plans in `rawstor object chunks`; `RAWSTOR_OPTS_RECONFIGURE_RATE`; a `LOCATION` named by URI | 3 | ❌ | The MDS does not see a fill's position, and the reply of `object chunks` carries no plan; [Executor](#executor) |
@@ -571,7 +571,8 @@ The object stays open and writable; the VM is not stopped.
 ```
 
 `MDS` is the `mds://` location whose topology has the entry; `LOCATION` names
-the entry by its URI or its topology id; `rawstor location list MDS` prints the URIs.
+the entry by its URI, as `rawstor location list MDS` prints it. A URI that
+several entries are at does not say which one to empty, and is refused.
 `rawstor location info mds://…` without
 an entry keeps reporting the aggregate it reports now. Step 2 walks the objects
 that `LIST` of the MDS reports for the entry ([MDS side](#mds-side)). It is resumable, and runs while the VMs run. A

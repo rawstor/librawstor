@@ -385,8 +385,7 @@ rawstd::DetachedTask launch_topology_op_coro(
     RawstorStringList* list = nullptr;
     try {
         std::vector<std::string> found;
-        std::vector<RawstdUUID> found_ids;
-        co_await loc.locations(*queue, limit, found, found_ids, *token);
+        co_await loc.locations(*queue, limit, found, *token);
 
         list = (RawstorStringList*)rawstd_list_create(sizeof(const char*));
         if (list == nullptr) {
@@ -595,8 +594,7 @@ namespace rawstor {
 
 rawstd::Task<void> Location::locations(
     rawio::Queue& queue, unsigned int limit,
-    std::vector<std::string>& locations, std::vector<RawstdUUID>& ids,
-    RawstorPaginationToken& token
+    std::vector<std::string>& locations, RawstorPaginationToken& token
 ) const {
     if (_uris.size() != 1 || _uris.front().scheme() != "mds") {
         RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
@@ -612,7 +610,7 @@ rawstd::Task<void> Location::locations(
         co_await rawstor::Slot::create(queue, _uris.front());
     std::exception_ptr error;
     try {
-        co_await slot->list_locations(limit, locations, ids, token_id);
+        co_await slot->list_locations(limit, locations, token_id);
     } catch (...) {
         error = std::current_exception();
     }
@@ -633,46 +631,27 @@ rawstd::Task<MigrateResult> Location::drain(
     const std::function<void(uint64_t done, uint64_t total)>& progress,
     bool dead
 ) const {
-    // The entry: by id when `from` is a UUID, else by the URI it prints as.
-    RawstdUUID wanted{};
-    const bool by_id = rawstd_uuid_from_string(&wanted, from.c_str()) == 0;
     // Credentials, a trailing slash and the like do not tell two URIs apart.
-    const std::string canonical =
-        by_id ? std::string() : rawstd::URI(from).canonical();
-    RawstdUUID id{};
-    bool found = false;
+    const std::string canonical = rawstd::URI(from).canonical();
+    size_t entries = 0;
     RawstorPaginationToken token{};
     do {
         std::vector<std::string> locations;
-        std::vector<RawstdUUID> ids;
-        co_await this->locations(queue, 0, locations, ids, token);
-        for (size_t i = 0; i < locations.size(); ++i) {
-            const bool matches =
-                by_id ? rawstd_uuid_cmp(&ids[i], &wanted) == 0
-                      : rawstd::URI(locations[i]).canonical() == canonical;
-            if (!matches) {
-                continue;
-            }
-            if (found) {
-                rawstd_error(
-                    "Several entries of the topology are at this location: "
-                    "name the one to drain by its id\n"
-                );
-                RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
-            }
-            found = true;
-            id = ids[i];
+        co_await this->locations(queue, 0, locations, token);
+        for (const std::string& location : locations) {
+            entries += rawstd::URI(location).canonical() == canonical;
         }
-        // A URI is looked for to the end: another entry may be at it too.
-    } while (!(by_id && found) && !rawstor_pagination_token_empty(&token));
-    if (!found) {
+    } while (!rawstor_pagination_token_empty(&token));
+    if (entries == 0) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
     }
-
-    // The entry alone, by its id: another one may be at the same location.
-    RawstdUUIDString id_text;
-    rawstd_uuid_to_string(&id, &id_text);
-    const std::string entry = id_text;
+    if (entries > 1) {
+        rawstd_error(
+            "Several entries of the topology are at this location: only one "
+            "may be there to drain it\n"
+        );
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
 
     // The objects it holds, all of them before the first moves: a move
     // changes what a later page of the listing returns. A location that names
@@ -682,7 +661,7 @@ rawstd::Task<MigrateResult> Location::drain(
         RawstorPaginationToken page_token{};
         do {
             std::list<Target> page;
-            co_await list(queue, 0, page, page_token, entry);
+            co_await list(queue, 0, page, page_token, from);
             for (Target& target : page) {
                 ret.push_back(std::move(target));
             }
@@ -698,9 +677,16 @@ rawstd::Task<MigrateResult> Location::drain(
             break;
         }
         try {
-            MigrateResult one = co_await objects[i].migrate(
-                queue, id, RawstdUUID{}, parallel, attempts, cancelled, {}, dead
-            );
+            const RawstdUUID id =
+                co_await objects[i].member_at(queue, canonical);
+            // No chunk of it is there to move: its versions only.
+            MigrateResult one;
+            if (!rawstd_uuid_is_nil(&id)) {
+                one = co_await objects[i].migrate(
+                    queue, id, RawstdUUID{}, parallel, attempts, cancelled, {},
+                    dead
+                );
+            }
             total.moved += one.moved;
             total.skipped += one.skipped;
             total.left += one.left;

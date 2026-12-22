@@ -157,15 +157,14 @@ public:
         uint64_t offset, const RawstdUUID& owner
     ) = 0;
 
-    // One page of the location URIs of the MDS's topology, and beside each its
-    // topology id in `ids`, in ascending order
+    // One page of the location URIs of the MDS's topology, in ascending order
     // of the topology ids of its entries, strictly after `token` (nil = from
     // the start). `token` comes back as the last id of the page while more
     // follow, nil on the last page. A `limit` of 0 is the server's own cap.
     // ENOTSUP elsewhere: only an MDS has a topology.
     virtual rawstd::Task<void> list_locations(
         unsigned int limit, std::vector<std::string>& locations,
-        std::vector<RawstdUUID>& ids, RawstdUUID& token
+        RawstdUUID& token
     );
 
     // Enters an OST in the topology of the MDS, or keeps it there

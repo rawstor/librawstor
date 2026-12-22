@@ -151,10 +151,8 @@ Backend::plan_released(const RawstdUUID&, const RawstdUUID&) {
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
 }
 
-rawstd::Task<void> Backend::list_locations(
-    unsigned int, std::vector<std::string>&, std::vector<RawstdUUID>&,
-    RawstdUUID&
-) {
+rawstd::Task<void>
+Backend::list_locations(unsigned int, std::vector<std::string>&, RawstdUUID&) {
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
 }
 

@@ -1291,8 +1291,7 @@ rawstd::Task<void> Slot::set_owner(
 }
 
 rawstd::Task<void> Slot::list_locations(
-    unsigned int limit, std::vector<std::string>& locations,
-    std::vector<RawstdUUID>& ids, RawstdUUID& token
+    unsigned int limit, std::vector<std::string>& locations, RawstdUUID& token
 ) {
     OperationGuard operation(*this);
 
@@ -1304,7 +1303,7 @@ rawstd::Task<void> Slot::list_locations(
     try {
         co_await _with_retry(
             func_name, trace_event, &Backend::list_locations, limit, locations,
-            ids, token
+            token
         );
         _finish(t_call);
     } catch (...) {

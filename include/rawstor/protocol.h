@@ -344,11 +344,11 @@ struct RawstorFrameSetObject {
  * ignored (a client sends it all 0), RAWSTOR_LIST_SCOPE_ACCOUNT the objects
  * the account `account_id` names owns, the nil UUID included; any other scope
  * is refused with -EINVAL. `reserved` is all 0. `held_by_len` bytes follow the
- * payload: the topology id (UUID) or the location URI of an entry of an MDS's
- * topology, not null-terminated, and the listing is limited to the objects that
- * have a slot or a version member on it (none follow, `held_by_len` 0, for no
- * limit; an OST refuses a limit with -EINVAL, a location the topology does not
- * have is -ENOENT); `token_id` resumes strictly after the id it names
+ * payload: the location URI of an entry of an MDS's topology, not
+ * null-terminated, and the listing is limited to the objects that have a slot
+ * or a version member on it (none follow, `held_by_len` 0, for no limit; an OST
+ * refuses a limit with -EINVAL, a location the topology does not have is
+ * -ENOENT); `token_id` resumes strictly after the id it names
  * -- every offset a listed id has is always reported together in the same page
  * (rawstor::Backend::list_chunks()'s own contract, src/backend.hpp: one page
  * entry is an id plus every offset it has, never split across pages), so
@@ -444,7 +444,6 @@ struct RawstorFrameLocationPage {
 } RAWSTOR_PACKED;
 
 struct RawstorFrameLocationEntry {
-    uint8_t ost_id[16]; /* the topology id of the location */
     uint16_t location_len;
 } RAWSTOR_PACKED;
 
@@ -1157,7 +1156,7 @@ RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameListEntry, 48);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameVersionEntry, 16);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameListLocationsPayload, 20);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameLocationPage, 16);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameLocationEntry, 18);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameLocationEntry, 2);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameOstRegisterPayload, 64);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameOstRegisteredPayload, 16);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameIOPayload, 29);

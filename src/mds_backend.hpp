@@ -271,7 +271,7 @@ public:
     // One page of the locations of the MDS's topology.
     rawstd::Task<void> list_locations(
         unsigned int limit, std::vector<std::string>& locations,
-        std::vector<RawstdUUID>& ids, RawstdUUID& token
+        RawstdUUID& token
     ) override;
 
     rawstd::Task<OstRegistered>

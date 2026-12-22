@@ -2450,6 +2450,43 @@ Target::resize(rawio::Queue& queue, uint64_t new_size) const {
     });
 }
 
+rawstd::Task<RawstdUUID>
+Target::member_at(rawio::Queue& queue, std::string canonical) const {
+    if (_uris.size() != 1 || _uris.front().scheme() != "mds") {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    const RawstdUUID id = uuid_from_target(_uris.front());
+    std::unique_ptr<rawstor::Slot> slot =
+        co_await rawstor::Slot::create(queue, strip_path(_uris.front()));
+    RawstdUUID ret{};
+    std::exception_ptr error;
+    try {
+        const rawstor::mds::WireShape shape = co_await slot->resolve_shape(id);
+        if (shape.chunk_size == 0) {
+            RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+        }
+        for (uint64_t offset = 0;
+             offset < shape.size && rawstd_uuid_is_nil(&ret);
+             offset += shape.chunk_size) {
+            const rawstor::mds::WireChunkMembership layout =
+                co_await slot->resolve_membership(id, offset, RawstdUUID{});
+            for (const rawstor::mds::WireSlot& ws : layout.slots) {
+                if (!ws.location.empty() &&
+                    rawstd::URI(ws.location).canonical() == canonical) {
+                    ret = ws.ost_id;
+                }
+            }
+        }
+    } catch (...) {
+        error = std::current_exception();
+    }
+    co_await slot->close();
+    if (error) {
+        std::rethrow_exception(error);
+    }
+    co_return ret;
+}
+
 rawstd::Task<MigrateResult> Target::migrate(
     rawio::Queue& queue, const RawstdUUID& from, const RawstdUUID& to,
     unsigned int parallel, unsigned int attempts,

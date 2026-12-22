@@ -54,22 +54,21 @@ public:
     // names (exactly one mds:// URI; ENOTSUP otherwise), in ascending order of
     // their topology ids. `token` resumes the listing like list()'s: empty to
     // start, and empty again on return once nothing is left.
-    // `ids` receives the topology id of each, in the same order.
     rawstd::Task<void> locations(
         rawio::Queue& queue, unsigned int limit,
-        std::vector<std::string>& locations, std::vector<RawstdUUID>& ids,
-        RawstorPaginationToken& token
+        std::vector<std::string>& locations, RawstorPaginationToken& token
     ) const;
 
     // Moves every slot off the entry of the topology that `from` names, by its
-    // location URI or its topology id (UUID): each object that has a slot or a
+    // location URI: each object that has a slot or a
     // version member there is migrated, with the MDS placing the new members.
     // The result adds up the objects' own, as Target::migrate() reports them;
     // `failed` holds the offsets of the chunks of every object, and an object
     // whose versions are on the location is reported by its chunks that did
     // not move. A run that was stopped or interrupted is repeated by calling
     // again. `progress` is told the number of objects dealt with and the
-    // number found. ENOENT for an entry the topology does not have, ENOTSUP
+    // number found. ENOENT for an entry the topology does not have, EINVAL for
+    // a URI that several entries are at, ENOTSUP
     // for a location that is not one MDS. With `dead` the entry is gone for
     // good (Target::migrate()): its copies are left where they are.
     rawstd::Task<MigrateResult> drain(

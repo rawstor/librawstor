@@ -128,9 +128,8 @@ class Location:
     ) -> int:
         """Move every slot off one location of the topology of the MDS this
         location names, object by object, while the objects stay open and
-        writable. `from_` is that location's URI, as locations() yields it,
-        or its topology id (a UUID string). Give it weight 0 first, or the
-        MDS may place chunks back on it. `dead` says the location is gone for
+        writable. `from_` is that location's URI, as locations() yields it.
+        Give it weight 0 first, or the MDS may place chunks back on it. `dead` says the location is gone for
         good: its copies are never asked, read or released, and a chunk whose
         other members are not a majority of its voters is left as it is and
         reported (ECANCELED). Returns the number of chunks moved.

@@ -955,11 +955,9 @@ protected:
     }
 };
 
-TEST_F(DrainTest, a_location_is_drained_by_its_topology_id) {
+TEST_F(DrainTest, a_location_is_drained_of_its_object) {
     ASSERT_EQ(held_by(_old), 1u);
-    RawstdUUIDString from;
-    rawstd_uuid_to_string(&_from, &from);
-    EXPECT_EQ(drain(from), 1);
+    EXPECT_EQ(drain(_old.str()), 1);
     EXPECT_EQ(last_progress, (std::pair<uint64_t, uint64_t>{1, 1}));
     EXPECT_EQ(held_by(_old), 0u);
     EXPECT_EQ(held_by(_new), 1u);
@@ -967,7 +965,7 @@ TEST_F(DrainTest, a_location_is_drained_by_its_topology_id) {
     EXPECT_EQ(read(*_queue, object()), "before");
 
     // Nothing left: another call moves nothing.
-    EXPECT_EQ(drain(from), 0);
+    EXPECT_EQ(drain(_old.str()), 0);
 }
 
 TEST_F(DrainTest, a_location_is_drained_by_its_uri) {
@@ -1062,29 +1060,14 @@ protected:
     }
 };
 
-// The URI does not say which entry to empty; the id of the one that holds
-// nothing is drained at once, whatever the other one holds.
-TEST_F(SharedAddressDrainTest, an_entry_is_drained_by_its_id_alone) {
+// The URI does not say which entry to empty.
+TEST_F(SharedAddressDrainTest, a_uri_of_two_entries_is_refused) {
     EXPECT_EQ(drain(_old.str()), -EINVAL);
-
-    RawstdUUID empty = _local.id;
-    if (rawstd_uuid_cmp(&_from, &_local.id) == 0) {
-        // The environment's own OST.
-        ASSERT_EQ(
-            rawstd_uuid_from_string(
-                &empty, "018f4e2a-0000-7000-8000-000000000001"
-            ),
-            0
-        );
-    }
-    RawstdUUIDString text;
-    rawstd_uuid_to_string(&empty, &text);
-    EXPECT_EQ(drain(text), 0);
+    EXPECT_EQ(held_by(_old), 1u);
 }
 
 TEST_F(DrainTest, a_location_the_topology_does_not_have_is_refused) {
     EXPECT_EQ(drain("ost://127.0.0.1:1"), -ENOENT);
-    EXPECT_EQ(drain("018f4e2a-0000-7000-8000-0000000000ff"), -ENOENT);
     EXPECT_EQ(held_by(_old), 1u);
     EXPECT_EQ(
         rawstor_location_drain(
@@ -1346,14 +1329,14 @@ const rawstor::mds::WireSlot* slot_on_directory(
     return nullptr;
 }
 
-// What rawstor_location_drain() answers for `from` given by its topology id.
-ssize_t drain_by_id(MirroredObject& o, const RawstdUUID& from, bool dead) {
-    RawstdUUIDString text;
-    rawstd_uuid_to_string(&from, &text);
+// What rawstor_location_drain() answers for the location of `from`.
+ssize_t
+drain_slot(MirroredObject& o, const rawstor::mds::WireSlot& from, bool dead) {
+    const std::string location = rawstor::mds::slot_location(from).str();
     return rawstor::tests::sync_run(o.queue.get(), [&](auto cb, void* data) {
         return rawstor_location_drain(
-            o.queue.get(), o.env.location().c_str(), text, dead ? 1 : 0,
-            nullptr, nullptr, cb, data
+            o.queue.get(), o.env.location().c_str(), location.c_str(),
+            dead ? 1 : 0, nullptr, nullptr, cb, data
         );
     });
 }
@@ -1369,7 +1352,7 @@ TEST(MirrorMoveTest, a_dead_location_is_left_out_and_its_copy_not_released) {
     const std::string held =
         rawstor::mds::slot_location(*gone).str() + "/" + std::string(o.text);
 
-    EXPECT_EQ(drain_by_id(o, dead, true), 1);
+    EXPECT_EQ(drain_slot(o, *gone, true), 1);
 
     const auto after = o.layout();
     for (const auto& slot : after.slots) {
@@ -1412,7 +1395,7 @@ TEST(MirrorMoveTest, a_dead_location_is_not_touched) {
     while (::read(fd, events, sizeof(events)) > 0) {
     }
 
-    EXPECT_EQ(drain_by_id(o, gone->ost_id, true), 1);
+    EXPECT_EQ(drain_slot(o, *gone, true), 1);
 
     EXPECT_EQ(::read(fd, events, sizeof(events)), -1);
     EXPECT_EQ(errno, EAGAIN);
@@ -1437,7 +1420,7 @@ TEST(MirrorMoveTest, a_location_that_is_gone_is_drained_as_dead) {
     const std::filesystem::path moved_away = dir.string() + ".gone";
     std::filesystem::rename(dir, moved_away);
 
-    EXPECT_EQ(drain_by_id(o, dead, true), 1);
+    EXPECT_EQ(drain_slot(o, *gone, true), 1);
     std::filesystem::rename(moved_away, dir);
 
     const auto after = o.layout();
@@ -1455,7 +1438,7 @@ TEST(MirrorMoveTest, a_chunk_whose_only_copy_is_dead_is_left_as_it_is) {
     ASSERT_EQ(before.slots.size(), 1u);
     const RawstdUUID dead = before.slots.front().ost_id;
 
-    EXPECT_EQ(drain_by_id(o, dead, true), -ECANCELED);
+    EXPECT_EQ(drain_slot(o, before.slots.front(), true), -ECANCELED);
 
     const auto after = o.layout();
     ASSERT_EQ(after.slots.size(), 1u);
