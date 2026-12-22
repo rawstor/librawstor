@@ -1261,19 +1261,20 @@ void Queue::wait() {
 }
 
 void Queue::wait_timeout(unsigned int msec) {
-    io_uring_cqe* cqe;
+    io_uring_cqe* cqe = nullptr;
     __kernel_timespec ts = {
         .tv_sec = msec / 1000, .tv_nsec = 1000000u * (msec % 1000)
     };
     rawstd_trace("io_uring_submit_and_wait_timeout()\n");
     int res = io_uring_submit_and_wait_timeout(&_ring, &cqe, 1, &ts, nullptr);
     rawstd_trace("io_uring_submit_and_wait_timeout(): res = %d\n", res);
+    if (res >= 0 && cqe == nullptr) {
+        // A wait that had something to submit reports how much it did, not
+        // why it ended: wait again, with nothing left to submit.
+        res = io_uring_wait_cqe_timeout(&_ring, &cqe, &ts);
+    }
     if (res < 0) {
         RAWSTD_THROW_SYSTEM_ERROR(-res);
-    }
-
-    if (cqe == nullptr) {
-        RAWSTD_THROW_SYSTEM_ERROR(ETIME);
     }
 
     _dispatch();
