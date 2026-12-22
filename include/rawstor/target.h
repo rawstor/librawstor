@@ -1241,9 +1241,11 @@ int rawstor_target_resize(
  * @param queue     Queue used to drive the asynchronous operation.
  * @param target    An mds://host:port/<id> target; anything else fails with
  *                  -EINVAL.
- * @param from      The topology id (UUID) of the location the object leaves.
- * @param to        The topology id of the location it goes to; NULL lets the
- *                  MDS place it.
+ * @param from      URI of the location the object leaves, as
+ *                  @ref rawstor_location_topology lists it.
+ * @param to        URI of the location it goes to; NULL lets the MDS place
+ *                  it. -ENOENT through @p cb for a URI the topology does not
+ *                  have, -EINVAL for one that several of its entries are at.
  * @param dead      Non-zero when @p from is gone for good and will not come
  *                  back: its copies are never asked, never a source of data
  *                  and not released, and the members of each chunk that stay

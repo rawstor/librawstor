@@ -276,7 +276,7 @@ public:
     // authority only; default: ENOTSUP.
     virtual rawstd::Task<mds::Operation> operation_start_migrate(
         const RawstdUUID& id, const RawstdUUID& operation_id,
-        const RawstdUUID& from_ost, const RawstdUUID& to_ost
+        const std::string& from, const std::string& to
     );
 
     virtual rawstd::Task<mds::Operation> operation_start_mirrors(

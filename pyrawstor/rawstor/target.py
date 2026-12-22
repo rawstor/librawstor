@@ -210,8 +210,9 @@ class Target:
         progress: Callable[[int, int], None] | None = None
     ) -> int:
         """Move this mds:// object off the location `from_`, chunk by chunk,
-        while it stays open and writable. `from_` and `to` are topology
-        ids (UUID strings); a `to` of None lets the MDS place the copies.
+        while it stays open and writable. `from_` and `to` are location URIs,
+        as Location.locations() yields them; a `to` of None lets the MDS place
+        the copies.
         `dead` says `from_` is gone for good: its copies are never asked,
         read or released, and a chunk whose other members are not a majority
         of its voters is left as it is and reported (ECANCELED).
@@ -225,8 +226,9 @@ class Target:
         others finished (a chunk that cannot be is logged and left for
         another run), and then the exception is raised. Raises OSError:
         ECANCELED if some chunks could not be moved (each is logged; run it
-        again), EINVAL for an id that is not a UUID or a target that is not
-        an mds:// object. The call holds the GIL while it runs. See
+        again), ENOENT for a location the topology does not have, EINVAL for a
+        URI that several entries are at or a target that is not an mds://
+        object. The call holds the GIL while it runs. See
         rawstor_target_migrate(), <rawstor/target.h>."""
         return librawstor.object_migrate(
             self._uri, from_, to, 1 if dead else 0, progress)

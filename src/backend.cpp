@@ -90,7 +90,7 @@ Backend::resolve_membership(const RawstdUUID&, uint64_t, const RawstdUUID&) {
 }
 
 rawstd::Task<mds::Operation> Backend::operation_start_migrate(
-    const RawstdUUID&, const RawstdUUID&, const RawstdUUID&, const RawstdUUID&
+    const RawstdUUID&, const RawstdUUID&, const std::string&, const std::string&
 ) {
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
 }

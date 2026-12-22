@@ -524,6 +524,11 @@ public:
         const RawstdUUID& version_id
     );
 
+    // The id of the topology entry at `location`, compared as
+    // rawstd::URI::canonical(). ENOENT when none is there, EINVAL when several
+    // are, or for what is not a URI.
+    RawstdUUID entry_at(const std::string& location);
+
     /*
      * Starts `ask` (its `state` is ignored) as the operation of the object
      * `ask.object`, or answers with the one the object has when it asks for

@@ -389,12 +389,6 @@ public:
     // own doc comment.
     rawstd::Task<void> resize(rawio::Queue& queue, uint64_t new_size) const;
 
-    // The topology id an mds:// object's chunks know the location of
-    // `canonical` (rawstd::URI::canonical()) by; nil when none has a member
-    // there.
-    rawstd::Task<RawstdUUID>
-    member_at(rawio::Queue& queue, std::string canonical) const;
-
     // Moves the slots of every chunk of an mds:// object off the location
     // `from` to `to` (nil: placed by the MDS), one plan per chunk
     // (docs/migration.md, "Migrating a disk"); EINVAL for any other target.
@@ -416,7 +410,7 @@ public:
     // other members are not a majority of its voters is left as it is and
     // reported (docs/migration.md, "Dead location").
     rawstd::Task<MigrateResult> migrate(
-        rawio::Queue& queue, const RawstdUUID& from, const RawstdUUID& to,
+        rawio::Queue& queue, const std::string& from, const std::string& to,
         unsigned int parallel, unsigned int attempts,
         const std::function<bool()>& cancelled,
         const std::function<void(uint64_t done, uint64_t total)>& progress,

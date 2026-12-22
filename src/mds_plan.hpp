@@ -31,6 +31,8 @@ struct Operation {
     RawstdUUID operation_id{};
     // The owner of the object.
     RawstdUUID account_id{};
+    // The entry a migration or a drain leaves; nil for any other type.
+    RawstdUUID from_ost;
     OperationState state = OperationState::RUNNING;
 };
 

@@ -904,7 +904,11 @@ struct RawstorFrameObjVersionCommittedPayload {
 /*
  * An object's operation, both as asked for (OPERATION_START, `state` 0) and as
  * answered (idempotency_key nil). `from_ost` and `to_ost` are the entries of a
- * MIGRATE or DRAIN, `width` the DATA copies a MIRRORS asks for and `size` the
+ * MIGRATE or DRAIN. A request may name either by its location URI instead: the
+ * id is then nil and `from_len` or `to_len` bytes follow the payload, not
+ * null-terminated, `from` before `to`. -ENOENT for a location the topology
+ * does not have, -EINVAL for one that several entries are at; an answer has no
+ * such bytes. `width` is the DATA copies a MIRRORS asks for and `size` the
  * bytes a RESIZE grows the object to; what a type does not use is nil or 0.
  * `account_id` is answered: the owner of the object.
  */
@@ -919,6 +923,8 @@ struct RawstorFrameObjOperationPayload {
     uint8_t type;  /* RAWSTOR_OBJ_OPERATION_MIGRATE and others */
     uint8_t state; /* RAWSTOR_OBJ_OPERATION_RUNNING and others */
     uint8_t width;
+    uint16_t from_len;
+    uint16_t to_len;
 } RAWSTOR_PACKED;
 
 struct RawstorFrameObjOperation {
@@ -1178,7 +1184,7 @@ RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjChunkSlot, 21);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameResolveMembershipPayload, 40);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjCommitVersionPayload, 52);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjVersionMemberPayload, 40);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjOperationPayload, 107);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjOperationPayload, 111);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjPlanCreatePayload, 72);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjPlanPayload, 161);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjRenewedPayload, 1);

@@ -115,8 +115,10 @@ private:
     );
 
     // OBJ_OPERATION_START of `payload`, under an idempotency key of its own.
-    rawstd::Task<Operation>
-    _obj_operation_start(RawstorFrameObjOperationPayload payload);
+    rawstd::Task<Operation> _obj_operation_start(
+        RawstorFrameObjOperationPayload payload, std::string from = {},
+        std::string to = {}
+    );
 
     // OBJ_OPERATION_ABORT or OBJ_OPERATION_FINISH.
     rawstd::Task<OperationState> _obj_operation_step(
@@ -217,7 +219,7 @@ public:
 
     rawstd::Task<Operation> operation_start_migrate(
         const RawstdUUID& id, const RawstdUUID& operation_id,
-        const RawstdUUID& from_ost, const RawstdUUID& to_ost
+        const std::string& from, const std::string& to
     ) override;
 
     rawstd::Task<Operation> operation_start_mirrors(

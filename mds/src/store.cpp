@@ -1162,6 +1162,33 @@ void renew_operation(
 
 } // namespace
 
+RawstdUUID ObjectStore::entry_at(const std::string& location) {
+    std::lock_guard<std::recursive_mutex> guard(_mutex);
+    Transaction tx(*_db, db::TransactionMode::read);
+    std::string wanted;
+    try {
+        wanted = rawstd::URI(location).canonical();
+    } catch (const std::system_error&) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    std::optional<RawstdUUID> ret;
+    const Topology topology = _load_topology();
+    for (const TopologyOST& ost : topology.osts()) {
+        if (rawstd::URI(ost.location).canonical() != wanted) {
+            continue;
+        }
+        if (ret) {
+            rawstd_error("Several entries of the topology are at a location\n");
+            RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+        }
+        ret = ost.id;
+    }
+    if (!ret) {
+        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+    }
+    return *ret;
+}
+
 Operation ObjectStore::operation_start(
     const RawstdUUID& idempotency_key, const Operation& ask
 ) {

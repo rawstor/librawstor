@@ -59,6 +59,7 @@ Operation decode_operation(const std::vector<unsigned char>& data) {
     return {
         .operation_id = uuid_from_bytes(payload.operation_id),
         .account_id = uuid_from_bytes(payload.account_id),
+        .from_ost = uuid_from_bytes(payload.from_ost),
         .state = static_cast<OperationState>(payload.state),
     };
 }
@@ -564,8 +565,14 @@ rawstd::Task<WireChunkMembership> Backend::resolve_membership(
     co_return ret;
 }
 
-rawstd::Task<Operation>
-Backend::_obj_operation_start(RawstorFrameObjOperationPayload payload) {
+rawstd::Task<Operation> Backend::_obj_operation_start(
+    RawstorFrameObjOperationPayload payload, std::string from, std::string to
+) {
+    if (from.size() > UINT16_MAX || to.size() > UINT16_MAX) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    payload.from_len = static_cast<uint16_t>(from.size());
+    payload.to_len = static_cast<uint16_t>(to.size());
     RawstorFrameObjOperation request{
         .head =
             {
@@ -576,9 +583,13 @@ Backend::_obj_operation_start(RawstorFrameObjOperationPayload payload) {
         .payload = payload,
     };
     uuid_to_bytes(draw_key(), request.payload.idempotency_key);
+    std::vector<unsigned char> frame(sizeof(request));
+    memcpy(frame.data(), &request, sizeof(request));
+    frame.insert(frame.end(), from.begin(), from.end());
+    frame.insert(frame.end(), to.begin(), to.end());
 
     std::vector<unsigned char> data = co_await exchange(
-        &request, sizeof(request), RAWSTOR_CMD_OBJ_OPERATION_START,
+        frame.data(), frame.size(), RAWSTOR_CMD_OBJ_OPERATION_START,
         sizeof(RawstorFrameObjOperationPayload)
     );
     co_return decode_operation(data);
@@ -586,15 +597,13 @@ Backend::_obj_operation_start(RawstorFrameObjOperationPayload payload) {
 
 rawstd::Task<Operation> Backend::operation_start_migrate(
     const RawstdUUID& id, const RawstdUUID& operation_id,
-    const RawstdUUID& from_ost, const RawstdUUID& to_ost
+    const std::string& from, const std::string& to
 ) {
     RawstorFrameObjOperationPayload payload{};
     uuid_to_bytes(id, payload.id);
     uuid_to_bytes(operation_id, payload.operation_id);
-    uuid_to_bytes(from_ost, payload.from_ost);
-    uuid_to_bytes(to_ost, payload.to_ost);
     payload.type = RAWSTOR_OBJ_OPERATION_MIGRATE;
-    co_return co_await _obj_operation_start(payload);
+    co_return co_await _obj_operation_start(payload, from, to);
 }
 
 rawstd::Task<Operation> Backend::operation_start_mirrors(
