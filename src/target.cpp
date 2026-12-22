@@ -1395,6 +1395,10 @@ rawstd::Task<Outcome> move_chunk(
             );
             co_return Outcome::FAILED;
         }
+        // Asked to stop meanwhile: no plan is started.
+        if (cancelled && cancelled()) {
+            co_return Outcome::CANCELLED;
+        }
     }
     bool stopped = false;
     for (unsigned int attempt = 0; attempt < std::max(1u, attempts);

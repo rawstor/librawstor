@@ -679,6 +679,11 @@ rawstd::Task<MigrateResult> Location::drain(
         try {
             const RawstdUUID id =
                 co_await objects[i].member_at(queue, canonical);
+            // Asked to stop meanwhile: no operation is started.
+            if (cancelled && cancelled()) {
+                total.left += objects.size() - i;
+                break;
+            }
             // No chunk of it is there to move: its versions only.
             MigrateResult one;
             if (!rawstd_uuid_is_nil(&id)) {
