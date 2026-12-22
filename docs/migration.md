@@ -568,7 +568,8 @@ The object stays open and writable; the VM is not stopped.
 2. rawstor location drain MDS LOCATION               every slot on it migrated,
                                                        one plan per chunk, bounded parallelism
 3. rawstor location info MDS LOCATION                slots and version members left: done at 0 and 0
-4. stop the OST                                     its entry goes: nothing refers to it
+4. stop the OST                                     its entry goes: nothing refers to it,
+                                                       an unfinished operation included
 ```
 
 `MDS` is the `mds://` location whose topology has the entry; `LOCATION` names

@@ -503,6 +503,27 @@ TEST_F(PlanWireTest, an_aborted_plan_gives_up_the_new_copy) {
     EXPECT_EQ(memcmp(leftover[0].ost_id, _to.bytes, 16), 0);
 }
 
+// Only a migration or a drain names locations: another operation is refused
+// before one is looked for, so that the answer does not tell which exist.
+TEST_F(PlanWireTest, a_resize_that_names_a_location_is_refused) {
+    for (const char* location : {"ost://127.0.0.1:1", "ost://127.0.0.1:9"}) {
+        struct {
+            RawstorFrameObjOperationPayload payload;
+            char from[17];
+        } __attribute__((packed)) ask{};
+        ask.payload = migration();
+        memset(ask.payload.from_ost, 0, sizeof(ask.payload.from_ost));
+        memset(ask.payload.to_ost, 0, sizeof(ask.payload.to_ost));
+        ask.payload.type = RAWSTOR_OBJ_OPERATION_RESIZE;
+        ask.payload.size = 2 * chunk_size;
+        ask.payload.from_len = sizeof(ask.from);
+        memcpy(ask.from, location, sizeof(ask.from));
+        EXPECT_EQ(
+            _mds.request(RAWSTOR_CMD_OBJ_OPERATION_START, ask).res, -EINVAL
+        ) << location;
+    }
+}
+
 // A refusal is a response: the connection goes on.
 TEST_F(PlanWireTest, refusals_leave_the_connection_usable) {
     RawstorFrameObjOperationPayload ask = migration();

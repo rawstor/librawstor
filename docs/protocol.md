@@ -1207,7 +1207,9 @@ A request may name an entry by its location URI instead of its id: the id is
 then nil, and `from_len` or `to_len` bytes follow the payload, not
 null-terminated, `from` before `to`. The MDS answers `-ENOENT` for a location
 its topology does not have and `-EINVAL` for one that several entries are at,
-or for an entry named both ways. An answer has no such bytes.
+or for an entry named both ways or by an operation other than `MIGRATE` and
+`DRAIN`. Where the object's unfinished operation already has an entry at that
+location, it is the one meant. An answer has no such bytes.
 
 ```text
      +0         +1         +2         +3         +4         +5         +6         +7

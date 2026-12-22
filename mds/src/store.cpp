@@ -1162,7 +1162,9 @@ void renew_operation(
 
 } // namespace
 
-RawstdUUID ObjectStore::entry_at(const std::string& location) {
+RawstdUUID ObjectStore::entry_at(
+    const std::string& location, const RawstdUUID& object, bool from
+) {
     std::lock_guard<std::recursive_mutex> guard(_mutex);
     Transaction tx(*_db, db::TransactionMode::read);
     std::string wanted;
@@ -1171,17 +1173,27 @@ RawstdUUID ObjectStore::entry_at(const std::string& location) {
     } catch (const std::system_error&) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
+    RawstdUUID own{};
+    if (std::optional<Operation> current = load_operation(*_db, object);
+        current && current->state != OperationState::done) {
+        own = from ? current->from : current->to;
+    }
     std::optional<RawstdUUID> ret;
+    bool several = false;
     const Topology topology = _load_topology();
     for (const TopologyOST& ost : topology.osts()) {
         if (rawstd::URI(ost.location).canonical() != wanted) {
             continue;
         }
-        if (ret) {
-            rawstd_error("Several entries of the topology are at a location\n");
-            RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+        if (rawstd_uuid_cmp(&ost.id, &own) == 0) {
+            return own;
         }
+        several = several || ret.has_value();
         ret = ost.id;
+    }
+    if (several) {
+        rawstd_error("Several entries of the topology are at a location\n");
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
     if (!ret) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
@@ -2766,13 +2778,16 @@ void ObjectStore::_sweep(Clock::time_point now, bool force) {
     }
     auto find_gone = [&]() {
         // A slot of any kind holds an OST, the records of a plan included,
-        // and so does a copy that is still to be released there.
+        // and so do a copy that is still to be released there and an
+        // unfinished operation that names it: a repeated run asks for it.
         auto held = _db->prepare(
             "SELECT 1 WHERE EXISTS"
             " (SELECT 1 FROM slots WHERE ost_id = ?1)"
             " OR EXISTS (SELECT 1 FROM plan_changes c"
             " JOIN plans r ON r.plan_id = c.plan_id"
-            " WHERE c.ost_id = ?1 AND " SQL_RELEASE_PENDING ");"
+            " WHERE c.ost_id = ?1 AND " SQL_RELEASE_PENDING ")"
+            " OR EXISTS (SELECT 1 FROM operations"
+            " WHERE (from_ost = ?1 OR to_ost = ?1) AND state != 3);"
         );
         std::vector<RawstdUUID> gone;
         const Topology topology = _load_topology();

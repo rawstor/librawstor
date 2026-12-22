@@ -526,8 +526,11 @@ public:
 
     // The id of the topology entry at `location`, compared as
     // rawstd::URI::canonical(). ENOENT when none is there, EINVAL when several
-    // are, or for what is not a URI.
-    RawstdUUID entry_at(const std::string& location);
+    // are, or for what is not a URI. The entry the unfinished operation of
+    // `object` has as its source (`from`) or destination is the one meant if
+    // it is there, whatever else is.
+    RawstdUUID
+    entry_at(const std::string& location, const RawstdUUID& object, bool from);
 
     /*
      * Starts `ask` (its `state` is ignored) as the operation of the object
