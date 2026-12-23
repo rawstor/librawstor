@@ -652,10 +652,10 @@ those locations.
   member that takes live writes.
 - **Each copy is compared with its source** once it is taken. A snapshot never
   changes, so this settles what it holds even if an earlier owner of the plan
-  woke up and wrote the volume meanwhile. One that differs fails the attempt
-  and is never reported; the run that took it removes it, and only that run,
-  so a late removal never takes a later copy with it. Should that run die
-  first, the chunk's plan has to be aborted.
+  woke up and wrote the volume meanwhile. One that differs is never reported
+  and fails the attempt; it is not removed by itself, since a late removal
+  could take a later copy with it, but goes with the added member when the run
+  gives the plan up after its attempts.
 - **Publishing removes the leaving members from those records** in the same
   transaction that moves the layout, so no record names a member that is about
   to be released; the release comes after it and destroys the volume with its
@@ -884,7 +884,7 @@ reconstructed one are the same to this rule
 | `OBJ_PLAN_CREATE` | replay; the reply carries the plan, its placement, `plan_id` and generation, which the caller needs to go on. `-ESTALE` once the plan has another generation | The chunk has a plan: its owner gets it again, another caller `-EBUSY` or, the lease lapsed, the plan under the next generation; never a second placement |
 | `OBJ_PLAN_RENEW` | sets the lease again | `-ESTALE` for an older generation |
 | `ALLOCATE` of an added member | `EEXIST`, and the new record names this plan: done (as for *resize*) | `EEXIST` with a record of **another plan** (the physical name `<id>/<offset>` is the same on a location a plan used before): the caller stops on that chunk without touching the copy, and the MDS decides what it is. A plan it finished or aborted left it: it is released with that plan's id (below) and allocated again, so a leftover is never adopted as a blank copy. A plan it is running, or one it does not know, is not released by this one: this plan is over, or the copy is kept and reported as described below under *A copy of an unknown plan* (`file://`: by the operator) |
-| Version copy | one already reported is done; otherwise written again, an existing snapshot `s<version_id>` kept and compared | same: a snapshot that differs from its source is removed and taken anew |
+| Version copy | one already reported is done; otherwise written again, an existing snapshot `s<version_id>` kept and compared | same: a snapshot that differs from its source fails the plan, and the next one starts from a new volume |
 | Add, commit, settle, abort decisions | the register request is idempotent | the table above |
 | Fill | restarts from scratch (F8) | same, under the new resync owner |
 | `OBJ_PLAN_PUBLISH` | replay | A published plan answers success; an aborted one `-EINVAL` |
