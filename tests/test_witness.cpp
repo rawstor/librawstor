@@ -1466,10 +1466,18 @@ TEST_F(WitnessTest, snapshot_skips_unreachable_trailing_witness) {
             server->wait_close("META peer closed");
         }
         // The write barrier brackets the CoW: FREEZE, CREATE_VERSION, THAW,
-        // each on a connection of its own.
+        // each on a connection of its own. Under it the copies are opened to
+        // tell which are current.
         for (RawstorCommandType cmd :
              {RAWSTOR_CMD_FREEZE, RAWSTOR_CMD_CREATE_VERSION,
               RAWSTOR_CMD_THAW}) {
+            if (cmd == RAWSTOR_CMD_CREATE_VERSION) {
+                rawstor::tests::Session open(*server);
+                open.cmd_meta(RAWSTOR_MAGIC, 0, 0, meta);
+                open.cmd_set_object(RAWSTOR_MAGIC, 1, 0);
+                open.cmd_meta(RAWSTOR_MAGIC, 2, 0, meta);
+                server->wait_close("open peer closed");
+            }
             rawstor::tests::Session session(*server);
             session.cmd_meta(RAWSTOR_MAGIC, 0, 0, meta);
             server->read(

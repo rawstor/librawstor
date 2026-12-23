@@ -2065,11 +2065,12 @@ Target::create_version(rawio::Queue& queue, bool frozen) const {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
 
-    // Create the CoW version with that exact id on every URI, so the
-    // version covers the whole chunk. ENOTSUP on a backend without native
-    // CoW (file://, classic LVM).
+    // Create the CoW version with that exact id on every current copy, so the
+    // version covers the whole chunk and every copy of it holds the same: one
+    // left out of the sync set would give the version other bytes. ENOTSUP on a
+    // backend without native CoW (file://, classic LVM).
     //
-    // Every URI is attempted even if an earlier one fails, the first
+    // Every one of them is attempted even if an earlier one fails, the first
     // error encountered reported -- but this can't just gather() them:
     // on failure, the URIs THIS call did create it on are rolled back (same
     // reasoning as create()'s own rollback), or a partial failure would
@@ -2084,20 +2085,59 @@ Target::create_version(rawio::Queue& queue, bool frozen) const {
         co_await freeze_many(queue, members, _version_id, version_freeze_lease);
     }
 
-    std::vector<rawstd::Task<void>> tasks;
-    tasks.reserve(members.size());
-    for (const auto& uri : members) {
-        tasks.push_back(create_version_one(queue, uri, _version_id));
-    }
-
     // co_await isn't allowed inside a catch block, so the failure is
     // only recorded here; rolling back happens just below.
     std::vector<rawstd::URI> created;
     std::exception_ptr eptr;
-    for (size_t i = 0; i < members.size(); ++i) {
+
+    // Which copies are current is read under the barrier: no write is
+    // acknowledged between that and the CoW.
+    std::vector<rawstd::URI> copies;
+    try {
+        for (const auto& uris : chunk_uris_by_offset(_uris)) {
+            std::vector<rawstd::URI> locations;
+            for (const auto& uri : uris) {
+                locations.push_back(strip_path(uri));
+            }
+            // A single URI is the copy the caller names.
+            std::vector<rawstd::URI> current = locations;
+            if (uris.size() > 1) {
+                current = co_await Chunk::current_copies(
+                    queue, locations, uuid_from_target(uris.front()),
+                    extract_offset(uris.front())
+                );
+            }
+            for (size_t i = 0; i < uris.size(); ++i) {
+                if (std::any_of(
+                        current.begin(), current.end(),
+                        [&](const rawstd::URI& location) {
+                            return location.str() == locations[i].str();
+                        }
+                    ) &&
+                    std::find_if(
+                        members.begin(), members.end(),
+                        [&](const rawstd::URI& member) {
+                            return member.str() == uris[i].str();
+                        }
+                    ) != members.end()) {
+                    copies.push_back(uris[i]);
+                }
+            }
+        }
+    } catch (...) {
+        eptr = std::current_exception();
+    }
+
+    std::vector<rawstd::Task<void>> tasks;
+    tasks.reserve(copies.size());
+    for (const auto& uri : copies) {
+        tasks.push_back(create_version_one(queue, uri, _version_id));
+    }
+
+    for (size_t i = 0; i < copies.size(); ++i) {
         try {
             co_await tasks[i];
-            created.push_back(members[i]);
+            created.push_back(copies[i]);
         } catch (...) {
             if (!eptr) {
                 eptr = std::current_exception();

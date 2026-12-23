@@ -227,7 +227,10 @@ to every member; the Slot handles metadata-only members locally.
 A version of a mirrored object is taken on the IN-SYNC data copies only
 ([docs/mds.md](mds.md#versions-stage-2)). While it is taken, each of those
 copies holds its new writes at its OST (`FREEZE`/`THAW`, [the write
-barrier](mds.md#the-write-barrier)).
+barrier](mds.md#the-write-barrier)). Which copies are IN-SYNC is read under
+that barrier. A version of a degraded mirror named by its locations is missing
+on the others, so while they are half or more of the locations it opens only
+with `RAWSTOR_FORCE`; an `mds` object lists the holders only.
 
 The barrier is not a copy state. It is held in the memory of the OST process
 serving the copy, shared by all its sessions, and appears in no record: the

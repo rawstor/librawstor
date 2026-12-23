@@ -1337,6 +1337,54 @@ TEST(MirrorMoveTest, a_copied_version_is_served_without_the_others) {
     }
 }
 
+// A copy that missed a write is left out of the sync set: a version is not
+// taken on it, whether named by the object or by its copies.
+TEST(MirrorMoveTest, a_version_is_not_taken_on_a_copy_left_behind) {
+    MirroredObject o(3, 8878);
+    const auto layout = o.layout();
+    ASSERT_EQ(layout.slots.size(), 3u);
+    std::vector<std::string> copies;
+    size_t behind = layout.slots.size();
+    for (const auto& slot : layout.slots) {
+        const rawstd::URI location = rawstor::mds::slot_location(slot);
+        // One of the copies the client opens itself.
+        if (location.scheme() == "file") {
+            behind = copies.size();
+        }
+        copies.push_back(location.str() + "/" + o.text);
+    }
+    ASSERT_LT(behind, copies.size());
+    const std::string gone =
+        rawstor::mds::slot_location(layout.slots[behind]).path().str();
+    std::filesystem::rename(gone, gone + ".gone");
+    write(*o.queue, o.object, "newer!");
+    std::filesystem::rename(gone + ".gone", gone);
+
+    // Named by the object, then by its copies.
+    for (bool by_copies : {false, true}) {
+        const RawstdUUID id = make_id();
+        RawstdUUIDString version;
+        rawstd_uuid_to_string(&id, &version);
+        std::string target = o.object + "/" + version;
+        if (by_copies) {
+            target = copies[0] + "/0/" + version + "," + copies[1] + "/0/" +
+                     version + "," + copies[2] + "/0/" + version;
+        }
+        ASSERT_GT(create_version(*o.queue, target), 0);
+        for (size_t i = 0; i < copies.size(); ++i) {
+            const std::string copy = copies[i] + "/0/" + version;
+            if (i == behind) {
+                EXPECT_THROW(
+                    read(*o.queue, copy, RAWSTOR_READONLY), std::system_error
+                ) << copy;
+            } else {
+                EXPECT_EQ(read(*o.queue, copy, RAWSTOR_READONLY), "newer!")
+                    << copy;
+            }
+        }
+    }
+}
+
 // 3 -> 2 copies: a copy goes and a witness comes.
 TEST(MirrorMoveTest, a_copy_gives_way_to_a_witness) {
     mirrors_change(3, 2, 3, 8890);

@@ -3200,6 +3200,27 @@ void Chunk::_reconcile_sync_set() {
     }
 }
 
+rawstd::Task<std::vector<rawstd::URI>> Chunk::current_copies(
+    rawio::Queue& queue, const std::vector<rawstd::URI>& locations,
+    const RawstdUUID& id, uint64_t offset, std::optional<rawstd::URI> mds,
+    const RawstdUUID& published
+) {
+    std::unique_ptr<Chunk> chunk = co_await create(
+        queue, locations, id, offset, RAWSTOR_READONLY, RawstdUUID{},
+        std::move(mds), published
+    );
+    std::vector<rawstd::URI> ret;
+    for (size_t i = 0; i < chunk->_members.size(); ++i) {
+        if (!chunk->_members[i].witness &&
+            chunk->_state(i) == MemberState::IN_SYNC &&
+            !chunk->_control->healing(i)) {
+            ret.push_back(chunk->locations()[i]);
+        }
+    }
+    co_await chunk->close(false);
+    co_return ret;
+}
+
 const std::vector<rawstd::URI>& Chunk::locations() const noexcept {
     return _control->locations();
 }

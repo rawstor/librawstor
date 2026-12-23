@@ -566,6 +566,17 @@ public:
     // is the physical chunk size reported by its members. The member at
     // `excluded`, a location that is gone, is never connected to: it stays a
     // member, unreachable.
+    // The locations of the data copies of the chunk that hold every write
+    // acknowledged so far, as a read-only open of `locations` finds them: the
+    // ones a version is taken on. A copy left out of the sync set or one
+    // being healed is not among them. Errors as that open's own.
+    static rawstd::Task<std::vector<rawstd::URI>> current_copies(
+        rawio::Queue& queue, const std::vector<rawstd::URI>& locations,
+        const RawstdUUID& id, uint64_t offset,
+        std::optional<rawstd::URI> mds = std::nullopt,
+        const RawstdUUID& published = {}
+    );
+
     static rawstd::Task<std::unique_ptr<Chunk>> create(
         rawio::Queue& queue, const std::vector<rawstd::URI>& locations,
         const RawstdUUID& id, uint64_t offset, int flags,
