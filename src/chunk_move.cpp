@@ -646,13 +646,11 @@ rawstd::Task<void> ChunkMove::_copy_version(
     const std::shared_ptr<RatePacer> pacer = shared_copy_pacer();
     // The plan's lease is kept both while a block waits for its turn and
     // while the blocks go.
-    auto renewed = std::chrono::steady_clock::now();
     const std::function<rawstd::Task<void>()> keep =
-        [this, &renewed]() -> rawstd::Task<void> {
+        [this]() -> rawstd::Task<void> {
         _check_cancelled();
-        const auto now = std::chrono::steady_clock::now();
-        if (now - renewed >= version_renew_interval) {
-            renewed = now;
+        if (std::chrono::steady_clock::now() - _renewed >=
+            version_renew_interval) {
             co_await _renew();
         }
     };
@@ -892,6 +890,7 @@ rawstd::Task<void> ChunkMove::_fill() {
 }
 
 rawstd::Task<void> ChunkMove::_renew() {
+    _renewed = std::chrono::steady_clock::now();
     const mds::OperationState state =
         co_await _mds->plan_renew(_plan.plan_id, _plan.generation);
     if (state != mds::OperationState::RUNNING) {

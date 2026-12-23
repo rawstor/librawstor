@@ -14,6 +14,7 @@
 #include <rawstor/protocol.h>
 #include <rawstor/target.h>
 
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -76,6 +77,8 @@ private:
 
     rawio::Queue& _queue;
     rawstd::URI _mds_uri;
+    // When the plan's lease was last extended.
+    std::chrono::steady_clock::time_point _renewed;
     mds::Plan _plan;
     uint64_t _proposer_id;
     std::unique_ptr<Slot> _mds;
