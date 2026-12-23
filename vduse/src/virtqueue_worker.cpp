@@ -29,6 +29,7 @@
 #include <exception>
 #include <future>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -174,13 +175,13 @@ rawstd::Task<size_t> co_object_preadv(
     co_return co_await awaiter;
 }
 
-rawstd::Task<size_t> co_object_pwritev(
-    RawstorObject* object, const iovec* iov, unsigned int niov, size_t size,
-    uint64_t offset, bool sync
+rawstd::Task<size_t> co_object_pwrite(
+    RawstorObject* object, const void* buf, size_t size, uint64_t offset,
+    bool sync
 ) {
     rawstd::CallbackAwaitable<size_t> awaiter;
-    int res = rawstor_object_pwritev(
-        object, iov, niov, size, offset, sync, io_trampoline, &awaiter
+    int res = rawstor_object_pwrite(
+        object, buf, size, offset, sync, io_trampoline, &awaiter
     );
     if (res < 0) {
         RAWSTD_THROW_SYSTEM_ERROR(-res);
@@ -343,14 +344,18 @@ rawstd::DetachedTask pwritev_task(std::unique_ptr<Request> req) {
     // guarantee stable pages (e.g. PostgreSQL O_DIRECT WAL or page-cache
     // writeback can mutate guest RAM while I/O is in flight), which otherwise
     // causes wire Hash mismatch / EBADMSG disconnects and replica divergence.
-    auto bounce = std::make_unique_for_overwrite<uint8_t[]>(size);
+    std::unique_ptr<uint8_t[]> bounce(new (std::nothrow) uint8_t[size]);
+    if (!bounce) {
+        rawstd_error("%s\n", strerror(ENOMEM));
+        req->push(VIRTIO_BLK_S_IOERR, 0);
+        co_return;
+    }
     rawstd_iovec_to_buf(req->out_iov(), req->out_niov(), 0, bounce.get(), size);
-    iovec bounce_iov{bounce.get(), size};
     size_t result = 0;
     int error = 0;
     try {
-        result = co_await co_object_pwritev(
-            req->vq().object(), &bounce_iov, 1, size, req->offset(), sync
+        result = co_await co_object_pwrite(
+            req->vq().object(), bounce.get(), size, req->offset(), sync
         );
     } catch (const std::system_error& e) {
         error = e.code().value();
