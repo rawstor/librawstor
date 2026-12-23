@@ -80,6 +80,35 @@ std::string get_target_meta_path(
     return get_target_dir(location_path, uuid, offset, version_id) + "/meta";
 }
 
+const std::string staging_prefix = ".partial.";
+
+// Removes the staging directories left in a chunk's directory, those of
+// attempts at `prefix` of a version id; true if there was one.
+bool remove_staging(
+    const std::string& target_dir, const std::string& prefix = ""
+) {
+    std::vector<std::filesystem::path> staging;
+    std::error_code ec;
+    for (const auto& entry :
+         std::filesystem::directory_iterator(target_dir, ec)) {
+        if (entry.path().filename().string().rfind(
+                staging_prefix + prefix, 0
+            ) == 0) {
+            staging.push_back(entry.path());
+        }
+    }
+    if (ec && ec != std::errc::no_such_file_or_directory) {
+        RAWSTD_THROW_SYSTEM_ERROR(ec.value());
+    }
+    for (const auto& path : staging) {
+        std::filesystem::remove_all(path, ec);
+        if (ec) {
+            RAWSTD_THROW_SYSTEM_ERROR(ec.value());
+        }
+    }
+    return !staging.empty();
+}
+
 // The versions kept in a chunk's directory: the UUID-named subdirectories
 // that hold a `data` file (one still being created has none yet).
 std::vector<RawstdUUID> versions_in(const std::string& target_dir) {
@@ -516,6 +545,7 @@ Backend::remove(const RawstdUUID&, const RawstdUUID& id, uint64_t offset) {
         for (const RawstdUUID& version_id : versions_in(target_dir)) {
             co_await remove_version({}, id, offset, version_id);
         }
+        remove_staging(target_dir);
     }
 
     // Either file may already be gone: a Slot retries remove() after a
@@ -786,12 +816,15 @@ rawstd::Task<void> sync_dir(rawio::Queue& queue, const std::string& path) {
     }
 }
 
-// Staging files of one create_version() attempt, named apart from every
-// other attempt's, so that attempts at the same version neither share a
-// half-written file nor clean up each other's.
-std::string staging_suffix() {
+// The staging directory of one create_version() attempt, named apart from
+// every other attempt's and from every version's (versions_in()).
+std::string
+staging_dir(const std::string& target_dir, const RawstdUUID& version_id) {
     static std::atomic<uint64_t> counter{0};
-    return ".partial." + std::to_string(getpid()) + "." +
+    RawstdUUIDString version_string;
+    rawstd_uuid_to_string(&version_id, &version_string);
+    return target_dir + "/" + staging_prefix + version_string + "." +
+           std::to_string(getpid()) + "." +
            std::to_string(counter.fetch_add(1));
 }
 
@@ -822,9 +855,6 @@ rawstd::Task<void> Backend::create_version(
     std::string meta_source =
         get_target_meta_path(location_path, uuid_string, offset);
     std::string meta_target = version_dir + "/meta";
-    std::string suffix = staging_suffix();
-    std::string partial = target + suffix;
-    std::string meta_partial = meta_target + suffix;
 
     // A retry after a completed copy finds the version already there --
     // possibly one whose attempt failed after the rename and before the
@@ -840,41 +870,45 @@ rawstd::Task<void> Backend::create_version(
     struct stat st;
     co_await _queue.stat(source.c_str(), &st);
 
-    mkdir_or_exist(version_dir);
-
-    // Both files are staged and synced first; `data` is published last, since
-    // a version exists once it has one, and the directories are synced after
-    // that, so a version that was reported created survives a crash. It is
-    // linked, not renamed: a version once there is never replaced, however
-    // late another attempt at it comes.
+    // Both files are staged and synced in a directory of the attempt's own,
+    // which is then renamed to the version's: a version is there whole or not
+    // at all, and one that is there is never replaced, however late another
+    // attempt at it comes (rename() does not replace a directory that holds
+    // anything). The parent is synced after that, so a version that was
+    // reported created survives a crash.
+    const std::string staging = staging_dir(target_dir, version_id);
+    mkdir_or_exist(staging);
     std::exception_ptr eptr;
     try {
-        co_await copy_blocks(_queue, source, partial);
-        co_await copy_blocks(_queue, meta_source, meta_partial);
-        if (rename(meta_partial.c_str(), meta_target.c_str()) == -1) {
-            RAWSTD_THROW_ERRNO();
-        }
-        if (link(partial.c_str(), target.c_str()) == -1) {
-            if (errno != EEXIST) {
+        co_await copy_blocks(_queue, source, staging + "/data");
+        co_await copy_blocks(_queue, meta_source, staging + "/meta");
+        co_await sync_dir(_queue, staging);
+        if (rename(staging.c_str(), version_dir.c_str()) == -1) {
+            if (errno != ENOTEMPTY && errno != EEXIST) {
                 RAWSTD_THROW_ERRNO();
             }
             errno = 0;
+            if (!std::filesystem::exists(target, ec)) {
+                // What an interrupted removal left is not a version.
+                if (unlink(meta_target.c_str()) == -1 && errno != ENOENT) {
+                    RAWSTD_THROW_ERRNO();
+                }
+                errno = 0;
+                if (rename(staging.c_str(), version_dir.c_str()) == -1) {
+                    RAWSTD_THROW_ERRNO();
+                }
+            }
         }
-        unlink(partial.c_str());
         co_await sync_dir(_queue, version_dir);
         co_await sync_dir(_queue, target_dir);
     } catch (...) {
         eptr = std::current_exception();
     }
+    // Still there if another attempt took the version first, or this one
+    // failed.
+    std::filesystem::remove_all(staging, ec);
+    errno = 0;
     if (eptr) {
-        // Only this attempt's own staging files: a published `meta` may be
-        // another attempt's, whose `data` is still to come. One left without
-        // `data` is replaced by the next attempt and removed by
-        // remove_version().
-        unlink(partial.c_str());
-        unlink(meta_partial.c_str());
-        rmdir(version_dir.c_str());
-        errno = 0;
         std::rethrow_exception(eptr);
     }
 
@@ -897,31 +931,15 @@ rawstd::Task<void> Backend::remove_version(
     std::string version_dir =
         get_target_dir(location_path, uuid_string, offset, version_id);
 
+    RawstdUUIDString version_string;
+    rawstd_uuid_to_string(&version_id, &version_string);
+
     std::error_code ec;
-    bool found = false;
-    // Staging files an interrupted create_version() left behind go with the
-    // version.
-    std::vector<std::filesystem::path> staging;
-    for (const auto& entry :
-         std::filesystem::directory_iterator(version_dir, ec)) {
-        std::string name = entry.path().filename().string();
-        if (name.rfind("data.partial.", 0) == 0 ||
-            name.rfind("meta.partial.", 0) == 0) {
-            staging.push_back(entry.path());
-        }
-    }
-    // No directory at all is a version that is not there (ENOENT below).
-    if (ec && ec != std::errc::no_such_file_or_directory) {
-        RAWSTD_THROW_SYSTEM_ERROR(ec.value());
-    }
-    for (const auto& path : staging) {
-        ec.clear();
-        found = std::filesystem::remove(path, ec) || found;
-        if (ec) {
-            RAWSTD_THROW_SYSTEM_ERROR(ec.value());
-        }
-    }
-    ec.clear();
+    // Staging directories an interrupted create_version() left behind go
+    // with the version.
+    bool found = remove_staging(
+        get_target_dir(location_path, uuid_string, offset), version_string
+    );
     found = std::filesystem::remove(version_dir + "/data", ec) || found;
     if (ec) {
         RAWSTD_THROW_SYSTEM_ERROR(ec.value());

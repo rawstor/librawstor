@@ -399,7 +399,11 @@ TEST(FileLifecycleTest, create_version_copies_data) {
         EXPECT_EQ(copy.size(), spec.size);
         EXPECT_TRUE(copy == snapshot_bytes);
     }
-    // No staging file is left behind.
+    // No staging is left behind.
+    for (const auto& entry : std::filesystem::directory_iterator(chunk_dir)) {
+        EXPECT_NE(entry.path().filename().string().rfind(".partial.", 0), 0u)
+            << entry.path();
+    }
     for (const auto& entry :
          std::filesystem::directory_iterator(chunk_dir / version_id)) {
         EXPECT_TRUE(
@@ -424,25 +428,22 @@ TEST(FileLifecycleTest, create_version_copies_data) {
         ) << name;
     }
 
-    // Staging files an interrupted copy left behind go with the version.
-    {
-        std::ofstream((chunk_dir / version_id / "data.partial.1.1").string())
-            << "x";
-        std::ofstream((chunk_dir / version_id / "meta.partial.1.1").string())
-            << "x";
-    }
+    // What an interrupted copy left behind goes with the version.
+    const std::filesystem::path staging =
+        chunk_dir / (".partial." + version_id + ".1.1");
+    std::filesystem::create_directories(staging);
+    std::ofstream((staging / "data").string()) << "x";
 
-    // A leftover that cannot be removed fails the removal instead of
+    // Something else in the version's directory fails the removal instead of
     // reporting a version that is still on disk as removed.
-    std::filesystem::create_directories(
-        chunk_dir / version_id / "data.partial.2.2" / "stuck"
-    );
+    std::filesystem::create_directories(chunk_dir / version_id / "stuck");
     EXPECT_LT(target_remove(*queue, version_target), 0);
     EXPECT_TRUE(std::filesystem::exists(chunk_dir / version_id));
-    std::filesystem::remove_all(chunk_dir / version_id / "data.partial.2.2");
+    std::filesystem::remove_all(chunk_dir / version_id / "stuck");
 
     EXPECT_EQ(target_remove(*queue, version_target), 0);
     EXPECT_FALSE(std::filesystem::exists(chunk_dir / version_id));
+    EXPECT_FALSE(std::filesystem::exists(staging));
     EXPECT_TRUE(std::filesystem::exists(chunk_dir / "data"));
 
     EXPECT_EQ(target_remove(*queue, live), 0);
