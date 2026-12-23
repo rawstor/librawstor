@@ -860,6 +860,12 @@ rawstd::Task<void> Backend::_ensure_large_receive_ring() {
 }
 
 rawstd::Task<void> Backend::_wire_close() {
+#ifdef RAWSTOR_WITH_RDMA
+    // A closed backend still tells its replacement whether to offer RDMA, so
+    // keep the answer before the session is failed and dropped below.
+    _try_rdma = retry_rdma();
+#endif
+
     // Anything still in _ops at this point was never told this backend
     // is going away otherwise. _recv_pump()'s own catch block below only
     // reaches _fail_in_flight() for a genuine framing/transport error it
