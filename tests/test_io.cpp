@@ -881,6 +881,87 @@ TEST(OstIOTest, abandoned_retries_end_the_backoff_wait) {
     close.get();
 }
 
+// A server that could not be reached and is back ends the backoff waits: the
+// operation that reconnected and the one still waiting are both repeated at
+// once.
+TEST(OstIOTest, reconnect_after_an_outage_ends_the_backoff_waits) {
+    RawstorOpts opts{};
+    opts.io_attempts = 10;
+    opts.io_retry_backoff_base = 10000;
+    rawstor_opts_initialize(&opts);
+    struct Restore {
+        ~Restore() { rawstor_opts_initialize(nullptr); }
+    } restore;
+
+    rawstor::tests::Server server(8754, 256);
+    auto queue = rawio::Queue::create(16);
+    RawstdUUID id{};
+    ASSERT_EQ(
+        rawstd_uuid_from_string(&id, "00000000-0000-7000-8000-000000000000"), 0
+    );
+
+    {
+        rawstor::tests::Session s(server);
+        s.cmd_meta(RAWSTOR_MAGIC, 0, -EIO, clean_meta_1mb);
+    }
+    // The first reconnect fails: dropped before its handshake.
+    server.accept("refused");
+    server.close("refused");
+
+    rawstd::Task<std::unique_ptr<rawstor::Slot>> create =
+        rawstor::Slot::create(*queue, rawstd::URI("ost://127.0.0.1:8754"));
+    while (!create.done()) {
+        queue->wait_timeout(rawstor_opts_tcp_user_timeout());
+    }
+    std::unique_ptr<rawstor::Slot> slot = create.get();
+
+    rawstd::Task<std::vector<RawstorObjectMeta>> first = slot->meta(id, 0);
+    bool parked = false;
+    for (int i = 0; i < 100 && !parked && !first.done(); ++i) {
+        try {
+            queue->wait_timeout(100);
+        } catch (const std::system_error& e) {
+            parked = e.code().value() == ETIME;
+        }
+    }
+    ASSERT_TRUE(parked);
+    ASSERT_FALSE(first.done());
+
+    {
+        // The server is back.
+        rawstor::tests::Session s(server);
+        s.cmd_meta(RAWSTOR_MAGIC, 0, 0, clean_meta_1mb);
+        s.cmd_meta(RAWSTOR_MAGIC, 1, 0, clean_meta_1mb);
+
+        rawstd::Task<std::vector<RawstorObjectMeta>> second = slot->meta(id, 0);
+        auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while ((!first.done() || !second.done()) &&
+               std::chrono::steady_clock::now() < until) {
+            try {
+                queue->wait_timeout(100);
+            } catch (const std::system_error&) {
+            }
+        }
+        EXPECT_TRUE(first.done());
+        EXPECT_TRUE(second.done());
+        if (!first.done() || !second.done()) {
+            // Nothing may be in flight when the queue goes.
+            slot->abandon_retries(true);
+            while (!first.done() || !second.done()) {
+                queue->wait_timeout(rawstor_opts_tcp_user_timeout());
+            }
+        }
+        EXPECT_EQ(first.get().size(), 1u);
+        EXPECT_EQ(second.get().size(), 1u);
+
+        rawstd::Task<void> close = slot->close();
+        while (!close.done()) {
+            queue->wait_timeout(rawstor_opts_tcp_user_timeout());
+        }
+        close.get();
+    }
+}
+
 // Retries abandoned while the session is being replaced do not start the
 // backoff wait once the replacement is there: the operation fails at once.
 TEST(OstIOTest, abandoned_during_reconnect_skips_the_backoff_wait) {
