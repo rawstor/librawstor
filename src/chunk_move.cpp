@@ -647,6 +647,7 @@ rawstd::Task<void> ChunkMove::_copy_version(
             }
         }
         co_await copy->flush(0);
+        bool created = true;
         try {
             co_await copy->create_version(
                 _plan.object_id, _plan.offset, version_id
@@ -656,6 +657,7 @@ rawstd::Task<void> ChunkMove::_copy_version(
             if (e.code().value() != EEXIST) {
                 throw;
             }
+            created = false;
         }
 
         // A version never changes once taken, so what it holds is checked
@@ -684,11 +686,16 @@ rawstd::Task<void> ChunkMove::_copy_version(
             }
         }
         if (!equal) {
-            co_await taken->close();
-            taken.reset();
-            co_await copy->remove_version(
-                _plan.object_id, _plan.offset, version_id
-            );
+            // Only the run that took it removes it. No run records one that
+            // differs, so it is not replaced while this one is about to
+            // remove it, however late that is.
+            if (created) {
+                co_await taken->close();
+                taken.reset();
+                co_await copy->remove_version(
+                    _plan.object_id, _plan.offset, version_id
+                );
+            }
             rawstd_error(
                 "The version copied to %s differs from its source\n",
                 member.location.str().c_str()

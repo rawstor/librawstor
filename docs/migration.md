@@ -652,8 +652,10 @@ those locations.
   member that takes live writes.
 - **Each copy is compared with its source** once it is taken. A snapshot never
   changes, so this settles what it holds even if an earlier owner of the plan
-  woke up and wrote the volume meanwhile; one that differs is removed and the
-  attempt fails.
+  woke up and wrote the volume meanwhile. One that differs fails the attempt
+  and is never reported; the run that took it removes it, and only that run,
+  so a late removal never takes a later copy with it. Should that run die
+  first, the chunk's plan has to be aborted.
 - **Publishing removes the leaving members from those records** in the same
   transaction that moves the layout, so no record names a member that is about
   to be released; the release comes after it and destroys the volume with its
