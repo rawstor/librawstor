@@ -1,5 +1,6 @@
 #include "rate_pacer.hpp"
 
+#include <rawio/awaitable.hpp>
 #include <rawio/queue.hpp>
 
 #include <rawstd/coro.hpp>
@@ -244,6 +245,25 @@ TEST(RatePacerTest, a_turn_given_up_after_its_start_is_given_back) {
     EXPECT_TRUE(second.done());
     ASSERT_TRUE(run_for(*queue, second, std::chrono::seconds(5)));
     second.get();
+}
+
+TEST(RatePacerTest, a_turn_given_up_late_leaves_what_others_owe) {
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(4);
+    rawstor::RatePacer pacer(mib);
+    // Outlives its turn of a quarter of a second, lets another copy take the
+    // next one and fails.
+    const std::function<rawstd::Task<void>()> fail =
+        [&]() -> rawstd::Task<void> {
+        co_await queue->timeout(300000);
+        co_await pacer.acquire(*queue, 256 * kib);
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    };
+
+    rawstd::Task<void> first = pacer.acquire(*queue, 256 * kib, nullptr, &fail);
+    ASSERT_TRUE(run_for(*queue, first, std::chrono::seconds(5)));
+    EXPECT_THROW(first.get(), std::system_error);
+
+    EXPECT_GE(acquire_time(*queue, pacer, kib).count(), 200);
 }
 
 } // namespace

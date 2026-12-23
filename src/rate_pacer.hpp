@@ -65,7 +65,7 @@ public:
      * every tenth of a second and throws ECANCELED once it is not zero.
      *
      * `waiting` is awaited as often, for what the caller has to keep doing
-     * meanwhile; the turn is given back if it throws.
+     * meanwhile; what is left of the turn is given back if it throws.
      */
     rawstd::Task<void> acquire(
         rawio::Queue& queue, size_t bytes, const volatile int* cancel = nullptr,

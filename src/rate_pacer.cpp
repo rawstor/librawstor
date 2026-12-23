@@ -50,16 +50,20 @@ public:
     Wait(const Wait&) = delete;
     Wait& operator=(const Wait&) = delete;
 
-    // With a turn given back, the ones reserved after it begin that much
-    // earlier.
+    // What is left of a turn given back is free: the ones reserved after it
+    // begin that much earlier. The part of it already gone by is not, or what
+    // was taken since would be forgiven.
     ~Wait() {
         std::lock_guard<std::mutex> lock(_pacer._mutex);
-        if (!_taken) {
+        const uint64_t from = std::max(now_ns(), _turn->start);
+        const uint64_t end = _turn->start + _turn->cost;
+        if (!_taken && end > from) {
+            const uint64_t left = end - from;
             for (auto it = std::next(_turn); it != _pacer._waiting.end();
                  ++it) {
-                it->start -= _turn->cost;
+                it->start -= left;
             }
-            _pacer._deadline -= _turn->cost;
+            _pacer._deadline -= left;
         }
         _pacer._waiting.erase(_turn);
     }
