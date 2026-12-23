@@ -850,7 +850,8 @@ of one member may be connected to any of them.
   barrier ran out before the version existed. Another request for the same
   version of the same member waits until it is done (`-ETIMEDOUT` after 30 s),
   so one that answers success, or `-EEXIST`, never has the version removed
-  behind it.
+  behind it. Nor does a request remove a version that was there before it: a
+  `file://` store answers success for one.
 - **Where it is taken.** `Target::create_version()` freezes all DATA members
   of its target around the CoW, a witness excluded (it holds no data). An
   `mds://` object needs more: `mds::Backend::create_version()` freezes every

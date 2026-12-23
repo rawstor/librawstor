@@ -1259,6 +1259,8 @@ rawstd::DetachedTask Client::_create_version(
     std::shared_ptr<FreezeGate> gate = client->_server._gate;
     rawio::Queue& queue = *static_cast<rawio::Queue*>(client->_queue);
     bool own_freeze = false;
+    // There before this request: not this one's to take back.
+    bool existed = false;
     int result = 0;
     // Released before the response, after any removal below.
     std::optional<FreezeGate::VersionTurn> turn(std::in_place);
@@ -1281,6 +1283,20 @@ rawstd::DetachedTask Client::_create_version(
                     co_await slot.flush_member(uuid, payload.offset);
                 }
             );
+            co_await with_slot(
+                client->_queue, client->_server.locations(),
+                client->_server.meta_cache(),
+                [&](rawstor::Slot& slot) -> rawstd::Task<void> {
+                    const std::vector<RawstdUUID> versions =
+                        co_await slot.list_versions(uuid, payload.offset);
+                    existed = std::any_of(
+                        versions.begin(), versions.end(),
+                        [&](const RawstdUUID& taken) {
+                            return rawstd_uuid_cmp(&taken, &version_id) == 0;
+                        }
+                    );
+                }
+            );
         }
         co_await with_slot(
             client->_queue, client->_server.locations(),
@@ -1294,7 +1310,7 @@ rawstd::DetachedTask Client::_create_version(
     }
     if (own_freeze) {
         int thawed = gate->thaw(uuid, payload.offset, version_id);
-        if (thawed != 0 && result == 0) {
+        if (thawed != 0 && result == 0 && !existed) {
             // The lease ran out before the version existed, so writes were
             // let through meanwhile: not a consistent point. Take it back.
             result = -thawed;
