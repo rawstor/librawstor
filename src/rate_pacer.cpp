@@ -1,5 +1,7 @@
 #include "rate_pacer.hpp"
 
+#include "opts.h"
+
 #include <rawio/awaitable.hpp>
 
 #include <rawstd/gpp.hpp>
@@ -70,7 +72,8 @@ RatePacer::RatePacer(unsigned int rate) : _rate(rate), _deadline(0) {
 }
 
 rawstd::Task<void> RatePacer::acquire(
-    rawio::Queue& queue, size_t bytes, const volatile int* cancel
+    rawio::Queue& queue, size_t bytes, const volatile int* cancel,
+    const std::function<rawstd::Task<void>()>* waiting
 ) {
     if (_rate == 0 || bytes == 0) {
         co_return;
@@ -81,6 +84,9 @@ rawstd::Task<void> RatePacer::acquire(
             __atomic_load_n(cancel, __ATOMIC_RELAXED) != 0) {
             RAWSTD_THROW_SYSTEM_ERROR(ECANCELED);
         }
+        if (waiting != nullptr) {
+            co_await (*waiting)();
+        }
         const uint64_t now = now_ns();
         const uint64_t start = wait.start();
         if (now >= start) {
@@ -90,6 +96,18 @@ rawstd::Task<void> RatePacer::acquire(
             std::clamp<uint64_t>((start - now) / 1000, 1, poll_usec);
         co_await queue.timeout(static_cast<unsigned int>(usec));
     }
+}
+
+std::shared_ptr<RatePacer> shared_copy_pacer() {
+    static std::mutex mu;
+    static std::weak_ptr<RatePacer> slot;
+    std::lock_guard<std::mutex> lock(mu);
+    std::shared_ptr<RatePacer> pacer = slot.lock();
+    if (!pacer) {
+        pacer = std::make_shared<RatePacer>(rawstor_opts_copy_rate());
+        slot = pacer;
+    }
+    return pacer;
 }
 
 } // namespace rawstor

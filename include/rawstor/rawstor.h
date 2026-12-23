@@ -64,11 +64,12 @@ struct RawstorOpts {
      */
     unsigned int tls_handshake_limit;
     /**
-     * The most bytes per second the copy of a resync or a heal sends, over
-     * all the objects of this process. Zero takes
-     * RAWSTOR_OPTS_MIRROR_RESYNC_RATE or its default, which is no limit.
+     * The most bytes per second the copies between the members of the chunks
+     * send, over all the objects of this process: a resync, a heal, and the
+     * versions copied to a new member. Zero takes
+     * RAWSTOR_OPTS_COPY_RATE or its default, which is no limit.
      */
-    unsigned int mirror_resync_rate;
+    unsigned int copy_rate;
     /**
      * The most bytes per second an export to a file (rawstor_target_export())
      * reads, for each export. Zero takes

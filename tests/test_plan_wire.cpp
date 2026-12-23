@@ -34,6 +34,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -1311,6 +1312,33 @@ TEST(MirrorMoveTest, a_version_is_read_after_the_copies_shrink) {
     EXPECT_EQ(
         read(*o.queue, o.object + "/" + version, RAWSTOR_READONLY), "mirror"
     );
+}
+
+// The copy and the comparison of a version are paced by the copy rate, as the
+// fill of the new member is. The plan's lease is short: it is renewed while a
+// block waits for its turn.
+TEST(MirrorMoveTest, a_version_is_copied_at_the_copy_rate) {
+    MirroredObject o(1, 8868, 3000);
+    const RawstdUUID id = make_id();
+    RawstdUUIDString version;
+    rawstd_uuid_to_string(&id, &version);
+    ASSERT_GT(create_version(*o.queue, o.object + "/" + version), 0);
+
+    RawstorOpts opts{};
+    opts.copy_rate = 4u << 20;
+    ASSERT_EQ(rawstor_opts_initialize(&opts), 0);
+    const auto begin = std::chrono::steady_clock::now();
+    const rawstor::MigrateResult changed =
+        run(*o.queue, rawstor::Target(rawstd::URI::uriv(o.object.c_str()))
+                          .mirrors(*o.queue, 2, 1, 1, {}, {}));
+    const auto elapsed = std::chrono::steady_clock::now() - begin;
+    rawstor_opts_initialize(nullptr);
+
+    EXPECT_EQ(changed.moved, 1u);
+    EXPECT_TRUE(changed.failed.empty());
+    // Three passes over the chunk: the version copied, compared, and the
+    // member filled. The fill alone takes a third of this.
+    EXPECT_GE(elapsed, std::chrono::milliseconds(2000));
 }
 
 // The copy a version was taken on and the one it was copied to hold the same,

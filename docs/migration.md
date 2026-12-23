@@ -35,7 +35,7 @@ document's own numbering (see [Implementation stages](#implementation-stages));
 | `rawstor location drain MDS LOCATION`, `rawstor_location_drain()`, pyrawstor `Location.drain()` | 4 | ✅ | `Location::drain()` (`src/location.cpp`): the entry by its URI, every object it holds migrated off it one after another with the MDS placing the new members; progress per object, Ctrl-C and `cancel` as for `object migrate`, a repeated call takes up what is left; `DrainTest`. Weight 0 first: [Draining a location](#draining-a-location) |
 | `rawstor location drain MDS LOCATION --dead` and `rawstor object migrate TARGET --from LOCATION --dead`, the `dead` argument of `rawstor_location_drain()`, `rawstor_target_migrate()`, `Location.drain()` and `Target.migrate()` | 4 | ✅ | `ChunkMove` (`src/chunk_move.cpp`) never connects to the member on that location, and tells the MDS its release is done instead of sending it; `move_chunk()` (`src/target.cpp`) leaves a chunk whose voters that stay are not a majority as it is, before a plan is made; `MirrorMoveTest` (a location that is declared dead, one that is really gone, a one-copy chunk) |
 | Slots and version members left on a location, in `rawstor location info MDS LOCATION` | 4 | ❌ | `rawstor object list --held-by` shows the objects meanwhile |
-| Progress of a chunk's fill, and the plans in `rawstor object chunks`; `RAWSTOR_OPTS_RECONFIGURE_RATE` | 3 | ❌ | The MDS does not see a fill's position, and the reply of `object chunks` carries no plan; [Executor](#executor) |
+| Progress of a chunk's fill, and the plans in `rawstor object chunks` | 3 | ❌ | The MDS does not see a fill's position, and the reply of `object chunks` carries no plan; [Executor](#executor) |
 | Versions copied to a new member | 5 | ✅ | `ChunkMove::_copy_versions()` (`src/chunk_move.cpp`), `OBJ_PLAN_PUBLISH` records the new members in the version layouts (`ObjectStore::plan_publish()`, `mds/src/store.cpp`); `PlanTest`, `DrainTest`; [Versions](#versions) |
 | Backend / `chunk_meta` format change by migration | 6 | ❌ | [Changing backend or format](#changing-backend-or-metadata-format) |
 
@@ -834,13 +834,12 @@ copy belongs to the account of the object, whoever runs the command.
   most 65,536 disjoint ones; a write needing another is refused `-ENOBUFS` and
   the member is excluded ([Resync across processes](multiattach.md#resync-across-processes)).
   A slow sweep under random writes reaches that limit sooner, so throttling the
-  fill makes it fail and start over. The fill is paced by the same limiter as
-  a resync ([Rate of a copy](mirroring.md#rate-of-a-copy)), with a pacer and a
-  rate of its own, `RAWSTOR_OPTS_RECONFIGURE_RATE`, so that a drain does not
-  take the bandwidth of the foreground I/O. The default is no limit, and a
-  rate low enough to reach the limit above is the operator's to avoid until
-  the record is coarser (ranges merged into fixed blocks once the limit
-  nears), which is not part of this design.
+  fill too much makes it fail and start over. The fill is a resync, so
+  `RAWSTOR_OPTS_COPY_RATE` bounds it, and the versions copied to the member
+  with it ([Rate of a copy](mirroring.md#rate-of-a-copy)). The default is no
+  limit, and a rate low enough to reach the limit above is the operator's to
+  avoid until the record is coarser (ranges merged into fixed blocks once the
+  limit nears), which is not part of this design.
 
 ## Idempotency
 

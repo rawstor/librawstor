@@ -593,7 +593,7 @@ TEST(MultiqueueTest, resync_while_queues_write) {
 // while the queues write.
 TEST(MultiqueueTest, resync_while_queues_write_with_a_rate) {
     RawstorOpts opts{};
-    opts.mirror_resync_rate = 4000u << 20;
+    opts.copy_rate = 4000u << 20;
     ASSERT_EQ(rawstor_opts_initialize(&opts), 0);
     ASSERT_NO_FATAL_FAILURE(
         resync_while_queues_write("00000000-0000-7000-8000-0000000000c8")

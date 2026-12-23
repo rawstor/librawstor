@@ -23,7 +23,7 @@ extern "C" {
 //     unsigned int mirror_resync_lease;
 //     unsigned int insecure;
 //     unsigned int tls_handshake_limit;
-//     unsigned int mirror_resync_rate;
+//     unsigned int copy_rate;
 //     unsigned int export_rate;
 //     unsigned int reconfigure_parallel;
 //     unsigned int reconfigure_attempts;
@@ -76,7 +76,7 @@ unsigned int rawstor_opts_mirror_resync_lease(void);
 
 // The most bytes per second the copy of a resync or a heal sends, over all the
 // objects of the process; 0 is no limit.
-unsigned int rawstor_opts_mirror_resync_rate(void);
+unsigned int rawstor_opts_copy_rate(void);
 
 // How long, in milliseconds, close() of a mirrored object may wait for the
 // resync or heal it runs; 0 ends it at once.
