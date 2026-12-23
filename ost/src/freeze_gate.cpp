@@ -149,6 +149,43 @@ void FreezeGate::_sweep_locked() {
     _sweep_at = std::max<size_t>(64, 2 * _members.size());
 }
 
+FreezeGate::VersionTurn::~VersionTurn() {
+    if (_gate != nullptr) {
+        std::lock_guard<std::mutex> guard(_gate->_mu);
+        _gate->_versions.erase(_version);
+    }
+}
+
+rawstd::Task<void> FreezeGate::take_version(
+    rawio::Queue& queue, const RawstdUUID& id, uint64_t offset,
+    const RawstdUUID& version_id, std::chrono::milliseconds patience,
+    VersionTurn& turn
+) {
+    const Clock::time_point give_up = Clock::now() + patience;
+    std::string version(
+        reinterpret_cast<const char*>(id.bytes), sizeof(id.bytes)
+    );
+    version.append(reinterpret_cast<const char*>(&offset), sizeof(offset));
+    version.append(
+        reinterpret_cast<const char*>(version_id.bytes),
+        sizeof(version_id.bytes)
+    );
+    for (;;) {
+        {
+            std::lock_guard<std::mutex> guard(_mu);
+            if (_versions.insert(version).second) {
+                turn._gate = this;
+                turn._version = version;
+                co_return;
+            }
+        }
+        if (Clock::now() >= give_up) {
+            RAWSTD_THROW_SYSTEM_ERROR(ETIMEDOUT);
+        }
+        co_await queue.timeout(poll_usec);
+    }
+}
+
 FreezeGate::MemberRef
 FreezeGate::member(const RawstdUUID& id, uint64_t offset) {
     const Key key{id, offset};

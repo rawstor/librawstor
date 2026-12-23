@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <memory>
+#include <optional>
 #include <system_error>
 #include <thread>
 #include <vector>
@@ -52,6 +53,44 @@ int error_of(rawstd::Task<void>& task) {
         return e.code().value();
     }
     return 0;
+}
+
+// One request at a time takes a version of a member; others are not held up.
+TEST(FreezeGateTest, a_version_is_taken_by_one_at_a_time) {
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(8);
+    FreezeGate gate;
+    const RawstdUUID id = make_uuid();
+    const RawstdUUID version = make_uuid();
+    std::optional<FreezeGate::VersionTurn> first(std::in_place);
+    rawstd::Task<void> taken =
+        gate.take_version(*queue, id, 0, version, milliseconds(10000), *first);
+    ASSERT_TRUE(run_for(*queue, taken, 1000));
+    taken.get();
+
+    FreezeGate::VersionTurn other_version;
+    FreezeGate::VersionTurn other_member;
+    rawstd::Task<void> a = gate.take_version(
+        *queue, id, 0, make_uuid(), milliseconds(10000), other_version
+    );
+    rawstd::Task<void> b = gate.take_version(
+        *queue, id, 4096, version, milliseconds(10000), other_member
+    );
+    EXPECT_TRUE(run_for(*queue, a, 1000));
+    EXPECT_TRUE(run_for(*queue, b, 1000));
+
+    FreezeGate::VersionTurn impatient;
+    rawstd::Task<void> refused =
+        gate.take_version(*queue, id, 0, version, milliseconds(20), impatient);
+    ASSERT_TRUE(run_for(*queue, refused, 1000));
+    EXPECT_THROW(refused.get(), std::system_error);
+
+    FreezeGate::VersionTurn second;
+    rawstd::Task<void> waiting =
+        gate.take_version(*queue, id, 0, version, milliseconds(10000), second);
+    EXPECT_FALSE(run_for(*queue, waiting, 50));
+    first.reset();
+    ASSERT_TRUE(run_for(*queue, waiting, 1000));
+    waiting.get();
 }
 
 } // namespace
