@@ -1,4 +1,4 @@
-noinst_PROGRAMS = test_primitives test_boundaries
+noinst_PROGRAMS = test_all test_boundaries
 
 
 AM_CXXFLAGS = $(GENERIC_CXXFLAGS) \
@@ -15,21 +15,21 @@ AM_CXXFLAGS = $(GENERIC_CXXFLAGS) \
 AM_LDFLAGS = $(ASAN_LDFLAGS) $(COVERAGE_LDFLAGS)
 
 
-test_primitives_SOURCES = test_primitives.cpp test_devices.cpp test_devices.hpp
-test_primitives_CXXFLAGS = $(AM_CXXFLAGS) -DRAWLOG_TESTING
-test_primitives_LDADD = $(top_builddir)/librawlogstore/src/librawlogstore_test.la \
-                        $(top_builddir)/librawthread/src/librawthread.la \
-                        $(top_builddir)/librawio/src/librawio.la \
-                        $(top_builddir)/librawstd/src/librawstd.la \
-                        $(LIBXXHASH_LIBS)
+test_all_SOURCES = test_store.cpp test_devices.cpp test_devices.hpp
+test_all_CXXFLAGS = $(AM_CXXFLAGS) -DRAWLOG_TESTING
+test_all_LDADD = $(top_builddir)/librawlogstore/src/librawlogstore_test.la \
+                 $(top_builddir)/librawthread/src/librawthread.la \
+                 $(top_builddir)/librawio/src/librawio.la \
+                 $(top_builddir)/librawstd/src/librawstd.la \
+                 $(LIBXXHASH_LIBS)
 
 
 test_boundaries_SOURCES = test_boundaries.cpp test_devices.cpp test_devices.hpp
-test_boundaries_CXXFLAGS = $(test_primitives_CXXFLAGS)
-test_boundaries_LDADD = $(test_primitives_LDADD)
+test_boundaries_CXXFLAGS = $(test_all_CXXFLAGS)
+test_boundaries_LDADD = $(test_all_LDADD)
 
 test: all
-	./test_primitives
+	./test_all
 	./test_boundaries
 
 .PHONY: test
