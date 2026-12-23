@@ -27,6 +27,7 @@ extern "C" {
 //     unsigned int export_rate;
 //     unsigned int reconfigure_parallel;
 //     unsigned int reconfigure_attempts;
+//     unsigned int mirror_resync_close_wait;
 // };
 
 int rawstor_opts_initialize(const struct RawstorOpts* opts);
@@ -76,6 +77,10 @@ unsigned int rawstor_opts_mirror_resync_lease(void);
 // The most bytes per second the copy of a resync or a heal sends, over all the
 // objects of the process; 0 is no limit.
 unsigned int rawstor_opts_mirror_resync_rate(void);
+
+// How long, in milliseconds, close() of a mirrored object may wait for the
+// resync or heal it runs; 0 ends it at once.
+unsigned int rawstor_opts_mirror_resync_close_wait(void);
 
 // The most bytes per second an export to a file reads, for each export; 0 is
 // no limit.

@@ -126,6 +126,9 @@ private:
     // With the transition lock held: records that the member this Chunk
     // brought back, if its resync ended without the rejoin, is excluded; the
     // heal of one still in the set is given up (_release_heal()).
+    // Before close() ends the copy this Chunk owns, waits for it to be over,
+    // for mirror_resync_close_wait at the most.
+    rawstd::Task<void> _resync_drain();
     rawstd::Task<void> _resync_release();
     rawstd::Task<void> _release_heal(size_t idx);
     rawstd::Task<void> _exclude_syncing(size_t idx, bool own);

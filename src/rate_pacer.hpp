@@ -5,9 +5,10 @@
 
 #include <rawstd/coro.hpp>
 
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <list>
+#include <mutex>
 
 namespace rawstor {
 
@@ -19,18 +20,27 @@ namespace rawstor {
  * A copier calls acquire() with the size of the block it is about to move and
  * moves it when the call returns. A call that fits the rate returns at once;
  * one that does not waits, on the caller's own queue, for the time the blocks
- * before it still owe. The time the copy itself takes counts, so a copier
- * whose blocks are slow to move is not waited for at all. An idle time is not
- * saved up: there is no burst after it.
+ * before it still owe. A wait that ends before its turn gives the turn back,
+ * and the ones behind it move up. The time the copy itself takes counts, so a
+ * copier whose blocks are slow to move is not waited for at all. An idle time
+ * is not saved up: there is no burst after it.
  */
 class RatePacer final {
 private:
-    const unsigned int _rate;
-    // When the blocks acquired so far are paid for, on the steady clock.
-    std::atomic<uint64_t> _deadline;
+    // The stretch of time one acquire() has taken, on the steady clock.
+    struct Turn {
+        uint64_t start;
+        uint64_t cost;
+    };
 
-    // Takes the stretch `bytes` need and returns when it begins.
-    uint64_t _reserve(size_t bytes);
+    class Wait;
+
+    const unsigned int _rate;
+    std::mutex _mutex;
+    // When the blocks acquired so far are paid for.
+    uint64_t _deadline;
+    // The turns still waited for, in their order.
+    std::list<Turn> _waiting;
 
 public:
     /**

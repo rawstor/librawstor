@@ -581,6 +581,9 @@ public:
     bool owned_by(const Chunk* chunk) const noexcept { return _owner == chunk; }
     bool announced() const noexcept { return _announced; }
     bool heal() const noexcept { return _heal; }
+    // Regions of region_size() bytes still to copy.
+    size_t remaining() const noexcept { return _remaining; }
+    size_t region_size() const noexcept { return _chunk; }
     bool committing() const noexcept { return _phase.is(Phase::COMMITTING); }
     bool finishing() const noexcept { return _finishing; }
     bool attached(const Chunk* chunk) const noexcept {
@@ -693,6 +696,63 @@ public:
 };
 
 } // namespace rawstor
+
+namespace {
+
+// The bytes the copies close() is waiting for have left to send under the
+// resync rate, over the process, as the rate is.
+class ResyncBudget final {
+private:
+    static std::mutex _mutex;
+    static uint64_t _taken;
+    uint64_t _bytes = 0;
+
+    void _release_locked() noexcept {
+        _taken -= _bytes;
+        _bytes = 0;
+    }
+
+public:
+    ResyncBudget() = default;
+    ResyncBudget(const ResyncBudget&) = delete;
+    ResyncBudget& operator=(const ResyncBudget&) = delete;
+    ~ResyncBudget() {
+        std::lock_guard<std::mutex> lock(_mutex);
+        _release_locked();
+    }
+
+    // Takes `regions` to copy, if they can be sent along with what is taken
+    // already: `room` is what the rate sends in the time left. The first
+    // region goes at once, every other one is paid for.
+    bool take(size_t regions, size_t region_size, double room) noexcept {
+        std::lock_guard<std::mutex> lock(_mutex);
+        _release_locked();
+        const uint64_t bytes = static_cast<uint64_t>(regions) * region_size;
+        const uint64_t all = _taken + bytes;
+        if (all > region_size &&
+            static_cast<double>(all - region_size) > room) {
+            return false;
+        }
+        _bytes = bytes;
+        _taken = all;
+        return true;
+    }
+
+    // Gives back what has been copied since: `regions` are still to copy.
+    void shrink(size_t regions, size_t region_size) noexcept {
+        std::lock_guard<std::mutex> lock(_mutex);
+        const uint64_t bytes = static_cast<uint64_t>(regions) * region_size;
+        if (bytes < _bytes) {
+            _taken -= _bytes - bytes;
+            _bytes = bytes;
+        }
+    }
+};
+
+std::mutex ResyncBudget::_mutex;
+uint64_t ResyncBudget::_taken = 0;
+
+} // namespace
 
 namespace {
 
@@ -1459,6 +1519,83 @@ public:
         }
     }
 };
+
+/*
+ * Lets the copy of a resync or a heal this Chunk owns reach its commit before
+ * close() ends it: nothing of an interrupted copy is carried over, so a writer
+ * whose sessions are shorter than the copy would never bring the member back.
+ * Gives up once mirror_resync_close_wait is over, or as soon as the rest of
+ * the copy does not fit what is left of it.
+ */
+rawstd::Task<void> Chunk::_resync_drain() {
+    if (!_control || _members.size() == 1) {
+        co_return;
+    }
+    MirrorControl& c = *_control;
+
+    using Clock = std::chrono::steady_clock;
+    const Clock::time_point deadline =
+        Clock::now() +
+        std::chrono::milliseconds(rawstor_opts_mirror_resync_close_wait());
+    const uint64_t rate = rawstor_opts_mirror_resync_rate();
+    // A shorter measure says little about the speed of the copy.
+    constexpr auto measure = std::chrono::milliseconds(200);
+    constexpr unsigned int step_ms = 10;
+
+    // The copy being watched, what it had left when first seen, and when.
+    uint64_t generation = 0;
+    size_t first_remaining = 0;
+    Clock::time_point since;
+    ResyncBudget budget;
+
+    for (;;) {
+        const Clock::time_point now = Clock::now();
+        {
+            std::lock_guard<std::mutex> lock(c.mutex());
+            MirrorResync* r = c.resync_locked();
+            // A commit is waited for by _stop_background().
+            if (r == nullptr || !r->owned_by(this) || r->committing() ||
+                r->finishing() || c.frozen() || now >= deadline) {
+                co_return;
+            }
+            const size_t remaining = r->remaining();
+            const std::chrono::duration<double> left = deadline - now;
+            if (r->generation() != generation) {
+                generation = r->generation();
+                first_remaining = remaining;
+                since = now;
+                // Under a rate the copies share it: each takes its bytes out
+                // of what the rate can send in time, or is ended at once and
+                // leaves the rate to those that fit.
+                if (rate > 0 &&
+                    !budget.take(
+                        remaining, r->region_size(), left.count() * rate
+                    )) {
+                    co_return;
+                }
+            }
+            budget.shrink(remaining, r->region_size());
+            // Without one, the speed seen says how long the rest takes.
+            // Client writes clear regions too, which only makes the copy
+            // look faster and the wait end at the deadline.
+            const std::chrono::duration<double> elapsed = now - since;
+            if (rate == 0 && elapsed >= measure &&
+                remaining < first_remaining &&
+                elapsed.count() * remaining / (first_remaining - remaining) >
+                    left.count()) {
+                co_return;
+            }
+        }
+        try {
+            co_await _queue.timeout(step_ms * 1000u);
+        } catch (const std::system_error& e) {
+            rawstd_warning(
+                "Mirror resync: waiting for it stopped: %s\n", e.what()
+            );
+            co_return;
+        }
+    }
+}
 
 void Chunk::_abort_background() noexcept {
     _closing = true;
@@ -4255,8 +4392,16 @@ rawstd::DetachedTask Chunk::_resync_run(uint64_t generation) {
         for (;;) {
             // The pause comes before the region is claimed: a claimed region
             // is one client writes park on. It ends at once when the resync
-            // is over.
-            if (pacer->limited()) {
+            // is over. A sweep with nothing left sends nothing, so it takes
+            // no turn at the rate.
+            bool swept = false;
+            {
+                std::lock_guard<std::mutex> lock(c.mutex());
+                MirrorResync* r = c.resync_locked();
+                swept = r != nullptr && r->generation() == generation &&
+                        r->remaining() == 0;
+            }
+            if (pacer->limited() && !swept) {
                 bool pace_done = false;
                 try {
                     bool paced = co_await rawstd::any(
@@ -6092,6 +6237,11 @@ rawstd::Task<void> Chunk::close(bool clean, bool replaced) {
     // is still closed regardless of a flush failure -- leaking them over
     // it would be worse than reporting the failure alongside an otherwise
     // clean close.
+    // A replacement restarts the copy itself, and a close that is not clean
+    // does not wait for anything.
+    if (clean && !replaced && !superseded()) {
+        co_await _resync_drain();
+    }
     _closing = true;
     // Only a replacement can take over a skipped flush. Decide here,
     // where another queue cannot change the result of the check.

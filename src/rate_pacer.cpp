@@ -6,14 +6,13 @@
 
 #include <algorithm>
 #include <chrono>
-#include <limits>
 
 #include <cerrno>
 
 namespace {
 
-// How often a wait that can be cancelled looks at its flag.
-const uint64_t cancel_poll_usec = 100000;
+// How often a wait looks at its flag, and whether its turn has moved up.
+const uint64_t poll_usec = 100000;
 
 uint64_t now_ns() {
     return static_cast<uint64_t>(
@@ -28,20 +27,46 @@ uint64_t now_ns() {
 
 namespace rawstor {
 
-RatePacer::RatePacer(unsigned int rate) : _rate(rate), _deadline(0) {
-}
+// A turn from its reservation until the wait for it is over, however it ends.
+class RatePacer::Wait final {
+private:
+    RatePacer& _pacer;
+    std::list<Turn>::iterator _turn;
 
-uint64_t RatePacer::_reserve(size_t bytes) {
-    const uint64_t cost = static_cast<uint64_t>(bytes) * 1000000000ull / _rate;
-    const uint64_t now = now_ns();
-    uint64_t deadline = _deadline.load(std::memory_order_relaxed);
-    uint64_t start;
-    do {
-        start = std::max(now, deadline);
-    } while (!_deadline.compare_exchange_weak(
-        deadline, start + cost, std::memory_order_relaxed
-    ));
-    return start;
+public:
+    Wait(RatePacer& pacer, size_t bytes) : _pacer(pacer) {
+        const uint64_t cost =
+            static_cast<uint64_t>(bytes) * 1000000000ull / pacer._rate;
+        std::lock_guard<std::mutex> lock(pacer._mutex);
+        const uint64_t start = std::max(now_ns(), pacer._deadline);
+        _turn = pacer._waiting.insert(pacer._waiting.end(), {start, cost});
+        pacer._deadline = start + cost;
+    }
+
+    Wait(const Wait&) = delete;
+    Wait& operator=(const Wait&) = delete;
+
+    // A turn that has not come yet is given back: the ones taken after it
+    // begin that much earlier.
+    ~Wait() {
+        std::lock_guard<std::mutex> lock(_pacer._mutex);
+        if (_turn->start > now_ns()) {
+            for (auto it = std::next(_turn); it != _pacer._waiting.end();
+                 ++it) {
+                it->start -= _turn->cost;
+            }
+            _pacer._deadline -= _turn->cost;
+        }
+        _pacer._waiting.erase(_turn);
+    }
+
+    uint64_t start() const {
+        std::lock_guard<std::mutex> lock(_pacer._mutex);
+        return _turn->start;
+    }
+};
+
+RatePacer::RatePacer(unsigned int rate) : _rate(rate), _deadline(0) {
 }
 
 rawstd::Task<void> RatePacer::acquire(
@@ -50,21 +75,19 @@ rawstd::Task<void> RatePacer::acquire(
     if (_rate == 0 || bytes == 0) {
         co_return;
     }
-    const uint64_t start = _reserve(bytes);
+    const Wait wait(*this, bytes);
     for (;;) {
         if (cancel != nullptr &&
             __atomic_load_n(cancel, __ATOMIC_RELAXED) != 0) {
             RAWSTD_THROW_SYSTEM_ERROR(ECANCELED);
         }
         const uint64_t now = now_ns();
+        const uint64_t start = wait.start();
         if (now >= start) {
             co_return;
         }
-        const uint64_t longest = cancel != nullptr
-                                     ? cancel_poll_usec
-                                     : std::numeric_limits<unsigned>::max();
         const uint64_t usec =
-            std::clamp<uint64_t>((start - now) / 1000, 1, longest);
+            std::clamp<uint64_t>((start - now) / 1000, 1, poll_usec);
         co_await queue.timeout(static_cast<unsigned int>(usec));
     }
 }

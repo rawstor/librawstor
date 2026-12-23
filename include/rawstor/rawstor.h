@@ -86,6 +86,14 @@ struct RawstorOpts {
      * Zero takes RAWSTOR_OPTS_RECONFIGURE_ATTEMPTS or its default.
      */
     unsigned int reconfigure_attempts;
+    /**
+     * How long, in milliseconds, closing a mirrored object may wait for the
+     * resync or heal it runs to be over, before it ends it: an interrupted
+     * copy starts anew. A copy whose rest does not fit this time is ended at
+     * once. Zero takes RAWSTOR_OPTS_MIRROR_RESYNC_CLOSE_WAIT or its default;
+     * a zero there ends the copy at once, whatever is left of it.
+     */
+    unsigned int mirror_resync_close_wait;
 };
 
 /**

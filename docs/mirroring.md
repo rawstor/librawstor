@@ -544,7 +544,29 @@ sequenceDiagram
     Note over Dst: IN-SYNC, serves reads
 ```
 
-If the client or the target OST crashes mid-resync, the copy's role remains syncing and the resync restarts from scratch (F8). Closing the open that owns the resync aborts it the same way, unless the copy's metadata is already being set: `close()` then waits for the rejoin to finish. A persistent write-intent bitmap (v2) makes it resumable and shrinks the F5 full resync to recently-touched regions.
+If the client or the target OST crashes mid-resync, the copy's role remains syncing and the resync restarts from scratch (F8). Closing the open that owns the resync aborts it the same way once it has waited for it in vain ([below](#closing-while-a-copy-runs)), unless the copy's metadata is already being set: `close()` then waits for the rejoin to finish. A persistent write-intent bitmap (v2) makes it resumable and shrinks the F5 full resync to recently-touched regions.
+
+### Closing while a copy runs
+
+Nothing of an interrupted resync or heal is carried over, so a writer whose
+sessions are shorter than the copy would never bring the member back. A clean
+`close()` of the open that owns the copy therefore waits for it, at most
+`RAWSTOR_OPTS_MIRROR_RESYNC_CLOSE_WAIT` (`mirror_resync_close_wait` in
+`RawstorOpts`, 10 s; `0` in the environment does not wait). It ends the copy at
+once when the rest of it does not fit that time. The chunks of an object close
+together, so the limit is not paid once for each.
+
+- **Under a resync rate** the copies of a process share it. Each closing one
+  takes the bytes it has left out of what the rate sends before its deadline,
+  and gives them back as it copies them;
+  one that finds no room is ended at once, and the rate goes to those that
+  fit. So a close brings back as many members as the limit allows, not none of
+  them for copying all at once.
+- **Without a rate** the time the rest takes is told from the speed seen since
+  the wait began, once that is 200 ms old. A copy that makes no progress at all
+  is waited for the whole time.
+
+A single copy that takes longer than the limit still starts anew at every open.
 
 ### Resync rate
 
@@ -555,16 +577,18 @@ allow, unless `RAWSTOR_OPTS_MIRROR_RESYNC_RATE` (`mirror_resync_rate` in
 loop runs the resync of a returning member and the heal of F5, so one rate
 covers both.
 
-- **Pacing by deadline, not a bucket.** A region is at most `RESYNC_CHUNK`, so
-  the limiter (`RatePacer`, shared with the other copies the process paces:
-  [Rate of a copy](#rate-of-a-copy)) keeps one deadline, when the regions
-  asked for so far are paid for. The sweeper asks for a region with
-  `acquire()` before it copies it: the call takes the stretch `len / rate`
-  from the later of the deadline and now, with a compare-and-swap, and waits
-  on the sweeper's own queue (`queue.timeout()`, as the retry backoff does)
-  until the stretch begins. A region that fits the rate goes at once, so the
-  first one never waits; the time a copy takes counts, and an idle time is
-  not saved up, so there is no burst after it. No mutex, no thread blocked.
+- **Pacing by deadline, not a bucket.** A region is at most `RESYNC_CHUNK`,
+  so the limiter (`RatePacer`, shared with the other copies the process
+  paces: [Rate of a copy](#rate-of-a-copy)) keeps one deadline, when the
+  regions asked for so far are paid for, and the turns still waited for. The
+  sweeper asks for a region with `acquire()` before it copies it: the call
+  takes the stretch `len / rate` from the later of the deadline and now, and
+  waits on the sweeper's own queue (`queue.timeout()`, as the retry backoff
+  does) until the stretch begins. A region that fits the rate goes at once,
+  so the first one never waits; a wait cancelled before its turn gives the
+  turn back, so a resync that ends does not slow the others; the time a copy
+  takes counts, and an idle time is not saved up, so there is no burst after
+  it. A mutex covers the deadline and the turns; no thread waits on it.
 - **One limiter for the process.** Several chunks resync at once (a vhost with
   many objects, a drain); a limit per sweeper would send as many times the
   rate as there are sweepers. The sweepers that run together share one
@@ -698,7 +722,8 @@ Writers adopt the role and owner at their next `-ESTALE`. The owner renews
 the register during the copy. If its ballot stops moving for a whole
 `mirror_resync_lease`, another writer restarts the heal with a new owner
 and epoch. The new run resets the target's record of client writes and
-copies from the beginning. An owner that closes before its heal is over gives
+copies from the beginning. An owner that closes before its heal is over, having
+[waited for it](#closing-while-a-copy-runs), gives
 it up: the copy stays `HEALING` with no owner, and the next open, or a writer
 that goes on, restarts the heal without waiting out the lease. An interrupted
 `HEALING` copy remains in the quorum but cannot serve reads or act as a
