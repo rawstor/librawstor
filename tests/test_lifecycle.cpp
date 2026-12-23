@@ -449,6 +449,52 @@ TEST(FileLifecycleTest, create_version_copies_data) {
     EXPECT_EQ(target_remove(*queue, live), 0);
 }
 
+// Partial files and a meta without data are no version: one is created over
+// them, and removed with them.
+TEST(FileLifecycleTest, version_is_created_over_partial_files) {
+    rawstor::tests::TmpDir dir;
+    rawstd::URI location_uri(dir.uri());
+    std::string uuid = "00000000-0000-7000-8000-0000000000e2";
+    std::string version_id = "00000000-0000-7000-8000-0000000000e3";
+    std::string live = rawstd::URI(location_uri, uuid).str();
+    std::string version_target =
+        rawstd::URI(rawstd::URI(live), version_id).str();
+
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(2);
+    RawstorObjectSpec spec{};
+    spec.size = 4096;
+    spec.width = 1;
+    ASSERT_EQ(target_create(*queue, live, spec), 0);
+
+    const std::filesystem::path version_dir =
+        dir.path() / uuid / "0" / version_id;
+    auto leave = [&] {
+        std::filesystem::create_directories(version_dir);
+        for (const char* name :
+             {"meta", "data.partial.1.1", "meta.partial.1.1"}) {
+            std::ofstream((version_dir / name).string()) << "x";
+        }
+    };
+
+    leave();
+    std::string created(65536, '\0');
+    ssize_t res = rawstor::tests::sync_run(&*queue, [&](auto cb, void* data) {
+        return rawstor_target_create_version(
+            queue.get(), live.c_str(), version_id.c_str(), created.data(),
+            created.size(), cb, data
+        );
+    });
+    ASSERT_GT(res, 0);
+    EXPECT_TRUE(std::filesystem::exists(version_dir / "data"));
+    EXPECT_FALSE(std::filesystem::exists(version_dir / "data.partial.1.1"));
+    EXPECT_EQ(target_remove(*queue, version_target), 0);
+
+    leave();
+    EXPECT_EQ(target_remove(*queue, version_target), 0);
+    EXPECT_FALSE(std::filesystem::exists(version_dir));
+    EXPECT_EQ(target_remove(*queue, live), 0);
+}
+
 // Removing the live chunk removes its versions with it, like the other
 // backends with native versions do.
 TEST(FileLifecycleTest, remove_removes_versions) {

@@ -109,6 +109,32 @@ bool remove_staging(
     return !staging.empty();
 }
 
+// Removes the partial files in a version's directory: they are no part of a
+// version, and would keep the directory from being replaced or removed. True
+// if there was one.
+bool remove_partial_files(const std::string& version_dir) {
+    std::vector<std::filesystem::path> partial;
+    std::error_code ec;
+    for (const auto& entry :
+         std::filesystem::directory_iterator(version_dir, ec)) {
+        std::string name = entry.path().filename().string();
+        if (name.rfind("data.partial.", 0) == 0 ||
+            name.rfind("meta.partial.", 0) == 0) {
+            partial.push_back(entry.path());
+        }
+    }
+    if (ec && ec != std::errc::no_such_file_or_directory) {
+        RAWSTD_THROW_SYSTEM_ERROR(ec.value());
+    }
+    for (const auto& path : partial) {
+        std::filesystem::remove(path, ec);
+        if (ec) {
+            RAWSTD_THROW_SYSTEM_ERROR(ec.value());
+        }
+    }
+    return !partial.empty();
+}
+
 // The versions kept in a chunk's directory: the UUID-named subdirectories
 // that hold a `data` file (one still being created has none yet).
 std::vector<RawstdUUID> versions_in(const std::string& target_dir) {
@@ -889,7 +915,9 @@ rawstd::Task<void> Backend::create_version(
             }
             errno = 0;
             if (!std::filesystem::exists(target, ec)) {
-                // What an interrupted removal left is not a version.
+                // What an interrupted attempt or removal left there is not a
+                // version.
+                remove_partial_files(version_dir);
                 if (unlink(meta_target.c_str()) == -1 && errno != ENOENT) {
                     RAWSTD_THROW_ERRNO();
                 }
@@ -940,6 +968,7 @@ rawstd::Task<void> Backend::remove_version(
     bool found = remove_staging(
         get_target_dir(location_path, uuid_string, offset), version_string
     );
+    found = remove_partial_files(version_dir) || found;
     found = std::filesystem::remove(version_dir + "/data", ec) || found;
     if (ec) {
         RAWSTD_THROW_SYSTEM_ERROR(ec.value());
