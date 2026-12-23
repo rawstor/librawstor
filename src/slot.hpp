@@ -131,7 +131,7 @@ private:
     // How many times _reconnect() has replaced _backend.
     uint64_t _reconnects;
 
-    // Set while the last reconnect has failed: the server is out of reach.
+    // Set when a reconnect could not reach the server, until one succeeds.
     bool _unreachable = false;
 
     // How many times a reconnect has succeeded while _unreachable.
