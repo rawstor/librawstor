@@ -900,6 +900,9 @@ TEST(OstIOTest, reconnect_after_an_outage_ends_the_backoff_waits) {
         rawstd_uuid_from_string(&id, "00000000-0000-7000-8000-000000000000"), 0
     );
 
+    // A retried meta() reads its arguments again: they outlive the call here.
+    const RawstdUUID no_version{};
+
     {
         rawstor::tests::Session s(server);
         s.cmd_meta(RAWSTOR_MAGIC, 0, -EIO, clean_meta_1mb);
@@ -915,7 +918,8 @@ TEST(OstIOTest, reconnect_after_an_outage_ends_the_backoff_waits) {
     }
     std::unique_ptr<rawstor::Slot> slot = create.get();
 
-    rawstd::Task<std::vector<RawstorObjectMeta>> first = slot->meta(id, 0);
+    rawstd::Task<std::vector<RawstorObjectMeta>> first =
+        slot->meta(id, 0, no_version);
     bool parked = false;
     for (int i = 0; i < 100 && !parked && !first.done(); ++i) {
         try {
@@ -933,7 +937,8 @@ TEST(OstIOTest, reconnect_after_an_outage_ends_the_backoff_waits) {
         s.cmd_meta(RAWSTOR_MAGIC, 0, 0, clean_meta_1mb);
         s.cmd_meta(RAWSTOR_MAGIC, 1, 0, clean_meta_1mb);
 
-        rawstd::Task<std::vector<RawstorObjectMeta>> second = slot->meta(id, 0);
+        rawstd::Task<std::vector<RawstorObjectMeta>> second =
+            slot->meta(id, 0, no_version);
         auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         while ((!first.done() || !second.done()) &&
                std::chrono::steady_clock::now() < until) {
