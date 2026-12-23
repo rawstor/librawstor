@@ -78,6 +78,12 @@ public:
 
     std::string str() const;
 
+    // A failed device remains attached until its handles are closed.
+    virtual bool device_faulted() const noexcept { return false; }
+
+    // An EIO reply can arrive on a fully operational connection.
+    virtual bool receiving_replies() const noexcept { return false; }
+
     inline const rawstd::URI& location() const noexcept { return _location; }
 
     inline int fd() const noexcept { return _fd; }
