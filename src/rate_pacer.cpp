@@ -30,10 +30,12 @@ uint64_t now_ns() {
 namespace rawstor {
 
 // A turn from its reservation until the wait for it is over, however it ends.
+// A turn not taken is given back.
 class RatePacer::Wait final {
 private:
     RatePacer& _pacer;
     std::list<Turn>::iterator _turn;
+    bool _taken = false;
 
 public:
     Wait(RatePacer& pacer, size_t bytes) : _pacer(pacer) {
@@ -48,11 +50,11 @@ public:
     Wait(const Wait&) = delete;
     Wait& operator=(const Wait&) = delete;
 
-    // A turn that has not come yet is given back: the ones taken after it
-    // begin that much earlier.
+    // With a turn given back, the ones reserved after it begin that much
+    // earlier.
     ~Wait() {
         std::lock_guard<std::mutex> lock(_pacer._mutex);
-        if (_turn->start > now_ns()) {
+        if (!_taken) {
             for (auto it = std::next(_turn); it != _pacer._waiting.end();
                  ++it) {
                 it->start -= _turn->cost;
@@ -61,6 +63,8 @@ public:
         }
         _pacer._waiting.erase(_turn);
     }
+
+    void take() noexcept { _taken = true; }
 
     uint64_t start() const {
         std::lock_guard<std::mutex> lock(_pacer._mutex);
@@ -78,7 +82,7 @@ rawstd::Task<void> RatePacer::acquire(
     if (_rate == 0 || bytes == 0) {
         co_return;
     }
-    const Wait wait(*this, bytes);
+    Wait wait(*this, bytes);
     for (;;) {
         if (cancel != nullptr &&
             __atomic_load_n(cancel, __ATOMIC_RELAXED) != 0) {
@@ -90,6 +94,7 @@ rawstd::Task<void> RatePacer::acquire(
         const uint64_t now = now_ns();
         const uint64_t start = wait.start();
         if (now >= start) {
+            wait.take();
             co_return;
         }
         const uint64_t usec =

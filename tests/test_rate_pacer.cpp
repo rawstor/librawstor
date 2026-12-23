@@ -3,11 +3,13 @@
 #include <rawio/queue.hpp>
 
 #include <rawstd/coro.hpp>
+#include <rawstd/gpp.hpp>
 
 #include <gtest/gtest.h>
 
 #include <chrono>
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <system_error>
 #include <thread>
@@ -221,6 +223,27 @@ TEST(RatePacerTest, a_wait_ends_when_its_flag_is_set) {
     } catch (const std::system_error& e) {
         EXPECT_EQ(e.code().value(), ECANCELED);
     }
+}
+
+TEST(RatePacerTest, a_turn_given_up_after_its_start_is_given_back) {
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(4);
+    rawstor::RatePacer pacer(mib);
+    const std::function<rawstd::Task<void>()> fail =
+        []() -> rawstd::Task<void> {
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        co_return;
+    };
+
+    // The first turn has come at once, and a second is owed for it
+    // only if it is taken.
+    rawstd::Task<void> first = pacer.acquire(*queue, mib, nullptr, &fail);
+    ASSERT_TRUE(first.done());
+    EXPECT_THROW(first.get(), std::system_error);
+
+    rawstd::Task<void> second = pacer.acquire(*queue, mib);
+    EXPECT_TRUE(second.done());
+    ASSERT_TRUE(run_for(*queue, second, std::chrono::seconds(5)));
+    second.get();
 }
 
 } // namespace

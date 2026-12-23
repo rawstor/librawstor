@@ -1331,12 +1331,14 @@ TEST(MirrorMoveTest, versions_are_copied_at_the_copy_rate) {
     RawstorOpts opts{};
     opts.copy_rate = 2u << 20;
     ASSERT_EQ(rawstor_opts_initialize(&opts), 0);
+    struct Restore {
+        ~Restore() { rawstor_opts_initialize(nullptr); }
+    } restore;
     const auto begin = std::chrono::steady_clock::now();
     const rawstor::MigrateResult changed =
         run(*o.queue, rawstor::Target(rawstd::URI::uriv(o.object.c_str()))
                           .mirrors(*o.queue, 2, 1, 1, {}, {}));
     const auto elapsed = std::chrono::steady_clock::now() - begin;
-    rawstor_opts_initialize(nullptr);
 
     EXPECT_EQ(changed.moved, 1u);
     EXPECT_TRUE(changed.failed.empty());

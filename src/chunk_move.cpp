@@ -804,6 +804,9 @@ rawstd::Task<void> ChunkMove::_copy_versions() {
                 if (holders[i].str() == gone) {
                     continue;
                 }
+                // Outside the try: a plan that is no longer this run's is not
+                // a copy that cannot be read, and another one is not tried.
+                co_await _renew();
                 try {
                     co_await _copy_version(
                         *member, holders[i], version_id, size
