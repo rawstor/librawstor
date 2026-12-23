@@ -290,8 +290,9 @@ struct Slot::CopyState {
      * A write is admitted under the current generation and counted there
      * until it completes; raise_epoch() moves to the next generation and
      * waits for the previous one to drain, so nothing admitted under the
-     * old configuration lands once the new one is recorded. Reads only check
-     * the epoch at admission.
+     * old configuration lands once the new one is recorded, the writes to a
+     * copy that had no record (epoch 0) included. Reads only check the epoch
+     * at admission.
      */
 
     // Raises the known epoch to `epoch` without waiting for anything:
@@ -374,9 +375,6 @@ void Slot::CopyState::learn_epoch(uint64_t epoch) noexcept {
 }
 
 bool Slot::CopyState::admit(uint64_t epoch, uint64_t& generation) noexcept {
-    if (epoch == 0) {
-        return true;
-    }
     for (;;) {
         uint64_t g = _generation.load();
         if (stale(epoch)) {
@@ -595,11 +593,8 @@ public:
     // EOPNOTSUPP if a request stamped with an epoch reaches a server with no
     // copy of its own to fence on.
     int admit(const std::shared_ptr<CopyState>& member, uint64_t epoch) {
-        if (epoch == 0) {
-            return member && member->stale(epoch) ? ESTALE : 0;
-        }
         if (!member) {
-            return EOPNOTSUPP;
+            return epoch == 0 ? 0 : EOPNOTSUPP;
         }
         uint64_t generation = 0;
         if (!member->admit(epoch, generation)) {

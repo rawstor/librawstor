@@ -30,6 +30,17 @@ const unsigned int fill_renew_polls = 10;
 const unsigned int fill_resync_failures = 3;
 const unsigned int fill_unreachable_polls = 600;
 
+// A version is copied in blocks of this size, and the lease of its plan is
+// renewed after this many.
+const size_t version_block = 1024 * 1024;
+const unsigned int version_renew_blocks = 64;
+
+bool zeros(const std::vector<char>& data, size_t size) {
+    return std::all_of(data.begin(), data.begin() + size, [](char c) {
+        return c == 0;
+    });
+}
+
 bool same(const uint8_t (&a)[16], const uint8_t (&b)[16]) {
     return memcmp(a, b, 16) == 0;
 }
@@ -71,6 +82,33 @@ RawstorObjectMemberRole kept_role(const RawstorObjectMeta& meta) {
 
 // Thrown out of an abort that finds the commit under way.
 struct Committed {};
+
+// The locations of the copies of the version of the chunk at `offset`, of
+// the targets of all of them.
+std::vector<rawstd::URI> holders_of(
+    const std::vector<rawstd::URI>& targets, const RawstdUUID& object_id,
+    uint64_t offset, const RawstdUUID& version_id
+) {
+    RawstdUUIDString object_string;
+    rawstd_uuid_to_string(&object_id, &object_string);
+    RawstdUUIDString version_string;
+    rawstd_uuid_to_string(&version_id, &version_string);
+    std::ostringstream oss;
+    oss << "/" << object_string << "/" << std::hex << offset << "/"
+        << version_string;
+    const std::string suffix = oss.str();
+
+    std::vector<rawstd::URI> ret;
+    for (const rawstd::URI& target : targets) {
+        // Without the revision the layout may name.
+        std::string uri = target.str();
+        uri.erase(std::min(uri.find('?'), uri.size()));
+        if (uri.ends_with(suffix)) {
+            ret.emplace_back(uri.substr(0, uri.size() - suffix.size()));
+        }
+    }
+    return ret;
+}
 
 } // namespace
 
@@ -594,6 +632,189 @@ rawstd::Task<void> ChunkMove::_settle() {
     );
 }
 
+rawstd::Task<void> ChunkMove::_copy_version(
+    const Member& member, const rawstd::URI& from, const RawstdUUID& version_id,
+    uint64_t size
+) {
+    std::unique_ptr<Slot> source = co_await Slot::create(_queue, from);
+    std::unique_ptr<Slot> copy;
+    std::unique_ptr<Slot> taken;
+    std::exception_ptr error;
+    try {
+        // A version is read under the epoch its record was taken at.
+        const uint64_t source_epoch =
+            (co_await source->open(
+                 RawstdUUID{}, _plan.object_id, _plan.offset, RAWSTOR_READONLY,
+                 version_id
+             ))
+                .config.epoch;
+        copy = co_await Slot::create(_queue, member.location);
+        co_await copy->open(
+            RawstdUUID{}, _plan.object_id, _plan.offset, 0, RawstdUUID{}
+        );
+        std::vector<char> data(version_block);
+        unsigned int blocks = 0;
+        for (uint64_t at = 0; at < size; at += version_block) {
+            const size_t n = std::min<uint64_t>(version_block, size - at);
+            if (co_await source->pread(data.data(), n, at, source_epoch) != n) {
+                RAWSTD_THROW_SYSTEM_ERROR(EIO);
+            }
+            // The copy holds the version before this one: a block of zeros
+            // has to be written as well.
+            const size_t written =
+                zeros(data, n)
+                    ? co_await copy->write_zeroes(n, at, true, false, 0)
+                    : co_await copy->pwrite(data.data(), n, at, false, 0);
+            if (written != n) {
+                RAWSTD_THROW_SYSTEM_ERROR(EIO);
+            }
+            if (++blocks % version_renew_blocks == 0) {
+                _check_cancelled();
+                co_await _renew();
+            }
+        }
+        co_await copy->flush(0);
+        try {
+            co_await copy->create_version(
+                _plan.object_id, _plan.offset, version_id
+            );
+        } catch (const std::system_error& e) {
+            // Taken by an earlier run: compared below as any other.
+            if (e.code().value() != EEXIST) {
+                throw;
+            }
+        }
+
+        // A version never changes once taken, so what it holds is checked
+        // once for all: an earlier owner of the plan that woke up may have
+        // been writing the copy while this one did.
+        taken = co_await Slot::create(_queue, member.location);
+        const uint64_t taken_epoch =
+            (co_await taken->open(
+                 RawstdUUID{}, _plan.object_id, _plan.offset, RAWSTOR_READONLY,
+                 version_id
+             ))
+                .config.epoch;
+        std::vector<char> held(version_block);
+        blocks = 0;
+        bool equal = true;
+        for (uint64_t at = 0; equal && at < size; at += version_block) {
+            const size_t n = std::min<uint64_t>(version_block, size - at);
+            if (co_await source->pread(data.data(), n, at, source_epoch) != n ||
+                co_await taken->pread(held.data(), n, at, taken_epoch) != n) {
+                RAWSTD_THROW_SYSTEM_ERROR(EIO);
+            }
+            equal = memcmp(data.data(), held.data(), n) == 0;
+            if (++blocks % version_renew_blocks == 0) {
+                _check_cancelled();
+                co_await _renew();
+            }
+        }
+        if (!equal) {
+            // It stays where it is: a removal cannot be fenced, and one that
+            // came late would take the copy a later owner recorded. It goes
+            // with the added member when the plan is given up.
+            rawstd_error(
+                "The version copied to %s differs from its source\n",
+                member.location.str().c_str()
+            );
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        }
+    } catch (...) {
+        error = std::current_exception();
+    }
+    for (Slot* slot : {taken.get(), copy.get(), source.get()}) {
+        if (slot == nullptr) {
+            continue;
+        }
+        try {
+            co_await slot->close();
+        } catch (const std::exception& e) {
+            rawstd_warning("ChunkMove: %s\n", e.what());
+        }
+    }
+    if (error) {
+        std::rethrow_exception(error);
+    }
+}
+
+rawstd::Task<void> ChunkMove::_copy_versions() {
+    // None is created or removed while the plan is in flight.
+    const std::vector<RawstdUUID> versions =
+        co_await _mds->list_versions(_plan.object_id, _plan.offset);
+    if (versions.empty()) {
+        co_return;
+    }
+    // A member with no record of the register has had nothing written to it
+    // but versions. One with a record was added after they were copied, and
+    // takes live writes.
+    std::vector<const Member*> blank;
+    uint64_t size = 0;
+    for (Member& member : _members) {
+        if (!member.added() || member.role != RAWSTOR_MEMBER_DATA) {
+            continue;
+        }
+        if (!member.slot) {
+            RAWSTD_THROW_SYSTEM_ERROR(ENOTCONN);
+        }
+        const auto metas =
+            co_await member.slot->meta(_plan.object_id, _plan.offset);
+        if (metas.at(0).config.epoch == 0) {
+            size = metas.at(0).spec.size;
+            blank.push_back(&member);
+        }
+    }
+    if (blank.empty()) {
+        co_return;
+    }
+    std::string gone;
+    for (const Member& member : _members) {
+        if (_is_dead(member)) {
+            gone = member.location.str();
+        }
+    }
+    for (const RawstdUUID& version_id : versions) {
+        _check_cancelled();
+        co_await _renew();
+        const std::vector<rawstd::URI> holders = holders_of(
+            co_await _mds->resolve_targets(_plan.object_id, version_id),
+            _plan.object_id, _plan.offset, version_id
+        );
+        // A version taken before the object grew to this chunk has none.
+        if (holders.empty()) {
+            continue;
+        }
+        for (const Member* member : blank) {
+            // Any copy of the version will do.
+            std::exception_ptr error = std::make_exception_ptr(
+                std::system_error(
+                    ENOTCONN, std::generic_category(),
+                    "No copy of a version can be read"
+                )
+            );
+            for (size_t i = 0; error && i < holders.size(); ++i) {
+                if (holders[i].str() == gone) {
+                    continue;
+                }
+                try {
+                    co_await _copy_version(
+                        *member, holders[i], version_id, size
+                    );
+                    error = nullptr;
+                } catch (const std::system_error& e) {
+                    if (e.code().value() == ECANCELED) {
+                        throw;
+                    }
+                    error = std::current_exception();
+                }
+            }
+            if (error) {
+                std::rethrow_exception(error);
+            }
+        }
+    }
+}
+
 rawstd::Task<void> ChunkMove::_fill() {
     bool any = false;
     std::vector<rawstd::URI> locations;
@@ -743,6 +964,8 @@ rawstd::Task<void> ChunkMove::run(const RawstdUUID& account) {
         if (_plan.state == mds::PlanState::CREATED) {
             _check_cancelled();
             co_await _allocate(account);
+            _check_cancelled();
+            co_await _copy_versions();
             _check_cancelled();
             // A commit found under way has its members filled already.
             if (!co_await _add()) {

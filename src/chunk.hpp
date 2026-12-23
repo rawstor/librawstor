@@ -328,6 +328,10 @@ private:
     // sockets/registrations safely on its own, the same safety net
     // Backend's own destructor already is for a Slot torn down this way
     // instead of via close().
+    // A version never changes once taken, so its copies are not compared:
+    // whatever membership their records were taken under, each of them serves.
+    void _initialize_version();
+
     void _reconcile_sync_set();
 
     // Returns once DIRTY is durably recorded on the in-sync members; the
@@ -565,6 +569,17 @@ public:
     // is the physical chunk size reported by its members. The member at
     // `excluded`, a location that is gone, is never connected to: it stays a
     // member, unreachable.
+    // The locations of the data copies of the chunk that hold every write
+    // acknowledged so far, as a read-only open of `locations` finds them: the
+    // ones a version is taken on. A copy left out of the sync set or one
+    // being healed is not among them. Errors as that open's own.
+    static rawstd::Task<std::vector<rawstd::URI>> current_copies(
+        rawio::Queue& queue, const std::vector<rawstd::URI>& locations,
+        const RawstdUUID& id, uint64_t offset,
+        std::optional<rawstd::URI> mds = std::nullopt,
+        const RawstdUUID& published = {}
+    );
+
     static rawstd::Task<std::unique_ptr<Chunk>> create(
         rawio::Queue& queue, const std::vector<rawstd::URI>& locations,
         const RawstdUUID& id, uint64_t offset, int flags,
@@ -576,7 +591,7 @@ public:
 
     Chunk(
         Private, rawio::Queue& queue, const RawstdUUID& id, uint64_t offset,
-        bool readonly, bool force, RawstorObjectSpec spec,
+        bool readonly, bool force, bool version, RawstorObjectSpec spec,
         const RawstdUUID& owner, std::vector<Member> members,
         std::shared_ptr<MirrorControl> control, std::optional<rawstd::URI> mds,
         std::vector<RawstorObjectConfig> record_configs

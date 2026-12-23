@@ -1034,11 +1034,34 @@ TEST_F(DrainTest, a_trailing_slash_names_the_same_location) {
     EXPECT_EQ(held_by(_old), 0u);
 }
 
-// A version keeps its copy where it is: the run is not reported as done.
-TEST_F(DrainTest, a_location_with_a_version_on_it_is_not_reported_drained) {
-    ASSERT_GT(create_version(*_queue, object()), 0);
-    EXPECT_EQ(drain(_old.str()), -ECANCELED);
-    EXPECT_EQ(held_by(_old), 1u);
+// The versions of a chunk move with it, each with what it held: a block of
+// zeros included, which is written over the version copied before.
+TEST_F(DrainTest, the_versions_on_a_location_move_with_the_object) {
+    std::vector<std::pair<std::string, std::string>> versions;
+    for (const std::string& held :
+         {std::string("before"), std::string(6, '\0'), std::string("third!")}) {
+        write(*_queue, object(), held);
+        const RawstdUUID id = make_id();
+        RawstdUUIDString version;
+        rawstd_uuid_to_string(&id, &version);
+        ASSERT_GT(create_version(*_queue, object() + "/" + version), 0);
+        versions.emplace_back(version, held);
+    }
+    write(*_queue, object(), "after!");
+
+    EXPECT_EQ(drain(_old.str()), 1);
+    EXPECT_EQ(held_by(_old), 0u);
+    EXPECT_TRUE(gone(_old));
+    EXPECT_EQ(read(*_queue, object()), "after!");
+    for (const auto& [version, held] : versions) {
+        EXPECT_EQ(
+            read(*_queue, object() + "/" + version, RAWSTOR_READONLY), held
+        );
+        EXPECT_EQ(
+            read(*_queue, copy_target(_new) + "/" + version, RAWSTOR_READONLY),
+            held
+        );
+    }
 }
 
 // An object another operation holds is skipped, and the ones after it move.
@@ -1271,6 +1294,95 @@ TEST(MirrorMoveTest, the_witness_of_a_mirrored_chunk_is_replaced) {
 // 2 -> 3 copies: a copy is added and the witness, not needed any more, goes.
 TEST(MirrorMoveTest, a_third_copy_replaces_the_witness) {
     mirrors_change(2, 3, 3, 8888);
+}
+
+// A version outlives the copies it was taken over: it is read from the fewer
+// that hold it now.
+TEST(MirrorMoveTest, a_version_is_read_after_the_copies_shrink) {
+    MirroredObject o(2, 8882);
+    const RawstdUUID id = make_id();
+    RawstdUUIDString version;
+    rawstd_uuid_to_string(&id, &version);
+    ASSERT_GT(create_version(*o.queue, o.object + "/" + version), 0);
+    const rawstor::MigrateResult changed =
+        run(*o.queue, rawstor::Target(rawstd::URI::uriv(o.object.c_str()))
+                          .mirrors(*o.queue, 1, 1, 1, {}, {}));
+    EXPECT_EQ(changed.moved, 1u);
+    EXPECT_EQ(
+        read(*o.queue, o.object + "/" + version, RAWSTOR_READONLY), "mirror"
+    );
+}
+
+// The copy a version was taken on and the one it was copied to hold the same,
+// and either serves it alone.
+TEST(MirrorMoveTest, a_copied_version_is_served_without_the_others) {
+    MirroredObject o(1, 8880);
+    const RawstdUUID id = make_id();
+    RawstdUUIDString version;
+    rawstd_uuid_to_string(&id, &version);
+    ASSERT_GT(create_version(*o.queue, o.object + "/" + version), 0);
+    const rawstor::MigrateResult changed =
+        run(*o.queue, rawstor::Target(rawstd::URI::uriv(o.object.c_str()))
+                          .mirrors(*o.queue, 2, 1, 1, {}, {}));
+    EXPECT_EQ(changed.moved, 1u);
+    for (const auto& slot : o.layout().slots) {
+        if (slot.member_role != RAWSTOR_MEMBER_DATA) {
+            continue;
+        }
+        const std::string copy =
+            rawstor::mds::slot_location(slot).str() + "/" + o.text;
+        EXPECT_EQ(
+            read(*o.queue, copy + "/" + version, RAWSTOR_READONLY), "mirror"
+        ) << copy;
+    }
+}
+
+// A copy that missed a write is left out of the sync set: a version is not
+// taken on it, whether named by the object or by its copies.
+TEST(MirrorMoveTest, a_version_is_not_taken_on_a_copy_left_behind) {
+    MirroredObject o(3, 8878);
+    const auto layout = o.layout();
+    ASSERT_EQ(layout.slots.size(), 3u);
+    std::vector<std::string> copies;
+    size_t behind = layout.slots.size();
+    for (const auto& slot : layout.slots) {
+        const rawstd::URI location = rawstor::mds::slot_location(slot);
+        // One of the copies the client opens itself.
+        if (location.scheme() == "file") {
+            behind = copies.size();
+        }
+        copies.push_back(location.str() + "/" + o.text);
+    }
+    ASSERT_LT(behind, copies.size());
+    const std::string gone =
+        rawstor::mds::slot_location(layout.slots[behind]).path().str();
+    std::filesystem::rename(gone, gone + ".gone");
+    write(*o.queue, o.object, "newer!");
+    std::filesystem::rename(gone + ".gone", gone);
+
+    // Named by the object, then by its copies.
+    for (bool by_copies : {false, true}) {
+        const RawstdUUID id = make_id();
+        RawstdUUIDString version;
+        rawstd_uuid_to_string(&id, &version);
+        std::string target = o.object + "/" + version;
+        if (by_copies) {
+            target = copies[0] + "/0/" + version + "," + copies[1] + "/0/" +
+                     version + "," + copies[2] + "/0/" + version;
+        }
+        ASSERT_GT(create_version(*o.queue, target), 0);
+        for (size_t i = 0; i < copies.size(); ++i) {
+            const std::string copy = copies[i] + "/0/" + version;
+            if (i == behind) {
+                EXPECT_THROW(
+                    read(*o.queue, copy, RAWSTOR_READONLY), std::system_error
+                ) << copy;
+            } else {
+                EXPECT_EQ(read(*o.queue, copy, RAWSTOR_READONLY), "newer!")
+                    << copy;
+            }
+        }
+    }
 }
 
 // 3 -> 2 copies: a copy goes and a witness comes.

@@ -611,6 +611,9 @@ public:
      * get its members. Repeating it, or after the plan is closed, answers the
      * same;
      * ESTALE for another generation, EINVAL for a plan that was aborted.
+     * The data members the plan adds, which the executor has copied the
+     * versions of the chunk to, enter their layouts: ETXTBSY if a version
+     * would be left with no copy.
      */
     Plan plan_publish(
         const RawstdUUID& idempotency_key, const RawstdUUID& plan_id,

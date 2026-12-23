@@ -845,6 +845,13 @@ of one member may be connected to any of them.
 - **The lease** is what keeps a holder that died between `FREEZE` and `THAW`
   from stopping the writers for good: when it runs out the member thaws by
   itself, and the late `THAW` reports it.
+- **One `CREATE_VERSION` of a version at a time.** A request without a `FREEZE`
+  of its own takes the barrier itself and removes the version again if the
+  barrier ran out before the version existed. Another request for the same
+  version of the same member waits until it is done (`-ETIMEDOUT` after 30 s),
+  so one that answers success, or `-EEXIST`, never has the version removed
+  behind it. Nor does a request remove a version that was there before it: a
+  `file://` store answers success for one.
 - **Where it is taken.** `Target::create_version()` freezes all DATA members
   of its target around the CoW, a witness excluded (it holds no data). An
   `mds://` object needs more: `mds::Backend::create_version()` freezes every
@@ -903,9 +910,13 @@ implemented).
 - **In-sync versions are immutable → they never resync.** A member that was
   STALE at version time simply does not have that version; rejoin/resync
   covers the live version only (v1).
-- **Degraded objects:** the version is taken on the IN-SYNC members only and
-  `versions[version_id].members` records exactly who holds it. Version reads
-  route only to recorded members. A version may therefore have less
+- **Degraded objects:** the version is taken on the IN-SYNC members only (a
+  member left out of the sync set or being healed is not one), as the members
+  record it under the barrier, and `versions[version_id].members` records
+  exactly who holds it. Every copy of a version therefore holds the same. Version reads
+  route only to recorded members, and any reachable one serves whatever
+  membership its record was taken under; without `RAWSTOR_FORCE` a majority
+  of the version's copies has to be reachable. A version may therefore have less
   redundancy than the object policy; this is surfaced in status, not silently
   repaired (v1; a repair = copy of an immutable version, safe to add later).
 - **Deletion:** MDS unregisters first (no new readers), then fan-out destroy
@@ -916,9 +927,10 @@ implemented).
   write barrier, `rawstor version create` copies each member's `data` and `meta` to
   `<id>/<offset>/<version_id>/` (no sharing). The copy runs on the member's
   event loop one 1 MiB block at a time, keeps the source's holes, and is
-  synced; it is staged in files unique to the attempt and renamed into place
-  (`data` last), so a half copy is never taken for a version and concurrent
-  attempts at one version do not touch each other's files. Such a version
+  synced; both files are staged in a directory unique to the attempt, which is
+  then renamed to the version's, so a version is there whole or not at all. The
+  rename does not replace a directory that holds anything: a late attempt never
+  replaces a version that is there. Such a version
   opens read-only like any other. Removing the live chunk removes its
   versions with it.
 

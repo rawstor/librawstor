@@ -1190,6 +1190,10 @@ record for every such copy of the object's chunks that is not released yet, so
 that an executor needs no plan id to finish what another one left. The records
 of a removed object stay, for an administrator: it has no owner any more.
 
+`OBJ_PLAN_PUBLISH` adds the data members the plan adds to the layouts of the
+chunk's versions, so the executor copies the versions to them first. It is
+`-ETXTBSY` if a version would be left with no copy.
+
 ### ObjOperation — 111 bytes
 
 Both `OBJ_OPERATION_START`'s request (`state` 0) and the reply of the three

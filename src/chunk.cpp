@@ -1436,9 +1436,9 @@ void Chunk::_unlock() noexcept {
 // is safe to let unwind through a throwing constructor.
 Chunk::Chunk(
     Private, rawio::Queue& queue, const RawstdUUID& id, uint64_t offset,
-    bool readonly, bool force, RawstorObjectSpec spec, const RawstdUUID& owner,
-    std::vector<Member> members, std::shared_ptr<MirrorControl> control,
-    std::optional<rawstd::URI> mds,
+    bool readonly, bool force, bool version, RawstorObjectSpec spec,
+    const RawstdUUID& owner, std::vector<Member> members,
+    std::shared_ptr<MirrorControl> control, std::optional<rawstd::URI> mds,
     std::vector<RawstorObjectConfig> record_configs
 ) :
     _queue(queue),
@@ -1475,7 +1475,9 @@ Chunk::Chunk(
     // members' own records may be mid-transition: it is not read again.
     // create() holds the transition lock, so nothing changes it meanwhile.
     if (!_control->initialized()) {
-        if (_members.size() == 1) {
+        if (version) {
+            _initialize_version();
+        } else if (_members.size() == 1) {
             // A membership this writer cannot count quorums for is not
             // served, except to a forced read-only open, which needs no
             // quorum.
@@ -2338,8 +2340,9 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     }
     std::unique_ptr<Chunk> chunk = std::make_unique<Chunk>(
         Private(), queue, id, offset, (flags & RAWSTOR_READONLY) != 0,
-        (flags & RAWSTOR_FORCE) != 0, std::move(spec), owner,
-        std::move(members), control, std::move(mds), std::move(record)
+        (flags & RAWSTOR_FORCE) != 0, !rawstd_uuid_is_nil(&version_id),
+        std::move(spec), owner, std::move(members), control, std::move(mds),
+        std::move(record)
     );
     chunk->_excluded = excluded;
     open_guard.opened = true;
@@ -2945,6 +2948,46 @@ bool Chunk::_leads_by_majority(
  *   first CLEAN one (else the first) is the reference the others are
  *   healed from, and reads are served from it meanwhile.
  */
+void Chunk::_initialize_version() {
+    std::vector<MemberState> state(_members.size(), MemberState::STALE);
+    MirrorConfig configuration{};
+    configuration.roles.resize(_members.size(), RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    uint64_t size = 0;
+    size_t copies = 0;
+    size_t reachable = 0;
+    for (size_t i = 0; i < _members.size(); ++i) {
+        const Member& m = _members[i];
+        if (m.witness) {
+            continue;
+        }
+        ++copies;
+        if (!m.reachable || m.recreated) {
+            continue;
+        }
+        state[i] = MemberState::IN_SYNC;
+        configuration.roles[i] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+        // Reads are stamped with an epoch no copy's record is above.
+        configuration.config.epoch =
+            std::max(configuration.config.epoch, m.meta.config.epoch);
+        size = reachable ? std::min<uint64_t>(size, m.meta.spec.size)
+                         : m.meta.spec.size;
+        ++reachable;
+    }
+    // As the live chunk, a minority of the copies is served only forced.
+    if (!_skip_quorum && reachable * 2 <= copies) {
+        RAWSTD_THROW_SYSTEM_ERROR(ENOTCONN);
+    }
+    if (reachable == 0) {
+        rawstd_error("No copy of the version to serve from\n");
+        RAWSTD_THROW_SYSTEM_ERROR(ENOTRECOVERABLE);
+    }
+
+    MirrorControl& c = *_control;
+    std::lock_guard<std::mutex> guard(c.mutex());
+    c.set_voters(Voters(_members.size()));
+    c.initialize_locked(state, size, configuration, 0);
+}
+
 void Chunk::_reconcile_sync_set() {
     std::vector<MemberState> state(_members.size());
     for (size_t i = 0; i < _members.size(); ++i) {
@@ -3292,6 +3335,27 @@ void Chunk::_reconcile_sync_set() {
     if (c.frozen()) {
         c.complete_recovery_locked();
     }
+}
+
+rawstd::Task<std::vector<rawstd::URI>> Chunk::current_copies(
+    rawio::Queue& queue, const std::vector<rawstd::URI>& locations,
+    const RawstdUUID& id, uint64_t offset, std::optional<rawstd::URI> mds,
+    const RawstdUUID& published
+) {
+    std::unique_ptr<Chunk> chunk = co_await create(
+        queue, locations, id, offset, RAWSTOR_READONLY, RawstdUUID{},
+        std::move(mds), published
+    );
+    std::vector<rawstd::URI> ret;
+    for (size_t i = 0; i < chunk->_members.size(); ++i) {
+        if (!chunk->_members[i].witness &&
+            chunk->_state(i) == MemberState::IN_SYNC &&
+            !chunk->_control->healing(i)) {
+            ret.push_back(chunk->locations()[i]);
+        }
+    }
+    co_await chunk->close(false);
+    co_return ret;
 }
 
 const std::vector<rawstd::URI>& Chunk::locations() const noexcept {

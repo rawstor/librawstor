@@ -13,6 +13,8 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
+#include <string>
 #include <utility>
 
 namespace rawstor {
@@ -107,6 +109,8 @@ private:
     };
 
     std::mutex _mu;
+    // The versions being taken, by member and version id.
+    std::set<std::string> _versions;
     // Strong references: a member that is frozen must outlive the call that
     // froze it, and nobody else need hold it. Members nobody holds, that are
     // not frozen and have no write in flight, are dropped by _sweep_locked().
@@ -116,6 +120,34 @@ private:
     void _sweep_locked();
 
 public:
+    /*
+     * The turn to take one version of one member, held as a scope: whoever
+     * asks for the same one waits until it is destroyed. A request that takes
+     * back a version it could not keep does so within its turn, so no other
+     * request answers for that version meanwhile.
+     */
+    class VersionTurn final {
+    private:
+        friend class FreezeGate;
+
+        FreezeGate* _gate = nullptr;
+        std::string _version;
+
+    public:
+        VersionTurn() = default;
+        VersionTurn(const VersionTurn&) = delete;
+        VersionTurn& operator=(const VersionTurn&) = delete;
+        ~VersionTurn();
+    };
+
+    // Takes `turn`. Throws ETIMEDOUT when another one holds it for longer
+    // than `patience`.
+    rawstd::Task<void> take_version(
+        rawio::Queue& queue, const RawstdUUID& id, uint64_t offset,
+        const RawstdUUID& version_id, std::chrono::milliseconds patience,
+        VersionTurn& turn
+    );
+
     // The member of `id`/`offset`, created if there is none.
     MemberRef member(const RawstdUUID& id, uint64_t offset);
 

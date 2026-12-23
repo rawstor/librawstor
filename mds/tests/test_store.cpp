@@ -4036,16 +4036,47 @@ TEST_F(PlanTest, finishing_a_change_of_mirrors_sets_the_width) {
     EXPECT_EQ(store.open(id, RawstdUUID{}).chunks[2].size(), 3u);
 }
 
-// A version is read from the members that held it, so they stay.
-TEST_F(PlanTest, a_member_that_holds_a_version_does_not_leave) {
+// A version moves with its chunk: its copy is recorded on the added member
+// before the change is published, which drops the one that leaves.
+TEST_F(PlanTest, a_version_is_published_on_the_member_added) {
     ObjectStore& store = make_hosts_store(4);
     RawstdUUID id = make_object(store, 1);
     const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
+    const RawstdUUID version_id = make_id();
     store.commit_version(
-        RawstdUUID{}, id, make_id(), {copy_of(store, id, 0, a)}
+        RawstdUUID{}, id, version_id, {copy_of(store, id, 0, a)}
     );
-    const Operation move = store.operation_start(
+    store.operation_start(
         RawstdUUID{}, operation_on(id, OperationType::migrate, 0, a)
+    );
+    const Plan plan =
+        store.plan_create(RawstdUUID{}, id, 0, op_of(store, id), make_id());
+    const RawstdUUID b = store.membership(id, 0, plan.settled).slots[0].ost_id;
+
+    // Not read from the new member before the plan publishes it.
+    EXPECT_EQ(
+        rawstd_uuid_cmp(&store.open(id, version_id).chunks[0][0].ost_id, &a), 0
+    );
+
+    store.plan_publish(make_id(), plan.plan_id, 1);
+    const ObjectLayout version = store.open(id, version_id);
+    ASSERT_EQ(version.chunks[0].size(), 1u);
+    EXPECT_EQ(rawstd_uuid_cmp(&version.chunks[0][0].ost_id, &b), 0);
+    EXPECT_EQ(version.chunks[0][0].slot_index, 0);
+}
+
+// With no member added there is nowhere to copy to: the last copy of a
+// version does not leave.
+TEST_F(PlanTest, the_last_copy_of_a_version_is_not_dropped_by_a_shrink) {
+    ObjectStore& store = make_hosts_store(4);
+    RawstdUUID id = make_object(store, 2);
+    // Of equal members the one placed last leaves first.
+    const RawstdUUID last = store.open(id, RawstdUUID{}).chunks[0][1].ost_id;
+    store.commit_version(
+        RawstdUUID{}, id, make_id(), {copy_of(store, id, 0, last)}
+    );
+    store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationType::mirrors, 1)
     );
     EXPECT_EQ(
         errno_of([&] {
@@ -4054,13 +4085,6 @@ TEST_F(PlanTest, a_member_that_holds_a_version_does_not_leave) {
         ETXTBSY
     );
     EXPECT_FALSE(store.chunk_plan(id, 0));
-
-    // Adding a member is allowed.
-    store.operation_finish(RawstdUUID{}, id, move.id);
-    store.operation_start(
-        RawstdUUID{}, operation_on(id, OperationType::mirrors, 2)
-    );
-    store.plan_create(RawstdUUID{}, id, 0, op_of(store, id), make_id());
 }
 
 // A copy that is still to be released keeps its OST out of the chunk, and

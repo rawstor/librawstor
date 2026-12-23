@@ -1,5 +1,7 @@
 #include "mds_backend.hpp"
 
+#include "chunk.hpp"
+
 #include "slot.hpp"
 #include "target.hpp"
 #include "tls.hpp"
@@ -1757,9 +1759,34 @@ rawstd::Task<void> Backend::_copy_version(
     for (uint64_t i = layout.chunks.size(); i-- > 0;) {
         bool any = false;
         std::exception_ptr last_error;
+        // Only a current copy is versioned: every one registered holds the
+        // same bytes (read under the barrier).
+        std::vector<rawstd::URI> current;
+        const bool mirrored = layout.chunks[i].size() > 1;
+        if (mirrored) {
+            std::vector<rawstd::URI> locations;
+            for (const WireSlot& slot : layout.chunks[i]) {
+                locations.push_back(slot_location(slot));
+            }
+            current = co_await Chunk::current_copies(
+                _queue, locations, layout.id, i * layout.chunk_size, location(),
+                layout.memberships[i].phase == RAWSTOR_OBJECT_PHASE_SETTLED
+                    ? layout.memberships[i].revision
+                    : RawstdUUID{}
+            );
+        }
         for (const WireSlot& slot : layout.chunks[i]) {
             if (slot.location.empty() ||
                 slot.member_role == RAWSTOR_MEMBER_WITNESS) {
+                continue;
+            }
+            if (mirrored && std::none_of(
+                                current.begin(), current.end(),
+                                [&](const rawstd::URI& copy) {
+                                    return copy.str() ==
+                                           slot_location(slot).str();
+                                }
+                            )) {
                 continue;
             }
             try {

@@ -399,7 +399,11 @@ TEST(FileLifecycleTest, create_version_copies_data) {
         EXPECT_EQ(copy.size(), spec.size);
         EXPECT_TRUE(copy == snapshot_bytes);
     }
-    // No staging file is left behind.
+    // No staging is left behind.
+    for (const auto& entry : std::filesystem::directory_iterator(chunk_dir)) {
+        EXPECT_NE(entry.path().filename().string().rfind(".partial.", 0), 0u)
+            << entry.path();
+    }
     for (const auto& entry :
          std::filesystem::directory_iterator(chunk_dir / version_id)) {
         EXPECT_TRUE(
@@ -424,28 +428,134 @@ TEST(FileLifecycleTest, create_version_copies_data) {
         ) << name;
     }
 
-    // Staging files an interrupted copy left behind go with the version.
-    {
-        std::ofstream((chunk_dir / version_id / "data.partial.1.1").string())
-            << "x";
-        std::ofstream((chunk_dir / version_id / "meta.partial.1.1").string())
-            << "x";
-    }
+    // What an interrupted copy left behind goes with the version.
+    const std::filesystem::path staging =
+        chunk_dir / (".partial." + version_id + ".1.1");
+    std::filesystem::create_directories(staging);
+    std::ofstream((staging / "data").string()) << "x";
 
-    // A leftover that cannot be removed fails the removal instead of
+    // Something else in the version's directory fails the removal instead of
     // reporting a version that is still on disk as removed.
-    std::filesystem::create_directories(
-        chunk_dir / version_id / "data.partial.2.2" / "stuck"
-    );
+    std::filesystem::create_directories(chunk_dir / version_id / "stuck");
     EXPECT_LT(target_remove(*queue, version_target), 0);
     EXPECT_TRUE(std::filesystem::exists(chunk_dir / version_id));
-    std::filesystem::remove_all(chunk_dir / version_id / "data.partial.2.2");
+    std::filesystem::remove_all(chunk_dir / version_id / "stuck");
 
     EXPECT_EQ(target_remove(*queue, version_target), 0);
     EXPECT_FALSE(std::filesystem::exists(chunk_dir / version_id));
+    EXPECT_FALSE(std::filesystem::exists(staging));
     EXPECT_TRUE(std::filesystem::exists(chunk_dir / "data"));
 
     EXPECT_EQ(target_remove(*queue, live), 0);
+}
+
+// Partial files and a meta without data are no version: one is created over
+// them, and removed with them.
+TEST(FileLifecycleTest, version_is_created_over_partial_files) {
+    rawstor::tests::TmpDir dir;
+    rawstd::URI location_uri(dir.uri());
+    std::string uuid = "00000000-0000-7000-8000-0000000000e2";
+    std::string version_id = "00000000-0000-7000-8000-0000000000e3";
+    std::string live = rawstd::URI(location_uri, uuid).str();
+    std::string version_target =
+        rawstd::URI(rawstd::URI(live), version_id).str();
+
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(2);
+    RawstorObjectSpec spec{};
+    spec.size = 4096;
+    spec.width = 1;
+    ASSERT_EQ(target_create(*queue, live, spec), 0);
+
+    const std::filesystem::path version_dir =
+        dir.path() / uuid / "0" / version_id;
+    auto leave = [&] {
+        std::filesystem::create_directories(version_dir);
+        for (const char* name :
+             {"meta", "data.partial.1.1", "meta.partial.1.1"}) {
+            std::ofstream((version_dir / name).string()) << "x";
+        }
+    };
+
+    leave();
+    std::string created(65536, '\0');
+    ssize_t res = rawstor::tests::sync_run(&*queue, [&](auto cb, void* data) {
+        return rawstor_target_create_version(
+            queue.get(), live.c_str(), version_id.c_str(), created.data(),
+            created.size(), cb, data
+        );
+    });
+    ASSERT_GT(res, 0);
+    EXPECT_TRUE(std::filesystem::exists(version_dir / "data"));
+    EXPECT_FALSE(std::filesystem::exists(version_dir / "data.partial.1.1"));
+    EXPECT_EQ(target_remove(*queue, version_target), 0);
+
+    leave();
+    EXPECT_EQ(target_remove(*queue, version_target), 0);
+    EXPECT_FALSE(std::filesystem::exists(version_dir));
+    EXPECT_EQ(target_remove(*queue, live), 0);
+}
+
+// A repeat that cannot tell the current copies of a later chunk creates
+// nothing, so that its rollback takes none of the versions already there.
+TEST(FileLifecycleTest, repeated_version_keeps_copies_if_a_chunk_is_lost) {
+    rawstor::tests::TmpDir first;
+    rawstor::tests::TmpDir second;
+    std::string location = rawstd::URI::uris(
+        {rawstd::URI(first.uri()), rawstd::URI(second.uri())}
+    );
+    std::string uuid = "00000000-0000-7000-8000-0000000000e4";
+    std::string version_id = "00000000-0000-7000-8000-0000000000e5";
+    std::string target(65536, '\0');
+
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(8);
+
+    RawstorObjectSpec spec{
+        .size = 2ull << 20,
+        .width = 2,
+        .chunk_size = 1ull << 20,
+        .stripe_width = 0,
+        .failure_domain = 0,
+    };
+    ssize_t res = location_create(
+        *queue, location, uuid.c_str(), spec, target.data(), target.size()
+    );
+    ASSERT_GT(res, 0);
+    target.resize(res);
+
+    std::string created(65536, '\0');
+    auto create_version = [&] {
+        return rawstor::tests::sync_run(&*queue, [&](auto cb, void* data) {
+            return rawstor_target_create_version(
+                queue.get(), target.c_str(), version_id.c_str(), created.data(),
+                created.size(), cb, data
+            );
+        });
+    };
+    ASSERT_GT(create_version(), 0);
+
+    // The copies of the second chunk no longer agree on its shape, so none of
+    // them can be told current.
+    std::filesystem::remove_all(second.path() / uuid / "100000");
+    RawstorObjectSpec other{};
+    other.size = 4096;
+    other.width = 1;
+    ASSERT_EQ(
+        target_create(
+            *queue,
+            rawstd::URI(rawstd::URI(rawstd::URI(second.uri()), uuid), "100000")
+                .str(),
+            other
+        ),
+        0
+    );
+    EXPECT_EQ(create_version(), -ENOTRECOVERABLE);
+    for (const auto* dir : {&first, &second}) {
+        EXPECT_TRUE(
+            std::filesystem::exists(
+                dir->path() / uuid / "0" / version_id / "data"
+            )
+        ) << dir->path();
+    }
 }
 
 // Removing the live chunk removes its versions with it, like the other

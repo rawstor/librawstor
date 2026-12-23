@@ -103,6 +103,15 @@ private:
     // the copy is not listed as one.
     rawstd::Task<bool>
     _release_leftover(Member& member, const uint8_t (&held_plan)[16]);
+    // Gives every data member the plan adds the versions of the chunk, the
+    // oldest first: each is written over the member's blank copy and taken as
+    // a version of it. Before the add: the member takes no live writes yet.
+    rawstd::Task<void> _copy_versions();
+    // Copies the version `version_id` from the copy at `from` to `member`.
+    rawstd::Task<void> _copy_version(
+        const Member& member, const rawstd::URI& from,
+        const RawstdUUID& version_id, uint64_t size
+    );
     rawstd::Task<void> _fill();
 
     Decision _decision_add() const;

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `rawstor object migrate`, `rawstor object mirrors` and `rawstor location drain` copy the versions of an object to the new copies, so versions no longer block them; upgrade `rawstor-mds` and clients together.
 - `rawstor object migrate --dead` moves an object off a location that is gone, and `rawstor_target_migrate()` takes a `dead` argument for it.
 - `rawstor location drain` moves every slot off a location of an MDS topology while the objects stay open, `--dead` does it for a location that is gone without asking it, `rawstor_location_drain()` does the same from the library, and pyrawstor has `Location.drain()`.
 - `rawstor object export`, `import` and `copy` stop on Ctrl-C: an import or a copy removes the object it had created, an export leaves its file incomplete.
@@ -30,6 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A version of a mirrored object is taken on its current copies only, not on one left out of the sync set.
+- `rawstor-ost` no longer removes a version after another request found it taken, when the first one outlived its write barrier.
 - A server that is back after a restart is used at once, not after the rest of the retry backoff (up to 30 seconds), during which writes and the heal of a copy stood still.
 - A writer that closes a mirrored object while it runs a resync or a heal waits for it, at most `RAWSTOR_OPTS_MIRROR_RESYNC_CLOSE_WAIT` (10 s): a copy never rejoined under a writer whose sessions were shorter than the copy, and the chunk's epoch grew with every attempt.
 - A heal interrupted by a clean close of its writer is restarted by the next open or another writer at once, instead of after `mirror_resync_lease`: a copy could stay `LOST` / `HEALING` after the writers were gone.

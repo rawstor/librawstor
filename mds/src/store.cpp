@@ -1468,19 +1468,198 @@ releases_of_chunk(Database& db, const RawstdUUID& object, uint64_t offset) {
     return ret;
 }
 
-/* Whether a version of the object has a copy of this chunk on the OST. */
-bool holds_version(
+/*
+ * Whether some version of the object has all of its copies of this chunk on
+ * the OSTs of `gone`.
+ */
+bool version_left_without_copy(
+    Database& db, const RawstdUUID& object, uint64_t offset,
+    const std::vector<RawstdUUID>& gone
+) {
+    auto select = db.prepare(
+        "SELECT o.id, s.ost_id FROM slots s JOIN objects o"
+        " ON o.id = s.object_id WHERE o.origin_id = ? AND NOT o.deleted"
+        " AND s.offset = ?;"
+    );
+    select->bind_blob(1, object.bytes, sizeof(object.bytes))
+        .bind_int64(2, offset);
+    std::map<std::string, bool> kept;
+    while (select->step()) {
+        RawstdUUID version_id;
+        RawstdUUID ost;
+        select->column_uuid(0, &version_id);
+        select->column_uuid(1, &ost);
+        bool& stays = kept[key_of(version_id)];
+        stays =
+            stays ||
+            std::none_of(gone.begin(), gone.end(), [&](const RawstdUUID& g) {
+                return rawstd_uuid_cmp(&g, &ost) == 0;
+            });
+    }
+    return std::any_of(kept.begin(), kept.end(), [](const auto& version) {
+        return !version.second;
+    });
+}
+
+/*
+ * Drops the OST from the layouts of the object's versions of this chunk; the
+ * slots left keep their order, numbered from 0.
+ */
+void drop_version_copies(
     Database& db, const RawstdUUID& object, uint64_t offset,
     const RawstdUUID& ost
 ) {
     auto select = db.prepare(
-        "SELECT 1 FROM slots s JOIN objects o ON o.id = s.object_id"
-        " WHERE o.origin_id = ? AND s.offset = ? AND s.ost_id = ? LIMIT 1;"
+        "SELECT s.object_id, s.slot_index, s.ost_id FROM slots s"
+        " JOIN objects o ON o.id = s.object_id"
+        " WHERE o.origin_id = ? AND NOT o.deleted AND s.offset = ?"
+        " ORDER BY s.object_id, s.slot_index;"
     );
     select->bind_blob(1, object.bytes, sizeof(object.bytes))
-        .bind_int64(2, offset)
-        .bind_blob(3, ost.bytes, sizeof(ost.bytes));
-    return select->step();
+        .bind_int64(2, offset);
+    struct Slot {
+        RawstdUUID version_id;
+        uint64_t index;
+        bool drop;
+    };
+    std::vector<Slot> slots;
+    while (select->step()) {
+        Slot slot{};
+        RawstdUUID held;
+        select->column_uuid(0, &slot.version_id);
+        slot.index = select->column_int64(1);
+        select->column_uuid(2, &held);
+        slot.drop = rawstd_uuid_cmp(&held, &ost) == 0;
+        slots.push_back(slot);
+    }
+    select.reset();
+
+    auto remove = db.prepare(
+        "DELETE FROM slots WHERE object_id = ? AND offset = ?"
+        " AND slot_index = ?;"
+    );
+    auto renumber = db.prepare(
+        "UPDATE slots SET slot_index = ? WHERE object_id = ? AND offset = ?"
+        " AND slot_index = ?;"
+    );
+    RawstdUUID version_id{};
+    uint64_t next = 0;
+    for (const Slot& slot : slots) {
+        if (rawstd_uuid_cmp(&slot.version_id, &version_id) != 0) {
+            version_id = slot.version_id;
+            next = 0;
+        }
+        if (slot.drop) {
+            remove->reset();
+            remove->bind_blob(1, version_id.bytes, sizeof(version_id.bytes))
+                .bind_int64(2, offset)
+                .bind_int64(3, slot.index)
+                .step();
+            continue;
+        }
+        if (slot.index != next) {
+            renumber->reset();
+            renumber->bind_int64(1, next)
+                .bind_blob(2, version_id.bytes, sizeof(version_id.bytes))
+                .bind_int64(3, offset)
+                .bind_int64(4, slot.index)
+                .step();
+        }
+        ++next;
+    }
+}
+
+/* The OSTs the plan adds, or those whose members leave with it. */
+std::vector<RawstdUUID>
+plan_osts(Database& db, const RawstdUUID& plan_id, bool added) {
+    auto select = db.prepare(
+        "SELECT ost_id FROM plan_changes WHERE plan_id = ? AND added = ?;"
+    );
+    select->bind_blob(1, plan_id.bytes, sizeof(plan_id.bytes))
+        .bind_int64(2, added ? 1 : 0);
+    std::vector<RawstdUUID> ret;
+    while (select->step()) {
+        RawstdUUID ost;
+        select->column_uuid(0, &ost);
+        ret.push_back(ost);
+    }
+    return ret;
+}
+
+/* The OSTs the plan adds a data copy on. */
+std::vector<RawstdUUID> added_data(Database& db, const Plan& plan) {
+    auto select = db.prepare(
+        "SELECT s.ost_id FROM slots s JOIN plan_changes c"
+        " ON c.ost_id = s.ost_id WHERE c.plan_id = ? AND c.added"
+        " AND s.object_id = ? AND s.offset = ? AND s.revision = ?"
+        " AND s.member_role = ?;"
+    );
+    select->bind_blob(1, plan.plan_id.bytes, sizeof(plan.plan_id.bytes))
+        .bind_blob(2, plan.object.bytes, sizeof(plan.object.bytes))
+        .bind_int64(3, plan.offset)
+        .bind_blob(4, plan.settled.bytes, sizeof(plan.settled.bytes))
+        .bind_int64(5, RAWSTOR_MEMBER_DATA);
+    std::vector<RawstdUUID> ret;
+    while (select->step()) {
+        RawstdUUID ost;
+        select->column_uuid(0, &ost);
+        ret.push_back(ost);
+    }
+    return ret;
+}
+
+/* Adds the OST to the layout of every version of this chunk of the object. */
+void add_version_copies(
+    Database& db, const RawstdUUID& object, uint64_t offset,
+    const RawstdUUID& ost
+) {
+    auto select = db.prepare(
+        "SELECT s.object_id, s.ost_id, s.slot_index FROM slots s"
+        " JOIN objects o ON o.id = s.object_id"
+        " WHERE o.origin_id = ? AND NOT o.deleted AND s.offset = ?;"
+    );
+    select->bind_blob(1, object.bytes, sizeof(object.bytes))
+        .bind_int64(2, offset);
+    struct Layout {
+        RawstdUUID version_id{};
+        uint64_t next = 0;
+        bool holds = false;
+    };
+    std::map<std::string, Layout> versions;
+    while (select->step()) {
+        RawstdUUID version_id;
+        RawstdUUID held;
+        select->column_uuid(0, &version_id);
+        select->column_uuid(1, &held);
+        Layout& layout = versions[key_of(version_id)];
+        layout.version_id = version_id;
+        layout.next =
+            std::max<uint64_t>(layout.next, select->column_int64(2) + 1);
+        layout.holds = layout.holds || rawstd_uuid_cmp(&held, &ost) == 0;
+    }
+    select.reset();
+
+    auto insert = db.prepare(
+        "INSERT INTO slots (object_id, offset, slot_index, ost_id)"
+        " VALUES (?, ?, ?, ?);"
+    );
+    for (const auto& [key, layout] : versions) {
+        if (layout.holds) {
+            continue;
+        }
+        if (layout.next > UINT8_MAX) {
+            RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+        }
+        insert->reset();
+        insert
+            ->bind_blob(
+                1, layout.version_id.bytes, sizeof(layout.version_id.bytes)
+            )
+            .bind_int64(2, offset)
+            .bind_int64(3, layout.next)
+            .bind_blob(4, ost.bytes, sizeof(ost.bytes))
+            .step();
+    }
 }
 
 /* The size a resize that is not done grows the object to. */
@@ -1911,11 +2090,6 @@ Plan ObjectStore::plan_create(
             missing = true;
             continue;
         }
-        // A version is read from the members that held it.
-        if (leaving[i] && holds_version(*_db, object, offset, members[i].ost)) {
-            rawstd_error("A leaving member holds a version\n");
-            RAWSTD_THROW_SYSTEM_ERROR(ETXTBSY);
-        }
     }
 
     // The members that stay, in the slots of the chunk they end as.
@@ -2029,6 +2203,23 @@ Plan ObjectStore::plan_create(
     if (added.empty() &&
         std::find(leaving.begin(), leaving.end(), true) == leaving.end()) {
         RAWSTD_THROW_SYSTEM_ERROR(ENODATA);
+    }
+    // The versions are copied to the data members a plan adds. Without one, a
+    // version must keep a copy on the members that stay.
+    if (std::none_of(
+            added.begin(), added.end(),
+            [&](const PlacementSlot& slot) { return slot.slot_index < width; }
+        )) {
+        std::vector<RawstdUUID> gone;
+        for (size_t i = 0; i < members.size(); ++i) {
+            if (leaving[i]) {
+                gone.push_back(members[i].ost);
+            }
+        }
+        if (version_left_without_copy(*_db, object, offset, gone)) {
+            rawstd_error("A version would be left without a copy\n");
+            RAWSTD_THROW_SYSTEM_ERROR(ETXTBSY);
+        }
     }
     for (const PlacementSlot& slot : added) {
         members.push_back(
@@ -2204,6 +2395,20 @@ Plan ObjectStore::plan_publish(
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
     if (plan->state == PlanState::created) {
+        // The members that leave go from the versions' layouts with the
+        // chunk's: their copies are released with them.
+        const std::vector<RawstdUUID> gone = plan_osts(*_db, plan_id, false);
+        // Every data member added has been given every version of the chunk:
+        // none is created or removed while the plan is in flight.
+        for (const RawstdUUID& ost : added_data(*_db, *plan)) {
+            add_version_copies(*_db, plan->object, plan->offset, ost);
+        }
+        if (version_left_without_copy(*_db, plan->object, plan->offset, gone)) {
+            RAWSTD_THROW_SYSTEM_ERROR(ETXTBSY);
+        }
+        for (const RawstdUUID& ost : gone) {
+            drop_version_copies(*_db, plan->object, plan->offset, ost);
+        }
         publish(*_db, plan->object, plan->offset, plan->settled);
         set_plan_state(*_db, plan_id, PlanState::published);
         plan->state = PlanState::published;

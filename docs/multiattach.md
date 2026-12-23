@@ -320,7 +320,8 @@ session opens the copy, and raises it whenever a record with
 a higher epoch is about to be persisted (an accepted `SYNC_ACCEPT`). Raising refuses the older epoch at once and **waits for
 every write admitted under it to complete** before the record is
 written, so nothing stamped with the old configuration lands once the
-new one is recorded. While it waits it lets go of the record lock -- an
+new one is recorded. The writes to a copy that has no record yet, which
+carry epoch 0, count the same way. While it waits it lets go of the record lock -- an
 admitted write may need it for the copy's `DIRTY` mark -- and decides on
 the record as it finds it once it has the lock back. A server with its copy reached through another
 server has no local copy to fence on, and refuses a stamped write with
