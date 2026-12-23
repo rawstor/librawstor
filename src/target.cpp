@@ -2126,6 +2126,9 @@ Target::create_version(rawio::Queue& queue, bool frozen) const {
         }
     } catch (...) {
         eptr = std::current_exception();
+        // Nothing is created: the rollback would take it for this call's even
+        // where it was already there (file:// answers success for one).
+        copies.clear();
     }
 
     std::vector<rawstd::Task<void>> tasks;

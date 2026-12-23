@@ -495,6 +495,69 @@ TEST(FileLifecycleTest, version_is_created_over_partial_files) {
     EXPECT_EQ(target_remove(*queue, live), 0);
 }
 
+// A repeat that cannot tell the current copies of a later chunk creates
+// nothing, so that its rollback takes none of the versions already there.
+TEST(FileLifecycleTest, repeated_version_keeps_copies_if_a_chunk_is_lost) {
+    rawstor::tests::TmpDir first;
+    rawstor::tests::TmpDir second;
+    std::string location = rawstd::URI::uris(
+        {rawstd::URI(first.uri()), rawstd::URI(second.uri())}
+    );
+    std::string uuid = "00000000-0000-7000-8000-0000000000e4";
+    std::string version_id = "00000000-0000-7000-8000-0000000000e5";
+    std::string target(65536, '\0');
+
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(8);
+
+    RawstorObjectSpec spec{
+        .size = 2ull << 20,
+        .width = 2,
+        .chunk_size = 1ull << 20,
+        .stripe_width = 0,
+        .failure_domain = 0,
+    };
+    ssize_t res = location_create(
+        *queue, location, uuid.c_str(), spec, target.data(), target.size()
+    );
+    ASSERT_GT(res, 0);
+    target.resize(res);
+
+    std::string created(65536, '\0');
+    auto create_version = [&] {
+        return rawstor::tests::sync_run(&*queue, [&](auto cb, void* data) {
+            return rawstor_target_create_version(
+                queue.get(), target.c_str(), version_id.c_str(), created.data(),
+                created.size(), cb, data
+            );
+        });
+    };
+    ASSERT_GT(create_version(), 0);
+
+    // The copies of the second chunk no longer agree on its shape, so none of
+    // them can be told current.
+    std::filesystem::remove_all(second.path() / uuid / "100000");
+    RawstorObjectSpec other{};
+    other.size = 4096;
+    other.width = 1;
+    ASSERT_EQ(
+        target_create(
+            *queue,
+            rawstd::URI(rawstd::URI(rawstd::URI(second.uri()), uuid), "100000")
+                .str(),
+            other
+        ),
+        0
+    );
+    EXPECT_EQ(create_version(), -ENOTRECOVERABLE);
+    for (const auto* dir : {&first, &second}) {
+        EXPECT_TRUE(
+            std::filesystem::exists(
+                dir->path() / uuid / "0" / version_id / "data"
+            )
+        ) << dir->path();
+    }
+}
+
 // Removing the live chunk removes its versions with it, like the other
 // backends with native versions do.
 TEST(FileLifecycleTest, remove_removes_versions) {
