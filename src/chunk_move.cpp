@@ -2,12 +2,15 @@
 
 #include "chunk.hpp"
 #include "mds_backend.hpp"
+#include "rate_pacer.hpp"
 
 #include <rawio/awaitable.hpp>
 
 #include <rawstd/logging.h>
 
 #include <algorithm>
+#include <chrono>
+#include <functional>
 #include <random>
 #include <system_error>
 #include <utility>
@@ -31,9 +34,9 @@ const unsigned int fill_resync_failures = 3;
 const unsigned int fill_unreachable_polls = 600;
 
 // A version is copied in blocks of this size, and the lease of its plan is
-// renewed after this many.
+// renewed this often meanwhile.
 const size_t version_block = 1024 * 1024;
-const unsigned int version_renew_blocks = 64;
+const std::chrono::seconds version_renew_interval(1);
 
 bool zeros(const std::vector<char>& data, size_t size) {
     return std::all_of(data.begin(), data.begin() + size, [](char c) {
@@ -640,6 +643,17 @@ rawstd::Task<void> ChunkMove::_copy_version(
     std::unique_ptr<Slot> copy;
     std::unique_ptr<Slot> taken;
     std::exception_ptr error;
+    const std::shared_ptr<RatePacer> pacer = shared_copy_pacer();
+    // The plan's lease is kept both while a block waits for its turn and
+    // while the blocks go.
+    const std::function<rawstd::Task<void>()> keep =
+        [this]() -> rawstd::Task<void> {
+        _check_cancelled();
+        if (std::chrono::steady_clock::now() - _renewed >=
+            version_renew_interval) {
+            co_await _renew();
+        }
+    };
     try {
         // A version is read under the epoch its record was taken at.
         const uint64_t source_epoch =
@@ -653,9 +667,9 @@ rawstd::Task<void> ChunkMove::_copy_version(
             RawstdUUID{}, _plan.object_id, _plan.offset, 0, RawstdUUID{}
         );
         std::vector<char> data(version_block);
-        unsigned int blocks = 0;
         for (uint64_t at = 0; at < size; at += version_block) {
             const size_t n = std::min<uint64_t>(version_block, size - at);
+            co_await pacer->acquire(_queue, n, nullptr, &keep);
             if (co_await source->pread(data.data(), n, at, source_epoch) != n) {
                 RAWSTD_THROW_SYSTEM_ERROR(EIO);
             }
@@ -668,10 +682,7 @@ rawstd::Task<void> ChunkMove::_copy_version(
             if (written != n) {
                 RAWSTD_THROW_SYSTEM_ERROR(EIO);
             }
-            if (++blocks % version_renew_blocks == 0) {
-                _check_cancelled();
-                co_await _renew();
-            }
+            co_await keep();
         }
         co_await copy->flush(0);
         try {
@@ -696,19 +707,16 @@ rawstd::Task<void> ChunkMove::_copy_version(
              ))
                 .config.epoch;
         std::vector<char> held(version_block);
-        blocks = 0;
         bool equal = true;
         for (uint64_t at = 0; equal && at < size; at += version_block) {
             const size_t n = std::min<uint64_t>(version_block, size - at);
+            co_await pacer->acquire(_queue, n, nullptr, &keep);
             if (co_await source->pread(data.data(), n, at, source_epoch) != n ||
                 co_await taken->pread(held.data(), n, at, taken_epoch) != n) {
                 RAWSTD_THROW_SYSTEM_ERROR(EIO);
             }
             equal = memcmp(data.data(), held.data(), n) == 0;
-            if (++blocks % version_renew_blocks == 0) {
-                _check_cancelled();
-                co_await _renew();
-            }
+            co_await keep();
         }
         if (!equal) {
             // It stays where it is: a removal cannot be fenced, and one that
@@ -796,6 +804,9 @@ rawstd::Task<void> ChunkMove::_copy_versions() {
                 if (holders[i].str() == gone) {
                     continue;
                 }
+                // Outside the try: a plan that is no longer this run's is not
+                // a copy that cannot be read, and another one is not tried.
+                co_await _renew();
                 try {
                     co_await _copy_version(
                         *member, holders[i], version_id, size
@@ -882,6 +893,7 @@ rawstd::Task<void> ChunkMove::_fill() {
 }
 
 rawstd::Task<void> ChunkMove::_renew() {
+    _renewed = std::chrono::steady_clock::now();
     const mds::OperationState state =
         co_await _mds->plan_renew(_plan.plan_id, _plan.generation);
     if (state != mds::OperationState::RUNNING) {

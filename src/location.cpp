@@ -2,6 +2,7 @@
 
 #include "image.hpp"
 #include "opts.h"
+#include "rate_pacer.hpp"
 #include "slot.hpp"
 #include "target.hpp"
 
@@ -670,6 +671,9 @@ rawstd::Task<MigrateResult> Location::drain(
     };
     const std::vector<Target> objects = co_await held();
 
+    // Held from one object to the next: what a copy still owes its rate is
+    // owed by the next one.
+    const std::shared_ptr<RatePacer> pacer = shared_copy_pacer();
     MigrateResult total;
     for (size_t i = 0; i < objects.size(); ++i) {
         if (cancelled && cancelled()) {

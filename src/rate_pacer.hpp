@@ -7,15 +7,17 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <list>
+#include <memory>
 #include <mutex>
 
 namespace rawstor {
 
 /**
  * Paces a copy to a byte rate. Everything that copies under one pacer shares
- * its rate, whichever thread and queue it runs on; each kind of copy (the
- * resync of a mirror, an export) has a pacer of its own.
+ * its rate, whichever thread and queue it runs on; each kind of copy (between
+ * the members of a chunk, an export) has a pacer of its own.
  *
  * A copier calls acquire() with the size of the block it is about to move and
  * moves it when the call returns. A call that fits the rate returns at once;
@@ -61,14 +63,27 @@ public:
      *
      * With `cancel`, a flag the caller sets from anywhere, the wait looks at it
      * every tenth of a second and throws ECANCELED once it is not zero.
+     *
+     * `waiting` is awaited as often, for what the caller has to keep doing
+     * meanwhile; what is left of the turn is given back if it throws.
      */
     rawstd::Task<void> acquire(
-        rawio::Queue& queue, size_t bytes, const volatile int* cancel = nullptr
+        rawio::Queue& queue, size_t bytes, const volatile int* cancel = nullptr,
+        const std::function<rawstd::Task<void>()>* waiting = nullptr
     );
 
     // Whether there is a rate: with none, acquire() never waits.
     bool limited() const noexcept { return _rate != 0; }
 };
+
+/**
+ * The pacer of every copy between the members of chunks running in the process
+ * (resync, heal, versions), at the rate rawstor_opts_copy_rate() has when the
+ * first of them starts. It is gone with the last that holds it, what is still
+ * owed to the rate with it: whatever runs copies one after another holds it
+ * across them.
+ */
+std::shared_ptr<RatePacer> shared_copy_pacer();
 
 } // namespace rawstor
 

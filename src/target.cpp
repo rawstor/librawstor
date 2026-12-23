@@ -7,6 +7,7 @@
 #include "mds_backend.hpp"
 #include "object.hpp"
 #include "opts.h"
+#include "rate_pacer.hpp"
 #include "slot.hpp"
 
 #include <rawstor/list.h>
@@ -1472,6 +1473,10 @@ rawstd::Task<rawstor::MigrateResult> run_operation(
     unsigned int attempts, const std::function<bool()>& cancelled,
     const std::function<void(uint64_t, uint64_t)>& progress, bool dead
 ) {
+    // Held for the whole run: what one copy still owes its rate is owed by
+    // the next one.
+    const std::shared_ptr<rawstor::RatePacer> pacer =
+        rawstor::shared_copy_pacer();
     // The id of the location that is gone, once the operation names it.
     RawstdUUID gone{};
     std::unique_ptr<rawstor::Slot> slot =

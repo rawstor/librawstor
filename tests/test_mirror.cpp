@@ -1055,7 +1055,7 @@ TEST(MirrorResyncTest, resync_copies_no_faster_than_its_rate) {
 
     // 4 MiB/s: each of the regions takes a quarter of a second.
     RawstorOpts opts{};
-    opts.mirror_resync_rate = 4u << 20;
+    opts.copy_rate = 4u << 20;
     ASSERT_EQ(rawstor_opts_initialize(&opts), 0);
 
     auto begin = std::chrono::steady_clock::now();
@@ -1107,7 +1107,7 @@ TEST(MirrorResyncTest, close_during_a_paused_resync) {
     ASSERT_EQ(target_set_config(queue, members.target(1), stale), 0);
 
     RawstorOpts opts{};
-    opts.mirror_resync_rate = 1024;
+    opts.copy_rate = 1024;
     ASSERT_EQ(rawstor_opts_initialize(&opts), 0);
 
     RawstorObject* object = nullptr;
@@ -1157,7 +1157,7 @@ TEST(MirrorResyncTest, close_waits_for_the_resync_it_runs) {
 
     // 4 MiB/s: the copy takes more than a second.
     RawstorOpts opts{};
-    opts.mirror_resync_rate = 4u << 20;
+    opts.copy_rate = 4u << 20;
     ASSERT_EQ(rawstor_opts_initialize(&opts), 0);
 
     RawstorObject* object = nullptr;
@@ -1221,7 +1221,7 @@ TEST(MirrorResyncTest, copies_closed_together_share_the_wait) {
 
     // 2 MiB/s: one copy takes about 2.5 s, the two of them twice that.
     RawstorOpts opts{};
-    opts.mirror_resync_rate = 2u << 20;
+    opts.copy_rate = 2u << 20;
     opts.mirror_resync_close_wait = 4000;
     ASSERT_EQ(rawstor_opts_initialize(&opts), 0);
 
@@ -1294,7 +1294,7 @@ TEST(MirrorResyncTest, a_later_close_takes_the_room_an_earlier_copy_freed) {
     // copy are left, which the rate sends along with the second in time.
     // All of the first one's 6 MiB would not fit beside it.
     RawstorOpts opts{};
-    opts.mirror_resync_rate = 2u << 20;
+    opts.copy_rate = 2u << 20;
     opts.mirror_resync_close_wait = 5000;
     ASSERT_EQ(rawstor_opts_initialize(&opts), 0);
 
@@ -1377,7 +1377,7 @@ TEST(MirrorResyncTest, a_copy_with_nothing_left_does_not_wait_for_the_rate) {
     // 1 MiB/s: the second copy's region goes a second after the first's, and
     // both fit the wait.
     RawstorOpts opts{};
-    opts.mirror_resync_rate = 1u << 20;
+    opts.copy_rate = 1u << 20;
     opts.mirror_resync_close_wait = 1500;
     ASSERT_EQ(rawstor_opts_initialize(&opts), 0);
 
@@ -3044,7 +3044,7 @@ TEST(MirrorResyncTest, closing_a_healer_preserves_the_two_member_quorum) {
     RawstorOpts opts{};
     opts.mirror_probe_interval = 50;
     opts.mirror_resync_lease = 300;
-    opts.mirror_resync_rate = 1024;
+    opts.copy_rate = 1024;
     ASSERT_EQ(rawstor_opts_initialize(&opts), 0);
     Queue queue(16);
     Members members(2, "00000000-0000-7000-8000-0000000000ec");
@@ -3069,7 +3069,7 @@ TEST(MirrorResyncTest, closing_a_healer_preserves_the_two_member_quorum) {
     object_close_clean(queue, writer);
     ASSERT_EQ(target_meta(queue, members.target(1), &meta), 0);
     EXPECT_EQ(meta.config.role, RAWSTOR_OBJECT_MEMBER_HEALING);
-    opts.mirror_resync_rate = 0;
+    opts.copy_rate = 0;
     ASSERT_EQ(rawstor_opts_initialize(&opts), 0);
     ASSERT_EQ(target_open(queue, members.target_all(), &writer), 0);
     object_write(queue, writer, expected.data(), expected.size(), 16, 0);
@@ -3090,7 +3090,7 @@ TEST(MirrorResyncTest, a_heal_released_by_close_restarts_at_the_next_open) {
     RawstorOpts opts{};
     opts.mirror_probe_interval = 50;
     opts.mirror_resync_lease = 30000;
-    opts.mirror_resync_rate = 1024;
+    opts.copy_rate = 1024;
     ASSERT_EQ(rawstor_opts_initialize(&opts), 0);
     Queue queue(16);
     Members members(2, "00000000-0000-7000-8000-0000000000ed");
@@ -3118,7 +3118,7 @@ TEST(MirrorResyncTest, a_heal_released_by_close_restarts_at_the_next_open) {
     EXPECT_EQ(meta.config.role, RAWSTOR_OBJECT_MEMBER_HEALING);
     EXPECT_EQ(meta.config.resync_owner, 0u);
 
-    opts.mirror_resync_rate = 0;
+    opts.copy_rate = 0;
     ASSERT_EQ(rawstor_opts_initialize(&opts), 0);
     ASSERT_EQ(target_open(queue, members.target_all(), &writer), 0);
     const auto recovered =

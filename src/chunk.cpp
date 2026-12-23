@@ -475,23 +475,6 @@ void begin_sync_set(RawstorObjectConfig& config) {
 // Online resync copy granularity (docs/mirroring.md).
 const size_t RESYNC_CHUNK = 1ull << 20;
 
-// The pacer of every resync and heal running in the process, at the rate
-// rawstor_opts_mirror_resync_rate() has when the first of them starts. It is
-// gone with the last of them.
-std::shared_ptr<rawstor::RatePacer> shared_resync_pacer() {
-    static std::mutex mu;
-    static std::weak_ptr<rawstor::RatePacer> slot;
-    std::lock_guard<std::mutex> lock(mu);
-    std::shared_ptr<rawstor::RatePacer> pacer = slot.lock();
-    if (!pacer) {
-        pacer = std::make_shared<rawstor::RatePacer>(
-            rawstor_opts_mirror_resync_rate()
-        );
-        slot = pacer;
-    }
-    return pacer;
-}
-
 // Synchronously pumps `t` to completion by driving `q` -- used by
 // ~Chunk() to co_await each Slot's close() from a plain (non-
 // coroutine) destructor. Deliberately a local duplicate of slot.cpp/
@@ -1539,7 +1522,7 @@ rawstd::Task<void> Chunk::_resync_drain() {
     const Clock::time_point deadline =
         Clock::now() +
         std::chrono::milliseconds(rawstor_opts_mirror_resync_close_wait());
-    const uint64_t rate = rawstor_opts_mirror_resync_rate();
+    const uint64_t rate = rawstor_opts_copy_rate();
     // A shorter measure says little about the speed of the copy.
     constexpr auto measure = std::chrono::milliseconds(200);
     constexpr unsigned int step_ms = 10;
@@ -4451,7 +4434,8 @@ rawstd::DetachedTask Chunk::_resync_run(uint64_t generation) {
         }
 
         std::vector<char> buf(RESYNC_CHUNK);
-        const std::shared_ptr<rawstor::RatePacer> pacer = shared_resync_pacer();
+        const std::shared_ptr<rawstor::RatePacer> pacer =
+            rawstor::shared_copy_pacer();
 
         for (;;) {
             // The pause comes before the region is claimed: a claimed region

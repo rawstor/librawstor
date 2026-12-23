@@ -36,7 +36,7 @@ numbers its stages separately.
 | Stored checksums / scrub | 4 | ❌ | — |
 | Fastest-mirror read selection | 4 | ❌ | — |
 | Member role `HEALING`: a copy that stays in the set while it is healed | 5 | ✅ | [HEALING role](#the-healing-role) |
-| Resync and heal pacing: a byte rate for the copy, one limiter for the process | 6 | ✅ | `src/rate_pacer.hpp`, `src/chunk.cpp` (`_resync_run()`), [Resync rate](#resync-rate) |
+| Resync and heal pacing: a byte rate for the copy, one limiter for the process | 6 | ✅ | `src/rate_pacer.hpp`, `src/chunk.cpp` (`_resync_run()`), [Resync rate](#copy-rate) |
 | Adaptive pacing: the rate follows the foreground I/O between a floor and a ceiling | 7 | ❌ | [Planned](#planned-a-resync-rate-that-follows-the-foreground-io) |
 
 ## Overview
@@ -508,7 +508,7 @@ Requirements: no downtime, and regions already rewritten by the client onto all 
 
 1. A bitmap lives in client memory; resync granularity ~1 MiB (a 1 TiB chunk → 128 KiB of bitmap) -- an unrelated, smaller-grained meaning of "chunk" than the mirrored entity this whole document is about (`RESYNC_CHUNK` in code). Initially all bits are set = "needs copy" (v1 is always a full resync).
 2. Client I/O continues throughout: reads are served **only from IN-SYNC mirrors**; **writes go both to IN-SYNC mirrors and to the SYNCING copy**. A write that fully covers a chunk clears its bit (that region is already identical). A partially covered chunk keeps its bit.
-3. A sweeper walks the bitmap: for each set bit it reads the chunk from a source mirror, writes it to the SYNCING copy, clears the bit. A chunk that reads back all zeros (typically never written) goes out as `write_zeroes` with unmap instead -- no payload on the wire, and the SYNCING copy stays sparse. [A rate](#resync-rate) (option) protects foreground I/O.
+3. A sweeper walks the bitmap: for each set bit it reads the chunk from a source mirror, writes it to the SYNCING copy, clears the bit. A chunk that reads back all zeros (typically never written) goes out as `write_zeroes` with unmap instead -- no payload on the wire, and the SYNCING copy stays sparse. [A rate](#copy-rate) (option) protects foreground I/O.
 4. **Ordering hazard, sweeper × client write to the same chunk:** a per-chunk lock in the writer process's memory, shared by all its opens — a client write to a chunk currently being copied waits for the chunk copy to finish (or vice versa). Otherwise the sweeper could overwrite a fresh client write with stale source data.
 5. Bitmap empty → under the transition lock, the IN-SYNC copies move to a new `sync_id`/`epoch` (fsync), and the SYNCING copy's metadata is set to it (fsync) → the mirror is IN-SYNC (*When `sync_id` changes*). Client writes go on meanwhile, duplicated onto the copy; one that fails on it after its metadata is set excludes it again (F1) before that write is acknowledged.
 
@@ -571,14 +571,15 @@ together, so the limit is not paid once for each.
 
 A single copy that takes longer than the limit still starts anew at every open.
 
-### Resync rate
+### Copy rate
 
 The sweeper (`_resync_run()`) copies as fast as the source and the member
-allow, unless `RAWSTOR_OPTS_MIRROR_RESYNC_RATE` (`mirror_resync_rate` in
+allow, unless `RAWSTOR_OPTS_COPY_RATE` (`copy_rate` in
 `RawstorOpts`) is set: the most bytes per second the copy sends, as a size
 (`K`, `M`, `G` suffixes, up to 4G-1); `0`, the default, is no limit. The same
 loop runs the resync of a returning member and the heal of F5, so one rate
-covers both.
+covers both, and the fill of a member a migration adds. The versions copied to
+it are paced by the same pacer ([Rate of a copy](#rate-of-a-copy)).
 
 - **Pacing by deadline, not a bucket.** A region is at most `RESYNC_CHUNK`,
   so the limiter (`RatePacer`, shared with the other copies the process
@@ -623,19 +624,18 @@ kind of copy has a rate of its own, so a slow export does not slow a resync:
 
 | Copy | Option | Pacer |
 |---|---|---|
-| Resync and heal of a mirror | `RAWSTOR_OPTS_MIRROR_RESYNC_RATE` | one for all the sweepers running in the process, `src/chunk.cpp` |
+| Between the members of a chunk: resync, heal, fill, versions | `RAWSTOR_OPTS_COPY_RATE` | one for all of them running in the process, `shared_copy_pacer()` |
 | `rawstor_target_export()` | `RAWSTOR_OPTS_EXPORT_RATE` | one for each export, `src/image.cpp` |
 
 A copier calls `acquire(queue, bytes)` before it moves a block and moves it
-when the call returns; the call is a task that can be cancelled. The fill of a
-migration is the next user ([Executor](migration.md#executor)).
+when the call returns; the call is a task that can be cancelled.
 
 ### Planned: a resync rate that follows the foreground I/O
 
 The sweeper's rate is fixed: too low while the writers are idle, too high
 while they are busy. It would move between a floor and the rate above.
 
-The floor is `mirror_resync_rate_min`, the ceiling is `mirror_resync_rate`:
+The floor is `copy_rate_min`, the ceiling is `copy_rate`:
 
 - **The floor is what makes the resync end.** Under a constant load a controller
   with no floor would never finish, and the copy stays without a redundant
@@ -763,7 +763,7 @@ fresh resync.
 3. Online resync.
 4. Witness members are implemented; v2+ work includes persistent write-intent bitmap, OST start identity, stored checksums / scrub, fastest-mirror read selection.
 5. The member role `HEALING` ([Implemented](#the-healing-role)).
-6. A byte rate for the copy of resync and heal ([Resync rate](#resync-rate)).
+6. A byte rate for the copy of resync and heal ([Resync rate](#copy-rate)).
 7. A copy rate that follows the foreground I/O, between a floor and the rate of stage 6 ([Planned](#planned-a-resync-rate-that-follows-the-foreground-io)).
 
 ### Local membership records
