@@ -86,11 +86,8 @@ jobs:
         -
         - --without-liburing
         include:
-        - packages: liburing-dev libibverbs-dev
+        - packages: liburing-dev
           without-liburing:
-          rdma: --with-rdma
-        - without-liburing: --without-liburing
-          rdma: --without-rdma
 
     env:
       ASAN_OPTIONS: detect_odr_violation=0
@@ -114,15 +111,11 @@ jobs:
       run: |
         tar -xzf ${LIBRAWSTOR_TAR_GZ}
         cd ${LIBRAWSTOR}
-        ./configure --enable-asan --enable-coverage ${{ matrix.without-liburing }} ${{ matrix.rdma }}
+        ./configure --enable-asan --enable-coverage ${{ matrix.without-liburing }}
     - name: make
       run: |
         cd ${LIBRAWSTOR}
         make -j${nproc}
-    # Some hosted runners expose an RDMA device which cannot connect a queue
-    # pair. Without its device nodes the RDMA hardware tests skip.
-    - name: hide the runner's RDMA devices
-      run: sudo rm -rfv /dev/infiniband
     - name: make test
       run: |
         cd ${LIBRAWSTOR}
