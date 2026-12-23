@@ -842,9 +842,11 @@ rawstd::Task<void> Backend::create_version(
 
     mkdir_or_exist(version_dir);
 
-    // Both files are staged and synced first; `data` is renamed last, since
+    // Both files are staged and synced first; `data` is published last, since
     // a version exists once it has one, and the directories are synced after
-    // the renames, so a version that was reported created survives a crash.
+    // that, so a version that was reported created survives a crash. It is
+    // linked, not renamed: a version once there is never replaced, however
+    // late another attempt at it comes.
     std::exception_ptr eptr;
     try {
         co_await copy_blocks(_queue, source, partial);
@@ -852,9 +854,13 @@ rawstd::Task<void> Backend::create_version(
         if (rename(meta_partial.c_str(), meta_target.c_str()) == -1) {
             RAWSTD_THROW_ERRNO();
         }
-        if (rename(partial.c_str(), target.c_str()) == -1) {
-            RAWSTD_THROW_ERRNO();
+        if (link(partial.c_str(), target.c_str()) == -1) {
+            if (errno != EEXIST) {
+                RAWSTD_THROW_ERRNO();
+            }
+            errno = 0;
         }
+        unlink(partial.c_str());
         co_await sync_dir(_queue, version_dir);
         co_await sync_dir(_queue, target_dir);
     } catch (...) {

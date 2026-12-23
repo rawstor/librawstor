@@ -918,9 +918,10 @@ implemented).
   write barrier, `rawstor version create` copies each member's `data` and `meta` to
   `<id>/<offset>/<version_id>/` (no sharing). The copy runs on the member's
   event loop one 1 MiB block at a time, keeps the source's holes, and is
-  synced; it is staged in files unique to the attempt and renamed into place
-  (`data` last), so a half copy is never taken for a version and concurrent
-  attempts at one version do not touch each other's files. Such a version
+  synced; it is staged in files unique to the attempt and published `data`
+  last, so a half copy is never taken for a version and concurrent attempts at
+  one version do not touch each other's files. `data` is linked, not renamed:
+  a late attempt never replaces a version that is there. Such a version
   opens read-only like any other. Removing the live chunk removes its
   versions with it.
 
