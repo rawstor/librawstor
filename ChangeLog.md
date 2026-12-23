@@ -5,11 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.3.9] - Unreleased
+## [0.4.0] - Unreleased
 
 ### Added
 
 - OST clients and servers can use RDMA for reads and writes on a trusted storage network.
+
+## [0.3.9] - Unreleased
+
+### Added
+
 - `rawstor object migrate`, `rawstor object mirrors` and `rawstor location drain` copy the versions of an object to the new copies, so versions no longer block them; upgrade `rawstor-mds` and clients together.
 - `rawstor object migrate --dead` moves an object off a location that is gone, and `rawstor_target_migrate()` takes a `dead` argument for it.
 - `rawstor location drain` moves every slot off a location of an MDS topology while the objects stay open, `--dead` does it for a location that is gone without asking it, `rawstor_location_drain()` does the same from the library, and pyrawstor has `Location.drain()`.
