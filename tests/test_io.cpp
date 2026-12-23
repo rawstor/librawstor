@@ -967,9 +967,10 @@ TEST(OstIOTest, reconnect_after_an_outage_ends_the_backoff_waits) {
     }
 }
 
-// A live server that rejects a replacement session is not an outage: the
-// retry after a later replacement waits its backoff as usual.
-TEST(OstIOTest, rejected_reconnect_keeps_the_backoff_wait) {
+// A live server that rejects a replacement session, at SET_OBJECT or at META,
+// is not an outage: the retry after a later replacement waits its backoff as
+// usual.
+void check_rejected_reconnect(bool at_meta) {
     RawstorOpts opts{};
     opts.io_attempts = 10;
     opts.io_retry_backoff_base = 500;
@@ -995,7 +996,12 @@ TEST(OstIOTest, rejected_reconnect_keeps_the_backoff_wait) {
     }
     {
         rawstor::tests::Session s(server);
-        s.cmd_set_object(RAWSTOR_MAGIC, 0, -EIO);
+        if (at_meta) {
+            s.cmd_set_object(RAWSTOR_MAGIC, 0, 0);
+            s.cmd_meta(RAWSTOR_MAGIC, 1, -EIO, clean_meta_1mb);
+        } else {
+            s.cmd_set_object(RAWSTOR_MAGIC, 0, -EIO);
+        }
     }
 
     rawstd::Task<std::unique_ptr<rawstor::Slot>> create =
@@ -1040,6 +1046,14 @@ TEST(OstIOTest, rejected_reconnect_keeps_the_backoff_wait) {
         }
         close.get();
     }
+}
+
+TEST(OstIOTest, rejected_set_object_keeps_the_backoff_wait) {
+    check_rejected_reconnect(false);
+}
+
+TEST(OstIOTest, rejected_meta_keeps_the_backoff_wait) {
+    check_rejected_reconnect(true);
 }
 
 // Retries abandoned while the session is being replaced do not start the

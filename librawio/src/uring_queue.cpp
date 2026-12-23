@@ -1187,9 +1187,10 @@ rawio::TimeoutStream Queue::timeout_multishot(unsigned int usec) {
 rawio::Awaitable<void> Queue::cancel(rawio::Event* event) {
     rawstd::TraceEvent trace_event =
         RAWSTD_TRACE_EVENT('|', "event = %p\n", event);
+    // Allocated first: a reserved entry must not be left without one.
+    auto c = std::make_unique<CancelCompletion>(std::move(trace_event));
     io_uring_sqe* sqe = _get_sqe();
     io_uring_prep_cancel(sqe, event, 0);
-    auto c = std::make_unique<CancelCompletion>(std::move(trace_event));
     io_uring_sqe_set_data(sqe, c.get());
 
     // An entry that could not be submitted stays in the ring and goes with
