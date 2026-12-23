@@ -142,6 +142,19 @@ public:
         uint16_t len_aus, uint64_t snap_gen = kGenInfinity
     );
 
+    // Linear RO snapshots (O(1) create, ZFS-style birth_gen/death_gen +
+    // deadlist delete)
+    rawstd::Task<bool>
+    create_snapshot(rawio::Queue& q, uint32_t obj_id, uint64_t& out_snap_gen);
+    rawstd::Task<bool>
+    delete_snapshot(rawio::Queue& q, uint32_t obj_id, uint64_t snap_gen);
+    TryStatus try_delete_snapshot(uint32_t obj_id, uint64_t snap_gen);
+    std::vector<uint64_t> list_snapshots(uint32_t obj_id) const;
+
+    // Suspends on q until compaction quiesce releases writers (or returns
+    // immediately if writers are not quiesced).
+    rawstd::Task<void> wait_writable(rawio::Queue& q);
+
     // A failed device write or barrier permanently stops mutations on this
     // instance. Only reopening the device can establish a new recovery point.
     bool faulted() const;
@@ -149,6 +162,10 @@ public:
     // Durability flush: submits data + meta in parallel, then issues one FSYNC,
     // with automatic group-commit piggybacking across queues/threads.
     rawstd::Task<bool> flush(rawio::Queue& q);
+
+    // Explicit incremental meta-log compaction (also triggered automatically on
+    // flush)
+    rawstd::Task<bool> compact_meta_log(rawio::Queue& q);
 
     const StoreFormatConfig& config() const;
     StoreStats stats() const;
