@@ -737,6 +737,16 @@ public:
         _taken = all;
         return true;
     }
+
+    // Gives back what has been copied since: `regions` are still to copy.
+    void shrink(size_t regions, size_t region_size) noexcept {
+        std::lock_guard<std::mutex> lock(_mutex);
+        const uint64_t bytes = static_cast<uint64_t>(regions) * region_size;
+        if (bytes < _bytes) {
+            _taken -= _bytes - bytes;
+            _bytes = bytes;
+        }
+    }
 };
 
 std::mutex ResyncBudget::_mutex;
@@ -1564,6 +1574,7 @@ rawstd::Task<void> Chunk::_resync_drain() {
                     co_return;
                 }
             }
+            budget.shrink(remaining, r->region_size());
             // Without one, the speed seen says how long the rest takes.
             // Client writes clear regions too, which only makes the copy
             // look faster and the wait end at the deadline.

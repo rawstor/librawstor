@@ -1259,6 +1259,90 @@ TEST(MirrorResyncTest, copies_closed_together_share_the_wait) {
     EXPECT_EQ(rejoined, 1);
 }
 
+// A closing copy holds only what it still has to send: one that closes later
+// finds the room the first has freed by copying.
+TEST(MirrorResyncTest, a_later_close_takes_the_room_an_earlier_copy_freed) {
+    Queue queue(16);
+    Members first(2, "00000000-0000-7000-8000-0000000000c6");
+    Members second(2, "00000000-0000-7000-8000-0000000000c7");
+
+    const size_t size = 6ull << 20;
+    for (Members* members : {&first, &second}) {
+        RawstorObjectSpec spec{
+            .size = size,
+            .width = 2,
+            .chunk_size = 0,
+            .stripe_width = 0,
+            .failure_domain = 0,
+        };
+        ASSERT_EQ(target_create(queue, members->target_all(), spec), 0);
+
+        rawstor::tests::Configuration fresh{};
+        fresh.config.epoch = 2;
+        fresh.config.sync_history[0] = 0x1111111111111111ull;
+        fresh.config.sync_history[1] = 0x2222222222222222ull;
+        ASSERT_EQ(target_set_config(queue, members->target(0), fresh), 0);
+
+        rawstor::tests::Configuration stale{};
+        stale.config.epoch = 1;
+        stale.config.sync_history[0] = 0x2222222222222222ull;
+        ASSERT_EQ(target_set_config(queue, members->target(1), stale), 0);
+    }
+
+    // 2 MiB/s, 5 s to wait: at the second close about 3 MiB of the first
+    // copy are left, which the rate sends along with the second in time.
+    // All of the first one's 6 MiB would not fit beside it.
+    RawstorOpts opts{};
+    opts.mirror_resync_rate = 2u << 20;
+    opts.mirror_resync_close_wait = 5000;
+    ASSERT_EQ(rawstor_opts_initialize(&opts), 0);
+
+    int closed = 0;
+    auto on_close = [](ssize_t result, void* data) -> int {
+        EXPECT_EQ(result, 0);
+        ++*static_cast<int*>(data);
+        return 0;
+    };
+
+    RawstorObject* object = nullptr;
+    ASSERT_EQ(target_open(queue, first.target_all(), &object), 0);
+    RawstorObjectMeta meta{};
+    for (int i = 0; i < 2000 && meta.config.resync_owner == 0; ++i) {
+        rawio_wait_timeout(queue, 1);
+        ASSERT_EQ(target_meta(queue, first.target(0), &meta), 0);
+    }
+    ASSERT_NE(meta.config.resync_owner, 0u);
+    ASSERT_EQ(rawstor_object_close(object, on_close, &closed), 0);
+
+    auto until =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+    while (std::chrono::steady_clock::now() < until) {
+        rawio_wait_timeout(queue, 10);
+    }
+
+    ASSERT_EQ(target_open(queue, second.target_all(), &object), 0);
+    meta = {};
+    for (int i = 0; i < 2000 && meta.config.resync_owner == 0; ++i) {
+        rawio_wait_timeout(queue, 1);
+        ASSERT_EQ(target_meta(queue, second.target(0), &meta), 0);
+    }
+    ASSERT_NE(meta.config.resync_owner, 0u);
+    ASSERT_EQ(rawstor_object_close(object, on_close, &closed), 0);
+
+    until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (closed < 2 && std::chrono::steady_clock::now() < until) {
+        rawio_wait_timeout(queue, 10);
+    }
+    rawstor_opts_initialize(nullptr);
+    ASSERT_EQ(closed, 2);
+
+    for (Members* members : {&first, &second}) {
+        ASSERT_EQ(target_meta(queue, members->target(1), &meta), 0);
+        EXPECT_EQ(meta.config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+        EXPECT_GT(meta.config.epoch, 1u);
+    }
+}
+
 TEST(MirrorQuorumTest, split_brain_refused) {
     Queue queue(16);
     Members members(2, "00000000-0000-7000-8000-0000000000a3");

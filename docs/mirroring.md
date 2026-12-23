@@ -557,7 +557,8 @@ once when the rest of it does not fit that time. The chunks of an object close
 together, so the limit is not paid once for each.
 
 - **Under a resync rate** the copies of a process share it. Each closing one
-  takes the bytes it has left out of what the rate sends before its deadline;
+  takes the bytes it has left out of what the rate sends before its deadline,
+  and gives them back as it copies them;
   one that finds no room is ended at once, and the rate goes to those that
   fit. So a close brings back as many members as the limit allows, not none of
   them for copying all at once.
