@@ -916,14 +916,19 @@ rawstd::Task<void> Backend::create_version(
             errno = 0;
             if (!std::filesystem::exists(target, ec)) {
                 // What an interrupted attempt or removal left there is not a
-                // version.
+                // version, and is completed where it is: nothing that another
+                // attempt may have published meanwhile is removed. `meta` is
+                // replaced, then `data` linked, which replaces nothing.
                 remove_partial_files(version_dir);
-                if (unlink(meta_target.c_str()) == -1 && errno != ENOENT) {
+                if (rename((staging + "/meta").c_str(), meta_target.c_str()) ==
+                    -1) {
                     RAWSTD_THROW_ERRNO();
                 }
-                errno = 0;
-                if (rename(staging.c_str(), version_dir.c_str()) == -1) {
-                    RAWSTD_THROW_ERRNO();
+                if (link((staging + "/data").c_str(), target.c_str()) == -1) {
+                    if (errno != EEXIST) {
+                        RAWSTD_THROW_ERRNO();
+                    }
+                    errno = 0;
                 }
             }
         }
