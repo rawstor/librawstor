@@ -3,14 +3,14 @@
 RawLogStore gives `rawstor-ost` direct control over block placement, snapshot
 lifetimes and the order in which data and metadata reach disk. With `file://`,
 ZFS or LVM, the underlying filesystem or volume manager controls allocation.
-The proposed `raw://` backend manages a shared pool for chunk data and metadata
+The `raw://` backend manages a shared pool for chunk data and metadata
 so it can batch updates across chunks and reclaim overwritten blocks without
 copying live data during log compaction.
 
 Controlling when writes become visible and how they survive a crash also
 lets Rawstor build stronger write guarantees. For erasure coding (EC),
 each OST could stage a new data or parity fragment while keeping the old
-version readable. A coordinator could then use the planned local prepare,
+version readable. A coordinator could then use the local prepare,
 commit and abort operations to resolve the stripe update across OSTs.
 
 The same control could support atomic multi-block writes in a future
@@ -26,12 +26,12 @@ The implementation stages below link to the corresponding PRs.
 | Feature | Stage | Status | Where |
 |---|---|---|---|
 | Non-blocking `submit()` | 1 | ✅ | `librawio/src/uring_queue.cpp`, `librawio/tests/test_basics.cpp` |
-| `RAWLOGS1` format, `IoUringDevice` and `AdaptiveMap` | 2 | ✅ | `librawlogstore/include/rawlogstore/{types,block_device,adaptive_map}.hpp`, `librawlogstore/tests/test_primitives.cpp` |
+| `RAWLOGS1` format, `IoUringDevice` and `AdaptiveMap` | 2 | ✅ | `librawlogstore/include/rawlogstore/{types,block_device,adaptive_map}.hpp`, `librawlogstore/tests/test_store.cpp` |
 | Bounded TLA+ recovery and snapshot models with TLC CI | 3 | ✅ | `spec/RawLogStore*.tla`, `.github/workflows/logstore-tla.yml` |
-| Store lifecycle, allocation, object metadata, discard, group commit and crash recovery | 4a | ❌ | `librawlogstore/src/{store,io,flush,recovery}.cpp` |
-| O(1) snapshot creation and incremental metadata compaction | 4b | ❌ | `librawlogstore/src/{snapshot,compaction}.cpp` |
-| Sub-AU I/O, local two-phase EC primitives, fast paths and queue adapter | 4c | ❌ | `librawlogstore/src/{io,transaction}.cpp`, `librawlogstore/include/rawlogstore/rawio_adapter.hpp` |
-| `raw://` backend and OST integration | 5 | ❌ | `src/raw_backend.cpp`, `ost/src/main.cpp`, `tests/test_raw_backend.cpp` |
+| Store lifecycle, allocation, object metadata, discard, group commit and crash recovery | 4a | ✅ | `librawlogstore/src/{store,io,flush,recovery}.cpp` |
+| O(1) snapshot creation and incremental metadata compaction | 4b | ✅ | `librawlogstore/src/{snapshot,compaction}.cpp` |
+| Sub-AU I/O, local two-phase EC primitives, fast paths and queue adapter | 4c | ✅ | `librawlogstore/src/{io,transaction}.cpp`, `librawlogstore/include/rawlogstore/rawio_adapter.hpp` |
+| `raw://` backend and OST integration | 5 | ✅ | `src/raw_backend.cpp`, `ost/src/main.cpp`, `tests/test_raw_backend.cpp` |
 | Detect a rolled-back `CLEAN` replica with matching `epoch` and `sync_id` | Future | ❌ | [Recovery and mirroring](#recovery-and-mirroring) |
 
 ### Implementation stages
@@ -49,7 +49,7 @@ The implementation stages below link to the corresponding PRs.
 
 Standalone C++20 local storage engine for `rawstor-ost` built around **in-RAM hot metadata + compact metadata change log + Threaded Logging without mandatory GC**.
 
-Planned source layout (introduced across Stages 2–4)
+Source layout in `librawlogstore/`
 
 - Format and types: `include/rawlogstore/types.hpp`
 - Block layer (`io_uring`): `include/rawlogstore/block_device.hpp`, `src/block_device.cpp` (test devices in `tests/test_devices.{hpp,cpp}`)
@@ -167,15 +167,29 @@ struct alignas(8) CompactDenseRegion {
 ```mermaid
 flowchart LR
     W["write() / prepare()"] -->|"reserve slots"| S["active staging buffer (up to 8 MiB, 4 MiB at 4 KiB AU)"]
-    S -->|"buffer full"| SUB0["submit data and metadata\nno FSYNC"]
+    S -->|"buffer full"| SUB0["submit data and metadata\nFSYNC if needed for compaction"]
     F["flush()"] -->|"already flushed?"| RET["instant return (0 I/O)"]
     F -->|"else swap staging 0/1"| SUB1["1 io_uring submit:\ndata runs + metadata batches"]
     SUB1 --> FSYNC["1x IORING_FSYNC_DATASYNC"]
     FSYNC --> Q["release quarantined blocks only through\na durable journal proof"]
-    Q -->|"META chain exceeds target"| COMP["Incremental Meta-Log Compaction\n+ Superblock ping-pong"]
+    Q -->|"over target or rollover below reserve"| COMP["Incremental Meta-Log Compaction\n+ Superblock ping-pong"]
 ```
 
-`flush()` and `flush_async()` drive the same coroutine-based flush and compaction state machines. The synchronous API uses an inline `AsyncIoQueue` adapter over `BlockDevice`; the asynchronous API uses the caller's queue. Both preserve the same staging, group-commit, and barrier semantics. The `raw://` backend also uses the caller's queue for 4 KiB-aligned reads and writes on every AU size. Byte-unaligned RMW keeps its synchronous disk read under the per-AU serialization lock to avoid a separate AU-versioning protocol.
+`flush()` and `flush_async()` drive the same coroutine-based flush and compaction state machines. The synchronous API uses an inline `AsyncIoQueue` adapter over `BlockDevice`; the asynchronous API uses the caller's queue. Both preserve the same staging, group-commit, and barrier semantics. The `raw://` backend uses the caller's queue for all reads, writes (including optimistic versioned async RMW for byte-unaligned ranges), snapshots, discards, and metadata updates without blocking or nested event-loop polling.
+
+After a nonempty durable wave, automatic compaction runs while the chain exceeds
+`2 + 2 * floor(compact_bytes / segment_bytes)`. On rollover it also tries to
+restore two free segments. Each step retires the oldest segment. A pass stops
+when the occupied journal space stops decreasing or all originally closed
+segments have been visited. If a copy cannot fit, automatic compaction rolls
+back the unsubmitted copy and leaves the durable wave intact. Manual compaction
+reports failure in that case.
+
+Each staging buffer keeps only the last OBJ_META per object. Flush and replay
+record its LSN in RAM so older segments can discard superseded values. A
+relocated value retains its original LSN as a lower bound because compaction
+retires segments in order. The reserve is shared with journal growth. A wave
+of distinct updates can still exceed available space before compaction.
 
 The client atomicity unit is one aligned 4 KiB block for all allocation sizes. Larger writes can complete partially. The two staging buffers each hold at most 1024 AUs and at most 8 MiB of data. The sub-AU cache has its own 64 MiB limit.
 
@@ -195,7 +209,7 @@ An asynchronous writer that repeatedly finds the buffer full can reserve slots i
 | **`commit(tx_id)` / `abort(tx_id)`** | **0** | 1 `COMMIT` / `ABORT` (40 B) | **0** (until `flush`) | On `abort`, staged `pba` extents are quarantined. |
 | **`create_snapshot()`** | **0** | 1 `SNAP_CREATE` (40 B) | **0** (until `flush`) | O(1), increments the object generation. |
 | **`delete_snapshot()`** | **0** | 1 `SNAP_DELETE` (40 B) | **0** (until `flush`) | Walk only the deleted snapshot’s list of retained blocks. Quarantine blocks born after the previous snapshot and transfer the rest to that snapshot. |
-| **Meta-Log Compaction** | **0** (data blocks never move) | Compact dump of surviving metadata from oldest segment + `FSYNC`, then ping-pong `Superblock` + `FSYNC` | **2** (infrequent, incremental 1 seg at a time) | Triggered automatically inside `flush()` / `flush_async()`. |
+| **Meta-Log Compaction** | **0** (data blocks never move) | Compact dump of surviving metadata from oldest segment + `FSYNC`, then ping-pong `Superblock` + `FSYNC` | **up to 2 per segment** | Triggered automatically inside `flush()` / `flush_async()`. |
 
 Each prepared extent carries a one-based ordinal within its transaction.
 Compaction preserves it because moving an older segment to the tail can
@@ -309,12 +323,12 @@ Formulas per OST disk (`seg_aus = 1024`, i.e. 4 MiB segments at 4K AU and 64 MiB
 ## 4. Architectural Items Status
 
 - **Open — Mirror rollback detection.** A `CLEAN` copy can have the same `epoch` and `sync_id` as its peers while missing flushed writes. [Detecting this case before reads and repair](#recovery-and-mirroring) remains outside the current implementation plan.
-- **Planned (Stages 4a and 4b) — Dynamic META segments:** Replaces a fixed meta-log ring with dynamic `META` segments from the unified pool (`LINK_NEXT_SEG`, 2 reserved `FREE` segments) + incremental compaction of 1 oldest segment + `CompactDenseRegion` (2064 B per 256 AUs) + replay with a one-segment read buffer (decoded batches and the recovery reference array remain in RAM as described above).
-- **Planned (Stage 4a) — 32-bit PBA limit:** `uint32_t pba` caps a single device at 16 TiB with 4 KiB AU; `format()` and `open()` will reject configurations whose AU index space overflows (30-60 TiB QLC drives will need a 40-bit PBA or `au_size >= 8-16 KiB`).
-- **Planned (Stages 2 and 4b) — Snapshot history and dense maps.** A slab allocator stores history nodes. Dense regions use a shared generation base and per-AU deltas when possible. Full-region overwrites can convert dense mappings back to extents. Region descriptors are allocated on demand in 64-region pages.
+- **Implemented (Stages 4a and 4b) — Dynamic META segments:** Replaces a fixed meta-log ring with dynamic `META` segments from the unified pool (`LINK_NEXT_SEG`, 2 reserved `FREE` segments) + bounded compaction of the oldest segments + `CompactDenseRegion` (2064 B per 256 AUs) + replay with a one-segment read buffer (decoded batches and the recovery reference array remain in RAM as described above).
+- **Implemented (Stage 4a) — 32-bit PBA limit:** `uint32_t pba` caps a single device at 16 TiB with 4 KiB AU; `format()` and `open()` reject configurations whose AU index space overflows (30-60 TiB QLC drives will need a 40-bit PBA or `au_size >= 8-16 KiB`).
+- **Implemented (Stages 2 and 4b) — Snapshot history and dense maps.** A slab allocator stores history nodes. Dense regions use a shared generation base and per-AU deltas when possible. Full-region overwrites can convert dense mappings back to extents. Region descriptors are allocated on demand in 64-region pages.
 - **Open — Threaded-mode fragmentation:** Large sequential overwrites in Threaded mode can fragment across free holes; an optional idle defragmenter can be added later if needed.
-- **Planned (Stages 4a and 4b) — Discard / TRIM:** `Store::discard()` (`MetaOp::DISCARD`) will preserve blocks needed by active snapshots and auto-demote empty dense regions back to extent mode.
-- **Open — Read-path checksum verification:** `XXH3` data hashes are planned to be verified during crash recovery (`Store::open`), not on regular live `read()` calls (for bitrot / EC Stage 4).
+- **Implemented (Stages 4a and 4b) — Discard / TRIM:** `Store::discard()` (`MetaOp::DISCARD`) preserves blocks needed by active snapshots and auto-demotes empty dense regions back to extent mode.
+- **Open — Read-path checksum verification:** `XXH3` data hashes are verified during crash recovery (`Store::open`). Regular live reads skip this check.
 
 ## 5. Bounded replay checks
 
