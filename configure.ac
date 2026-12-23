@@ -154,17 +154,15 @@ AC_ARG_ENABLE([vduse-backend], [AS_HELP_STRING([--disable-vduse-backend],
 AM_CONDITIONAL([ENABLE_VDUSE_BACKEND], [test "x$enable_vduse_backend" = "xyes"])
 
 AC_ARG_WITH([rdma], [AS_HELP_STRING([--with-rdma],
-    [enable RDMA transport support via libibverbs (Linux-only, default: auto)])],
+    [enable RDMA transport support via libibverbs (Linux-only, default: no)])],
     [with_rdma=$withval],
-    [with_rdma="auto"])
+    [with_rdma="no"])
 AS_CASE([$host_os],
     [linux*], [],
     [with_rdma="no"]
 )
 AS_IF([test "x$with_rdma" = "xyes"], [
     PKG_CHECK_MODULES([IBVERBS], [libibverbs])
-], [test "x$with_rdma" = "xauto"], [
-    PKG_CHECK_MODULES([IBVERBS], [libibverbs], [with_rdma="yes"], [with_rdma="no"])
 ])
 AM_CONDITIONAL([WITH_RDMA], [test "x$with_rdma" = "xyes"])
 AC_SUBST([WITH_RDMA], [$with_rdma])

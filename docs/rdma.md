@@ -6,7 +6,7 @@ control commands and I/O larger than the negotiated RDMA payload limit.
 
 ## Enable RDMA
 
-Build on Linux with libibverbs and `./configure --with-rdma`. Start the OST
+Build on Linux with libibverbs and `./configure --with-rdma` (off by default). Start the OST
 with `--rdma` and set `RAWSTOR_OPTS_RDMA=1` on clients. On either side,
 `RAWSTOR_OPTS_RDMA_DEVICE` selects the local RDMA device. The default chooses
 the first active port with a usable GID, preferring RoCEv2 IPv4 on Ethernet.
