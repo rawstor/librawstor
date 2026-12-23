@@ -131,6 +131,12 @@ private:
     // How many times _reconnect() has replaced _backend.
     uint64_t _reconnects;
 
+    // Set when a reconnect could not reach the server, until one succeeds.
+    bool _unreachable = false;
+
+    // How many times a reconnect has succeeded while _unreachable.
+    uint64_t _recoveries = 0;
+
     // Set by abandon_retries(): _with_retry() stops at the next failure,
     // and the backoff waits under way (`_backoffs`) are cancelled.
     bool _abandon_retries = false;
@@ -147,6 +153,9 @@ private:
     // instead -- Slot is transport-agnostic and has nothing else to
     // report here.
     void _finish(rawstor::telemetry::TimePoint t_call);
+
+    // Cancels the backoff waits under way.
+    void _end_backoffs() noexcept;
 
     // Replaces `be` with a freshly connected backend (set_object()-ed
     // again if open() has run) in one attempt, then close()s `be`; a

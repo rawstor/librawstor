@@ -913,6 +913,7 @@ rawstd::Task<T> Slot::_with_retry(
 
     for (;;) {
         std::shared_ptr<Backend> be = _get_backend();
+        const uint64_t recoveries = _recoveries;
         auto* owner = [&]() {
             if constexpr (std::is_same_v<Owner, Backend>) {
                 return be.get();
@@ -1090,14 +1091,17 @@ rawstd::Task<T> Slot::_with_retry(
             }
 
             bool abandoned = _abandon_retries;
-            if (!abandoned) {
+            // A server that came back since this attempt began is retried at
+            // once: the backoff waits for a server that is still away.
+            if (!abandoned && recoveries == _recoveries) {
                 try {
                     co_await wait_backoff(_queue, attempt, &_backoffs);
                 } catch (const std::system_error& e) {
-                    if (e.code().value() != ECANCELED || !_abandon_retries) {
+                    if (e.code().value() != ECANCELED ||
+                        (!_abandon_retries && recoveries == _recoveries)) {
                         throw;
                     }
-                    abandoned = true;
+                    abandoned = _abandon_retries;
                 }
             }
             if (abandoned || _abandon_retries) {
@@ -1117,10 +1121,19 @@ void Slot::abandon_retries(bool abandon) noexcept {
     if (!abandon) {
         return;
     }
+    _end_backoffs();
+}
+
+void Slot::_end_backoffs() noexcept {
     // Fire and forget: each wait ends with ECANCELED, which _with_retry()
-    // takes for the abandonment.
+    // takes for the abandonment or the recovery it follows.
     for (rawio::Event* event : _backoffs) {
-        (void)_queue.cancel(event);
+        try {
+            (void)_queue.cancel(event);
+        } catch (const std::exception& e) {
+            // The wait ends at its own timer.
+            rawstd_warning("Slot::_end_backoffs(): %s\n", e.what());
+        }
     }
 }
 
@@ -1148,11 +1161,15 @@ rawstd::Task<void> Slot::_reconnect(std::shared_ptr<Backend> be) {
     // block, so the failure is only recorded here.
     std::shared_ptr<Backend> new_backend;
     std::exception_ptr eptr;
+    // Whether the server answered at all: one that rejects the replacement
+    // is not out of reach.
+    bool connected = false;
     try {
         auto open_replacement =
             [&]() -> rawstd::Task<std::shared_ptr<Backend>> {
             std::shared_ptr<Backend> backend =
                 co_await Backend::create(_queue, be->location());
+            connected = true;
             // _id is only set once open() has run (see its own doc
             // comment) -- a Slot used purely for metadata
             // (list/create/remove/meta/info) never calls open(), so
@@ -1196,6 +1213,9 @@ rawstd::Task<void> Slot::_reconnect(std::shared_ptr<Backend> be) {
         new_backend = co_await open_replacement();
     } catch (...) {
         eptr = std::current_exception();
+        if (!connected) {
+            _unreachable = true;
+        }
     }
 
     // close() may have dropped _backend while this was suspended above:
@@ -1211,6 +1231,11 @@ rawstd::Task<void> Slot::_reconnect(std::shared_ptr<Backend> be) {
             retired = std::move(_backend);
             _backend = new_backend;
             ++_reconnects;
+            if (_unreachable) {
+                _unreachable = false;
+                ++_recoveries;
+                _end_backoffs();
+            }
         }
     }
 
