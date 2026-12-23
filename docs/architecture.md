@@ -24,7 +24,7 @@ The table maps the page's components to what exists today.
 | Encryption | ❌ | planned in [Security design](security.md) |
 | `flush` / `version` in the client API | ✅ | `rawstor_object_flush()`, `rawstor_target_create_version()` |
 | Block storage client (VM) | ✅ | `vhost/`, `vhost-qemu/`, `vduse/` |
-| S3 gateway | ❌ | — |
+| S3 gateway | ❌ | [design](s3.md) |
 | User-chosen chunk size / distribution strategy | ✅ | `chunk_size`, `stripe_width`, `failure_domain` |
 | Mutable objects (block storage) | ✅ | — |
 | Immutable objects (object storage mode) | ❌ | — |
