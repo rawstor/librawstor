@@ -870,8 +870,6 @@ ObjectStore::Access ObjectStore::authorize(
         case RAWSTOR_CMD_OBJ_PLAN_ABORT:
         case RAWSTOR_CMD_OBJ_PLAN_RELEASES:
         case RAWSTOR_CMD_OBJ_PLAN_RELEASED:
-        case RAWSTOR_CMD_OBJ_PLAN_VERSIONS:
-        case RAWSTOR_CMD_OBJ_PLAN_VERSION_COPIED:
         case RAWSTOR_CMD_LOCATION_INFO:
         case RAWSTOR_CMD_LIST_LOCATIONS:
         case RAWSTOR_CMD_OBJ_TRANSFER:
@@ -927,8 +925,6 @@ ObjectStore::Access ObjectStore::authorize(
         case RAWSTOR_CMD_OBJ_PLAN_ABORT:
         case RAWSTOR_CMD_OBJ_PLAN_RELEASES:
         case RAWSTOR_CMD_OBJ_PLAN_RELEASED:
-        case RAWSTOR_CMD_OBJ_PLAN_VERSIONS:
-        case RAWSTOR_CMD_OBJ_PLAN_VERSION_COPIED:
             RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
         default:
             break;
@@ -987,8 +983,6 @@ ObjectStore::Access ObjectStore::authorize(
     case RAWSTOR_CMD_OBJ_PLAN_ABORT:
     case RAWSTOR_CMD_OBJ_PLAN_RELEASES:
     case RAWSTOR_CMD_OBJ_PLAN_RELEASED:
-    case RAWSTOR_CMD_OBJ_PLAN_VERSIONS:
-    case RAWSTOR_CMD_OBJ_PLAN_VERSION_COPIED:
         required = RAWSTOR_PERM_MANAGE;
         break;
     default:
@@ -1590,6 +1584,86 @@ plan_osts(Database& db, const RawstdUUID& plan_id, bool added) {
         ret.push_back(ost);
     }
     return ret;
+}
+
+/* The OSTs the plan adds a data copy on. */
+std::vector<RawstdUUID> added_data(Database& db, const Plan& plan) {
+    auto select = db.prepare(
+        "SELECT s.ost_id FROM slots s JOIN plan_changes c"
+        " ON c.ost_id = s.ost_id WHERE c.plan_id = ? AND c.added"
+        " AND s.object_id = ? AND s.offset = ? AND s.revision = ?"
+        " AND s.member_role = ?;"
+    );
+    select->bind_blob(1, plan.plan_id.bytes, sizeof(plan.plan_id.bytes))
+        .bind_blob(2, plan.object.bytes, sizeof(plan.object.bytes))
+        .bind_int64(3, plan.offset)
+        .bind_blob(4, plan.settled.bytes, sizeof(plan.settled.bytes))
+        .bind_int64(5, RAWSTOR_MEMBER_DATA);
+    std::vector<RawstdUUID> ret;
+    while (select->step()) {
+        RawstdUUID ost;
+        select->column_uuid(0, &ost);
+        ret.push_back(ost);
+    }
+    return ret;
+}
+
+/*
+ * Adds the OST to the layout of every version of this chunk of the object;
+ * whether the chunk has any.
+ */
+bool add_version_copies(
+    Database& db, const RawstdUUID& object, uint64_t offset,
+    const RawstdUUID& ost
+) {
+    auto select = db.prepare(
+        "SELECT s.object_id, s.ost_id, s.slot_index FROM slots s"
+        " JOIN objects o ON o.id = s.object_id"
+        " WHERE o.origin_id = ? AND NOT o.deleted AND s.offset = ?;"
+    );
+    select->bind_blob(1, object.bytes, sizeof(object.bytes))
+        .bind_int64(2, offset);
+    struct Layout {
+        RawstdUUID version_id{};
+        uint64_t next = 0;
+        bool holds = false;
+    };
+    std::map<std::string, Layout> versions;
+    while (select->step()) {
+        RawstdUUID version_id;
+        RawstdUUID held;
+        select->column_uuid(0, &version_id);
+        select->column_uuid(1, &held);
+        Layout& layout = versions[key_of(version_id)];
+        layout.version_id = version_id;
+        layout.next =
+            std::max<uint64_t>(layout.next, select->column_int64(2) + 1);
+        layout.holds = layout.holds || rawstd_uuid_cmp(&held, &ost) == 0;
+    }
+    select.reset();
+
+    auto insert = db.prepare(
+        "INSERT INTO slots (object_id, offset, slot_index, ost_id)"
+        " VALUES (?, ?, ?, ?);"
+    );
+    for (const auto& [key, layout] : versions) {
+        if (layout.holds) {
+            continue;
+        }
+        if (layout.next > UINT8_MAX) {
+            RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+        }
+        insert->reset();
+        insert
+            ->bind_blob(
+                1, layout.version_id.bytes, sizeof(layout.version_id.bytes)
+            )
+            .bind_int64(2, offset)
+            .bind_int64(3, layout.next)
+            .bind_blob(4, ost.bytes, sizeof(ost.bytes))
+            .step();
+    }
+    return !versions.empty();
 }
 
 /* The size a resize that is not done grows the object to. */
@@ -2304,7 +2378,7 @@ ObjectStore::plan_renew(const RawstdUUID& plan_id, uint64_t generation) {
 
 Plan ObjectStore::plan_publish(
     const RawstdUUID& idempotency_key, const RawstdUUID& plan_id,
-    uint64_t generation
+    uint64_t generation, bool versions_copied
 ) {
     std::lock_guard<std::recursive_mutex> guard(_mutex);
     Transaction tx(*_db);
@@ -2328,6 +2402,17 @@ Plan ObjectStore::plan_publish(
         // The members that leave go from the versions' layouts with the
         // chunk's: their copies are released with them.
         const std::vector<RawstdUUID> gone = plan_osts(*_db, plan_id, false);
+        // Every data member added has been given every version of the chunk:
+        // none is created or removed while the plan is in flight.
+        for (const RawstdUUID& ost : added_data(*_db, *plan)) {
+            if (!add_version_copies(*_db, plan->object, plan->offset, ost)) {
+                continue;
+            }
+            if (!versions_copied) {
+                rawstd_error("The versions of the chunk were not copied\n");
+                RAWSTD_THROW_SYSTEM_ERROR(ETXTBSY);
+            }
+        }
         if (version_left_without_copy(*_db, plan->object, plan->offset, gone)) {
             RAWSTD_THROW_SYSTEM_ERROR(ETXTBSY);
         }
@@ -2407,9 +2492,6 @@ Plan ObjectStore::plan_abort(
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
     if (plan->state == PlanState::created) {
-        for (const RawstdUUID& ost : plan_osts(*_db, plan_id, true)) {
-            drop_version_copies(*_db, plan->object, plan->offset, ost);
-        }
         publish(*_db, plan->object, plan->offset, plan->abort);
         retire(
             *_db, plan->object, plan->offset,
@@ -2468,97 +2550,6 @@ void ObjectStore::plan_released(
     update->bind_blob(1, plan_id.bytes, sizeof(plan_id.bytes))
         .bind_blob(2, ost.bytes, sizeof(ost.bytes))
         .bind_int64(3, plan->state == PlanState::aborted ? 1 : 0)
-        .step();
-    tx.commit();
-}
-
-std::vector<VersionHolder>
-ObjectStore::plan_versions(const RawstdUUID& plan_id) {
-    std::lock_guard<std::recursive_mutex> guard(_mutex);
-    Transaction tx(*_db, db::TransactionMode::read);
-    const std::optional<Plan> plan = load_plan(*_db, plan_id);
-    if (!plan) {
-        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
-    }
-    auto select = _db->prepare(
-        "SELECT o.id, s.ost_id, IFNULL(t.location, '') FROM slots s"
-        " JOIN objects o ON o.id = s.object_id"
-        " LEFT JOIN osts t ON t.id = s.ost_id"
-        " WHERE o.origin_id = ? AND NOT o.deleted AND s.offset = ?"
-        " ORDER BY o.id, s.slot_index;"
-    );
-    select->bind_blob(1, plan->object.bytes, sizeof(plan->object.bytes))
-        .bind_int64(2, plan->offset);
-    std::vector<VersionHolder> ret;
-    while (select->step()) {
-        VersionHolder holder;
-        select->column_uuid(0, &holder.version_id);
-        select->column_uuid(1, &holder.ost);
-        holder.location = select->column_text(2);
-        ret.push_back(holder);
-    }
-    tx.commit();
-    return ret;
-}
-
-void ObjectStore::plan_version_copied(
-    const RawstdUUID& plan_id, uint64_t generation,
-    const RawstdUUID& version_id, const RawstdUUID& ost
-) {
-    std::lock_guard<std::recursive_mutex> guard(_mutex);
-    Transaction tx(*_db);
-    const std::optional<Plan> plan = load_plan(*_db, plan_id);
-    if (!plan) {
-        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
-    }
-    if (plan->generation != generation) {
-        RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
-    }
-    renew_operation(*_db, plan->object, plan->operation, _opts.plan_lease);
-    const std::vector<RawstdUUID> added = plan_osts(*_db, plan_id, true);
-    if (plan->state != PlanState::created ||
-        std::none_of(added.begin(), added.end(), [&](const RawstdUUID& id) {
-            return rawstd_uuid_cmp(&id, &ost) == 0;
-        })) {
-        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
-    }
-
-    auto select = _db->prepare(
-        "SELECT s.ost_id, s.slot_index FROM slots s JOIN objects o"
-        " ON o.id = s.object_id WHERE o.id = ? AND o.origin_id = ?"
-        " AND NOT o.deleted AND s.offset = ?;"
-    );
-    select->bind_blob(1, version_id.bytes, sizeof(version_id.bytes))
-        .bind_blob(2, plan->object.bytes, sizeof(plan->object.bytes))
-        .bind_int64(3, plan->offset);
-    bool known = false;
-    uint64_t next = 0;
-    while (select->step()) {
-        RawstdUUID held;
-        select->column_uuid(0, &held);
-        if (rawstd_uuid_cmp(&held, &ost) == 0) {
-            tx.commit();
-            return;
-        }
-        known = true;
-        next = std::max<uint64_t>(next, select->column_int64(1) + 1);
-    }
-    select.reset();
-    if (!known) {
-        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
-    }
-    if (next > UINT8_MAX) {
-        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
-    }
-
-    auto insert = _db->prepare(
-        "INSERT INTO slots (object_id, offset, slot_index, ost_id)"
-        " VALUES (?, ?, ?, ?);"
-    );
-    insert->bind_blob(1, version_id.bytes, sizeof(version_id.bytes))
-        .bind_int64(2, plan->offset)
-        .bind_int64(3, next)
-        .bind_blob(4, ost.bytes, sizeof(ost.bytes))
         .step();
     tx.commit();
 }
@@ -3253,24 +3244,15 @@ ObjectLayout ObjectStore::_open_layout(
                " AND m.revision = s.revision"
                " WHERE s.object_id = ? AND m.published AND s.offset < ?"
                " ORDER BY s.offset, s.slot_index;"
-             // A copy a plan is adding is not read until the plan publishes
-             // it: it must not count in the version's quorum before.
-             : "SELECT s.offset, s.slot_index, s.ost_id, s.member_role,"
-               " s.voter, s.prev_voter, zeroblob(16), 0, zeroblob(16)"
-               " FROM slots s JOIN objects o ON o.id = s.object_id"
-               " WHERE s.object_id = ? AND s.revision = zeroblob(16)"
-               " AND NOT EXISTS (SELECT 1 FROM plans p JOIN plan_changes c"
-               " ON c.plan_id = p.plan_id WHERE p.object_id = o.origin_id"
-               " AND p.offset = s.offset AND p.state = ? AND c.added"
-               " AND c.ost_id = s.ost_id)"
-               " ORDER BY s.offset, s.slot_index;"
+             : "SELECT offset, slot_index, ost_id, member_role, voter,"
+               " prev_voter, zeroblob(16), 0, zeroblob(16) FROM slots"
+               " WHERE object_id = ? AND revision = zeroblob(16)"
+               " ORDER BY offset, slot_index;"
     );
     select->bind_blob(1, row_id.bytes, sizeof(row_id.bytes));
     if (live) {
         // Past the size are the chunks a resize has reserved.
         select->bind_int64(2, nchunks * chunk_size);
-    } else {
-        select->bind_int64(2, static_cast<uint64_t>(PlanState::created));
     }
 
     while (select->step()) {

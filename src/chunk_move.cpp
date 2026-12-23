@@ -83,6 +83,33 @@ RawstorObjectMemberRole kept_role(const RawstorObjectMeta& meta) {
 // Thrown out of an abort that finds the commit under way.
 struct Committed {};
 
+// The locations of the copies of the version of the chunk at `offset`, of
+// the targets of all of them.
+std::vector<rawstd::URI> holders_of(
+    const std::vector<rawstd::URI>& targets, const RawstdUUID& object_id,
+    uint64_t offset, const RawstdUUID& version_id
+) {
+    RawstdUUIDString object_string;
+    rawstd_uuid_to_string(&object_id, &object_string);
+    RawstdUUIDString version_string;
+    rawstd_uuid_to_string(&version_id, &version_string);
+    std::ostringstream oss;
+    oss << "/" << object_string << "/" << std::hex << offset << "/"
+        << version_string;
+    const std::string suffix = oss.str();
+
+    std::vector<rawstd::URI> ret;
+    for (const rawstd::URI& target : targets) {
+        // Without the revision the layout may name.
+        std::string uri = target.str();
+        uri.erase(std::min(uri.find('?'), uri.size()));
+        if (uri.ends_with(suffix)) {
+            ret.emplace_back(uri.substr(0, uri.size() - suffix.size()));
+        }
+    }
+    return ret;
+}
+
 } // namespace
 
 struct ChunkMove::Transport {
@@ -712,42 +739,52 @@ rawstd::Task<void> ChunkMove::_copy_version(
 }
 
 rawstd::Task<void> ChunkMove::_copy_versions() {
-    const std::vector<mds::WireHolder> holders =
-        co_await _mds->plan_versions(_plan.plan_id);
-    if (holders.empty()) {
+    // None is created or removed while the plan is in flight.
+    const std::vector<RawstdUUID> versions =
+        co_await _mds->list_versions(_plan.object_id, _plan.offset);
+    if (versions.empty()) {
         co_return;
     }
+    // A member with no record of the register has had nothing written to it
+    // but versions. One with a record was added after they were copied, and
+    // takes live writes.
+    std::vector<const Member*> blank;
     uint64_t size = 0;
     for (Member& member : _members) {
-        if (member.added() && member.role == RAWSTOR_MEMBER_DATA) {
-            if (!member.slot) {
-                RAWSTD_THROW_SYSTEM_ERROR(ENOTCONN);
-            }
-            auto metas =
-                co_await member.slot->meta(_plan.object_id, _plan.offset);
+        if (!member.added() || member.role != RAWSTOR_MEMBER_DATA) {
+            continue;
+        }
+        if (!member.slot) {
+            RAWSTD_THROW_SYSTEM_ERROR(ENOTCONN);
+        }
+        const auto metas =
+            co_await member.slot->meta(_plan.object_id, _plan.offset);
+        if (metas.at(0).config.epoch == 0) {
             size = metas.at(0).spec.size;
+            blank.push_back(&member);
         }
     }
-    // The holders of one version follow one another, the oldest version first.
-    for (size_t first = 0, last = 0; first < holders.size(); first = last) {
-        const RawstdUUID version_id = holders[first].version_id;
-        while (last < holders.size() &&
-               rawstd_uuid_cmp(&holders[last].version_id, &version_id) == 0) {
-            ++last;
+    if (blank.empty()) {
+        co_return;
+    }
+    std::string gone;
+    for (const Member& member : _members) {
+        if (_is_dead(member)) {
+            gone = member.location.str();
         }
-        for (const Member& member : _members) {
-            const bool held = std::any_of(
-                holders.begin() + first, holders.begin() + last,
-                [&](const mds::WireHolder& holder) {
-                    return rawstd_uuid_cmp(&holder.slot.ost_id, &member.ost) ==
-                           0;
-                }
-            );
-            if (!member.added() || member.role != RAWSTOR_MEMBER_DATA || held) {
-                continue;
-            }
-            _check_cancelled();
-            co_await _renew();
+    }
+    for (const RawstdUUID& version_id : versions) {
+        _check_cancelled();
+        co_await _renew();
+        const std::vector<rawstd::URI> holders = holders_of(
+            co_await _mds->resolve_targets(_plan.object_id, version_id),
+            _plan.object_id, _plan.offset, version_id
+        );
+        // A version taken before the object grew to this chunk has none.
+        if (holders.empty()) {
+            continue;
+        }
+        for (const Member* member : blank) {
             // Any copy of the version will do.
             std::exception_ptr error = std::make_exception_ptr(
                 std::system_error(
@@ -755,15 +792,13 @@ rawstd::Task<void> ChunkMove::_copy_versions() {
                     "No copy of a version can be read"
                 )
             );
-            for (size_t i = first; error && i < last; ++i) {
-                if (rawstd_uuid_cmp(&holders[i].slot.ost_id, &_dead) == 0 ||
-                    holders[i].slot.location.empty()) {
+            for (size_t i = 0; error && i < holders.size(); ++i) {
+                if (holders[i].str() == gone) {
                     continue;
                 }
                 try {
                     co_await _copy_version(
-                        member, mds::slot_location(holders[i].slot), version_id,
-                        size
+                        *member, holders[i], version_id, size
                     );
                     error = nullptr;
                 } catch (const std::system_error& e) {
@@ -776,9 +811,6 @@ rawstd::Task<void> ChunkMove::_copy_versions() {
             if (error) {
                 std::rethrow_exception(error);
             }
-            co_await _mds->plan_version_copied(
-                _plan.plan_id, _plan.generation, version_id, member.ost
-            );
         }
     }
 }

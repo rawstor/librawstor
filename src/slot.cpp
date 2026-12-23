@@ -2371,46 +2371,6 @@ Slot::plan_released(const RawstdUUID& plan_id, const RawstdUUID& ost_id) {
     }
 }
 
-rawstd::Task<std::vector<mds::WireHolder>>
-Slot::plan_versions(const RawstdUUID& plan_id) {
-    const char* func_name = __FUNCTION__;
-    rawstd::TraceEvent trace_event =
-        RAWSTD_TRACE_EVENT('c', "%s()\n", func_name);
-    rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
-
-    try {
-        std::vector<mds::WireHolder> result = co_await _with_retry(
-            func_name, trace_event, &Backend::plan_versions, plan_id
-        );
-        _finish(t_call);
-        co_return result;
-    } catch (...) {
-        _finish(t_call);
-        throw;
-    }
-}
-
-rawstd::Task<void> Slot::plan_version_copied(
-    const RawstdUUID& plan_id, uint64_t generation,
-    const RawstdUUID& version_id, const RawstdUUID& ost_id
-) {
-    const char* func_name = __FUNCTION__;
-    rawstd::TraceEvent trace_event =
-        RAWSTD_TRACE_EVENT('c', "%s()\n", func_name);
-    rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
-
-    try {
-        co_await _with_retry(
-            func_name, trace_event, &Backend::plan_version_copied, plan_id,
-            generation, version_id, ost_id
-        );
-        _finish(t_call);
-    } catch (...) {
-        _finish(t_call);
-        throw;
-    }
-}
-
 rawstd::Task<bool> Slot::_sync_prepare(
     const RawstdUUID& id, uint64_t offset, const RawstorObjectBallot& ballot,
     RawstorObjectMeta& meta

@@ -683,6 +683,10 @@ rawstd::Task<PlanState> Backend::_obj_plan_step(
     uuid_to_bytes(plan_id, request.payload.id);
     uuid_to_bytes(draw_key(), request.payload.idempotency_key);
     request.payload.val = generation;
+    // Published only after its versions are copied (ChunkMove).
+    if (cmd == RAWSTOR_CMD_OBJ_PLAN_PUBLISH) {
+        request.payload.version_id[0] = RAWSTOR_OBJ_PLAN_VERSIONS_COPIED;
+    }
 
     std::vector<unsigned char> data = co_await exchange(
         &request, sizeof(request), cmd, sizeof(RawstorFrameObjPlanPayload)
@@ -775,67 +779,6 @@ Backend::plan_releases(const RawstdUUID& id) {
     }
     expect_osts(slots);
     co_return out;
-}
-
-rawstd::Task<std::vector<WireHolder>>
-Backend::plan_versions(const RawstdUUID& plan_id) {
-    RawstorFrameObjOp request{
-        .head =
-            {
-                .magic = RAWSTOR_MAGIC,
-                .cmd = RAWSTOR_CMD_OBJ_PLAN_VERSIONS,
-                .cid = 0,
-            },
-        .payload = {
-            .id = {}, .idempotency_key = {}, .version_id = {}, .val = 0
-        },
-    };
-    uuid_to_bytes(plan_id, request.payload.id);
-
-    std::vector<unsigned char> data = co_await exchange(
-        &request, sizeof(request), RAWSTOR_CMD_OBJ_PLAN_VERSIONS, SIZE_MAX
-    );
-    std::vector<WireHolder> out;
-    std::vector<WireSlot> slots;
-    for (size_t off = 0; off < data.size();) {
-        RawstorFrameObjHolderPayload record;
-        take_bytes(data, off, &record, sizeof(record));
-        WireHolder holder{uuid_from_bytes(record.version_id), WireSlot{}};
-        holder.slot.ost_id = uuid_from_bytes(record.ost_id);
-        holder.slot.location.resize(record.location_len);
-        take_bytes(data, off, holder.slot.location.data(), record.location_len);
-        slots.push_back(holder.slot);
-        out.push_back(std::move(holder));
-    }
-    expect_osts(slots);
-    co_return out;
-}
-
-rawstd::Task<void> Backend::plan_version_copied(
-    const RawstdUUID& plan_id, uint64_t generation,
-    const RawstdUUID& version_id, const RawstdUUID& ost_id
-) {
-    RawstorFrameObjVersionCopied request{
-        .head =
-            {
-                .magic = RAWSTOR_MAGIC,
-                .cmd = RAWSTOR_CMD_OBJ_PLAN_VERSION_COPIED,
-                .cid = 0,
-            },
-        .payload = {
-            .plan_id = {},
-            .version_id = {},
-            .ost_id = {},
-            .generation = generation,
-        },
-    };
-    uuid_to_bytes(plan_id, request.payload.plan_id);
-    uuid_to_bytes(version_id, request.payload.version_id);
-    uuid_to_bytes(ost_id, request.payload.ost_id);
-
-    co_await exchange(
-        &request, sizeof(request), RAWSTOR_CMD_OBJ_PLAN_VERSION_COPIED, 0
-    );
 }
 
 rawstd::Task<void>

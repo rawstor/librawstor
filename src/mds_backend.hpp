@@ -47,13 +47,6 @@ struct WireChunkMembership {
     std::vector<WireSlot> slots;
 };
 
-/* A copy that holds a version, of those PLAN_VERSIONS reports. */
-struct WireHolder {
-    RawstdUUID version_id;
-    // The OST and its address; only these fields of the slot are set.
-    WireSlot slot;
-};
-
 /* A copy an ended plan left behind, of those PLAN_RELEASES reports. */
 struct WireRelease {
     RawstdUUID plan_id;
@@ -267,12 +260,6 @@ public:
 
     rawstd::Task<void>
     plan_released(const RawstdUUID& plan_id, const RawstdUUID& ost_id) override;
-    rawstd::Task<std::vector<WireHolder>>
-    plan_versions(const RawstdUUID& plan_id) override;
-    rawstd::Task<void> plan_version_copied(
-        const RawstdUUID& plan_id, uint64_t generation,
-        const RawstdUUID& version_id, const RawstdUUID& ost_id
-    ) override;
 
     // Makes `owner` the owner of the whole object: the MDS first, then every
     // member's own record, one at a time, and again until the MDS still has the

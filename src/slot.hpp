@@ -365,14 +365,6 @@ public:
     rawstd::Task<void>
     plan_released(const RawstdUUID& plan_id, const RawstdUUID& ost_id);
 
-    rawstd::Task<std::vector<mds::WireHolder>>
-    plan_versions(const RawstdUUID& plan_id);
-
-    rawstd::Task<void> plan_version_copied(
-        const RawstdUUID& plan_id, uint64_t generation,
-        const RawstdUUID& version_id, const RawstdUUID& ost_id
-    );
-
     rawstd::Task<bool> sync_prepare(
         const RawstdUUID& id, uint64_t offset,
         const RawstorObjectBallot& ballot, RawstorObjectMeta& meta
