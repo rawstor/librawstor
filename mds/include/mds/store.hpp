@@ -599,18 +599,6 @@ public:
     );
 
     /*
-     * Makes `owner` the owner of the plan: the one it is already, without
-     * changing the generation, or another one once the plan's lease ran out,
-     * with the next generation; EBUSY while it holds. ENOENT for an unknown
-     * plan, ESTALE for one that is over and for a repeat of a claim whose
-     * owner has lost the plan since.
-     */
-    Plan plan_claim(
-        const RawstdUUID& idempotency_key, const RawstdUUID& plan_id,
-        const RawstdUUID& owner
-    );
-
-    /*
      * Extends the lease of the plan for its owner of `generation`, and
      * returns the state of its operation, which is how an executor learns of
      * an abort. ESTALE for another generation or a plan that is over.

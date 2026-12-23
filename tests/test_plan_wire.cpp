@@ -471,15 +471,12 @@ TEST_F(PlanWireTest, an_aborted_plan_gives_up_the_new_copy) {
         create_plan(ask.operation_id, owner).as<RawstorFrameObjPlanPayload>();
 
     // The lease is the first owner's: another one is told to wait.
+    EXPECT_EQ(create_plan(ask.operation_id, make_id()).res, -EBUSY);
     EXPECT_EQ(
-        _mds.request(RAWSTOR_CMD_OBJ_PLAN_CLAIM, op(plan.plan_id, make_id()))
-            .res,
-        -EBUSY
-    );
-    const Response claimed =
-        _mds.request(RAWSTOR_CMD_OBJ_PLAN_CLAIM, op(plan.plan_id, owner));
-    EXPECT_EQ(
-        claimed.as<RawstorFrameObjPlanPayload>().generation, plan.generation
+        create_plan(ask.operation_id, owner)
+            .as<RawstorFrameObjPlanPayload>()
+            .generation,
+        plan.generation
     );
 
     RawstdUUID operation_id;
@@ -533,7 +530,7 @@ TEST_F(PlanWireTest, refusals_leave_the_connection_usable) {
     uint8_t unknown[16];
     copy(make_id(), unknown);
     EXPECT_EQ(
-        _mds.request(RAWSTOR_CMD_OBJ_PLAN_CLAIM, op(unknown)).res, -ENOENT
+        _mds.request(RAWSTOR_CMD_OBJ_PLAN_RENEW, op(unknown)).res, -ENOENT
     );
 
     EXPECT_EQ(

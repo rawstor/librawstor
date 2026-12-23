@@ -238,9 +238,9 @@ extern "C" {
  * PLAN_CREATE takes RawstorFrameObjPlanCreate and answers with the chunk's
  * plan, a RawstorFrameObjPlanPayload, whose membership records
  * RESOLVE_MEMBERSHIP resolves. The requests about a plan ride
- * RawstorFrameObjOpPayload with id = the plan: CLAIM (version_id = the new
- * owner), PUBLISH, CLOSE and ABORT (val = the generation) answer with the
- * plan; RENEW (val = the generation) with RawstorFrameObjRenewedPayload;
+ * RawstorFrameObjOpPayload with id = the plan: PUBLISH, CLOSE and ABORT
+ * (val = the generation) answer with the plan; RENEW (val = the generation)
+ * with RawstorFrameObjRenewedPayload;
  * RELEASED (version_id = the OST) with nothing. RELEASES, with id = the object,
  * answers with `res` bytes of RawstorFrameObjReleasePayload records.
  */
@@ -248,7 +248,6 @@ extern "C" {
 #define RAWSTOR_CMD_OBJ_OPERATION_ABORT 0x4d
 #define RAWSTOR_CMD_OBJ_OPERATION_FINISH 0x4e
 #define RAWSTOR_CMD_OBJ_PLAN_CREATE 0x4f
-#define RAWSTOR_CMD_OBJ_PLAN_CLAIM 0x50
 #define RAWSTOR_CMD_OBJ_PLAN_RENEW 0x51
 #define RAWSTOR_CMD_OBJ_PLAN_PUBLISH 0x52
 #define RAWSTOR_CMD_OBJ_PLAN_CLOSE 0x53
