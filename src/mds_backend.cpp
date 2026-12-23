@@ -683,10 +683,6 @@ rawstd::Task<PlanState> Backend::_obj_plan_step(
     uuid_to_bytes(plan_id, request.payload.id);
     uuid_to_bytes(draw_key(), request.payload.idempotency_key);
     request.payload.val = generation;
-    // Published only after its versions are copied (ChunkMove).
-    if (cmd == RAWSTOR_CMD_OBJ_PLAN_PUBLISH) {
-        request.payload.version_id[0] = RAWSTOR_OBJ_PLAN_VERSIONS_COPIED;
-    }
 
     std::vector<unsigned char> data = co_await exchange(
         &request, sizeof(request), cmd, sizeof(RawstorFrameObjPlanPayload)

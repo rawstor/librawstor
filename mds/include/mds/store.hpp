@@ -611,13 +611,13 @@ public:
      * get its members. Repeating it, or after the plan is closed, answers the
      * same;
      * ESTALE for another generation, EINVAL for a plan that was aborted.
-     * The data members the plan adds enter the layouts of the chunk's
-     * versions: ETXTBSY if there are any and the caller has not
-     * `versions_copied` to them, or if a version would be left with no copy.
+     * The data members the plan adds, which the executor has copied the
+     * versions of the chunk to, enter their layouts: ETXTBSY if a version
+     * would be left with no copy.
      */
     Plan plan_publish(
         const RawstdUUID& idempotency_key, const RawstdUUID& plan_id,
-        uint64_t generation, bool versions_copied
+        uint64_t generation
     );
 
     /*

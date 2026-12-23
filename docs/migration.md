@@ -659,9 +659,8 @@ those locations.
   record names a member that is about to be released; the release comes after
   it and destroys the volume with its versions. No version is created or
   removed while the plan is in flight, so these are all the versions the
-  executor copied; it says so in the request, and without that the publish is
-  `-ETXTBSY`. Until then the records name no added member. Drain status counts
-  version records, so it reaches 0 only after the publish.
+  executor copied. Until then the records name no added member. Drain status
+  counts version records, so it reaches 0 only after the publish.
 - **The last copy of a version does not leave.** A change that adds no data
   member is refused (`-ETXTBSY`) if some version of the chunk is held only by
   members that leave. A version whose only holder is on a dead location cannot

@@ -226,10 +226,7 @@ std::vector<unsigned char> serve_change(
         return data;
     }
     case RAWSTOR_CMD_OBJ_PLAN_PUBLISH:
-        return encode_plan(store.plan_publish(
-            key, id, payload.val,
-            payload.version_id[0] == RAWSTOR_OBJ_PLAN_VERSIONS_COPIED
-        ));
+        return encode_plan(store.plan_publish(key, id, payload.val));
     case RAWSTOR_CMD_OBJ_PLAN_CLOSE:
         return encode_plan(store.plan_close(key, id, payload.val));
     case RAWSTOR_CMD_OBJ_PLAN_ABORT:

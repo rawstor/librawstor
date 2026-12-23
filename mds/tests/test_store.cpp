@@ -2895,7 +2895,7 @@ TEST_F(ObjectStoreTest, shrink_releases_only_physical_copies) {
     auto op = store.operation_start(make_id(), mirrors_of(scan.id, 1));
     auto plan = store.plan_create(make_id(), scan.id, 0, op.id, make_id());
     EXPECT_EQ(store.membership(scan.id, 0, plan.source).slots.size(), 5u);
-    store.plan_publish(make_id(), plan.plan_id, 1, true);
+    store.plan_publish(make_id(), plan.plan_id, 1);
     store.plan_close(make_id(), plan.plan_id, 1);
     auto pending = store.pending_releases(scan.id);
     ASSERT_EQ(pending.size(), 2u);
@@ -3392,7 +3392,7 @@ TEST_F(PlanTest, a_takeover_fences_the_plans_of_the_operation) {
     );
     EXPECT_EQ(
         errno_of([&] {
-            store.plan_publish(make_id(), plan.plan_id, plan.generation, true);
+            store.plan_publish(make_id(), plan.plan_id, plan.generation);
         }),
         ESTALE
     );
@@ -3847,8 +3847,7 @@ TEST_F(PlanTest, a_plan_that_commits_publishes_its_settled_record) {
 
     RawstdUUID key = make_id();
     EXPECT_EQ(
-        store.plan_publish(key, plan.plan_id, 1, true).state,
-        PlanState::published
+        store.plan_publish(key, plan.plan_id, 1).state, PlanState::published
     );
     const ObjectLayout layout = store.open(id, RawstdUUID{});
     EXPECT_GT(layout.descriptor.revision, revision);
@@ -3862,15 +3861,14 @@ TEST_F(PlanTest, a_plan_that_commits_publishes_its_settled_record) {
 
     // A lost reply, and a repeat, answer the same.
     EXPECT_EQ(
-        store.plan_publish(key, plan.plan_id, 1, true).state,
+        store.plan_publish(key, plan.plan_id, 1).state, PlanState::published
+    );
+    EXPECT_EQ(
+        store.plan_publish(make_id(), plan.plan_id, 1).state,
         PlanState::published
     );
     EXPECT_EQ(
-        store.plan_publish(make_id(), plan.plan_id, 1, true).state,
-        PlanState::published
-    );
-    EXPECT_EQ(
-        errno_of([&] { store.plan_publish(make_id(), plan.plan_id, 2, true); }),
+        errno_of([&] { store.plan_publish(make_id(), plan.plan_id, 2); }),
         ESTALE
     );
     // The commit is decided: the plan cannot be aborted any more, and the
@@ -3935,7 +3933,7 @@ TEST_F(PlanTest, a_plan_that_aborts_keeps_the_members_it_had) {
     EXPECT_EQ(store.plan_abort(key, plan.plan_id, 1).state, PlanState::aborted);
     EXPECT_EQ(store.plan_abort(key, plan.plan_id, 1).state, PlanState::aborted);
     EXPECT_EQ(
-        errno_of([&] { store.plan_publish(make_id(), plan.plan_id, 1, true); }),
+        errno_of([&] { store.plan_publish(make_id(), plan.plan_id, 1); }),
         EINVAL
     );
     EXPECT_FALSE(store.chunk_plan(id, 0));
@@ -4011,7 +4009,7 @@ TEST_F(PlanTest, finishing_a_change_of_mirrors_sets_the_width) {
         Plan plan = store.plan_create(
             RawstdUUID{}, id, offset, op_of(store, id), make_id()
         );
-        store.plan_publish(make_id(), plan.plan_id, 1, true);
+        store.plan_publish(make_id(), plan.plan_id, 1);
         store.plan_close(make_id(), plan.plan_id, 1);
     };
     change(0);
@@ -4055,18 +4053,12 @@ TEST_F(PlanTest, a_version_is_published_on_the_member_added) {
         store.plan_create(RawstdUUID{}, id, 0, op_of(store, id), make_id());
     const RawstdUUID b = store.membership(id, 0, plan.settled).slots[0].ost_id;
 
-    // Not without the copy.
-    EXPECT_EQ(
-        errno_of([&] {
-            store.plan_publish(make_id(), plan.plan_id, 1, false);
-        }),
-        ETXTBSY
-    );
+    // Not read from the new member before the plan publishes it.
     EXPECT_EQ(
         rawstd_uuid_cmp(&store.open(id, version_id).chunks[0][0].ost_id, &a), 0
     );
 
-    store.plan_publish(make_id(), plan.plan_id, 1, true);
+    store.plan_publish(make_id(), plan.plan_id, 1);
     const ObjectLayout version = store.open(id, version_id);
     ASSERT_EQ(version.chunks[0].size(), 1u);
     EXPECT_EQ(rawstd_uuid_cmp(&version.chunks[0][0].ost_id, &b), 0);
@@ -4198,12 +4190,10 @@ TEST_F(PlanTest, a_retry_does_not_answer_with_what_came_after) {
     );
 
     const RawstdUUID publish_key = make_id();
-    store.plan_publish(publish_key, plan.plan_id, 2, true);
+    store.plan_publish(publish_key, plan.plan_id, 2);
     store.plan_create(make_id(), id, 0, op_of(store, id), make_id());
     EXPECT_EQ(
-        errno_of([&] {
-            store.plan_publish(publish_key, plan.plan_id, 2, true);
-        }),
+        errno_of([&] { store.plan_publish(publish_key, plan.plan_id, 2); }),
         ESTALE
     );
     store.plan_close(make_id(), plan.plan_id, 3);
@@ -4266,7 +4256,7 @@ TEST_F(PlanTest, only_a_copy_an_ended_plan_leaves_is_released) {
     EXPECT_EQ(errno_of([&] { store.plan_released(plan.plan_id, a); }), EINVAL);
     EXPECT_EQ(errno_of([&] { store.plan_released(plan.plan_id, b); }), EINVAL);
 
-    store.plan_publish(make_id(), plan.plan_id, 1, true);
+    store.plan_publish(make_id(), plan.plan_id, 1);
     store.plan_close(make_id(), plan.plan_id, 1);
     store.plan_released(plan.plan_id, b);
     const std::vector<RawstdUUID> releases = releases_of(store, plan);
@@ -4286,7 +4276,7 @@ TEST_F(PlanTest, an_old_ended_plan_with_nothing_left_is_dropped) {
     const RawstdUUID key = make_id();
     const RawstdUUID owner = make_id();
     const Plan plan = store.plan_create(key, id, 0, move.id, owner);
-    store.plan_publish(RawstdUUID{}, plan.plan_id, 1, true);
+    store.plan_publish(RawstdUUID{}, plan.plan_id, 1);
     store.plan_close(RawstdUUID{}, plan.plan_id, 1);
     // A plan made anew is what drops the old ones.
     auto create_another = [&] {
@@ -4328,7 +4318,7 @@ TEST_F(PlanTest, a_version_is_not_registered_on_a_member_that_left) {
     );
     Plan plan = store.plan_create(RawstdUUID{}, id, 0, move.id, make_id());
     const RawstdUUID b = store.membership(id, 0, plan.settled).slots[0].ost_id;
-    store.plan_publish(make_id(), plan.plan_id, 1, true);
+    store.plan_publish(make_id(), plan.plan_id, 1);
     store.plan_close(make_id(), plan.plan_id, 1);
 
     auto commit = [&](const RawstdUUID& member) {
@@ -4354,7 +4344,7 @@ TEST_F(PlanTest, a_copy_of_a_replaced_membership_is_not_registered) {
     );
     const Plan plan =
         store.plan_create(RawstdUUID{}, id, 0, grow.id, make_id());
-    store.plan_publish(make_id(), plan.plan_id, 1, true);
+    store.plan_publish(make_id(), plan.plan_id, 1);
     store.plan_close(make_id(), plan.plan_id, 1);
 
     EXPECT_EQ(
@@ -4464,7 +4454,7 @@ TEST_F(PlanTest, a_begin_of_an_earlier_generation_is_not_repeated) {
     // Under its own generation the reply is repeated after the plan ended.
     const RawstdUUID again = make_id();
     EXPECT_EQ(store.plan_create(again, id, 0, grow.id, first).generation, 3u);
-    store.plan_publish(make_id(), plan.plan_id, 3, true);
+    store.plan_publish(make_id(), plan.plan_id, 3);
     store.plan_close(make_id(), plan.plan_id, 3);
     const Plan ended = store.plan_create(again, id, 0, grow.id, first);
     EXPECT_TRUE(same(ended.plan_id, plan.plan_id));
@@ -4519,7 +4509,7 @@ TEST_F(PlanTest, the_records_of_a_plan_are_not_members_of_the_object) {
     const RawstdUUID b = store.membership(id, 0, plan.settled).slots[0].ost_id;
     EXPECT_EQ(store.members_on(a).size(), 1u);
     EXPECT_TRUE(store.members_on(b).empty());
-    store.plan_publish(make_id(), plan.plan_id, 1, true);
+    store.plan_publish(make_id(), plan.plan_id, 1);
     EXPECT_EQ(store.members_on(b).size(), 1u);
     EXPECT_TRUE(store.members_on(a).empty());
 }

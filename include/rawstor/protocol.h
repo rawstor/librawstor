@@ -243,9 +243,6 @@ extern "C" {
  * with RawstorFrameObjRenewedPayload;
  * RELEASED (version_id = the OST) with nothing. RELEASES, with id = the object,
  * answers with `res` bytes of RawstorFrameObjReleasePayload records.
- *
- * PUBLISH tells in `version_id[0]` whether the versions of the chunk have been
- * copied to the data members the plan adds: RAWSTOR_OBJ_PLAN_VERSIONS_COPIED.
  */
 #define RAWSTOR_CMD_OBJ_OPERATION_START 0x4c
 #define RAWSTOR_CMD_OBJ_OPERATION_ABORT 0x4d
@@ -257,8 +254,6 @@ extern "C" {
 #define RAWSTOR_CMD_OBJ_PLAN_ABORT 0x54
 #define RAWSTOR_CMD_OBJ_PLAN_RELEASES 0x55
 #define RAWSTOR_CMD_OBJ_PLAN_RELEASED 0x56
-
-#define RAWSTOR_OBJ_PLAN_VERSIONS_COPIED 1
 
 typedef uint16_t RawstorCommandType;
 

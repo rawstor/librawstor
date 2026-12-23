@@ -1191,10 +1191,8 @@ that an executor needs no plan id to finish what another one left. The records
 of a removed object stay, for an administrator: it has no owner any more.
 
 `OBJ_PLAN_PUBLISH` adds the data members the plan adds to the layouts of the
-chunk's versions, so the executor copies them first and says so:
-`version_id[0]` of its ObjOp is `RAWSTOR_OBJ_PLAN_VERSIONS_COPIED` (1), the
-rest zero. Without it the publish of a chunk that has versions and gains a data
-member is `-ETXTBSY`, as is one that would leave a version with no copy.
+chunk's versions, so the executor copies the versions to them first. It is
+`-ETXTBSY` if a version would be left with no copy.
 
 ### ObjOperation — 111 bytes
 

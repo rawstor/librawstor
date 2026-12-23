@@ -1608,11 +1608,8 @@ std::vector<RawstdUUID> added_data(Database& db, const Plan& plan) {
     return ret;
 }
 
-/*
- * Adds the OST to the layout of every version of this chunk of the object;
- * whether the chunk has any.
- */
-bool add_version_copies(
+/* Adds the OST to the layout of every version of this chunk of the object. */
+void add_version_copies(
     Database& db, const RawstdUUID& object, uint64_t offset,
     const RawstdUUID& ost
 ) {
@@ -1663,7 +1660,6 @@ bool add_version_copies(
             .bind_blob(4, ost.bytes, sizeof(ost.bytes))
             .step();
     }
-    return !versions.empty();
 }
 
 /* The size a resize that is not done grows the object to. */
@@ -2378,7 +2374,7 @@ ObjectStore::plan_renew(const RawstdUUID& plan_id, uint64_t generation) {
 
 Plan ObjectStore::plan_publish(
     const RawstdUUID& idempotency_key, const RawstdUUID& plan_id,
-    uint64_t generation, bool versions_copied
+    uint64_t generation
 ) {
     std::lock_guard<std::recursive_mutex> guard(_mutex);
     Transaction tx(*_db);
@@ -2405,13 +2401,7 @@ Plan ObjectStore::plan_publish(
         // Every data member added has been given every version of the chunk:
         // none is created or removed while the plan is in flight.
         for (const RawstdUUID& ost : added_data(*_db, *plan)) {
-            if (!add_version_copies(*_db, plan->object, plan->offset, ost)) {
-                continue;
-            }
-            if (!versions_copied) {
-                rawstd_error("The versions of the chunk were not copied\n");
-                RAWSTD_THROW_SYSTEM_ERROR(ETXTBSY);
-            }
+            add_version_copies(*_db, plan->object, plan->offset, ost);
         }
         if (version_left_without_copy(*_db, plan->object, plan->offset, gone)) {
             RAWSTD_THROW_SYSTEM_ERROR(ETXTBSY);
