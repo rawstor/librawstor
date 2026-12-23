@@ -2116,7 +2116,7 @@ rawstd::Task<mds::WireChunkMembership> Slot::resolve_membership(
 
 rawstd::Task<mds::Operation> Slot::operation_start_migrate(
     const RawstdUUID& id, const RawstdUUID& operation_id,
-    const RawstdUUID& from_ost, const RawstdUUID& to_ost
+    const std::string& from, const std::string& to
 ) {
     const char* func_name = __FUNCTION__;
     rawstd::TraceEvent trace_event =
@@ -2126,7 +2126,7 @@ rawstd::Task<mds::Operation> Slot::operation_start_migrate(
     try {
         auto result = co_await _with_retry<EAGAIN, EBUSY>(
             func_name, trace_event, &Backend::operation_start_migrate, id,
-            operation_id, from_ost, to_ost
+            operation_id, from, to
         );
         _finish(t_call);
         co_return result;

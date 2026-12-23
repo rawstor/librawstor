@@ -3685,6 +3685,51 @@ TEST_F(PlanTest, a_migrate_is_not_placed_at_the_address_of_a_member) {
     }
 }
 
+// A run that is repeated names the entry again: it stays in the topology,
+// unavailable and holding nothing, until the operation that names it is done.
+TEST_F(PlanTest, the_entry_of_an_unfinished_operation_stays_in_the_topology) {
+    ObjectStore& store = make_hosts_store(4);
+    RawstdUUID id = make_object(store, 1);
+    const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
+    const RawstdUUID other = other_than(4, a);
+    const Operation ask = operation_on(id, OperationType::migrate, 0, other);
+    store.operation_start(RawstdUUID{}, ask);
+
+    const Topology hosts = make_hosts(4);
+    for (const TopologyOST& ost : hosts.osts()) {
+        if (same(ost.id, other)) {
+            leave(store, ost);
+        }
+    }
+    EXPECT_EQ(store.topology()->osts().size(), 4u);
+}
+
+// Two entries at one address: a repeated run means the one its operation has.
+TEST_F(PlanTest, a_repeated_run_finds_the_entry_of_its_operation) {
+    _store = std::make_unique<ObjectStore>(dir.db_uri(), Opts());
+    const Topology hosts = make_hosts(3);
+    Topology shared;
+    for (TopologyOST ost : hosts.osts()) {
+        if (shared.osts().size() == 1) {
+            ost.location = shared.osts()[0].location;
+        }
+        shared.add(ost);
+    }
+    register_all(*_store, shared);
+    ObjectStore& store = *_store;
+    const std::string location = shared.osts()[0].location;
+    const RawstdUUID second = shared.osts()[1].id;
+    RawstdUUID id = make_object(store, 1);
+
+    EXPECT_EQ(errno_of([&] { store.entry_at(location, id, true); }), EINVAL);
+    store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationType::migrate, 0, second)
+    );
+    EXPECT_TRUE(same(store.entry_at(location, id, true), second));
+    // Its destination was not named: an ambiguous one is refused all the same.
+    EXPECT_EQ(errno_of([&] { store.entry_at(location, id, false); }), EINVAL);
+}
+
 // No OST left to place the change on: nothing is recorded.
 TEST_F(PlanTest, an_unsatisfiable_placement_records_nothing) {
     ObjectStore& store = make_hosts_store(2);
@@ -4076,7 +4121,7 @@ TEST_F(PlanTest, an_ost_a_plan_places_on_stays_in_the_topology) {
 
 // The run that holds the operation is answered, whatever became of its
 // destination.
-TEST_F(PlanTest, an_operation_is_answered_after_its_destination_left) {
+TEST_F(PlanTest, an_operation_is_answered_after_its_destination_is_gone) {
     ObjectStore& store = make_hosts_store(2);
     RawstdUUID id = make_object(store, 1);
     const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
@@ -4084,7 +4129,8 @@ TEST_F(PlanTest, an_operation_is_answered_after_its_destination_left) {
     const Operation ask = operation_on(id, OperationType::migrate, 0, a, b);
     const Operation move = store.operation_start(RawstdUUID{}, ask);
     leave(store, make_hosts(2).select({b}).osts().front());
-    EXPECT_EQ(store.topology()->osts().size(), 1u);
+    // Unavailable, it stays for as long as the operation names it.
+    EXPECT_EQ(store.topology()->osts().size(), 2u);
     EXPECT_TRUE(same(store.operation_start(RawstdUUID{}, ask).id, move.id));
 }
 

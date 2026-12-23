@@ -677,21 +677,9 @@ rawstd::Task<MigrateResult> Location::drain(
             break;
         }
         try {
-            const RawstdUUID id =
-                co_await objects[i].member_at(queue, canonical);
-            // Asked to stop meanwhile: no operation is started.
-            if (cancelled && cancelled()) {
-                total.left += objects.size() - i;
-                break;
-            }
-            // No chunk of it is there to move: its versions only.
-            MigrateResult one;
-            if (!rawstd_uuid_is_nil(&id)) {
-                one = co_await objects[i].migrate(
-                    queue, id, RawstdUUID{}, parallel, attempts, cancelled, {},
-                    dead
-                );
-            }
+            MigrateResult one = co_await objects[i].migrate(
+                queue, from, {}, parallel, attempts, cancelled, {}, dead
+            );
             total.moved += one.moved;
             total.skipped += one.skipped;
             total.left += one.left;

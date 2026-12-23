@@ -1020,6 +1020,14 @@ rawstd::Task<void> Client::_dispatch(
     case RAWSTOR_CMD_OBJ_OPERATION_START: {
         RawstorFrameObjOperationPayload payload;
         co_await recv_all(stream, &payload, sizeof(payload));
+        std::string from(payload.from_len, '\0');
+        if (!from.empty()) {
+            co_await recv_all(stream, from.data(), from.size());
+        }
+        std::string to(payload.to_len, '\0');
+        if (!to.empty()) {
+            co_await recv_all(stream, to.data(), to.size());
+        }
         int32_t res = 0;
         std::vector<unsigned char> data;
         try {
@@ -1032,6 +1040,25 @@ rawstd::Task<void> Client::_dispatch(
             ask.id = uuid_of(payload.operation_id);
             ask.from = uuid_of(payload.from_ost);
             ask.to = uuid_of(payload.to_ost);
+            // Before a location is looked for: the answer of an operation
+            // that names none must not tell which exist.
+            if ((!from.empty() || !to.empty()) &&
+                payload.type != RAWSTOR_OBJ_OPERATION_MIGRATE &&
+                payload.type != RAWSTOR_OBJ_OPERATION_DRAIN) {
+                RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+            }
+            if (!from.empty()) {
+                if (!rawstd_uuid_is_nil(&ask.from)) {
+                    RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+                }
+                ask.from = store.entry_at(from, ask.object, true);
+            }
+            if (!to.empty()) {
+                if (!rawstd_uuid_is_nil(&ask.to)) {
+                    RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+                }
+                ask.to = store.entry_at(to, ask.object, false);
+            }
             ask.type = static_cast<OperationType>(payload.type);
             ask.width = payload.width;
             ask.size = payload.size;

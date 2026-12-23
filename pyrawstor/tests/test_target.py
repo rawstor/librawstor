@@ -117,14 +117,14 @@ class TestTarget(unittest.TestCase):
         target = rawstor.Target(
             "file:///nonexistent/00000000-0000-0000-0000-00000000000d")
         with self.assertRaises(TypeError):
-            target.migrate("00000000-0000-0000-0000-000000000001",
-                           progress=1)
-        # Not a UUID, and not an mds:// object: refused before any request.
+            target.migrate("ost://127.0.0.1:1", progress=1)
+        # An empty location, and not an mds:// object: refused before any
+        # request.
         with self.assertRaises(OSError) as cm:
-            target.migrate("not-a-uuid")
+            target.migrate("")
         self.assertEqual(cm.exception.errno, errno.EINVAL)
         with self.assertRaises(OSError) as cm:
-            target.migrate("00000000-0000-0000-0000-000000000001")
+            target.migrate("ost://127.0.0.1:1")
         self.assertEqual(cm.exception.errno, errno.EINVAL)
 
     def test_mirrors_arguments(self):

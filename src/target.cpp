@@ -1467,12 +1467,13 @@ rawstd::Task<Outcome> move_chunk(
 // asked.
 rawstd::Task<rawstor::MigrateResult> run_operation(
     rawio::Queue& queue, const rawstd::URI& mds, const RawstdUUID& id,
-    const RawstdUUID& from, const RawstdUUID& to,
+    const std::string& from, const std::string& to,
     std::optional<uint8_t> mirrors, unsigned int parallel,
     unsigned int attempts, const std::function<bool()>& cancelled,
     const std::function<void(uint64_t, uint64_t)>& progress, bool dead
 ) {
-    const RawstdUUID gone = dead ? from : RawstdUUID{};
+    // The id of the location that is gone, once the operation names it.
+    RawstdUUID gone{};
     std::unique_ptr<rawstor::Slot> slot =
         co_await rawstor::Slot::create(queue, mds);
     rawstor::MigrateResult result;
@@ -1509,6 +1510,9 @@ rawstd::Task<rawstor::MigrateResult> run_operation(
                 RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
             }
             co_await queue.timeout(busy_poll_usec);
+        }
+        if (dead) {
+            gone = operation.from_ost;
         }
         const RawstdUUID operation_id = operation.operation_id;
         const RawstdUUID owner = fresh_uuid();
@@ -2454,45 +2458,8 @@ Target::resize(rawio::Queue& queue, uint64_t new_size) const {
     });
 }
 
-rawstd::Task<RawstdUUID>
-Target::member_at(rawio::Queue& queue, std::string canonical) const {
-    if (_uris.size() != 1 || _uris.front().scheme() != "mds") {
-        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
-    }
-    const RawstdUUID id = uuid_from_target(_uris.front());
-    std::unique_ptr<rawstor::Slot> slot =
-        co_await rawstor::Slot::create(queue, strip_path(_uris.front()));
-    RawstdUUID ret{};
-    std::exception_ptr error;
-    try {
-        const rawstor::mds::WireShape shape = co_await slot->resolve_shape(id);
-        if (shape.chunk_size == 0) {
-            RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
-        }
-        for (uint64_t offset = 0;
-             offset < shape.size && rawstd_uuid_is_nil(&ret);
-             offset += shape.chunk_size) {
-            const rawstor::mds::WireChunkMembership layout =
-                co_await slot->resolve_membership(id, offset, RawstdUUID{});
-            for (const rawstor::mds::WireSlot& ws : layout.slots) {
-                if (!ws.location.empty() &&
-                    rawstd::URI(ws.location).canonical() == canonical) {
-                    ret = ws.ost_id;
-                }
-            }
-        }
-    } catch (...) {
-        error = std::current_exception();
-    }
-    co_await slot->close();
-    if (error) {
-        std::rethrow_exception(error);
-    }
-    co_return ret;
-}
-
 rawstd::Task<MigrateResult> Target::migrate(
-    rawio::Queue& queue, const RawstdUUID& from, const RawstdUUID& to,
+    rawio::Queue& queue, const std::string& from, const std::string& to,
     unsigned int parallel, unsigned int attempts,
     const std::function<bool()>& cancelled,
     const std::function<void(uint64_t done, uint64_t total)>& progress,
@@ -2502,12 +2469,15 @@ rawstd::Task<MigrateResult> Target::migrate(
         _uris.front().scheme() != "mds" || !rawstd_uuid_is_nil(&_version_id)) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
-    if (rawstd_uuid_is_nil(&from)) {
+    if (from.empty()) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
+    // As the MDS compares them, and without the password a URI may carry.
     co_return co_await run_operation(
-        queue, strip_path(_uris.front()), uuid_from_target(_uris.front()), from,
-        to, std::nullopt, parallel, attempts, cancelled, progress, dead
+        queue, strip_path(_uris.front()), uuid_from_target(_uris.front()),
+        rawstd::URI(from).canonical(),
+        to.empty() ? std::string() : rawstd::URI(to).canonical(), std::nullopt,
+        parallel, attempts, cancelled, progress, dead
     );
 }
 
@@ -2524,9 +2494,9 @@ rawstd::Task<MigrateResult> Target::mirrors(
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
     co_return co_await run_operation(
-        queue, strip_path(_uris.front()), uuid_from_target(_uris.front()),
-        RawstdUUID{}, RawstdUUID{}, static_cast<uint8_t>(width), parallel,
-        attempts, cancelled, progress, false
+        queue, strip_path(_uris.front()), uuid_from_target(_uris.front()), {},
+        {}, static_cast<uint8_t>(width), parallel, attempts, cancelled,
+        progress, false
     );
 }
 
@@ -2771,14 +2741,12 @@ int rawstor_target_migrate(
     int (*cb)(ssize_t result, void* data), void* data
 ) noexcept {
     try {
-        RawstdUUID from_id{};
-        RawstdUUID to_id{};
-        if (from == nullptr || rawstd_uuid_from_string(&from_id, from) < 0) {
+        if (from == nullptr || from[0] == '\0' ||
+            (to != nullptr && to[0] == '\0')) {
             return -EINVAL;
         }
-        if (to != nullptr && rawstd_uuid_from_string(&to_id, to) < 0) {
-            return -EINVAL;
-        }
+        const std::string from_location = from;
+        const std::string to_location = to != nullptr ? to : "";
         const unsigned int parallel = rawstor_opts_reconfigure_parallel();
         const unsigned int attempts = rawstor_opts_reconfigure_attempts();
         std::function<bool()> cancelled;
@@ -2799,8 +2767,8 @@ int rawstor_target_migrate(
             std::move(t),
             [=](const rawstor::Target& target) {
                 return target.migrate(
-                    *q, from_id, to_id, parallel, attempts, cancelled, report,
-                    dead != 0
+                    *q, from_location, to_location, parallel, attempts,
+                    cancelled, report, dead != 0
                 );
             },
             cb, data
