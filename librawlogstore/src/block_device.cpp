@@ -280,12 +280,13 @@ submit_batch(rawio::Queue& q, int fd, const std::vector<IoRequest>& reqs) {
     if (reqs.empty())
         co_return true;
 
+    auto noop_ok = []() -> rawstd::Task<bool> { co_return true; };
     auto run_one = [&](const IoRequest& r) -> rawstd::Task<bool> {
         if (r.length == 0)
-            co_return true;
+            return noop_ok();
         if (r.op == IoRequest::Op::READ)
-            co_return co_await pread_exact(q, fd, r.offset, r.buf, r.length);
-        co_return co_await pwrite_exact(q, fd, r.offset, r.buf, r.length);
+            return pread_exact(q, fd, r.offset, r.buf, r.length);
+        return pwrite_exact(q, fd, r.offset, r.buf, r.length);
     };
 
     if (reqs.size() == 1)
@@ -312,7 +313,7 @@ submit_batch(rawio::Queue& q, int fd, const std::vector<IoRequest>& reqs) {
 rawstd::Task<bool> fsync_device(rawio::Queue& q, int fd) {
     for (;;) {
         try {
-            co_await q.fsync(fd, /*datasync=*/false);
+            co_await q.fsync(fd, /*datasync=*/true);
             co_return true;
         } catch (const std::system_error& e) {
             if (e.code().value() == EINTR)
