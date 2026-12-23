@@ -174,6 +174,34 @@ TEST(RatePacerTest, a_wait_is_cancelled) {
     }
 }
 
+// A turn nobody is going to use goes back: the ones behind it move up.
+TEST(RatePacerTest, a_cancelled_wait_gives_its_turn_back) {
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(8);
+    rawstor::RatePacer pacer(mib);
+    // A quarter of a second each: the last is due after three quarters.
+    const auto begin = Clock::now();
+    rawstd::Task<void> first = pacer.acquire(*queue, 256 * kib);
+    rawstd::Task<void> second = pacer.acquire(*queue, 256 * kib);
+    rawstd::Task<void> third = pacer.acquire(*queue, 256 * kib);
+    rawstd::Task<void> last = pacer.acquire(*queue, 256 * kib);
+    ASSERT_TRUE(first.done());
+    first.get();
+
+    EXPECT_TRUE(second.cancel());
+    EXPECT_TRUE(third.cancel());
+    ASSERT_TRUE(run_for(*queue, last, std::chrono::seconds(10)));
+    last.get();
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        Clock::now() - begin
+    );
+    EXPECT_GE(elapsed.count(), 200);
+    EXPECT_LT(elapsed.count(), 500);
+    ASSERT_TRUE(run_for(*queue, second, std::chrono::seconds(5)));
+    ASSERT_TRUE(run_for(*queue, third, std::chrono::seconds(5)));
+    // The rate holds for what comes next.
+    EXPECT_GE(acquire_time(*queue, pacer, 256 * kib).count(), 200);
+}
+
 TEST(RatePacerTest, a_wait_ends_when_its_flag_is_set) {
     std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(4);
     // A block a thousand seconds long, the second of them.

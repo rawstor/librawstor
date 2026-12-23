@@ -577,16 +577,18 @@ allow, unless `RAWSTOR_OPTS_MIRROR_RESYNC_RATE` (`mirror_resync_rate` in
 loop runs the resync of a returning member and the heal of F5, so one rate
 covers both.
 
-- **Pacing by deadline, not a bucket.** A region is at most `RESYNC_CHUNK`, so
-  the limiter (`RatePacer`, shared with the other copies the process paces:
-  [Rate of a copy](#rate-of-a-copy)) keeps one deadline, when the regions
-  asked for so far are paid for. The sweeper asks for a region with
-  `acquire()` before it copies it: the call takes the stretch `len / rate`
-  from the later of the deadline and now, with a compare-and-swap, and waits
-  on the sweeper's own queue (`queue.timeout()`, as the retry backoff does)
-  until the stretch begins. A region that fits the rate goes at once, so the
-  first one never waits; the time a copy takes counts, and an idle time is
-  not saved up, so there is no burst after it. No mutex, no thread blocked.
+- **Pacing by deadline, not a bucket.** A region is at most `RESYNC_CHUNK`,
+  so the limiter (`RatePacer`, shared with the other copies the process
+  paces: [Rate of a copy](#rate-of-a-copy)) keeps one deadline, when the
+  regions asked for so far are paid for, and the turns still waited for. The
+  sweeper asks for a region with `acquire()` before it copies it: the call
+  takes the stretch `len / rate` from the later of the deadline and now, and
+  waits on the sweeper's own queue (`queue.timeout()`, as the retry backoff
+  does) until the stretch begins. A region that fits the rate goes at once,
+  so the first one never waits; a wait cancelled before its turn gives the
+  turn back, so a resync that ends does not slow the others; the time a copy
+  takes counts, and an idle time is not saved up, so there is no burst after
+  it. A mutex covers the deadline and the turns; no thread waits on it.
 - **One limiter for the process.** Several chunks resync at once (a vhost with
   many objects, a drain); a limit per sweeper would send as many times the
   rate as there are sweepers. The sweepers that run together share one
