@@ -144,7 +144,6 @@ role), `0x01..0x1f` data (OST), `0x20..0x3f` metadata shared by OST and MDS,
 | `0x4d` | `OBJ_OPERATION_ABORT` | MDS | ObjOp (`version_id` = the operation) | ObjOperation |
 | `0x4e` | `OBJ_OPERATION_FINISH` | MDS | ObjOp (`version_id` = the operation) | ObjOperation |
 | `0x4f` | `OBJ_PLAN_CREATE` | MDS | ObjPlanCreate | ObjPlan |
-| `0x50` | `OBJ_PLAN_CLAIM` | MDS | ObjOp (`id` = the plan, `version_id` = the new owner) | ObjPlan |
 | `0x51` | `OBJ_PLAN_RENEW` | MDS | ObjOp (`id` = the plan, `val` = generation) | ObjRenewed |
 | `0x52` | `OBJ_PLAN_PUBLISH` | MDS | ObjOp (`id` = the plan, `val` = generation) | ObjPlan |
 | `0x53` | `OBJ_PLAN_CLOSE` | MDS | ObjOp (`id` = the plan, `val` = generation) | ObjPlan |
@@ -1177,9 +1176,8 @@ in an aborting operation too; `-ECANCELED` for a chunk with none then. A plan
 of another `owner` whose lease holds is `-EBUSY`; one whose lease has run out
 is answered to the caller, who owns it from then on under the next
 `generation`. The requests about a
-plan name it in ObjOp's `id`: `CLAIM` takes it over once its lease has run out
-(`-EBUSY` before that), `RENEW` extends the lease and tells the operation's
-state, `PUBLISH`, `CLOSE` and `ABORT` move the plan on, all four with the
+plan name it in ObjOp's `id`: `RENEW` extends the lease and tells the
+operation's state, `PUBLISH`, `CLOSE` and `ABORT` move the plan on, all four with the
 owner's `generation` (`-ESTALE` for an older one). The membership records a
 plan names are read by `RESOLVE_MEMBERSHIP`. `RELEASED` records that a copy
 the plan leaves behind -- a replaced one of a closed plan, an added one of an

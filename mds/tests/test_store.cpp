@@ -2367,8 +2367,12 @@ TEST_F(
     error(EACCES, [&] { store.authorize(&peer, RAWSTOR_CMD_OBJ_TRANSFER); });
     // The commands of operations and plans take what a resize takes; an account
     // starts no operation but a change of the number of mirrors.
-    for (RawstorCommandType command = RAWSTOR_CMD_OBJ_OPERATION_ABORT;
-         command <= RAWSTOR_CMD_OBJ_PLAN_RELEASED; ++command) {
+    for (RawstorCommandType command :
+         {RAWSTOR_CMD_OBJ_OPERATION_ABORT, RAWSTOR_CMD_OBJ_OPERATION_FINISH,
+          RAWSTOR_CMD_OBJ_PLAN_CREATE, RAWSTOR_CMD_OBJ_PLAN_RENEW,
+          RAWSTOR_CMD_OBJ_PLAN_PUBLISH, RAWSTOR_CMD_OBJ_PLAN_CLOSE,
+          RAWSTOR_CMD_OBJ_PLAN_ABORT, RAWSTOR_CMD_OBJ_PLAN_RELEASES,
+          RAWSTOR_CMD_OBJ_PLAN_RELEASED}) {
         SCOPED_TRACE(command);
         EXPECT_EQ(
             store.authorize(&peer, command, object).permissions,
@@ -3777,17 +3781,22 @@ TEST_F(PlanTest, a_plan_is_taken_over_once_its_lease_ran_out) {
     Plan plan =
         store.plan_create(RawstdUUID{}, id, 0, op_of(store, id), first_owner);
 
-    // The owner claiming again is its own, at its own generation.
-    Plan same_owner = store.plan_claim(RawstdUUID{}, plan.plan_id, first_owner);
+    // The owner asking again is its own, at its own generation.
+    Plan same_owner =
+        store.plan_create(RawstdUUID{}, id, 0, op_of(store, id), first_owner);
     EXPECT_EQ(same_owner.generation, 1u);
 
     RawstdUUID second_owner = make_id();
     RawstdUUID key = make_id();
-    Plan taken = store.plan_claim(key, plan.plan_id, second_owner);
+    Plan taken = store.plan_create(key, id, 0, op_of(store, id), second_owner);
     EXPECT_EQ(taken.generation, 2u);
     EXPECT_TRUE(same(taken.owner, second_owner));
     // A lost reply is answered again, not applied again.
-    EXPECT_EQ(store.plan_claim(key, plan.plan_id, second_owner).generation, 2u);
+    EXPECT_EQ(
+        store.plan_create(key, id, 0, op_of(store, id), second_owner)
+            .generation,
+        2u
+    );
     EXPECT_TRUE(same(store.chunk_plan(id, 0)->owner, second_owner));
 
     // The owner that lost it is refused.
@@ -3808,7 +3817,7 @@ TEST_F(PlanTest, a_plan_that_has_its_lease_is_not_taken_over) {
     Plan plan = store.plan_create(RawstdUUID{}, id, 0, op_of(store, id), owner);
     EXPECT_EQ(
         errno_of([&] {
-            store.plan_claim(RawstdUUID{}, plan.plan_id, make_id());
+            store.plan_create(RawstdUUID{}, id, 0, op_of(store, id), make_id());
         }),
         EBUSY
     );
@@ -4148,17 +4157,17 @@ TEST_F(PlanTest, a_retry_does_not_answer_with_what_came_after) {
     const RawstdUUID begin_key = make_id();
     Plan plan = store.plan_create(begin_key, id, 0, op_of(store, id), first);
 
-    const RawstdUUID claim_key = make_id();
-    store.plan_claim(claim_key, plan.plan_id, first);
-    store.plan_claim(make_id(), plan.plan_id, make_id());
+    store.plan_create(make_id(), id, 0, op_of(store, id), make_id());
     EXPECT_EQ(
-        errno_of([&] { store.plan_claim(claim_key, plan.plan_id, first); }),
+        errno_of([&] {
+            store.plan_create(begin_key, id, 0, op_of(store, id), first);
+        }),
         ESTALE
     );
 
     const RawstdUUID publish_key = make_id();
     store.plan_publish(publish_key, plan.plan_id, 2);
-    store.plan_claim(make_id(), plan.plan_id, make_id());
+    store.plan_create(make_id(), id, 0, op_of(store, id), make_id());
     EXPECT_EQ(
         errno_of([&] { store.plan_publish(publish_key, plan.plan_id, 2); }),
         ESTALE
@@ -4390,27 +4399,6 @@ TEST_F(PlanTest, a_replaced_operation_answers_no_one) {
     EXPECT_EQ(store.operation(id)->state, OperationState::running);
 }
 
-// The same owner that gets the plan back holds it under another generation:
-// a repeat of its first claim is not that.
-TEST_F(PlanTest, a_claim_of_an_earlier_generation_is_not_repeated) {
-    Opts opts;
-    opts.plan_lease = 0;
-    ObjectStore& store = make_hosts_store(4, opts);
-    RawstdUUID id = make_object(store, 1);
-    const Operation grow = store.operation_start(
-        RawstdUUID{}, operation_on(id, OperationType::mirrors, 2)
-    );
-    const RawstdUUID first = make_id();
-    Plan plan = store.plan_create(RawstdUUID{}, id, 0, grow.id, first);
-    const RawstdUUID key = make_id();
-    store.plan_claim(key, plan.plan_id, first);
-    store.plan_claim(make_id(), plan.plan_id, make_id());
-    EXPECT_EQ(store.plan_claim(make_id(), plan.plan_id, first).generation, 3u);
-    EXPECT_EQ(
-        errno_of([&] { store.plan_claim(key, plan.plan_id, first); }), ESTALE
-    );
-}
-
 // A begin answered under one generation does not hand out a later one, neither
 // to the one that made the plan nor to the one that took it over.
 TEST_F(PlanTest, a_begin_of_an_earlier_generation_is_not_repeated) {
@@ -4429,7 +4417,7 @@ TEST_F(PlanTest, a_begin_of_an_earlier_generation_is_not_repeated) {
     // The lease lapsed at once: the second run takes the plan over.
     EXPECT_EQ(store.plan_create(found, id, 0, grow.id, second).generation, 2u);
 
-    store.plan_claim(make_id(), plan.plan_id, first);
+    store.plan_create(make_id(), id, 0, grow.id, first);
     EXPECT_EQ(
         errno_of([&] { store.plan_create(made, id, 0, grow.id, first); }),
         ESTALE

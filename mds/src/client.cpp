@@ -217,8 +217,6 @@ std::vector<unsigned char> serve_change(
         return encode_operation(store.operation_abort(key, id, argument));
     case RAWSTOR_CMD_OBJ_OPERATION_FINISH:
         return encode_operation(store.operation_finish(key, id, argument));
-    case RAWSTOR_CMD_OBJ_PLAN_CLAIM:
-        return encode_plan(store.plan_claim(key, id, argument));
     case RAWSTOR_CMD_OBJ_PLAN_RENEW: {
         RawstorFrameObjRenewedPayload out{};
         out.operation_state =
@@ -1107,7 +1105,6 @@ rawstd::Task<void> Client::_dispatch(
     }
     case RAWSTOR_CMD_OBJ_OPERATION_ABORT:
     case RAWSTOR_CMD_OBJ_OPERATION_FINISH:
-    case RAWSTOR_CMD_OBJ_PLAN_CLAIM:
     case RAWSTOR_CMD_OBJ_PLAN_RENEW:
     case RAWSTOR_CMD_OBJ_PLAN_PUBLISH:
     case RAWSTOR_CMD_OBJ_PLAN_CLOSE:

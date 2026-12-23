@@ -292,7 +292,6 @@ enum class MutationType : unsigned {
     operation_abort = 10,
     operation_finish = 16,
     plan_create = 11,
-    plan_claim = 12,
     plan_publish = 13,
     plan_close = 14,
     plan_abort = 15,
@@ -865,7 +864,6 @@ ObjectStore::Access ObjectStore::authorize(
         case RAWSTOR_CMD_OBJ_OPERATION_ABORT:
         case RAWSTOR_CMD_OBJ_OPERATION_FINISH:
         case RAWSTOR_CMD_OBJ_PLAN_CREATE:
-        case RAWSTOR_CMD_OBJ_PLAN_CLAIM:
         case RAWSTOR_CMD_OBJ_PLAN_RENEW:
         case RAWSTOR_CMD_OBJ_PLAN_PUBLISH:
         case RAWSTOR_CMD_OBJ_PLAN_CLOSE:
@@ -921,7 +919,6 @@ ObjectStore::Access ObjectStore::authorize(
         case RAWSTOR_CMD_OBJ_OPERATION_ABORT:
         case RAWSTOR_CMD_OBJ_OPERATION_FINISH:
         case RAWSTOR_CMD_OBJ_PLAN_CREATE:
-        case RAWSTOR_CMD_OBJ_PLAN_CLAIM:
         case RAWSTOR_CMD_OBJ_PLAN_RENEW:
         case RAWSTOR_CMD_OBJ_PLAN_PUBLISH:
         case RAWSTOR_CMD_OBJ_PLAN_CLOSE:
@@ -980,7 +977,6 @@ ObjectStore::Access ObjectStore::authorize(
     case RAWSTOR_CMD_OBJ_OPERATION_ABORT:
     case RAWSTOR_CMD_OBJ_OPERATION_FINISH:
     case RAWSTOR_CMD_OBJ_PLAN_CREATE:
-    case RAWSTOR_CMD_OBJ_PLAN_CLAIM:
     case RAWSTOR_CMD_OBJ_PLAN_RENEW:
     case RAWSTOR_CMD_OBJ_PLAN_PUBLISH:
     case RAWSTOR_CMD_OBJ_PLAN_CLOSE:
@@ -2161,55 +2157,6 @@ Plan ObjectStore::plan_create(
     );
     tx.commit();
     return plan;
-}
-
-Plan ObjectStore::plan_claim(
-    const RawstdUUID& idempotency_key, const RawstdUUID& plan_id,
-    const RawstdUUID& owner
-) {
-    std::lock_guard<std::recursive_mutex> guard(_mutex);
-    Transaction tx(*_db);
-    uint64_t lease_until = 0;
-    std::optional<Plan> plan = load_plan(*_db, plan_id, &lease_until);
-    if (!plan) {
-        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
-    }
-    if (std::optional<std::vector<unsigned char>> recorded = replay_mutation(
-            *_db, idempotency_key, MutationType::plan_claim, plan_id
-        )) {
-        // The generation tells a claim from a later one of the same owner.
-        if (rawstd_uuid_cmp(&plan->owner, &owner) != 0 ||
-            plan->generation != ResultReader(*recorded).get<uint64_t>()) {
-            RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
-        }
-        return *plan;
-    }
-    if (!in_flight(*plan)) {
-        RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
-    }
-    const uint64_t now = now_ms();
-    if (rawstd_uuid_cmp(&plan->owner, &owner) != 0) {
-        if (lease_until > now) {
-            RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
-        }
-        plan->owner = owner;
-        ++plan->generation;
-    }
-    auto update = _db->prepare(
-        "UPDATE plans SET owner = ?, generation = ?,"
-        " lease_until = ? WHERE plan_id = ?;"
-    );
-    update->bind_blob(1, plan->owner.bytes, sizeof(plan->owner.bytes))
-        .bind_int64(2, plan->generation)
-        .bind_int64(3, now + _opts.plan_lease)
-        .bind_blob(4, plan_id.bytes, sizeof(plan_id.bytes))
-        .step();
-    record_mutation(
-        *_db, idempotency_key, MutationType::plan_claim, plan_id,
-        ResultWriter().put(static_cast<uint64_t>(plan->generation)).data()
-    );
-    tx.commit();
-    return *plan;
 }
 
 OperationState

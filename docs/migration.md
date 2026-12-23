@@ -189,7 +189,7 @@ revision, phase, plan guards and the summary.
 
 MDS draws each revision as a fresh UUID and persists the record before it can
 be proposed. Different voter sets or joint phases get different revisions even
-if the addresses are identical. A plan claim changes `plan_gen`, not the
+if the addresses are identical. A takeover of a plan changes `plan_gen`, not the
 meaning of an existing revision. Plain targets keep a nil revision and an
 empty summary, and use their explicit URI list. Managed create records a
 non-nil source revision before writes; enabling migration on an
@@ -688,7 +688,6 @@ these primitives into the following operation protocol and production plans:
   plan to the caller, or answers with the one the chunk has, in an `aborting`
   operation too, so that whoever takes over can abort it: `-EBUSY` while
   another owner's lease holds, taken over with `generation++` once it lapsed),
-  `OBJ_PLAN_CLAIM` (takes over a plan whose lease ran out, `generation++`),
   `OBJ_PLAN_RENEW` (extends the lease; answers the operation's state, so
   an executor learns of an abort), `OBJ_PLAN_PUBLISH` (publish the
   recorded final layout, update the chunk's snapshot member records and advance
@@ -795,7 +794,7 @@ While an observed `add` or `joint` remains published, the MDS rejects
 new operations with `-EBUSY` before reserving any chunks. An unchanged
 resize remains a no-op. The executor path for recovery remains to be
 implemented. With a surviving database, lease expiry permits another
-executor to claim the plan. Expiry alone cannot undo a decided commit.
+executor to take the plan over. Expiry alone cannot undo a decided commit.
 
 ## Executor
 
@@ -848,7 +847,7 @@ Two different things repeat, and each has its own guard:
   day; a drain may last longer, and its steps never rely on one across runs.
 
 `plan_id` is a UUID the MDS draws at `OBJ_PLAN_CREATE`; `plan_gen` is the
-plan's `generation`, raised by every claim. A plan is identified by its
+plan's `generation`, raised by every takeover. A plan is identified by its
 `plan_id`, and begins from the settled voter set `S` the chunk has. Plans are
 told apart by equality, never by order: a decision carries its `plan_id`,
 `plan_gen` and the name of `S` as its `source`, and is a function of the value
@@ -872,7 +871,6 @@ reconstructed one are the same to this rule
 |---|---|---|
 | `OBJ_OPERATION_START` | replay | The operation id is generated once per command; a later run with a new id takes the running operation over if it asks for the same and the lease of the earlier one lapsed, `-EAGAIN` while it holds; `-EBUSY` for another ask |
 | `OBJ_PLAN_CREATE` | replay; the reply carries the plan, its placement, `plan_id` and generation, which the caller needs to go on. `-ESTALE` once the plan has another generation | The chunk has a plan: its owner gets it again, another caller `-EBUSY` or, the lease lapsed, the plan under the next generation; never a second placement |
-| `OBJ_PLAN_CLAIM` | replay | The current owner claiming again gets its own generation back; another owner while the lease holds gets `-EBUSY` |
 | `OBJ_PLAN_RENEW` | sets the lease again | `-ESTALE` for an older generation |
 | `ALLOCATE` of an added member | `EEXIST`, and the new record names this plan: done (as for *resize*) | `EEXIST` with a record of **another plan** (the physical name `<id>/<offset>` is the same on a location a plan used before): the caller stops on that chunk without touching the copy, and the MDS decides what it is. A plan it finished or aborted left it: it is released with that plan's id (below) and allocated again, so a leftover is never adopted as a blank copy. A plan it is running, or one it does not know, is not released by this one: this plan is over, or the copy is kept and reported as described below under *A copy of an unknown plan* (`file://`: by the operator) |
 | Version copy | a version whose snapshot `s<version_id>` exists is done; the content written before it is redone | same; versions are immutable, so a snapshot of a version id has its content whoever took it |
@@ -963,8 +961,7 @@ neither renew nor move them.
 **Ownership.** An executor draws a random id per run. It takes a chunk's plan by
 `OBJ_PLAN_CREATE`. A plan that another run owns, whose lease holds, is
 `-EBUSY`; one whose lease ran out passes to the caller, which raises the plan's
-`generation` (`OBJ_PLAN_CLAIM` does the same for a plan the caller already
-knows). The lease (60 s) is renewed while the executor waits for the fill,
+`generation`. The lease (60 s) is renewed while the executor waits for the fill,
 which is the one long step, and before the commit. It marks a plan as having a
 live owner, so that no other run does the same work; the register is what keeps
 the data safe, a lapsed lease only lets a second run in, which repeats steps
@@ -1029,7 +1026,7 @@ a chunk is not held against the operator longer than that.
 | No location satisfies the placement | `OBJ_PLAN_CREATE` fails for that chunk; recorded the same way | Add capacity or relax the operation (`--to`, the failure domain), run again |
 | An added member does not accept the commit, or a writer left it out after its fill | The executor sends nothing to `S`, the commit is void; it retries, then counts it as a failed attempt | As for a failing fill |
 | `S'` loses its majority after the commit | The chunk is not writable, as after any lost majority; the plan stays committed and cannot be aborted | Bring the members back; the run resumes and publishes |
-| The MDS is unreachable | Plan creation, claim, renewal and publish wait with backoff. A lease is counted by the MDS and survives its restart, so an executor that could not renew during an outage may find its plans claimed when the MDS is back | Nothing; the run goes on, or another one has taken over |
+| The MDS is unreachable | Plan creation, renewal and publish wait with backoff. A lease is counted by the MDS and survives its restart, so an executor that could not renew during an outage may find its plans taken over when the MDS is back | Nothing; the run goes on, or another one has taken over |
 | A leaving location cannot be released (dead, unreachable) | The plan stays in `releasing` and is retried by later runs of an operation on the object; the layout and the version records no longer name it, so drain status is 0. The pending release keeps the location's entry in the topology until it is done | Bring the location back and run an operation on the object again; there is no command that drops the release of a location that is gone |
 | An `ALLOCATE` meets a copy of another plan | The executor stops on that chunk without touching the copy and records the error in the operation. On an OST the MDS binds the copy back or releases it after its member digest reports it ([A copy of an unknown plan](#idempotency)), and a later run goes on | On a `file://` location, or a copy the MDS keeps and reports: check the copy, bind it back or remove it with an unbounded `RELEASE`, run again |
 | Settle fails (`S'` briefly short of a majority) | Retried. Until it succeeds every decision needs both majorities ([Completing a commit](#completing-a-commit)); a published plan is finished with a majority of `S'`, the rest of it out of reach | Nothing |
