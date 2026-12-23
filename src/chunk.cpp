@@ -4392,8 +4392,16 @@ rawstd::DetachedTask Chunk::_resync_run(uint64_t generation) {
         for (;;) {
             // The pause comes before the region is claimed: a claimed region
             // is one client writes park on. It ends at once when the resync
-            // is over.
-            if (pacer->limited()) {
+            // is over. A sweep with nothing left sends nothing, so it takes
+            // no turn at the rate.
+            bool swept = false;
+            {
+                std::lock_guard<std::mutex> lock(c.mutex());
+                MirrorResync* r = c.resync_locked();
+                swept = r != nullptr && r->generation() == generation &&
+                        r->remaining() == 0;
+            }
+            if (pacer->limited() && !swept) {
                 bool pace_done = false;
                 try {
                     bool paced = co_await rawstd::any(

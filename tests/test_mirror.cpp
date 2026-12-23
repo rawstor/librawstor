@@ -1068,7 +1068,8 @@ TEST(MirrorResyncTest, resync_copies_no_faster_than_its_rate) {
     rawstor_opts_initialize(nullptr);
 
     EXPECT_TRUE(synced);
-    EXPECT_GE(elapsed, std::chrono::milliseconds(1400));
+    // The first region goes at once, the other five are paid for.
+    EXPECT_GE(elapsed, std::chrono::milliseconds(1200));
 
     RawstorObject* member = nullptr;
     ASSERT_EQ(target_open(queue, members.target(1), &member), 0);
@@ -1337,6 +1338,73 @@ TEST(MirrorResyncTest, a_later_close_takes_the_room_an_earlier_copy_freed) {
     ASSERT_EQ(closed, 2);
 
     for (Members* members : {&first, &second}) {
+        ASSERT_EQ(target_meta(queue, members->target(1), &meta), 0);
+        EXPECT_EQ(meta.config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+        EXPECT_GT(meta.config.epoch, 1u);
+    }
+}
+
+// A copy pays the rate for what it sends only: once its last region is out it
+// is over, without a turn at the rate to find that out.
+TEST(MirrorResyncTest, a_copy_with_nothing_left_does_not_wait_for_the_rate) {
+    Queue queue(16);
+    Members first(2, "00000000-0000-7000-8000-0000000000c8");
+    Members second(2, "00000000-0000-7000-8000-0000000000c9");
+    Members* const both[] = {&first, &second};
+
+    for (Members* members : both) {
+        RawstorObjectSpec spec{
+            .size = 1ull << 20,
+            .width = 2,
+            .chunk_size = 0,
+            .stripe_width = 0,
+            .failure_domain = 0,
+        };
+        ASSERT_EQ(target_create(queue, members->target_all(), spec), 0);
+
+        rawstor::tests::Configuration fresh{};
+        fresh.config.epoch = 2;
+        fresh.config.sync_history[0] = 0x1111111111111111ull;
+        fresh.config.sync_history[1] = 0x2222222222222222ull;
+        ASSERT_EQ(target_set_config(queue, members->target(0), fresh), 0);
+
+        rawstor::tests::Configuration stale{};
+        stale.config.epoch = 1;
+        stale.config.sync_history[0] = 0x2222222222222222ull;
+        ASSERT_EQ(target_set_config(queue, members->target(1), stale), 0);
+    }
+
+    // 1 MiB/s: the second copy's region goes a second after the first's, and
+    // both fit the wait.
+    RawstorOpts opts{};
+    opts.mirror_resync_rate = 1u << 20;
+    opts.mirror_resync_close_wait = 1500;
+    ASSERT_EQ(rawstor_opts_initialize(&opts), 0);
+
+    RawstorObject* objects[2] = {};
+    for (size_t i = 0; i < 2; ++i) {
+        ASSERT_EQ(target_open(queue, both[i]->target_all(), &objects[i]), 0);
+    }
+
+    int closed = 0;
+    auto on_close = [](ssize_t result, void* data) -> int {
+        EXPECT_EQ(result, 0);
+        ++*static_cast<int*>(data);
+        return 0;
+    };
+    for (RawstorObject* object : objects) {
+        ASSERT_EQ(rawstor_object_close(object, on_close, &closed), 0);
+    }
+    const auto until =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (closed < 2 && std::chrono::steady_clock::now() < until) {
+        rawio_wait_timeout(queue, 10);
+    }
+    rawstor_opts_initialize(nullptr);
+    ASSERT_EQ(closed, 2);
+
+    for (Members* members : both) {
+        RawstorObjectMeta meta{};
         ASSERT_EQ(target_meta(queue, members->target(1), &meta), 0);
         EXPECT_EQ(meta.config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
         EXPECT_GT(meta.config.epoch, 1u);
