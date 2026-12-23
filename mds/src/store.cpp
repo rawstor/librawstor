@@ -3253,15 +3253,24 @@ ObjectLayout ObjectStore::_open_layout(
                " AND m.revision = s.revision"
                " WHERE s.object_id = ? AND m.published AND s.offset < ?"
                " ORDER BY s.offset, s.slot_index;"
-             : "SELECT offset, slot_index, ost_id, member_role, voter,"
-               " prev_voter, zeroblob(16), 0, zeroblob(16) FROM slots"
-               " WHERE object_id = ? AND revision = zeroblob(16)"
-               " ORDER BY offset, slot_index;"
+             // A copy a plan is adding is not read until the plan publishes
+             // it: it must not count in the version's quorum before.
+             : "SELECT s.offset, s.slot_index, s.ost_id, s.member_role,"
+               " s.voter, s.prev_voter, zeroblob(16), 0, zeroblob(16)"
+               " FROM slots s JOIN objects o ON o.id = s.object_id"
+               " WHERE s.object_id = ? AND s.revision = zeroblob(16)"
+               " AND NOT EXISTS (SELECT 1 FROM plans p JOIN plan_changes c"
+               " ON c.plan_id = p.plan_id WHERE p.object_id = o.origin_id"
+               " AND p.offset = s.offset AND p.state = ? AND c.added"
+               " AND c.ost_id = s.ost_id)"
+               " ORDER BY s.offset, s.slot_index;"
     );
     select->bind_blob(1, row_id.bytes, sizeof(row_id.bytes));
     if (live) {
         // Past the size are the chunks a resize has reserved.
         select->bind_int64(2, nchunks * chunk_size);
+    } else {
+        select->bind_int64(2, static_cast<uint64_t>(PlanState::created));
     }
 
     while (select->step()) {

@@ -4085,6 +4085,8 @@ TEST_F(PlanTest, a_version_is_published_on_the_member_that_holds_its_copy) {
     store.plan_version_copied(plan.plan_id, 1, version_id, b);
     store.plan_version_copied(plan.plan_id, 1, version_id, b);
     EXPECT_EQ(store.plan_versions(plan.plan_id).size(), 2u);
+    // Readers are not sent to it before the plan publishes it.
+    EXPECT_EQ(store.open(id, version_id).chunks[0].size(), 1u);
 
     store.plan_publish(make_id(), plan.plan_id, 1);
     const ObjectLayout version = store.open(id, version_id);

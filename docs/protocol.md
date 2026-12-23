@@ -1196,7 +1196,8 @@ of a removed object stay, for an administrator: it has no owner any more.
 `OBJ_PLAN_VERSIONS` answers with an ObjHolder record for every copy that holds
 a version of the plan's chunk, the oldest version first.
 `OBJ_PLAN_VERSION_COPIED` records that a member the plan adds holds a version
-too; a repeat changes nothing. It carries the owner's `generation`
+too; a repeat changes nothing. `RESOLVE_OBJECT` of the version names that
+member once the plan is published. It carries the owner's `generation`
 (`-ESTALE`), is `-EINVAL` past the commit or for an OST the plan does not add,
 and `-ENOENT` for a version the chunk does not have. `OBJ_PLAN_PUBLISH` is
 `-ETXTBSY` while a version has no copy on a member that stays.

@@ -647,7 +647,8 @@ those locations.
   Versions are immutable, so no barrier is needed. The executor learns the
   versions and their holders by `OBJ_PLAN_VERSIONS`, and reports each copy it
   took by `OBJ_PLAN_VERSION_COPIED`, which adds the member to
-  `versions[version_id].members` (a reader may use it from then on). A version
+  `versions[version_id].members`; readers are sent to it once the plan is
+  published, so it does not count in the version's quorum before. A version
   already reported is not copied again, so a resumed run writes nothing over a
   member that takes live writes.
 - **Each copy is compared with its source** once it is taken. A snapshot never
