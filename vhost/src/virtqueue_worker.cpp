@@ -380,12 +380,18 @@ rawstd::DetachedTask pwritev_task(std::unique_ptr<Request> req) {
     // every write must already be durable by the time it completes.
     bool sync = !req->vq().device().wce_enabled();
     size_t size = rawstd_iovec_size(req->out_iov(), req->out_niov());
+    // Snapshot guest write buffers before hashing/sending: virtio-blk does not
+    // guarantee stable pages (e.g. PostgreSQL O_DIRECT WAL or page-cache
+    // writeback can mutate guest RAM while I/O is in flight), which otherwise
+    // causes wire Hash mismatch / EBADMSG disconnects and replica divergence.
+    auto bounce = std::make_unique_for_overwrite<uint8_t[]>(size);
+    rawstd_iovec_to_buf(req->out_iov(), req->out_niov(), 0, bounce.get(), size);
+    iovec bounce_iov{bounce.get(), size};
     size_t result = 0;
     int error = 0;
     try {
         result = co_await co_object_pwritev(
-            req->vq().object(), req->out_iov(), req->out_niov(), size,
-            req->offset(), sync
+            req->vq().object(), &bounce_iov, 1, size, req->offset(), sync
         );
     } catch (const std::system_error& e) {
         error = e.code().value();
