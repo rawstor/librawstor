@@ -325,6 +325,10 @@ private:
     // sockets/registrations safely on its own, the same safety net
     // Backend's own destructor already is for a Slot torn down this way
     // instead of via close().
+    // A version never changes once taken, so its copies are not compared:
+    // whatever membership their records were taken under, each of them serves.
+    void _initialize_version();
+
     void _reconcile_sync_set();
 
     // Returns once DIRTY is durably recorded on the in-sync members; the
@@ -573,7 +577,7 @@ public:
 
     Chunk(
         Private, rawio::Queue& queue, const RawstdUUID& id, uint64_t offset,
-        bool readonly, bool force, RawstorObjectSpec spec,
+        bool readonly, bool force, bool version, RawstorObjectSpec spec,
         const RawstdUUID& owner, std::vector<Member> members,
         std::shared_ptr<MirrorControl> control, std::optional<rawstd::URI> mds,
         std::vector<RawstorObjectConfig> record_configs

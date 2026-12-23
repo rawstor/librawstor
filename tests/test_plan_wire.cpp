@@ -1296,6 +1296,47 @@ TEST(MirrorMoveTest, a_third_copy_replaces_the_witness) {
     mirrors_change(2, 3, 3, 8888);
 }
 
+// A version outlives the copies it was taken over: it is read from the fewer
+// that hold it now.
+TEST(MirrorMoveTest, a_version_is_read_after_the_copies_shrink) {
+    MirroredObject o(2, 8882);
+    const RawstdUUID id = make_id();
+    RawstdUUIDString version;
+    rawstd_uuid_to_string(&id, &version);
+    ASSERT_GT(create_version(*o.queue, o.object + "/" + version), 0);
+    const rawstor::MigrateResult changed =
+        run(*o.queue, rawstor::Target(rawstd::URI::uriv(o.object.c_str()))
+                          .mirrors(*o.queue, 1, 1, 1, {}, {}));
+    EXPECT_EQ(changed.moved, 1u);
+    EXPECT_EQ(
+        read(*o.queue, o.object + "/" + version, RAWSTOR_READONLY), "mirror"
+    );
+}
+
+// The copy a version was taken on and the one it was copied to hold the same,
+// and either serves it alone.
+TEST(MirrorMoveTest, a_copied_version_is_served_without_the_others) {
+    MirroredObject o(1, 8880);
+    const RawstdUUID id = make_id();
+    RawstdUUIDString version;
+    rawstd_uuid_to_string(&id, &version);
+    ASSERT_GT(create_version(*o.queue, o.object + "/" + version), 0);
+    const rawstor::MigrateResult changed =
+        run(*o.queue, rawstor::Target(rawstd::URI::uriv(o.object.c_str()))
+                          .mirrors(*o.queue, 2, 1, 1, {}, {}));
+    EXPECT_EQ(changed.moved, 1u);
+    for (const auto& slot : o.layout().slots) {
+        if (slot.member_role != RAWSTOR_MEMBER_DATA) {
+            continue;
+        }
+        const std::string copy =
+            rawstor::mds::slot_location(slot).str() + "/" + o.text;
+        EXPECT_EQ(
+            read(*o.queue, copy + "/" + version, RAWSTOR_READONLY), "mirror"
+        ) << copy;
+    }
+}
+
 // 3 -> 2 copies: a copy goes and a witness comes.
 TEST(MirrorMoveTest, a_copy_gives_way_to_a_witness) {
     mirrors_change(3, 2, 3, 8890);

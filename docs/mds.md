@@ -905,7 +905,9 @@ implemented).
   covers the live version only (v1).
 - **Degraded objects:** the version is taken on the IN-SYNC members only and
   `versions[version_id].members` records exactly who holds it. Version reads
-  route only to recorded members. A version may therefore have less
+  route only to recorded members, and any reachable one serves whatever
+  membership its record was taken under; without `RAWSTOR_FORCE` a majority
+  of the version's copies has to be reachable. A version may therefore have less
   redundancy than the object policy; this is surfaced in status, not silently
   repaired (v1; a repair = copy of an immutable version, safe to add later).
 - **Deletion:** MDS unregisters first (no new readers), then fan-out destroy
