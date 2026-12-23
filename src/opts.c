@@ -31,6 +31,7 @@
 #define RAWSTOR_OPTS_IO_RETRY_BACKOFF_JITTER 50
 #define RAWSTOR_OPTS_MIRROR_PROBE_INTERVAL 5000
 #define RAWSTOR_OPTS_MIRROR_RESYNC_LEASE 30000
+#define RAWSTOR_OPTS_MIRROR_RESYNC_CLOSE_WAIT 10000
 // No limit.
 #define RAWSTOR_OPTS_MIRROR_RESYNC_RATE 0
 #define RAWSTOR_OPTS_EXPORT_RATE 0
@@ -228,6 +229,10 @@ int rawstor_opts_initialize(const struct RawstorOpts* opts) {
         {given.reconfigure_attempts, "RAWSTOR_OPTS_RECONFIGURE_ATTEMPTS", 0,
          RAWSTOR_OPTS_RECONFIGURE_ATTEMPTS, 1, 4096,
          &resolved.reconfigure_attempts},
+        {given.mirror_resync_close_wait,
+         "RAWSTOR_OPTS_MIRROR_RESYNC_CLOSE_WAIT", 0,
+         RAWSTOR_OPTS_MIRROR_RESYNC_CLOSE_WAIT, 0, RAWSTOR_OPTS_MAX_MS,
+         &resolved.mirror_resync_close_wait},
     };
     // Every option is checked, so one run reports every invalid one.
     int res = 0;
@@ -322,6 +327,10 @@ unsigned int rawstor_opts_mirror_probe_interval(void) {
 
 unsigned int rawstor_opts_mirror_resync_lease(void) {
     return _rawstor_opts.mirror_resync_lease;
+}
+
+unsigned int rawstor_opts_mirror_resync_close_wait(void) {
+    return _rawstor_opts.mirror_resync_close_wait;
 }
 
 unsigned int rawstor_opts_mirror_resync_rate(void) {

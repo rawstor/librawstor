@@ -22,6 +22,7 @@ Environment variables tuning the RawStor client and servers. Defaults are shown 
 | `RAWSTOR_OPTS_WRITE_THROTTLE_LIMIT` | `128` | Per-session cap on writes dispatched to a `file://` backing store without their completion arriving yet; writes past the cap wait for a dispatch slot instead of being sent immediately. |
 | `RAWSTOR_OPTS_WRITE_BACKLOG_CAPACITY` | `256M` | Per-session cap on writes queued behind `RAWSTOR_OPTS_WRITE_THROTTLE_LIMIT` but not yet dispatched to a `file://` backing store; a write that would push the backlog over the cap fails with `EBUSY` instead of queuing. Takes a size in bytes, or with a unit suffix (`K`, `M`, `G`, `T`, `P`, `E`), e.g. `256M` or `4096`. |
 | `RAWSTOR_OPTS_MIRROR_RESYNC_RATE` | `0` | Most bytes per second the copy of a mirror resync or heal sends, over all the objects of the process, so that it does not take the bandwidth of the foreground I/O; `0` is no limit. Takes a size in bytes, or with a unit suffix (`K`, `M`, `G`), up to `4G`-1, e.g. `50M`. A low rate makes a resync longer, and one under random writes more likely to end for the record of the writes it keeps ([Resync rate](mirroring.md#resync-rate)). |
+| `RAWSTOR_OPTS_MIRROR_RESYNC_CLOSE_WAIT` | `10000` | Milliseconds (ms) closing a mirrored object may wait for the resync or heal it runs to be over, so that a writer whose sessions are shorter than the copy still brings the member back; a copy whose rest does not fit is ended at once. `0` does not wait ([Closing while a copy runs](mirroring.md#closing-while-a-copy-runs)). |
 | `RAWSTOR_OPTS_EXPORT_RATE` | `0` | Most bytes per second the exports to a file (`rawstor object export`, `rawstor version export`, `rawstor_target_export()`) read, for each export; `0` is no limit. Takes a size in bytes, or with a unit suffix (`K`, `M`, `G`), up to `4G`-1, e.g. `50M`. |
 | `RAWSTOR_OPTS_TLS_HANDSHAKE_LIMIT` | `1024` | Most TLS handshakes a server process (`rawstor-ost`, `rawstor-mds`) has in flight at once, over all its worker threads. A connection that arrives when that many are in progress is closed before anything is read from it, and counted and logged (a warning, at most once a second, with the number closed since the last one and in total). A handshake that has not completed has no identity, so this is what bounds the sockets and TLS state an unauthenticated peer can hold; set it well above the number of clients and OSTs that connect together. Has no effect without TLS. |
 
@@ -33,7 +34,8 @@ unit) -- otherwise the program logs the variable and the accepted range and
 exits with `EX_CONFIG` (78), which the shipped systemd units do not restart.
 `0` is accepted only where it means something: it disables
 `RAWSTOR_OPTS_SO_SNDTIMEO`, `RAWSTOR_OPTS_SO_RCVTIMEO`,
-`RAWSTOR_OPTS_TCP_USER_TIMEOUT` and the retry backoff, and allows no backlog in
+`RAWSTOR_OPTS_TCP_USER_TIMEOUT`, the retry backoff and the wait of
+`RAWSTOR_OPTS_MIRROR_RESYNC_CLOSE_WAIT`, and allows no backlog in
 `RAWSTOR_OPTS_WRITE_BACKLOG_CAPACITY`.
 
 ## TLS

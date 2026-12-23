@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - A server that is back after a restart is used at once, not after the rest of the retry backoff (up to 30 seconds), during which writes and the heal of a copy stood still.
+- A writer that closes a mirrored object while it runs a resync or a heal waits for it, at most `RAWSTOR_OPTS_MIRROR_RESYNC_CLOSE_WAIT` (10 s): a copy never rejoined under a writer whose sessions were shorter than the copy, and the chunk's epoch grew with every attempt.
 - A heal interrupted by a clean close of its writer is restarted by the next open or another writer at once, instead of after `mirror_resync_lease`: a copy could stay `LOST` / `HEALING` after the writers were gone.
 - `Queue::wait_timeout()` of the io_uring backend no longer fails with `ETIME` before its time when the wait is interrupted: the operations still in flight were given up, which could crash the process.
 - A copy removed from an `lvm://` or `zfs://` member is reported as missing and recreated, instead of failing with an I/O error.

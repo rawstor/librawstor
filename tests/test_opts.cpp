@@ -103,6 +103,14 @@ TEST(OptsTest, mirror_resync_rate_from_the_struct_wins) {
     EXPECT_EQ(rawstor_opts_mirror_resync_rate(), 4096u);
 }
 
+TEST(OptsTest, mirror_resync_close_wait_has_a_default_and_takes_zero) {
+    EXPECT_EQ(rawstor_opts_initialize(nullptr), 0);
+    EXPECT_EQ(rawstor_opts_mirror_resync_close_wait(), 10000u);
+    ScopedEnv env("RAWSTOR_OPTS_MIRROR_RESYNC_CLOSE_WAIT", "0");
+    EXPECT_EQ(rawstor_opts_initialize(nullptr), 0);
+    EXPECT_EQ(rawstor_opts_mirror_resync_close_wait(), 0u);
+}
+
 TEST(OptsTest, export_rate_is_unlimited_by_default_and_takes_a_size) {
     EXPECT_EQ(rawstor_opts_initialize(nullptr), 0);
     EXPECT_EQ(rawstor_opts_export_rate(), 0u);

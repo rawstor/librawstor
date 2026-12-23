@@ -873,6 +873,19 @@ TEST(MirrorQuorumTest, write_does_not_take_over_a_membership_it_cannot_count) {
     object_close(queue, object);
 }
 
+// close() ends the copy it runs instead of waiting for it. Zero is only the
+// environment's to give: in RawstorOpts it stands for the default.
+struct ScopedNoCloseWait {
+    ScopedNoCloseWait() {
+        setenv("RAWSTOR_OPTS_MIRROR_RESYNC_CLOSE_WAIT", "0", 1);
+        rawstor_opts_initialize(nullptr);
+    }
+    ~ScopedNoCloseWait() {
+        unsetenv("RAWSTOR_OPTS_MIRROR_RESYNC_CLOSE_WAIT");
+        rawstor_opts_initialize(nullptr);
+    }
+};
+
 // Closing the object while the online resync is still copying, then
 // destroying the queue: the sweeper's in-flight I/O must not outlive the
 // members' Slots it was issued on. The interrupted copy stays untrusted
@@ -911,6 +924,8 @@ TEST(MirrorResyncTest, close_during_resync) {
             queue, members.target(2), ping.data(), ping.size(), 0
         );
     }
+
+    ScopedNoCloseWait no_close_wait;
 
     // The queue goes away right after each close: whatever I/O close()
     // left behind completes inside its destructor.
@@ -1105,6 +1120,143 @@ TEST(MirrorResyncTest, close_during_a_paused_resync) {
     rawstor_opts_initialize(nullptr);
 
     EXPECT_LT(elapsed, std::chrono::seconds(5));
+}
+
+// A writer that closes while its resync is still copying waits for it, so
+// sessions shorter than the copy bring the member back nevertheless.
+TEST(MirrorResyncTest, close_waits_for_the_resync_it_runs) {
+    Queue queue(16);
+    Members members(2, "00000000-0000-7000-8000-0000000000c3");
+
+    const size_t size = 6ull << 20;
+    RawstorObjectSpec spec{
+        .size = size,
+        .width = 2,
+        .chunk_size = 0,
+        .stripe_width = 0,
+        .failure_domain = 0,
+    };
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+
+    rawstor::tests::Configuration fresh{};
+    fresh.config.epoch = 2;
+    fresh.config.sync_history[0] = 0x1111111111111111ull;
+    fresh.config.sync_history[1] = 0x2222222222222222ull;
+    ASSERT_EQ(target_set_config(queue, members.target(0), fresh), 0);
+
+    rawstor::tests::Configuration stale{};
+    stale.config.epoch = 1;
+    stale.config.sync_history[0] = 0x2222222222222222ull;
+    ASSERT_EQ(target_set_config(queue, members.target(1), stale), 0);
+
+    std::string content(size, 'a');
+    object_write_single(
+        queue, members.target(0), content.data(), content.size(), 0
+    );
+
+    // 4 MiB/s: the copy takes more than a second.
+    RawstorOpts opts{};
+    opts.mirror_resync_rate = 4u << 20;
+    ASSERT_EQ(rawstor_opts_initialize(&opts), 0);
+
+    RawstorObject* object = nullptr;
+    ASSERT_EQ(target_open(queue, members.target_all(), &object), 0);
+    RawstorObjectMeta meta{};
+    for (int i = 0; i < 2000 && meta.config.resync_owner == 0; ++i) {
+        rawio_wait_timeout(queue, 1);
+        ASSERT_EQ(target_meta(queue, members.target(0), &meta), 0);
+    }
+    ASSERT_NE(meta.config.resync_owner, 0u);
+
+    EXPECT_EQ(object_close(queue, object), 0);
+    rawstor_opts_initialize(nullptr);
+
+    // The rejoin moves the set to a new sync_id, and the member with it.
+    RawstorObjectMeta source{};
+    ASSERT_EQ(target_meta(queue, members.target(0), &source), 0);
+    ASSERT_EQ(target_meta(queue, members.target(1), &meta), 0);
+    EXPECT_EQ(meta.config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    EXPECT_EQ(meta.config.epoch, source.config.epoch);
+    EXPECT_EQ(meta.config.sync_history[0], source.config.sync_history[0]);
+
+    RawstorObject* member = nullptr;
+    ASSERT_EQ(target_open(queue, members.target(1), &member), 0);
+    std::string data(size, 'y');
+    object_read(queue, member, data.data(), data.size(), 0);
+    EXPECT_TRUE(data == content);
+    EXPECT_EQ(object_close(queue, member), 0);
+}
+
+// The copies of a process share the resync rate. Closed together, those that
+// fit the wait are finished and the rest ended, rather than all of them.
+TEST(MirrorResyncTest, copies_closed_together_share_the_wait) {
+    Queue queue(16);
+    Members first(2, "00000000-0000-7000-8000-0000000000c4");
+    Members second(2, "00000000-0000-7000-8000-0000000000c5");
+    Members* const both[] = {&first, &second};
+
+    const size_t size = 6ull << 20;
+    for (Members* members : both) {
+        RawstorObjectSpec spec{
+            .size = size,
+            .width = 2,
+            .chunk_size = 0,
+            .stripe_width = 0,
+            .failure_domain = 0,
+        };
+        ASSERT_EQ(target_create(queue, members->target_all(), spec), 0);
+
+        rawstor::tests::Configuration fresh{};
+        fresh.config.epoch = 2;
+        fresh.config.sync_history[0] = 0x1111111111111111ull;
+        fresh.config.sync_history[1] = 0x2222222222222222ull;
+        ASSERT_EQ(target_set_config(queue, members->target(0), fresh), 0);
+
+        rawstor::tests::Configuration stale{};
+        stale.config.epoch = 1;
+        stale.config.sync_history[0] = 0x2222222222222222ull;
+        ASSERT_EQ(target_set_config(queue, members->target(1), stale), 0);
+    }
+
+    // 2 MiB/s: one copy takes about 2.5 s, the two of them twice that.
+    RawstorOpts opts{};
+    opts.mirror_resync_rate = 2u << 20;
+    opts.mirror_resync_close_wait = 4000;
+    ASSERT_EQ(rawstor_opts_initialize(&opts), 0);
+
+    RawstorObject* objects[2] = {};
+    for (size_t i = 0; i < 2; ++i) {
+        ASSERT_EQ(target_open(queue, both[i]->target_all(), &objects[i]), 0);
+    }
+    for (int i = 0; i < 100; ++i) {
+        rawio_wait_timeout(queue, 1);
+    }
+
+    int closed = 0;
+    auto on_close = [](ssize_t result, void* data) -> int {
+        EXPECT_EQ(result, 0);
+        ++*static_cast<int*>(data);
+        return 0;
+    };
+    for (RawstorObject* object : objects) {
+        ASSERT_EQ(rawstor_object_close(object, on_close, &closed), 0);
+    }
+    const auto until =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (closed < 2 && std::chrono::steady_clock::now() < until) {
+        rawio_wait_timeout(queue, 10);
+    }
+    rawstor_opts_initialize(nullptr);
+    ASSERT_EQ(closed, 2);
+
+    int rejoined = 0;
+    for (Members* members : both) {
+        RawstorObjectMeta meta{};
+        ASSERT_EQ(target_meta(queue, members->target(1), &meta), 0);
+        rejoined += meta.config.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC &&
+                    meta.config.epoch > 1;
+    }
+    EXPECT_EQ(rejoined, 1);
 }
 
 TEST(MirrorQuorumTest, split_brain_refused) {
@@ -2363,6 +2515,7 @@ TEST(MirrorResyncTest, renewed_foreign_resync_is_not_released) {
 // The writer that runs a resync closes before it ends: the register is left
 // without a resync nobody runs, and the member is excluded.
 TEST(MirrorResyncTest, closing_the_writer_releases_its_resync) {
+    ScopedNoCloseWait no_close_wait;
     Queue queue(16);
     Members members(3, "00000000-0000-7000-8000-0000000000d6");
     RawstorObjectSpec spec{
