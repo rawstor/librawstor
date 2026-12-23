@@ -66,22 +66,19 @@ struct alignas(8) Superblock {
 static_assert(sizeof(Superblock) <= kBlockAlign);
 
 enum class MetaOp : uint8_t {
-    PUT = 1,     // Committed single-phase write: (obj, lba, pba, len,
-                 // aux0=birth_gen, data_hash)
-    PREPARE = 2, // Staged write: (aux0=tx_id, obj, lba, pba, len, data_hash)
-    COMMIT = 3,  // Atomically commit tx_id
-    ABORT = 4,   // Abort tx_id
-    SNAP_CREATE = 5, // Create RO snapshot (obj, aux0=snap_gen)
-    SNAP_DELETE = 6, // Delete RO snapshot (obj, aux0=snap_gen)
-    OBJ_CREATE = 7,  // Create object/chunk (obj, aux0=cur_gen, aux1=size_aus)
-    OBJ_DELETE = 8,  // Delete object/chunk (obj)
-    COMPACT_LIVE =
-        9, // Re-emitted live mapping during incremental meta compaction
-    COMPACT_HIST = 10, // Re-emitted snapshot history version during incremental
-                       // meta compaction
-    LINK_NEXT_SEG = 11, // End of current META segment: aux0 = next_meta_seg_id
-    DISCARD = 12,       // Unmap/trim logical range: (obj, lba, len)
-    OBJ_META = 13,      // Per-chunk metadata blob (stored in kBatchFlagObjMeta)
+    PUT = 1,          // Committed single-phase write: (obj, lba, pba, len,
+                      // aux0=birth_gen, data_hash)
+    SNAP_CREATE = 2,  // Create RO snapshot (obj, aux0=snap_gen)
+    SNAP_DELETE = 3,  // Delete RO snapshot (obj, aux0=snap_gen)
+    OBJ_CREATE = 4,   // Create object/chunk (obj, aux0=cur_gen, aux1=size_aus)
+    OBJ_DELETE = 5,   // Delete object/chunk (obj)
+    COMPACT_LIVE = 6, // Re-emitted live mapping during incremental meta
+                      // compaction
+    COMPACT_HIST = 7, // Re-emitted snapshot history version during incremental
+                      // meta compaction
+    LINK_NEXT_SEG = 8, // End of current META segment: aux0 = next_meta_seg_id
+    DISCARD = 9,       // Unmap/trim logical range: (obj, lba, len)
+    OBJ_META = 10,     // Per-chunk metadata blob (stored in kBatchFlagObjMeta)
 };
 
 // Batch flags in MetaBatchHeader::flags
@@ -120,8 +117,8 @@ struct alignas(8) MetaRecord {
     uint32_t obj_id;    // chunk/object ID
     uint32_t lba_au;    // logical offset in AUs
     uint32_t pba_au;    // physical offset in AUs (from data_offset)
-    uint64_t aux0;      // tx_id / birth_gen / snap_gen / next_meta_seg_id
-    uint64_t aux1;      // death_gen / size_aus / PREPARE ordinal
+    uint64_t aux0;      // birth_gen / snap_gen / next_meta_seg_id
+    uint64_t aux1;      // death_gen / size_aus
     uint64_t data_hash; // XXH3_64bits of data payload for crash recovery
 };
 static_assert(sizeof(MetaRecord) == 40);
@@ -153,8 +150,13 @@ struct StoreStats {
     uint64_t dense_compactions = 0;
     uint64_t append_allocs = 0;
     uint64_t threaded_allocs = 0;
+    uint64_t slab_allocs = 0;
+    uint64_t degraded_allocs = 0;
+    uint64_t gang_allocs = 0;
     uint64_t quarantine_flushes = 0;
     uint64_t free_segments = 0;
+    uint64_t holey_segments = 0;
+    uint64_t degraded_segments = 0;
     uint64_t live_aus = 0;
     uint64_t quarantined_aus = 0;
     uint64_t extent_regions = 0;
