@@ -142,6 +142,27 @@ public:
         uint16_t len_aus, uint64_t snap_gen = kGenInfinity
     );
 
+    // 2-phase staged writes & EC RMW primitives (write-hole-free, multi-attach
+    // safe)
+    rawstd::Task<bool> prepare(
+        rawio::Queue& q, uint64_t tx_id, uint32_t obj_id, uint32_t lba_au,
+        const void* buf, uint16_t len_aus
+    );
+    rawstd::Task<bool> swap_write(
+        rawio::Queue& q, uint64_t tx_id, uint32_t obj_id, uint32_t lba_au,
+        const void* new_buf, uint16_t len_aus, void* out_delta_buf
+    );
+    rawstd::Task<bool> xor_apply(
+        rawio::Queue& q, uint64_t tx_id, uint32_t obj_id, uint32_t lba_au,
+        const void* delta_buf, uint16_t len_aus
+    );
+    rawstd::Task<bool> commit(rawio::Queue& q, uint64_t tx_id);
+    rawstd::Task<bool> abort(rawio::Queue& q, uint64_t tx_id);
+
+    // Inspect uncommitted prepared transactions (e.g., after crash recovery for
+    // EC_PENDING)
+    std::vector<uint64_t> list_pending_txs() const;
+
     // Linear RO snapshots (O(1) create, ZFS-style birth_gen/death_gen +
     // deadlist delete)
     rawstd::Task<bool>
