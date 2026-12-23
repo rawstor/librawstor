@@ -1,13 +1,18 @@
 SUBDIRS = librawstd \
           librawio \
           librawthread \
-          librawtls \
-          src \
-          cli \
-          vhost \
-          vhost-qemu \
-          ost \
-          mds
+          librawtls
+
+if WITH_LIBXXHASH
+    SUBDIRS += librawlogstore
+endif
+
+SUBDIRS += src \
+           cli \
+           vhost \
+           vhost-qemu \
+           ost \
+           mds
 
 if ENABLE_VDUSE_BACKEND
     SUBDIRS += vduse
@@ -97,9 +102,18 @@ else
 ENABLE_VDUSE_BACKEND = no
 endif
 
+if WITH_LIBXXHASH
+if WITH_LIBURING
+    ENABLE_LOGSTORE = yes
+endif
+endif
+
 test: all
 	make -C librawstd test
 	make -C librawio test
+	@if [ "x$(ENABLE_LOGSTORE)" = "xyes" ]; then \
+	  make -C librawlogstore test; \
+	fi
 	make -C librawthread test
 	make -C librawtls test
 	make -C vhost test
