@@ -1178,11 +1178,12 @@ struct MirroredObject {
     }
 
     MirroredObject(
-        unsigned int width, unsigned int mds_port, unsigned int plan_lease = 0
+        unsigned int width, unsigned int mds_port, unsigned int plan_lease = 0,
+        uint64_t size = chunk_size
     ) :
         env(mds_port, mds_port + 1, extra(dirs), plan_lease) {
-        spec.size = chunk_size;
-        spec.chunk_size = chunk_size;
+        spec.size = size;
+        spec.chunk_size = size;
         spec.width = width;
         spec.failure_domain = RAWSTOR_OBJ_DOMAIN_OST;
         rawstd_uuid_to_string(&id, &text);
@@ -1314,18 +1315,21 @@ TEST(MirrorMoveTest, a_version_is_read_after_the_copies_shrink) {
     );
 }
 
-// The copy and the comparison of a version are paced by the copy rate, as the
-// fill of the new member is. The plan's lease is short: it is renewed while a
-// block waits for its turn.
-TEST(MirrorMoveTest, a_version_is_copied_at_the_copy_rate) {
-    MirroredObject o(1, 8868, 3000);
-    const RawstdUUID id = make_id();
-    RawstdUUIDString version;
-    rawstd_uuid_to_string(&id, &version);
-    ASSERT_GT(create_version(*o.queue, o.object + "/" + version), 0);
+// The copy and the comparison of each version are paced by the copy rate, as
+// the fill of the new member is, and what one of them owes the rate the next
+// one pays: versions of one block do not go through free. The plan's lease is
+// short: it is renewed while a block waits for its turn.
+TEST(MirrorMoveTest, versions_are_copied_at_the_copy_rate) {
+    MirroredObject o(1, 8868, 3000, 1u << 20);
+    for (int i = 0; i < 3; ++i) {
+        const RawstdUUID id = make_id();
+        RawstdUUIDString version;
+        rawstd_uuid_to_string(&id, &version);
+        ASSERT_GT(create_version(*o.queue, o.object + "/" + version), 0);
+    }
 
     RawstorOpts opts{};
-    opts.copy_rate = 4u << 20;
+    opts.copy_rate = 2u << 20;
     ASSERT_EQ(rawstor_opts_initialize(&opts), 0);
     const auto begin = std::chrono::steady_clock::now();
     const rawstor::MigrateResult changed =
@@ -1336,9 +1340,9 @@ TEST(MirrorMoveTest, a_version_is_copied_at_the_copy_rate) {
 
     EXPECT_EQ(changed.moved, 1u);
     EXPECT_TRUE(changed.failed.empty());
-    // Three passes over the chunk: the version copied, compared, and the
-    // member filled. The fill alone takes a third of this.
-    EXPECT_GE(elapsed, std::chrono::milliseconds(2000));
+    // Seven blocks: three versions copied and compared, and the member
+    // filled. The first goes at once, the rest take half a second each.
+    EXPECT_GE(elapsed, std::chrono::milliseconds(2500));
 }
 
 // The copy a version was taken on and the one it was copied to hold the same,

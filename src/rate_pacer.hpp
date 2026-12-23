@@ -79,7 +79,9 @@ public:
 /**
  * The pacer of every copy between the members of chunks running in the process
  * (resync, heal, versions), at the rate rawstor_opts_copy_rate() has when the
- * first of them starts. It is gone with the last of them.
+ * first of them starts. It is gone with the last that holds it, what is still
+ * owed to the rate with it: whatever runs copies one after another holds it
+ * across them.
  */
 std::shared_ptr<RatePacer> shared_copy_pacer();
 
