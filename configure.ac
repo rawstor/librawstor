@@ -170,6 +170,9 @@ AM_CONDITIONAL([WITH_RDMA], [test "x$with_rdma" = "xyes"])
 AC_SUBST([WITH_RDMA], [$with_rdma])
 AS_IF([test "x$with_rdma" = "xyes"], [
     AC_DEFINE([RAWSTOR_WITH_RDMA], [1], [Enable RDMA transport support via libibverbs])
+    AC_SUBST([maybe_libibverbs], ["libibverbs"])
+], [
+    AC_SUBST([maybe_libibverbs], [""])
 ])
 
 
