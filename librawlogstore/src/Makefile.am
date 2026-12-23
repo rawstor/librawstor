@@ -29,6 +29,7 @@ librawlogstore_common_sources = $(top_srcdir)/librawlogstore/include/rawlogstore
                                 flush.cpp \
                                 compaction.cpp \
                                 recovery.cpp \
+                                transaction.cpp \
                                 snapshot.cpp
 
 librawlogstore_la_SOURCES = $(librawlogstore_common_sources)
