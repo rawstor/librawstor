@@ -3690,6 +3690,33 @@ TEST(FileMetaTest, a_record_is_never_rewritten_in_place) {
     EXPECT_FALSE(fs::exists(chunk));
 }
 
+// A process gets the pid of an earlier one that was killed while rewriting a
+// record: the files that one left do not fail the next rewrite.
+TEST(FileMetaTest, a_leftover_of_an_earlier_process_does_not_fail_a_rewrite) {
+    Queue queue(16);
+    Members members(1, "00000000-0000-7000-8000-0000000000fc");
+    RawstorObjectSpec spec{
+        .size = 1ull << 20,
+        .width = 1,
+        .chunk_size = 0,
+        .stripe_width = 0,
+        .failure_domain = 0,
+    };
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+
+    // More of them than this process has published records.
+    const std::string prefix =
+        members.meta(0).string() + ".partial." + std::to_string(getpid()) + ".";
+    for (int i = 0; i < 20000; ++i) {
+        std::ofstream(prefix + std::to_string(i));
+    }
+    rawstor::tests::Configuration config{};
+    config.config.epoch = 7;
+    config.config.sync_history[0] = 0x1111111111111111ull;
+    EXPECT_EQ(target_set_config(queue, members.target(0), config), 0);
+    ASSERT_EQ(target_remove(queue, members.target_all()), 0);
+}
+
 TEST(MirrorResyncTest, a_released_heal_is_taken_over_by_a_writer_that_goes_on) {
     ScopedLease lease(50, 30000);
     Queue queue(16);

@@ -177,12 +177,24 @@ rawstd::Task<void> publish_meta(
 ) {
     const bool replace = data_fd != -1;
     static std::atomic<uint64_t> counter{0};
-    const std::string partial = path + ".partial." + std::to_string(getpid()) +
-                                "." + std::to_string(counter.fetch_add(1));
-    int fd = co_await queue.open(
-        partial.c_str(), O_EXCL | O_CREAT | O_WRONLY | O_CLOEXEC,
-        S_IRUSR | S_IWUSR
-    );
+    std::string partial;
+    int fd = -1;
+    // A name may be taken by a leftover of an earlier process with this pid:
+    // the next one is tried then.
+    while (fd == -1) {
+        partial = path + ".partial." + std::to_string(getpid()) + "." +
+                  std::to_string(counter.fetch_add(1));
+        try {
+            fd = co_await queue.open(
+                partial.c_str(), O_EXCL | O_CREAT | O_WRONLY | O_CLOEXEC,
+                S_IRUSR | S_IWUSR
+            );
+        } catch (const std::system_error& e) {
+            if (e.code().value() != EEXIST) {
+                throw;
+            }
+        }
+    }
     std::exception_ptr eptr;
     try {
         size_t rval = co_await queue.pwrite(fd, data, size, 0, true);
