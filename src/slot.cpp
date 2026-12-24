@@ -256,6 +256,10 @@ rawstd::Task<void> wait_backoff(
 namespace rawstor {
 
 struct Slot::CopyState {
+    // The copy this is about is gone: its name belongs to another one now, or
+    // to none.
+    std::atomic<bool> removed{false};
+
     // Serializes every change to the copy's record (SYNC_PREPARE,
     // SYNC_ACCEPT, the copy's own DIRTY/CLEAN/LOST): each reads the record,
     // decides, and writes it back with fsync as one step.
@@ -543,7 +547,7 @@ void Slot::CopyState::resync_end(uint64_t offset, uint64_t size) noexcept {
 }
 
 std::shared_ptr<Slot::CopyState>
-Slot::_copy_state(const RawstdUUID& id, uint64_t offset, bool anew) const {
+Slot::_copy_state(const RawstdUUID& id, uint64_t offset, bool gone) const {
     using Key = std::tuple<std::string, std::string, uint64_t>;
     static std::mutex registry_mu;
     static std::map<Key, std::weak_ptr<CopyState>> registry;
@@ -558,10 +562,17 @@ Slot::_copy_state(const RawstdUUID& id, uint64_t offset, bool anew) const {
     for (auto it = registry.begin(); it != registry.end();) {
         it = it->second.expired() ? registry.erase(it) : std::next(it);
     }
-    // What is known of a copy that was there before is not the new one's;
-    // sessions that hold it keep it.
-    if (anew) {
-        registry.erase(key);
+    // What is known of a removed copy is not of one created under its name
+    // later. Its sessions keep it, marked so that they touch no record.
+    if (gone) {
+        auto it = registry.find(key);
+        if (it != registry.end()) {
+            if (std::shared_ptr<CopyState> old = it->second.lock()) {
+                old->removed.store(true, std::memory_order_release);
+            }
+            registry.erase(it);
+        }
+        return nullptr;
     }
     std::weak_ptr<CopyState> slot = registry[key];
     std::shared_ptr<CopyState> ret = slot.lock();
@@ -712,7 +723,8 @@ rawstd::Task<void> Slot::_mark_dirty() {
     _wrote = true;
     std::shared_ptr<CopyState> member = _member;
     ++member->writes_issued;
-    if (member->dirty.load(std::memory_order_acquire)) {
+    if (member->removed.load(std::memory_order_acquire) ||
+        member->dirty.load(std::memory_order_acquire)) {
         co_return;
     }
     while (_dirty_gate.running()) {
@@ -730,7 +742,8 @@ rawstd::Task<void> Slot::_mark_dirty() {
     const uint64_t offset = _offset;
     co_await member->record.lock(_queue);
     RecordLockGuard guard{member->record};
-    if (member->dirty.load(std::memory_order_acquire)) {
+    if (member->removed.load(std::memory_order_acquire) ||
+        member->dirty.load(std::memory_order_acquire)) {
         co_return;
     }
     std::shared_ptr<Backend> be = _get_backend();
@@ -772,7 +785,8 @@ rawstd::Task<void> Slot::_depart(std::shared_ptr<Backend> be) {
             co_return;
         }
     }
-    if (!(_left ? remaining == 0 : _wrote.load())) {
+    if (member->removed.load(std::memory_order_acquire) ||
+        !(_left ? remaining == 0 : _wrote.load())) {
         co_return;
     }
     const RawstorObjectSyncStateValue state =
@@ -822,6 +836,9 @@ rawstd::Task<void> Slot::_expire_departure(
     }
     member->orphans.erase(orphan);
     --member->writers;
+    if (member->removed.load(std::memory_order_acquire)) {
+        co_return;
+    }
     co_await transition_state(
         *be, _meta_cache.get(), id, offset, RAWSTOR_OBJECT_SYNC_STATE_DIRTY,
         RAWSTOR_OBJECT_SYNC_STATE_LOST
@@ -839,6 +856,9 @@ rawstd::Task<void> Slot::_lose_backend(std::shared_ptr<Backend> be) {
     const uint64_t offset = _offset;
     co_await member->record.lock(_queue);
     RecordLockGuard guard{member->record};
+    if (member->removed.load(std::memory_order_acquire)) {
+        co_return;
+    }
     co_await transition_state(
         *be, _meta_cache.get(), id, offset, RAWSTOR_OBJECT_SYNC_STATE_DIRTY,
         RAWSTOR_OBJECT_SYNC_STATE_LOST
@@ -1409,7 +1429,6 @@ rawstd::Task<void> Slot::create(
             func_name, trace_event, &Backend::create, new_idempotency_key(), id,
             offset, sp, member_role, owner
         );
-        _copy_state(id, offset, true);
         _finish(t_call);
     } catch (...) {
         _finish(t_call);
@@ -1431,6 +1450,7 @@ rawstd::Task<void> Slot::remove(const RawstdUUID& id, uint64_t offset) {
             func_name, trace_event, &Backend::remove, new_idempotency_key(), id,
             offset
         );
+        _copy_state(id, offset, true);
         _finish(t_call);
     } catch (...) {
         _finish(t_call);
@@ -1457,6 +1477,7 @@ rawstd::Task<void> Slot::release(
             func_name, trace_event, &Backend::release, new_idempotency_key(),
             id, offset, plan_id
         );
+        _copy_state(id, offset, true);
         _finish(t_call);
     } catch (...) {
         _finish(t_call);
