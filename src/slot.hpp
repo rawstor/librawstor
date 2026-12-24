@@ -40,7 +40,7 @@ private:
     // Slots used only for metadata, regardless of the backend implementation.
     struct CopyState;
     std::shared_ptr<CopyState>
-    _copy_state(const RawstdUUID& id, uint64_t offset) const;
+    _copy_state(const RawstdUUID& id, uint64_t offset, bool anew = false) const;
     // Readers share the live fence without joining the writer sessions.
     std::shared_ptr<CopyState> _read_member;
     std::shared_ptr<CopyState> _member;

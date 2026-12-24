@@ -543,7 +543,7 @@ void Slot::CopyState::resync_end(uint64_t offset, uint64_t size) noexcept {
 }
 
 std::shared_ptr<Slot::CopyState>
-Slot::_copy_state(const RawstdUUID& id, uint64_t offset) const {
+Slot::_copy_state(const RawstdUUID& id, uint64_t offset, bool anew) const {
     using Key = std::tuple<std::string, std::string, uint64_t>;
     static std::mutex registry_mu;
     static std::map<Key, std::weak_ptr<CopyState>> registry;
@@ -557,6 +557,11 @@ Slot::_copy_state(const RawstdUUID& id, uint64_t offset) const {
     std::lock_guard<std::mutex> guard(registry_mu);
     for (auto it = registry.begin(); it != registry.end();) {
         it = it->second.expired() ? registry.erase(it) : std::next(it);
+    }
+    // What is known of a copy that was there before is not the new one's;
+    // sessions that hold it keep it.
+    if (anew) {
+        registry.erase(key);
     }
     std::weak_ptr<CopyState> slot = registry[key];
     std::shared_ptr<CopyState> ret = slot.lock();
@@ -1404,6 +1409,7 @@ rawstd::Task<void> Slot::create(
             func_name, trace_event, &Backend::create, new_idempotency_key(), id,
             offset, sp, member_role, owner
         );
+        _copy_state(id, offset, true);
         _finish(t_call);
     } catch (...) {
         _finish(t_call);
