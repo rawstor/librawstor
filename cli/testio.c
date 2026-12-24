@@ -24,6 +24,10 @@ typedef struct {
     int sync;
 } Worker;
 
+/* Set once the run has failed: the operations still in flight complete while
+ * the object closes, and submit nothing more. */
+static int stopping = 0;
+
 static Worker* worker_create(
     RawstorObject* object, unsigned int index, uint64_t block_size,
     unsigned int* counter, unsigned int niterations, int sync
@@ -106,6 +110,10 @@ static int srcv_data_sent(size_t result, int error, void* data);
 static int dst_data_received(size_t result, int error, void* data) {
     Worker* worker = (Worker*)data;
 
+    if (stopping) {
+        return 0;
+    }
+
     printf("(%u) %s(): result = %zd\n", worker->index, __FUNCTION__, result);
 
     if (error != 0) {
@@ -158,6 +166,10 @@ static int dst_data_received(size_t result, int error, void* data) {
 
 static int dstv_data_received(size_t result, int error, void* data) {
     Worker* worker = (Worker*)data;
+
+    if (stopping) {
+        return 0;
+    }
 
     printf("(%u) %s(): result = %zd\n", worker->index, __FUNCTION__, result);
 
@@ -212,6 +224,10 @@ static int dstv_data_received(size_t result, int error, void* data) {
 static int src_data_sent(size_t result, int error, void* data) {
     Worker* worker = (Worker*)data;
 
+    if (stopping) {
+        return 0;
+    }
+
     printf("(%u) %s(): result = %zd\n", worker->index, __FUNCTION__, result);
 
     if (error != 0) {
@@ -234,6 +250,10 @@ static int src_data_sent(size_t result, int error, void* data) {
 
 static int srcv_data_sent(size_t result, int error, void* data) {
     Worker* worker = (Worker*)data;
+
+    if (stopping) {
+        return 0;
+    }
 
     printf("(%u) %s(): result = %zd\n", worker->index, __FUNCTION__, result);
 
@@ -299,18 +319,26 @@ open_object(RawIOQueue* queue, const char* target, RawstorObject** object) {
     return 0;
 }
 
-static int close_object(RawIOQueue* queue, RawstorObject* object) {
-    Result result = {0};
+/* Returns once the object is closed, with `closed` set, whatever the operations
+ * that complete meanwhile answer; `failures` bounds how many of their errors
+ * rawio_wait() may report before the queue itself is taken for broken. */
+static int close_object(
+    RawIOQueue* queue, RawstorObject* object, unsigned int failures, int* closed
+) {
+    /* Outlives a return before the close is done: called once per run. */
+    static Result result = {0};
+    *closed = 0;
     int res = rawstor_object_close(object, result_cb, &result);
     if (res < 0) {
         return res;
     }
     while (!result.done) {
         int wres = rawio_wait(queue);
-        if (wres < 0) {
+        if (wres < 0 && failures-- == 0) {
             return wres;
         }
     }
+    *closed = 1;
     if (result.error) {
         return -result.error;
     }
@@ -332,6 +360,7 @@ int rawstor_cli_testio(
         goto err_queue;
     }
 
+    int closed = 0;
     RawstorObject* object = NULL;
     res = open_object(queue, target, &object);
     if (res < 0) {
@@ -405,7 +434,7 @@ int rawstor_cli_testio(
         }
     }
 
-    res = close_object(queue, object);
+    res = close_object(queue, object, io_depth, &closed);
     if (res < 0) {
         fprintf(stderr, "rawstor_object_close() failed: %s\n", strerror(-res));
     }
@@ -424,16 +453,21 @@ int rawstor_cli_testio(
 err_wait:
 err_pwrite:
 err_worker_create:
-    for (unsigned int i = 0; i < io_depth; ++i) {
-        if (workers[i] != NULL) {
-            worker_delete(workers[i]);
-        }
-    }
-    free(workers);
 err_workers:
-    res = close_object(queue, object);
+    stopping = 1;
+    res = close_object(queue, object, io_depth, &closed);
     if (res < 0) {
         fprintf(stderr, "rawstor_object_close() failed: %s\n", strerror(-res));
+    }
+    /* The operations in flight use the workers' buffers until the object is
+     * closed. */
+    if (closed && workers != NULL) {
+        for (unsigned int i = 0; i < io_depth; ++i) {
+            if (workers[i] != NULL) {
+                worker_delete(workers[i]);
+            }
+        }
+        free(workers);
     }
 err_open:
     rawio_queue_delete(queue);
