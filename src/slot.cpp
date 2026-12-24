@@ -582,6 +582,20 @@ Slot::_copy_state(const RawstdUUID& id, uint64_t offset, bool gone) const {
     }
     return ret;
 }
+rawstd::Task<std::shared_ptr<Slot::CopyState>>
+Slot::_lock_copy_state(const RawstdUUID& id, uint64_t offset) {
+    for (;;) {
+        std::shared_ptr<CopyState> member = _copy_state(id, offset);
+        co_await member->record.lock(_queue);
+        // The copy may have been removed while the lock was waited for: its
+        // state is not the one of a copy created since.
+        if (!member->removed.load(std::memory_order_acquire)) {
+            co_return member;
+        }
+        member->record.unlock();
+    }
+}
+
 // One request admitted on the session's copy by its epoch
 // (CopyState::admit()) for as long as it runs, released on the way out
 // however it ends.
@@ -1321,8 +1335,8 @@ rawstd::Task<void> Slot::set_owner(
     rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
 
     try {
-        std::shared_ptr<CopyState> member = _copy_state(id, offset);
-        co_await member->record.lock(_queue);
+        std::shared_ptr<CopyState> member =
+            co_await _lock_copy_state(id, offset);
         RecordLockGuard guard{member->record};
         MetaCache::Write write(_meta_cache.get(), id, offset);
         co_await _with_retry(
@@ -1445,6 +1459,11 @@ rawstd::Task<void> Slot::remove(const RawstdUUID& id, uint64_t offset) {
     rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
 
     try {
+        // Held until the state is dropped: a departure in the middle of
+        // writing the record finishes first.
+        std::shared_ptr<CopyState> member =
+            co_await _lock_copy_state(id, offset);
+        RecordLockGuard guard{member->record};
         MetaCache::Write write(_meta_cache.get(), id, offset);
         co_await _with_retry(
             func_name, trace_event, &Backend::remove, new_idempotency_key(), id,
@@ -1469,8 +1488,8 @@ rawstd::Task<void> Slot::release(
     rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
 
     try {
-        std::shared_ptr<CopyState> member = _copy_state(id, offset);
-        co_await member->record.lock(_queue);
+        std::shared_ptr<CopyState> member =
+            co_await _lock_copy_state(id, offset);
         RecordLockGuard guard{member->record};
         MetaCache::Write write(_meta_cache.get(), id, offset);
         co_await _with_retry(
@@ -1652,8 +1671,8 @@ rawstd::Task<RawstorObjectMeta> Slot::open(
     }
 
     if ((flags & RAWSTOR_READONLY) == 0 && rawstd_uuid_is_nil(&version_id)) {
-        std::shared_ptr<CopyState> member = _copy_state(id, offset);
-        co_await member->record.lock(_queue);
+        std::shared_ptr<CopyState> member =
+            co_await _lock_copy_state(id, offset);
         RecordLockGuard guard{member->record};
         if (member->writers == 0) {
             // No session of this process writes the copy, yet it is marked
@@ -1695,7 +1714,14 @@ rawstd::Task<RawstorObjectMeta> Slot::open(
     if (!rawstd_uuid_is_nil(&version_id)) {
         _read_member = std::make_shared<CopyState>();
     } else {
-        _read_member = _member ? _member : _copy_state(id, offset);
+        if (_member) {
+            _read_member = _member;
+        } else {
+            std::shared_ptr<CopyState> member =
+                co_await _lock_copy_state(id, offset);
+            RecordLockGuard guard{member->record};
+            _read_member = std::move(member);
+        }
     }
 
     // set_object() itself doesn't return the object's meta (see its own
@@ -2403,8 +2429,7 @@ rawstd::Task<bool> Slot::_sync_prepare(
     const RawstdUUID& id, uint64_t offset, const RawstorObjectBallot& ballot,
     RawstorObjectMeta& meta
 ) {
-    std::shared_ptr<CopyState> member = _copy_state(id, offset);
-    co_await member->record.lock(_queue);
+    std::shared_ptr<CopyState> member = co_await _lock_copy_state(id, offset);
     RecordLockGuard guard{member->record};
     std::shared_ptr<Backend> be = _get_backend();
     meta = (co_await be->meta(id, offset, RawstdUUID{})).front();
@@ -2461,14 +2486,17 @@ rawstd::Task<bool> Slot::_sync_accept(
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
 
-    std::shared_ptr<CopyState> member = _copy_state(id, offset);
-    co_await member->record.lock(_queue);
+    std::shared_ptr<CopyState> member = co_await _lock_copy_state(id, offset);
     RecordLockGuard guard{member->record};
     std::shared_ptr<Backend> be = _get_backend();
     rawstd::caspaxos::Acceptor<RawstorObjectConfig> state{};
     bool ok = false;
     bool clear_lost = false;
     for (bool again = true; again;) {
+        // raise_epoch() lets go of the lock: the copy may be gone by now.
+        if (member->removed.load(std::memory_order_acquire)) {
+            RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+        }
         meta = (co_await be->meta(id, offset, RawstdUUID{})).front();
         meta.writers = std::max(meta.writers, member->writers.load());
         state = {
