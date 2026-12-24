@@ -780,7 +780,11 @@ is acknowledged without the member, so it holds every acknowledged write. The
 open applies the same rule. With a member out of reach the configuration may
 have been decided with it, and the open waits for that member. An incomplete
 configuration releases the resync owner and excludes syncing and healing copies, so
-recovery starts a new resync. Full role vectors are internal client-side values. Each SYNC_ACCEPT
+recovery starts a new resync. Where the configuration is a heal's and that
+would leave no quorum, which nothing could accept, the copies of the same sync
+set that took it or the one before it stay instead, in-sync or `HEALING` with no
+owner: a heal leaves no member out. This is what a writer meets in the middle of
+another writer's round. Full role vectors are internal client-side values. Each SYNC_ACCEPT
 contains the receiving member's role.
 
 A quorum is a majority of the voters of the membership the members record

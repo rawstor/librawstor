@@ -271,6 +271,22 @@ bool member_behind_in_sync(
            member.config.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC;
 }
 
+// A copy that took `config` or the configuration just before it, in sync or
+// healing on the same sync set. One that was left out earlier records an older
+// epoch, though its sync id may still be the same.
+bool member_of_sync_set(
+    const RawstorObjectMeta& member, const RawstorObjectConfig& config
+) noexcept {
+    return config.sync_history[0] != 0 && member.config.epoch <= config.epoch &&
+           member.config.epoch + 1 >= config.epoch &&
+           memcmp(
+               member.config.sync_history, config.sync_history,
+               sizeof(config.sync_history)
+           ) == 0 &&
+           (member.config.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC ||
+            member.config.role == RAWSTOR_OBJECT_MEMBER_HEALING);
+}
+
 // Whether the `holders` recording a configuration show it was never
 // decided: every member answered, and those that accepted it are no quorum of
 // the voters. A writer can die after its first accept. With a member out of
@@ -1316,7 +1332,11 @@ public:
             _resync->committing()) {
             return false;
         }
-        if (_resync->announced() && !_resync->heal()) {
+        // A decision taken over may have named the member in sync or stale
+        // already: it stays as that decision has it.
+        if (_resync->announced() && !_resync->heal() &&
+            (state(_resync->member()) == MemberState::SYNCING ||
+             state(_resync->member()) == MemberState::LEAVING)) {
             exclude_locked(_resync->member());
         }
         _resync.reset();
@@ -2513,14 +2533,39 @@ struct Chunk::RegisterTransport {
                 incomplete = true;
             }
         }
-        if (incomplete) {
-            result.config.resync_owner = 0;
-            for (size_t i = 0; i < result.roles.size(); ++i) {
-                if (result.roles[i] == RAWSTOR_OBJECT_MEMBER_SYNCING ||
-                    result.roles[i] == RAWSTOR_OBJECT_MEMBER_HEALING) {
-                    result.roles[i] = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
+        // An incomplete value releases the resync, unless it is a heal's and
+        // what would be left is no quorum, which none could accept. A heal
+        // leaves no member out, so the copies of its sync set that took it or
+        // the value before it hold every acknowledged write.
+        std::vector<bool> kept(chunk._members.size(), false);
+        for (size_t i = 0; i < kept.size(); ++i) {
+            kept[i] = result.roles[i] == RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+        }
+        bool heal = false;
+        for (size_t i = 0; i < chunk._members.size(); ++i) {
+            heal |= holders[i] && chunk._members[i].meta.config.role ==
+                                      RAWSTOR_OBJECT_MEMBER_HEALING;
+        }
+        const bool keeps_quorum =
+            !incomplete || !heal || chunk._control->voters()->decided(kept);
+        if (!keeps_quorum) {
+            for (size_t i = 0; i < chunk._members.size(); ++i) {
+                const auto& member = chunk._members[i];
+                if (accepting[i] && member.reachable &&
+                    member_of_sync_set(member.meta, latest.config)) {
+                    result.roles[i] = member.meta.config.role;
                 }
             }
+        }
+        for (size_t i = 0; incomplete && i < result.roles.size(); ++i) {
+            if (result.roles[i] == RAWSTOR_OBJECT_MEMBER_SYNCING ||
+                (keeps_quorum &&
+                 result.roles[i] == RAWSTOR_OBJECT_MEMBER_HEALING)) {
+                result.roles[i] = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
+            }
+        }
+        if (incomplete) {
+            result.config.resync_owner = 0;
             if (result.config.epoch == UINT64_MAX) {
                 RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
             }
