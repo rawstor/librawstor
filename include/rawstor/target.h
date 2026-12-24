@@ -1170,7 +1170,10 @@ int rawstor_target_version_id(
  *                   survived; @c -ECANCELED, or another error that is
  *                   not worth repeating: take another version id, and see
  *                   rawstor_target_versions() for whether this one was
- *                   registered -- mds:// target only).
+ *                   registered -- mds:// target only). An mds:// version id
+ *                   is used once: @c -EEXIST for a registered one, @c
+ *                   -ECANCELED for one an unfinished creation or a removed
+ *                   version had.
  *                 - @p data is the same pointer passed as @p data below.
  * @param data     User-defined context pointer passed unchanged to @p cb.
  *
