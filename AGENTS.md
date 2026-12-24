@@ -9,7 +9,7 @@ The two headline consumers are:
 
 - `rawstor` (the CLI, `cli/`) / `librawstor` client API —
   create/open/read/write/list objects directly.
-- `rawstor-vhost` / `rawstor-vhost-qemu` — expose a rawstor object to a
+- `rawstor-vhost` — expose a rawstor object to a
   QEMU guest as a `virtio-blk` disk via the vhost-user protocol, so a VM's
   virtual disk is really just a rawstor object over the network.
 - `rawstor-vduse` — same idea, over the Linux kernel's VDUSE (vDPA Device
@@ -88,9 +88,6 @@ librawstor/
 │   ├── include/vhost/  public headers vhost/tests needs: protocol.h, ring.hpp, virtqueue.hpp
 │   ├── src/          device/devregion/ring/server/virtqueue implementation + main.cpp
 │   └── tests/         gtest suite (currently: VirtQueue/ring logic)
-├── vhost-qemu/       rawstor-vhost-qemu — alternate vhost-user-blk backend built on vendored
-│                     qemu libvhost-user (3rdparty/qemu/libvhost-user), kept side-by-side with
-│                     vhost/ purely to performance-compare the native vs qemu-library implementation
 ├── vduse/            rawstor-vduse — VDUSE virtio-blk backend (Linux-only); same include/ +
 │                     src/ + tests/ split as vhost/, and like vhost/ implements the protocol
 │                     natively (no vendored qemu libvduse or other third-party library)
@@ -248,15 +245,8 @@ store is either a local `file://` directory or a `rawstor-ost`
   platform-specific code is genuinely unavoidable, `librawstd/include/
   rawstd/gcc.h` defines `RAWSTD_ON_MACOS`/`RAWSTD_ON_LINUX` for `#if`
   guards — see `librawstd/include/rawstd/endian.h` for the pattern.
-- `vhost-qemu/3rdparty/qemu/` is vendored upstream QEMU/libvhost-user
-  code. Never patch it — if a bug surfaces there (e.g. `vu_kick_cb()`
-  treating a failed `eventfd_read()` as fatal and tearing down the
-  kick_fd watch permanently), the fix belongs on rawstor's own side
-  (typically in `librawio`), not in the vendored copy. `vhost-qemu`
-  exists specifically as a performance/behavior baseline to compare
-  `vhost/`'s native implementation against, not as something to extend.
-- `vduse/`, unlike `vhost-qemu/`, does not vendor a third-party protocol
-  library — it implements the VDUSE control-plane protocol (ioctls on
+- `vduse/` does not vendor a third-party protocol library — it implements
+  the VDUSE control-plane protocol (ioctls on
   `/dev/vduse/control`/`/dev/vduse/$NAME`, IOTLB-backed memory mapping)
   natively, the same way `vhost/` implements vhost-user natively.
   `include/stdheaders/linux/vduse.h` is a trimmed vendored copy of the

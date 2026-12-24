@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - OST clients and servers can use RDMA for reads and writes on a trusted storage network.
 
+### Removed
+
+- `rawstor-vhost-qemu`, the alternative vhost-user backend on QEMU's `libvhost-user`; use `rawstor-vhost`.
+
 ## [0.3.9] - Unreleased
 
 ### Added

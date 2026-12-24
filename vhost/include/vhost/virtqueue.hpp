@@ -157,10 +157,9 @@ private:
      * Reference count of independent reasons this virtqueue should be
      * considered enabled (protocol SET_VRING_ENABLE plus any other
      * caller, e.g. GET_VRING_BASE's forced stop). kick_fd only actually
-     * gets armed/disarmed on the 0<->1 transition, mirroring
-     * rawstor-vhost-qemu's Watcher ref-count around set_watch/
-     * remove_watch: overlapping enable/disable calls must not tear down
-     * (or redundantly re-arm) state that another caller still needs.
+     * gets armed/disarmed on the 0<->1 transition: overlapping
+     * enable/disable calls must not tear down (or redundantly re-arm)
+     * state that another caller still needs.
      */
     int _enable_count;
     bool _kick_armed;
