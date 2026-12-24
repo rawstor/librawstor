@@ -3426,7 +3426,11 @@ TEST(MirrorResyncTest, a_vanished_healer_is_replaced_by_a_writer_that_goes_on) {
 // Another writer's decision to repair a copy has reached that copy alone,
 // while the third copy is out of the set. The copy left behind holds every
 // acknowledged write: the writer goes on with it.
-void write_beside_a_half_recorded_heal(bool same_epoch) {
+// `same_epoch`: the other copy took an earlier proposal of the epoch. `behind`:
+// how many epochs the recorded heal is ahead of the other copy.
+void write_beside_a_half_recorded_heal(
+    bool same_epoch, unsigned int behind, int expected_error
+) {
     ScopedLease lease(30000, 30000);
     Queue queue(16);
     Members members(3, "00000000-0000-7000-8000-0000000000f7");
@@ -3453,9 +3457,13 @@ void write_beside_a_half_recorded_heal(bool same_epoch) {
         decided.roles.begin(), decided.roles.end(),
         RAWSTOR_OBJECT_MEMBER_IN_SYNC
     );
-    ++decided.config.epoch;
     if (same_epoch) {
-        // The other copy took an earlier proposal of the same epoch.
+        // The first copy takes its value once more, so that the heal it
+        // records next goes under a ballot above the other copy's.
+        ASSERT_EQ(target_set_config(queue, members.target(0), decided, 0), 0);
+    }
+    decided.config.epoch += behind;
+    if (same_epoch) {
         decided.config.resync_owner = 0x66;
         ASSERT_EQ(target_set_config(queue, members.target(1), decided, 1), 0);
     }
@@ -3464,16 +3472,24 @@ void write_beside_a_half_recorded_heal(bool same_epoch) {
     ASSERT_EQ(target_set_config(queue, members.target(0), decided, 0), 0);
 
     std::string second = "second";
-    object_write(queue, object, second.data(), second.size(), 16, 0);
-    object_close_clean(queue, object);
+    object_write(
+        queue, object, second.data(), second.size(), 16, expected_error
+    );
+    object_close(queue, object);
 }
 
 TEST(MirrorResyncTest, a_heal_half_recorded_leaves_the_writer_a_copy) {
-    write_beside_a_half_recorded_heal(false);
+    write_beside_a_half_recorded_heal(false, 1, 0);
 }
 
 TEST(MirrorResyncTest, two_values_of_one_epoch_leave_the_writer_a_copy) {
-    write_beside_a_half_recorded_heal(true);
+    write_beside_a_half_recorded_heal(true, 1, 0);
+}
+
+// A copy that missed a whole configuration may have been left out of it, and
+// is not taken back.
+TEST(MirrorResyncTest, a_copy_two_epochs_behind_is_not_taken_back) {
+    write_beside_a_half_recorded_heal(false, 2, EIO);
 }
 
 // Another writer's decision to leave the member a resync copies onto out of

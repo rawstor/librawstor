@@ -271,14 +271,14 @@ bool member_behind_in_sync(
            member.config.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC;
 }
 
-// A whole copy of the sync set a configuration names, though it records
-// another one of its epoch or an earlier one. Unlike member_behind_in_sync()
-// this trusts a healing copy and a configuration that may have been decided:
-// for a value that would otherwise keep no quorum.
+// A copy that took `config` or the configuration just before it, in sync or
+// healing on the same sync set. One that was left out earlier records an older
+// epoch, though its sync id may still be the same.
 bool member_of_sync_set(
     const RawstorObjectMeta& member, const RawstorObjectConfig& config
 ) noexcept {
     return config.sync_history[0] != 0 && member.config.epoch <= config.epoch &&
+           member.config.epoch + 1 >= config.epoch &&
            memcmp(
                member.config.sync_history, config.sync_history,
                sizeof(config.sync_history)
@@ -2533,16 +2533,21 @@ struct Chunk::RegisterTransport {
                 incomplete = true;
             }
         }
-        // An incomplete value releases the resync, unless what would be left
-        // is no quorum, which none could accept. A member leaves the set only
-        // with a new sync id, so those of this one hold every acknowledged
-        // write, healing copies among them.
+        // An incomplete value releases the resync, unless it is a heal's and
+        // what would be left is no quorum, which none could accept. A heal
+        // leaves no member out, so the copies of its sync set that took it or
+        // the value before it hold every acknowledged write.
         std::vector<bool> kept(chunk._members.size(), false);
         for (size_t i = 0; i < kept.size(); ++i) {
             kept[i] = result.roles[i] == RAWSTOR_OBJECT_MEMBER_IN_SYNC;
         }
+        bool heal = false;
+        for (size_t i = 0; i < chunk._members.size(); ++i) {
+            heal |= holders[i] && chunk._members[i].meta.config.role ==
+                                      RAWSTOR_OBJECT_MEMBER_HEALING;
+        }
         const bool keeps_quorum =
-            !incomplete || chunk._control->voters()->decided(kept);
+            !incomplete || !heal || chunk._control->voters()->decided(kept);
         if (!keeps_quorum) {
             for (size_t i = 0; i < chunk._members.size(); ++i) {
                 const auto& member = chunk._members[i];
