@@ -2564,6 +2564,21 @@ struct Chunk::RegisterTransport {
                 result.roles[i] = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
             }
         }
+        // A copy the value leaves out although its record names this sync set
+        // is excluded here: a new sync id keeps it from being taken for
+        // current, as with any other exclusion.
+        bool excludes = false;
+        for (size_t i = 0; i < result.roles.size(); ++i) {
+            const RawstorObjectConfig& own = chunk._members[i].meta.config;
+            excludes |= result.roles[i] == RAWSTOR_OBJECT_MEMBER_EXCLUDED &&
+                        own.role != RAWSTOR_OBJECT_MEMBER_SYNCING &&
+                        own.role != RAWSTOR_OBJECT_MEMBER_EXCLUDED &&
+                        own.sync_history[0] != 0 &&
+                        own.sync_history[0] == latest.config.sync_history[0];
+        }
+        if (excludes) {
+            begin_sync_set(result.config);
+        }
         if (incomplete) {
             result.config.resync_owner = 0;
             if (result.config.epoch == UINT64_MAX) {
@@ -2704,6 +2719,16 @@ rawstd::Task<void> Chunk::_decide(
                     return std::nullopt;
                 }
                 auto proposed = value;
+                // A sync set the register has started since this value was
+                // made stays.
+                if (current.config.sync_history[1] ==
+                    proposed.config.sync_history[0]) {
+                    memcpy(
+                        proposed.config.sync_history,
+                        current.config.sync_history,
+                        sizeof(proposed.config.sync_history)
+                    );
+                }
                 if (proposed.config.epoch <= current.config.epoch &&
                     (proposed.roles != current.roles || first)) {
                     if (current.config.epoch == UINT64_MAX) {

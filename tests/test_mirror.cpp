@@ -3549,6 +3549,49 @@ TEST(MirrorResyncTest, a_resync_of_a_member_excluded_by_another_is_given_up) {
     object_close_clean(queue, object);
 }
 
+// An open writer meets a decision that left a copy out under the sync id that
+// copy still records: the set it writes to from then on gets an id of its own.
+TEST(MirrorResyncTest, a_copy_left_out_by_a_recovery_gets_behind_in_sync_id) {
+    ScopedLease lease(30000, 30000);
+    Queue queue(16);
+    Members members(3, "00000000-0000-7000-8000-0000000000f9");
+    RawstorObjectSpec spec{
+        .size = 1ull << 20,
+        .width = 3,
+        .chunk_size = 0,
+        .stripe_width = 0,
+        .failure_domain = 0,
+    };
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+
+    RawstorObject* object = nullptr;
+    ASSERT_EQ(target_open(queue, members.target_all(), &object), 0);
+    std::string first = "first";
+    object_write(queue, object, first.data(), first.size(), 0, 0);
+
+    RawstorObjectMeta before{};
+    ASSERT_EQ(target_meta(queue, members.target(0), &before), 0);
+    rawstor::tests::Configuration decided = before.config;
+    decided.roles = {
+        RAWSTOR_OBJECT_MEMBER_IN_SYNC, RAWSTOR_OBJECT_MEMBER_IN_SYNC,
+        RAWSTOR_OBJECT_MEMBER_EXCLUDED
+    };
+    ++decided.config.epoch;
+    decided.config.resync_owner = 0;
+    for (size_t i : {0, 1}) {
+        ASSERT_EQ(target_set_config(queue, members.target(i), decided, i), 0);
+    }
+
+    std::string second = "second";
+    object_write(queue, object, second.data(), second.size(), 16, 0);
+
+    RawstorObjectMeta kept{};
+    ASSERT_EQ(target_meta(queue, members.target(0), &kept), 0);
+    EXPECT_NE(kept.config.sync_history[0], before.config.sync_history[0]);
+    EXPECT_EQ(kept.config.sync_history[1], before.config.sync_history[0]);
+    object_close(queue, object);
+}
+
 TEST(MirrorResyncTest, a_released_heal_is_taken_over_by_a_writer_that_goes_on) {
     ScopedLease lease(50, 30000);
     Queue queue(16);

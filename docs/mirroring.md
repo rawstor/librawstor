@@ -784,7 +784,9 @@ recovery starts a new resync. Where the configuration is a heal's and that
 would leave no quorum, which nothing could accept, the copies of the same sync
 set that took it or the one before it stay instead, in-sync or `HEALING` with no
 owner: a heal leaves no member out. This is what a writer meets in the middle of
-another writer's round. Full role vectors are internal client-side values. Each SYNC_ACCEPT
+another writer's round. A configuration that excludes a copy whose own record
+still names its sync set starts a new `sync_id`, as any other exclusion does,
+and a client that has the chunk open writes on under that one. Full role vectors are internal client-side values. Each SYNC_ACCEPT
 contains the receiving member's role.
 
 A quorum is a majority of the voters of the membership the members record
