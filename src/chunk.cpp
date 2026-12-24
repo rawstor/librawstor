@@ -289,8 +289,8 @@ bool member_of_sync_set(
 
 // Whether the `holders` recording a configuration show it was never
 // decided: even with every member not heard from, those that accepted it are no
-// quorum of the voters. A writer can die after its first accept. A member out of
-// reach may have taken it.
+// quorum of the voters. A writer can die after its first accept. A member out
+// of reach may have taken it.
 bool undecided_config(
     const Voters& voters, const std::vector<bool>& holders,
     const std::vector<bool>& heard
