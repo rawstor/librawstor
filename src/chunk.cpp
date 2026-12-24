@@ -288,13 +288,18 @@ bool member_of_sync_set(
 }
 
 // Whether the `holders` recording a configuration show it was never
-// decided: every member answered, and those that accepted it are no quorum of
-// the voters. A writer can die after its first accept. With a member out of
-// reach the configuration may have been decided with it.
+// decided: even with every member not heard from, those that accepted it are no
+// quorum of the voters. A writer can die after its first accept. A member out
+// of reach may have taken it.
 bool undecided_config(
-    const Voters& voters, const std::vector<bool>& holders, bool all_answered
+    const Voters& voters, const std::vector<bool>& holders,
+    const std::vector<bool>& heard
 ) noexcept {
-    return all_answered && !voters.decided(holders);
+    std::vector<bool> maybe = holders;
+    for (size_t i = 0; i < maybe.size(); ++i) {
+        maybe[i] = maybe[i] || !heard[i];
+    }
+    return !voters.decided(maybe);
 }
 
 // Matching geometry alone does not authorize a record: when shapes conflict,
@@ -2511,13 +2516,13 @@ struct Chunk::RegisterTransport {
                    member_has_config(member.meta, latest.config);
         };
         std::vector<bool> holders(chunk._members.size(), false);
-        bool all_answered = true;
+        std::vector<bool> heard(chunk._members.size(), false);
         for (size_t i = 0; i < chunk._members.size(); ++i) {
             holders[i] = holds(i);
-            all_answered &= accepting[i] && chunk._members[i].reachable;
+            heard[i] = accepting[i] && chunk._members[i].reachable;
         }
         const bool undecided =
-            undecided_config(*chunk._control->voters(), holders, all_answered);
+            undecided_config(*chunk._control->voters(), holders, heard);
         bool incomplete = false;
         for (size_t i = 0; i < chunk._members.size(); ++i) {
             const auto& member = chunk._members[i];
@@ -3202,19 +3207,18 @@ void Chunk::_reconcile_sync_set() {
                   )
                 : Voters(_members.size())
     );
-    // A configuration only some members recorded, while every member is
-    // reachable, was never decided: the members behind it stay.
+    // A configuration only some members recorded, too few of them whatever the
+    // unreachable ones hold, was never decided: the members behind it stay.
     bool undecided = false;
     if (current) {
         std::vector<bool> holders(_members.size(), false);
-        bool all_answered = true;
+        std::vector<bool> heard(_members.size(), false);
         for (size_t i = 0; i < _members.size(); ++i) {
             const Member& m = _members[i];
             holders[i] = m.reachable && member_has_config(m.meta, *current);
-            all_answered &= m.reachable && !m.recreated;
+            heard[i] = m.reachable && !m.recreated;
         }
-        undecided =
-            undecided_config(*_control->voters(), holders, all_answered);
+        undecided = undecided_config(*_control->voters(), holders, heard);
     }
     auto behind_in_sync = [&](const RawstorObjectMeta& meta) {
         return undecided && member_behind_in_sync(meta, *current);
