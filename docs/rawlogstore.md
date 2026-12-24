@@ -67,17 +67,44 @@ Planned source layout (introduced across Stages 2–4)
 The underlying raw block device or regular file consists of **2 regions**: a ping-pong Superblock pair and a unified pool of fixed-size segments (`seg_aus * au_size`) from which both `DATA` and `META` segments are dynamically allocated.
 
 ```text
-Offset 0          4 KiB             8 KiB          align_up(8192, au_size) = data_offset       total_bytes
-+-----------------+-----------------+--------------+---------------------------------------------+
-| Superblock #0   | Superblock #1   | AU alignment | Unified Segment Pool [0 .. N-1]            |
-| (4 KiB, even)   | (4 KiB, odd)    | padding      | (seg_aus * au_size each)                    |
-+-----------------+-----------------+--------------+---------------------------------------------+
-                                     0 B at 4 KiB AU  [META] -> [DATA] -> [DATA] -> [META] -> ...
-  ping-pong via sb_seqno & 1          META segments are linked via LINK_NEXT_SEG;
-  updated when meta_tail_seg moves    grow/shrink dynamically from the shared pool (2 FREE reserved)
+Offset 0          4 KiB             8 KiB          data_offset = align_up(8192, au_size)  total_bytes
++-----------------+-----------------+--------------+------------------------------------------------+
+| Superblock #0   | Superblock #1   | AU alignment | Unified Segment Pool [0 .. N-1]                |
+| (4 KiB, even)   | (4 KiB, odd)    | padding      | (seg_aus * au_size each)                       |
++-----------------+-----------------+--------------+------------------------------------------------+
+                                     0 B at 4K AU   [META] -> [DATA:4K] -> [DATA:128K] -> [META]
+  ping-pong via sb_seqno & 1                        META segments are linked via LINK_NEXT_SEG;
+  updated when meta_tail_seg moves                  grow/shrink dynamically from the shared pool
 ```
 
-### 1.1. Superblock (80 bytes, padded to 4 KiB)
+### 1.1. Block Types and Addressing Granularity
+
+RawLogStore separates **addressing units** from **on-disk block roles**:
+
+| Unit | Size | Role |
+|---|---|---|
+| **Disk / Meta Block** (`kBlockAlign`) | `4 KiB` (fixed) | Minimum alignment for `Superblock`, `META` batches, `O_DIRECT` I/O, and client atomicity. |
+| **Allocation Unit (AU)** (`au_size`) | `4 KiB` .. `1 MiB` (power of 2; default `4 KiB` NVMe, `64 KiB` HDD) | Minimum physical/logical addressing unit (`lba_au`, `pba_au`). 32-bit PBA caps a single device at `16 TiB` @ 4K AU. |
+| **Logical Region** (`kRegionAus`) | `256 AUs` (`1 MiB` @ 4K AU) | `AdaptiveMap` granularity for switching between Extent and Dense representations. |
+| **Segment** (`seg_aus * au_size`) | Default `1024 AUs` (`4 MiB` @ 4K AU) | Unified pool allocation unit shared by `DATA` and `META` segments. |
+
+On disk, every 4 KiB block belongs to one of three physical block types:
+
+1. **Superblock blocks** (2 × 4 KiB at offsets `0` and `4096`): ping-pong volume header (`sb_seqno & 1`). Updated only on `format()` and when compaction advances `meta_tail_seg`.
+2. **DATA blocks** (inside `DATA` segments): raw client payload with **zero inline headers** (100% payload density, Data WA = `1.00x`). Every physical AU in a `DATA` segment is in one of five lifecycle states tracked in RAM:
+   - **Free** (`used_bitmap_ == 0`): available for allocation.
+   - **Live**: currently mapped by `ObjectState::live` (`AdaptiveMap`).
+   - **Snapshot-retained (History)**: overwritten or discarded version still pinned by one or more RO snapshots (`HistoryPool` + `deadlists`).
+   - **Prepared (Pending TX)**: staged physical extent written by `PREPARE` for a two-phase EC transaction, not yet committed or aborted.
+   - **Quarantined**: logically retired (overwritten, discarded, deleted, or aborted) but physically pinned until its retirement is proven durable (`reusable_lsn`) and `active_readers_ == 0`.
+3. **META blocks** (4 KiB-aligned batches appended inside `META` segments): self-checksummed journal batches (`MetaBatchHeader::flags`):
+   - **Normal (`flags = 0`)**: array of 40-byte `MetaRecord` entries (`PUT`, `PREPARE`, `COMMIT`, `ABORT`, `SNAP_CREATE`, `SNAP_DELETE`, `OBJ_CREATE`, `OBJ_DELETE`, `COMPACT_LIVE`, `COMPACT_HIST`, `DISCARD`, `LINK_NEXT_SEG`), or a **zero-record barrier** (`record_count = 0`) used to advance `reusable_lsn` and fence recovery epochs.
+   - **DenseRegion (`flags = 1`)**: array of `CompactDenseRegion` (2064 B per 256 AUs) emitted during compaction of fragmented dense regions.
+   - **ObjMeta (`flags = 2`)**: `ObjMetaHeader` (8 B) followed by a per-chunk binary metadata blob (mirror state, ballots, EC metadata).
+
+Within the Unified Segment Pool, each segment dynamically assumes one of three roles: **`FREE`** (bucket `0`), **`DATA`** (assigned a slab class `cls 0..5` in buckets `1..30` or `FULL` in bucket `31`), or **`META`** (flagged `kSegFlagMeta`, bucket `31`, linked via `LINK_NEXT_SEG`).
+
+### 1.2. Superblock (80 bytes, padded to 4 KiB)
 Two copies at offsets `0` and `4096` (ping-pong by `sb_seqno & 1`). The superblock is written on `format()` and when advancing `meta_tail_seg` after incremental compaction of the oldest `META` segment.
 
 ```cpp
@@ -91,7 +118,7 @@ struct alignas(8) Superblock {
     uint64_t data_offset;      // start of segment 0: align_up(8192, au_size)
     uint64_t sb_seqno;         // monotonic sequence number (selects active copy)
     uint32_t meta_tail_seg;    // ID of the oldest active META segment
-    uint32_t reserved0;
+    uint32_t recovery_epoch;   // highest recovery barrier epoch seen/issued
     uint64_t meta_tail_lsn;    // first LSN at offset 0 of meta_tail_seg
     uint64_t checksum;         // XXH3_64bits over the struct (with checksum = 0)
     uint64_t journal_seed;     // nonzero random seed chosen on format
@@ -102,8 +129,16 @@ Formatting replaces both superblocks and chooses a fresh 64-bit seed. Every META
 
 The format uses the RAWLOGS1 signature and version 1. Opening an unsupported format returns `OpenStatus::UnsupportedVersion` without reformatting the device.
 
-### 1.2. Meta-Log Batch (48-byte header, batch aligned to 4 KiB)
+### 1.3. Meta-Log Batch (48-byte header, batch aligned to 4 KiB)
 Sequential stream of batches inside the current `META` segment. The last 4 KiB of each `META` segment is reserved for `LINK_NEXT_SEG(next_meta_seg_id)` — when space runs out, the allocator takes a segment from the free list in O(1) time, `LINK_NEXT_SEG` is written at the tail of the old segment, and writes continue at offset `0` of the new segment in the same `io_uring` batch.
+
+```text
+META Segment (e.g. 4 MiB = 1024 x 4 KiB)
++-----------------------+-----------------------+-----+-----------------+------------------+
+| Batch LSN=101 (4 KiB) | Batch LSN=102 (8 KiB) | ... | free (zeroes)   | last 4 KiB       |
+| [Hdr 48B][RecxN][pad] | [Hdr 48B][RecxM][pad] |     |                 | LINK_NEXT_SEG -> |
++-----------------------+-----------------------+-----+-----------------+------------------+
+```
 
 ```cpp
 struct alignas(8) MetaBatchHeader {
@@ -113,12 +148,12 @@ struct alignas(8) MetaBatchHeader {
     uint32_t record_count;         // number of records (MetaRecord or CompactDenseRegion)
     uint32_t total_bytes;          // total batch size, multiple of 4 KiB
     uint32_t flags;                // 0 = Normal, 1 = DenseRegion, 2 = ObjMeta
-    uint32_t reserved;
+    uint32_t epoch;                // monotonic recovery epoch (bumped by recovery barriers)
     uint64_t header_and_body_hash; // XXH3_64bits_withSeed(header[hash=0] + payload, journal_seed)
 }; // 48 bytes
 ```
 
-### 1.3. MetaRecord (40 bytes) and CompactDenseRegion (2064 bytes per 256 AUs)
+### 1.4. MetaRecord (40 bytes) and CompactDenseRegion (2064 bytes per 256 AUs)
 
 ```cpp
 enum class MetaOp : uint8_t {
@@ -162,7 +197,203 @@ struct alignas(8) CompactDenseRegion {
 
 ---
 
-## 2. Write Path and Durability Model
+## 2. In-Memory Structures
+
+All hot metadata is kept in RAM and rebuilt from the `META` log on `Store::open()`.
+
+```text
+Store::Impl
++-- objects_[obj_id] -> ObjectState
+|   +-- live: AdaptiveMap             (current LBA -> {PBA, birth_gen} mapping)
+|   +-- alive_snaps: vector<uint32_t> (strictly ascending live snapshot generations)
+|   +-- history: HistoryPool          (flat slab pool of snapshot-retained versions)
+|   +-- deadlists[snap_gen]           (blocks pinned by each snapshot for O(retained) delete)
+|   +-- meta: ObjMetaValue            (per-chunk metadata blob + LSN)
+|
++-- Allocator (rebuilt from META log on open)
+|   +-- used_bitmap_                  (1 bit / AU: 32 MiB per 1 TiB @ 4K AU)
+|   +-- segments_[N]                  (SegmentInfo, 16 B/seg: live_aus, bucket, slab_class, free_slots)
+|   +-- bucket_head_[32] + nonempty_bucket_mask_ (32-bit bitmask for O(1) bucket selection)
+|   +-- open_heads_[8]                (8 active append heads by (obj_id, slab_class))
+|   +-- quarantine_                   (retired runs pinned until reusable_lsn & readers == 0)
+|
++-- Write Buffers & Concurrency
+    +-- staging_[2]                   (double-buffered write staging, up to 1024 AUs / 8 MiB each)
+    +-- sub_au_cache_                 (64 MiB write-back cache for 4 KiB slices when au_size > 4K)
+    +-- pending_txs_[tx_id]           (uncommitted PREPARE extents for EC)
+    +-- rmw_locks_[2048]              (striped per-(obj_id, lba) locks for sub-AU & EC RMW)
+```
+
+### 2.1. `AdaptiveMap` (Logical-to-Physical Map)
+
+Each object's logical space is divided into **256-AU regions** (`1 MiB` at 4 KiB AU). Region descriptors are allocated lazily in 64-region pages (`direct_pages_` up to `256 GiB` without hashing, `overflow_pages_` above that). Each region dynamically selects the most compact representation:
+
+```text
+Logical Region (256 AUs = 1 MiB @ 4K AU)
+
+  [Extent Mode] (default)                         [Dense Mode] (promoted at > 64 extents)
+  vector<Extent> (12 B/extent):                   DenseLeaf:
+  +-----+-----+-------+-----------+               +-----------------------------------+
+  | off | len |  pba  | birth_gen |               | pba[256]     (uint32_t, 1024 B)   |
+  +-----+-----+-------+-----------+               +-----------------------------------+
+  |  0  | 128 | 5000  |     0     |  --promote--> | base_gen (uint32_t)               |
+  | 128 | 128 | 9200  |     1     |  <--demote--- | delta_gen[256] (uint8_t, 256 B)   |
+  +-----+-----+-------+-----------+  (full over-  |   or nullptr (when no snapshots)  |
+  ~24..768 B per 1 MiB of data       write/trim)  |   or wide_gen[256] (1024 B)       |
+                                                  +-----------------------------------+
+                                                  1.00 KiB/MiB (no snapshots)
+                                                  1.25 KiB/MiB (live snaps, spread<=255)
+```
+
+- When the last snapshot of an object is deleted, `collapse_birth_gen()` frees `delta_gen`/`wide_gen`, collapsing worst-case map RAM back to `1.00 GiB/TiB`.
+- `lookup_pbas()` resolves an entire multi-AU live read with one region lookup per 256-AU region.
+
+### 2.2. `HistoryPool` and `deadlists` (Zero-Malloc Snapshot History)
+
+Overwritten or discarded blocks still needed by live snapshots are stored in a flat slab pool (`HistoryPool`) rather than per-entry heap allocations:
+
+```text
+buckets_ (open-addressing, 8 B/slot)       nodes_ (flat vector, 24 B/node + free_head_)
++------+------+                            +-----+------+-------+-------+-------------+
+| lba  | head | -------------------------> | pba | next | birth | death | compact_lsn |
++------+------+                            +-----+------+-------+-------+-------------+
+                                                    |
+                                                    v (older version of the same LBA)
+                                           +-----+------+-------+-------+-------------+
+                                           | pba |  -1  | birth | death | compact_lsn |
+                                           +-----+------+-------+-------+-------------+
+```
+
+Each displaced version is also appended to `deadlists[last_alive_snap_gen]` (`DeadlistEntry`, 16 B). Deleting snapshot `G` walks only `deadlists[G]`: versions with `birth_gen > g_prev` are removed from `history` and quarantined; older versions are transferred to `deadlists[g_prev]`.
+
+### 2.3. Double-Buffered `staging_[2]`
+
+Two 4 KiB-aligned staging buffers (`min(1024 * au_size, 8 MiB)`, i.e. `4 MiB` at 4 KiB AU) overlap RAM staging with `io_uring` submission. Each buffer maintains a lock-free `slot_cursor` and an open-addressing `hash_tab[4096]` (`pba -> {slot, meta_idx}`) so repeated writes to the same `lba` in the same generation coalesce in-place in RAM and reads of unflushed blocks are served directly from memory.
+
+---
+
+## 3. Slab Segment Allocator (Threaded Logging Without Mandatory GC)
+
+Instead of running background data GC to compact fragmented segments (which multiplies write amplification and causes tail-latency spikes), RawLogStore combines **size-classed slabs** with **threaded logging**:
+
+1. Every `DATA` segment is assigned one of **6 power-of-two slab classes**:
+
+| Class | Slot Size | Typical Workload | Slots per 4 MiB Segment |
+|---:|---:|---|---:|
+| `cls 0` | `1 AU` (`4 KiB`) | random 4K, small DB/metadata writes | 1024 |
+| `cls 1` | `2 AU` (`8 KiB`) | PostgreSQL 8K pages | 512 |
+| `cls 2` | `4 AU` (`16 KiB`) | InnoDB / MySQL 16K pages | 256 |
+| `cls 3` | `8 AU` (`32 KiB`) | medium writes | 128 |
+| `cls 4` | `16 AU` (`64 KiB`) | large writes | 64 |
+| `cls 5` | `32 AU` (`128 KiB+`) | sequential / bulk writes | 32 |
+
+2. Each `SegmentInfo` (16 B) lives in one of **32 doubly-linked bucket lists**. A single 32-bit bitmask (`nonempty_bucket_mask_`) lets the allocator pick the least-occupied matching segment in **O(1)** via a single `std::countr_zero` (`tzcnt`) instruction:
+
+```text
+nonempty_bucket_mask_ (32 bits = 32 buckets):
+
+Bucket:  0       1..4     5..8     9..12    13..16   17..20   21..24    25..30        31
+       +------+--------+--------+--------+--------+--------+--------+------------+----------+
+       | FREE | cls 0  | cls 1  | cls 2  | cls 3  | cls 4  | cls 5  |   HOLEY    |   FULL   |
+       | (0%) | (4K)   | (8K)   | (16K)  | (32K)  | (64K)  | (128K) | (cls 0..5) | (100% /  |
+       |      | 4 occ. | 4 occ. | 4 occ. | 4 occ. | 4 occ. | 4 occ. | free_slots |  META)   |
+       |      | quart. | quart. | quart. | quart. | quart. | quart. |    == 0    |          |
+       +------+--------+--------+--------+--------+--------+--------+------------+----------+
+         ^        ^                                                       ^
+         |        +-- 4 occupancy quartiles [0-25%, 25-50%, 50-75%,       +-- has free AUs,
+         |            75-100%]; countr_zero always picks the emptiest         but no aligned
+         |            segment in that slab class                              slot of size cls
+         +-- reserved for META log: max(2, 2.5% of pool - meta_chain.size())
+```
+
+### Aligned Slots, `HOLEY` Segments, and Clean Demotion
+
+For `cls >= 1`, `SegmentInfo::free_slots` tracks completely free aligned slots in `used_bitmap_`:
+
+```text
+Example segment (cls 2, slot = 4 AUs = 16 KiB):
+  Slot 0      Slot 1      Slot 2      Slot 3
+[1 1 1 1]   [0 0 0 0]   [1 0 0 1]   [1 1 1 1]
+  full       FREE SLOT   partial      full
+             (free_slots = 1) -> bucket 9..12 (cls 2: O(1) 16K allocation)
+
+If Slot 1 becomes partially used and no full 4-AU slot remains:
+[1 1 0 0]   [1 0 0 0]   [1 0 0 1]   [1 1 1 1]
+  partial     partial     partial     full
+             (free_slots = 0, live_aus < seg_aus) -> bucket 27 (HOLEY for cls 2)
+```
+
+When a smaller-class write arrives (e.g. 8 KiB PostgreSQL pages writing into a pool previously prefilled with 128 KiB extents), step **3b** cleanly **demotes** a `HOLEY` larger-slab segment into the smaller class and recomputes `free_slots` instead of fragmenting clean slabs.
+
+### 5-Tier Allocation Ladder (`alloc_aus_locked`)
+
+```mermaid
+flowchart TD
+    A["Request want_aus -> cls = want_slab_class(want_aus)"] --> B["1. OpenHead Append (O(1))\n8 heads with soft (obj_id, cls) affinity"]
+    B -->|full or miss| C["2. Fresh FREE Segment (O(1))\nbucket 0 if above meta reserve"]
+    C -->|no FREE| D["3. Tier 1: Exact-Slab Threaded (O(1))\nemptiest bucket of cls with free_slots > 0"]
+    D -->|none| E["3b. Demote HOLEY Larger Slab\nreclassify HOLEY seg from class > cls into cls"]
+    E -->|none| F["4. Tier 2: Degraded Fallback\nsmaller slab classes (cls-1..0) or HOLEY holes for 4K"]
+    F -->|none| G["5. Tier 3: Emergency Scan (buckets 1..30)\nguarantees zero false ENOSPC when free_aus >= want"]
+```
+
+- **Low/medium utilization:** tiers 1–2 (`append_allocs`) place writes sequentially per `(obj_id, cls)` without mixing hot and cold streams.
+- **High utilization (80%+):** tier 3 (`threaded_allocs`) reuses exact-size freed slots in-place without background GC.
+- **Extreme fragmentation:** tiers 4–5 split the allocation into multiple `PhysRun` extents (`gang_allocs`), guaranteeing zero false `ENOSPC` whenever physical free AUs exist.
+
+### Contiguous, Holey, and Gang Allocations
+
+Depending on pool fragmentation, a logical write and the underlying physical segments appear in three distinct forms:
+
+```text
+1. Contiguous (Full / Single-Run) Block — normal fast path (tiers 1-3):
+   Logical write [LBA 0..7] (32 KiB)
+     -> 1 PhysRun [PBA 400..407] inside one DATA segment
+     -> 1 MetaRecord (PUT), 1 pwrite / 1 contiguous pread
+
+2. Holey Segment (buckets 25..30) — physical free space fragmented into sub-slot holes:
+   Segment (cls 3 = 8-AU slots): [1111 00 11] [1 000 1111] [11 00 1111] ...
+     -> live_aus < seg_aus, but free_slots == 0 (no intact 8-AU slot)
+     -> demoted into a smaller slab class (tier 3b) or scavenged for 4K / gang runs
+
+3. Gang Block (gang_allocs) — multi-run write assembled across holes / segments (tiers 4-5):
+   Logical write [LBA 0..7] (32 KiB, 8 AUs)
+     |
+     +--> PhysRun[0]: Seg 12 [PBA 12004..12005] (2 AUs)  \
+     +--> PhysRun[1]: Seg 12 [PBA 12011..12013] (3 AUs)   > all PUTs kept in 1 MetaBatch
+     +--> PhysRun[2]: Seg 19 [PBA 19002..19004] (3 AUs)  /  for atomic recovery
+```
+
+- **Full (contiguous) blocks** are the common case: `1 PhysRun`, `1 MetaRecord`, and zero-allocation single-I/O reads on the live aligned fast path.
+- **Holey blocks / segments** occur when partial overwrites, discards, or mixed-size writes punch holes smaller than a segment's slab slot size (`free_slots == 0`). Instead of triggering data-copying GC, they are either reclassified to a smaller slab class (tier 3b) or reused directly by smaller / gang allocations.
+- **Gang blocks (`gang_allocs`)** allow a large write to succeed even when no single contiguous slot of size `want_aus` exists anywhere on disk. `alloc_aus_locked()` returns a `SmallRuns` list of physical runs (`PhysRun`), `flush` keeps all `PUT` records of the same request in one `MetaBatch` so crash recovery validates them atomically, and `read` gathers the runs back into the caller's buffer.
+- *(Unmapped / `DISCARD`ed logical ranges form **logical holes**: they consume zero physical AUs and read back as zeroes without disk I/O.)*
+
+---
+
+## 4. Write Path, Read Path, and Durability Model
+
+### 4.1. Write Paths
+1. **Staged write (`< 128 KiB`):** reserves slots in `staging_[active]`, copies data, computes `XXH3`, and updates `AdaptiveMap`. Repeated writes to the same LBA in the same generation coalesce in RAM. Overflowing `staging_` submits data + metadata without `FSYNC`.
+2. **Large Direct Write (`>= 128 KiB`, 4 KiB-aligned buffer and offset):** bypasses `staging_` and `memcpy` — allocates physical extents immediately, submits `pwrite` directly from the caller's aligned buffer via `io_uring`, and appends only the 40-byte `MetaRecord` entries to `staging_.meta`. Under low free space (`free_aus_ < reserved + 4 * staging_slots_`), triggers a single-writer proactive quarantine reclaim.
+3. **Sub-AU write (`au_size > 4 KiB`, e.g. 64 KiB HDD):** accumulates dirty 4 KiB slices in `sub_au_cache_` and flushes full AUs under striped `rmw_locks_[2048]`.
+
+### 4.2. Read Path
+- **Live aligned fast path (up to 256 AUs = 1 MiB):** acquires `ReadGuard`, resolves `lookup_pbas()`, pins `active_readers_`, and when all PBAs are contiguous and not staged/cached, issues a single zero-allocation `pread` directly into the caller's buffer.
+- **Staged / cached reads:** hits in `staging_[0/1]` or `sub_au_cache_` are served directly from RAM without disk I/O.
+- **Snapshot reads (`snap_gen != kGenInfinity`):** `resolve_pba(lba, snap_gen)` checks `live` (`birth_gen <= snap_gen`) and falls back to `HistoryPool::lookup(lba, snap_gen)`. Unmapped AUs return zeroes without disk I/O.
+
+### 4.3. Group Commit and Quarantine Lifecycle
+
+```text
+Wave 1: [Data + Meta LSN=10] -> FSYNC -> durable_lsn = 10  (reusable_lsn still < 10)
+                                           | retired PBAs from LSN=10 stay quarantined
+                                           | until a later durable batch vouches for LSN=10
+
+Wave 2: [Data + Meta LSN=11 (header.durable_lsn = 10)] -> FSYNC -> reusable_lsn = 10
+                                                                     | + active_readers_ == 0
+                                                                     +-> quarantine <= 10 drained!
+```
 
 ```mermaid
 flowchart LR
@@ -285,7 +516,7 @@ also contains unrelated chunks.
 
 ---
 
-## 3. RAM Budget
+## 5. RAM Budget
 
 Formulas per OST disk (`seg_aus = 1024`, i.e. 4 MiB segments at 4K AU and 64 MiB segments at 64K AU):
 
@@ -298,15 +529,15 @@ Formulas per OST disk (`seg_aus = 1024`, i.e. 4 MiB segments at 4K AU and 64 MiB
 | **`AdaptiveMap` (worst-case 100% rand AU, no snaps)** | `1 KiB / 256-AU region` (`uint32_t[256]`) *(1 MiB at 4K AU, 16 MiB at 64K AU)* | **1.00 GiB** | **4.00 GiB** | **16.0 GiB** | **1.00 GiB** |
 | **`AdaptiveMap` (dense with live snapshots, 8-bit generation deltas)** | `1.25 KiB / 256-AU region` *(collapses to `1.00` when the last snapshot is deleted)* | **1.25 GiB** | **5.00 GiB** | **20.0 GiB** | **1.25 GiB** |
 | **Total RAM (typical / worst-case no snaps)** | — | **0.2-1.05 GiB** | **0.6-4.15 GiB** | **2.0-16.6 GiB** | **0.2-1.05 GiB** |
-| **Additional snapshot history per TiB retained** | 32 B per retained AU, before buckets and spare capacity | **8 GiB** | **8 GiB** | **8 GiB** | **512 MiB** |
+| **Additional snapshot history per TiB retained** | 40 B per retained AU (24 B `HistoryPool::Node` + 16 B `DeadlistEntry`), before buckets and spare capacity | **10 GiB** | **10 GiB** | **10 GiB** | **640 MiB** |
 
 **Recovery memory.** Replay reads one segment at a time and applies batches in journal order. It retains the suffix starting at the first unproven batch that requires data verification. Even metadata-only batches behind it must wait because a hash mismatch discards the entire suffix. A long interval without a new durability proof can still require memory proportional to that interval. It uses the allocator bitmap to protect all physical blocks referenced by the accepted prefix, including overwritten and discarded blocks. This prevents a recovery barrier that extends the log from reusing data needed to verify that prefix after another crash. Once the barrier is durable, recovery rebuilds the allocator from the surviving mappings, snapshot history, pending transactions and META chain.
 
-**Snapshot generations.** Each chunk assigns increasing 32-bit generations. Deletion never reuses a generation. Snapshot creation stops before the counter wraps. Dense leaves store a shared base and optional 8-bit deltas, falling back to 32 bits per AU for a wider spread. Each retained block occupies a 16-byte history node and a 16-byte deadlist entry, plus hash buckets and spare capacity. Count only old block versions still pinned by snapshots. Several snapshots sharing one version incur this cost once.
+**Snapshot generations.** Each chunk assigns increasing 32-bit generations. Deletion never reuses a generation. Snapshot creation stops before the counter wraps. Dense leaves store a shared base and optional 8-bit deltas, falling back to 32 bits per AU for a wider spread. Each retained block occupies a 24-byte history node and a 16-byte deadlist entry, plus hash buckets and spare capacity. Count only old block versions still pinned by snapshots. Several snapshots sharing one version incur this cost once.
 
 ---
 
-## 4. Architectural Items Status
+## 6. Architectural Items Status
 
 - **Open — Mirror rollback detection.** A `CLEAN` copy can have the same `epoch` and `sync_id` as its peers while missing flushed writes. [Detecting this case before reads and repair](#recovery-and-mirroring) remains outside the current implementation plan.
 - **Planned (Stages 4a and 4b) — Dynamic META segments:** Replaces a fixed meta-log ring with dynamic `META` segments from the unified pool (`LINK_NEXT_SEG`, 2 reserved `FREE` segments) + incremental compaction of 1 oldest segment + `CompactDenseRegion` (2064 B per 256 AUs) + replay with a one-segment read buffer (decoded batches and the recovery reference array remain in RAM as described above).
@@ -316,7 +547,7 @@ Formulas per OST disk (`seg_aus = 1024`, i.e. 4 MiB segments at 4K AU and 64 MiB
 - **Planned (Stages 4a and 4b) — Discard / TRIM:** `Store::discard()` (`MetaOp::DISCARD`) will preserve blocks needed by active snapshots and auto-demote empty dense regions back to extent mode.
 - **Open — Read-path checksum verification:** `XXH3` data hashes are planned to be verified during crash recovery (`Store::open`), not on regular live `read()` calls (for bitrot / EC Stage 4).
 
-## 5. Bounded replay checks
+## 7. Bounded replay checks
 
 > **Note:** Check the [stage status](#status) before running these commands. The TLC checks require **Stage 3**. `librawlogstore/tests/test_all` starts with primitive tests in **Stage 2**. **Stage 4a** adds core recovery tests, **4b** adds snapshot and compaction tests, and **4c** adds the full recovery suite described below.
 
