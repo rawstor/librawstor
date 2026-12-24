@@ -111,32 +111,6 @@ bool remove_staging(
     return !staging.empty();
 }
 
-// Removes the partial files in a version's directory: they are no part of a
-// version, and would keep the directory from being replaced or removed. True
-// if there was one.
-bool remove_partial_files(const std::string& version_dir) {
-    std::vector<std::filesystem::path> partial;
-    std::error_code ec;
-    for (const auto& entry :
-         std::filesystem::directory_iterator(version_dir, ec)) {
-        std::string name = entry.path().filename().string();
-        if (name.rfind("data.partial.", 0) == 0 ||
-            name.rfind("meta.partial.", 0) == 0) {
-            partial.push_back(entry.path());
-        }
-    }
-    if (ec && ec != std::errc::no_such_file_or_directory) {
-        RAWSTD_THROW_SYSTEM_ERROR(ec.value());
-    }
-    for (const auto& path : partial) {
-        std::filesystem::remove(path, ec);
-        if (ec) {
-            RAWSTD_THROW_SYSTEM_ERROR(ec.value());
-        }
-    }
-    return !partial.empty();
-}
-
 rawstd::Task<void> sync_dir(rawio::Queue& queue, const std::string& path) {
     int fd = co_await queue.open(path.c_str(), O_RDONLY | O_CLOEXEC, 0);
     std::exception_ptr eptr;
@@ -222,8 +196,9 @@ rawstd::Task<void> publish_meta(
         }
     }
     if (eptr || !replace) {
-        if (unlink(partial.c_str()) == -1) {
-            errno = 0;
+        try {
+            co_await queue.unlink(partial.c_str());
+        } catch (const std::system_error&) {
         }
     }
     if (eptr) {
@@ -236,11 +211,52 @@ rawstd::Task<void> publish_meta(
     }
     if (eptr) {
         // A creation that fails leaves no record behind.
-        if (!replace && unlink(path.c_str()) == -1) {
-            errno = 0;
+        if (!replace) {
+            try {
+                co_await queue.unlink(path.c_str());
+            } catch (const std::system_error&) {
+            }
         }
         std::rethrow_exception(eptr);
     }
+}
+
+// Removes a file; false if there was none.
+rawstd::Task<bool>
+unlink_if_there(rawio::Queue& queue, const std::string& path) {
+    try {
+        co_await queue.unlink(path.c_str());
+    } catch (const std::system_error& e) {
+        if (e.code().value() != ENOENT) {
+            throw;
+        }
+        co_return false;
+    }
+    co_return true;
+}
+
+// Removes the partial files in a version's directory: they are no part of a
+// version, and would keep the directory from being replaced or removed. True
+// if there was one.
+rawstd::Task<bool>
+remove_partial_files(rawio::Queue& queue, const std::string& version_dir) {
+    std::vector<std::filesystem::path> partial;
+    std::error_code ec;
+    for (const auto& entry :
+         std::filesystem::directory_iterator(version_dir, ec)) {
+        std::string name = entry.path().filename().string();
+        if (name.rfind("data.partial.", 0) == 0 ||
+            name.rfind("meta.partial.", 0) == 0) {
+            partial.push_back(entry.path());
+        }
+    }
+    if (ec && ec != std::errc::no_such_file_or_directory) {
+        RAWSTD_THROW_SYSTEM_ERROR(ec.value());
+    }
+    for (const auto& path : partial) {
+        co_await unlink_if_there(queue, path);
+    }
+    co_return !partial.empty();
 }
 
 // The versions kept in a chunk's directory: the UUID-named subdirectories
@@ -670,7 +686,9 @@ Backend::remove(const RawstdUUID&, const RawstdUUID& id, uint64_t offset) {
     // (ENOENT) only if neither file was there.
     // What a rewrite of the record interrupted by a crash has left goes first:
     // once the two files are gone a repeated call does not get this far.
-    remove_partial_files(get_target_dir(location_path, uuid_string, offset));
+    co_await remove_partial_files(
+        _queue, get_target_dir(location_path, uuid_string, offset)
+    );
 
     bool found = false;
     try {
@@ -881,9 +899,7 @@ rawstd::Task<void> copy_blocks(
         // The staging name is this attempt's own, so whatever is there is a
         // leftover (possibly one with looser permissions than a file made
         // now would get): replaced, never reopened.
-        if (unlink(target.c_str()) == -1 && errno != ENOENT) {
-            RAWSTD_THROW_ERRNO();
-        }
+        co_await unlink_if_there(queue, target);
         out_fd = co_await queue.open(
             target.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
             S_IRUSR | S_IWUSR
@@ -1004,7 +1020,7 @@ rawstd::Task<void> Backend::create_version(
                 // version, and is completed where it is: nothing that another
                 // attempt may have published meanwhile is removed. `meta` is
                 // replaced, then `data` linked, which replaces nothing.
-                remove_partial_files(version_dir);
+                co_await remove_partial_files(_queue, version_dir);
                 if (rename((staging + "/meta").c_str(), meta_target.c_str()) ==
                     -1) {
                     RAWSTD_THROW_ERRNO();
@@ -1052,21 +1068,14 @@ rawstd::Task<void> Backend::remove_version(
     RawstdUUIDString version_string;
     rawstd_uuid_to_string(&version_id, &version_string);
 
-    std::error_code ec;
     // Staging directories an interrupted create_version() left behind go
     // with the version.
     bool found = remove_staging(
         get_target_dir(location_path, uuid_string, offset), version_string
     );
-    found = remove_partial_files(version_dir) || found;
-    found = std::filesystem::remove(version_dir + "/data", ec) || found;
-    if (ec) {
-        RAWSTD_THROW_SYSTEM_ERROR(ec.value());
-    }
-    found = std::filesystem::remove(version_dir + "/meta", ec) || found;
-    if (ec) {
-        RAWSTD_THROW_SYSTEM_ERROR(ec.value());
-    }
+    found = co_await remove_partial_files(_queue, version_dir) || found;
+    found = co_await unlink_if_there(_queue, version_dir + "/data") || found;
+    found = co_await unlink_if_there(_queue, version_dir + "/meta") || found;
     if (rmdir(version_dir.c_str()) == 0) {
         found = true;
     } else if (errno != ENOENT) {
