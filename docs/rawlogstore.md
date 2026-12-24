@@ -27,7 +27,7 @@ The implementation stages below link to the corresponding PRs.
 |---|---|---|---|
 | Non-blocking `submit()` | 1 | ✅ | `librawio/src/uring_queue.cpp`, `librawio/tests/test_basics.cpp` |
 | `RAWLOGS1` format, `IoUringDevice` and `AdaptiveMap` | 2 | ✅ | `librawlogstore/include/rawlogstore/{types,block_device,adaptive_map}.hpp`, `librawlogstore/tests/test_primitives.cpp` |
-| Bounded TLA+ recovery and snapshot models with TLC CI | 3 | ❌ | `spec/RawLogStore*.tla`, `.github/workflows/logstore-tla.yml` |
+| Bounded TLA+ recovery and snapshot models with TLC CI | 3 | ✅ | `spec/RawLogStore*.tla`, `.github/workflows/logstore-tla.yml` |
 | Store lifecycle, allocation, object metadata, discard, group commit and crash recovery | 4a | ❌ | `librawlogstore/src/{store,io,flush,recovery}.cpp` |
 | O(1) snapshot creation and incremental metadata compaction | 4b | ❌ | `librawlogstore/src/{snapshot,compaction}.cpp` |
 | Sub-AU I/O, local two-phase EC primitives, fast paths and queue adapter | 4c | ❌ | `librawlogstore/src/{io,transaction}.cpp`, `librawlogstore/include/rawlogstore/rawio_adapter.hpp` |
