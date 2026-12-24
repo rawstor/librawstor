@@ -3423,6 +3423,116 @@ TEST(MirrorResyncTest, a_vanished_healer_is_replaced_by_a_writer_that_goes_on) {
     object_close_clean(queue, object);
 }
 
+// Another writer's decision to repair a copy has reached that copy alone,
+// while the third copy is out of the set. The copy left behind holds every
+// acknowledged write: the writer goes on with it.
+void write_beside_a_half_recorded_heal(bool same_epoch) {
+    ScopedLease lease(30000, 30000);
+    Queue queue(16);
+    Members members(3, "00000000-0000-7000-8000-0000000000f7");
+    RawstorObjectSpec spec{
+        .size = 1ull << 20,
+        .width = 3,
+        .chunk_size = 0,
+        .stripe_width = 0,
+        .failure_domain = 0,
+    };
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+
+    members.drop(2);
+    RawstorObject* object = nullptr;
+    ASSERT_EQ(target_open(queue, members.target_all(), &object), 0);
+    std::string first = "first";
+    object_write(queue, object, first.data(), first.size(), 0, 0);
+
+    RawstorObjectMeta before{};
+    ASSERT_EQ(target_meta(queue, members.target(0), &before), 0);
+    rawstor::tests::Configuration decided = before.config;
+    decided.roles.resize(3);
+    std::fill(
+        decided.roles.begin(), decided.roles.end(),
+        RAWSTOR_OBJECT_MEMBER_IN_SYNC
+    );
+    ++decided.config.epoch;
+    if (same_epoch) {
+        // The other copy took an earlier proposal of the same epoch.
+        decided.config.resync_owner = 0x66;
+        ASSERT_EQ(target_set_config(queue, members.target(1), decided, 1), 0);
+    }
+    decided.roles[0] = RAWSTOR_OBJECT_MEMBER_HEALING;
+    decided.config.resync_owner = 0x77;
+    ASSERT_EQ(target_set_config(queue, members.target(0), decided, 0), 0);
+
+    std::string second = "second";
+    object_write(queue, object, second.data(), second.size(), 16, 0);
+    object_close_clean(queue, object);
+}
+
+TEST(MirrorResyncTest, a_heal_half_recorded_leaves_the_writer_a_copy) {
+    write_beside_a_half_recorded_heal(false);
+}
+
+TEST(MirrorResyncTest, two_values_of_one_epoch_leave_the_writer_a_copy) {
+    write_beside_a_half_recorded_heal(true);
+}
+
+// Another writer's decision to leave the member a resync copies onto out of
+// the set is taken over: the resync is given up, and the writer goes on.
+TEST(MirrorResyncTest, a_resync_of_a_member_excluded_by_another_is_given_up) {
+    ScopedLease lease(30000, 30000);
+    Queue queue(16);
+    Members members(3, "00000000-0000-7000-8000-0000000000f8");
+    RawstorObjectSpec spec{
+        .size = 6ull << 20,
+        .width = 3,
+        .chunk_size = 0,
+        .stripe_width = 0,
+        .failure_domain = 0,
+    };
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+
+    // The third copy is behind, and its resync slow enough to be met.
+    rawstor::tests::Configuration fresh{};
+    fresh.config.epoch = 2;
+    fresh.config.sync_history[0] = 0x1111111111111111ull;
+    fresh.config.sync_history[1] = 0x2222222222222222ull;
+    ASSERT_EQ(target_set_config(queue, members.target(0), fresh), 0);
+    ASSERT_EQ(target_set_config(queue, members.target(1), fresh), 0);
+    RawstorOpts opts{};
+    opts.copy_rate = 1u << 20;
+    ASSERT_EQ(rawstor_opts_initialize(&opts), 0);
+    struct Restore {
+        ~Restore() { rawstor_opts_initialize(nullptr); }
+    } restore;
+
+    RawstorObject* object = nullptr;
+    ASSERT_EQ(target_open(queue, members.target_all(), &object), 0);
+    RawstorObjectMeta syncing{};
+    const auto until =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    do {
+        rawio_wait_timeout(queue, 10);
+        ASSERT_EQ(target_meta(queue, members.target(0), &syncing), 0);
+    } while (syncing.config.resync_owner == 0 &&
+             std::chrono::steady_clock::now() < until);
+    ASSERT_NE(syncing.config.resync_owner, 0u);
+
+    rawstor::tests::Configuration decided = syncing.config;
+    decided.roles = {
+        RAWSTOR_OBJECT_MEMBER_IN_SYNC, RAWSTOR_OBJECT_MEMBER_IN_SYNC,
+        RAWSTOR_OBJECT_MEMBER_EXCLUDED
+    };
+    ++decided.config.epoch;
+    decided.config.resync_owner = 0;
+    for (size_t i : {0, 1}) {
+        ASSERT_EQ(target_set_config(queue, members.target(i), decided, i), 0);
+    }
+
+    std::string data = "after";
+    object_write(queue, object, data.data(), data.size(), 0, 0);
+    object_close_clean(queue, object);
+}
+
 TEST(MirrorResyncTest, a_released_heal_is_taken_over_by_a_writer_that_goes_on) {
     ScopedLease lease(50, 30000);
     Queue queue(16);

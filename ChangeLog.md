@@ -32,6 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A client no longer crashes when another writer's decision about a member it is resyncing reaches it.
+- A client that meets another writer's decision half recorded no longer freezes the chunk and fails its writes with `EIO`.
 - A version of a mirrored object is taken on its current copies only, not on one left out of the sync set.
 - `rawstor-ost` no longer removes a version after another request found it taken, when the first one outlived its write barrier.
 - A server that is back after a restart is used at once, not after the rest of the retry backoff (up to 30 seconds), during which writes and the heal of a copy stood still.
