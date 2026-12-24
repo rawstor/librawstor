@@ -5402,6 +5402,11 @@ rawstd::DetachedTask Chunk::_probe_watch(std::weak_ptr<void> alive) {
                 }
                 _recover();
                 _heal_maybe_start();
+                // A resync that could not be started is tried again: a
+                // chunk with no I/O has nothing else to start it.
+                if (!_readonly) {
+                    _resync_maybe_start();
+                }
                 _probe_tick();
                 _lease_watch();
                 _lost_watch();

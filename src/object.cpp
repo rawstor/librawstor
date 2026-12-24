@@ -2,12 +2,17 @@
 
 #include "chunk.hpp"
 
+#include <rawio/awaitable.hpp>
+#include <rawio/queue.hpp>
+
 #include <rawstd/gpp.hpp>
 #include <rawstd/iovec.h>
 #include <rawstd/logging.hpp>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <system_error>
@@ -57,6 +62,12 @@ public:
 
     ~Ticket() { _barrier->finish(_ticket); }
 };
+
+// How long a write waits for a superseded chunk that cannot be opened anew,
+// and the pauses between the tries.
+constexpr std::chrono::seconds reopen_patience{3};
+constexpr unsigned int reopen_pause_min_us = 10 * 1000;
+constexpr unsigned int reopen_pause_max_us = 500 * 1000;
 
 // Closes a Chunk that was replaced: nothing waits on its outcome.
 static rawstd::Task<void> close_superseded(Chunk& chunk) {
@@ -109,14 +120,27 @@ template <class Op>
 rawstd::Task<size_t> Object::_run(ChunkRef& ref, IO io, Op op) {
     // A membership that changes faster than the chunk can be opened ends the
     // repeats.
-    for (unsigned int attempt = 0;; ++attempt) {
+    std::optional<std::chrono::steady_clock::time_point> give_up;
+    unsigned int pause_us = reopen_pause_min_us;
+    for (unsigned int attempt = 0;;) {
         bool fallback = false;
         if (ref.chunk->superseded()) {
             co_await _reopen(ref);
             // Only reads can fall back to the old members.
             fallback = ref.chunk->superseded();
             if (fallback && io != IO::Read) {
-                RAWSTD_THROW_SYSTEM_ERROR(EIO);
+                // The change the chunk is to follow may still be under way:
+                // the open is tried again for a while.
+                const auto now = std::chrono::steady_clock::now();
+                if (!give_up) {
+                    give_up = now + reopen_patience;
+                }
+                if (io != IO::Write || !ref.chunk->mds() || now >= *give_up) {
+                    RAWSTD_THROW_SYSTEM_ERROR(EIO);
+                }
+                co_await _queue.timeout(pause_us);
+                pause_us = std::min(pause_us * 2, reopen_pause_max_us);
+                continue;
             }
         }
         std::shared_ptr<Chunk> chunk = ref.chunk;
@@ -141,7 +165,9 @@ rawstd::Task<size_t> Object::_run(ChunkRef& ref, IO io, Op op) {
         if (!error) {
             co_return result;
         }
-        if (fallback || !superseded || attempt == 4) {
+        // Only the runs refused as superseded count, not the tries to open
+        // the chunk anew.
+        if (fallback || !superseded || attempt++ == 4) {
             std::rethrow_exception(error);
         }
     }

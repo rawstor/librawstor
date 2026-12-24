@@ -487,9 +487,10 @@ that address and no other. If the MDS has moved (a new address, or another
 server in its place), the question gets no answer and the writer is paused
 until it is reopened; finding the MDS again is a separate item of the plan.
 
-A chunk that cannot be opened anew fails its writes and flushes with `-EIO`,
-and the next one tries again. Reads can still use members that accept the old
-epoch. A writer opened without an MDS has no way to open the chunk anew.
+A chunk that cannot be opened anew, as in the middle of the change, is tried
+again for a few seconds by the writes that wait for it. After that they fail
+with `-EIO`, as a flush does at once, and the next one tries again. Reads can
+still use members that accept the old epoch. A writer opened without an MDS has no way to open the chunk anew.
 It must not infer the new layout from local roles, `sync_id`, epoch or a
 plan's reported phase.
 

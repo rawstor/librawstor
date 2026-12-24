@@ -12,6 +12,7 @@
 #include "target.hpp"
 #include "tmp_dir.hpp"
 
+#include <rawio/awaitable.hpp>
 #include <rawio/queue.hpp>
 
 #include <rawstor/protocol.h>
@@ -2146,6 +2147,35 @@ TEST_F(MoveTest, a_running_writer_follows_a_move) {
     decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
 
     EXPECT_EQ(run(*_queue, writer->pwrite("after!", 6, 0, true)), 6u);
+    run(*_queue, writer->close());
+    EXPECT_EQ(read(*_queue, copy_target(_new)), "after!");
+}
+
+// The new copy cannot be opened for a while after the change: the write waits
+// for it.
+TEST_F(MoveTest, a_write_waits_for_a_chunk_that_cannot_be_opened_yet) {
+    rawstor::Target target(rawstd::URI::uriv(object().c_str()));
+    auto writer = run(*_queue, target.open(*_queue, 0));
+    run(*_queue, writer->pwrite("first!", 6, 0, true));
+
+    decide(_old, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    RawstdUUIDString uuid;
+    rawstd_uuid_to_string(&_id, &uuid);
+    const std::filesystem::path copy =
+        std::filesystem::path(_new.path().str()) / uuid;
+    const std::filesystem::path parked = copy.string() + ".parked";
+    std::filesystem::rename(copy, parked);
+
+    auto one = [&](size_t i) -> rawstd::Task<void> {
+        if (i == 0) {
+            co_await writer->pwrite("after!", 6, 0, true);
+        } else {
+            co_await _queue->timeout(200 * 1000);
+            std::filesystem::rename(parked, copy);
+        }
+    };
+    run(*_queue, rawstd::gather(2, one));
     run(*_queue, writer->close());
     EXPECT_EQ(read(*_queue, copy_target(_new)), "after!");
 }

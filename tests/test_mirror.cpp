@@ -3598,6 +3598,64 @@ TEST(MirrorResyncTest, a_copy_left_out_by_a_recovery_gets_behind_in_sync_id) {
     object_close(queue, object);
 }
 
+// A resync whose SYNCING mark met another writer's decision is started again,
+// by a chunk that has no I/O of its own to make it.
+TEST(MirrorResyncTest, a_resync_refused_as_stale_is_started_again) {
+    ScopedLease lease(30000, 30000);
+    Queue queue(16);
+    Queue other(16);
+    Members members(3, "00000000-0000-7000-8000-0000000000fa");
+    RawstorObjectSpec spec{
+        .size = 1ull << 20,
+        .width = 3,
+        .chunk_size = 0,
+        .stripe_width = 0,
+        .failure_domain = 0,
+    };
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+
+    // The third copy is behind.
+    rawstor::tests::Configuration fresh{};
+    fresh.config.epoch = 2;
+    fresh.config.sync_history[0] = 0x1111111111111111ull;
+    fresh.config.sync_history[1] = 0x2222222222222222ull;
+    ASSERT_EQ(target_set_config(queue, members.target(0), fresh), 0);
+    ASSERT_EQ(target_set_config(queue, members.target(1), fresh), 0);
+    RawstorOpts opts{};
+    opts.mirror_probe_interval = 10;
+    ASSERT_EQ(rawstor_opts_initialize(&opts), 0);
+    struct Restore {
+        ~Restore() { rawstor_opts_initialize(nullptr); }
+    } restore;
+
+    RawstorObject* object = nullptr;
+    ASSERT_EQ(target_open(queue, members.target_all(), &object), 0);
+    // Decided before the resync the open has started goes any further: its
+    // queue is not driven meanwhile.
+    rawstor::tests::Configuration decided = fresh;
+    decided.roles = {
+        RAWSTOR_OBJECT_MEMBER_IN_SYNC, RAWSTOR_OBJECT_MEMBER_IN_SYNC,
+        RAWSTOR_OBJECT_MEMBER_EXCLUDED
+    };
+    ++decided.config.epoch;
+    for (size_t i : {0, 1}) {
+        ASSERT_EQ(target_set_config(other, members.target(i), decided, i), 0);
+    }
+
+    RawstorObjectMeta joined{};
+    const auto until =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    do {
+        rawio_wait_timeout(queue, 10);
+        ASSERT_EQ(target_meta(other, members.target(2), &joined), 0);
+    } while ((joined.config.role != RAWSTOR_OBJECT_MEMBER_IN_SYNC ||
+              joined.config.epoch <= decided.config.epoch) &&
+             std::chrono::steady_clock::now() < until);
+    EXPECT_GT(joined.config.epoch, decided.config.epoch);
+    EXPECT_EQ(joined.config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    object_close_clean(queue, object);
+}
+
 // A record of a file:// copy is replaced whole: a reader that has it open keeps
 // the one it opened, and a leftover of an interrupted rewrite goes with the
 // copy.
