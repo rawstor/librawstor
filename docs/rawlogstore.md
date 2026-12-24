@@ -67,14 +67,14 @@ Planned source layout (introduced across Stages 2–4)
 The underlying raw block device or regular file consists of **2 regions**: a ping-pong Superblock pair and a unified pool of fixed-size segments (`seg_aus * au_size`) from which both `DATA` and `META` segments are dynamically allocated.
 
 ```text
-Offset 0          4 KiB             8 KiB          align_up(8192, au_size) = data_offset       total_bytes
-+-----------------+-----------------+--------------+---------------------------------------------+
-| Superblock #0   | Superblock #1   | AU alignment | Unified Segment Pool [0 .. N-1]            |
-| (4 KiB, even)   | (4 KiB, odd)    | padding      | (seg_aus * au_size each)                    |
-+-----------------+-----------------+--------------+---------------------------------------------+
-                                     0 B at 4 KiB AU  [META] -> [DATA:4K] -> [DATA:128K] -> [META]
-  ping-pong via sb_seqno & 1          META segments are linked via LINK_NEXT_SEG;
-  updated when meta_tail_seg moves    grow/shrink dynamically from the shared pool
+Offset 0          4 KiB             8 KiB          data_offset = align_up(8192, au_size)  total_bytes
++-----------------+-----------------+--------------+------------------------------------------------+
+| Superblock #0   | Superblock #1   | AU alignment | Unified Segment Pool [0 .. N-1]                |
+| (4 KiB, even)   | (4 KiB, odd)    | padding      | (seg_aus * au_size each)                       |
++-----------------+-----------------+--------------+------------------------------------------------+
+                                     0 B at 4K AU   [META] -> [DATA:4K] -> [DATA:128K] -> [META]
+  ping-pong via sb_seqno & 1                        META segments are linked via LINK_NEXT_SEG;
+  updated when meta_tail_seg moves                  grow/shrink dynamically from the shared pool
 ```
 
 ### 1.1. Block Types and Addressing Granularity
@@ -134,10 +134,10 @@ Sequential stream of batches inside the current `META` segment. The last 4 KiB o
 
 ```text
 META Segment (e.g. 4 MiB = 1024 x 4 KiB)
-+-----------------------------------------------------------------------+------------------+
++-----------------------+-----------------------+-----+-----------------+------------------+
 | Batch LSN=101 (4 KiB) | Batch LSN=102 (8 KiB) | ... | free (zeroes)   | last 4 KiB       |
 | [Hdr 48B][RecxN][pad] | [Hdr 48B][RecxM][pad] |     |                 | LINK_NEXT_SEG -> |
-+-----------------------------------------------------------------------+------------------+
++-----------------------+-----------------------+-----+-----------------+------------------+
 ```
 
 ```cpp
@@ -292,13 +292,13 @@ Instead of running background data GC to compact fragmented segments (which mult
 ```text
 nonempty_bucket_mask_ (32 bits = 32 buckets):
 
-Bucket:  0       1..4     5..8     9..12    13..16   17..20   21..24    25..30       31
-       +------+--------+--------+--------+--------+--------+--------+------------+------+
-       | FREE | cls 0  | cls 1  | cls 2  | cls 3  | cls 4  | cls 5  |   HOLEY    | FULL |
-       | (0%) | (4K)   | (8K)   | (16K)  | (32K)  | (64K)  | (128K) | (cls 0..5) | (100%|
-       |      | 4 occ. | 4 occ. | 4 occ. | 4 occ. | 4 occ. | 4 occ. | free_slots | META)|
-       |      | quart. | quart. | quart. | quart. | quart. | quart. |    == 0    |      |
-       +------+--------+--------+--------+--------+--------+--------+------------+------+
+Bucket:  0       1..4     5..8     9..12    13..16   17..20   21..24    25..30        31
+       +------+--------+--------+--------+--------+--------+--------+------------+----------+
+       | FREE | cls 0  | cls 1  | cls 2  | cls 3  | cls 4  | cls 5  |   HOLEY    |   FULL   |
+       | (0%) | (4K)   | (8K)   | (16K)  | (32K)  | (64K)  | (128K) | (cls 0..5) | (100% /  |
+       |      | 4 occ. | 4 occ. | 4 occ. | 4 occ. | 4 occ. | 4 occ. | free_slots |  META)   |
+       |      | quart. | quart. | quart. | quart. | quart. | quart. |    == 0    |          |
+       +------+--------+--------+--------+--------+--------+--------+------------+----------+
          ^        ^                                                       ^
          |        +-- 4 occupancy quartiles [0-25%, 25-50%, 50-75%,       +-- has free AUs,
          |            75-100%]; countr_zero always picks the emptiest         but no aligned
