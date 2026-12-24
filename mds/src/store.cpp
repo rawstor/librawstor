@@ -3719,7 +3719,8 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
         }
     }
 
-    // Nothing is inserted for an object that was not rebuilt.
+    // Nothing is inserted for an object that was not rebuilt, or for an id
+    // that a rebuilt object has, which keeps it used by itself.
     for (const auto& [origin_id, version_id] : used) {
         _insert_version_hold(origin_id, version_id, nullptr);
     }
@@ -3886,7 +3887,8 @@ void ObjectStore::_insert_version_hold(
         " failure_domain, stripe_width, placement_seed, revision, deleted,"
         " attempt)"
         " SELECT ?1, id, account_id, 0, chunk_size, width, failure_domain,"
-        " stripe_width, placement_seed, 0, 1, ?3 FROM objects WHERE id = ?2;"
+        " stripe_width, placement_seed, 0, 1, ?3 FROM objects WHERE id = ?2"
+        " AND NOT EXISTS (SELECT 1 FROM objects WHERE id = ?1);"
     );
     insert->bind_blob(1, version_id.bytes, sizeof(version_id.bytes))
         .bind_blob(2, id.bytes, sizeof(id.bytes));

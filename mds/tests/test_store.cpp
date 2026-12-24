@@ -1910,6 +1910,26 @@ TEST_F(ObjectStoreTest, reconstruct_keeps_the_version_ids_in_use) {
     EXPECT_TRUE(store.list_versions(id).empty());
 }
 
+// A live copy left of a removed object may bear an id that a version took
+// since: the object comes back, and the reconstruction goes through.
+TEST_F(ObjectStoreTest, reconstruct_rebuilds_an_object_bearing_a_used_id) {
+    ObjectStore& store = make_store();
+    const RawstdUUID id = make_id();
+    const RawstdUUID reused = make_id();
+    store.create({}, {}, id, chunk_size, chunk_size, make_policy(1));
+    store.begin_version(make_id(), id, reused);
+
+    store.reconstruct(
+        {ScanRecord{make_id(), id, 0, make_meta(chunk_size, 1)},
+         ScanRecord{make_id(), reused, 0, make_meta(chunk_size, 1)}}
+    );
+
+    EXPECT_NO_THROW(store.open(reused, RawstdUUID{}));
+    EXPECT_EQ(
+        errno_of([&] { store.begin_version(make_id(), id, reused); }), EEXIST
+    );
+}
+
 // Samples are kept in the store; availability is not: after a restart every
 // OST is unavailable until it registers again.
 TEST_F(ObjectStoreTest, samples_survive_a_restart_and_availability_does_not) {
