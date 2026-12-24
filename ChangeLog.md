@@ -39,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - A writer no longer freezes a chunk when it meets another writer's unfinished change while one member does not answer.
+- Reading a `file://` copy's metadata while it is being updated no longer fails with a malformed record.
 - A write no longer fails with `EIO` when a chunk that changed its members cannot be opened at the first try.
 - A mirror resync refused because another client changed the configuration is retried, so `object mirrors` no longer waits forever for it.
 - `rawstor testio` no longer crashes when an I/O fails while others are in flight.
