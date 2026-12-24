@@ -680,12 +680,7 @@ private:
     // A batch takes the writer from encrypting until the last byte of its
     // records is out.
     rawstd::Task<void> _send_batch(const std::vector<Frame*>& batch) override {
-        // Reconnect with the reloaded credentials before sending an expired
-        // certificate's command; the server's EACCES is a permanent IO error.
-        if (_mode == rawtls::Mode::client &&
-            _local_expiration <= static_cast<uint64_t>(time(nullptr))) {
-            RAWSTD_THROW_SYSTEM_ERROR(ECONNRESET);
-        }
+        check_credentials();
         try {
             _stage.reserve(record_size);
             for (const Frame* frame : batch) {
@@ -819,6 +814,15 @@ public:
     void cancel_recv_multishot() noexcept override;
 
     const rawtls::SpiffeId* peer() const noexcept override { return &*_peer; }
+    void check_credentials() const override {
+        // Reconnect with the reloaded credentials before sending an expired
+        // certificate's command; the server's EACCES is a permanent IO error.
+        if (_mode == rawtls::Mode::client &&
+            _local_expiration <= static_cast<uint64_t>(time(nullptr))) {
+            RAWSTD_THROW_SYSTEM_ERROR(ECONNRESET);
+        }
+    }
+
     uint64_t peer_expiry() const noexcept override { return _peer_expiration; }
 };
 

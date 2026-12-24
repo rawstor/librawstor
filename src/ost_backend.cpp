@@ -625,6 +625,11 @@ public:
 // acknowledgement as BackendOpFlush above.
 rawstd::Task<size_t>
 Backend::pread(void* buf, size_t size, uint64_t offset, uint64_t epoch) {
+#ifdef RAWSTOR_WITH_RDMA
+    if (auto rdma = _rdma_session(size)) {
+        co_return co_await rdma->pread(buf, size, offset, epoch);
+    }
+#endif
     rawstd::TraceEvent trace_event = RAWSTD_TRACE_EVENT(
         's', "fd = %d, size = %zu, offset = %" PRIu64 "\n", fd(), size, offset
     );
@@ -653,6 +658,11 @@ Backend::pread(void* buf, size_t size, uint64_t offset, uint64_t epoch) {
 rawstd::Task<size_t> Backend::preadv(
     iovec* iov, unsigned int niov, size_t size, uint64_t offset, uint64_t epoch
 ) {
+#ifdef RAWSTOR_WITH_RDMA
+    if (auto rdma = _rdma_session(size)) {
+        co_return co_await rdma->preadv(iov, niov, size, offset, epoch);
+    }
+#endif
     rawstd::TraceEvent trace_event = RAWSTD_TRACE_EVENT(
         's', "fd = %d, size = %zu, offset = %" PRIu64 "\n", fd(), size, offset
     );
@@ -694,6 +704,11 @@ rawstd::Task<size_t> Backend::_pwrite(
     const void* buf, size_t size, uint64_t offset, bool sync, uint64_t epoch,
     bool resync
 ) {
+#ifdef RAWSTOR_WITH_RDMA
+    if (auto rdma = _rdma_session(size)) {
+        co_return co_await rdma->pwrite(buf, size, offset, sync, epoch, resync);
+    }
+#endif
     rawstd::TraceEvent trace_event = RAWSTD_TRACE_EVENT(
         's', "fd = %d, size = %zu, offset = %" PRIu64 ", sync = %d\n", fd(),
         size, offset, sync
@@ -723,6 +738,11 @@ rawstd::Task<size_t> Backend::pwritev(
     const iovec* iov, unsigned int niov, size_t size, uint64_t offset,
     bool sync, uint64_t epoch
 ) {
+#ifdef RAWSTOR_WITH_RDMA
+    if (auto rdma = _rdma_session(size)) {
+        co_return co_await rdma->pwritev(iov, niov, size, offset, sync, epoch);
+    }
+#endif
     rawstd::TraceEvent trace_event = RAWSTD_TRACE_EVENT(
         's', "fd = %d, size = %zu, offset = %" PRIu64 ", sync = %d\n", fd(),
         size, offset, sync
