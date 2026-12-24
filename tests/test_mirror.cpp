@@ -3792,8 +3792,9 @@ TEST(FileMetaTest, a_new_copy_does_not_inherit_the_epoch_of_the_old_one) {
     object_close(queue, old);
 }
 
-// A session of a removed copy leaves the record of the one created in its place
-// alone: its clean departure does not mark that one CLEAN while it is written.
+// A session of a removed copy leaves the one created in its place alone: its
+// writes are refused, and its clean departure does not mark that one CLEAN
+// while it is written.
 TEST(FileMetaTest, a_session_of_a_removed_copy_leaves_the_new_one_alone) {
     Queue queue(16);
     Members members(1, "00000000-0000-7000-8000-0000000000ff");
@@ -3816,6 +3817,7 @@ TEST(FileMetaTest, a_session_of_a_removed_copy_leaves_the_new_one_alone) {
     ASSERT_EQ(target_open(queue, members.target_all(), &object), 0);
     object_write(queue, object, data.data(), data.size(), 0, 0);
 
+    object_write(queue, old, data.data(), data.size(), 0, EIO);
     object_close(queue, old);
 
     RawstorObjectMeta meta{};

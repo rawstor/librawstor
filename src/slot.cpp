@@ -617,8 +617,9 @@ public:
         }
     }
 
-    // 0, or the errno to refuse the request with: ESTALE if the copy's
-    // configuration is newer than `epoch`, or if the copy has a record and
+    // 0, or the errno to refuse the request with: ESTALE if the copy is
+    // removed (a reconnect of its session may find another under the name), if
+    // its configuration is newer than `epoch`, or if the copy has a record and
     // the request carries none (epoch 0 is for a copy with no record only),
     // EOPNOTSUPP if a request stamped with an epoch reaches a server with no
     // copy of its own to fence on.
@@ -627,7 +628,8 @@ public:
             return epoch == 0 ? 0 : EOPNOTSUPP;
         }
         uint64_t generation = 0;
-        if (!member->admit(epoch, generation)) {
+        if (member->removed.load(std::memory_order_acquire) ||
+            !member->admit(epoch, generation)) {
             return ESTALE;
         }
         _member = member;
