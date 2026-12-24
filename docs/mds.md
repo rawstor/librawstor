@@ -450,9 +450,10 @@ does the wrong thing. So every mutating request is made idempotent:
   - *resize*: an [operation](#resize), which a later resize of the same size
     joins and finishes.
   - *remove*: destroys the chunks of the returned layout (`ENOENT` tolerated).
-  - *version*: a CoW copy that already exists (`EEXIST`) was taken by an
-    earlier attempt (the `version_id` is unique to the call); the commit then
-    replays.
+  - *version*: a retry is a new attempt, with a reservation of its own; none
+    follows one that copied anything ([Versions](#versions-stage-2)). A CoW
+    copy that already exists (`EEXIST`) was taken by a repeat of the same
+    request to that member.
   - *version remove*: destroys the replayed member set.
 
 ### Resize
@@ -923,7 +924,8 @@ rebuilds the version records from the OSTs, cannot tell those from copies that
 a failed or abandoned `rawstor version create` left behind: one that died before
 it removed them, or could not reach a member to do it. Telling them apart takes
 a mark on each native copy, written once the version is registered (not
-implemented). The reservations of used version ids are lost with the database as
+implemented). `--reconstruct` keeps the used version ids of the objects it rebuilds, taken
+from the database it replaces. Without that database they are lost as
 well: an id used before it must not be passed to a creation again. Nor does a database of schema version 1
 record the ids of removed versions and of creations that died with their
 client: those are not to be passed again either.
@@ -996,13 +998,9 @@ client: those are not to be passed again either.
   open, which needs the quorum of its members unless `RAWSTOR_FORCE` lifts
   it, and the version's frozen state, DIRTY because versions are taken
   mid-session, is never recovered from.
-- **The id can never alias a leftover of a crashed attempt**, without any
-  reservation step: `version_id` is a client-generated UUID (like every
-  other id in this design), not a monotonic counter with a "next" value
-  a crash could leave pointing at something already used. `OBJ_COMMIT_VERSION`
-  itself is the only uniqueness check that's needed — the `versions`
-  table's own primary key rejects a duplicate `(id, version_id)` with
-  `EEXIST`.
+- **The id never aliases a leftover of a crashed attempt:** it is reserved
+  before the first copy (`OBJ_BEGIN_VERSION`, above), and a used one is not
+  reserved again.
 - **Chunks are CoW'd in descending index order** (chunk 0 last). A crashed
   attempt therefore always leaves a hole at the low indices, and the
   reconstruct scan can never mistake a partial leftover for a complete

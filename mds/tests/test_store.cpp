@@ -1419,24 +1419,36 @@ TEST_F(ObjectStoreTest, only_a_released_version_id_is_used_again) {
 // A database of the previous layout is brought up to this one.
 TEST_F(ObjectStoreTest, adds_the_attempt_column_to_a_version_1_database) {
     const RawstdUUID id = make_id();
-    make_store().create(
-        RawstdUUID{}, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
-    );
     {
+        // The table a version 1 database has, with an object in it.
         std::string path = (dir.path() / "mds.db").string();
         sqlite3* db = nullptr;
         ASSERT_EQ(sqlite3_open(path.c_str(), &db), SQLITE_OK);
         std::unique_ptr<sqlite3, decltype(&sqlite3_close)> connection(
             db, sqlite3_close
         );
+        std::string object;
+        for (uint8_t byte : id.bytes) {
+            char hex[3];
+            snprintf(hex, sizeof(hex), "%02x", byte);
+            object += hex;
+        }
+        const std::string sql =
+            "CREATE TABLE objects ("
+            " id BLOB PRIMARY KEY,"
+            " origin_id BLOB REFERENCES objects(id) ON DELETE RESTRICT,"
+            " account_id BLOB NOT NULL, logical_size INTEGER NOT NULL,"
+            " chunk_size INTEGER NOT NULL, width INTEGER NOT NULL,"
+            " failure_domain INTEGER NOT NULL,"
+            " stripe_width INTEGER NOT NULL,"
+            " placement_seed INTEGER NOT NULL, revision INTEGER NOT NULL,"
+            " deleted INTEGER NOT NULL DEFAULT 0);"
+            "INSERT INTO objects VALUES (x'" +
+            object +
+            "', NULL, zeroblob(16), 4096, 4096, 1, 1, 0, 0, 1, 0);"
+            "PRAGMA user_version=1;";
         ASSERT_EQ(
-            sqlite3_exec(
-                db,
-                "ALTER TABLE objects DROP COLUMN attempt;"
-                "PRAGMA user_version=1;",
-                nullptr, nullptr, nullptr
-            ),
-            SQLITE_OK
+            sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr), SQLITE_OK
         );
     }
     {
@@ -1875,6 +1887,27 @@ TEST_F(ObjectStoreTest, reconstruct_replaces_every_existing_object) {
     EXPECT_THROW(store.open(stale_id, RawstdUUID{}), std::system_error);
     EXPECT_THROW(store.open(stale_id, stale_version), std::system_error);
     EXPECT_NO_THROW(store.open(rebuilt_id, RawstdUUID{}));
+}
+
+TEST_F(ObjectStoreTest, reconstruct_keeps_the_version_ids_in_use) {
+    ObjectStore& store = make_store();
+    const RawstdUUID id = make_id();
+    store.create({}, {}, id, chunk_size, chunk_size, make_policy(1));
+    const auto ost = store.open(id, {}).chunks[0][0].ost_id;
+    const RawstdUUID registered = make_id();
+    create_version(store, id, registered, {copy_of(store, id, 0, ost)});
+    const RawstdUUID held = make_id();
+    store.begin_version(make_id(), id, held);
+
+    store.reconstruct({ScanRecord{make_id(), id, 0, make_meta(chunk_size, 1)}});
+
+    for (const RawstdUUID& version_id : {registered, held}) {
+        EXPECT_EQ(
+            errno_of([&] { store.begin_version(make_id(), id, version_id); }),
+            ECANCELED
+        );
+    }
+    EXPECT_TRUE(store.list_versions(id).empty());
 }
 
 // Samples are kept in the store; availability is not: after a restart every

@@ -1618,7 +1618,9 @@ rawstd::Task<void> Backend::create_version(
     try {
         co_await _obj_begin_version(attempt, id, version_id);
     } catch (const std::system_error& e) {
-        reserved_unknown = !is_permanent_backend_error(e.code().value());
+        // ECANCELED may be the queue's own, with the request already sent.
+        reserved_unknown = e.code().value() == ECANCELED ||
+                           !is_permanent_backend_error(e.code().value());
         error = std::current_exception();
     }
     if (error) {

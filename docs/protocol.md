@@ -167,6 +167,8 @@ request resent after a lost reply is safe (see
 in order to finish the client's side of the operation carry it:
 `OBJ_REMOVE` the layout
 the object had, `OBJ_TRANSFER` the owner the object has.
+`OBJ_BEGIN_VERSION` records no result: a repeat succeeds only while its
+reservation is held. Each attempt at a version draws a new key.
 
 The requests of [operations and plans](#operations-and-plans) carry one too,
 but for `OBJ_PLAN_RENEW`, `_RELEASES` and `_RELEASED`, which change
@@ -1015,12 +1017,16 @@ during a joint change. A version's members have neither.
 Registers a version: `nmembers` ObjVersionMember records follow, one per
 chunk copy that holds it, with the revision of the chunk's membership record it
 was taken under, which has to be the published one still (`-ESTALE`
-otherwise). `OBJ_REMOVE_VERSION` replies with the same records, their revisions
+otherwise). The id has to be reserved by an `OBJ_BEGIN_VERSION` with the same
+`idempotency_key` (`-ECANCELED` otherwise, `-EEXIST` for a registered one).
+`OBJ_REMOVE_VERSION` replies with the same records, their revisions
 nil (the copies to destroy). With `val` = 1 it gives up a
 version id that is not registered: no commit of it is accepted any more
 (`-ECANCELED`), and the reply has no records; `-EEXIST` for a registered one,
 which stays, and `-EINVAL` for an id that names an object or belongs to
-another object.
+another object. With `val` = 2 it frees the reservation made with the same
+`idempotency_key`, for an attempt that took no copy, and replies with no
+records; a key that holds nothing changes nothing.
 
 ```text
      +0         +1         +2         +3         +4         +5         +6         +7

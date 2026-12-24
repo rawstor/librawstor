@@ -3583,6 +3583,21 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
 
     Transaction tx(*_db);
 
+    // The version ids in use stay used: their copies may still be on the
+    // OSTs, whatever becomes of the records of the versions.
+    std::vector<std::pair<RawstdUUID, RawstdUUID>> used;
+    {
+        auto select = _db->prepare(
+            "SELECT origin_id, id FROM objects WHERE origin_id IS NOT NULL;"
+        );
+        while (select->step()) {
+            std::pair<RawstdUUID, RawstdUUID> ids{};
+            select->column_uuid(0, &ids.first);
+            select->column_uuid(1, &ids.second);
+            used.push_back(ids);
+        }
+    }
+
     _db->exec(
         "DELETE FROM objects WHERE origin_id IS NOT NULL;"
         "DELETE FROM objects;"
@@ -3702,6 +3717,11 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
                 chunk.restore(*_db, id, offset);
             }
         }
+    }
+
+    // Nothing is inserted for an object that was not rebuilt.
+    for (const auto& [origin_id, version_id] : used) {
+        _insert_version_hold(origin_id, version_id, nullptr);
     }
 
     tx.commit();
