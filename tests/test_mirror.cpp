@@ -3717,6 +3717,48 @@ TEST(FileMetaTest, a_leftover_of_an_earlier_process_does_not_fail_a_rewrite) {
     ASSERT_EQ(target_remove(queue, members.target_all()), 0);
 }
 
+// Another writer's round that reached one copy only was not decided, although
+// a fourth copy does not answer: the copies it did not reach stay in the set,
+// and the writer goes on with them.
+TEST(MirrorResyncTest, a_round_that_cannot_have_been_decided_keeps_the_copies) {
+    ScopedLease lease(30000, 30000);
+    Queue queue(16);
+    Members members(4, "00000000-0000-7000-8000-0000000000fd");
+    RawstorObjectSpec spec{
+        .size = 1ull << 20,
+        .width = 4,
+        .chunk_size = 0,
+        .stripe_width = 0,
+        .failure_domain = 0,
+    };
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+
+    rawstor::tests::Configuration base{};
+    base.config.epoch = 2;
+    base.config.sync_history[0] = 0x1111111111111111ull;
+    for (size_t i = 0; i < 4; ++i) {
+        ASSERT_EQ(target_set_config(queue, members.target(i), base), 0);
+    }
+
+    RawstorObject* object = nullptr;
+    ASSERT_EQ(target_open(queue, members.target_all(), &object), 0);
+
+    rawstor::tests::Configuration partial = base;
+    ++partial.config.epoch;
+    ASSERT_EQ(target_set_config(queue, members.target(0), partial), 0);
+    std::ofstream(members.meta(3), std::ios::trunc) << "torn";
+
+    std::string data = "data";
+    object_write(queue, object, data.data(), data.size(), 0, 0);
+
+    for (size_t i : {0, 1, 2}) {
+        RawstorObjectMeta meta{};
+        ASSERT_EQ(target_meta(queue, members.target(i), &meta), 0);
+        EXPECT_EQ(meta.config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC) << i;
+    }
+    object_close(queue, object);
+}
+
 // A copy created where a removed one was starts clean: the epoch of the old
 // one, which a session still holds, does not fence the new one.
 TEST(FileMetaTest, a_new_copy_does_not_inherit_the_epoch_of_the_old_one) {

@@ -772,13 +772,14 @@ Each member persists its own `role` with the configuration epoch and
 register ballots. A role change requires a higher epoch. After prepare,
 the client reconstructs the role vector from local records matching the
 selected accepted ballot and configuration. Missing or older records become excluded in a higher epoch,
-except one case: when every member answered and only a minority recorded the
-selected configuration, it was never decided (a writer died after its first
-accept). A member in-sync under an earlier configuration of the same sync set
+except one case: when the members that recorded the selected configuration,
+together with every member not heard from, are no quorum, it was never decided
+(a writer died after its first accept). A member in-sync under an earlier configuration of the same sync set
 then keeps its role: exclusion moves the set to a new `sync_id` before a write
 is acknowledged without the member, so it holds every acknowledged write. The
-open applies the same rule. With a member out of reach the configuration may
-have been decided with it, and the open waits for that member. An incomplete
+open applies the same rule. Where the members out of reach would make a quorum
+with those that recorded it, the configuration may have been decided, and the
+open waits for them. An incomplete
 configuration releases the resync owner and excludes syncing and healing copies, so
 recovery starts a new resync. Where the configuration is a heal's and that
 would leave no quorum, which nothing could accept, the copies of the same sync
