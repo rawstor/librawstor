@@ -38,6 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A write no longer fails with `EIO` when a chunk that changed its members cannot be opened at the first try.
 - A mirror resync refused because another client changed the configuration is retried, so `object mirrors` no longer waits forever for it.
 - `rawstor testio` no longer crashes when an I/O fails while others are in flight.
 - A client no longer crashes when another writer's decision about a member it is resyncing reaches it.
