@@ -2483,7 +2483,7 @@ struct Chunk::RegisterTransport {
     rawstd::Task<rawstd::caspaxos::Reply<MirrorConfig>>
     prepare(size_t index, rawstd::caspaxos::Ballot ballot) {
         Member& member = chunk._members[index];
-        if (!accepting[index] || !member.slot || !member.reachable) {
+        if (!votes(index) || !member.slot || !member.reachable) {
             RAWSTD_THROW_SYSTEM_ERROR(ENOTCONN);
         }
         RawstorObjectMeta meta{};
@@ -2510,7 +2510,7 @@ struct Chunk::RegisterTransport {
         );
         auto holds = [&](size_t i) {
             const auto& member = chunk._members[i];
-            return accepting[i] && member.reachable &&
+            return votes(i) && member.reachable &&
                    member.meta.accepted.counter == accepted.counter &&
                    member.meta.accepted.proposer == accepted.proposer &&
                    member_has_config(member.meta, latest.config);
@@ -2519,7 +2519,7 @@ struct Chunk::RegisterTransport {
         std::vector<bool> heard(chunk._members.size(), false);
         for (size_t i = 0; i < chunk._members.size(); ++i) {
             holders[i] = holds(i);
-            heard[i] = accepting[i] && chunk._members[i].reachable;
+            heard[i] = votes(i) && chunk._members[i].reachable;
         }
         const bool undecided =
             undecided_config(*chunk._control->voters(), holders, heard);
@@ -2556,7 +2556,7 @@ struct Chunk::RegisterTransport {
         if (!keeps_quorum) {
             for (size_t i = 0; i < chunk._members.size(); ++i) {
                 const auto& member = chunk._members[i];
-                if (accepting[i] && member.reachable &&
+                if (votes(i) && member.reachable &&
                     member_of_sync_set(member.meta, latest.config)) {
                     result.roles[i] = member.meta.config.role;
                 }
@@ -2630,21 +2630,28 @@ struct Chunk::RegisterTransport {
     }
 
 private:
+    // The members that take part, and the stale copies: their data is behind,
+    // their record of the configuration counts as any other. A blank copy has
+    // no promise to keep, and gets no vote.
+    bool votes(size_t index) const {
+        const Member& member = chunk._members[index];
+        return accepting[index] ||
+               (member.slot && member.reachable && !member.recreated &&
+                member.meta.config.sync_history[0] != 0 &&
+                chunk._state(index) == MemberState::STALE);
+    }
+
     rawstd::Task<rawstd::caspaxos::Reply<MirrorConfig>> accept_member(
         size_t index, rawstd::caspaxos::Ballot ballot,
         const MirrorConfig& value, rawstd::caspaxos::Ballot next
     ) {
         Member& member = chunk._members[index];
-        // A member the value excludes keeps its record, whoever else takes
-        // part. A leaving one takes the value: it counts for the previous
-        // voters, and the epoch fences it.
-        if (!accepting[index] ||
-            (index < value.roles.size() &&
-             value.roles[index] == RAWSTOR_OBJECT_MEMBER_EXCLUDED &&
-             !chunk._control->leaving(index))) {
+        // A member the value excludes votes like any other: it takes the
+        // value under the role EXCLUDED, and the epoch fences it.
+        if (!votes(index)) {
             RAWSTD_THROW_SYSTEM_ERROR(ENOTCONN);
         }
-        failed[index] = true;
+        failed[index] = accepting[index];
         if (!member.slot || !member.reachable) {
             RAWSTD_THROW_SYSTEM_ERROR(ENOTCONN);
         }
