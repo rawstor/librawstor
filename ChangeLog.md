@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `rawstor-vhost-qemu`, the alternative vhost-user backend on QEMU's `libvhost-user`; use `rawstor-vhost`.
 
+### Fixed
+
+- A build outside the source tree no longer fails on the headers that `configure` generates.
+
 ## [0.3.9] - Unreleased
 
 ### Added

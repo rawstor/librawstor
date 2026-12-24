@@ -29,7 +29,6 @@ librawstd_la_SOURCES = $(top_srcdir)/librawstd/include/rawstd/caspaxos.hpp \
                        $(top_srcdir)/librawstd/include/rawstd/list.h \
                        $(top_srcdir)/librawstd/include/rawstd/logging.h \
                        $(top_srcdir)/librawstd/include/rawstd/logging.hpp \
-                       $(top_srcdir)/librawstd/include/rawstd/logging_config.h \
                        $(top_srcdir)/librawstd/include/rawstd/mempool.h \
                        $(top_srcdir)/librawstd/include/rawstd/mempool.hpp \
                        $(top_srcdir)/librawstd/include/rawstd/pipe.hpp \
@@ -57,6 +56,9 @@ librawstd_la_SOURCES = $(top_srcdir)/librawstd/include/rawstd/caspaxos.hpp \
                        uri.cpp \
                        uuid.c \
                        uuid_internals.h
+
+nodist_librawstd_la_SOURCES = \
+    $(top_builddir)/librawstd/include/rawstd/logging_config.h
 
 librawstd_la_LIBADD =
 
