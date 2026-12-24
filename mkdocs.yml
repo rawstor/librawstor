@@ -54,6 +54,7 @@ nav:
       - RDMA: rdma.md
       - Multi-attach: multiattach.md
       - CASPaxos: caspaxos.md
+      - S3 gateway: s3.md
   - Development:
       - Building from source: building.md
   - Known limitations: limitations.md
