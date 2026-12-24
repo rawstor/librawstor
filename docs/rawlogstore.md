@@ -341,6 +341,34 @@ flowchart TD
 - **High utilization (80%+):** tier 3 (`threaded_allocs`) reuses exact-size freed slots in-place without background GC.
 - **Extreme fragmentation:** tiers 4–5 split the allocation into multiple `PhysRun` extents (`gang_allocs`), guaranteeing zero false `ENOSPC` whenever physical free AUs exist.
 
+### Contiguous, Holey, and Gang Allocations
+
+Depending on pool fragmentation, a logical write and the underlying physical segments appear in three distinct forms:
+
+```text
+1. Contiguous (Full / Single-Run) Block — normal fast path (tiers 1-3):
+   Logical write [LBA 0..7] (32 KiB)
+     -> 1 PhysRun [PBA 400..407] inside one DATA segment
+     -> 1 MetaRecord (PUT), 1 pwrite / 1 contiguous pread
+
+2. Holey Segment (buckets 25..30) — physical free space fragmented into sub-slot holes:
+   Segment (cls 3 = 8-AU slots): [1111 00 11] [1 000 1111] [11 00 1111] ...
+     -> live_aus < seg_aus, but free_slots == 0 (no intact 8-AU slot)
+     -> demoted into a smaller slab class (tier 3b) or scavenged for 4K / gang runs
+
+3. Gang Block (gang_allocs) — multi-run write assembled across holes / segments (tiers 4-5):
+   Logical write [LBA 0..7] (32 KiB, 8 AUs)
+     |
+     +--> PhysRun[0]: Seg 12 [PBA 12004..12005] (2 AUs)  \
+     +--> PhysRun[1]: Seg 12 [PBA 12011..12013] (3 AUs)   > all PUTs kept in 1 MetaBatch
+     +--> PhysRun[2]: Seg 19 [PBA 19002..19004] (3 AUs)  /  for atomic recovery
+```
+
+- **Full (contiguous) blocks** are the common case: `1 PhysRun`, `1 MetaRecord`, and zero-allocation single-I/O reads on the live aligned fast path.
+- **Holey blocks / segments** occur when partial overwrites, discards, or mixed-size writes punch holes smaller than a segment's slab slot size (`free_slots == 0`). Instead of triggering data-copying GC, they are either reclassified to a smaller slab class (tier 3b) or reused directly by smaller / gang allocations.
+- **Gang blocks (`gang_allocs`)** allow a large write to succeed even when no single contiguous slot of size `want_aus` exists anywhere on disk. `alloc_aus_locked()` returns a `SmallRuns` list of physical runs (`PhysRun`), `flush` keeps all `PUT` records of the same request in one `MetaBatch` so crash recovery validates them atomically, and `read` gathers the runs back into the caller's buffer.
+- *(Unmapped / `DISCARD`ed logical ranges form **logical holes**: they consume zero physical AUs and read back as zeroes without disk I/O.)*
+
 ---
 
 ## 4. Write Path, Read Path, and Durability Model
