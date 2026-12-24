@@ -325,7 +325,8 @@ open_object(RawIOQueue* queue, const char* target, RawstorObject** object) {
 static int close_object(
     RawIOQueue* queue, RawstorObject* object, unsigned int failures, int* closed
 ) {
-    Result result = {0};
+    /* Outlives a return before the close is done: called once per run. */
+    static Result result = {0};
     *closed = 0;
     int res = rawstor_object_close(object, result_cb, &result);
     if (res < 0) {
