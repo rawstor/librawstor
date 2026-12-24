@@ -28,6 +28,8 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <system_error>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -133,6 +135,67 @@ bool remove_partial_files(const std::string& version_dir) {
         }
     }
     return !partial.empty();
+}
+
+rawstd::Task<void> sync_dir(rawio::Queue& queue, const std::string& path) {
+    int fd = co_await queue.open(path.c_str(), O_RDONLY | O_CLOEXEC, 0);
+    std::exception_ptr eptr;
+    try {
+        co_await queue.fsync(fd, false);
+    } catch (...) {
+        eptr = std::current_exception();
+    }
+    co_await queue.close(fd);
+    if (eptr) {
+        std::rethrow_exception(eptr);
+    }
+}
+
+// Puts a meta record at `path` whole: it is written to a file of its own, which
+// then takes the name, so that a reader, and a crash, find one record or
+// another, never a part of one. Without `replace`, a record already there stays
+// and the call fails with EEXIST. The file is one of those
+// remove_partial_files() takes for leftovers.
+rawstd::Task<void> publish_meta(
+    rawio::Queue& queue, const std::string& path, const void* data, size_t size,
+    bool replace
+) {
+    static std::atomic<uint64_t> counter{0};
+    const std::string partial = path + ".partial." + std::to_string(getpid()) +
+                                "." + std::to_string(counter.fetch_add(1));
+    int fd = co_await queue.open(
+        partial.c_str(), O_EXCL | O_CREAT | O_WRONLY | O_CLOEXEC,
+        S_IRUSR | S_IWUSR
+    );
+    std::exception_ptr eptr;
+    try {
+        size_t rval = co_await queue.pwrite(fd, data, size, 0, true);
+        if (rval != size) {
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        }
+    } catch (...) {
+        eptr = std::current_exception();
+    }
+    co_await queue.close(fd);
+    if (!eptr) {
+        if ((replace ? rename(partial.c_str(), path.c_str())
+                     : link(partial.c_str(), path.c_str())) == -1) {
+            eptr = std::make_exception_ptr(
+                std::system_error(
+                    std::exchange(errno, 0), std::generic_category()
+                )
+            );
+        }
+    }
+    if (eptr || !replace) {
+        if (unlink(partial.c_str()) == -1) {
+            errno = 0;
+        }
+    }
+    if (eptr) {
+        std::rethrow_exception(eptr);
+    }
+    co_await sync_dir(queue, std::filesystem::path(path).parent_path());
 }
 
 // The versions kept in a chunk's directory: the UUID-named subdirectories
@@ -487,51 +550,35 @@ rawstd::Task<void> Backend::create(
         std::string meta_path =
             get_target_meta_path(location_path, uuid_string, offset);
 
-        int meta_fd = co_await _queue.open(
-            meta_path.c_str(), O_EXCL | O_CREAT | O_WRONLY | O_CLOEXEC,
-            S_IRUSR | S_IWUSR
+        RawstorObjectSyncStateValue state{};
+        RawstorObjectConfig config{};
+        RawstorObjectBallot promised{};
+        RawstorObjectBallot accepted{};
+        state = RAWSTOR_OBJECT_SYNC_STATE_CLEAN;
+
+        // The placement identity (docs/mds.md, chunk_meta) is
+        // stamped now, from the caller's own spec, and never touched
+        // again -- _write_meta() below preserves it unchanged.
+        ChunkIdentity identity;
+        identity.member_role = member_role;
+        identity.width = static_cast<uint8_t>(sp.width);
+        identity.chunk_size = sp.chunk_size;
+        identity.size = sp.size;
+        identity.account = owner;
+
+        // meta_encode()'s own (shorter, variable-length) return value
+        // is NUL-padded out to a fixed META_MAX_SIZE bytes here,
+        // rather than written at its own length, so this file's own
+        // byte length stays fixed across every rewrite -- see
+        // _write_meta() below for why that matters.
+        std::string encoded =
+            meta_encode(state, config, promised, accepted, identity);
+        std::array<char, META_MAX_SIZE> disk{};
+        memcpy(disk.data(), encoded.data(), encoded.size());
+
+        co_await publish_meta(
+            _queue, meta_path, disk.data(), disk.size(), false
         );
-
-        std::exception_ptr eptr;
-        try {
-            RawstorObjectSyncStateValue state{};
-            RawstorObjectConfig config{};
-            RawstorObjectBallot promised{};
-            RawstorObjectBallot accepted{};
-            state = RAWSTOR_OBJECT_SYNC_STATE_CLEAN;
-
-            // The placement identity (docs/mds.md, chunk_meta) is
-            // stamped now, from the caller's own spec, and never touched
-            // again -- _write_meta() below preserves it unchanged.
-            ChunkIdentity identity;
-            identity.member_role = member_role;
-            identity.width = static_cast<uint8_t>(sp.width);
-            identity.chunk_size = sp.chunk_size;
-            identity.size = sp.size;
-            identity.account = owner;
-
-            // meta_encode()'s own (shorter, variable-length) return value
-            // is NUL-padded out to a fixed META_MAX_SIZE bytes here,
-            // rather than written at its own length, so this file's own
-            // byte length stays fixed across every rewrite -- see
-            // _write_meta() below for why that matters.
-            std::string encoded =
-                meta_encode(state, config, promised, accepted, identity);
-            std::array<char, META_MAX_SIZE> disk{};
-            memcpy(disk.data(), encoded.data(), encoded.size());
-
-            co_await _queue.pwrite(meta_fd, disk.data(), disk.size(), 0, true);
-        } catch (...) {
-            eptr = std::current_exception();
-        }
-        co_await _queue.close(meta_fd);
-        if (eptr) {
-            try {
-                co_await _queue.unlink(meta_path.c_str());
-            } catch (const std::system_error&) {
-            }
-            std::rethrow_exception(eptr);
-        }
     } catch (...) {
         // co_await is not permitted inside a catch handler -- stash the
         // exception and rethrow it once out of the handler, below, after
@@ -604,6 +651,9 @@ Backend::remove(const RawstdUUID&, const RawstdUUID& id, uint64_t offset) {
     if (!found) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
     }
+
+    // What a rewrite of the record interrupted by a crash has left.
+    remove_partial_files(target_dir);
 
     // Best-effort cleanup of the now-empty directory chain -- rmdir()
     // fails ENOTEMPTY, silently tolerated, the moment a sibling still
@@ -698,17 +748,14 @@ rawstd::Task<void> Backend::_write_meta(
     std::string meta_path =
         get_target_meta_path(location_path, uuid_string, offset);
 
-    // O_TRUNC would be wrong here regardless of the record carrying no
-    // size of its own: this file is fixed-size, and a short write must
-    // not leave a truncated, unparseable record behind.
-    int fd = co_await _queue.open(meta_path.c_str(), O_RDWR | O_CLOEXEC, 0);
+    int fd = co_await _queue.open(meta_path.c_str(), O_RDONLY | O_CLOEXEC, 0);
 
+    std::array<char, META_MAX_SIZE> disk{};
     std::exception_ptr eptr;
     try {
         // The placement identity is immutable once stamped at create() --
         // read the existing record first and carry it through unchanged,
         // rather than clobbering it with a zeroed one.
-        std::array<char, META_MAX_SIZE> disk{};
         size_t got = co_await _queue.pread(fd, disk.data(), disk.size(), 0);
         if (got != disk.size()) {
             rawstd_error("Malformed object meta: %s\n", meta_path.c_str());
@@ -726,11 +773,6 @@ rawstd::Task<void> Backend::_write_meta(
             &old_record_promised, &old_record_accepted, &identity
         );
 
-        // See create()'s own comment: NUL-padded out to a fixed
-        // META_MAX_SIZE bytes so this file's own byte length stays fixed
-        // across every rewrite -- required here specifically, since this
-        // is an in-place overwrite without O_TRUNC (see above).
-
         if (owner != nullptr) {
             identity.account = *owner;
         }
@@ -738,12 +780,6 @@ rawstd::Task<void> Backend::_write_meta(
             meta_encode(state, config, promised, accepted, identity);
         disk.fill('\0');
         memcpy(disk.data(), encoded.data(), encoded.size());
-
-        size_t rval =
-            co_await _queue.pwrite(fd, disk.data(), disk.size(), 0, true);
-        if (rval != disk.size()) {
-            RAWSTD_THROW_SYSTEM_ERROR(EIO);
-        }
     } catch (...) {
         eptr = std::current_exception();
     }
@@ -751,6 +787,7 @@ rawstd::Task<void> Backend::_write_meta(
     if (eptr) {
         std::rethrow_exception(eptr);
     }
+    co_await publish_meta(_queue, meta_path, disk.data(), disk.size(), true);
 }
 
 } // namespace file
@@ -823,20 +860,6 @@ rawstd::Task<void> copy_blocks(
         co_await queue.close(out_fd);
     }
     co_await queue.close(in_fd);
-    if (eptr) {
-        std::rethrow_exception(eptr);
-    }
-}
-
-rawstd::Task<void> sync_dir(rawio::Queue& queue, const std::string& path) {
-    int fd = co_await queue.open(path.c_str(), O_RDONLY | O_CLOEXEC, 0);
-    std::exception_ptr eptr;
-    try {
-        co_await queue.fsync(fd, false);
-    } catch (...) {
-        eptr = std::current_exception();
-    }
-    co_await queue.close(fd);
     if (eptr) {
         std::rethrow_exception(eptr);
     }

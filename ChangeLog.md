@@ -38,6 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Reading a `file://` copy's metadata while it is being updated no longer fails with a malformed record.
 - `rawstor testio` no longer crashes when an I/O fails while others are in flight.
 - A client no longer crashes when another writer's decision about a member it is resyncing reaches it.
 - A client that meets another writer's decision half recorded no longer freezes the chunk and fails its writes with `EIO`.

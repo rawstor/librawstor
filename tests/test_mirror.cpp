@@ -156,6 +156,12 @@ ssize_t target_set_config(
     return res < 0 ? res : (res == 1 ? 0 : -EAGAIN);
 }
 
+ssize_t target_remove(Queue& queue, const std::string& target) {
+    return rawstor::tests::sync_run(queue, [&](auto cb, void* data) {
+        return rawstor_target_remove(queue, target.c_str(), cb, data);
+    });
+}
+
 ssize_t object_close(Queue& queue, RawstorObject* object) {
     return rawstor::tests::sync_run(queue, [&](auto cb, void* data) {
         return rawstor_object_close(object, cb, data);
@@ -3590,6 +3596,40 @@ TEST(MirrorResyncTest, a_copy_left_out_by_a_recovery_gets_behind_in_sync_id) {
     EXPECT_NE(kept.config.sync_history[0], before.config.sync_history[0]);
     EXPECT_EQ(kept.config.sync_history[1], before.config.sync_history[0]);
     object_close(queue, object);
+}
+
+// A record of a file:// copy is replaced whole: a reader that has it open keeps
+// the one it opened, and a leftover of an interrupted rewrite goes with the
+// copy.
+TEST(FileMetaTest, a_record_is_never_rewritten_in_place) {
+    Queue queue(16);
+    Members members(1, "00000000-0000-7000-8000-0000000000fb");
+    RawstorObjectSpec spec{
+        .size = 1ull << 20,
+        .width = 1,
+        .chunk_size = 0,
+        .stripe_width = 0,
+        .failure_domain = 0,
+    };
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+
+    const std::string before = read_file(members.meta(0));
+    std::ifstream opened(members.meta(0), std::ios::binary);
+    ASSERT_TRUE(opened);
+    rawstor::tests::Configuration config{};
+    config.config.epoch = 7;
+    config.config.sync_history[0] = 0x1111111111111111ull;
+    ASSERT_EQ(target_set_config(queue, members.target(0), config), 0);
+
+    std::ostringstream held;
+    held << opened.rdbuf();
+    EXPECT_EQ(held.str(), before);
+    EXPECT_NE(read_file(members.meta(0)), before);
+
+    const fs::path chunk = members.meta(0).parent_path();
+    std::ofstream(chunk / "meta.partial.1.0") << "torn";
+    ASSERT_EQ(target_remove(queue, members.target_all()), 0);
+    EXPECT_FALSE(fs::exists(chunk));
 }
 
 TEST(MirrorResyncTest, a_released_heal_is_taken_over_by_a_writer_that_goes_on) {
