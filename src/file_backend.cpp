@@ -151,15 +151,31 @@ rawstd::Task<void> sync_dir(rawio::Queue& queue, const std::string& path) {
     }
 }
 
+// True if `path` still names the file open as `fd`.
+bool names_file(const std::string& path, int fd) {
+    struct stat named;
+    struct stat opened;
+    if (stat(path.c_str(), &named) == -1 || fstat(fd, &opened) == -1) {
+        errno = 0;
+        return false;
+    }
+    return named.st_dev == opened.st_dev && named.st_ino == opened.st_ino;
+}
+
 // Puts a meta record at `path` whole: it is written to a file of its own, which
 // then takes the name, so that a reader, and a crash, find one record or
-// another, never a part of one. Without `replace`, a record already there stays
-// and the call fails with EEXIST. The file is one of those
-// remove_partial_files() takes for leftovers.
+// another, never a part of one. The file is one of those remove_partial_files()
+// takes for leftovers.
+//
+// With `data_fd` of the copy's data file the record there is replaced, and only
+// while `data_path` still names that file: the call fails with ENOENT once the
+// copy is removed, whether or not it was created anew. Without it (-1) the
+// record is a new one: one already there stays and the call fails with EEXIST.
 rawstd::Task<void> publish_meta(
     rawio::Queue& queue, const std::string& path, const void* data, size_t size,
-    bool replace
+    const std::string& data_path = "", int data_fd = -1
 ) {
+    const bool replace = data_fd != -1;
     static std::atomic<uint64_t> counter{0};
     const std::string partial = path + ".partial." + std::to_string(getpid()) +
                                 "." + std::to_string(counter.fetch_add(1));
@@ -177,6 +193,12 @@ rawstd::Task<void> publish_meta(
         eptr = std::current_exception();
     }
     co_await queue.close(fd);
+    // Nothing is awaited between the check and the rename.
+    if (!eptr && replace && !names_file(data_path, data_fd)) {
+        eptr = std::make_exception_ptr(
+            std::system_error(ENOENT, std::generic_category())
+        );
+    }
     if (!eptr) {
         if ((replace ? rename(partial.c_str(), path.c_str())
                      : link(partial.c_str(), path.c_str())) == -1) {
@@ -195,7 +217,18 @@ rawstd::Task<void> publish_meta(
     if (eptr) {
         std::rethrow_exception(eptr);
     }
-    co_await sync_dir(queue, std::filesystem::path(path).parent_path());
+    try {
+        co_await sync_dir(queue, std::filesystem::path(path).parent_path());
+    } catch (...) {
+        eptr = std::current_exception();
+    }
+    if (eptr) {
+        // A creation that fails leaves no record behind.
+        if (!replace && unlink(path.c_str()) == -1) {
+            errno = 0;
+        }
+        std::rethrow_exception(eptr);
+    }
 }
 
 // The versions kept in a chunk's directory: the UUID-named subdirectories
@@ -576,9 +609,7 @@ rawstd::Task<void> Backend::create(
         std::array<char, META_MAX_SIZE> disk{};
         memcpy(disk.data(), encoded.data(), encoded.size());
 
-        co_await publish_meta(
-            _queue, meta_path, disk.data(), disk.size(), false
-        );
+        co_await publish_meta(_queue, meta_path, disk.data(), disk.size());
     } catch (...) {
         // co_await is not permitted inside a catch handler -- stash the
         // exception and rethrow it once out of the handler, below, after
@@ -625,6 +656,10 @@ Backend::remove(const RawstdUUID&, const RawstdUUID& id, uint64_t offset) {
     // transient failure (e.g. ENOBUFS from a saturated queue), possibly
     // one that hit between the two unlinks below. The chunk is missing
     // (ENOENT) only if neither file was there.
+    // What a rewrite of the record interrupted by a crash has left goes first:
+    // once the two files are gone a repeated call does not get this far.
+    remove_partial_files(get_target_dir(location_path, uuid_string, offset));
+
     bool found = false;
     try {
         co_await _queue.unlink(
@@ -651,9 +686,6 @@ Backend::remove(const RawstdUUID&, const RawstdUUID& id, uint64_t offset) {
     if (!found) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
     }
-
-    // What a rewrite of the record interrupted by a crash has left.
-    remove_partial_files(target_dir);
 
     // Best-effort cleanup of the now-empty directory chain -- rmdir()
     // fails ENOTEMPTY, silently tolerated, the moment a sibling still
@@ -748,11 +780,18 @@ rawstd::Task<void> Backend::_write_meta(
     std::string meta_path =
         get_target_meta_path(location_path, uuid_string, offset);
 
-    int fd = co_await _queue.open(meta_path.c_str(), O_RDONLY | O_CLOEXEC, 0);
+    std::string data_path = get_target_path(location_path, uuid_string, offset);
+
+    // Held until the record is published: the copy it belongs to.
+    int data_fd =
+        co_await _queue.open(data_path.c_str(), O_RDONLY | O_CLOEXEC, 0);
+    int fd = -1;
 
     std::array<char, META_MAX_SIZE> disk{};
     std::exception_ptr eptr;
     try {
+        fd = co_await _queue.open(meta_path.c_str(), O_RDONLY | O_CLOEXEC, 0);
+
         // The placement identity is immutable once stamped at create() --
         // read the existing record first and carry it through unchanged,
         // rather than clobbering it with a zeroed one.
@@ -783,11 +822,22 @@ rawstd::Task<void> Backend::_write_meta(
     } catch (...) {
         eptr = std::current_exception();
     }
-    co_await _queue.close(fd);
+    if (fd != -1) {
+        co_await _queue.close(fd);
+    }
+    if (!eptr) {
+        try {
+            co_await publish_meta(
+                _queue, meta_path, disk.data(), disk.size(), data_path, data_fd
+            );
+        } catch (...) {
+            eptr = std::current_exception();
+        }
+    }
+    co_await _queue.close(data_fd);
     if (eptr) {
         std::rethrow_exception(eptr);
     }
-    co_await publish_meta(_queue, meta_path, disk.data(), disk.size(), true);
 }
 
 } // namespace file
