@@ -32,7 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An `admin` certificate reads and writes the data of every account, so `rawstor object migrate` and `rawstor location drain` work with TLS; upgrade `rawstor-ost` to get it.
 - `sqlite3` is a build dependency: the `--without-sqlite3` option is gone, and `rawstor-mds` is always built.
 - The request that starts an operation on an mds:// object, a resize included, has changed; incompatible: upgrade `rawstor-mds` and clients together.
-- A version id of an mds:// object is used once: creating a version under an id whose earlier creation did not finish, or whose version was removed, is refused (`-ECANCELED`); incompatible: upgrade `rawstor-mds` and clients together.
+- A version id of an mds:// object is used once: creating a version under an id whose earlier creation did not finish, or whose version was removed, is refused (`-ECANCELED`), except for ids used before the upgrade that `rawstor-mds` did not record, which are not to be passed again; incompatible: upgrade `rawstor-mds` and clients together.
 - `rawstor object transfer` of an mds:// object is refused (`-EBUSY`) while a migration or a change of mirrors is not done, as during a resize.
 - A build `--without-liburing` uses the new `libc` I/O engine, with blocking calls on a thread pool, instead of the `poll()` one.
 - `rawstor_target_export()`, `rawstor_target_create_from_file()`, `rawstor_target_create_from_target()`, `rawstor_location_create_from_file()` and `rawstor_location_create_from_target()` take a `cancel` flag before the callback; incompatible: pass NULL to keep the old behaviour.

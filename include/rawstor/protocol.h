@@ -265,8 +265,9 @@ extern "C" {
 /*
  * OBJ_BEGIN_VERSION: reserves `version_id` for one creation of a version of
  * the object `id`, before it takes any copy (docs/mds.md, "Versions"). It
- * rides RawstorFrameObjOpPayload; its idempotency_key names the creation,
- * and the OBJ_COMMIT_VERSION that registers it carries the same one.
+ * rides RawstorFrameObjOpPayload; its idempotency_key names one attempt at the
+ * creation, and the OBJ_COMMIT_VERSION that registers it carries the same
+ * one.
  * -EEXIST for an object or a registered version; -ECANCELED for an id held by
  * another creation, given up, or of a removed version.
  */

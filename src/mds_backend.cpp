@@ -1592,7 +1592,7 @@ rawstd::Task<void> Backend::set_owner(
 }
 
 rawstd::Task<void> Backend::create_version(
-    const RawstdUUID& idempotency_key, const RawstdUUID& id, uint64_t,
+    const RawstdUUID&, const RawstdUUID& id, uint64_t,
     const RawstdUUID& version_id
 ) {
     if (rawstd_uuid_is_nil(&version_id)) {
@@ -1605,13 +1605,18 @@ rawstd::Task<void> Backend::create_version(
     /*
      * The id is reserved before the first copy (docs/mds.md, "Versions"): a
      * copy found under it below was taken by this call, not by an earlier one
-     * that did not live to clean up. idempotency_key is the same on every
-     * attempt of this call.
+     * that did not live to clean up.
+     *
+     * The reservation has a key of this attempt's own, not the caller's
+     * idempotency_key, which its retries repeat: a release that is not
+     * answered may reach the MDS late, when a retry holds the id and copies.
+     * No retry follows a COMMIT that was sent, so none needs it replayed.
      */
+    const RawstdUUID attempt = draw_key();
     std::exception_ptr error;
     bool reserved_unknown = false;
     try {
-        co_await _obj_begin_version(idempotency_key, id, version_id);
+        co_await _obj_begin_version(attempt, id, version_id);
     } catch (const std::system_error& e) {
         reserved_unknown = !is_permanent_backend_error(e.code().value());
         error = std::current_exception();
@@ -1620,7 +1625,7 @@ rawstd::Task<void> Backend::create_version(
         // Its answer may be all that was lost.
         if (reserved_unknown) {
             co_await _drop_version(
-                idempotency_key, id, version_id, RAWSTOR_OBJECT_VERSION_RELEASE
+                attempt, id, version_id, RAWSTOR_OBJECT_VERSION_RELEASE
             );
         }
         std::rethrow_exception(error);
@@ -1700,9 +1705,7 @@ rawstd::Task<void> Backend::create_version(
     bool unknown = false;
     if (!error) {
         try {
-            co_await _obj_commit_version(
-                idempotency_key, id, version_id, members
-            );
+            co_await _obj_commit_version(attempt, id, version_id, members);
         } catch (const std::system_error& e) {
             const int code = e.code().value();
             unknown = code != EBUSY && code != ESTALE && code != EINVAL &&
@@ -1717,7 +1720,7 @@ rawstd::Task<void> Backend::create_version(
     // Nothing was copied: the call may be repeated as it is.
     if (!copying) {
         co_await _drop_version(
-            idempotency_key, id, version_id, RAWSTOR_OBJECT_VERSION_RELEASE
+            attempt, id, version_id, RAWSTOR_OBJECT_VERSION_RELEASE
         );
         std::rethrow_exception(error);
     }

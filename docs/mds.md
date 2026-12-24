@@ -430,7 +430,8 @@ does the wrong thing. So every mutating request is made idempotent:
 
 - **`idempotency_key`.** `Slot` generates a UUID once per mutating call (create, remove,
   resize, create_version, remove_version, set_owner), before its retry loop,
-  and every attempt carries that same one. `OBJ_CREATE`, `OBJ_REMOVE`, `OBJ_BEGIN_VERSION`, `OBJ_COMMIT_VERSION`, `OBJ_REMOVE_VERSION` and `OBJ_TRANSFER`
+  and every attempt carries that same one (a version creation of an `mds://`
+  object draws its own on each attempt, [Versions](#versions-stage-2)). `OBJ_CREATE`, `OBJ_REMOVE`, `OBJ_BEGIN_VERSION`, `OBJ_COMMIT_VERSION`, `OBJ_REMOVE_VERSION` and `OBJ_TRANSFER`
   send it ([protocol](protocol.md)).
 - **The MDS records what it applied.** An `applied_mutations` table associates `idempotency_key` with the
   command, the object and the reply's result, written in the same SQLite
@@ -826,7 +827,9 @@ reconstruct scan (below).
 **A version id is used once.** A copy does not say which creation took it,
 so a creation that found one under its id could register points of different
 times as one version. The MDS therefore records the id before the first copy
-(`OBJ_BEGIN_VERSION`), for the creation named by its `idempotency_key`, and
+(`OBJ_BEGIN_VERSION`), for one attempt named by an `idempotency_key` of its own
+(a retry takes a new one, so a late release of an earlier attempt frees
+nothing), and
 refuses every other one: with `-EEXIST` while the id names a version or an
 object, otherwise with `-ECANCELED` -- after a crash of the client, and after
 the version was removed, since its removal may not reach every copy. Only a
@@ -921,7 +924,9 @@ a failed or abandoned `rawstor version create` left behind: one that died before
 it removed them, or could not reach a member to do it. Telling them apart takes
 a mark on each native copy, written once the version is registered (not
 implemented). The reservations of used version ids are lost with the database as
-well: an id used before it must not be passed to a creation again.
+well: an id used before it must not be passed to a creation again. Nor does a database of schema version 1
+record the ids of removed versions and of creations that died with their
+client: those are not to be passed again either.
 
 - **`version` in chunk identity = `version_id`** (nil = live). One namespace, no
   separate counter.
