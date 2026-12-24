@@ -880,6 +880,30 @@ rawstd::Task<uint64_t> Backend::_obj_commit_version(
     co_return out.revision;
 }
 
+rawstd::Task<void> Backend::_obj_begin_version(
+    const RawstdUUID& idempotency_key, const RawstdUUID& id,
+    const RawstdUUID& version_id
+) {
+    RawstorFrameObjOp request{
+        .head =
+            {
+                .magic = RAWSTOR_MAGIC,
+                .cmd = RAWSTOR_CMD_OBJ_BEGIN_VERSION,
+                .cid = 0,
+            },
+        .payload = {
+            .id = {}, .idempotency_key = {}, .version_id = {}, .val = 0
+        },
+    };
+    uuid_to_bytes(id, request.payload.id);
+    uuid_to_bytes(idempotency_key, request.payload.idempotency_key);
+    uuid_to_bytes(version_id, request.payload.version_id);
+
+    co_await exchange(
+        &request, sizeof(request), RAWSTOR_CMD_OBJ_BEGIN_VERSION, 0
+    );
+}
+
 rawstd::Task<std::vector<RawstdUUID>>
 Backend::_obj_list_versions(const RawstdUUID& id) {
     RawstorFrameBasic request{
@@ -911,7 +935,7 @@ Backend::_obj_list_versions(const RawstdUUID& id) {
 
 rawstd::Task<std::vector<WireVersionMember>> Backend::_obj_remove_version(
     const RawstdUUID& idempotency_key, const RawstdUUID& id,
-    const RawstdUUID& version_id, bool give_up
+    const RawstdUUID& version_id, RawstorObjectVersionRemoval removal
 ) {
     RawstorFrameObjOp request{
         .head =
@@ -921,10 +945,7 @@ rawstd::Task<std::vector<WireVersionMember>> Backend::_obj_remove_version(
                 .cid = 0,
             },
         .payload = {
-            .id = {},
-            .idempotency_key = {},
-            .version_id = {},
-            .val = give_up ? 1u : 0u
+            .id = {}, .idempotency_key = {}, .version_id = {}, .val = removal
         },
     };
     uuid_to_bytes(id, request.payload.id);
@@ -1582,6 +1603,30 @@ rawstd::Task<void> Backend::create_version(
     WireLayout layout = co_await _resolve_object(id, RawstdUUID{});
 
     /*
+     * The id is reserved before the first copy (docs/mds.md, "Versions"): a
+     * copy found under it below was taken by this call, not by an earlier one
+     * that did not live to clean up. idempotency_key is the same on every
+     * attempt of this call.
+     */
+    std::exception_ptr error;
+    bool reserved_unknown = false;
+    try {
+        co_await _obj_begin_version(idempotency_key, id, version_id);
+    } catch (const std::system_error& e) {
+        reserved_unknown = !is_permanent_backend_error(e.code().value());
+        error = std::current_exception();
+    }
+    if (error) {
+        // Its answer may be all that was lost.
+        if (reserved_unknown) {
+            co_await _drop_version(
+                idempotency_key, id, version_id, RAWSTOR_OBJECT_VERSION_RELEASE
+            );
+        }
+        std::rethrow_exception(error);
+    }
+
+    /*
      * The write barrier (docs/mds.md, "Versions"): every DATA member of
      * every chunk, frozen in parallel -- their leases tick meanwhile -- all
      * or none.
@@ -1608,7 +1653,6 @@ rawstd::Task<void> Backend::create_version(
         );
     }
     std::vector<size_t> frozen;
-    std::exception_ptr error;
     for (size_t i = 0; i < barrier.size(); ++i) {
         try {
             co_await freezes[i];
@@ -1672,6 +1716,9 @@ rawstd::Task<void> Backend::create_version(
     }
     // Nothing was copied: the call may be repeated as it is.
     if (!copying) {
+        co_await _drop_version(
+            idempotency_key, id, version_id, RAWSTOR_OBJECT_VERSION_RELEASE
+        );
         std::rethrow_exception(error);
     }
 
@@ -1682,7 +1729,9 @@ rawstd::Task<void> Backend::create_version(
      * anyone's. That also settles a commit whose outcome is unknown. Without
      * that answer the copies stay, for the reconstruct scan.
      */
-    const int answer = co_await _give_up_version(id, version_id);
+    const int answer = co_await _drop_version(
+        draw_key(), id, version_id, RAWSTOR_OBJECT_VERSION_GIVE_UP
+    );
     if (answer == EEXIST) {
         // Registered: by this call, if its commit was not answered.
         if (unknown) {
@@ -1714,8 +1763,10 @@ rawstd::Task<void> Backend::create_version(
     RAWSTD_THROW_SYSTEM_ERROR(ECANCELED);
 }
 
-rawstd::Task<int>
-Backend::_give_up_version(const RawstdUUID& id, const RawstdUUID& version_id) {
+rawstd::Task<int> Backend::_drop_version(
+    const RawstdUUID& idempotency_key, const RawstdUUID& id,
+    const RawstdUUID& version_id, RawstorObjectVersionRemoval removal
+) {
     try {
         // A connection of its own: the one in use may be what failed.
         std::shared_ptr<rawstor::Backend> backend =
@@ -1723,7 +1774,7 @@ Backend::_give_up_version(const RawstdUUID& id, const RawstdUUID& version_id) {
         std::exception_ptr error;
         try {
             co_await static_cast<Backend&>(*backend)._obj_remove_version(
-                draw_key(), id, version_id, /*give_up=*/true
+                idempotency_key, id, version_id, removal
             );
         } catch (...) {
             error = std::current_exception();
@@ -1732,14 +1783,14 @@ Backend::_give_up_version(const RawstdUUID& id, const RawstdUUID& version_id) {
         try {
             co_await backend->close();
         } catch (const std::system_error& e) {
-            rawstd_error("Version give up: %s\n", e.what());
+            rawstd_error("Version drop: %s\n", e.what());
         }
         if (error) {
             std::rethrow_exception(error);
         }
     } catch (const std::system_error& e) {
         if (e.code().value() != EEXIST) {
-            rawstd_error("Version give up: %s\n", e.what());
+            rawstd_error("Version drop: %s\n", e.what());
         }
         co_return e.code().value();
     }
@@ -1800,8 +1851,8 @@ rawstd::Task<void> Backend::_copy_version(
                 try {
                     co_await t.create_version(_queue, /*frozen=*/true);
                 } catch (const std::system_error& e) {
-                    // Taken by an earlier attempt of this same call:
-                    // version_id is unique to it.
+                    // Taken by an earlier attempt of this same call: the
+                    // MDS holds version_id for it alone.
                     if (e.code().value() != EEXIST) {
                         throw;
                     }

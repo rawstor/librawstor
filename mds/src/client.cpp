@@ -905,6 +905,24 @@ rawstd::Task<void> Client::_dispatch(
         }
         break;
     }
+    case RAWSTOR_CMD_OBJ_BEGIN_VERSION: {
+        RawstorFrameObjOpPayload payload;
+        co_await recv_all(stream, &payload, sizeof(payload));
+        int32_t res = 0;
+        try {
+            auto access = store.authorize(
+                client->_transport->peer(), head.cmd, uuid_of(payload.id), {}
+            );
+            store.begin_version(
+                uuid_of(payload.idempotency_key), uuid_of(payload.id),
+                uuid_of(payload.version_id)
+            );
+        } catch (const std::system_error& e) {
+            res = -e.code().value();
+        }
+        co_await client->_send_response(head.cmd, head.cid, res);
+        break;
+    }
     case RAWSTOR_CMD_OBJ_COMMIT_VERSION: {
         RawstorFrameObjCommitVersionPayload payload;
         co_await recv_all(stream, &payload, sizeof(payload));
@@ -978,15 +996,26 @@ rawstd::Task<void> Client::_dispatch(
                 client->_transport->peer(), head.cmd, uuid_of(payload.id), {}
             );
             std::vector<VersionMember> members;
-            if (payload.val) {
-                store.give_up_version(
-                    uuid_of(payload.id), uuid_of(payload.version_id)
-                );
-            } else {
+            switch (payload.val) {
+            case RAWSTOR_OBJECT_VERSION_REMOVE:
                 members = store.remove_version(
                     uuid_of(payload.idempotency_key), uuid_of(payload.id),
                     uuid_of(payload.version_id)
                 );
+                break;
+            case RAWSTOR_OBJECT_VERSION_GIVE_UP:
+                store.give_up_version(
+                    uuid_of(payload.id), uuid_of(payload.version_id)
+                );
+                break;
+            case RAWSTOR_OBJECT_VERSION_RELEASE:
+                store.release_version(
+                    uuid_of(payload.idempotency_key), uuid_of(payload.id),
+                    uuid_of(payload.version_id)
+                );
+                break;
+            default:
+                RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
             }
             data.resize(
                 members.size() * sizeof(RawstorFrameObjVersionMemberPayload)

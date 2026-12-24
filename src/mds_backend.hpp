@@ -174,18 +174,30 @@ private:
     rawstd::Task<std::vector<RawstdUUID>>
     _obj_list_versions(const RawstdUUID& id);
 
-    /* Unregisters and returns the member set for the fan-out destroy. With
-     * `give_up`, only burns an unregistered `version_id` (EEXIST for a
-     * registered one). */
-    rawstd::Task<std::vector<WireVersionMember>> _obj_remove_version(
+    /* Reserves `version_id` for the creation named by `idempotency_key`
+     * (EEXIST for one that is in use or ever was). */
+    rawstd::Task<void> _obj_begin_version(
         const RawstdUUID& idempotency_key, const RawstdUUID& id,
-        const RawstdUUID& version_id, bool give_up = false
+        const RawstdUUID& version_id
     );
 
-    // Has the MDS give `version_id` up: 0 once it has, or the errno it was not
-    // done with, EEXIST for a registered one.
-    rawstd::Task<int>
-    _give_up_version(const RawstdUUID& id, const RawstdUUID& version_id);
+    /* Unregisters and returns the member set for the fan-out destroy. Another
+     * `removal` answers with no members: GIVE_UP only burns an unregistered
+     * `version_id` (EEXIST for a registered one), RELEASE frees the one
+     * `idempotency_key` holds. */
+    rawstd::Task<std::vector<WireVersionMember>> _obj_remove_version(
+        const RawstdUUID& idempotency_key, const RawstdUUID& id,
+        const RawstdUUID& version_id,
+        RawstorObjectVersionRemoval removal = RAWSTOR_OBJECT_VERSION_REMOVE
+    );
+
+    // Has the MDS give `version_id` up, or release it, on a connection of its
+    // own: 0 once it has, or the errno it was not done with, EEXIST for a
+    // registered one that was to be given up.
+    rawstd::Task<int> _drop_version(
+        const RawstdUUID& idempotency_key, const RawstdUUID& id,
+        const RawstdUUID& version_id, RawstorObjectVersionRemoval removal
+    );
 
     rawstd::Task<void> _connect() override;
 
