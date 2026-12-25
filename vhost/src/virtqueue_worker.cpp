@@ -792,8 +792,7 @@ void VirtQueue::_run(
             _polling = false;
             set_kick_suppressed(false);
             if (!fatal && !_stop_requested && !_paused && _object != nullptr &&
-                _pending_reopens.empty() && _enable_count > 0 &&
-                has_avail()) {
+                _pending_reopens.empty() && _enable_count > 0 && has_avail()) {
                 try {
                     process_queue();
                 } catch (const std::exception& e) {

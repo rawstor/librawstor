@@ -1289,10 +1289,8 @@ bool Queue::poll_once() {
         if (res < 0) {
             RAWSTD_THROW_SYSTEM_ERROR(-res);
         }
-    } else if (
-        io_uring_cq_ready(&_ring) == 0 &&
-        (IO_URING_READ_ONCE(*_ring.sq.kflags) & IORING_SQ_TASKRUN)
-    ) {
+    } else if (io_uring_cq_ready(&_ring) == 0 &&
+               (IO_URING_READ_ONCE(*_ring.sq.kflags) & IORING_SQ_TASKRUN)) {
         int res = io_uring_get_events(&_ring);
         if (res < 0) {
             RAWSTD_THROW_SYSTEM_ERROR(-res);
