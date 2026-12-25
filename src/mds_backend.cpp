@@ -880,6 +880,30 @@ rawstd::Task<uint64_t> Backend::_obj_commit_version(
     co_return out.revision;
 }
 
+rawstd::Task<void> Backend::_obj_begin_version(
+    const RawstdUUID& idempotency_key, const RawstdUUID& id,
+    const RawstdUUID& version_id
+) {
+    RawstorFrameObjOp request{
+        .head =
+            {
+                .magic = RAWSTOR_MAGIC,
+                .cmd = RAWSTOR_CMD_OBJ_BEGIN_VERSION,
+                .cid = 0,
+            },
+        .payload = {
+            .id = {}, .idempotency_key = {}, .version_id = {}, .val = 0
+        },
+    };
+    uuid_to_bytes(id, request.payload.id);
+    uuid_to_bytes(idempotency_key, request.payload.idempotency_key);
+    uuid_to_bytes(version_id, request.payload.version_id);
+
+    co_await exchange(
+        &request, sizeof(request), RAWSTOR_CMD_OBJ_BEGIN_VERSION, 0
+    );
+}
+
 rawstd::Task<std::vector<RawstdUUID>>
 Backend::_obj_list_versions(const RawstdUUID& id) {
     RawstorFrameBasic request{
@@ -911,7 +935,7 @@ Backend::_obj_list_versions(const RawstdUUID& id) {
 
 rawstd::Task<std::vector<WireVersionMember>> Backend::_obj_remove_version(
     const RawstdUUID& idempotency_key, const RawstdUUID& id,
-    const RawstdUUID& version_id, bool give_up
+    const RawstdUUID& version_id
 ) {
     RawstorFrameObjOp request{
         .head =
@@ -921,10 +945,7 @@ rawstd::Task<std::vector<WireVersionMember>> Backend::_obj_remove_version(
                 .cid = 0,
             },
         .payload = {
-            .id = {},
-            .idempotency_key = {},
-            .version_id = {},
-            .val = give_up ? 1u : 0u
+            .id = {}, .idempotency_key = {}, .version_id = {}, .val = 0
         },
     };
     uuid_to_bytes(id, request.payload.id);
@@ -1625,6 +1646,14 @@ rawstd::Task<void> Backend::create_version(
     WireLayout layout = co_await _resolve_object(id, RawstdUUID{});
 
     /*
+     * The id is reserved before the first copy (docs/mds.md, "Versions"): a
+     * copy found under it below was taken by this call, not by an earlier one
+     * that did not live to clean up. A retry of this call holds the id by the
+     * same idempotency_key, and none follows one that copied anything.
+     */
+    co_await _obj_begin_version(idempotency_key, id, version_id);
+
+    /*
      * The write barrier (docs/mds.md, "Versions"): every DATA member of
      * every chunk, frozen in parallel -- their leases tick meanwhile -- all
      * or none.
@@ -1696,16 +1725,19 @@ rawstd::Task<void> Backend::create_version(
 
     // Registered only now that every member kept the barrier to the end. The
     // MDS refuses it if a chunk's members changed since they were resolved.
+    bool committing = !error;
     bool unknown = false;
-    if (!error) {
+    if (committing) {
         try {
             co_await _obj_commit_version(
                 idempotency_key, id, version_id, members
             );
         } catch (const std::system_error& e) {
+            // Only the MDS's refusals count as one. ECANCELED does not: it
+            // is the queue's own as well, with the request already sent.
             const int code = e.code().value();
             unknown = code != EBUSY && code != ESTALE && code != EINVAL &&
-                      code != ENOENT && code != EEXIST && code != ECANCELED;
+                      code != ENOENT && code != EEXIST;
             error = std::current_exception();
         }
     }
@@ -1713,33 +1745,37 @@ rawstd::Task<void> Backend::create_version(
     if (!error) {
         co_return;
     }
-    // Nothing was copied: the call may be repeated as it is.
+    // Nothing was copied: the call may be retried as it is.
     if (!copying) {
         std::rethrow_exception(error);
     }
 
     /*
-     * Another attempt under this version id could take these copies for its
-     * own, or have registered them. So the MDS is asked to give the id up,
-     * which it does for an unregistered one only, and then no copy of it is
-     * anyone's. That also settles a commit whose outcome is unknown. Without
-     * that answer the copies stay, for the reconstruct scan.
+     * The id stays this call's, so its copies are no version unless this
+     * call's commit registered them. Those of an unanswered one stay: it may
+     * be on its way still.
      */
-    const int answer = co_await _give_up_version(id, version_id);
-    if (answer == EEXIST) {
-        // Registered: by this call, if its commit was not answered.
-        if (unknown) {
+    if (unknown) {
+        if (co_await _is_registered(id, version_id)) {
             co_return;
         }
-        RAWSTD_THROW_SYSTEM_ERROR(EEXIST);
-    }
-    if (answer == 0) {
-        for (const Target& t : barrier) {
-            try {
-                co_await t.remove(_queue);
-            } catch (const std::system_error& e) {
-                if (e.code().value() != ENOENT) {
-                    rawstd_error("Version cleanup: %s\n", e.what());
+    } else {
+        // EEXIST: there is a version under this id, its copies are not to go.
+        bool registered = false;
+        try {
+            std::rethrow_exception(error);
+        } catch (const std::system_error& e) {
+            registered = e.code().value() == EEXIST && committing;
+        } catch (...) {
+        }
+        if (!registered) {
+            for (const Target& t : barrier) {
+                try {
+                    co_await t.remove(_queue);
+                } catch (const std::system_error& e) {
+                    if (e.code().value() != ENOENT) {
+                        rawstd_error("Version cleanup: %s\n", e.what());
+                    }
                 }
             }
         }
@@ -1757,16 +1793,16 @@ rawstd::Task<void> Backend::create_version(
     RAWSTD_THROW_SYSTEM_ERROR(ECANCELED);
 }
 
-rawstd::Task<int>
-Backend::_give_up_version(const RawstdUUID& id, const RawstdUUID& version_id) {
+rawstd::Task<bool>
+Backend::_is_registered(const RawstdUUID& id, const RawstdUUID& version_id) {
     try {
         // A connection of its own: the one in use may be what failed.
         std::shared_ptr<rawstor::Backend> backend =
             co_await rawstor::Backend::create(_queue, location());
         std::exception_ptr error;
         try {
-            co_await static_cast<Backend&>(*backend)._obj_remove_version(
-                draw_key(), id, version_id, /*give_up=*/true
+            co_await static_cast<Backend&>(*backend)._resolve_object(
+                id, version_id
             );
         } catch (...) {
             error = std::current_exception();
@@ -1775,18 +1811,16 @@ Backend::_give_up_version(const RawstdUUID& id, const RawstdUUID& version_id) {
         try {
             co_await backend->close();
         } catch (const std::system_error& e) {
-            rawstd_error("Version give up: %s\n", e.what());
+            rawstd_error("Version check: %s\n", e.what());
         }
         if (error) {
             std::rethrow_exception(error);
         }
     } catch (const std::system_error& e) {
-        if (e.code().value() != EEXIST) {
-            rawstd_error("Version give up: %s\n", e.what());
-        }
-        co_return e.code().value();
+        rawstd_error("Version check: %s\n", e.what());
+        co_return false;
     }
-    co_return 0;
+    co_return true;
 }
 
 rawstd::Task<void> Backend::_copy_version(
@@ -1843,8 +1877,8 @@ rawstd::Task<void> Backend::_copy_version(
                 try {
                     co_await t.create_version(_queue, /*frozen=*/true);
                 } catch (const std::system_error& e) {
-                    // Taken by an earlier attempt of this same call:
-                    // version_id is unique to it.
+                    // Taken by an earlier attempt of this same call: the
+                    // MDS holds version_id for it alone.
                     if (e.code().value() != EEXIST) {
                         throw;
                     }

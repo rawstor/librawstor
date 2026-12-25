@@ -25,7 +25,7 @@ numbers its stages separately.
 | `LIST` limited to one location of the topology, told by its URI: the objects with a slot or a version member on it | 1 | ✅ | `mds/src/store.cpp`, `rawstor_location_list_held()`, [Migration](migration.md#mds-side) |
 | `--reconstruct`: register complete versions, collect garbage | 2 | ❌ | version records are skipped |
 | Scrub: full MDS serving the same scan from its own index | — | ❌ | — |
-| `OBJ_COMMIT_VERSION` / `OBJ_REMOVE_VERSION` / `LIST_VERSIONS` | 2 | ✅ | `mds/src/client.cpp`, `src/mds_backend.cpp` |
+| `OBJ_BEGIN_VERSION` / `OBJ_COMMIT_VERSION` / `OBJ_REMOVE_VERSION` / `LIST_VERSIONS` | 2 | ✅ | `mds/src/client.cpp`, `src/mds_backend.cpp` |
 | Client-generated `version_id`, CoW in descending chunk order | 2 | ✅ | `src/mds_backend.cpp` |
 | Write barrier across a version: `FREEZE`/`THAW` on every DATA member of every chunk, with a lease | 2 | ✅ | `ost/src/freeze_gate.cpp`, `src/target.cpp`, `src/mds_backend.cpp` |
 | Native copies marked as registered, so `--reconstruct` registers only those | 2 | ❌ | [plan](#a-version-the-database-lost) |
@@ -221,7 +221,7 @@ Every chunk-level command (SET_OBJECT, RELEASE, CREATE_VERSION, META, …) and
 RESOLVE_OBJECT rides this payload; `version_id` nil means "live" -- RELEASE
 removes the live version this way, and with a non-nil `version_id` the
 same command removes that one version. Commands that never bind a version
-leave it nil. OBJ_REMOVE and OBJ_REMOVE_VERSION ride
+leave it nil. OBJ_REMOVE, OBJ_REMOVE_VERSION and OBJ_BEGIN_VERSION ride
 `RawstorFrameObjOpPayload { id[16]; idempotency_key[16]; version_id[16];
 val; }` instead (see *Idempotent mutations*).
 On-OST layout (the slot's home, also where `chunk_meta` lives). `version`
@@ -430,7 +430,7 @@ does the wrong thing. So every mutating request is made idempotent:
 
 - **`idempotency_key`.** `Slot` generates a UUID once per mutating call (create, remove,
   resize, create_version, remove_version, set_owner), before its retry loop,
-  and every attempt carries that same one. `OBJ_CREATE`, `OBJ_REMOVE`, `OBJ_COMMIT_VERSION`, `OBJ_REMOVE_VERSION` and `OBJ_TRANSFER`
+  and every attempt carries that same one. `OBJ_CREATE`, `OBJ_REMOVE`, `OBJ_BEGIN_VERSION`, `OBJ_COMMIT_VERSION`, `OBJ_REMOVE_VERSION` and `OBJ_TRANSFER`
   send it ([protocol](protocol.md)).
 - **The MDS records what it applied.** An `applied_mutations` table associates `idempotency_key` with the
   command, the object and the reply's result, written in the same SQLite
@@ -449,9 +449,10 @@ does the wrong thing. So every mutating request is made idempotent:
   - *resize*: an [operation](#resize), which a later resize of the same size
     joins and finishes.
   - *remove*: destroys the chunks of the returned layout (`ENOENT` tolerated).
-  - *version*: a CoW copy that already exists (`EEXIST`) was taken by an
-    earlier attempt (the `version_id` is unique to the call); the commit then
-    replays.
+  - *version*: a retry holds the reservation by the same `idempotency_key`; none
+    follows one that copied anything ([Versions](#versions-stage-2)). A CoW
+    copy that already exists (`EEXIST`) was taken by a repeat of the same
+    request to that member.
   - *version remove*: destroys the replayed member set.
 
 ### Resize
@@ -512,7 +513,8 @@ reserved ranges per role:
 0x00, 0x07  session:     SET_OBJECT, HANDSHAKE         // every role
 0x01..  data:            READ, WRITE, DISCARD, ALLOCATE, RELEASE, FLUSH
 0x40..  object (MDS):    OBJ_CREATE, RESOLVE_OBJECT, OBJ_REMOVE,
-                         OBJ_COMMIT_VERSION, OBJ_REMOVE_VERSION,
+                         OBJ_BEGIN_VERSION, OBJ_COMMIT_VERSION,
+                         OBJ_REMOVE_VERSION,
                          OBJ_TRANSFER, OST_REGISTER, RESOLVE_MEMBERSHIP,
                          OBJ_OPERATION_*, OBJ_PLAN_*
 ```
@@ -777,6 +779,9 @@ a hole in):
 
 ```
 create_version(id, version_id):
+  MDS:    OBJ_BEGIN_VERSION -> reserve version_id for this creation, before any
+                             copy is taken; EEXIST for a registered version,
+                             ECANCELED for any other id already used
   client: FREEZE every IN-SYNC member of every chunk     (point-in-time barrier; in parallel,
           all chunks before the first CoW)                  token = version_id, lease 30 s)
   OST*:   FREEZE -> new writes wait, admitted ones drain, the member is flushed, then it answers
@@ -785,7 +790,8 @@ create_version(id, version_id):
                                                            out, the call fails)
   MDS:    OBJ_COMMIT_VERSION -> add objects[version_id] with origin_id = id and the
                              descriptor at commit, and slots for the IN-SYNC set
-                             revision++ -- EEXIST for any UUID already in objects,
+                             revision++ -- ECANCELED unless this creation holds
+                             the reservation, EEXIST for a registered one,
                              EINVAL for a nil version_id (reserved for the live version),
                              ESTALE once a chunk's members changed since they were resolved
   read:   client SET_OBJECT(id, version_id) -> OST serves that version
@@ -799,6 +805,8 @@ sequenceDiagram
     participant B as OST b (IN-SYNC)
     participant M as rawstor-mds
     Note over C: version_id generated by the client
+    C->>M: OBJ_BEGIN_VERSION(id, version_id)
+    M-->>C: reserved
     C->>A: FREEZE(version_id): hold writes, drain, flush
     C->>B: FREEZE(version_id): hold writes, drain, flush
     A-->>C: frozen
@@ -815,6 +823,17 @@ sequenceDiagram
 A crash before commit leaves unregistered native versions on the OSTs —
 the same garbage class as a crashed deletion, reconciled by the
 reconstruct scan (below).
+
+**A version id is used once.** A copy does not say which creation took it,
+so a creation that found one under its id could register points of different
+times as one version. The MDS therefore records the id before the first copy
+(`OBJ_BEGIN_VERSION`), for the creation named by its `idempotency_key`, which
+its retries repeat, and
+refuses every other one: with `-EEXIST` while the id names a version or an
+object, otherwise with `-ECANCELED` -- after a crash of the client, and after
+the version was removed, since its removal may not reach every copy. No id is
+freed: after a failed creation another one is used. The record goes with the
+object.
 
 ### The write barrier
 
@@ -869,18 +888,16 @@ of one member may be connected to any of them.
   membership record each copy was taken under, and the MDS refuses it
   (`-ESTALE`) once another one is published: a member added since holds no
   copy, and one that left and came back no longer does.
-- **A version that is not registered leaves no copies.** When copying or a
-  `THAW` fails, the MDS refuses the commit, or its answer is lost, the client
-  asks the MDS, on a connection of its own, to give the version id up
-  (`OBJ_REMOVE_VERSION`, `val` = 1). The MDS does so only for an unregistered
-  one, and accepts no commit of it afterwards, so no other call under that id
-  -- a concurrent one, or a repeat -- can register what is then destroyed. A
-  registered one is answered with `-EEXIST` and keeps its copies: a call whose
-  commit was not answered has then succeeded. Copies are destroyed only on
-  that answer; without one -- the MDS cannot be reached, or does not show the
-  object to the caller -- they stay. The call fails for good (`-ECANCELED`
-  where the cause could pass), and another version id is the way to try again;
-  the version list says whether a commit of unknown outcome went through.
+- **A failed creation removes its copies.** When copying or a `THAW` fails, or
+  the MDS refuses the commit, the client destroys them: the id is reserved for
+  this creation, so no other call can have registered them. When the answer to
+  the commit is lost or the call is cancelled while it waits for it
+  (`-ECANCELED`, which the MDS answers too), the client asks the MDS, on a connection of its own,
+  whether the version is there: if it is, the call has succeeded; if not, or if
+  the MDS cannot be asked, the copies stay, as the commit may still arrive. A
+  call that copied anything and failed does so for good (`-ECANCELED` where the
+  cause could pass), and another version id is the way to try again; the
+  version list says whether a commit of unknown outcome went through.
 - **A bare `CREATE_VERSION`** (no `FREEZE` before it, e.g. an older client)
   takes the same barrier itself for the length of the call, so the OST never
   snapshots under a write either way; only the cross-member and cross-chunk
@@ -903,7 +920,9 @@ rebuilds the version records from the OSTs, cannot tell those from copies that
 a failed or abandoned `rawstor version create` left behind: one that died before
 it removed them, or could not reach a member to do it. Telling them apart takes
 a mark on each native copy, written once the version is registered (not
-implemented).
+implemented). `--reconstruct` keeps the used version ids of the objects it rebuilds, taken
+from the database it replaces. Without that database they are lost as
+well: an id used before it must not be passed to a creation again.
 
 - **`version` in chunk identity = `version_id`** (nil = live). One namespace, no
   separate counter.
@@ -973,13 +992,9 @@ implemented).
   open, which needs the quorum of its members unless `RAWSTOR_FORCE` lifts
   it, and the version's frozen state, DIRTY because versions are taken
   mid-session, is never recovered from.
-- **The id can never alias a leftover of a crashed attempt**, without any
-  reservation step: `version_id` is a client-generated UUID (like every
-  other id in this design), not a monotonic counter with a "next" value
-  a crash could leave pointing at something already used. `OBJ_COMMIT_VERSION`
-  itself is the only uniqueness check that's needed — the `versions`
-  table's own primary key rejects a duplicate `(id, version_id)` with
-  `EEXIST`.
+- **The id never aliases a leftover of a crashed attempt:** it is reserved
+  before the first copy (`OBJ_BEGIN_VERSION`, above), and a used one is not
+  reserved again.
 - **Chunks are CoW'd in descending index order** (chunk 0 last). A crashed
   attempt therefore always leaves a hole at the low indices, and the
   reconstruct scan can never mistake a partial leftover for a complete

@@ -263,13 +263,22 @@ extern "C" {
 #define RAWSTOR_CMD_OBJ_PLAN_RELEASES 0x55
 #define RAWSTOR_CMD_OBJ_PLAN_RELEASED 0x56
 /*
+ * OBJ_BEGIN_VERSION: reserves `version_id` for one creation of a version of
+ * the object `id`, before it takes any copy (docs/mds.md, "Versions"). It
+ * rides RawstorFrameObjOpPayload; its idempotency_key names the creation, and
+ * the OBJ_COMMIT_VERSION that registers it carries the same one.
+ * -EEXIST for an object or a registered version; -ECANCELED for an id held by
+ * another creation or of a removed version. The id is never freed.
+ */
+#define RAWSTOR_CMD_OBJ_BEGIN_VERSION 0x57
+/*
  * An OST's own requests about the copies ended plans left on it, both riding
  * RawstorFrameOstRelease (docs/migration.md, "Releases an OST collects"):
  * RELEASES answers with a RawstorFrameOstReleaseEntry per copy still to be
  * released, RELEASED reports the copy of one plan gone.
  */
-#define RAWSTOR_CMD_OST_RELEASES 0x57
-#define RAWSTOR_CMD_OST_RELEASED 0x58
+#define RAWSTOR_CMD_OST_RELEASES 0x58
+#define RAWSTOR_CMD_OST_RELEASED 0x59
 
 typedef uint16_t RawstorCommandType;
 
@@ -759,8 +768,8 @@ struct RawstorFrameSyncReplyPayload {
  * Object (MDS) wire structs -- docs/mds.md, "Wire protocol" /
  * "MDS data model": a whole, possibly multi-chunk mds:// object. RESOLVE_OBJECT
  * rides RawstorFrameBasicPayload (object_id = id, version_id = the bound
- * version, nil = live); OBJ_REMOVE and OBJ_REMOVE_VERSION ride
- * RawstorFrameObjOpPayload below; OBJ_CREATE and OBJ_COMMIT_VERSION have
+ * version, nil = live); OBJ_REMOVE, OBJ_REMOVE_VERSION and OBJ_BEGIN_VERSION
+ * ride RawstorFrameObjOpPayload below; OBJ_CREATE and OBJ_COMMIT_VERSION have
  * their own payloads.
  */
 
@@ -821,9 +830,9 @@ struct RawstorFrameObjCreatedPayload {
 } RAWSTOR_PACKED;
 
 /*
- * OBJ_REMOVE / OBJ_REMOVE_VERSION request payload: the object, the
- * idempotency_key of this mutation, and the command's own argument
- * (`version_id` = the version for OBJ_REMOVE_VERSION; unused fields are
+ * OBJ_REMOVE / OBJ_REMOVE_VERSION / OBJ_BEGIN_VERSION request payload: the
+ * object, the idempotency_key of this mutation, and the command's own
+ * argument (`version_id` = the version for the last two; unused fields are
  * 0/nil).
  */
 struct RawstorFrameObjOpPayload {
@@ -927,9 +936,7 @@ struct RawstorFrameResolveMembership {
  * OBJ_REMOVE_VERSION rides RawstorFrameObjOpPayload (id, idempotency_key,
  * version_id = the version to remove); its response payload is `res`
  * RawstorFrameObjVersionMemberPayload records: what was registered, for the
- * fan-out destroy. With `val` = 1 it gives up a version id that is not
- * registered, so that no commit of it is accepted any more, and answers with
- * no records; -EEXIST for a registered one, which stays.
+ * fan-out destroy. The version id stays used; `val` is 0.
  */
 struct RawstorFrameObjCommitVersionPayload {
     uint8_t id[16];

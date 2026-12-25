@@ -34,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An `admin` certificate reads and writes the data of every account, so `rawstor object migrate` and `rawstor location drain` work with TLS; upgrade `rawstor-ost` to get it.
 - `sqlite3` is a build dependency: the `--without-sqlite3` option is gone, and `rawstor-mds` is always built.
 - The request that starts an operation on an mds:// object, a resize included, has changed; incompatible: upgrade `rawstor-mds` and clients together.
+- A version id of an mds:// object is used once: creating a version under an id whose earlier creation did not finish, or whose version was removed, is refused (`-ECANCELED`); incompatible: upgrade `rawstor-mds` and clients together.
 - `rawstor object transfer` of an mds:// object is refused (`-EBUSY`) while a migration or a change of mirrors is not done, as during a resize.
 - A build `--without-liburing` uses the new `libc` I/O engine, with blocking calls on a thread pool, instead of the `poll()` one.
 - `rawstor_target_export()`, `rawstor_target_create_from_file()`, `rawstor_target_create_from_target()`, `rawstor_location_create_from_file()` and `rawstor_location_create_from_target()` take a `cancel` flag before the callback; incompatible: pass NULL to keep the old behaviour.
@@ -52,6 +53,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `rawstor testio` no longer crashes when an I/O fails while others are in flight.
 - A client no longer crashes when another writer's decision about a member it is resyncing reaches it.
 - A client that meets another writer's decision half recorded no longer freezes the chunk and fails its writes with `EIO`.
+- A version created again under the same id after a client crash no longer mixes copies of different times.
 - A version of a mirrored object is taken on its current copies only, not on one left out of the sync set.
 - `rawstor-ost` no longer removes a version after another request found it taken, when the first one outlived its write barrier.
 - A server that is back after a restart is used at once, not after the rest of the retry backoff (up to 30 seconds), during which writes and the heal of a copy stood still.
