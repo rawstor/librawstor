@@ -5449,4 +5449,50 @@ TEST(
     object_close(queue, object);
 }
 
+/*
+ * When multiple copies are in sync and no reference copy is pinned,
+ * consecutive reads rotate across them so load spreads across mirrors.
+ */
+TEST(MirrorOstTest, reads_round_robin_across_in_sync_copies) {
+    Queue queue(16);
+    rawstor::tests::Server server1(8846, 256);
+    rawstor::tests::Server server2(8847, 256);
+    std::string target =
+        "ost://127.0.0.1:8846/00000000-0000-7000-8000-0000000000c4,"
+        "ost://127.0.0.1:8847/00000000-0000-7000-8000-0000000000c4";
+    const RawstorFrameMetaPayload legacy = clean_legacy_meta();
+
+    {
+        rawstor::tests::Session s(server1);
+        s.cmd_set_object(RAWSTOR_MAGIC, 0, 0);
+        s.cmd_meta(RAWSTOR_MAGIC, 1, 0, legacy);
+        s.cmd_read(RAWSTOR_MAGIC, 2, "aaa1", 4);
+        s.cmd_read(RAWSTOR_MAGIC, 3, "aaa2", 4);
+        s.cmd_leave(RAWSTOR_MAGIC, 4, 0);
+    }
+    {
+        rawstor::tests::Session s(server2);
+        s.cmd_set_object(RAWSTOR_MAGIC, 0, 0);
+        s.cmd_meta(RAWSTOR_MAGIC, 1, 0, legacy);
+        s.cmd_read(RAWSTOR_MAGIC, 2, "bbb1", 4);
+        s.cmd_read(RAWSTOR_MAGIC, 3, "bbb2", 4);
+        s.cmd_leave(RAWSTOR_MAGIC, 4, 0);
+    }
+
+    RawstorObject* object = nullptr;
+    ASSERT_EQ(target_open(queue, target, &object), 0);
+
+    std::string data(4, '\0');
+    object_read(queue, object, data.data(), data.size(), 0);
+    EXPECT_EQ(data, "aaa1");
+    object_read(queue, object, data.data(), data.size(), 0);
+    EXPECT_EQ(data, "bbb1");
+    object_read(queue, object, data.data(), data.size(), 0);
+    EXPECT_EQ(data, "aaa2");
+    object_read(queue, object, data.data(), data.size(), 0);
+    EXPECT_EQ(data, "bbb2");
+
+    object_close_clean(queue, object);
+}
+
 } // unnamed namespace

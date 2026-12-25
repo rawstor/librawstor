@@ -5868,10 +5868,16 @@ rawstd::Task<size_t> Chunk::_read(
         }
     }
     // Until the copies are made equal, the reference is the one to trust.
+    // Otherwise rotate across in-sync copies so reads spread across mirrors.
     const size_t reference = _control->reference();
     auto first = std::find(order.begin(), order.end(), reference);
     if (first != order.end()) {
         std::rotate(order.begin(), first, first + 1);
+    } else if (order.size() > 1) {
+        const size_t start = _read_cursor++ % order.size();
+        if (start != 0) {
+            std::rotate(order.begin(), order.begin() + start, order.end());
+        }
     }
     std::vector<size_t> head;
     std::vector<size_t> tail;
