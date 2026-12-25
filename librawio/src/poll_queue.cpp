@@ -1166,5 +1166,17 @@ void Queue::wait_timeout(unsigned int msec) {
     _wait_timeout(msec);
 }
 
+bool Queue::poll_once() {
+    try {
+        _wait_timeout(0);
+        return true;
+    } catch (const std::system_error& e) {
+        if (e.code().value() == ETIME) {
+            return false;
+        }
+        throw;
+    }
+}
+
 } // namespace poll
 } // namespace rawio

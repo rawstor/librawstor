@@ -246,10 +246,7 @@ public:
 
     void wait_timeout(unsigned int msec) override;
 
-    bool poll_once() override {
-        submit();
-        return false;
-    }
+    bool poll_once() override;
 };
 
 } // namespace libc

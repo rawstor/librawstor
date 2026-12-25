@@ -1006,6 +1006,26 @@ void Queue::wait_timeout(unsigned int msec) {
     _wait(std::min<unsigned int>(msec, INT_MAX));
 }
 
+bool Queue::poll_once() {
+    submit();
+    _reap_pool();
+    _reap_timers();
+    _poll(0);
+    _reap_pool();
+    _reap_timers();
+
+    if (_cq.empty()) {
+        return false;
+    }
+
+    while (!_cq.empty()) {
+        Completion completion = std::move(_cq.front());
+        _cq.pop_front();
+        _dispatch(completion);
+    }
+    return true;
+}
+
 void Queue::_attach(
     rawio::Event* event, std::coroutine_handle<> h, size_t* value, int* error
 ) noexcept {

@@ -190,7 +190,7 @@ public:
 
     void wait_timeout(unsigned int msec) override;
 
-    bool poll_once() override { return false; }
+    bool poll_once() override;
 };
 
 } // namespace poll
