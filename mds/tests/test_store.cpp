@@ -2427,7 +2427,7 @@ TEST_F(
     peer.permissions({RAWSTOR_ROLE_MANAGER, {}});
     error(EACCES, [&] { store.authorize(&peer, RAWSTOR_CMD_OBJ_TRANSFER); });
     // The commands of operations and plans take what a resize takes; an account
-    // starts no operation but a change of the number of mirrors.
+    // starts any operation but a drain.
     for (RawstorCommandType command :
          {RAWSTOR_CMD_OBJ_OPERATION_ABORT, RAWSTOR_CMD_OBJ_OPERATION_FINISH,
           RAWSTOR_CMD_OBJ_PLAN_CREATE, RAWSTOR_CMD_OBJ_PLAN_RENEW,
@@ -2451,17 +2451,17 @@ TEST_F(
         );
     };
     start(OperationType::mirrors);
-    error(EACCES, [&] { start(OperationType::migrate); });
+    start(OperationType::migrate);
     error(EACCES, [&] { start(OperationType::drain); });
     error(EACCES, [&] { start(std::nullopt); });
-    // The migration an administrator started is not the owner's to abort or
+    // The drain an administrator started is not the owner's to abort or
     // finish.
     const RawstdUUID slot_ost =
         store.open(object, RawstdUUID{}).chunks[0][0].ost_id;
     Operation move;
     move.id = make_id();
     move.object = object;
-    move.type = OperationType::migrate;
+    move.type = OperationType::drain;
     move.from = slot_ost;
     const Operation migration = store.operation_start(RawstdUUID{}, move);
     for (RawstorCommandType command :

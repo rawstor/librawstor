@@ -820,11 +820,11 @@ balancer daemon over the same code would be a later consumer, not another
 mechanism.
 
 With mTLS the executor needs the data access of a writer (`SET_OBJECT`,
-`READ`, `WRITE`), since it fills a new copy itself. A migration or a drain
-takes an `admin` certificate, which has it for the objects of every account
-([Security](security.md#roles-and-permissions-per-command)); a change of
-mirrors may also be run with a `manager` certificate of the account. An added
-copy belongs to the account of the object, whoever runs the command.
+`READ`, `WRITE`), since it fills a new copy itself. A migration or a change of
+mirrors takes a `manager` certificate of the account, or an `admin` one, which
+has it for the objects of every account
+([Security](security.md#roles-and-permissions-per-command)). An added copy
+belongs to the account of the object, whoever runs the command.
 
 - A bounded number of chunks in flight (`RAWSTOR_OPTS_RECONFIGURE_PARALLEL`); every step idempotent,
   so a killed executor is resumed by the same command from the plan in the MDS
@@ -1111,9 +1111,10 @@ and the objects of a test stand are replaced together.
 ## Permissions and capacity
 
 - **Who may do what** ([Accounts](accounts.md)): changing the number of mirrors
-  of an object is an operation on the object, allowed to its owner like resize.
-  Migrating a disk and draining a location choose locations and are allowed to
-  the provider administrator only; an account cannot name a location. Each versioned
+  of an object and migrating it are operations on the object, allowed to its
+  owner like resize; a migration may name the location it leaves and the one it
+  goes to. The `DRAIN` operation is allowed to the provider administrator only.
+  Each versioned
   `RESOLVE_OBJECT` uses the ordinary object authorization and returns slots only
   for the requested chunk of that object.
 - **Capacity.** Adding mirrors multiplies the space an object takes; copied

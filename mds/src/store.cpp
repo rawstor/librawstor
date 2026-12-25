@@ -1000,18 +1000,15 @@ ObjectStore::Access ObjectStore::authorize(
     if (!result.permissions || (required && !(result.permissions & required))) {
         RAWSTD_THROW_SYSTEM_ERROR(EACCES);
     }
-    // Choosing locations is the provider administrator's.
-    const auto chooses_locations = [](OperationType type) {
-        return type == OperationType::migrate || type == OperationType::drain;
-    };
+    // Draining a location is the provider administrator's.
     if (command == RAWSTOR_CMD_OBJ_OPERATION_START &&
-        (!operation_type || chooses_locations(*operation_type))) {
+        (!operation_type || *operation_type == OperationType::drain)) {
         RAWSTD_THROW_SYSTEM_ERROR(EACCES);
     }
     if (command == RAWSTOR_CMD_OBJ_OPERATION_ABORT ||
         command == RAWSTOR_CMD_OBJ_OPERATION_FINISH) {
         const std::optional<Operation> current = operation(object);
-        if (current && chooses_locations(current->type)) {
+        if (current && current->type == OperationType::drain) {
             RAWSTD_THROW_SYSTEM_ERROR(EACCES);
         }
     }
