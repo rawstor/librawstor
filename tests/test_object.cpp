@@ -353,6 +353,26 @@ TEST(ObjectVersionTest, remove_version_uncommitted_returns_enoent) {
     EXPECT_EQ(target_remove(*queue, target), 0);
 }
 
+// A removed version's id is not used again: a copy its removal did not reach
+// would pass for the new version's.
+TEST(ObjectVersionTest, a_removed_version_id_is_not_used_again) {
+    rawstor::tests::ObjectEnv env(8776, 8777);
+    std::string target =
+        object_target(env, "018f4e2a-3000-7000-8000-000000000004");
+    const char* version_id = "018f4e2a-3000-7000-8000-0000000000fe";
+
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(4);
+
+    RawstorObjectSpec spec = one_chunk_spec();
+    ASSERT_EQ(target_create(*queue, target, spec), 0);
+
+    ASSERT_GE(object_create_version(*queue, target, version_id), 0);
+    ASSERT_EQ(object_remove_version(*queue, target, version_id), 0);
+    EXPECT_EQ(object_create_version(*queue, target, version_id), -ECANCELED);
+
+    EXPECT_EQ(target_remove(*queue, target), 0);
+}
+
 // LIST against the MDS: every object it knows, each as the same id-only
 // mds:// target create() used, a page at a time.
 TEST(ObjectListTest, lists_mds_objects) {

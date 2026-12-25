@@ -319,7 +319,7 @@ protected:
     }
 };
 
-// A version the MDS refuses has its id given up and leaves no copy behind; a
+// A version the MDS refuses keeps its id used and leaves no copy behind; a
 // registered one keeps its copies when a repeat of it is refused.
 TEST_F(PlanWireTest, a_refused_version_takes_its_own_copies_only) {
     std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(4);

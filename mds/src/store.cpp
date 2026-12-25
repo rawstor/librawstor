@@ -32,7 +32,7 @@ using rawstor::mdsserver::db::Database;
 using rawstor::mdsserver::db::Statement;
 using rawstor::mdsserver::db::Transaction;
 
-constexpr uint64_t SCHEMA_VERSION = 1;
+constexpr uint64_t SCHEMA_VERSION = 0;
 
 /*
  * An object has one account, its owner, recorded when it is created
@@ -71,10 +71,13 @@ constexpr const char* SCHEMA =
     "  placement_seed INTEGER NOT NULL,"
     "  revision INTEGER NOT NULL,"
     /*
-     * A version id given up: the row only keeps the id from being committed,
-     * and is no version.
+     * A version id that names no version: one a creation reserved, or a
+     * removed one. The row only keeps the id from being used again.
+     * `creation_key` is the idempotency_key of the creation that may register
+     * it, NULL for none.
      */
-    "  deleted INTEGER NOT NULL DEFAULT 0"
+    "  deleted INTEGER NOT NULL DEFAULT 0,"
+    "  creation_key BLOB"
     ");"
     /*
      * The immutable membership records of the live chunks (docs/migration.md,
@@ -858,6 +861,7 @@ ObjectStore::Access ObjectStore::authorize(
         case RAWSTOR_CMD_LIST_VERSIONS:
         case RAWSTOR_CMD_OBJ_CREATE:
         case RAWSTOR_CMD_OBJ_REMOVE:
+        case RAWSTOR_CMD_OBJ_BEGIN_VERSION:
         case RAWSTOR_CMD_OBJ_COMMIT_VERSION:
         case RAWSTOR_CMD_OBJ_REMOVE_VERSION:
         case RAWSTOR_CMD_OBJ_OPERATION_START:
@@ -913,6 +917,7 @@ ObjectStore::Access ObjectStore::authorize(
         case RAWSTOR_CMD_RESOLVE_MEMBERSHIP:
         case RAWSTOR_CMD_LIST_VERSIONS:
         case RAWSTOR_CMD_OBJ_REMOVE:
+        case RAWSTOR_CMD_OBJ_BEGIN_VERSION:
         case RAWSTOR_CMD_OBJ_COMMIT_VERSION:
         case RAWSTOR_CMD_OBJ_REMOVE_VERSION:
         case RAWSTOR_CMD_OBJ_OPERATION_START:
@@ -971,6 +976,7 @@ ObjectStore::Access ObjectStore::authorize(
         break;
     case RAWSTOR_CMD_OBJ_CREATE:
     case RAWSTOR_CMD_OBJ_REMOVE:
+    case RAWSTOR_CMD_OBJ_BEGIN_VERSION:
     case RAWSTOR_CMD_OBJ_COMMIT_VERSION:
     case RAWSTOR_CMD_OBJ_REMOVE_VERSION:
     case RAWSTOR_CMD_OBJ_OPERATION_START:
@@ -3575,6 +3581,21 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
 
     Transaction tx(*_db);
 
+    // The version ids in use stay used: their copies may still be on the
+    // OSTs, whatever becomes of the records of the versions.
+    std::vector<std::pair<RawstdUUID, RawstdUUID>> used;
+    {
+        auto select = _db->prepare(
+            "SELECT origin_id, id FROM objects WHERE origin_id IS NOT NULL;"
+        );
+        while (select->step()) {
+            std::pair<RawstdUUID, RawstdUUID> ids{};
+            select->column_uuid(0, &ids.first);
+            select->column_uuid(1, &ids.second);
+            used.push_back(ids);
+        }
+    }
+
     _db->exec(
         "DELETE FROM objects WHERE origin_id IS NOT NULL;"
         "DELETE FROM objects;"
@@ -3696,6 +3717,12 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
         }
     }
 
+    // Nothing is inserted for an object that was not rebuilt, or for an id
+    // that a rebuilt object has, which keeps it used by itself.
+    for (const auto& [origin_id, version_id] : used) {
+        _insert_version_hold(origin_id, version_id, nullptr);
+    }
+
     tx.commit();
     _digests.clear();
 
@@ -3734,7 +3761,7 @@ ObjectStore::remove(const RawstdUUID& idempotency_key, const RawstdUUID& id) {
     ObjectLayout ret = _open_layout(id, {}, true);
     RawstdUUID owner = existing_owner(*_db, id);
 
-    // The given up version ids go first: a row referencing the object keeps it.
+    // The used version ids go first: a row referencing the object keeps it.
     for (const char* sql :
          {"DELETE FROM objects WHERE origin_id = ?;",
           "DELETE FROM objects WHERE id = ?;"}) {
@@ -3814,42 +3841,69 @@ std::vector<RawstdUUID> ObjectStore::list_versions(const RawstdUUID& id) {
     return ret;
 }
 
-void ObjectStore::give_up_version(
-    const RawstdUUID& id, const RawstdUUID& version_id
+void ObjectStore::_insert_version_hold(
+    const RawstdUUID& id, const RawstdUUID& version_id,
+    const RawstdUUID* creation_key
 ) {
-    std::lock_guard<std::recursive_mutex> lock(_mutex);
-    Transaction tx(*_db);
-    if (rawstd_uuid_is_nil(&version_id)) {
-        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
-    }
-    _descriptor(id);
-    auto taken = _db->prepare(
-        "SELECT origin_id = ?, deleted FROM objects WHERE id = ?;"
-    );
-    taken->bind_blob(1, id.bytes, sizeof(id.bytes))
-        .bind_blob(2, version_id.bytes, sizeof(version_id.bytes));
-    if (taken->step()) {
-        // An object, or what another object holds, is neither a version of
-        // this one nor given up for it.
-        if (!taken->column_int64(0)) {
-            RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
-        }
-        if (!taken->column_int64(1)) {
-            RAWSTD_THROW_SYSTEM_ERROR(EEXIST);
-        }
-        return;
-    }
     auto insert = _db->prepare(
         "INSERT INTO objects"
         " (id, origin_id, account_id, logical_size, chunk_size, width,"
-        " failure_domain, stripe_width, placement_seed, revision, deleted)"
-        " SELECT ?, id, account_id, 0, chunk_size, width, failure_domain,"
-        " stripe_width, placement_seed, 0, 1 FROM objects WHERE id = ?;"
+        " failure_domain, stripe_width, placement_seed, revision, deleted,"
+        " creation_key)"
+        " SELECT ?1, id, account_id, 0, chunk_size, width, failure_domain,"
+        " stripe_width, placement_seed, 0, 1, ?3 FROM objects WHERE id = ?2"
+        " AND NOT EXISTS (SELECT 1 FROM objects WHERE id = ?1);"
     );
     insert->bind_blob(1, version_id.bytes, sizeof(version_id.bytes))
-        .bind_blob(2, id.bytes, sizeof(id.bytes))
-        .step();
+        .bind_blob(2, id.bytes, sizeof(id.bytes));
+    // A parameter left unbound is NULL.
+    if (creation_key) {
+        insert->bind_blob(3, creation_key->bytes, sizeof(creation_key->bytes));
+    }
+    insert->step();
+}
+
+void ObjectStore::begin_version(
+    const RawstdUUID& idempotency_key, const RawstdUUID& id,
+    const RawstdUUID& version_id
+) {
+    std::lock_guard<std::recursive_mutex> lock(_mutex);
+    Transaction tx(*_db);
+    if (rawstd_uuid_is_nil(&version_id) ||
+        rawstd_uuid_is_nil(&idempotency_key)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    _descriptor(id);
+    auto taken = _db->prepare("SELECT deleted FROM objects WHERE id = ?;");
+    taken->bind_blob(1, version_id.bytes, sizeof(version_id.bytes));
+    if (taken->step()) {
+        // A repeat of the request that holds it is answered as the first was.
+        if (_holds_version(idempotency_key, id, version_id)) {
+            return;
+        }
+        // EEXIST only for what is there: an id that names nothing is not to
+        // be taken for a version made earlier.
+        if (taken->column_int64(0)) {
+            RAWSTD_THROW_SYSTEM_ERROR(ECANCELED);
+        }
+        RAWSTD_THROW_SYSTEM_ERROR(EEXIST);
+    }
+    _insert_version_hold(id, version_id, &idempotency_key);
     tx.commit();
+}
+
+bool ObjectStore::_holds_version(
+    const RawstdUUID& idempotency_key, const RawstdUUID& id,
+    const RawstdUUID& version_id
+) {
+    auto select = _db->prepare(
+        "SELECT 1 FROM objects"
+        " WHERE id = ? AND origin_id = ? AND deleted AND creation_key = ?;"
+    );
+    select->bind_blob(1, version_id.bytes, sizeof(version_id.bytes))
+        .bind_blob(2, id.bytes, sizeof(id.bytes))
+        .bind_blob(3, idempotency_key.bytes, sizeof(idempotency_key.bytes));
+    return select->step();
 }
 
 uint64_t ObjectStore::commit_version(
@@ -3864,13 +3918,20 @@ uint64_t ObjectStore::commit_version(
         return ResultReader(*recorded).get<uint64_t>();
     }
 
-    {
-        auto given_up =
-            _db->prepare("SELECT 1 FROM objects WHERE id = ? AND deleted;");
-        given_up->bind_blob(1, version_id.bytes, sizeof(version_id.bytes));
-        if (given_up->step()) {
-            RAWSTD_THROW_SYSTEM_ERROR(ECANCELED);
+    if (rawstd_uuid_is_nil(&version_id)) {
+        rawstd_error("A nil version_id is the live version\n");
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+
+    /* Only the creation that holds the id registers it. */
+    if (!_holds_version(idempotency_key, id, version_id)) {
+        auto registered =
+            _db->prepare("SELECT 1 FROM objects WHERE id = ? AND NOT deleted;");
+        registered->bind_blob(1, version_id.bytes, sizeof(version_id.bytes));
+        if (registered->step()) {
+            RAWSTD_THROW_SYSTEM_ERROR(EEXIST);
         }
+        RAWSTD_THROW_SYSTEM_ERROR(ECANCELED);
     }
 
     if (plan_in_flight(*_db, id)) {
@@ -3880,11 +3941,6 @@ uint64_t ObjectStore::commit_version(
     ObjectDescriptor descriptor = _descriptor(id);
     uint64_t nchunks =
         nchunks_of(descriptor.logical_size, descriptor.chunk_size);
-
-    if (rawstd_uuid_is_nil(&version_id)) {
-        rawstd_error("A nil version_id is the live version\n");
-        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
-    }
 
     /*
      * Every chunk must be covered: an unreadable version is never
@@ -3930,15 +3986,16 @@ uint64_t ObjectStore::commit_version(
     uint64_t revision = descriptor.revision + 1;
 
     {
-        auto insert = _db->prepare(
-            "INSERT INTO objects"
-            " (id, origin_id, account_id, logical_size, chunk_size, width,"
-            " failure_domain, stripe_width, placement_seed, revision)"
-            " SELECT ?, id, account_id, logical_size, chunk_size, width,"
-            " failure_domain, stripe_width, placement_seed, ?"
-            " FROM objects WHERE id = ?;"
+        // The size and the policy are the object's as they are now.
+        auto update = _db->prepare(
+            "UPDATE objects SET (account_id, logical_size, chunk_size, width,"
+            " failure_domain, stripe_width, placement_seed, revision, deleted,"
+            " creation_key) = (SELECT account_id, logical_size, chunk_size, "
+            "width,"
+            " failure_domain, stripe_width, placement_seed, ?2, 0, NULL"
+            " FROM objects WHERE id = ?3) WHERE id = ?1;"
         );
-        insert->bind_blob(1, version_id.bytes, sizeof(version_id.bytes))
+        update->bind_blob(1, version_id.bytes, sizeof(version_id.bytes))
             .bind_int64(2, revision)
             .bind_blob(3, id.bytes, sizeof(id.bytes))
             .step();
@@ -4044,8 +4101,14 @@ std::vector<VersionMember> ObjectStore::remove_version(
         }
     }
 
-    auto del = _db->prepare("DELETE FROM objects WHERE id = ?;");
-    del->bind_blob(1, version_id.bytes, sizeof(version_id.bytes)).step();
+    // The row stays: a copy the fan-out destroy does not reach must not be
+    // taken by another creation under the same id.
+    for (const char* sql :
+         {"DELETE FROM slots WHERE object_id = ?;",
+          "UPDATE objects SET deleted = 1 WHERE id = ?;"}) {
+        auto stmt = _db->prepare(sql);
+        stmt->bind_blob(1, version_id.bytes, sizeof(version_id.bytes)).step();
+    }
 
     ResultWriter w;
     w.put(static_cast<uint64_t>(ret.size()));

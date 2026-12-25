@@ -174,18 +174,23 @@ private:
     rawstd::Task<std::vector<RawstdUUID>>
     _obj_list_versions(const RawstdUUID& id);
 
-    /* Unregisters and returns the member set for the fan-out destroy. With
-     * `give_up`, only burns an unregistered `version_id` (EEXIST for a
-     * registered one). */
-    rawstd::Task<std::vector<WireVersionMember>> _obj_remove_version(
+    /* Reserves `version_id` for the creation named by `idempotency_key`
+     * (EEXIST for one that is in use or ever was). */
+    rawstd::Task<void> _obj_begin_version(
         const RawstdUUID& idempotency_key, const RawstdUUID& id,
-        const RawstdUUID& version_id, bool give_up = false
+        const RawstdUUID& version_id
     );
 
-    // Has the MDS give `version_id` up: 0 once it has, or the errno it was not
-    // done with, EEXIST for a registered one.
-    rawstd::Task<int>
-    _give_up_version(const RawstdUUID& id, const RawstdUUID& version_id);
+    /* Unregisters and returns the member set for the fan-out destroy. */
+    rawstd::Task<std::vector<WireVersionMember>> _obj_remove_version(
+        const RawstdUUID& idempotency_key, const RawstdUUID& id,
+        const RawstdUUID& version_id
+    );
+
+    // Whether the MDS has `version_id` as a version, asked on a connection of
+    // its own: false as well if it could not be asked.
+    rawstd::Task<bool>
+    _is_registered(const RawstdUUID& id, const RawstdUUID& version_id);
 
     rawstd::Task<void> _connect() override;
 

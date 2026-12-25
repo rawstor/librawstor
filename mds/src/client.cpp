@@ -905,6 +905,24 @@ rawstd::Task<void> Client::_dispatch(
         }
         break;
     }
+    case RAWSTOR_CMD_OBJ_BEGIN_VERSION: {
+        RawstorFrameObjOpPayload payload;
+        co_await recv_all(stream, &payload, sizeof(payload));
+        int32_t res = 0;
+        try {
+            auto access = store.authorize(
+                client->_transport->peer(), head.cmd, uuid_of(payload.id), {}
+            );
+            store.begin_version(
+                uuid_of(payload.idempotency_key), uuid_of(payload.id),
+                uuid_of(payload.version_id)
+            );
+        } catch (const std::system_error& e) {
+            res = -e.code().value();
+        }
+        co_await client->_send_response(head.cmd, head.cid, res);
+        break;
+    }
     case RAWSTOR_CMD_OBJ_COMMIT_VERSION: {
         RawstorFrameObjCommitVersionPayload payload;
         co_await recv_all(stream, &payload, sizeof(payload));
@@ -977,17 +995,13 @@ rawstd::Task<void> Client::_dispatch(
             auto access = store.authorize(
                 client->_transport->peer(), head.cmd, uuid_of(payload.id), {}
             );
-            std::vector<VersionMember> members;
             if (payload.val) {
-                store.give_up_version(
-                    uuid_of(payload.id), uuid_of(payload.version_id)
-                );
-            } else {
-                members = store.remove_version(
-                    uuid_of(payload.idempotency_key), uuid_of(payload.id),
-                    uuid_of(payload.version_id)
-                );
+                RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
             }
+            std::vector<VersionMember> members = store.remove_version(
+                uuid_of(payload.idempotency_key), uuid_of(payload.id),
+                uuid_of(payload.version_id)
+            );
             data.resize(
                 members.size() * sizeof(RawstorFrameObjVersionMemberPayload)
             );
