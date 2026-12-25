@@ -1056,6 +1056,8 @@ answers it `-ESTALE`; a blank copy a newer plan has just allocated names none.
 So the OST takes the lock of the copy's record and only then asks the MDS
 again about that one plan. While the MDS lists the release, it places no copy
 of the chunk on that OST, so the copy under the name is the one left behind.
+`ALLOCATE` takes the same lock: a release reported while the OST is removing
+the copy lets a new plan place one there, which is created after the removal.
 A `file://` location has nobody to do this: its copies wait for a later run.
 
 A copy of a plan the MDS does not know is in no list and is never removed this

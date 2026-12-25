@@ -1440,6 +1440,11 @@ rawstd::Task<void> Slot::create(
     rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
 
     try {
+        // A removal under way, remove_owed()'s above all, is of the copy that
+        // was there before this one.
+        std::shared_ptr<CopyState> member =
+            co_await _lock_copy_state(id, offset);
+        RecordLockGuard guard{member->record};
         MetaCache::Write write(_meta_cache.get(), id, offset);
         co_await _with_retry(
             func_name, trace_event, &Backend::create, new_idempotency_key(), id,
