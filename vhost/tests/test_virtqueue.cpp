@@ -243,6 +243,35 @@ TEST_F(VirtQueueTest, ShouldNotifyWithEventIdxSkipsUnrelatedCompletions) {
     EXPECT_FALSE(vq.should_notify(true));
 }
 
+TEST_F(VirtQueueTest, ShouldNotifyWithEventIdxTracksBatchedPushes) {
+    vq.push(0, 1);
+    EXPECT_TRUE(vq.should_notify(true));
+
+    // Driver wants a wakeup once used->idx passes 2; three pushes arrive
+    // before a single batched should_notify() (old_idx=1 -> new_idx=4).
+    mem.avail->ring[kQueueSize] = 2;
+    vq.push(1, 1);
+    vq.push(2, 1);
+    vq.push(3, 1);
+    EXPECT_TRUE(vq.should_notify(true));
+
+    // Subsequent push without driver advancing used_event must not re-fire.
+    vq.push(4, 1);
+    EXPECT_FALSE(vq.should_notify(true));
+}
+
+TEST_F(VirtQueueTest, HasAvailReflectsRingState) {
+    EXPECT_FALSE(vq.has_avail());
+
+    uint8_t buf[4] = {};
+    mem.set_desc(0, buf, sizeof(buf), VRING_DESC_F_WRITE);
+    mem.publish_avail(0);
+    EXPECT_TRUE(vq.has_avail());
+
+    ASSERT_NE(vq.pop(IdentityTranslator()), nullptr);
+    EXPECT_FALSE(vq.has_avail());
+}
+
 TEST_F(VirtQueueTest, SetVringBaseSeedsAvailConsumerPosition) {
     vq.set_vring_base(3);
     EXPECT_EQ(vq.last_avail_idx(), 3);

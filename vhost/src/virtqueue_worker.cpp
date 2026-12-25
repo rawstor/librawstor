@@ -34,10 +34,29 @@
 
 #include <cerrno>
 #include <cstring>
+#include <ctime>
 
 #define VIRTIO_BLK_SECTOR_BITS 9
 
 namespace {
+
+inline uint64_t monotonic_ns() noexcept {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull +
+           static_cast<uint64_t>(ts.tv_nsec);
+}
+
+inline void cpu_pause() noexcept {
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#endif
+}
+
+constexpr uint64_t POLL_MIN_NS = 4000;
+constexpr uint64_t POLL_MAX_NS = 32768;
 
 using rawstor::vhost::Device;
 using rawstor::vhost::VirtQueue;
@@ -658,8 +677,14 @@ void VirtQueue::_run(
 
     ready.set_value();
 
+    uint64_t poll_ns = 0;
+    uint64_t polled_ns = 0;
+
     while (!_stop_requested) {
+        uint64_t wait_start = monotonic_ns();
         int res = rawio_wait(_queue);
+        uint64_t block_ns = monotonic_ns() - wait_start;
+        flush_notify();
         // process_queue() is suppressed while a reopen is pending, so
         // _inflight only drains from here. Outside any dispatch of
         // _queue, so close_object()/open_object() may spin it.
@@ -706,6 +731,81 @@ void VirtQueue::_run(
                 "vhost: vq %zu: rawio_wait failed: %s\n", _index, strerror(-res)
             );
             break;
+        }
+
+        // Adapt polling window (matching QEMU AioContext poll-max-ns=32768):
+        // grow when events arrive within POLL_MAX_NS so busy workloads stay in
+        // user space without kick VMEXITs; shrink back to 0 on longer waits so
+        // low-QD and idle workloads do not waste CPU spinning.
+        if (polled_ns + block_ns <= POLL_MAX_NS) {
+            poll_ns = std::min(POLL_MAX_NS, std::max(poll_ns * 2, POLL_MIN_NS));
+        } else if (poll_ns <= POLL_MIN_NS) {
+            poll_ns = 0;
+        } else {
+            poll_ns /= 2;
+        }
+        polled_ns = 0;
+
+        if (poll_ns > 0 && !_stop_requested && !_paused && _object != nullptr &&
+            _pending_reopens.empty() && _enable_count > 0 && _ring.mapped()) {
+            _polling = true;
+            set_kick_suppressed(true);
+            uint64_t last_active = monotonic_ns();
+            bool fatal = false;
+            while (!_stop_requested && !_paused && _object != nullptr &&
+                   _pending_reopens.empty() && _enable_count > 0 &&
+                   _ring.mapped()) {
+                bool active = false;
+                if (has_avail()) {
+                    try {
+                        process_queue();
+                    } catch (const std::exception& e) {
+                        rawstd_error(
+                            "vhost: error processing virtqueue: %s\n", e.what()
+                        );
+                    }
+                    active = true;
+                }
+                int pres = rawio_poll_once(_queue);
+                if (pres > 0) {
+                    flush_notify();
+                    active = true;
+                } else if (pres < 0 && pres != -EINTR) {
+                    rawstd_error(
+                        "vhost: vq %zu: rawio_poll_once failed: %s\n", _index,
+                        strerror(-pres)
+                    );
+                    fatal = true;
+                    break;
+                }
+                if (active) {
+                    last_active = monotonic_ns();
+                } else {
+                    cpu_pause();
+                    uint64_t elapsed = monotonic_ns() - last_active;
+                    if (elapsed >= poll_ns) {
+                        polled_ns = elapsed;
+                        break;
+                    }
+                }
+            }
+            _polling = false;
+            set_kick_suppressed(false);
+            if (!fatal && !_stop_requested && !_paused && _object != nullptr &&
+                _pending_reopens.empty() && _enable_count > 0 &&
+                has_avail()) {
+                try {
+                    process_queue();
+                } catch (const std::exception& e) {
+                    rawstd_error(
+                        "vhost: error processing virtqueue: %s\n", e.what()
+                    );
+                }
+            }
+            flush_notify();
+            if (fatal) {
+                break;
+            }
         }
     }
 
@@ -784,7 +884,7 @@ void VirtQueue::complete_request(const DescChain& chain, uint32_t len) {
         log_chain(*log, chain);
     }
     push(head, len, log.get());
-    notify(_device->event_idx_negotiated());
+    _notify_pending = true;
 
     --_inflight;
     _release_drain_waiters();

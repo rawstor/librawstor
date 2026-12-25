@@ -1283,6 +1283,28 @@ void Queue::wait_timeout(unsigned int msec) {
     _dispatch();
 }
 
+bool Queue::poll_once() {
+    if (io_uring_sq_ready(&_ring)) {
+        int res = io_uring_submit(&_ring);
+        if (res < 0) {
+            RAWSTD_THROW_SYSTEM_ERROR(-res);
+        }
+    } else if (
+        io_uring_cq_ready(&_ring) == 0 &&
+        (IO_URING_READ_ONCE(*_ring.sq.kflags) & IORING_SQ_TASKRUN)
+    ) {
+        int res = io_uring_get_events(&_ring);
+        if (res < 0) {
+            RAWSTD_THROW_SYSTEM_ERROR(-res);
+        }
+    }
+    if (io_uring_cq_ready(&_ring) == 0) {
+        return false;
+    }
+    _dispatch();
+    return true;
+}
+
 void Queue::_attach(
     rawio::Event* event, std::coroutine_handle<> h, size_t* value, int* error
 ) noexcept {
