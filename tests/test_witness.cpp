@@ -246,11 +246,14 @@ TEST_F(WitnessTest, an_allocation_waits_for_the_removal_of_an_owed_copy) {
         run(*queue, rawstor::Slot::create(*queue, rawstd::URI(a.uri())));
     auto executor =
         run(*queue, rawstor::Slot::create(*queue, rawstd::URI(a.uri())));
+    // create() takes its arguments by reference and outlives the expression
+    // that starts it here.
+    const RawstdUUID owner = rawstor::tests::default_owner();
     std::optional<rawstd::Task<void>> allocation;
     auto owed = [&]() -> rawstd::Task<bool> {
-        allocation.emplace(executor->create(
-            id, 0, spec, RAWSTOR_MEMBER_DATA, rawstor::tests::default_owner()
-        ));
+        allocation.emplace(
+            executor->create(id, 0, spec, RAWSTOR_MEMBER_DATA, owner)
+        );
         // Long enough for an allocation that nothing holds back.
         co_await queue->timeout(100000);
         co_return true;
