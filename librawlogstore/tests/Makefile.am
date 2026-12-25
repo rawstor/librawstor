@@ -1,4 +1,4 @@
-noinst_PROGRAMS = test_all test_boundaries
+noinst_PROGRAMS = test_all test_boundaries test_wal_crash
 
 
 AM_CXXFLAGS = $(GENERIC_CXXFLAGS) \
@@ -28,8 +28,13 @@ test_boundaries_SOURCES = test_boundaries.cpp test_devices.cpp test_devices.hpp
 test_boundaries_CXXFLAGS = $(test_all_CXXFLAGS)
 test_boundaries_LDADD = $(test_all_LDADD)
 
+test_wal_crash_SOURCES = test_wal_crash.cpp test_devices.cpp test_devices.hpp
+test_wal_crash_CXXFLAGS = $(test_all_CXXFLAGS)
+test_wal_crash_LDADD = $(test_all_LDADD)
+
 test: all
 	./test_all
 	./test_boundaries
+	./test_wal_crash
 
 .PHONY: test

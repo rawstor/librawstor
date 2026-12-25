@@ -122,6 +122,8 @@ rawstd::Task<std::unique_ptr<Store>> Store::open(
             }
             if (!cand.journal_seed)
                 continue;
+            if ((cand.sb_seqno & 1) != static_cast<uint64_t>(i))
+                continue;
             if (cand.checksum == compute_sb_checksum(cand)) {
                 if (!found || cand.sb_seqno > best.sb_seqno) {
                     best = cand;

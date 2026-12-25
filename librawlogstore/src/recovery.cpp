@@ -419,6 +419,9 @@ Store::Impl::replay_meta_log(rawio::Queue& q, const Superblock& sb) {
                     if (static_cast<MetaOp>(pb.recs[0].op) ==
                         MetaOp::LINK_NEXT_SEG) {
                         next_seg = static_cast<uint32_t>(pb.recs[0].aux0);
+                        if (next_seg >= total_segments_ ||
+                            visited_segs.contains(next_seg))
+                            co_return false;
                         pb.linked_next_seg = next_seg;
                     }
                 } else if (pb.flags == batch_flag_dense_region) {
