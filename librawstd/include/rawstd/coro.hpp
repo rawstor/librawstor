@@ -964,8 +964,8 @@ public:
  * the operation -- e.g. rawio_accept_multishot(). Mirrors the shape of
  * librawio's own internal pull-streams (rawio::AcceptStream/PollStream/
  * RecvStream: `while (auto x = co_await stream.next())`), but over the C
- * ABI rather than librawio's internal Queue, for code (ost/, vhost/,
- * vhost-qemu/) that only ever sees that C ABI.
+ * ABI rather than librawio's internal Queue, for code (ost/, vhost/)
+ * that only ever sees that C ABI.
  *
  * Same construction discipline as CallbackAwaitable<T>: a named local in
  * the coroutine body that submits the multishot op, whose address is

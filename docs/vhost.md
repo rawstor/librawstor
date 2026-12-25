@@ -107,8 +107,7 @@ requests are done. The destination's `rawstor-vhost` opens the same object
 ahead of time but writes only after that hand-over; both processes
 holding the object open meanwhile is what [multi-attach](multiattach.md)
 covers for mirrored objects.
-`rawstor-vhost-qemu` gets this from libvhost-user; `rawstor-vduse` has no
-dirty page logging.
+`rawstor-vduse` has no dirty page logging.
 
 ## Packaging and QEMU access
 

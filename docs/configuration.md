@@ -173,7 +173,7 @@ repeated with the same mode, but changing the mode afterwards raises
 `RuntimeError`.
 
 `--insecure` on the command line of `rawstor`, `rawstor-ost`, `rawstor-mds`,
-`rawstor-vhost`, `rawstor-vduse` and `rawstor-vhost-qemu` runs a process without
+`rawstor-vhost` and `rawstor-vduse` runs a process without
 TLS: its connections are plaintext and **no peer is authenticated**, so every
 peer that can reach a port can do everything. A program that links
 librawstor sets `RawstorOpts::insecure`. Use it for a storage network that no

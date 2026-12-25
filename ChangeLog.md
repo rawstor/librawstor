@@ -36,6 +36,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A build `--without-liburing` uses the new `libc` I/O engine, with blocking calls on a thread pool, instead of the `poll()` one.
 - `rawstor_target_export()`, `rawstor_target_create_from_file()`, `rawstor_target_create_from_target()`, `rawstor_location_create_from_file()` and `rawstor_location_create_from_target()` take a `cancel` flag before the callback; incompatible: pass NULL to keep the old behaviour.
 
+### Removed
+
+- `rawstor-vhost-qemu`, the alternative vhost-user backend on QEMU's `libvhost-user`; use `rawstor-vhost`.
+
 ### Fixed
 
 - A writer no longer freezes a chunk when it meets another writer's unfinished change while one member does not answer.
@@ -60,6 +64,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An open object recovers once the members return after a lost write quorum: reads no longer fail with `ESTALE`, and writes resume without reopening it.
 - Closing an object while a heal completes no longer leaves its copies to be healed again at the next open.
 - A witness can be created on an `lvm://` location.
+- A build outside the source tree no longer fails on the headers that `configure` generates.
 
 ## [0.3.8] - 2026-12-14
 

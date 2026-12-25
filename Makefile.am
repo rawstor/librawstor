@@ -14,7 +14,6 @@ endif
 SUBDIRS += src \
            cli \
            vhost \
-           vhost-qemu \
            ost \
            mds
 

@@ -112,7 +112,7 @@ where practical.
   `eventfd()`, `pipe2()`) outside the io_uring backend and other
   Linux-only components, or guard them with `RAWSTD_ON_LINUX`/
   `RAWSTD_ON_MACOS` from `<rawstd/gcc.h>`.
-* Don't patch vendored code (`vhost-qemu/3rdparty/`,
+* Don't patch vendored code (`src/3rdparty/`,
   `include/stdheaders/`, except to update it from upstream).
 * Include comments for complex logic. Comments describe the code as it is
   now; the history of a change belongs in the commit message.

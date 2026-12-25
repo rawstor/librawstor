@@ -97,8 +97,8 @@ test: $(builddir)/build-stamp
 	    export LD_PRELOAD="$$($(CC) -print-file-name=libasan.so):$$($(CC) -print-file-name=libstdc++.so)$${LD_PRELOAD:+:$$LD_PRELOAD}"; \
 	    export ASAN_OPTIONS="detect_odr_violation=0$${ASAN_OPTIONS:+,$$ASAN_OPTIONS}"; \
 	fi; \
-	LD_LIBRARY_PATH=$(top_srcdir)/src/.libs:$(LD_LIBRARY_PATH) \
-	DYLD_LIBRARY_PATH=$(top_srcdir)/src/.libs:$(DYLD_LIBRARY_PATH) \
+	LD_LIBRARY_PATH=$(top_builddir)/src/.libs:$(LD_LIBRARY_PATH) \
+	DYLD_LIBRARY_PATH=$(top_builddir)/src/.libs:$(DYLD_LIBRARY_PATH) \
 	$(PYTHON) -m unittest discover -s $(builddir)/tests -t $(builddir)
 endif
 
