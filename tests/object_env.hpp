@@ -3,6 +3,7 @@
 
 #include "tmp_dir.hpp"
 
+#include <filesystem>
 #include <mds/opts.hpp>
 #include <mds/store.hpp>
 #include <mds/topology.hpp>
@@ -74,6 +75,10 @@ public:
     // "mds://127.0.0.1:<mds_port>" -- every test target in this
     // environment is built under this location.
     std::string location() const;
+    // The SQLite database of the MDS.
+    std::filesystem::path mds_database() const {
+        return _mds_dir.path() / "mds.db";
+    }
     void stop_mds();
     // The OST stops answering: its connections drop and no new one is taken.
     void stop_ost();

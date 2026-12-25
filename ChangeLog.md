@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - OST clients and servers can use RDMA for reads and writes on a trusted storage network.
+- An mds:// object opened for writing replaces the members `rawstor-mds` has no address for by itself.
 
 ### Changed
 

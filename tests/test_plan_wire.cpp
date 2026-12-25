@@ -25,6 +25,7 @@
 #include <rawstd/uuid.h>
 
 #include <gtest/gtest.h>
+#include <sqlite3.h>
 
 #include <arpa/inet.h>
 #ifdef RAWSTD_ON_LINUX
@@ -1233,6 +1234,83 @@ struct MirroredObject {
         EXPECT_EQ(read(*queue, object), "again!");
     }
 };
+
+// A member the MDS has lost the address of is replaced by the object itself,
+// once it is opened for writing.
+TEST(MirrorMoveTest, an_open_object_heals_a_missing_member) {
+    MirroredObject o(3, 8910);
+    const auto before = o.layout();
+    ASSERT_EQ(before.slots.size(), 3u);
+    size_t lost = 0;
+    while (lost < 3 &&
+           rawstor::mds::slot_location(before.slots[lost]).scheme() != "file") {
+        ++lost;
+    }
+    ASSERT_LT(lost, 3u);
+    const rawstd::URI location =
+        rawstor::mds::slot_location(before.slots[lost]);
+    std::filesystem::remove_all(
+        std::filesystem::path(location.path().str()) / o.text
+    );
+    {
+        sqlite3* db = nullptr;
+        ASSERT_EQ(
+            sqlite3_open_v2(
+                o.env.mds_database().c_str(), &db, SQLITE_OPEN_READWRITE,
+                nullptr
+            ),
+            SQLITE_OK
+        );
+        sqlite3_busy_timeout(db, 5000);
+        const std::string sql =
+            "UPDATE slots SET ost_id = zeroblob(16) WHERE slot_index = " +
+            std::to_string(lost);
+        EXPECT_EQ(
+            sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr), SQLITE_OK
+        );
+        sqlite3_close(db);
+    }
+    auto missing = [&] {
+        const auto layout = o.layout();
+        return std::any_of(
+            layout.slots.begin(), layout.slots.end(),
+            [](const auto& slot) { return slot.location.empty(); }
+        );
+    };
+    ASSERT_TRUE(missing());
+
+    rawstor::Target t(rawstd::URI::uriv(o.object.c_str()));
+    auto object = run(*o.queue, t.open(*o.queue, 0));
+    auto pause = [](rawio::Queue& queue) -> rawstd::Task<void> {
+        co_await queue.timeout(20000);
+    };
+    // Written all along: the object follows the change under its writes.
+    auto put = [&](const std::string& data) {
+        EXPECT_EQ(
+            run(*o.queue, object->pwrite(data.data(), data.size(), 0, true)),
+            data.size()
+        );
+    };
+    for (int i = 0; i < 500 && missing(); ++i) {
+        put("mirror");
+        run(*o.queue, pause(*o.queue));
+    }
+    EXPECT_FALSE(missing());
+    put("after!");
+    run(*o.queue, object->close());
+    const auto after = o.layout();
+    ASSERT_EQ(after.slots.size(), 3u);
+    for (const auto& slot : after.slots) {
+        const std::string member = rawstor::mds::slot_location(slot).str();
+        EXPECT_EQ(
+            read(
+                *o.queue, member + "/" + o.text,
+                RAWSTOR_FORCE | RAWSTOR_READONLY
+            ),
+            "after!"
+        ) << member;
+    }
+}
 
 // A mirrored chunk on four locations: its member `leaving_index` is replaced,
 // whether a copy or the witness of an even width.

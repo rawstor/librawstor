@@ -544,6 +544,18 @@ The witness follows the parity of the width: 2 → 3 replaces the witness by a
 data copy in one change, 3 → 2 does the reverse, 1 → 2 adds a copy and a witness,
 2 → 1 removes both.
 
+### Healing by the client
+
+An object opened for writing with no flags that meets a chunk with a member
+without an address starts the change to its own width itself, once for the
+open, beside its I/O. It needs `manage` on the object; a `close` cancels the
+run ([Stopping a run](#stopping-a-run)). What cannot be replaced, and a
+refusal, are logged and left for the next open. A member whose location is
+known is not replaced this way, whether it answers or not.
+
+The copy is made by the client, at `RAWSTOR_OPTS_COPY_RATE`, which by default
+does not limit it.
+
 ### Resize
 
 `rawstor object resize` is an operation too: the MDS places the new chunks at

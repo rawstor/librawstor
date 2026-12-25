@@ -2143,9 +2143,10 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     if (!reachable) {
         std::rethrow_exception(eptr);
     }
-    // A fresh MDS open can start directly on the settled successor.
-    // A conflicting physical target has no such membership evidence.
-    if (other && !followed && !matches_published) {
+    // A fresh MDS open can start directly on the settled successor, and the
+    // executor of a change on the members the registers name, which the MDS
+    // confirms. A conflicting physical target has no such evidence.
+    if (other && !followed && !matches_published && !membership) {
         rawstd_error(
             "Chunk already open for writing in this process on other "
             "locations\n"

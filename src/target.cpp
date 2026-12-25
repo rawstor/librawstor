@@ -2693,7 +2693,7 @@ Target::open(rawio::Queue& queue, int flags) const {
 
     if (chunks.size() == 1) {
         co_return std::unique_ptr<Object>(new SingleChunkObject(
-            queue, last_id, last_version_id, size, std::move(last)
+            queue, last_id, last_version_id, size, flags, std::move(last)
         ));
     }
 
