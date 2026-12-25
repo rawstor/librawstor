@@ -891,7 +891,8 @@ of one member may be connected to any of them.
 - **A failed creation removes its copies.** When copying or a `THAW` fails, or
   the MDS refuses the commit, the client destroys them: the id is reserved for
   this creation, so no other call can have registered them. When the answer to
-  the commit is lost, the client asks the MDS, on a connection of its own,
+  the commit is lost or the call is cancelled while it waits for it
+  (`-ECANCELED`, which the MDS answers too), the client asks the MDS, on a connection of its own,
   whether the version is there: if it is, the call has succeeded; if not, or if
   the MDS cannot be asked, the copies stay, as the commit may still arrive. A
   call that copied anything and failed does so for good (`-ECANCELED` where the

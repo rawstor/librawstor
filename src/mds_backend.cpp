@@ -1690,9 +1690,11 @@ rawstd::Task<void> Backend::create_version(
                 idempotency_key, id, version_id, members
             );
         } catch (const std::system_error& e) {
+            // Only the MDS's refusals count as one. ECANCELED does not: it
+            // is the queue's own as well, with the request already sent.
             const int code = e.code().value();
             unknown = code != EBUSY && code != ESTALE && code != EINVAL &&
-                      code != ENOENT && code != EEXIST && code != ECANCELED;
+                      code != ENOENT && code != EEXIST;
             error = std::current_exception();
         }
     }
