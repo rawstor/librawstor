@@ -174,6 +174,15 @@ public:
     virtual rawstd::Task<OstRegistered>
     register_ost(const OstRegistration& registration);
 
+    // The copies the OST `ost_id` still has to release (OST_RELEASES): a page
+    // of those of the plans after `plan_id`, or with `one` that of `plan_id`
+    // alone; and the report that one is gone (OST_RELEASED). ENOTSUP but of an
+    // MDS.
+    virtual rawstd::Task<std::vector<OstRelease>>
+    ost_releases(const RawstdUUID& ost_id, const RawstdUUID& plan_id, bool one);
+    virtual rawstd::Task<void>
+    ost_released(const RawstdUUID& ost_id, const RawstdUUID& plan_id);
+
     // Creates one data or metadata-only witness member. member_role is
     // placement identity, distinct from the chunk-wide specification. `owner`
     // is the account the object belongs to (docs/accounts.md), recorded with it

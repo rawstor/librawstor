@@ -8,6 +8,8 @@
 
 #include <rawstd/logging.hpp>
 
+#include <rawstor/protocol.h>
+
 #include <algorithm>
 #include <exception>
 #include <system_error>
@@ -33,6 +35,9 @@ constexpr OstRegistered default_asked{
 
 // How long a stopping OST waits for the MDS to take note that it leaves.
 constexpr unsigned int leave_timeout_ms = 2000;
+
+// How often the releases look for the first registration.
+constexpr unsigned int unregistered_wait_ms = 100;
 
 bool cancelled(const std::exception& e) {
     auto* error = dynamic_cast<const std::system_error*>(&e);
@@ -228,10 +233,13 @@ rawstd::Task<void> Registrar::_wake_reader() {
         if (_stop_requested) {
             // Whatever the step: a sample of a large store takes long.
             for (std::optional<rawstd::Task<void>>* work :
-                 {&_heartbeat_work, &_sample_work}) {
+                 {&_heartbeat_work, &_sample_work, &_release_sleep}) {
                 if (*work && !(*work)->done()) {
                     (*work)->cancel_sticky();
                 }
+            }
+            if (_release_request != nullptr && !_release_request->done()) {
+                _release_request->cancel_sticky();
             }
             co_return;
         }
@@ -305,11 +313,173 @@ rawstd::Task<void> Registrar::_samples() {
     _sample_work.reset();
 }
 
+// A request of the releases, given a heartbeat interval like a registration:
+// a copy's record is locked while one of them is waited for.
+rawstd::Task<void> Registrar::_within_interval(rawstd::Task<void> request) {
+    rawstd::Task<void> deadline =
+        _cancel_after(request, _asked.heartbeat_interval);
+    _release_request = &request;
+    if (_stop_requested) {
+        request.cancel_sticky();
+    }
+    std::exception_ptr error;
+    try {
+        co_await request;
+    } catch (...) {
+        error = std::current_exception();
+    }
+    _release_request = nullptr;
+    deadline.cancel();
+    co_await deadline;
+    if (error) {
+        std::rethrow_exception(error);
+    }
+}
+
+rawstd::Task<void> Registrar::_ask_releases(
+    const RawstdUUID& plan_id, bool one, std::vector<OstRelease>& out
+) {
+    if (!_releases_mds) {
+        _releases_mds = co_await Slot::create(*_queue, _mds_location);
+    }
+    out = co_await _releases_mds->ost_releases(_config.id, plan_id, one);
+}
+
+rawstd::Task<void> Registrar::_report_released(const RawstdUUID& plan_id) {
+    co_await _releases_mds->ost_released(_config.id, plan_id);
+}
+
+/*
+ * The copies ended plans left in the store, a page after another. The MDS
+ * places no copy of a chunk on an OST that still has one of it to release, so
+ * a debt it names while the copy's record is locked is about the copy that is
+ * there, and not about one a newer plan made under the same name.
+ */
+rawstd::Task<void> Registrar::_release_pass() {
+    std::exception_ptr error;
+    std::unique_ptr<Slot> slot;
+    try {
+        RawstdUUID after{};
+        std::vector<OstRelease> page;
+        do {
+            co_await _within_interval(_ask_releases(after, false, page));
+            if (!page.empty() && !slot) {
+                slot = co_await Slot::create(*_queue, _store, _meta_cache);
+            }
+            for (const OstRelease& release : page) {
+                if (_stop_requested) {
+                    break;
+                }
+                after = release.plan_id;
+                RawstdUUIDString name;
+                rawstd_uuid_to_string(&release.id, &name);
+                try {
+                    const bool released = co_await slot->remove_owed(
+                        release.id, release.offset,
+                        [&]() -> rawstd::Task<bool> {
+                            std::vector<OstRelease> still;
+                            co_await _within_interval(
+                                _ask_releases(release.plan_id, true, still)
+                            );
+                            co_return !still.empty();
+                        }
+                    );
+                    if (released) {
+                        co_await _within_interval(
+                            _report_released(release.plan_id)
+                        );
+                        rawstd_info(
+                            "Released %s/%llx, left by an ended plan\n", name,
+                            (unsigned long long)release.offset
+                        );
+                        members_changed();
+                    }
+                } catch (const std::system_error& e) {
+                    // The next pass comes back to it.
+                    if (e.code().value() == ECANCELED) {
+                        throw;
+                    }
+                    rawstd_warning(
+                        "Release of %s/%llx failed: %s\n", name,
+                        (unsigned long long)release.offset, e.what()
+                    );
+                }
+            }
+        } while (page.size() == RAWSTOR_OST_RELEASE_PAGE && !_stop_requested);
+        _release_failing = false;
+    } catch (...) {
+        error = std::current_exception();
+    }
+    if (slot) {
+        try {
+            co_await slot->close();
+        } catch (const std::exception& e) {
+            if (!cancelled(e)) {
+                rawstd_warning("Closing the store: %s\n", e.what());
+            }
+        }
+    }
+    if (!error) {
+        co_return;
+    }
+    try {
+        std::rethrow_exception(error);
+    } catch (const std::exception& e) {
+        if (!_stop_requested && !_release_failing) {
+            rawstd_warning(
+                "Releasing what ended plans left: %s\n",
+                cancelled(e) ? "no answer within a heartbeat interval"
+                             : e.what()
+            );
+            _release_failing = true;
+        }
+    }
+    // Like a registration that failed: on a new connection next time.
+    if (_releases_mds) {
+        try {
+            co_await _releases_mds->close();
+        } catch (const std::exception&) {
+        }
+        _releases_mds.reset();
+    }
+}
+
+rawstd::Task<void> Registrar::_releases() {
+    while (!_stop_requested) {
+        if (_registered) {
+            co_await _release_pass();
+        }
+        if (_stop_requested) {
+            break;
+        }
+        // Short until the first registration is through.
+        const unsigned int ms =
+            _registered
+                ? _asked.heartbeat_interval
+                : std::min(_asked.heartbeat_interval, unregistered_wait_ms);
+        _release_sleep.emplace(
+            _sleep_until(Clock::now() + std::chrono::milliseconds(ms))
+        );
+        rawstd::Task<void>& sleep = *_release_sleep;
+        co_await sleep;
+    }
+    _release_sleep.reset();
+    if (_releases_mds) {
+        try {
+            co_await _releases_mds->close();
+        } catch (const std::exception&) {
+        }
+        _releases_mds.reset();
+    }
+}
+
 rawstd::Task<void> Registrar::_control() {
     rawstd::Task<void> samples = _samples();
     rawstd::Task<void> heartbeats = _heartbeats();
+    rawstd::Task<void> releases = _releases();
     co_await heartbeats;
     co_await samples;
+    co_await releases;
 
     if (_registered) {
         rawstd::Task<void> leave = _register(true);

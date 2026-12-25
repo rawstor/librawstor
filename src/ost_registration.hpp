@@ -51,6 +51,13 @@ struct OstRegistered {
     unsigned int info_refresh_delay = 0;
 };
 
+/* A copy an ended plan left on an OST, which the OST has to release. */
+struct OstRelease {
+    RawstdUUID plan_id{};
+    RawstdUUID id{};
+    uint64_t offset = 0;
+};
+
 /*
  * Splits a root-first failure domain path, "[[[dc/]row/]rack/]server", into
  * the dc, row, rack and server slots of `out`. Only the server is required;

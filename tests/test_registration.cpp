@@ -11,6 +11,8 @@
 
 #include <ost/registrar.hpp>
 
+#include "slot.hpp"
+
 #include <rawio/queue.hpp>
 
 #include <rawstd/pipe.hpp>
@@ -293,4 +295,81 @@ TEST(RegistrationTest, a_membership_is_resolved_by_its_revision) {
     EXPECT_EQ(code(id, chunk_size, layout.memberships[0].revision), ESTALE);
     // Nor is there a chunk past the end of the object.
     EXPECT_EQ(code(id, 2 * chunk_size, layout.memberships[1].revision), ENOENT);
+}
+
+// The copy a closed plan left in the store is released by the OST itself.
+TEST(RegistrationTest, an_ost_releases_what_an_ended_plan_left_on_it) {
+    Mds mds(8953, fast_opts());
+    rawstor::tests::TmpDir store;
+    Ost ost(config_of(mds), store.uri());
+    const RawstdUUID from = id_of(ost_id);
+    ASSERT_TRUE(eventually([&] {
+        return mds.store().backend_available(from);
+    }));
+
+    const char* object_name = "018f4e2a-3000-7000-8000-0000000000a2";
+    const RawstdUUID id = id_of(object_name);
+    const uint64_t chunk_size = 1ull << 20;
+    mds.store().create(
+        RawstdUUID{}, RawstdUUID{}, id, chunk_size, chunk_size,
+        rawstor::mdsserver::PlacementPolicy{
+            1, rawstor::mdsserver::Level::OST, 1, 0
+        }
+    );
+    auto queue = rawio::Queue::create(64);
+    const std::string target =
+        rawstd::URI(rawstd::URI(store.uri()), object_name).str();
+    RawstorObjectSpec spec{};
+    spec.size = chunk_size;
+    spec.width = 1;
+    spec.chunk_size = chunk_size;
+    ASSERT_EQ(
+        rawstor::tests::sync_run(
+            queue.get(),
+            [&](auto cb, void* data) {
+                return rawstor_target_create(
+                    queue.get(), target.c_str(), &spec, cb, data
+                );
+            }
+        ),
+        0
+    );
+    auto run = [&](auto task) {
+        while (!task.done()) {
+            queue->wait_timeout(1000);
+        }
+        return task.get();
+    };
+    auto slot = run(rawstor::Slot::create(*queue, rawstd::URI(store.uri())));
+    ASSERT_EQ(run(slot->meta(id, 0)).size(), 1u);
+
+    // Another OST to move to, then a move off this one with no executor left
+    // to release what it leaves.
+    rawstor::OstRegistration other;
+    other.id = id_of("00000000-0000-7000-8000-0000000000b2");
+    other.location = "ost://127.0.0.1:2";
+    other.weight = 1;
+    other.domain = "host2";
+    mds.store().register_ost(other);
+    rawstor::mdsserver::Operation ask;
+    ask.id = id_of("018f4e2a-4000-7000-8000-0000000000a2");
+    ask.object = id;
+    ask.type = rawstor::mdsserver::OperationType::migrate;
+    ask.from = from;
+    mds.store().operation_start(RawstdUUID{}, ask);
+    const auto plan = mds.store().plan_create(
+        RawstdUUID{}, id, 0, ask.id,
+        id_of("018f4e2a-5000-7000-8000-0000000000a2")
+    );
+    // Kept while the plan is in flight.
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    ASSERT_EQ(run(slot->meta(id, 0)).size(), 1u);
+    mds.store().plan_publish(RawstdUUID{}, plan.plan_id, 1);
+    mds.store().plan_close(RawstdUUID{}, plan.plan_id, 1);
+
+    EXPECT_TRUE(eventually([&] {
+        return mds.store().pending_releases(id).empty();
+    }));
+    EXPECT_THROW(run(slot->meta(id, 0)), std::system_error);
+    run(slot->close());
 }

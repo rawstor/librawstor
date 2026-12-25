@@ -656,6 +656,25 @@ public:
      */
     void plan_released(const RawstdUUID& plan_id, const RawstdUUID& ost);
 
+    /*
+     * The copies still to be released on the OST, for it to release them: a
+     * page of those of the plans after `plan_id` in the order of their ids, or
+     * with `one` that of `plan_id` alone. While one is listed no copy of its
+     * chunk is placed on the OST. Cleared with plan_released().
+     */
+    std::vector<OstRelease> ost_releases(
+        const RawstdUUID& ost, const RawstdUUID& plan_id, bool one,
+        unsigned int limit
+    );
+
+    /*
+     * Cleans up what dead executors left on the MDS (docs/migration.md, "What
+     * the MDS cleans up"): finishes the operations with no plan in flight
+     * whose lease lapsed a plan lease ago, and releases the copies ended plans
+     * left on the witness this MDS hosts.
+     */
+    void clean_up();
+
     /* The plan by its id, none for an unknown one. */
     std::optional<Plan> find_plan(const RawstdUUID& plan_id);
 

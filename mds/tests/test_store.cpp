@@ -4537,3 +4537,146 @@ TEST_F(ObjectStoreTest, an_object_is_not_transferred_while_it_is_changed) {
     const RawstdUUID owner = store.transfer(RawstdUUID{}, id, other);
     EXPECT_EQ(rawstd_uuid_cmp(&owner, &other), 0);
 }
+
+// A lease of 0 lapses at once, and the MDS that just started holds nothing
+// back.
+TEST_F(PlanTest, an_abandoned_operation_is_finished_once_it_has_no_plan) {
+    Opts opts;
+    opts.plan_lease = 0;
+    ObjectStore& store = make_hosts_store(4, opts);
+    const RawstdUUID id = make_object(store, 1);
+    const RawstdUUID a = store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
+    store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationType::migrate, 0, a)
+    );
+    const Plan plan =
+        store.plan_create(make_id(), id, 0, op_of(store, id), make_id());
+
+    // A plan in flight is not the MDS's to end.
+    store.clean_up();
+    EXPECT_EQ(store.operation(id)->state, OperationState::running);
+    EXPECT_TRUE(store.chunk_plan(id, 0));
+
+    store.plan_abort(make_id(), plan.plan_id, 1);
+    store.clean_up();
+    EXPECT_EQ(store.operation(id)->state, OperationState::done);
+}
+
+TEST_F(PlanTest, an_operation_is_abandoned_a_lease_after_its_own_lapsed) {
+    Opts opts;
+    opts.plan_lease = 200;
+    ObjectStore& store = make_hosts_store(4, opts);
+    const RawstdUUID id = make_object(store, 1);
+    store.operation_start(RawstdUUID{}, mirrors_of(id, 2));
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    store.clean_up();
+    EXPECT_EQ(store.operation(id)->state, OperationState::running);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    store.clean_up();
+    EXPECT_EQ(store.operation(id)->state, OperationState::done);
+    // Not every chunk has the width: new ones do not take it.
+    resize(store, id, 2 * chunk_size);
+    EXPECT_EQ(store.open(id, RawstdUUID{}).chunks[1].size(), 1u);
+}
+
+TEST_F(PlanTest, an_abandoned_change_of_mirrors_that_is_complete_keeps_it) {
+    Opts opts;
+    opts.plan_lease = 0;
+    ObjectStore& store = make_hosts_store(4, opts);
+    const RawstdUUID id = make_object(store, 1);
+    store.operation_start(RawstdUUID{}, mirrors_of(id, 2));
+    const Plan plan =
+        store.plan_create(make_id(), id, 0, op_of(store, id), make_id());
+    store.plan_publish(make_id(), plan.plan_id, 1);
+    store.plan_close(make_id(), plan.plan_id, 1);
+
+    store.clean_up();
+    EXPECT_EQ(store.operation(id)->state, OperationState::done);
+    // Two copies and the witness.
+    resize(store, id, 2 * chunk_size);
+    EXPECT_EQ(store.open(id, RawstdUUID{}).chunks[1].size(), 3u);
+}
+
+TEST_F(PlanTest, a_resize_is_never_taken_for_abandoned) {
+    Opts opts;
+    opts.plan_lease = 0;
+    ObjectStore& store = make_hosts_store(4, opts);
+    const RawstdUUID id = make_object(store, 1);
+    store.operation_start(RawstdUUID{}, resize_of(id, 2 * chunk_size));
+
+    store.clean_up();
+    EXPECT_EQ(store.operation(id)->state, OperationState::running);
+}
+
+TEST_F(PlanTest, an_ost_is_told_of_its_own_releases) {
+    ObjectStore& store = make_hosts_store(4);
+    std::vector<Plan> plans;
+    std::vector<RawstdUUID> added;
+    const RawstdUUID first = make_object(store, 1);
+    const RawstdUUID a = store.open(first, RawstdUUID{}).chunks[0][0].ost_id;
+    // Two chunks move off `a`.
+    for (const RawstdUUID& id : {first, make_object(store, 1)}) {
+        const RawstdUUID from =
+            store.open(id, RawstdUUID{}).chunks[0][0].ost_id;
+        store.operation_start(
+            RawstdUUID{}, operation_on(id, OperationType::migrate, 0, from)
+        );
+        const Plan plan =
+            store.plan_create(make_id(), id, 0, op_of(store, id), make_id());
+        // Nothing is owed while the plan is in flight.
+        EXPECT_TRUE(store.ost_releases(from, plan.plan_id, true, 10).empty());
+        store.plan_publish(make_id(), plan.plan_id, 1);
+        store.plan_close(make_id(), plan.plan_id, 1);
+        plans.push_back(plan);
+        added.push_back(from);
+    }
+
+    size_t owed = 0;
+    const Topology hosts = make_hosts(4);
+    for (const TopologyOST& ost : hosts.osts()) {
+        RawstdUUID after{};
+        // A page at a time, in the order of the plans' ids.
+        for (;;) {
+            const auto page = store.ost_releases(ost.id, after, false, 1);
+            if (page.empty()) {
+                break;
+            }
+            ++owed;
+            after = page[0].plan_id;
+            EXPECT_EQ(store.ost_releases(ost.id, after, true, 10).size(), 1u);
+        }
+    }
+    EXPECT_EQ(owed, 2u);
+
+    EXPECT_FALSE(store.ost_releases(a, plans[0].plan_id, true, 10).empty());
+    store.plan_released(plans[0].plan_id, a);
+    EXPECT_TRUE(store.ost_releases(a, plans[0].plan_id, true, 10).empty());
+}
+
+TEST_F(PlanTest, the_mds_releases_the_copies_left_on_its_own_witness) {
+    ObjectStore& store = make_hosts_store(2);
+    TopologyOST mds = make_ost("00000000-0000-7000-8000-000000000099", "mds");
+    mds.roles = {rawstor::mdsserver::Role::Witness};
+    store.set_local_witness(mds);
+    const RawstdUUID id = make_object(store, 2);
+    RawstorObjectSpec spec{};
+    spec.size = chunk_size;
+    spec.width = 2;
+    spec.chunk_size = chunk_size;
+    store.create_witness(RawstdUUID{}, id, 0, spec);
+
+    store.operation_start(RawstdUUID{}, mirrors_of(id, 1));
+    const Plan plan =
+        store.plan_create(make_id(), id, 0, op_of(store, id), make_id());
+    store.plan_publish(make_id(), plan.plan_id, 1);
+    store.plan_close(make_id(), plan.plan_id, 1);
+    ASSERT_EQ(store.ost_releases(mds.id, plan.plan_id, true, 10).size(), 1u);
+
+    store.clean_up();
+    EXPECT_TRUE(store.ost_releases(mds.id, plan.plan_id, true, 10).empty());
+    EXPECT_EQ(errno_of([&] { store.witness_meta(id, 0); }), ENOENT);
+    // The copy of the member that left is its OST's to release.
+    EXPECT_EQ(releases_of(store, plan).size(), 1u);
+}

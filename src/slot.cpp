@@ -1479,6 +1479,45 @@ rawstd::Task<void> Slot::remove(const RawstdUUID& id, uint64_t offset) {
     }
 }
 
+rawstd::Task<bool> Slot::remove_owed(
+    const RawstdUUID& id, uint64_t offset,
+    std::function<rawstd::Task<bool>()> owed
+) {
+    OperationGuard operation(*this);
+
+    const char* func_name = __FUNCTION__;
+    rawstd::TraceEvent trace_event =
+        RAWSTD_TRACE_EVENT('c', "%s()\n", func_name);
+    rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
+
+    try {
+        std::shared_ptr<CopyState> member =
+            co_await _lock_copy_state(id, offset);
+        RecordLockGuard guard{member->record};
+        if (!co_await owed()) {
+            _finish(t_call);
+            co_return false;
+        }
+        MetaCache::Write write(_meta_cache.get(), id, offset);
+        try {
+            co_await _with_retry(
+                func_name, trace_event, &Backend::remove, new_idempotency_key(),
+                id, offset
+            );
+        } catch (const std::system_error& e) {
+            if (e.code().value() != ENOENT) {
+                throw;
+            }
+        }
+        _copy_state(id, offset, true);
+        _finish(t_call);
+    } catch (...) {
+        _finish(t_call);
+        throw;
+    }
+    co_return true;
+}
+
 rawstd::Task<void> Slot::release(
     const RawstdUUID& id, uint64_t offset, const RawstdUUID& plan_id
 ) {
@@ -1594,6 +1633,48 @@ Slot::register_ost(const OstRegistration& registration) {
         );
         _finish(t_call);
         co_return result;
+    } catch (...) {
+        _finish(t_call);
+        throw;
+    }
+}
+
+rawstd::Task<std::vector<OstRelease>> Slot::ost_releases(
+    const RawstdUUID& ost_id, const RawstdUUID& plan_id, bool one
+) {
+    OperationGuard operation(*this);
+
+    const char* func_name = __FUNCTION__;
+    rawstd::TraceEvent trace_event =
+        RAWSTD_TRACE_EVENT('c', "%s()\n", func_name);
+    rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
+
+    try {
+        std::vector<OstRelease> result = co_await _with_retry(
+            func_name, trace_event, &Backend::ost_releases, ost_id, plan_id, one
+        );
+        _finish(t_call);
+        co_return result;
+    } catch (...) {
+        _finish(t_call);
+        throw;
+    }
+}
+
+rawstd::Task<void>
+Slot::ost_released(const RawstdUUID& ost_id, const RawstdUUID& plan_id) {
+    OperationGuard operation(*this);
+
+    const char* func_name = __FUNCTION__;
+    rawstd::TraceEvent trace_event =
+        RAWSTD_TRACE_EVENT('c', "%s()\n", func_name);
+    rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
+
+    try {
+        co_await _with_retry(
+            func_name, trace_event, &Backend::ost_released, ost_id, plan_id
+        );
+        _finish(t_call);
     } catch (...) {
         _finish(t_call);
         throw;

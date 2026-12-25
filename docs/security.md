@@ -372,6 +372,7 @@ MDS commands:
 | `LOCATION_INFO`, `LIST_LOCATIONS` | — | — | — | yes |
 | `OBJ_TRANSFER` (changes the owner of an object) | — | — | — | yes |
 | `OST_REGISTER` (enters the OST in the topology) | — | yes: its own id only | — | — |
+| `OST_RELEASES`, `OST_RELEASED` (the copies ended plans left on the OST) | — | yes: its own id only | — | — |
 
 A provider `admin` has the data access of a writer to the objects of every
 account: a migration or a drain copies data as one more writer of the chunk

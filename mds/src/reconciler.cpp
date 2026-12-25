@@ -18,7 +18,9 @@
 
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
+#include <climits>
 
 namespace rawstor {
 namespace mdsserver {
@@ -226,9 +228,32 @@ rawstd::Task<void> Reconciler::_control() {
     }
 }
 
+// Twice a plan lease, so that what a dead run left is not held much longer.
+rawstd::Task<void> Reconciler::_cleaner() {
+    const auto period = static_cast<unsigned int>(std::min<uint64_t>(
+        uint64_t{_store.opts().plan_lease} * 1000 / 2, UINT_MAX
+    ));
+    while (!_stop_requested) {
+        try {
+            co_await _queue->timeout(std::max(period, 100000u));
+        } catch (const std::system_error& e) {
+            if (e.code().value() == ECANCELED) {
+                co_return;
+            }
+            throw;
+        }
+        try {
+            _store.clean_up();
+        } catch (const std::exception& e) {
+            rawstd_warning("Cleaning up: %s\n", e.what());
+        }
+    }
+}
+
 void Reconciler::loop() {
     rawstd::Task<void> reader = _wake_reader();
     rawstd::Task<void> control = _control();
+    rawstd::Task<void> cleaner = _cleaner();
     auto pump = [this](const rawstd::Task<void>& task) {
         while (!task.done()) {
             try {
@@ -243,6 +268,9 @@ void Reconciler::loop() {
     pump(control);
     reader.cancel();
     pump(reader);
+    cleaner.cancel();
+    pump(cleaner);
+    cleaner.get();
     reader.get();
     control.get();
 }

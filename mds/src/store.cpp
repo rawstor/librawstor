@@ -187,6 +187,9 @@ constexpr const char* SCHEMA =
     " id BLOB NOT NULL, account_id BLOB NOT NULL"
     ") WITHOUT ROWID;";
 
+// The releases of its own witness the MDS does in one clean_up().
+constexpr unsigned int clean_up_batch = 256;
+
 uint64_t nchunks_of(uint64_t logical_size, uint64_t chunk_size) {
     return (logical_size + chunk_size - 1) / chunk_size;
 }
@@ -1156,6 +1159,67 @@ void renew_operation(
     }
 }
 
+// Whether every published chunk of the object has `width` DATA copies.
+bool has_width(Database& db, const RawstdUUID& object, unsigned width) {
+    auto other = db.prepare(
+        "SELECT 1 FROM chunks c WHERE c.object_id = ? AND c.published"
+        " AND (SELECT COUNT(*) FROM slots s"
+        " WHERE s.object_id = c.object_id AND s.offset = c.offset"
+        " AND s.revision = c.revision AND s.member_role = ?) != ?"
+        " LIMIT 1;"
+    );
+    other->bind_blob(1, object.bytes, sizeof(object.bytes))
+        .bind_int64(2, RAWSTOR_MEMBER_DATA)
+        .bind_int64(3, width);
+    return !other->step();
+}
+
+// Marks the operation, which has no plan in flight, done, with what that means
+// for its object. A running MIRRORS takes its width: every chunk has it.
+void finish_operation(Database& db, Operation& current) {
+    const RawstdUUID& object = current.object;
+    if (current.state == OperationState::running &&
+        current.type == OperationType::mirrors) {
+        // New chunks take the width once every chunk there is has it.
+        auto update = db.prepare(
+            "UPDATE objects SET width = ?, revision = revision + 1"
+            " WHERE id = ?;"
+        );
+        update->bind_int64(1, current.width)
+            .bind_blob(2, object.bytes, sizeof(object.bytes))
+            .step();
+    }
+    if (current.type == OperationType::resize) {
+        if (current.state == OperationState::running) {
+            auto grow = db.prepare(
+                "UPDATE objects SET logical_size = ?, revision = revision + 1"
+                " WHERE id = ?;"
+            );
+            grow->bind_int64(1, current.size)
+                .bind_blob(2, object.bytes, sizeof(object.bytes))
+                .step();
+        } else if (current.state == OperationState::aborting) {
+            // What was reserved goes: the object keeps its size.
+            for (const char* sql :
+                 {"DELETE FROM slots WHERE object_id = ?1 AND offset >="
+                  " (SELECT logical_size FROM objects WHERE id = ?1);",
+                  "DELETE FROM chunks WHERE object_id = ?1 AND offset >="
+                  " (SELECT logical_size FROM objects WHERE id = ?1);"}) {
+                auto drop = db.prepare(sql);
+                drop->bind_blob(1, object.bytes, sizeof(object.bytes)).step();
+            }
+        }
+    }
+    if (current.state != OperationState::done) {
+        current.state = OperationState::done;
+        auto update =
+            db.prepare("UPDATE operations SET state = ? WHERE object_id = ?;");
+        update->bind_int64(1, static_cast<uint64_t>(current.state))
+            .bind_blob(2, object.bytes, sizeof(object.bytes))
+            .step();
+    }
+}
+
 } // namespace
 
 RawstdUUID ObjectStore::entry_at(
@@ -1371,59 +1435,11 @@ Operation ObjectStore::operation_finish(
         RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
     }
     if (current->state == OperationState::running &&
-        current->type == OperationType::mirrors) {
-        // New chunks take the width once every chunk there is has it.
-        auto other = _db->prepare(
-            "SELECT 1 FROM chunks c WHERE c.object_id = ? AND c.published"
-            " AND (SELECT COUNT(*) FROM slots s"
-            " WHERE s.object_id = c.object_id AND s.offset = c.offset"
-            " AND s.revision = c.revision AND s.member_role = ?) != ?"
-            " LIMIT 1;"
-        );
-        other->bind_blob(1, object.bytes, sizeof(object.bytes))
-            .bind_int64(2, RAWSTOR_MEMBER_DATA)
-            .bind_int64(3, current->width);
-        if (other->step()) {
-            RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
-        }
-        auto update = _db->prepare(
-            "UPDATE objects SET width = ?, revision = revision + 1"
-            " WHERE id = ?;"
-        );
-        update->bind_int64(1, current->width)
-            .bind_blob(2, object.bytes, sizeof(object.bytes))
-            .step();
+        current->type == OperationType::mirrors &&
+        !has_width(*_db, object, current->width)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
-    if (current->type == OperationType::resize) {
-        if (current->state == OperationState::running) {
-            auto grow = _db->prepare(
-                "UPDATE objects SET logical_size = ?, revision = revision + 1"
-                " WHERE id = ?;"
-            );
-            grow->bind_int64(1, current->size)
-                .bind_blob(2, object.bytes, sizeof(object.bytes))
-                .step();
-        } else if (current->state == OperationState::aborting) {
-            // What was reserved goes: the object keeps its size.
-            for (const char* sql :
-                 {"DELETE FROM slots WHERE object_id = ?1 AND offset >="
-                  " (SELECT logical_size FROM objects WHERE id = ?1);",
-                  "DELETE FROM chunks WHERE object_id = ?1 AND offset >="
-                  " (SELECT logical_size FROM objects WHERE id = ?1);"}) {
-                auto drop = _db->prepare(sql);
-                drop->bind_blob(1, object.bytes, sizeof(object.bytes)).step();
-            }
-        }
-    }
-    if (current->state != OperationState::done) {
-        current->state = OperationState::done;
-        auto update = _db->prepare(
-            "UPDATE operations SET state = ? WHERE object_id = ?;"
-        );
-        update->bind_int64(1, static_cast<uint64_t>(current->state))
-            .bind_blob(2, object.bytes, sizeof(object.bytes))
-            .step();
-    }
+    finish_operation(*_db, *current);
     record_mutation(
         *_db, idempotency_key, MutationType::operation_finish, object, {}
     );
@@ -2541,6 +2557,128 @@ void ObjectStore::plan_released(
         .bind_blob(2, ost.bytes, sizeof(ost.bytes))
         .bind_int64(3, plan->state == PlanState::aborted ? 1 : 0)
         .step();
+    tx.commit();
+}
+
+std::vector<OstRelease> ObjectStore::ost_releases(
+    const RawstdUUID& ost, const RawstdUUID& plan_id, bool one,
+    unsigned int limit
+) {
+    std::lock_guard<std::recursive_mutex> guard(_mutex);
+    // Not of the database that is being replaced.
+    if (_reconstructing) {
+        return {};
+    }
+    auto select = _db->prepare(
+        one ? "SELECT r.plan_id, r.object_id, r.offset FROM plan_changes c"
+              " JOIN plans r ON r.plan_id = c.plan_id"
+              " WHERE c.ost_id = ? AND r.plan_id = ? AND " SQL_RELEASE_PENDING
+              " LIMIT ?;"
+            : "SELECT r.plan_id, r.object_id, r.offset FROM plan_changes c"
+              " JOIN plans r ON r.plan_id = c.plan_id"
+              " WHERE c.ost_id = ? AND r.plan_id > ? AND " SQL_RELEASE_PENDING
+              " ORDER BY r.plan_id LIMIT ?;"
+    );
+    select->bind_blob(1, ost.bytes, sizeof(ost.bytes))
+        .bind_blob(2, plan_id.bytes, sizeof(plan_id.bytes))
+        .bind_int64(3, limit);
+    std::vector<OstRelease> ret;
+    while (select->step()) {
+        OstRelease release;
+        select->column_uuid(0, &release.plan_id);
+        select->column_uuid(1, &release.id);
+        release.offset = select->column_int64(2);
+        ret.push_back(release);
+    }
+    return ret;
+}
+
+void ObjectStore::clean_up() {
+    std::lock_guard<std::recursive_mutex> guard(_mutex);
+    if (_reconstructing) {
+        return;
+    }
+
+    // The MDS's own witness is its OST, and nobody else releases for it. No
+    // copy of the chunk is placed here while its release is pending.
+    std::vector<OstRelease> own;
+    if (!rawstd_uuid_is_nil(&_local_witness)) {
+        own = ost_releases(_local_witness, RawstdUUID{}, false, clean_up_batch);
+    }
+    if (!own.empty()) {
+        Transaction tx(*_db);
+        for (const OstRelease& release : own) {
+            auto remove = _db->prepare(
+                "DELETE FROM witnesses WHERE object_id = ?"
+                " AND chunk_offset = ?;"
+            );
+            remove->bind_blob(1, release.id.bytes, sizeof(release.id.bytes))
+                .bind_int64(2, release.offset)
+                .step();
+            auto released = _db->prepare(
+                "UPDATE plan_changes SET released = 1"
+                " WHERE plan_id = ? AND ost_id = ?;"
+            );
+            released
+                ->bind_blob(
+                    1, release.plan_id.bytes, sizeof(release.plan_id.bytes)
+                )
+                .bind_blob(
+                    2, _local_witness.bytes, sizeof(_local_witness.bytes)
+                )
+                .step();
+        }
+        tx.commit();
+    }
+
+    // The leases are kept across a restart, the renewals the MDS missed while
+    // it was down are not: every run gets a lease to show itself first.
+    const std::chrono::milliseconds lease(_opts.plan_lease);
+    if (Clock::now() - _started < lease) {
+        return;
+    }
+    // A resize has no run that holds a lease, so none that can be told dead.
+    std::vector<RawstdUUID> lapsed;
+    {
+        Transaction tx(*_db, db::TransactionMode::read);
+        auto select = _db->prepare(
+            "SELECT object_id FROM operations WHERE state != ? AND type != ?"
+            " AND lease_until + ? <= ?;"
+        );
+        select->bind_int64(1, static_cast<uint64_t>(OperationState::done))
+            .bind_int64(2, static_cast<uint64_t>(OperationType::resize))
+            .bind_int64(3, _opts.plan_lease)
+            .bind_int64(4, now_ms());
+        while (select->step()) {
+            RawstdUUID object;
+            select->column_uuid(0, &object);
+            if (!plan_in_flight(*_db, object)) {
+                lapsed.push_back(object);
+            }
+        }
+        tx.commit();
+    }
+    if (lapsed.empty()) {
+        return;
+    }
+    Transaction tx(*_db);
+    for (const RawstdUUID& object : lapsed) {
+        std::optional<Operation> current = load_operation(*_db, object);
+        if (!current || current->state == OperationState::done ||
+            plan_in_flight(*_db, object)) {
+            continue;
+        }
+        // Given up with chunks left as they were: the width stays.
+        if (current->state == OperationState::running &&
+            current->type == OperationType::mirrors &&
+            !has_width(*_db, object, current->width)) {
+            current->state = OperationState::aborting;
+        }
+        finish_operation(*_db, *current);
+        RawstdUUIDString name;
+        rawstd_uuid_to_string(&object, &name);
+        rawstd_info("Finished the abandoned operation of object %s\n", name);
+    }
     tx.commit();
 }
 

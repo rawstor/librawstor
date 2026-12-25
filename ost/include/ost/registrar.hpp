@@ -16,6 +16,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace rawstor {
 
@@ -33,7 +34,9 @@ namespace ostserver {
  * start, every info interval, and one info refresh delay after the last of a
  * burst of members_changed(), and is registered at once. stop() registers the
  * OST as leaving and ends loop(); stop() and members_changed() may be called
- * from any thread, stop() from a signal handler too.
+ * from any thread, stop() from a signal handler too. While registered, it also
+ * releases, every heartbeat interval, the copies ended plans of the MDS left in
+ * the store (docs/migration.md, "Releases an OST collects").
  */
 class Registrar final {
 public:
@@ -79,6 +82,13 @@ private:
     bool _heartbeat_sleeping = false;
     std::optional<rawstd::Task<void>> _sample_work;
     bool _sample_sleeping = false;
+    // The releases, on a connection of their own to the MDS. What a stop cuts
+    // short of them is the sleep and the request to the MDS, never the removal
+    // of a copy.
+    std::unique_ptr<Slot> _releases_mds;
+    std::optional<rawstd::Task<void>> _release_sleep;
+    rawstd::Task<void>* _release_request = nullptr;
+    bool _release_failing = false;
 
     rawstd::Task<void> _sample();
     rawstd::Task<void> _register(bool leaving);
@@ -87,6 +97,13 @@ private:
     rawstd::Task<void> _wake_reader();
     rawstd::Task<void> _heartbeats();
     rawstd::Task<void> _samples();
+    rawstd::Task<void> _releases();
+    rawstd::Task<void> _release_pass();
+    rawstd::Task<void> _ask_releases(
+        const RawstdUUID& plan_id, bool one, std::vector<OstRelease>& out
+    );
+    rawstd::Task<void> _report_released(const RawstdUUID& plan_id);
+    rawstd::Task<void> _within_interval(rawstd::Task<void> request);
     rawstd::Task<void> _control();
     void _wake_up() noexcept;
 

@@ -210,6 +210,31 @@ TEST_F(WitnessTest, a_bounded_release_takes_the_copy_of_its_plan_only) {
     }
 }
 
+// A copy owed as a release goes only while the debt is confirmed, under the
+// lock of its record.
+TEST_F(WitnessTest, an_owed_copy_is_removed_only_while_it_is_owed) {
+    spec.size = 65536;
+    spec.width = 1;
+    id = new_id();
+    auto slot =
+        run(*queue, rawstor::Slot::create(*queue, rawstd::URI(a.uri())));
+    run(*queue,
+        slot->create(
+            id, 0, spec, RAWSTOR_MEMBER_DATA, rawstor::tests::default_owner()
+        ));
+    auto answer = [](bool owed) -> std::function<rawstd::Task<bool>()> {
+        return [owed]() -> rawstd::Task<bool> { co_return owed; };
+    };
+
+    EXPECT_FALSE(run(*queue, slot->remove_owed(id, 0, answer(false))));
+    EXPECT_EQ(run(*queue, slot->meta(id, 0)).size(), 1u);
+    EXPECT_TRUE(run(*queue, slot->remove_owed(id, 0, answer(true))));
+    EXPECT_THROW(run(*queue, slot->meta(id, 0)), std::system_error);
+    // Gone already: the debt is paid.
+    EXPECT_TRUE(run(*queue, slot->remove_owed(id, 0, answer(true))));
+    run(*queue, slot->close());
+}
+
 TEST_F(WitnessTest, metadata_only_creation_and_clean_close) {
     create();
     seed();
