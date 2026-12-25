@@ -1561,6 +1561,54 @@ TEST_F(ObjectStoreTest, reconstruct_keeps_absent_votes_and_counts_the_witness) {
     EXPECT_EQ(rawstd_uuid_cmp(&layout.chunks[0][2].ost_id, &witness.ost_id), 0);
 }
 
+TEST_F(ObjectStoreTest, reconstruct_fills_a_missing_member_from_the_database) {
+    auto& store = make_store();
+    const RawstdUUID ost0 = make_id(), ost1 = make_id(), id = make_id();
+    store.reconstruct(
+        {ScanRecord{ost0, id, 0, make_meta(chunk_size, 2)},
+         ScanRecord{ost1, id, 0, make_meta(chunk_size, 2)}}
+    );
+    store.reconstruct({ScanRecord{ost0, id, 0, make_meta(chunk_size, 2)}});
+    auto layout = store.open(id, {});
+    ASSERT_EQ(layout.chunks[0].size(), 2u);
+    EXPECT_EQ(rawstd_uuid_cmp(&layout.chunks[0][1].ost_id, &ost1), 0);
+    // With no copy found, the object stays.
+    store.reconstruct({});
+    EXPECT_EQ(store.open(id, {}).chunks[0].size(), 2u);
+}
+
+TEST_F(ObjectStoreTest, reconstruct_takes_the_local_witness_from_the_database) {
+    auto& store = make_store();
+    TopologyOST mds = make_ost("00000000-0000-7000-8000-000000000004", "host4");
+    mds.roles = {rawstor::mdsserver::Role::Witness};
+    store.set_local_witness(mds);
+    RecoveryScan scan;
+    scan.add(true, false, RAWSTOR_OBJECT_PHASE_SETTLED);
+    auto& m = scan.copies.front().meta;
+    m.config.source.data = 2;
+    m.config.source.witnesses = 1;
+    auto other = scan.copies.front();
+    other.ost_id = make_id();
+    scan.copies.push_back(other);
+
+    RawstorObjectSpec spec{};
+    spec.size = chunk_size;
+    spec.chunk_size = chunk_size;
+    spec.width = 2;
+    store.create_witness({}, scan.id, 0, spec);
+    bool ok = false;
+    store.sync_accept(
+        scan.id, 0, scan.copies.front().meta.accepted, {9, 1},
+        scan.copies.front().meta.config, ok
+    );
+    ASSERT_TRUE(ok);
+
+    store.reconstruct(scan.copies);
+    auto layout = store.open(scan.id, {});
+    ASSERT_EQ(layout.chunks[0].size(), 3u);
+    EXPECT_EQ(rawstd_uuid_cmp(&layout.chunks[0][2].ost_id, &mds.id), 0);
+}
+
 TEST_F(
     ObjectStoreTest, bad_memberships_leave_only_their_own_objects_unavailable
 ) {
@@ -1743,7 +1791,7 @@ TEST_F(ObjectStoreTest, reconstruct_fails_on_conflicting_identity) {
     EXPECT_THROW(store.reconstruct(records), std::system_error);
 }
 
-TEST_F(ObjectStoreTest, reconstruct_replaces_every_existing_object) {
+TEST_F(ObjectStoreTest, reconstruct_keeps_an_object_no_copy_of_which_is_found) {
     ObjectStore& store = make_store();
     RawstdUUID stale_id = make_id();
     store.create(
@@ -1763,10 +1811,8 @@ TEST_F(ObjectStoreTest, reconstruct_replaces_every_existing_object) {
     };
     store.reconstruct(records);
 
-    // reconstruct() replaces every stored object in one transaction (own
-    // doc comment, store.hpp) -- an object created before it that isn't
-    // among the scanned records is gone.
-    EXPECT_THROW(store.open(stale_id, RawstdUUID{}), std::system_error);
+    // The object stays as the database has it; its version record does not.
+    EXPECT_NO_THROW(store.open(stale_id, RawstdUUID{}));
     EXPECT_THROW(store.open(stale_id, stale_version), std::system_error);
     EXPECT_NO_THROW(store.open(rebuilt_id, RawstdUUID{}));
 }

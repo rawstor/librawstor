@@ -3516,6 +3516,61 @@ bool belongs(
     return false;
 }
 
+struct ScannedChunk;
+
+// A membership record the database that is being replaced has.
+struct SavedRecord {
+    RawstdUUID revision;
+    RawstorObjectMembershipPhase phase;
+    RawstdUUID plan_id;
+    bool published;
+    // `source` is the record's voter, `target` its prev_voter.
+    std::vector<Entry> members;
+
+    bool complete() const {
+        return std::none_of(members.begin(), members.end(), [](const Entry& e) {
+            return rawstd_uuid_is_nil(&e.ost);
+        });
+    }
+
+    bool has(const RawstdUUID& ost) const {
+        return std::any_of(members.begin(), members.end(), [&](const Entry& e) {
+            return rawstd_uuid_cmp(&e.ost, &ost) == 0;
+        });
+    }
+
+    void restore(Database& db, const RawstdUUID& id, uint64_t offset) const {
+        std::vector<const Entry*> ordered;
+        for (const Entry& member : members) {
+            ordered.push_back(&member);
+        }
+        insert_record(
+            db, id, offset, revision, phase, plan_id, ordered,
+            [](const Entry& e) { return e.source; },
+            [](const Entry& e) { return e.target; }, true
+        );
+    }
+};
+
+// What the database has of an object.
+struct SavedObject {
+    RawstdUUID account;
+    uint64_t logical_size;
+    uint64_t chunk_size;
+    unsigned int width;
+    uint64_t failure_domain;
+    uint64_t stripe_width;
+    uint64_t placement_seed;
+    uint64_t revision;
+    std::map<uint64_t, std::vector<SavedRecord>> chunks;
+
+    // The record that names every member of the chunk the scan has found: the
+    // one of the revision the copies have accepted, or the published one for
+    // a chunk whose copies have accepted none. A record that misses a member
+    // itself adds nothing to the scan.
+    const SavedRecord* find(uint64_t offset, const ScannedChunk* chunk) const;
+};
+
 struct ScannedChunk {
     std::vector<const ScanRecord*> copies;
     const RawstorObjectMeta* latest = nullptr;
@@ -3630,6 +3685,48 @@ struct ScannedChunk {
         );
     }
 };
+
+const SavedRecord*
+SavedObject::find(uint64_t offset, const ScannedChunk* chunk) const {
+    const auto records = chunks.find(offset);
+    if (records == chunks.end()) {
+        return nullptr;
+    }
+    for (const SavedRecord& record : records->second) {
+        if (!record.complete()) {
+            continue;
+        }
+        if (!chunk) {
+            if (record.published) {
+                return &record;
+            }
+            continue;
+        }
+        if (chunk->latest) {
+            const auto& c = chunk->latest->config;
+            if (memcmp(record.revision.bytes, c.revision, 16) != 0 ||
+                record.phase != c.phase ||
+                !std::all_of(
+                    chunk->members.begin(), chunk->members.end(),
+                    [&](const Entry& e) {
+                        return rawstd_uuid_is_nil(&e.ost) || record.has(e.ost);
+                    }
+                )) {
+                continue;
+            }
+        } else if (!record.published ||
+                   !std::all_of(
+                       chunk->copies.begin(), chunk->copies.end(),
+                       [&](const ScanRecord* r) {
+                           return record.has(r->ost_id);
+                       }
+                   )) {
+            continue;
+        }
+        return &record;
+    }
+    return nullptr;
+}
 } // namespace
 
 void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
@@ -3642,7 +3739,107 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
 
     std::map<std::string, Object> objects;
 
-    for (const ScanRecord& r : records) {
+    const auto key_of_id = [](const RawstdUUID& id) {
+        return std::string(
+            reinterpret_cast<const char*>(id.bytes), sizeof(id.bytes)
+        );
+    };
+
+    // What is left of the database. The scan has the last word, and the
+    // database fills what the scan cannot tell; a part of it that cannot be
+    // read is left out.
+    std::map<std::string, SavedObject> saved;
+    try {
+        auto select = _db->prepare(
+            "SELECT id, account_id, logical_size, chunk_size, width,"
+            " failure_domain, stripe_width, placement_seed, revision"
+            " FROM objects WHERE origin_id IS NULL;"
+        );
+        while (select->step()) {
+            RawstdUUID id{};
+            SavedObject o{};
+            select->column_uuid(0, &id);
+            select->column_uuid(1, &o.account);
+            o.logical_size = select->column_int64(2);
+            o.chunk_size = select->column_int64(3);
+            o.width = static_cast<unsigned>(select->column_int64(4));
+            o.failure_domain = select->column_int64(5);
+            o.stripe_width = select->column_int64(6);
+            o.placement_seed = select->column_int64(7);
+            o.revision = select->column_int64(8);
+            saved.emplace(key_of_id(id), std::move(o));
+        }
+    } catch (const std::exception& e) {
+        rawstd_warning(
+            "reconstruct: the objects of the database: %s\n", e.what()
+        );
+    }
+    for (auto& [key, o] : saved) {
+        RawstdUUID id;
+        memcpy(id.bytes, key.data(), sizeof(id.bytes));
+        try {
+            auto select = _db->prepare(
+                "SELECT offset, revision, published FROM chunks"
+                " WHERE object_id = ?;"
+            );
+            select->bind_blob(1, id.bytes, sizeof(id.bytes));
+            while (select->step()) {
+                const uint64_t offset = select->column_int64(0);
+                RawstdUUID revision{};
+                select->column_uuid(1, &revision);
+                const MembershipRecord record = _record(id, offset, revision);
+                SavedRecord r{
+                    revision,
+                    record.membership.phase,
+                    record.membership.plan_id,
+                    select->column_int64(2) != 0,
+                    {}
+                };
+                for (size_t i = 0; i < record.slots.size(); ++i) {
+                    const MembershipSlot& slot = record.membership.slots[i];
+                    r.members.push_back(
+                        {record.slots[i].ost_id, slot.member_role, slot.voter,
+                         slot.prev_voter, 0}
+                    );
+                }
+                o.chunks[offset].push_back(std::move(r));
+            }
+        } catch (const std::exception& e) {
+            rawstd_warning(
+                "reconstruct: the chunks of the database: %s\n", e.what()
+            );
+        }
+    }
+
+    // The MDS's own witness is in the database, not on an OST to scan.
+    std::vector<ScanRecord> scanned = records;
+    if (!rawstd_uuid_is_nil(&_local_witness)) {
+        std::set<std::pair<std::string, uint64_t>> data;
+        for (const ScanRecord& r : records) {
+            if (r.meta.member_role == RAWSTOR_MEMBER_DATA) {
+                data.emplace(key_of_id(r.obj_id), r.offset);
+            }
+        }
+        for (const auto& [key, offset] : data) {
+            ScanRecord r{};
+            r.ost_id = _local_witness;
+            memcpy(r.obj_id.bytes, key.data(), sizeof(r.obj_id.bytes));
+            r.offset = offset;
+            try {
+                r.meta = _load_witness(r.obj_id, offset);
+            } catch (const std::system_error& e) {
+                if (e.code().value() != ENOENT) {
+                    rawstd_warning(
+                        "reconstruct: a witness of the database: %s\n", e.what()
+                    );
+                }
+                continue;
+            }
+            scanned.push_back(r);
+        }
+    }
+
+    for (const ScanRecord& r : scanned) {
         if (r.meta.member_role != RAWSTOR_MEMBER_DATA &&
             rawstor_object_uuid_nil(r.meta.config.revision)) {
             continue;
@@ -3746,9 +3943,24 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
         RawstdUUIDString id_str;
         rawstd_uuid_to_string(&id, &id_str);
 
+        const SavedObject* known = nullptr;
+        if (const auto it = saved.find(key); it != saved.end()) {
+            if (it->second.chunk_size == o.chunk_size) {
+                known = &it->second;
+            } else {
+                rawstd_warning(
+                    "reconstruct: %s: the database has another chunk size\n",
+                    id_str
+                );
+            }
+        }
+
         uint64_t logical_size = o.chunks.rbegin()->first + o.chunk_size;
+        if (known) {
+            logical_size = std::max(logical_size, known->logical_size);
+        }
         uint64_t nchunks = logical_size / o.chunk_size;
-        if (o.chunks.size() != nchunks) {
+        if (o.chunks.size() < nchunks) {
             rawstd_error(
                 "reconstruct: %s: no surviving copy of %llu of %llu "
                 "chunks\n",
@@ -3803,7 +4015,7 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
             }
         }
         if (!account && !ambiguous) {
-            account = fallback;
+            account = known ? known->account.bytes : fallback;
         }
         if (!account || conflict) {
             rawstd_error(
@@ -3816,13 +4028,13 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
         const auto& first = o.chunks.begin()->second;
         const unsigned width = first.valid && first.latest
                                    ? first.latest->config.source.data
-                                   : first.copies.front()->meta.spec.width;
+                               : known ? known->width
+                                       : first.copies.front()->meta.spec.width;
 
         /*
-         * The policy knobs are not persisted on chunks: existing chunks
-         * keep their placement (the layout below is explicit), the rebuilt
-         * descriptor constrains only future resizes — weakest domain, so
-         * a reduced post-disaster topology never fails validation.
+         * The policy knobs are not persisted on chunks: they are the
+         * database's, and for an object it does not have the weakest domain,
+         * so a reduced post-disaster topology never fails validation.
          */
         {
             auto insert = _db->prepare(
@@ -3837,17 +4049,72 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
                 .bind_int64(4, o.chunk_size)
                 .bind_int64(5, width)
                 .bind_int64(
-                    6, static_cast<uint64_t>(rawstor::mdsserver::Level::OST)
+                    6,
+                    known
+                        ? known->failure_domain
+                        : static_cast<uint64_t>(rawstor::mdsserver::Level::OST)
                 )
-                .bind_int64(7, STRIPE_ALL)
-                .bind_int64(8, 0)
-                .bind_int64(9, 1)
+                .bind_int64(7, known ? known->stripe_width : STRIPE_ALL)
+                .bind_int64(8, known ? known->placement_seed : 0)
+                .bind_int64(9, known ? known->revision : 1)
                 .step();
         }
 
         for (const auto& [offset, chunk] : o.chunks) {
-            if (chunk.valid) {
+            if (!chunk.valid) {
+                continue;
+            }
+            if (const SavedRecord* record =
+                    known ? known->find(offset, &chunk) : nullptr) {
+                record->restore(*_db, id, offset);
+            } else {
                 chunk.restore(*_db, id, offset);
+            }
+        }
+        if (known) {
+            for (const auto& [offset, records_of_chunk] : known->chunks) {
+                if (o.chunks.contains(offset)) {
+                    continue;
+                }
+                if (const SavedRecord* record = known->find(offset, nullptr)) {
+                    record->restore(*_db, id, offset);
+                }
+            }
+        }
+    }
+
+    // An object the scan has no copy of stays as the database has it.
+    for (const auto& [key, o] : saved) {
+        if (objects.contains(key)) {
+            continue;
+        }
+        RawstdUUID id;
+        memcpy(id.bytes, key.data(), sizeof(id.bytes));
+        RawstdUUIDString id_str;
+        rawstd_uuid_to_string(&id, &id_str);
+        rawstd_warning(
+            "reconstruct: %s: no copy found, kept as the database has it\n",
+            id_str
+        );
+        auto insert = _db->prepare(
+            "INSERT INTO objects"
+            " (id, account_id, logical_size, chunk_size, width,"
+            " failure_domain, stripe_width, placement_seed, revision)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);"
+        );
+        insert->bind_blob(1, id.bytes, sizeof(id.bytes))
+            .bind_blob(2, o.account.bytes, sizeof(o.account.bytes))
+            .bind_int64(3, o.logical_size)
+            .bind_int64(4, o.chunk_size)
+            .bind_int64(5, o.width)
+            .bind_int64(6, o.failure_domain)
+            .bind_int64(7, o.stripe_width)
+            .bind_int64(8, o.placement_seed)
+            .bind_int64(9, o.revision)
+            .step();
+        for (const auto& [offset, records_of_chunk] : o.chunks) {
+            if (const SavedRecord* record = o.find(offset, nullptr)) {
+                record->restore(*_db, id, offset);
             }
         }
     }

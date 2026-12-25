@@ -770,7 +770,7 @@ observed revision published for each managed chunk is available.
 ### Reconstructing after loss of the MDS database
 
 [`--reconstruct`](mds.md#reconstruct--dr) rebuilds the MDS database from
-`LIST` and `META`. Quiesce writers and migration executors before scanning.
+`LIST`, `META` and what is left of the database. Quiesce writers and migration executors before scanning.
 The scan does not fence them, change promises, advance epochs, allocate
 copies or schedule releases.
 
@@ -800,8 +800,8 @@ with missing members ([compatibility](mds.md#reconstruct--dr)).
 The scan needs no majority. Clients still need the register quorums for
 I/O. Rerun the scan with returning OSTs present to recover their addresses.
 
-The operation, owner, lease and complete plan exist only in the lost
-database. The MDS neither recreates them nor chooses an outcome. Renewal
+The operation, owner, lease and complete plan are only in the database,
+and a reconstruct does not restore them. The MDS neither recreates them nor chooses an outcome. Renewal
 of a lost plan fails with `-ENOENT`. The migration initiator must handle
 the interruption, including cancellation where the register permits it.
 While an observed `add` or `joint` remains published, the MDS rejects

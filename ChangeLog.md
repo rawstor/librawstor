@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - With TLS the owner of an object can migrate it with `rawstor object migrate`, not only an `admin` certificate; upgrade `rawstor-mds`.
+- `rawstor-mds --reconstruct` reads what is left of the database: it keeps the MDS's own witnesses, the addresses of members that did not answer, the placement policy and the objects it found no copy of.
 
 ### Fixed
 
