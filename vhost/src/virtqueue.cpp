@@ -115,28 +115,6 @@ int kick_cb(ssize_t result, void* data) {
     return 0;
 }
 
-struct NotifyCtx {
-    uint64_t value;
-};
-
-int notify_cb(ssize_t result, void* data) {
-    std::unique_ptr<NotifyCtx> ctx(static_cast<NotifyCtx*>(data));
-
-    if (result < 0 && result != -ECANCELED) {
-        rawstd_error("vhost: call_fd write failed: %s\n", strerror(-result));
-        return 0;
-    }
-
-    if (result >= 0 && static_cast<size_t>(result) != sizeof(ctx->value)) {
-        rawstd_error("vhost: unexpected call_fd write size: %zd\n", result);
-        return 0;
-    }
-
-    rawstd_debug("vhost: notify: call_fd write completed\n");
-
-    return 0;
-}
-
 struct WakeCtx {
     VirtQueue* vq;
     char byte;
@@ -603,7 +581,7 @@ std::unique_ptr<DescChain> VirtQueue::pop(const Device& device) {
      * against a stale avail_event -- that a later kick is unnecessary,
      * and we would then wait forever for a kick that never comes.
      */
-    if (chain && device.event_idx_negotiated()) {
+    if (chain && !_polling && device.event_idx_negotiated()) {
         _ring.set_avail_event(RAWSTD_LE16TOH(_last_avail_idx));
         std::shared_ptr<DirtyLog> log = device.dirty_log();
         if (log != nullptr) {
@@ -868,17 +846,18 @@ bool VirtQueue::should_notify(bool event_idx_negotiated) noexcept {
      */
     __sync_synchronize();
 
-    if (event_idx_negotiated) {
-        bool was_valid = _signalled_used_valid;
-        _signalled_used_valid = true;
+    uint16_t old_idx = _signalled_used;
+    uint16_t new_idx = _used_idx;
+    bool was_valid = _signalled_used_valid;
+    _signalled_used = new_idx;
+    _signalled_used_valid = true;
 
+    if (event_idx_negotiated) {
         if (!was_valid) {
             return true;
         }
 
         uint16_t event = RAWSTD_LE16TOH(_ring.used_event());
-        uint16_t new_idx = _used_idx;
-        uint16_t old_idx = static_cast<uint16_t>(_used_idx - 1);
         return static_cast<uint16_t>(new_idx - event - 1) <
                static_cast<uint16_t>(new_idx - old_idx);
     }
@@ -899,18 +878,53 @@ void VirtQueue::notify(bool event_idx_negotiated) {
 
     rawstd_debug("vhost: notify: writing call_fd %d\n", _call_fd);
 
-    std::unique_ptr<NotifyCtx> ctx = std::make_unique<NotifyCtx>();
-    ctx->value = 1;
+    uint64_t val = 1;
+    ssize_t res = ::write(_call_fd, &val, sizeof(val));
+    if (res < 0 && errno != EAGAIN) {
+        rawstd_error("vhost: failed to notify call_fd: %s\n", strerror(errno));
+    }
+}
 
-    int res = rawio_write(
-        _queue, _call_fd, &ctx->value, sizeof(ctx->value), notify_cb, ctx.get()
-    );
-    if (res) {
-        rawstd_error("vhost: failed to notify call_fd: %s\n", strerror(-res));
+void VirtQueue::flush_notify() {
+    if (_notify_pending) {
+        _notify_pending = false;
+        notify(_device->event_idx_negotiated());
+    }
+}
+
+void VirtQueue::set_kick_suppressed(bool suppressed) {
+    if (!_ring.mapped()) {
         return;
     }
+    std::shared_ptr<DirtyLog> log = _device->dirty_log();
+    if (_device->event_idx_negotiated()) {
+        uint16_t ev = suppressed ? static_cast<uint16_t>(_last_avail_idx - 1)
+                                 : _last_avail_idx;
+        _ring.set_avail_event(RAWSTD_LE16TOH(ev));
+        if (log != nullptr) {
+            _ring.log_avail_event(*log);
+        }
+    } else {
+        _ring.set_used_flags(
+            suppressed ? RAWSTD_LE16TOH(VRING_USED_F_NO_NOTIFY) : 0
+        );
+        if (log != nullptr) {
+            _ring.log_used_flags(*log);
+        }
+    }
+    if (!suppressed) {
+        __sync_synchronize();
+    }
+}
 
-    ctx.release();
+bool VirtQueue::has_avail() const noexcept {
+    if (!_ring.mapped() || _ring.num() == 0) {
+        return false;
+    }
+    if (!_resubmit.empty()) {
+        return true;
+    }
+    return RAWSTD_LE16TOH(_ring.avail_idx()) != _last_avail_idx;
 }
 
 } // namespace vhost

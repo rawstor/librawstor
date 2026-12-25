@@ -248,6 +248,11 @@ public:
 
     void wait_timeout(unsigned int msec) override;
     bool dispatching() const noexcept override { return _dispatching > 0; }
+
+    bool poll_once() override {
+        submit();
+        return false;
+    }
 };
 
 } // namespace libc
