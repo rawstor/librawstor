@@ -32,7 +32,7 @@ using rawstor::mdsserver::db::Database;
 using rawstor::mdsserver::db::Statement;
 using rawstor::mdsserver::db::Transaction;
 
-constexpr uint64_t SCHEMA_VERSION = 2;
+constexpr uint64_t SCHEMA_VERSION = 0;
 
 /*
  * An object has one account, its owner, recorded when it is created
@@ -608,9 +608,6 @@ ObjectStore::ObjectStore(const std::string& uri, const Opts& opts) :
     uint64_t version = _db->schema_version();
     if (version == 0) {
         _db->exec(SCHEMA);
-        _db->set_schema_version(SCHEMA_VERSION);
-    } else if (version == 1) {
-        _db->exec("ALTER TABLE objects ADD COLUMN attempt BLOB;");
         _db->set_schema_version(SCHEMA_VERSION);
     } else if (version != SCHEMA_VERSION) {
         rawstd_error("MDS store has an unsupported layout\n");

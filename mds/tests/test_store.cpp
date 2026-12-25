@@ -207,7 +207,7 @@ TEST_F(ObjectStoreTest, rejects_unsupported_schema_version) {
     );
     ASSERT_EQ(rc, SQLITE_OK);
     ASSERT_EQ(
-        sqlite3_exec(db, "PRAGMA user_version=3;", nullptr, nullptr, nullptr),
+        sqlite3_exec(db, "PRAGMA user_version=2;", nullptr, nullptr, nullptr),
         SQLITE_OK
     );
     EXPECT_EQ(errno_of([&] { ObjectStore store(dir.db_uri()); }), EPROTO);
@@ -1390,50 +1390,6 @@ TEST_F(ObjectStoreTest, a_used_version_id_is_not_reserved_again) {
 
     // They all go with the object.
     store.remove(RawstdUUID{}, id);
-}
-
-// A database of the previous layout is brought up to this one.
-TEST_F(ObjectStoreTest, adds_the_attempt_column_to_a_version_1_database) {
-    const RawstdUUID id = make_id();
-    {
-        // The table a version 1 database has, with an object in it.
-        std::string path = (dir.path() / "mds.db").string();
-        sqlite3* db = nullptr;
-        ASSERT_EQ(sqlite3_open(path.c_str(), &db), SQLITE_OK);
-        std::unique_ptr<sqlite3, decltype(&sqlite3_close)> connection(
-            db, sqlite3_close
-        );
-        std::string object;
-        for (uint8_t byte : id.bytes) {
-            char hex[3];
-            snprintf(hex, sizeof(hex), "%02x", byte);
-            object += hex;
-        }
-        const std::string sql =
-            "CREATE TABLE objects ("
-            " id BLOB PRIMARY KEY,"
-            " origin_id BLOB REFERENCES objects(id) ON DELETE RESTRICT,"
-            " account_id BLOB NOT NULL, logical_size INTEGER NOT NULL,"
-            " chunk_size INTEGER NOT NULL, width INTEGER NOT NULL,"
-            " failure_domain INTEGER NOT NULL,"
-            " stripe_width INTEGER NOT NULL,"
-            " placement_seed INTEGER NOT NULL, revision INTEGER NOT NULL,"
-            " deleted INTEGER NOT NULL DEFAULT 0);"
-            "INSERT INTO objects VALUES (x'" +
-            object +
-            "', NULL, zeroblob(16), 4096, 4096, 1, 1, 0, 0, 1, 0);"
-            "PRAGMA user_version=1;";
-        ASSERT_EQ(
-            sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr), SQLITE_OK
-        );
-    }
-    {
-        ObjectStore migrated(dir.db_uri());
-        migrated.begin_version(make_id(), id, make_id());
-    }
-    // Migrated once: it opens as any other.
-    ObjectStore store(dir.db_uri());
-    EXPECT_TRUE(store.list_versions(id).empty());
 }
 
 TEST_F(ObjectStoreTest, remove_version_returns_members_and_unregisters) {

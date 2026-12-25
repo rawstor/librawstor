@@ -922,9 +922,7 @@ it removed them, or could not reach a member to do it. Telling them apart takes
 a mark on each native copy, written once the version is registered (not
 implemented). `--reconstruct` keeps the used version ids of the objects it rebuilds, taken
 from the database it replaces. Without that database they are lost as
-well: an id used before it must not be passed to a creation again. Nor does a database of schema version 1
-record the ids of removed versions and of creations that died with their
-client: those are not to be passed again either.
+well: an id used before it must not be passed to a creation again.
 
 - **`version` in chunk identity = `version_id`** (nil = live). One namespace, no
   separate counter.

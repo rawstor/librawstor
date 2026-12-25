@@ -242,8 +242,7 @@ The remaining columns are `INTEGER`. All tables except `objects` use
 `WITHOUT ROWID`.
 
 MDS uses `PRAGMA user_version` to decide whether to initialize or open a
-database. Version 0 triggers initialization and version 2 identifies the
-current schema. A version 1 database is migrated on open, which adds
-`objects.attempt`. Other versions are rejected.
+database. The current schema is version 0: its tables are created on open if
+they are not there. Other versions are rejected.
 See [reconstruction](mds.md#reconstruct--dr) for which live object
 metadata can be recovered from OSTs.
