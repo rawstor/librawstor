@@ -15,7 +15,7 @@ object and its versions together.
 
 A row with `deleted` set is no version: it keeps a version id from being
 used again. `rawstor-mds` records one before the first copy of a version is
-taken, naming in `attempt` the creation that may register it, keeps it when
+taken, naming in `creation_key` the creation that may register it, keeps it when
 the version is removed, and removes it with the object.
 
 MDS routes objects and versions using `slots`. Each row names a location
@@ -57,7 +57,7 @@ classDiagram
       placement_seed
       revision
       deleted
-      attempt
+      creation_key
     }
     class chunks {
       object_id PK

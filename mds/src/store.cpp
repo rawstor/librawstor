@@ -72,12 +72,12 @@ constexpr const char* SCHEMA =
     "  revision INTEGER NOT NULL,"
     /*
      * A version id that names no version: one a creation reserved, or a
-     * removed one. The row only keeps the id from being used again. `attempt`
-     * is the idempotency_key of the creation that may register it, NULL for
-     * none.
+     * removed one. The row only keeps the id from being used again.
+     * `creation_key` is the idempotency_key of the creation that may register
+     * it, NULL for none.
      */
     "  deleted INTEGER NOT NULL DEFAULT 0,"
-    "  attempt BLOB"
+    "  creation_key BLOB"
     ");"
     /*
      * The immutable membership records of the live chunks (docs/migration.md,
@@ -3843,13 +3843,13 @@ std::vector<RawstdUUID> ObjectStore::list_versions(const RawstdUUID& id) {
 
 void ObjectStore::_insert_version_hold(
     const RawstdUUID& id, const RawstdUUID& version_id,
-    const RawstdUUID* attempt
+    const RawstdUUID* creation_key
 ) {
     auto insert = _db->prepare(
         "INSERT INTO objects"
         " (id, origin_id, account_id, logical_size, chunk_size, width,"
         " failure_domain, stripe_width, placement_seed, revision, deleted,"
-        " attempt)"
+        " creation_key)"
         " SELECT ?1, id, account_id, 0, chunk_size, width, failure_domain,"
         " stripe_width, placement_seed, 0, 1, ?3 FROM objects WHERE id = ?2"
         " AND NOT EXISTS (SELECT 1 FROM objects WHERE id = ?1);"
@@ -3857,8 +3857,8 @@ void ObjectStore::_insert_version_hold(
     insert->bind_blob(1, version_id.bytes, sizeof(version_id.bytes))
         .bind_blob(2, id.bytes, sizeof(id.bytes));
     // A parameter left unbound is NULL.
-    if (attempt) {
-        insert->bind_blob(3, attempt->bytes, sizeof(attempt->bytes));
+    if (creation_key) {
+        insert->bind_blob(3, creation_key->bytes, sizeof(creation_key->bytes));
     }
     insert->step();
 }
@@ -3898,7 +3898,7 @@ bool ObjectStore::_holds_version(
 ) {
     auto select = _db->prepare(
         "SELECT 1 FROM objects"
-        " WHERE id = ? AND origin_id = ? AND deleted AND attempt = ?;"
+        " WHERE id = ? AND origin_id = ? AND deleted AND creation_key = ?;"
     );
     select->bind_blob(1, version_id.bytes, sizeof(version_id.bytes))
         .bind_blob(2, id.bytes, sizeof(id.bytes))
@@ -3990,7 +3990,8 @@ uint64_t ObjectStore::commit_version(
         auto update = _db->prepare(
             "UPDATE objects SET (account_id, logical_size, chunk_size, width,"
             " failure_domain, stripe_width, placement_seed, revision, deleted,"
-            " attempt) = (SELECT account_id, logical_size, chunk_size, width,"
+            " creation_key) = (SELECT account_id, logical_size, chunk_size, "
+            "width,"
             " failure_domain, stripe_width, placement_seed, ?2, 0, NULL"
             " FROM objects WHERE id = ?3) WHERE id = ?1;"
         );

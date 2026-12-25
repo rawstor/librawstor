@@ -172,9 +172,9 @@ uint64_t create_version(
     ObjectStore& store, const RawstdUUID& id, const RawstdUUID& version_id,
     const std::vector<VersionMember>& members
 ) {
-    const RawstdUUID attempt = make_id();
-    store.begin_version(attempt, id, version_id);
-    return store.commit_version(attempt, id, version_id, members);
+    const RawstdUUID creation_key = make_id();
+    store.begin_version(creation_key, id, version_id);
+    return store.commit_version(creation_key, id, version_id, members);
 }
 
 class ObjectStoreTest : public testing::Test {

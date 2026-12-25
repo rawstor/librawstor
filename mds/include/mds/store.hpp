@@ -241,7 +241,7 @@ private:
     // The caller holds _mutex.
     void _insert_version_hold(
         const RawstdUUID& id, const RawstdUUID& version_id,
-        const RawstdUUID* attempt
+        const RawstdUUID* creation_key
     );
     bool _holds_version(
         const RawstdUUID& idempotency_key, const RawstdUUID& id,
