@@ -430,8 +430,7 @@ does the wrong thing. So every mutating request is made idempotent:
 
 - **`idempotency_key`.** `Slot` generates a UUID once per mutating call (create, remove,
   resize, create_version, remove_version, set_owner), before its retry loop,
-  and every attempt carries that same one (a version creation of an `mds://`
-  object draws its own on each attempt, [Versions](#versions-stage-2)). `OBJ_CREATE`, `OBJ_REMOVE`, `OBJ_BEGIN_VERSION`, `OBJ_COMMIT_VERSION`, `OBJ_REMOVE_VERSION` and `OBJ_TRANSFER`
+  and every attempt carries that same one. `OBJ_CREATE`, `OBJ_REMOVE`, `OBJ_BEGIN_VERSION`, `OBJ_COMMIT_VERSION`, `OBJ_REMOVE_VERSION` and `OBJ_TRANSFER`
   send it ([protocol](protocol.md)).
 - **The MDS records what it applied.** An `applied_mutations` table associates `idempotency_key` with the
   command, the object and the reply's result, written in the same SQLite
@@ -450,7 +449,7 @@ does the wrong thing. So every mutating request is made idempotent:
   - *resize*: an [operation](#resize), which a later resize of the same size
     joins and finishes.
   - *remove*: destroys the chunks of the returned layout (`ENOENT` tolerated).
-  - *version*: a retry is a new attempt, with a reservation of its own; none
+  - *version*: a retry holds the reservation by the same `idempotency_key`; none
     follows one that copied anything ([Versions](#versions-stage-2)). A CoW
     copy that already exists (`EEXIST`) was taken by a repeat of the same
     request to that member.
@@ -828,14 +827,13 @@ reconstruct scan (below).
 **A version id is used once.** A copy does not say which creation took it,
 so a creation that found one under its id could register points of different
 times as one version. The MDS therefore records the id before the first copy
-(`OBJ_BEGIN_VERSION`), for one attempt named by an `idempotency_key` of its own
-(a retry takes a new one, so a late release of an earlier attempt frees
-nothing), and
+(`OBJ_BEGIN_VERSION`), for the creation named by its `idempotency_key`, which
+its retries repeat, and
 refuses every other one: with `-EEXIST` while the id names a version or an
 object, otherwise with `-ECANCELED` -- after a crash of the client, and after
-the version was removed, since its removal may not reach every copy. Only a
-creation that fails before it copies anything frees the id
-(`OBJ_REMOVE_VERSION`, `val` = 2). The record goes with the object.
+the version was removed, since its removal may not reach every copy. No id is
+freed: after a failed creation another one is used. The record goes with the
+object.
 
 ### The write barrier
 
@@ -890,18 +888,15 @@ of one member may be connected to any of them.
   membership record each copy was taken under, and the MDS refuses it
   (`-ESTALE`) once another one is published: a member added since holds no
   copy, and one that left and came back no longer does.
-- **A version that is not registered leaves no copies.** When copying or a
-  `THAW` fails, the MDS refuses the commit, or its answer is lost, the client
-  asks the MDS, on a connection of its own, to give the version id up
-  (`OBJ_REMOVE_VERSION`, `val` = 1). The MDS does so only for an unregistered
-  one, and accepts no commit of it afterwards, so no other call under that id
-  -- a concurrent one, or a repeat -- can register what is then destroyed. A
-  registered one is answered with `-EEXIST` and keeps its copies: a call whose
-  commit was not answered has then succeeded. Copies are destroyed only on
-  that answer; without one -- the MDS cannot be reached, or does not show the
-  object to the caller -- they stay. The call fails for good (`-ECANCELED`
-  where the cause could pass), and another version id is the way to try again;
-  the version list says whether a commit of unknown outcome went through.
+- **A failed creation removes its copies.** When copying or a `THAW` fails, or
+  the MDS refuses the commit, the client destroys them: the id is reserved for
+  this creation, so no other call can have registered them. When the answer to
+  the commit is lost, the client asks the MDS, on a connection of its own,
+  whether the version is there: if it is, the call has succeeded; if not, or if
+  the MDS cannot be asked, the copies stay, as the commit may still arrive. A
+  call that copied anything and failed does so for good (`-ECANCELED` where the
+  cause could pass), and another version id is the way to try again; the
+  version list says whether a commit of unknown outcome went through.
 - **A bare `CREATE_VERSION`** (no `FREEZE` before it, e.g. an older client)
   takes the same barrier itself for the length of the call, so the OST never
   snapshots under a write either way; only the cross-member and cross-chunk

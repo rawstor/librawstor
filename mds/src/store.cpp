@@ -71,9 +71,10 @@ constexpr const char* SCHEMA =
     "  placement_seed INTEGER NOT NULL,"
     "  revision INTEGER NOT NULL,"
     /*
-     * A version id that names no version: one being created, given up or
-     * removed. The row only keeps the id from being used again. `attempt` is
-     * the idempotency_key of the creation that holds it, NULL once none does.
+     * A version id that names no version: one a creation reserved, or a
+     * removed one. The row only keeps the id from being used again. `attempt`
+     * is the idempotency_key of the creation that may register it, NULL for
+     * none.
      */
     "  deleted INTEGER NOT NULL DEFAULT 0,"
     "  attempt BLOB"
@@ -3763,7 +3764,7 @@ ObjectStore::remove(const RawstdUUID& idempotency_key, const RawstdUUID& id) {
     ObjectLayout ret = _open_layout(id, {}, true);
     RawstdUUID owner = existing_owner(*_db, id);
 
-    // The given up version ids go first: a row referencing the object keeps it.
+    // The used version ids go first: a row referencing the object keeps it.
     for (const char* sql :
          {"DELETE FROM objects WHERE origin_id = ?;",
           "DELETE FROM objects WHERE id = ?;"}) {
@@ -3843,40 +3844,6 @@ std::vector<RawstdUUID> ObjectStore::list_versions(const RawstdUUID& id) {
     return ret;
 }
 
-void ObjectStore::give_up_version(
-    const RawstdUUID& id, const RawstdUUID& version_id
-) {
-    std::lock_guard<std::recursive_mutex> lock(_mutex);
-    Transaction tx(*_db);
-    if (rawstd_uuid_is_nil(&version_id)) {
-        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
-    }
-    _descriptor(id);
-    auto taken = _db->prepare(
-        "SELECT origin_id = ?, deleted FROM objects WHERE id = ?;"
-    );
-    taken->bind_blob(1, id.bytes, sizeof(id.bytes))
-        .bind_blob(2, version_id.bytes, sizeof(version_id.bytes));
-    if (taken->step()) {
-        // An object, or what another object holds, is neither a version of
-        // this one nor given up for it.
-        if (!taken->column_int64(0)) {
-            RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
-        }
-        if (!taken->column_int64(1)) {
-            RAWSTD_THROW_SYSTEM_ERROR(EEXIST);
-        }
-        auto release =
-            _db->prepare("UPDATE objects SET attempt = NULL WHERE id = ?;");
-        release->bind_blob(1, version_id.bytes, sizeof(version_id.bytes))
-            .step();
-        tx.commit();
-        return;
-    }
-    _insert_version_hold(id, version_id, nullptr);
-    tx.commit();
-}
-
 void ObjectStore::_insert_version_hold(
     const RawstdUUID& id, const RawstdUUID& version_id,
     const RawstdUUID* attempt
@@ -3925,21 +3892,6 @@ void ObjectStore::begin_version(
         RAWSTD_THROW_SYSTEM_ERROR(EEXIST);
     }
     _insert_version_hold(id, version_id, &idempotency_key);
-    tx.commit();
-}
-
-void ObjectStore::release_version(
-    const RawstdUUID& idempotency_key, const RawstdUUID& id,
-    const RawstdUUID& version_id
-) {
-    std::lock_guard<std::recursive_mutex> lock(_mutex);
-    Transaction tx(*_db);
-    _descriptor(id);
-    if (!_holds_version(idempotency_key, id, version_id)) {
-        return;
-    }
-    auto del = _db->prepare("DELETE FROM objects WHERE id = ?;");
-    del->bind_blob(1, version_id.bytes, sizeof(version_id.bytes)).step();
     tx.commit();
 }
 

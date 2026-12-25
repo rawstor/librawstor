@@ -1355,25 +1355,15 @@ TEST_F(ObjectStoreTest, a_begun_version_id_belongs_to_its_creation) {
     EXPECT_TRUE(store.list_versions(id).empty());
     EXPECT_EQ(errno_of([&] { store.open(id, version_id); }), ENOENT);
 
-    // Another creation does not release it.
-    store.release_version(other, id, version_id);
-    EXPECT_EQ(
-        errno_of([&] { store.begin_version(other, id, version_id); }), ECANCELED
-    );
-
     store.commit_version(owner, id, version_id, members);
     ASSERT_EQ(store.list_versions(id).size(), 1u);
     EXPECT_EQ(
         errno_of([&] { store.begin_version(other, id, version_id); }), EEXIST
     );
-    // Nor does its own release take a registered version away.
-    store.release_version(owner, id, version_id);
-    EXPECT_EQ(store.list_versions(id).size(), 1u);
 }
 
-// A released id took no copy and is free; any other one stays used, whatever
-// became of its creation.
-TEST_F(ObjectStoreTest, only_a_released_version_id_is_used_again) {
+// A reserved id stays used, whatever became of its creation.
+TEST_F(ObjectStoreTest, a_used_version_id_is_not_reserved_again) {
     ObjectStore& store = make_store();
     const RawstdUUID id = make_id();
     store.create(
@@ -1388,23 +1378,9 @@ TEST_F(ObjectStoreTest, only_a_released_version_id_is_used_again) {
         });
     };
 
-    const RawstdUUID released = make_id();
-    const RawstdUUID owner = make_id();
-    store.begin_version(owner, id, released);
-    store.release_version(owner, id, released);
-    EXPECT_EQ(begin(released), 0);
-
-    const RawstdUUID given_up = make_id();
-    const RawstdUUID giver = make_id();
-    store.begin_version(giver, id, given_up);
-    store.give_up_version(id, given_up);
-    EXPECT_EQ(begin(given_up), ECANCELED);
-    store.release_version(giver, id, given_up);
-    EXPECT_EQ(begin(given_up), ECANCELED);
-    EXPECT_EQ(
-        errno_of([&] { store.commit_version(giver, id, given_up, members); }),
-        ECANCELED
-    );
+    const RawstdUUID abandoned = make_id();
+    store.begin_version(make_id(), id, abandoned);
+    EXPECT_EQ(begin(abandoned), ECANCELED);
 
     const RawstdUUID removed = make_id();
     create_version(store, id, removed, members);
@@ -1458,56 +1434,6 @@ TEST_F(ObjectStoreTest, adds_the_attempt_column_to_a_version_1_database) {
     // Migrated once: it opens as any other.
     ObjectStore store(dir.db_uri());
     EXPECT_TRUE(store.list_versions(id).empty());
-}
-
-// A given up version id is never registered; a registered one is not given up.
-TEST_F(ObjectStoreTest, a_given_up_version_is_not_committed) {
-    ObjectStore& store = make_store();
-    RawstdUUID id = make_id();
-    store.create(
-        RawstdUUID{}, RawstdUUID{}, id, chunk_size, chunk_size, make_policy(1)
-    );
-    const std::vector<VersionMember> members{
-        copy_of(store, id, 0, store.open(id, RawstdUUID{}).chunks[0][0].ost_id)
-    };
-
-    const RawstdUUID given_up = make_id();
-    store.give_up_version(id, given_up);
-    store.give_up_version(id, given_up);
-    EXPECT_EQ(
-        errno_of([&] {
-            store.commit_version(RawstdUUID{}, id, given_up, members);
-        }),
-        ECANCELED
-    );
-    // The id is no version.
-    EXPECT_TRUE(store.list_versions(id).empty());
-    EXPECT_EQ(errno_of([&] { store.open(id, given_up); }), ENOENT);
-    EXPECT_EQ(
-        errno_of([&] { store.remove_version(RawstdUUID{}, id, given_up); }),
-        ENOENT
-    );
-
-    const RawstdUUID registered = make_id();
-    create_version(store, id, registered, members);
-    EXPECT_EQ(errno_of([&] { store.give_up_version(id, registered); }), EEXIST);
-    EXPECT_EQ(
-        errno_of([&] { store.give_up_version(make_id(), given_up); }), ENOENT
-    );
-    // Another object's id, or its own, is not this one's to give up.
-    const RawstdUUID other = make_id();
-    store.create(
-        RawstdUUID{}, RawstdUUID{}, other, chunk_size, chunk_size,
-        make_policy(1)
-    );
-    for (const RawstdUUID& taken : {id, other, given_up, registered}) {
-        EXPECT_EQ(
-            errno_of([&] { store.give_up_version(other, taken); }), EINVAL
-        );
-    }
-    // What was given up goes with the object.
-    store.remove_version(RawstdUUID{}, id, registered);
-    store.remove(RawstdUUID{}, id);
 }
 
 TEST_F(ObjectStoreTest, remove_version_returns_members_and_unregisters) {

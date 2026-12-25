@@ -995,28 +995,13 @@ rawstd::Task<void> Client::_dispatch(
             auto access = store.authorize(
                 client->_transport->peer(), head.cmd, uuid_of(payload.id), {}
             );
-            std::vector<VersionMember> members;
-            switch (payload.val) {
-            case RAWSTOR_OBJECT_VERSION_REMOVE:
-                members = store.remove_version(
-                    uuid_of(payload.idempotency_key), uuid_of(payload.id),
-                    uuid_of(payload.version_id)
-                );
-                break;
-            case RAWSTOR_OBJECT_VERSION_GIVE_UP:
-                store.give_up_version(
-                    uuid_of(payload.id), uuid_of(payload.version_id)
-                );
-                break;
-            case RAWSTOR_OBJECT_VERSION_RELEASE:
-                store.release_version(
-                    uuid_of(payload.idempotency_key), uuid_of(payload.id),
-                    uuid_of(payload.version_id)
-                );
-                break;
-            default:
+            if (payload.val) {
                 RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
             }
+            std::vector<VersionMember> members = store.remove_version(
+                uuid_of(payload.idempotency_key), uuid_of(payload.id),
+                uuid_of(payload.version_id)
+            );
             data.resize(
                 members.size() * sizeof(RawstorFrameObjVersionMemberPayload)
             );

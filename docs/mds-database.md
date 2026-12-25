@@ -13,10 +13,10 @@ A live object has a null `origin_id`. A version uses its version UUID as
 descriptor at commit time. A transfer updates the owner of the live
 object and its versions together.
 
-A row with `deleted` set is no version: it holds a version id that was
-given up, so that no version is committed under it. `rawstor-mds` records
-one before the copies of a failed version creation are destroyed, and
-removes it with the object.
+A row with `deleted` set is no version: it keeps a version id from being
+used again. `rawstor-mds` records one before the first copy of a version is
+taken, naming in `attempt` the creation that may register it, keeps it when
+the version is removed, and removes it with the object.
 
 MDS routes objects and versions using `slots`. Each row names a location
 in `osts` for one byte offset, membership revision and slot index. Live
@@ -57,6 +57,7 @@ classDiagram
       placement_seed
       revision
       deleted
+      attempt
     }
     class chunks {
       object_id PK
@@ -241,8 +242,8 @@ The remaining columns are `INTEGER`. All tables except `objects` use
 `WITHOUT ROWID`.
 
 MDS uses `PRAGMA user_version` to decide whether to initialize or open a
-database. Version 0 triggers initialization and version 1 identifies the
-current schema. Other versions are rejected. Databases created with an
-earlier schema require a new file, even if they also report version 1.
+database. Version 0 triggers initialization and version 2 identifies the
+current schema. A version 1 database is migrated on open, which adds
+`objects.attempt`. Other versions are rejected.
 See [reconstruction](mds.md#reconstruct--dr) for which live object
 metadata can be recovered from OSTs.

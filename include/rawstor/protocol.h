@@ -265,11 +265,10 @@ extern "C" {
 /*
  * OBJ_BEGIN_VERSION: reserves `version_id` for one creation of a version of
  * the object `id`, before it takes any copy (docs/mds.md, "Versions"). It
- * rides RawstorFrameObjOpPayload; its idempotency_key names one attempt at the
- * creation, and the OBJ_COMMIT_VERSION that registers it carries the same
- * one.
+ * rides RawstorFrameObjOpPayload; its idempotency_key names the creation, and
+ * the OBJ_COMMIT_VERSION that registers it carries the same one.
  * -EEXIST for an object or a registered version; -ECANCELED for an id held by
- * another creation, given up, or of a removed version.
+ * another creation or of a removed version. The id is never freed.
  */
 #define RAWSTOR_CMD_OBJ_BEGIN_VERSION 0x57
 
@@ -900,19 +899,8 @@ struct RawstorFrameResolveMembership {
  * OBJ_REMOVE_VERSION rides RawstorFrameObjOpPayload (id, idempotency_key,
  * version_id = the version to remove); its response payload is `res`
  * RawstorFrameObjVersionMemberPayload records: what was registered, for the
- * fan-out destroy. The version id stays used. `val` (enum
- * RawstorObjectVersionRemoval) asks for something else, answered with no
- * records: GIVE_UP gives up a version id that is not registered, so that no
- * commit of it is accepted any more, -EEXIST for a registered one, which
- * stays; RELEASE frees the id the creation named by idempotency_key holds,
- * for one that took no copy.
+ * fan-out destroy. The version id stays used; `val` is 0.
  */
-enum RawstorObjectVersionRemoval {
-    RAWSTOR_OBJECT_VERSION_REMOVE = 0,
-    RAWSTOR_OBJECT_VERSION_GIVE_UP = 1,
-    RAWSTOR_OBJECT_VERSION_RELEASE = 2,
-};
-
 struct RawstorFrameObjCommitVersionPayload {
     uint8_t id[16];
     uint8_t version_id[16];

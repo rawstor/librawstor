@@ -496,9 +496,10 @@ public:
     /*
      * Reserves `version_id` for one creation, told by its idempotency_key,
      * before it takes any copy: no other one can then take the id and adopt
-     * what this one leaves behind. A repeat with the same key succeeds while
-     * the id is held. EEXIST for an object or a registered version, ECANCELED
-     * for an id held by another creation, given up, or of a removed version,
+     * what this one leaves behind, so the id is never freed. A repeat with the
+     * same key succeeds until it is registered. EEXIST for an object or a
+     * registered version, ECANCELED for an id held by another creation or of a
+     * removed version,
      * ENOENT for an unknown object, EINVAL for a nil `version_id` or
      * idempotency_key.
      */
@@ -506,24 +507,6 @@ public:
         const RawstdUUID& idempotency_key, const RawstdUUID& id,
         const RawstdUUID& version_id
     );
-
-    /*
-     * Frees the id that creation holds, for one that took no copy. Nothing
-     * to do if it does not hold it. ENOENT for an unknown object.
-     */
-    void release_version(
-        const RawstdUUID& idempotency_key, const RawstdUUID& id,
-        const RawstdUUID& version_id
-    );
-
-    /*
-     * No commit of `version_id` is accepted from here on (ECANCELED), so that
-     * whatever copies a failed creation of it left may be destroyed: none of
-     * them is, or can become, a registered version. EEXIST for a registered
-     * one, ENOENT for an unknown object, EINVAL for a nil `version_id` or one
-     * that names an object or belongs to another.
-     */
-    void give_up_version(const RawstdUUID& id, const RawstdUUID& version_id);
 
     /*
      * Registers the version: members = exactly the chunk copies that
