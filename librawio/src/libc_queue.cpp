@@ -215,7 +215,6 @@ const std::string& Queue::engine_name() {
 
 void Queue::setup_fd(int fd) {
     int res;
-    static unsigned int bufsize = 16 * 1024 * 1024;
 
     // accept() has no portable equivalent of Linux's accept4(SOCK_CLOEXEC)
     // that also works on macOS, so this is the only way to close the fd's
@@ -236,16 +235,6 @@ void Queue::setup_fd(int fd) {
     // MSG_NOSIGNAL instead); on macOS this is the only way to suppress it,
     // since macOS has no per-call flag equivalent.
     res = rawstd_socket_set_nosigpipe(fd);
-    if (res) {
-        RAWSTD_THROW_SYSTEM_ERROR(-res);
-    }
-
-    res = rawstd_socket_set_snd_bufsize(fd, bufsize);
-    if (res) {
-        RAWSTD_THROW_SYSTEM_ERROR(-res);
-    }
-
-    res = rawstd_socket_set_rcv_bufsize(fd, bufsize);
     if (res) {
         RAWSTD_THROW_SYSTEM_ERROR(-res);
     }

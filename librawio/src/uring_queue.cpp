@@ -675,7 +675,6 @@ io_uring_sqe* Queue::_get_sqe() {
 
 void Queue::setup_fd(int fd) {
     int res;
-    static unsigned int bufsize = 16 * 1024 * 1024;
 
     // Belt-and-suspenders: accept()/accept_multishot() above already
     // request SOCK_CLOEXEC atomically, but this also covers fds handed to
@@ -692,16 +691,6 @@ void Queue::setup_fd(int fd) {
     // MSG_NOSIGNAL instead); kept for parity with the poll backend, which
     // also runs on macOS, where this is the only way to suppress it.
     res = rawstd_socket_set_nosigpipe(fd);
-    if (res) {
-        RAWSTD_THROW_SYSTEM_ERROR(-res);
-    }
-
-    res = rawstd_socket_set_snd_bufsize(fd, bufsize);
-    if (res) {
-        RAWSTD_THROW_SYSTEM_ERROR(-res);
-    }
-
-    res = rawstd_socket_set_rcv_bufsize(fd, bufsize);
     if (res) {
         RAWSTD_THROW_SYSTEM_ERROR(-res);
     }
