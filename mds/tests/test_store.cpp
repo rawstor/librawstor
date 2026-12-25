@@ -3288,6 +3288,30 @@ protected:
 
 } // namespace
 
+TEST_F(PlanTest, a_change_to_the_same_width_replaces_a_missing_member) {
+    ObjectStore& store = make_hosts_store(3);
+    const auto hosts = make_hosts(3);
+    const RawstdUUID id = make_id();
+    store.reconstruct(
+        {ScanRecord{hosts.osts()[0].id, id, 0, make_meta(chunk_size, 2)},
+         ScanRecord{hosts.osts()[1].id, id, 0, make_meta(chunk_size, 2)}}
+    );
+    // Leaves the second member without an address.
+    execute("UPDATE slots SET ost_id = zeroblob(16) WHERE slot_index = 1;");
+
+    store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationType::mirrors, 2)
+    );
+    const Plan plan =
+        store.plan_create(RawstdUUID{}, id, 0, op_of(store, id), make_id());
+    const auto settled = store.membership(id, 0, plan.settled);
+    // The witness an even width takes, which the chunk lacks, comes too.
+    ASSERT_EQ(settled.slots.size(), 3u);
+    for (const auto& slot : settled.slots) {
+        EXPECT_FALSE(rawstd_uuid_is_nil(&slot.ost_id));
+    }
+}
+
 TEST_F(PlanTest, grow_replaces_missing_voters_without_shrinking_the_source) {
     auto& store = make_hosts_store(7);
     RecoveryScan scan;

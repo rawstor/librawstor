@@ -534,6 +534,12 @@ The reader can reopen the object to resolve the current membership.
    descriptor's policy `width` to `N`, so that a resize places its new chunks
    with it. An aborted operation leaves `width` as it was.
 
+A member without an address, which [`--reconstruct`](mds.md#reconstruct--dr)
+leaves for one it could not find, is replaced by any change of a chunk's
+members. `N` equal to the width the object has does only that, and gives a
+chunk of an even width the witness it lacks: a chunk that misses nothing is
+skipped.
+
 The witness follows the parity of the width: 2 → 3 replaces the witness by a
 data copy in one change, 3 → 2 does the reverse, 1 → 2 adds a copy and a witness,
 2 → 1 removes both.

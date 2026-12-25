@@ -2033,9 +2033,6 @@ Plan ObjectStore::plan_create(
     std::vector<bool> leaving(members.size(), false);
     if (operation->type == OperationType::mirrors) {
         width = operation->width;
-        if (width == data_width) {
-            RAWSTD_THROW_SYSTEM_ERROR(ENODATA);
-        }
         // The witness follows the parity of the width.
         if (has_witness && width % 2 != 0) {
             for (size_t i = 0; i < members.size(); ++i) {
