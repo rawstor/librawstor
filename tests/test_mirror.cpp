@@ -3759,6 +3759,73 @@ TEST(MirrorResyncTest, a_round_that_cannot_have_been_decided_keeps_the_copies) {
     object_close(queue, object);
 }
 
+// A copy created where a removed one was starts clean: the epoch of the old
+// one, which a session still holds, does not fence the new one.
+TEST(FileMetaTest, a_new_copy_does_not_inherit_the_epoch_of_the_old_one) {
+    Queue queue(16);
+    Members members(1, "00000000-0000-7000-8000-0000000000fe");
+    RawstorObjectSpec spec{
+        .size = 1ull << 20,
+        .width = 1,
+        .chunk_size = 0,
+        .stripe_width = 0,
+        .failure_domain = 0,
+    };
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+    rawstor::tests::Configuration config{};
+    config.config.epoch = 5;
+    config.config.sync_history[0] = 0x1111111111111111ull;
+    ASSERT_EQ(target_set_config(queue, members.target(0), config), 0);
+
+    RawstorObject* old = nullptr;
+    ASSERT_EQ(target_open(queue, members.target_all(), &old), 0);
+
+    ASSERT_EQ(target_remove(queue, members.target_all()), 0);
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+
+    RawstorObject* object = nullptr;
+    ASSERT_EQ(target_open(queue, members.target_all(), &object), 0);
+    std::string data = "data";
+    object_write(queue, object, data.data(), data.size(), 0, 0);
+
+    object_close(queue, object);
+    object_close(queue, old);
+}
+
+// A session of a removed copy leaves the one created in its place alone: its
+// writes are refused, and its clean departure does not mark that one CLEAN
+// while it is written.
+TEST(FileMetaTest, a_session_of_a_removed_copy_leaves_the_new_one_alone) {
+    Queue queue(16);
+    Members members(1, "00000000-0000-7000-8000-0000000000ff");
+    RawstorObjectSpec spec{
+        .size = 1ull << 20,
+        .width = 1,
+        .chunk_size = 0,
+        .stripe_width = 0,
+        .failure_domain = 0,
+    };
+    std::string data = "data";
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+    RawstorObject* old = nullptr;
+    ASSERT_EQ(target_open(queue, members.target_all(), &old), 0);
+    object_write(queue, old, data.data(), data.size(), 0, 0);
+
+    ASSERT_EQ(target_remove(queue, members.target_all()), 0);
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+    RawstorObject* object = nullptr;
+    ASSERT_EQ(target_open(queue, members.target_all(), &object), 0);
+    object_write(queue, object, data.data(), data.size(), 0, 0);
+
+    object_write(queue, old, data.data(), data.size(), 0, EIO);
+    object_close(queue, old);
+
+    RawstorObjectMeta meta{};
+    ASSERT_EQ(target_meta(queue, members.target(0), &meta), 0);
+    EXPECT_EQ(meta.state, RAWSTOR_OBJECT_SYNC_STATE_DIRTY);
+    object_close(queue, object);
+}
+
 TEST(MirrorResyncTest, a_released_heal_is_taken_over_by_a_writer_that_goes_on) {
     ScopedLease lease(50, 30000);
     Queue queue(16);

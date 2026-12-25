@@ -40,7 +40,10 @@ private:
     // Slots used only for metadata, regardless of the backend implementation.
     struct CopyState;
     std::shared_ptr<CopyState>
-    _copy_state(const RawstdUUID& id, uint64_t offset) const;
+    _copy_state(const RawstdUUID& id, uint64_t offset, bool gone = false) const;
+    // The state of the copy that is there now, with its record lock held.
+    rawstd::Task<std::shared_ptr<CopyState>>
+    _lock_copy_state(const RawstdUUID& id, uint64_t offset);
     // Readers share the live fence without joining the writer sessions.
     std::shared_ptr<CopyState> _read_member;
     std::shared_ptr<CopyState> _member;
