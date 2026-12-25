@@ -250,7 +250,8 @@ pread_exact(rawio::Queue& q, int fd, uint64_t offset, void* buf, size_t len) {
 }
 
 rawstd::Task<bool> pwrite_exact(
-    rawio::Queue& q, int fd, uint64_t offset, const void* buf, size_t len
+    rawio::Queue& q, int fd, uint64_t offset, const void* buf, size_t len,
+    bool sync
 ) {
     const auto* src = static_cast<const uint8_t*>(buf);
     size_t done = 0;
@@ -259,7 +260,7 @@ rawstd::Task<bool> pwrite_exact(
         try {
             n = co_await q.pwrite(
                 fd, src + done, len - done, static_cast<off_t>(offset + done),
-                /*sync=*/false
+                sync
             );
         } catch (const std::system_error& e) {
             if (e.code().value() == EINTR)
@@ -275,8 +276,9 @@ rawstd::Task<bool> pwrite_exact(
     co_return true;
 }
 
-rawstd::Task<bool>
-submit_batch(rawio::Queue& q, int fd, const std::vector<IoRequest>& reqs) {
+rawstd::Task<bool> submit_batch(
+    rawio::Queue& q, int fd, const std::vector<IoRequest>& reqs, bool sync
+) {
     if (reqs.empty())
         co_return true;
 
@@ -286,7 +288,7 @@ submit_batch(rawio::Queue& q, int fd, const std::vector<IoRequest>& reqs) {
             return noop_ok();
         if (r.op == IoRequest::Op::READ)
             return pread_exact(q, fd, r.offset, r.buf, r.length);
-        return pwrite_exact(q, fd, r.offset, r.buf, r.length);
+        return pwrite_exact(q, fd, r.offset, r.buf, r.length, sync);
     };
 
     if (reqs.size() == 1)

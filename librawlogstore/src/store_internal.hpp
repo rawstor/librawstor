@@ -1236,10 +1236,12 @@ struct Store::Impl {
         bool drain_sub_au = true;
         bool satisfied = false;
         bool ok = true;
+        std::coroutine_handle<> handle;
         std::shared_ptr<rawthread::Wake> wake;
     };
     std::mutex flush_lane_mu_;
     bool flush_in_progress_ = false;
+    rawio::Queue* flush_owner_queue_ = nullptr;
     std::atomic<bool> proactive_reclaim_in_flight_{false};
     uint64_t active_flush_wave_id_ = 0;
     std::vector<std::shared_ptr<FlushWaiter>> flush_waiters_;

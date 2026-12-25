@@ -55,11 +55,14 @@ rawstd::Task<bool>
 pread_exact(rawio::Queue& q, int fd, uint64_t offset, void* buf, size_t len);
 
 rawstd::Task<bool> pwrite_exact(
-    rawio::Queue& q, int fd, uint64_t offset, const void* buf, size_t len
+    rawio::Queue& q, int fd, uint64_t offset, const void* buf, size_t len,
+    bool sync = false
 );
 
-rawstd::Task<bool>
-submit_batch(rawio::Queue& q, int fd, const std::vector<IoRequest>& reqs);
+rawstd::Task<bool> submit_batch(
+    rawio::Queue& q, int fd, const std::vector<IoRequest>& reqs,
+    bool sync = false
+);
 
 rawstd::Task<bool> fsync_device(rawio::Queue& q, int fd);
 

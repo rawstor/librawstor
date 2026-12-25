@@ -52,6 +52,7 @@ rawstd::Task<bool> Store::Impl::acquire_flush_lane(
     out_acquired = false;
     for (;;) {
         std::shared_ptr<FlushWaiter> waiter;
+        bool same_queue = false;
         {
             std::lock_guard<std::mutex> lk(flush_lane_mu_);
             if (faulted())
@@ -70,6 +71,7 @@ rawstd::Task<bool> Store::Impl::acquire_flush_lane(
             }
             if (!flush_in_progress_) {
                 flush_in_progress_ = true;
+                flush_owner_queue_ = &q;
                 ++active_flush_wave_id_;
                 out_acquired = true;
                 co_return true;
@@ -81,11 +83,35 @@ rawstd::Task<bool> Store::Impl::acquire_flush_lane(
                                       : 0;
             waiter->do_fsync = do_fsync;
             waiter->drain_sub_au = drain_sub_au;
-            auto wake = std::make_shared<rawthread::Wake>();
-            waiter->wake = wake;
-            flush_waiters_.push_back(waiter);
+            if (flush_owner_queue_ == &q) {
+                same_queue = true;
+            } else {
+                waiter->wake = std::make_shared<rawthread::Wake>();
+                flush_waiters_.push_back(waiter);
+            }
         }
-        co_await waiter->wake->wait(q);
+        if (same_queue) {
+            struct SameQueueAwaiter {
+                Store::Impl* self;
+                rawio::Queue* q;
+                std::shared_ptr<FlushWaiter> waiter;
+                bool await_ready() const noexcept { return false; }
+                bool await_suspend(std::coroutine_handle<> h) noexcept {
+                    std::lock_guard<std::mutex> lk(self->flush_lane_mu_);
+                    if (!self->flush_in_progress_ ||
+                        self->flush_owner_queue_ != q) {
+                        return false;
+                    }
+                    waiter->handle = h;
+                    self->flush_waiters_.push_back(std::move(waiter));
+                    return true;
+                }
+                void await_resume() const noexcept {}
+            };
+            co_await SameQueueAwaiter{this, &q, waiter};
+        } else {
+            co_await waiter->wake->wait(q);
+        }
         if (waiter->satisfied) {
             if (!waiter->ok)
                 co_return false;
@@ -99,11 +125,12 @@ void Store::Impl::release_flush_lane(
     bool last_ok, uint64_t done_seq, bool did_fsync, bool did_drain_sub_au
 ) {
     last_ok = last_ok && !faulted();
-    std::vector<std::shared_ptr<rawthread::Wake>> to_wake;
+    std::vector<std::shared_ptr<FlushWaiter>> to_wake;
     {
         std::lock_guard<std::mutex> lk(flush_lane_mu_);
         const uint64_t finished_wave_id = active_flush_wave_id_;
         flush_in_progress_ = false;
+        flush_owner_queue_ = nullptr;
         for (auto& w : flush_waiters_) {
             bool seq_done =
                 !w->do_fsync || (did_fsync && w->want_seq <= done_seq);
@@ -115,14 +142,16 @@ void Store::Impl::release_flush_lane(
                 w->satisfied = true;
                 w->ok = last_ok;
             }
-            to_wake.push_back(w->wake);
         }
+        to_wake = std::move(flush_waiters_);
         flush_waiters_.clear();
     }
     for (auto& w : to_wake) {
-        if (w) {
+        if (w->handle) {
+            w->handle.resume();
+        } else if (w->wake) {
             try {
-                w->signal();
+                w->wake->signal();
             } catch (...) {
             }
         }
@@ -286,18 +315,21 @@ rawstd::Task<bool> Store::Impl::flush_wave(
                             co_return false;
                         WriteAttempt attempt(faulted_);
                         if (!attempt.finish(
-                                co_await submit_batch(q, fd_, reqs)
+                                co_await submit_batch(
+                                    q, fd_, reqs, /*sync=*/true
+                                )
                             )) {
                             rollback_meta_log_checkpoint(cp);
                             co_return false;
                         }
-                    }
-                    if (faulted())
-                        co_return false;
-                    WriteAttempt attempt(faulted_);
-                    if (!attempt.finish(co_await fsync_device(q, fd_))) {
-                        rollback_meta_log_checkpoint(cp);
-                        co_return false;
+                    } else {
+                        if (faulted())
+                            co_return false;
+                        WriteAttempt attempt(faulted_);
+                        if (!attempt.finish(co_await fsync_device(q, fd_))) {
+                            rollback_meta_log_checkpoint(cp);
+                            co_return false;
+                        }
                     }
                 } catch (...) {
                     rollback_meta_log_checkpoint(cp);
@@ -487,14 +519,17 @@ rawstd::Task<bool> Store::Impl::flush_wave(
                 reqs = std::move(link_reqs);
             }
 
+            const bool use_dsync = do_fsync && reqs.size() == 1;
             {
                 if (faulted())
                     co_return false;
                 WriteAttempt attempt(faulted_);
-                if (!attempt.finish(co_await submit_batch(q, fd_, reqs)))
+                if (!attempt.finish(
+                        co_await submit_batch(q, fd_, reqs, use_dsync)
+                    ))
                     co_return fail_and_retain();
             }
-            if (do_fsync) {
+            if (do_fsync && !use_dsync) {
                 if (faulted())
                     co_return false;
                 WriteAttempt attempt(faulted_);

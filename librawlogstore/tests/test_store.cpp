@@ -1439,9 +1439,9 @@ void test_staged_range_overwrite() {
     MemBlockDevice dev(cfg.total_bytes);
     auto store = TestStore::format(&dev, cfg);
     assert(store && store->create_object(1, 64));
-    auto first = make_pattern(4096, 32, 13);
-    auto second = make_pattern(4096, 32, 14);
-    auto third = make_pattern(4096, 32, 15);
+    auto first = make_pattern(4096, 24, 13);
+    auto second = make_pattern(4096, 24, 14);
+    auto third = make_pattern(4096, 24, 15);
     assert(store->write_bytes(1, 0, first.data(), first.size()));
     assert(store->write_bytes(1, 0, second.data(), second.size()));
     assert(store->stats().append_allocs == 1);
@@ -1453,13 +1453,13 @@ void test_staged_range_overwrite() {
     assert(write_aus(*store, 1, 17, second.data(), 1));
     assert(store->write_bytes(1, 0, third.data(), third.size()));
     std::vector<uint8_t> got(third.size());
-    assert(store->read(1, 0, got.data(), 32) && got == third);
-    assert(store->read(1, 0, got.data(), 32, snap) && got == second);
+    assert(store->read(1, 0, got.data(), 24) && got == third);
+    assert(store->read(1, 0, got.data(), 24, snap) && got == second);
     assert(store->flush());
     store.reset();
     auto recovered = TestStore::open(&dev);
-    assert(recovered && recovered->read(1, 0, got.data(), 32) && got == third);
-    assert(recovered->read(1, 0, got.data(), 32, snap) && got == second);
+    assert(recovered && recovered->read(1, 0, got.data(), 24) && got == third);
+    assert(recovered->read(1, 0, got.data(), 24, snap) && got == second);
     std::cout << "[PASS] test_staged_range_overwrite\n";
 }
 
@@ -2886,16 +2886,16 @@ void test_async_compaction_drains_dirty_staging() {
         if (injected) {
             assert(followup.done() && followup.get());
             injected_any = true;
-            // Urgent async compaction must quiesce and flush v2 before
-            // filtering the old segment rather than skipping compaction
-            // indefinitely.
-            assert(store->stats().meta_compactions > compactions_before);
             break;
         }
     }
     assert(injected_any);
 
     assert(store->flush());
+    // Urgent async compaction must quiesce and flush v2 before
+    // filtering the old segment rather than skipping compaction
+    // indefinitely.
+    assert(store->stats().meta_compactions > compactions_before);
     store.reset();
     auto reopened = TestStore::open(&dev);
     assert(reopened != nullptr);

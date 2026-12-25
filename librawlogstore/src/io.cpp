@@ -992,8 +992,13 @@ rawstd::Task<WriteResult> Store::Impl::write_large_direct_bytes(
         stats_.write_aus_total += len_aus;
         bump_rmw_gen(obj_id, lba_au, len_aus);
         const uint32_t reserved_aus = reserved_meta_aus_locked();
+        const uint32_t proactive_headroom = std::max<uint32_t>(
+            4u * staging_slots_, static_cast<uint32_t>(std::min<uint64_t>(
+                                     UINT32_MAX, total_data_aus_ / 8u
+                                 ))
+        );
         const bool low_free = !quarantine_.empty() &&
-                              free_aus_ < reserved_aus + 4u * staging_slots_;
+                              free_aus_ < reserved_aus + proactive_headroom;
         if (low_free && !proactive_reclaim_in_flight_.exchange(
                             true, std::memory_order_acq_rel
                         )) {
@@ -1016,6 +1021,27 @@ rawstd::Task<WriteResult> Store::Impl::write_large_direct_bytes(
                 /*reclaim_quarantine=*/true
             ))
             co_return WriteResult{EIO};
+        bool need_second_barrier = false;
+        {
+            std::shared_lock lk(mu_);
+            const uint32_t reserved_aus = reserved_meta_aus_locked();
+            const uint32_t proactive_headroom = std::max<uint32_t>(
+                4u * staging_slots_, static_cast<uint32_t>(std::min<uint64_t>(
+                                         UINT32_MAX, total_data_aus_ / 8u
+                                     ))
+            );
+            need_second_barrier =
+                !quarantine_.empty() &&
+                free_aus_ < reserved_aus + proactive_headroom &&
+                quarantine_.front().free_after_lsn > reusable_lsn_;
+        }
+        if (need_second_barrier) {
+            if (!co_await submit_flush(
+                    q, /*do_fsync=*/true, /*drain_sub_au=*/false,
+                    /*want_seq=*/0, /*reclaim_quarantine=*/true
+                ))
+                co_return WriteResult{EIO};
+        }
     } else if (trigger_flush) {
         if (!co_await submit_flush(
                 q, /*do_fsync=*/false, /*drain_sub_au=*/false, /*want_seq=*/0,
