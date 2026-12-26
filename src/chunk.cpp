@@ -846,9 +846,10 @@ constexpr auto member_transitions =
 namespace rawstor {
 
 // What this process holds of the user data of an object, shared by all of its
-// chunks: the value it set (a successful user_data_cas()). Once a chunk's
-// register is found holding another one, this process has lost what it set,
-// and its writes are refused on every chunk until it sets a value again.
+// chunks and writable handles: the value it set (a successful user_data_cas()).
+// Once a chunk's register is found holding another one, this process has lost
+// what it set, and its writes are refused on every chunk until it sets a value
+// again.
 class UserDataHold {
 private:
     using Value = std::array<uint8_t, RAWSTOR_OBJECT_USER_DATA_SIZE>;
@@ -947,8 +948,8 @@ private:
     // mutex by the write path.
     mutable std::mutex _voters_mutex;
     std::shared_ptr<const Voters> _voters;
-    // What this process holds of the object's user data: its own, unless the
-    // chunk shares one with the other chunks of its object (join_hold()).
+    // What this process holds of the object's user data: its own, unless it
+    // shares the object's (join_hold()).
     std::shared_ptr<UserDataHold> _hold = std::make_shared<UserDataHold>();
     bool _hold_joined = false;
 
@@ -1436,8 +1437,7 @@ public:
         }
         return excluded;
     }
-    // Before the chunk is written through: the other chunks of its object
-    // share `hold`.
+    // Before the chunk is written through: take the object's `hold`.
     void join_hold(std::shared_ptr<UserDataHold> hold) noexcept {
         std::lock_guard<std::mutex> guard(_mutex);
         if (!_hold_joined) {
@@ -1553,8 +1553,8 @@ std::shared_ptr<rawstor::MirrorControl> shared_control(
     return ret;
 }
 
-// The hold of an object's user data, one for all of its chunks in this process
-// while any of them is open.
+// The hold of an object's user data, one for all of its writable chunks and
+// handles in this process while any of them is open.
 std::shared_ptr<rawstor::UserDataHold> shared_hold(const RawstdUUID& id) {
     static std::mutex registry_mu;
     static std::map<std::string, std::weak_ptr<rawstor::UserDataHold>> registry;
@@ -2146,9 +2146,9 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     if (!control) {
         control = std::make_shared<MirrorControl>(locations);
     }
-    // Only a live chunk of an `mds` object has other chunks to share with.
-    if (mds && rawstd_uuid_is_nil(&version_id) &&
-        (flags & RAWSTOR_READONLY) == 0) {
+    // Every writable live open shares what this process holds of the object's
+    // user data, with a control of its own too.
+    if (rawstd_uuid_is_nil(&version_id) && (flags & RAWSTOR_READONLY) == 0) {
         control->join_hold(shared_hold(id));
     }
     co_await control->lock_transition(queue);
@@ -6922,6 +6922,12 @@ rawstd::Task<void> Chunk::flush() {
     // dispatching it at all. Not cleared on failure below: a failed flush
     // leaves whatever was dirty still not durable.
     if (!_unflushed) {
+        // A fenced writer is refused with nothing to flush as well. close()
+        // is no write of the process: it leaves the copies as they are.
+        if (!_closing && _control && _control->fenced()) {
+            RAWSTD_TRACE_EVENT_MESSAGE(trace_event, "error = %d\n", ESTALE);
+            RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+        }
         RAWSTD_TRACE_EVENT_MESSAGE(trace_event, "error = 0 (nothing dirty)\n");
         co_return;
     }

@@ -6063,6 +6063,44 @@ TEST(MirrorUserDataTest, replaced_holder_is_refused_until_it_holds_again) {
     object_close_clean(queue, object);
 }
 
+// What a process holds is the object's, not the handle's: a second handle on
+// the same copy is refused with the first, and so is a flush with nothing to
+// write.
+TEST(MirrorUserDataTest, replaced_holder_is_refused_on_every_handle) {
+    Queue queue(16);
+    Members members(1, "00000000-0000-7000-8000-0000000000e8");
+    ASSERT_EQ(target_create(queue, members.target_all(), mirror_spec(1)), 0);
+
+    RawstorObject* holder = nullptr;
+    ASSERT_EQ(target_open(queue, members.target_all(), &holder), 0);
+    RawstorObject* other = nullptr;
+    ASSERT_EQ(target_open(queue, members.target_all(), &other), 0);
+    const UserData mine = user_data_of(10);
+    UserData current{};
+    uint64_t epoch = 0;
+    ASSERT_EQ(
+        object_user_data_cas(queue, holder, UserData{}, mine, current, &epoch),
+        1
+    );
+
+    RawstorObjectMeta before{};
+    ASSERT_EQ(target_meta(queue, members.target(0), &before), 0);
+    RawstorObjectConfig decided = before.config;
+    ++decided.epoch;
+    const UserData theirs = user_data_of(50);
+    memcpy(decided.user_data, theirs.data(), theirs.size());
+    ASSERT_EQ(target_set_config(queue, members.target(0), decided), 0);
+
+    std::string data = "data";
+    object_write(queue, other, data.data(), data.size(), 0, ESTALE);
+    object_write(queue, holder, data.data(), data.size(), 0, ESTALE);
+    EXPECT_EQ(object_flush(queue, holder), -ESTALE);
+
+    // Closing is no write of the process.
+    object_close_clean(queue, holder);
+    object_close_clean(queue, other);
+}
+
 // Setting nothing, a process is not fenced by another writer's decision.
 TEST(MirrorUserDataTest, process_that_set_nothing_is_not_refused) {
     Queue queue(16);

@@ -349,9 +349,9 @@ the process (`WRITE`, `WRITE_ZEROES`, `DISCARD` and `FLUSH`) fails with
 `cas` expecting the one it found. A process that never set the user data is
 not held to any and takes every decision over as before.
 
-What a process holds is the object's, shared by all of its chunks: once any of
-them shows another value -- a read of the value through the first chunk, say --
-the writes to every chunk are refused.
+What a process holds is the object's, shared by all of its chunks and writable
+handles: once any of them shows another value -- a read of the value through the
+first chunk, say -- the writes through every one are refused.
 
 The epoch is a chunk's own, so a writer learns of a new value from a chunk once
 that chunk's register has moved to it, and not before. For an object of several
