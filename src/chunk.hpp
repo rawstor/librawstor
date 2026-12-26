@@ -700,9 +700,6 @@ public:
         const uint8_t* expected, const uint8_t* desired, uint8_t* current,
         uint64_t* epoch
     );
-    // Makes this Chunk, opened in place of the superseded `stale`, the
-    // holder of the user data `stale` was.
-    void inherit_user_data(const Chunk& stale);
 
     // The same change in steps, for one decided over the chunks of an object:
     // the caller takes the lock of every chunk (user_data_lock(), the chunks
@@ -722,9 +719,16 @@ public:
     user_data_accept(const uint8_t* desired, uint8_t* current, uint64_t* epoch);
     rawstd::Task<void> user_data_unlock();
 
-    // Whether this process set `value` on this chunk and has not found it
-    // replaced since: what a confirmation of `value` relies on.
+    // Whether this process set `value` on the chunks of this object and has not
+    // found it replaced since: what a confirmation of `value` relies on.
     bool user_data_held(const uint8_t* value) const;
+    // A swap over all chunks of an object is about to set `desired`
+    // (user_data_begin()), has set it on all of them (user_data_commit()), or
+    // gives up, having possibly set it on some (user_data_abandon()): only a
+    // committed value is held.
+    void user_data_begin(const uint8_t* desired);
+    void user_data_commit(const uint8_t* desired);
+    void user_data_abandon(bool replaced);
 
     // flush()es (see above); for a mirrored object that is DIRTY, also
     // durably marks the in-sync members CLEAN with the current epoch/sync_id

@@ -349,8 +349,12 @@ the process (`WRITE`, `WRITE_ZEROES`, `DISCARD` and `FLUSH`) fails with
 `cas` expecting the one it found. A process that never set the user data is
 not held to any and takes every decision over as before.
 
-The epoch is a chunk's own, so a writer is stopped on a chunk once that chunk's
-register has moved to the new value, and not before. For an object of several
+What a process holds is the object's, shared by all of its chunks: once any of
+them shows another value -- a read of the value through the first chunk, say --
+the writes to every chunk are refused.
+
+The epoch is a chunk's own, so a writer learns of a new value from a chunk once
+that chunk's register has moved to it, and not before. For an object of several
 chunks, `rawstor_object_user_data_cas()` therefore decides the value on the
 register of every chunk, and returns when they all have. The writer that
 decided the value starts writing after that, so a writer that held the
@@ -370,17 +374,22 @@ and goes in two phases:
    chunk's value decides: the swap goes on if it is `expected`, or `desired`
    already (the swap is being repeated); otherwise it ends there, answering
    with that value, and nothing is set.
-2. *Accept* `desired` on every register under the ballot it prepared
-   (`Proposer::accept()`), without preparing again. A register that refuses
-   has promised a higher ballot meanwhile: another proposer is at work, nothing
+2. *Accept* `desired` under the ballots it prepared (`Proposer::accept()`),
+   without preparing again: on the first chunk, and once that one has taken it,
+   on the others. A swap another one has overtaken is refused by the first
+   chunk before it sets anything elsewhere. A register that refuses has
+   promised a higher ballot meanwhile: another proposer is at work, nothing
    is decided on it, and the swap starts over from the values that proposer
    left.
 
 A proposer that stalls between the phases cannot overwrite anything when it
-wakes up: its accepts are below the promises the later one made. A proposer
-that stops in the middle of the second phase leaves some chunks with the value;
-whoever swaps next sees it in the replies of the first phase and finishes the
-job, and the call can be repeated with the same arguments.
+wakes up. Every ballot it holds was prepared before its accept on the first
+chunk, so a swap decided after that accept has promised higher ballots on the
+others, or is refused there and prepares again. A proposer that stops in the
+middle of the second phase leaves the first chunk, and maybe others, with the
+value; whoever swaps next sees it in the replies of the first phase and
+finishes the job, and the call can be repeated with the same arguments. A
+holder of the previous value whose swap ends like that no longer holds it.
 
 Confirming a value (`expected` equal to `desired`) is a swap like another unless
 this process holds the value on every chunk already -- it set it there, and
@@ -394,10 +403,11 @@ the others when the value is replaced. A value names its holder: two processes
 that set the same value are not told apart by the register, and neither
 fences the other.
 
-The swap costs two phases of the register on every chunk when the value
-changes or this process does not hold it yet, the chunks going in parallel in
-each phase, and one decision on the first chunk when a holder confirms it. An
-object of a single chunk has one register to decide on.
+The swap costs two phases of the register on every chunk when the value changes
+or this process does not hold it yet, the chunks going in parallel in each
+phase but for the first chunk's accept, and one decision on the first chunk
+when a holder confirms it. An object of a single chunk has one register to
+decide on.
 
 There are two ways to read the bytes, with different guarantees. The call
 above is the register's own read, made through an object opened for writing.

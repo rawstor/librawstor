@@ -146,7 +146,6 @@ rawstd::Task<void> Object::_reopen(ChunkRef& ref) {
     bool replaced = false;
     try {
         std::shared_ptr<Chunk> fresh = co_await stale->reopen();
-        fresh->inherit_user_data(*stale);
         ref.chunk = std::move(fresh);
         replaced = true;
         // What was written through the stale Chunk is flushed by this one.
@@ -788,21 +787,14 @@ rawstd::Task<bool> MultiChunkObject::user_data_cas(
     // on the other chunks, and a confirmation is the swap that makes it so.
     if (memcmp(expected, desired, RAWSTOR_OBJECT_USER_DATA_SIZE) == 0) {
         Operation operation(_operations);
-        std::vector<ChunkRef*> refs(_chunks.size());
-        co_await rawstd::gather(
-            refs.size(), [&](size_t i) -> rawstd::Task<void> {
-                refs[i] = co_await _chunk(static_cast<uint32_t>(i));
-            }
-        );
-        if (std::all_of(refs.begin(), refs.end(), [&](ChunkRef* ref) {
-                return ref->chunk->user_data_held(desired);
-            })) {
+        ChunkRef* ref = co_await _chunk(0);
+        if (ref->chunk->user_data_held(desired)) {
             auto op = [=](Chunk& chunk) -> rawstd::Task<size_t> {
                 co_return co_await chunk.user_data_cas(
                     expected, desired, current, epoch
                 );
             };
-            co_return co_await _run(*refs[0], IO::Write, op) != 0;
+            co_return co_await _run(*ref, IO::Write, op) != 0;
         }
     }
     co_return co_await _user_data_swap(expected, desired, current, epoch);
@@ -819,8 +811,10 @@ rawstd::Task<bool> MultiChunkObject::user_data_cas(
  * two swaps never wait for each other, the first phase prepares every
  * register, which also makes them refuse a lower ballot. The first chunk's
  * value decides: `expected`, or `desired` already, and the value goes on. The
- * second phase accepts `desired` on every register under the ballot it
- * prepared. A register that refuses has promised a higher ballot meanwhile:
+ * second phase accepts `desired` under the ballots it prepared: on the first
+ * chunk, and once that one has taken it, on the others. A swap another one has
+ * overtaken is refused there, before it sets its value anywhere else. A
+ * register that refuses has promised a higher ballot meanwhile:
  * another proposer is at work, and the swap starts over from what it left. So
  * it does over chunks opened anew when a membership changed under it.
  */
@@ -837,6 +831,21 @@ rawstd::Task<bool> MultiChunkObject::_user_data_swap(
     });
 
     using Value = std::array<uint8_t, size>;
+
+    // A swap that ends without its value on every chunk leaves a holder of
+    // another value without it, once any register may have taken it.
+    struct Abandon {
+        std::vector<ChunkRef*>& refs;
+        bool armed = false;
+        bool replaced = false;
+        ~Abandon() {
+            if (armed) {
+                for (ChunkRef* ref : refs) {
+                    ref->chunk->user_data_abandon(replaced);
+                }
+            }
+        }
+    } abandon{refs};
 
     unsigned int pause_us = reopen_pause_min_us;
     for (size_t attempt = 0; attempt < 16; ++attempt) {
@@ -872,15 +881,38 @@ rawstd::Task<bool> MultiChunkObject::_user_data_swap(
             } else {
                 std::vector<Value> values(n);
                 std::vector<uint64_t> epochs(n);
-                std::vector<bool> accepted =
-                    co_await rawstd::gather(n, [&](size_t i) {
-                        return chunks[i]->user_data_accept(
-                            desired, values[i].data(), &epochs[i]
+                for (auto& chunk : chunks) {
+                    chunk->user_data_begin(desired);
+                }
+                abandon.armed = true;
+                // The first chunk alone, before any other: a swap it refuses
+                // has set nothing anywhere else.
+                bool first = false;
+                try {
+                    first = co_await chunks[0]->user_data_accept(
+                        desired, values[0].data(), &epochs[0]
+                    );
+                } catch (...) {
+                    abandon.replaced = true;
+                    throw;
+                }
+                abandon.replaced = abandon.replaced || first;
+                std::vector<bool> accepted;
+                if (first) {
+                    accepted = co_await rawstd::gather(n - 1, [&](size_t i) {
+                        return chunks[i + 1]->user_data_accept(
+                            desired, values[i + 1].data(), &epochs[i + 1]
                         );
                     });
-                if (std::all_of(accepted.begin(), accepted.end(), [](bool ok) {
+                }
+                if (first &&
+                    std::all_of(accepted.begin(), accepted.end(), [](bool ok) {
                         return ok;
                     })) {
+                    for (auto& chunk : chunks) {
+                        chunk->user_data_commit(desired);
+                    }
+                    abandon.armed = false;
                     decided = values[0];
                     decided_epoch = epochs[0];
                     swapped = true;

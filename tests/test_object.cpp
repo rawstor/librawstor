@@ -1949,6 +1949,30 @@ TEST(ObjectTest, mds_user_data_confirmed_by_a_holder_asks_the_first_chunk) {
     EXPECT_EQ(memcmp(current, o.foreign, sizeof(o.foreign)), 0);
 }
 
+// A holder that learns from one chunk that its value was replaced is refused on
+// every chunk, those the other writer has not reached yet included.
+TEST(ObjectTest, mds_user_data_lost_on_one_chunk_is_lost_on_all) {
+    UserDataObject o(8820, 8821);
+    uint8_t current[RAWSTOR_OBJECT_USER_DATA_SIZE];
+    uint64_t epoch = 0;
+    ASSERT_TRUE(
+        run(*o.queue, o.object->user_data_cas(o.zero, o.first, current, &epoch))
+    );
+    o.decide(0, o.foreign);
+    run(*o.queue, o.object->user_data(current, &epoch));
+    ASSERT_EQ(memcmp(current, o.foreign, sizeof(o.foreign)), 0);
+
+    const std::string data(16, 'x');
+    const uint64_t offset = 3 * UserDataObject::chunk_size;
+    try {
+        run(*o.queue,
+            o.object->pwrite(data.data(), data.size(), offset, false));
+        ADD_FAILURE() << "the write was not refused";
+    } catch (const std::system_error& e) {
+        EXPECT_EQ(e.code().value(), ESTALE);
+    }
+}
+
 TEST(ObjectMetaTest, chunk_uris_do_not_probe_for_witness_records) {
     rawstor::tests::ObjectEnv env(8796, 8797);
     std::string uri =
