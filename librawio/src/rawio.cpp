@@ -878,6 +878,22 @@ int rawio_wait_timeout(RawIOQueue* queue, unsigned int msec) noexcept {
     }
 }
 
+int rawio_poll_once(RawIOQueue* queue) noexcept {
+    try {
+        return static_cast<rawio::Queue*>(queue)->poll_once() ? 1 : 0;
+    } catch (const std::system_error& e) {
+        return -e.code().value();
+    } catch (const std::bad_alloc& e) {
+        return -ENOMEM;
+    } catch (const std::exception& e) {
+        rawstd_error("%s\n", e.what());
+        return -EINVAL;
+    } catch (...) {
+        rawstd_error("Unexpected error\n");
+        return -EINVAL;
+    }
+}
+
 int rawio_cancel(RawIOQueue* queue, RawIOEvent* event) noexcept {
     try {
         static_cast<rawio::Queue*>(queue)->cancel(event);
