@@ -88,7 +88,7 @@ RawstdUUID make_id() {
 }
 
 PlacementPolicy make_policy(unsigned width) {
-    return PlacementPolicy{width, Level::OST, 1, 0};
+    return PlacementPolicy{width, Level::OST, 1};
 }
 
 // What `ost` sends when it registers, with `info` as its sample if given.

@@ -31,16 +31,13 @@ struct Domain {
 };
 
 uint64_t hrw_hash(
-    uint8_t tag, uint64_t seed, const RawstdUUID& id, const uint64_t* index,
+    uint8_t tag, const RawstdUUID& id, const uint64_t* index,
     const std::string& name
 ) {
     std::vector<unsigned char> buf;
-    buf.reserve(1 + sizeof(seed) + sizeof(id.bytes) + 8 + name.size());
+    buf.reserve(1 + sizeof(id.bytes) + 8 + name.size());
 
     buf.push_back(tag);
-    for (unsigned i = 0; i < 8; ++i) {
-        buf.push_back(static_cast<unsigned char>(seed >> (8 * i)));
-    }
     buf.insert(buf.end(), id.bytes, id.bytes + sizeof(id.bytes));
     if (index != nullptr) {
         for (unsigned i = 0; i < 8; ++i) {
@@ -115,12 +112,8 @@ std::vector<PlacementSlot> place(
      */
     auto rank = [&](uint8_t tag, const uint64_t* idx) {
         return [&, tag, idx](const Domain* a, const Domain* b) {
-            double sa = hrw_score(
-                hrw_hash(tag, policy.seed, id, idx, a->key), a->weight
-            );
-            double sb = hrw_score(
-                hrw_hash(tag, policy.seed, id, idx, b->key), b->weight
-            );
+            double sa = hrw_score(hrw_hash(tag, id, idx, a->key), a->weight);
+            double sb = hrw_score(hrw_hash(tag, id, idx, b->key), b->weight);
             if (sa != sb) {
                 return sa > sb;
             }
@@ -157,10 +150,8 @@ std::vector<PlacementSlot> place(
         for (const TopologyOST* leaf : domain.leaves) {
             RawstdUUIDString s;
             rawstd_uuid_to_string(&leaf->id, &s);
-            double leaf_score = hrw_score(
-                hrw_hash(TAG_LEAF, policy.seed, id, chunk_index, s),
-                leaf->weight
-            );
+            double leaf_score =
+                hrw_score(hrw_hash(TAG_LEAF, id, chunk_index, s), leaf->weight);
             if (best == nullptr || leaf_score > best_score) {
                 best = leaf;
                 best_score = leaf_score;

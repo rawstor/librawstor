@@ -793,14 +793,13 @@ struct RawstorFrameSyncReplyPayload {
 #define RAWSTOR_OBJ_STRIPE_ALL 0
 
 /*
- * The 64-bit fields lead, so they stay 8-byte aligned wherever this is
+ * The 64-bit field leads, so it stays 8-byte aligned wherever this is
  * embedded at an 8-byte offset (RawstorFrameObjCreatePayload,
  * RawstorFrameObjDescriptorPayload); its 3 trailing bytes are rounded out
  * to 4 by the chunk_shift that follows it in both.
  */
 struct RawstorFrameObjPolicy {
     uint64_t stripe_width;
-    uint64_t placement_seed;
     uint8_t redundancy; /* RAWSTOR_OBJ_REDUNDANCY_* */
     uint8_t width;      /* DATA copies per chunk: mirror R */
     uint8_t failure_domain;
@@ -1248,11 +1247,11 @@ RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameAllocatePayload, 60);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameResponseBody, 12);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameMetaPayload, 216);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameSyncReplyPayload, 217);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjPolicy, 19);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjCreatePayload, 76);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjPolicy, 11);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjCreatePayload, 68);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjOpPayload, 56);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjTransferredPayload, 16);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjDescriptorPayload, 56);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjDescriptorPayload, 48);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjChunkEntry, 34);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjChunkSlot, 21);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameResolveMembershipPayload, 40);

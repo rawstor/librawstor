@@ -54,7 +54,6 @@ classDiagram
       width
       failure_domain
       stripe_width
-      placement_seed
       revision
       deleted
       creation_key

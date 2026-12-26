@@ -817,7 +817,7 @@ refusal, or negative errno for failure.
 
 ## Object (MDS) payloads
 
-### ObjPolicy — 19 bytes
+### ObjPolicy — 11 bytes
 
 Embedded in ObjCreate and ObjDescriptor, at an 8-byte offset in both; the
 `chunk_shift` that follows it there rounds its 3 trailing bytes out to 4, so
@@ -828,16 +828,13 @@ ObjDescriptor's `nchunks` stays aligned.
      +---------------------------------------------------------------------------------------+
   0  |                                 uint64_t stripe_width                                 |
      |                                                                                       |
-     +---------------------------------------------------------------------------------------+
-  8  |                                uint64_t placement_seed                                |
-     |                                                                                       |
      +----------+----------+----------+------------------------------------------------------+
- 16  |redundancy|  width   | failure_ |
+  8  |redundancy|  width   | failure_ |
      |          |          |  domain  |
      +----------+----------+----------+
 ```
 
-### ObjCreate — 76 bytes
+### ObjCreate — 68 bytes
 
 `chunk_shift` is `log2(chunk_size)`; an mds:// object's `chunk_size` is always
 a nonzero power of two, so 0 (and anything from 64 on) is rejected.
@@ -868,11 +865,8 @@ a nonzero power of two, so 0 (and anything from 64 on) is rejected.
      +---------------------------------------------------------------------------------------+
  56  |                                  policy.stripe_width                                  |
      |                                                                                       |
-     +---------------------------------------------------------------------------------------+
- 64  |                                 policy.placement_seed                                 |
-     |                                                                                       |
      +----------+----------+----------+----------+-------------------------------------------+
- 72  |redundancy|  width   | failure_ |  chunk_  |
+ 64  |redundancy|  width   | failure_ |  chunk_  |
      |          |          |  domain  |  shift   |
      +----------+----------+----------+----------+
 ```
@@ -932,7 +926,7 @@ transfer has come in since its own.
      +---------------------------------------------------------------------------------------+
 ```
 
-### ObjDescriptor — 56 bytes, then the chunk layout
+### ObjDescriptor — 48 bytes, then the chunk layout
 
 `RESOLVE_OBJECT`'s reply (and `OBJ_REMOVE`'s: the layout the object had): the
 descriptor, then `nchunks` chunk entries of 34 bytes, each followed by its
@@ -958,11 +952,8 @@ scan. Clients retain its voting flags and skip connecting to it.
      +---------------------------------------------------------------------------------------+
  32  |                                  policy.stripe_width                                  |
      |                                                                                       |
-     +---------------------------------------------------------------------------------------+
- 40  |                                 policy.placement_seed                                 |
-     |                                                                                       |
      +----------+----------+----------+----------+-------------------------------------------+
- 48  |redundancy|  width   | failure_ |  chunk_  |              uint32_t nchunks             |
+ 40  |redundancy|  width   | failure_ |  chunk_  |              uint32_t nchunks             |
      |          |          |  domain  |  shift   |                                           |
      +----------+----------+----------+----------+-------------------------------------------+
 ```

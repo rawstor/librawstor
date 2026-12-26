@@ -68,7 +68,6 @@ constexpr const char* SCHEMA =
     "  width INTEGER NOT NULL,"
     "  failure_domain INTEGER NOT NULL,"
     "  stripe_width INTEGER NOT NULL,"
-    "  placement_seed INTEGER NOT NULL,"
     "  revision INTEGER NOT NULL,"
     /*
      * A version id that names no version: one a creation reserved, or a
@@ -421,7 +420,6 @@ encode_layout(const rawstor::mdsserver::ObjectLayout& layout) {
         .put(static_cast<uint64_t>(d.policy.width))
         .put(static_cast<uint64_t>(d.policy.failure_domain))
         .put(d.policy.stripe_width)
-        .put(d.policy.seed)
         .put(d.revision)
         .put(static_cast<uint64_t>(layout.chunks.size()));
     for (size_t i = 0; i < layout.chunks.size(); ++i) {
@@ -458,7 +456,6 @@ decode_layout(const std::vector<unsigned char>& data) {
     d.policy.failure_domain =
         rawstor::mdsserver::level_of(static_cast<unsigned>(r.get<uint64_t>()));
     d.policy.stripe_width = r.get<uint64_t>();
-    d.policy.seed = r.get<uint64_t>();
     d.revision = r.get<uint64_t>();
     layout.chunks.resize(r.get<uint64_t>());
     layout.memberships.resize(layout.chunks.size());
@@ -627,7 +624,7 @@ ObjectStore::_descriptor(const RawstdUUID& id, const RawstdUUID& version_id) {
     const RawstdUUID& row_id = live ? id : version_id;
     auto select = _db->prepare(
         "SELECT logical_size, chunk_size, width, failure_domain,"
-        " stripe_width, placement_seed, revision"
+        " stripe_width, revision"
         " FROM objects WHERE id = ? AND NOT deleted"
         " AND CASE WHEN ? THEN origin_id IS NULL ELSE origin_id = ? END;"
     );
@@ -648,8 +645,7 @@ ObjectStore::_descriptor(const RawstdUUID& id, const RawstdUUID& version_id) {
     ret.policy.failure_domain =
         level_of(static_cast<unsigned>(select->column_int64(3)));
     ret.policy.stripe_width = select->column_int64(4);
-    ret.policy.seed = select->column_int64(5);
-    ret.revision = select->column_int64(6);
+    ret.revision = select->column_int64(5);
     return ret;
 }
 
@@ -3317,8 +3313,8 @@ ObjectDescriptor ObjectStore::create(
         auto insert = _db->prepare(
             "INSERT INTO objects"
             " (id, account_id, logical_size, chunk_size, width,"
-            " failure_domain, stripe_width, placement_seed, revision)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);"
+            " failure_domain, stripe_width, revision)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?);"
         );
         insert->bind_blob(1, ret.id.bytes, sizeof(ret.id.bytes))
             .bind_blob(2, account.bytes, sizeof(account.bytes))
@@ -3327,8 +3323,7 @@ ObjectDescriptor ObjectStore::create(
             .bind_int64(5, policy.width)
             .bind_int64(6, static_cast<uint64_t>(policy.failure_domain))
             .bind_int64(7, policy.stripe_width)
-            .bind_int64(8, policy.seed)
-            .bind_int64(9, ret.revision)
+            .bind_int64(8, ret.revision)
             .step();
     }
 
@@ -3563,7 +3558,6 @@ struct SavedObject {
     unsigned int width;
     uint64_t failure_domain;
     uint64_t stripe_width;
-    uint64_t placement_seed;
     uint64_t revision;
     std::map<uint64_t, std::vector<SavedRecord>> chunks;
 
@@ -3757,7 +3751,7 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
     try {
         auto select = _db->prepare(
             "SELECT id, account_id, logical_size, chunk_size, width,"
-            " failure_domain, stripe_width, placement_seed, revision"
+            " failure_domain, stripe_width, revision"
             " FROM objects WHERE origin_id IS NULL;"
         );
         while (select->step()) {
@@ -3770,8 +3764,7 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
             o.width = static_cast<unsigned>(select->column_int64(4));
             o.failure_domain = select->column_int64(5);
             o.stripe_width = select->column_int64(6);
-            o.placement_seed = select->column_int64(7);
-            o.revision = select->column_int64(8);
+            o.revision = select->column_int64(7);
             saved.emplace(key_of_id(id), std::move(o));
         }
     } catch (const std::exception& e) {
@@ -4091,8 +4084,8 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
             auto insert = _db->prepare(
                 "INSERT INTO objects"
                 " (id, account_id, logical_size, chunk_size, width,"
-                " failure_domain, stripe_width, placement_seed, revision)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);"
+                " failure_domain, stripe_width, revision)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?);"
             );
             insert->bind_blob(1, id.bytes, sizeof(id.bytes))
                 .bind_blob(2, account, 16)
@@ -4106,8 +4099,7 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
                         : static_cast<uint64_t>(rawstor::mdsserver::Level::OST)
                 )
                 .bind_int64(7, known ? known->stripe_width : STRIPE_ALL)
-                .bind_int64(8, known ? known->placement_seed : 0)
-                .bind_int64(9, known ? known->revision : 1)
+                .bind_int64(8, known ? known->revision : 1)
                 .step();
         }
 
@@ -4152,8 +4144,8 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
         auto insert = _db->prepare(
             "INSERT INTO objects"
             " (id, account_id, logical_size, chunk_size, width,"
-            " failure_domain, stripe_width, placement_seed, revision)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);"
+            " failure_domain, stripe_width, revision)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?);"
         );
         insert->bind_blob(1, id.bytes, sizeof(id.bytes))
             .bind_blob(2, o.account.bytes, sizeof(o.account.bytes))
@@ -4162,8 +4154,7 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
             .bind_int64(5, o.width)
             .bind_int64(6, o.failure_domain)
             .bind_int64(7, o.stripe_width)
-            .bind_int64(8, o.placement_seed)
-            .bind_int64(9, o.revision)
+            .bind_int64(8, o.revision)
             .step();
         for (const auto& [offset, records_of_chunk] : o.chunks) {
             if (offset >= o.logical_size) {
@@ -4306,10 +4297,10 @@ void ObjectStore::_insert_version_hold(
     auto insert = _db->prepare(
         "INSERT INTO objects"
         " (id, origin_id, account_id, logical_size, chunk_size, width,"
-        " failure_domain, stripe_width, placement_seed, revision, deleted,"
+        " failure_domain, stripe_width, revision, deleted,"
         " creation_key)"
         " SELECT ?1, id, account_id, 0, chunk_size, width, failure_domain,"
-        " stripe_width, placement_seed, 0, 1, ?3 FROM objects WHERE id = ?2"
+        " stripe_width, 0, 1, ?3 FROM objects WHERE id = ?2"
         " AND NOT EXISTS (SELECT 1 FROM objects WHERE id = ?1);"
     );
     insert->bind_blob(1, version_id.bytes, sizeof(version_id.bytes))
@@ -4447,10 +4438,10 @@ uint64_t ObjectStore::commit_version(
         // The size and the policy are the object's as they are now.
         auto update = _db->prepare(
             "UPDATE objects SET (account_id, logical_size, chunk_size, width,"
-            " failure_domain, stripe_width, placement_seed, revision, deleted,"
+            " failure_domain, stripe_width, revision, deleted,"
             " creation_key) = (SELECT account_id, logical_size, chunk_size, "
             "width,"
-            " failure_domain, stripe_width, placement_seed, ?2, 0, NULL"
+            " failure_domain, stripe_width, ?2, 0, NULL"
             " FROM objects WHERE id = ?3) WHERE id = ?1;"
         );
         update->bind_blob(1, version_id.bytes, sizeof(version_id.bytes))
