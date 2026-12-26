@@ -855,7 +855,16 @@ private:
     using Value = std::array<uint8_t, RAWSTOR_OBJECT_USER_DATA_SIZE>;
     mutable std::mutex _mutex;
     std::optional<Value> _held;
-    std::set<uint64_t> _chunks;
+    // The chunks the value held was set on, each with the epoch it was.
+    std::map<uint64_t, uint64_t> _chunks;
+    // The newest record of each chunk this process has seen.
+    struct Record {
+        uint64_t epoch = 0;
+        Value value{};
+    };
+    std::map<uint64_t, Record> _seen;
+    // A swap ended with its value on some chunks only.
+    bool _lost = false;
     // The values the swaps of this process are putting on the chunks, one for
     // each between its begin() and end().
     std::multiset<Value> _pending;
@@ -871,9 +880,13 @@ private:
     }
 
 public:
-    // The register of the chunk at `offset` holds `data`.
-    void check(uint64_t offset, const uint8_t* data) noexcept {
+    // The register of the chunk at `offset` holds `data` at `epoch`.
+    void check(uint64_t offset, uint64_t epoch, const uint8_t* data) {
         std::lock_guard<std::mutex> guard(_mutex);
+        Record& seen = _seen[offset];
+        if (epoch >= seen.epoch) {
+            seen = {epoch, _value(data)};
+        }
         if (_held && _chunks.count(offset) != 0 && !_is(*_held, data) &&
             _pending.count(_value(data)) == 0) {
             _fenced.store(true, std::memory_order_release);
@@ -883,18 +896,27 @@ public:
         std::lock_guard<std::mutex> guard(_mutex);
         _pending.insert(_value(desired));
     }
-    // This process set `value` on the chunk at `offset`: it holds it, and is no
-    // longer fenced. A value other than the one held, or one held again, is
-    // held on that chunk alone until set on the others.
-    void hold(uint64_t offset, const uint8_t* value) {
+    // This process set `value` on the chunk at `offset` at `epoch`: it holds
+    // it. A value other than the one held, or one held again after a swap that
+    // lost it, is held on that chunk alone until set on the others. The fence
+    // is lifted unless a chunk the value is held on has been seen with another
+    // one since it was set there.
+    void hold(uint64_t offset, uint64_t epoch, const uint8_t* value) {
         std::lock_guard<std::mutex> guard(_mutex);
-        if (!_held || !_is(*_held, value) || fenced()) {
+        if (!_held || !_is(*_held, value) || _lost) {
             _chunks.clear();
         }
-        _held.emplace();
-        memcpy(_held->data(), value, _held->size());
-        _chunks.insert(offset);
-        _fenced.store(false, std::memory_order_release);
+        _held = _value(value);
+        _chunks[offset] = epoch;
+        _lost = false;
+        const bool replaced =
+            std::any_of(_chunks.begin(), _chunks.end(), [&](const auto& chunk) {
+                auto seen = _seen.find(chunk.first);
+                return seen != _seen.end() &&
+                       seen->second.epoch > chunk.second &&
+                       seen->second.value != *_held;
+            });
+        _fenced.store(replaced, std::memory_order_release);
     }
     // The swap that began with `desired` is over. With `replaced`, it ends
     // without its value on every chunk, while some register may hold it in
@@ -902,6 +924,7 @@ public:
     void end(const uint8_t* desired, bool replaced) noexcept {
         std::lock_guard<std::mutex> guard(_mutex);
         if (replaced && _held && !_is(*_held, desired)) {
+            _lost = true;
             _fenced.store(true, std::memory_order_release);
         }
         auto it = _pending.find(_value(desired));
@@ -1168,7 +1191,7 @@ public:
         std::lock_guard<std::mutex> lock(_mutex);
         _states[0]->reset(MemberState::IN_SYNC);
         _size = meta.spec.size;
-        _hold->check(_offset, meta.config.user_data);
+        _hold->check(_offset, meta.config.epoch, meta.config.user_data);
         _configuration.config = meta.config;
         _configuration.roles = {RAWSTOR_OBJECT_MEMBER_IN_SYNC};
         _valid = true;
@@ -1184,7 +1207,9 @@ public:
             _states[i]->reset(states[i]);
         }
         _size = size;
-        _hold->check(_offset, configuration.config.user_data);
+        _hold->check(
+            _offset, configuration.config.epoch, configuration.config.user_data
+        );
         _configuration = configuration;
         _unrecorded_stale = unrecorded_stale;
         _valid = true;
@@ -1472,11 +1497,15 @@ public:
             _hold_joined = true;
         }
     }
-    void hold_value(const uint8_t* value) { _hold->hold(_offset, value); }
+    void hold_value(uint64_t epoch, const uint8_t* value) {
+        _hold->hold(_offset, epoch, value);
+    }
     UserDataHold& hold() const noexcept { return *_hold; }
     bool fenced() const noexcept { return _hold->fenced(); }
     void adopt_locked(const MirrorConfig& configuration) {
-        _hold->check(_offset, configuration.config.user_data);
+        _hold->check(
+            _offset, configuration.config.epoch, configuration.config.user_data
+        );
         _configuration = configuration;
     }
     void announce_resync_locked(const MirrorConfig& configuration) {
@@ -3219,7 +3248,7 @@ rawstd::Task<bool> Chunk::_user_data_change(
             // Holding the value first: taking over the decision that set it
             // must not find it replaced.
             if (matched && desired != nullptr) {
-                c.hold_value(desired);
+                c.hold_value(decided.config.epoch, desired);
             }
             if (decided.config.epoch > c.epoch_locked()) {
                 _adopt_locked(decided);
@@ -3369,9 +3398,9 @@ void Chunk::user_data_begin(const uint8_t* desired) {
     _control->hold().begin(desired);
 }
 
-void Chunk::user_data_commit(const uint8_t* desired) {
+void Chunk::user_data_commit(uint64_t epoch, const uint8_t* desired) {
     std::lock_guard<std::mutex> guard(_control->mutex());
-    _control->hold_value(desired);
+    _control->hold_value(epoch, desired);
 }
 
 void Chunk::user_data_end(const uint8_t* desired, bool replaced) {

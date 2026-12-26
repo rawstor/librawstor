@@ -727,11 +727,12 @@ public:
     ) const;
     // A swap over all chunks of an object is about to set `desired`
     // (user_data_begin()), has set it on this chunk, all of them having taken
-    // it (user_data_commit()), and is over (user_data_end(), once for each
-    // begin). begin and end are the object's, asked of any one of its chunks;
-    // `replaced` tells that it gave up having possibly set the value on some.
+    // it (user_data_commit(), with the epoch this chunk took it at), and is
+    // over (user_data_end(), once for each begin). begin and end are the
+    // object's, asked of any one of its chunks; `replaced` tells that it gave
+    // up having possibly set the value on some.
     void user_data_begin(const uint8_t* desired);
-    void user_data_commit(const uint8_t* desired);
+    void user_data_commit(uint64_t epoch, const uint8_t* desired);
     void user_data_end(const uint8_t* desired, bool replaced);
 
     // flush()es (see above); for a mirrored object that is DIRTY, also

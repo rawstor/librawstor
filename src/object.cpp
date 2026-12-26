@@ -922,8 +922,8 @@ rawstd::Task<bool> MultiChunkObject::_user_data_swap(
                     std::all_of(accepted.begin(), accepted.end(), [](bool ok) {
                         return ok;
                     })) {
-                    for (auto& chunk : chunks) {
-                        chunk->user_data_commit(desired);
+                    for (size_t i = 0; i < n; ++i) {
+                        chunks[i]->user_data_commit(epochs[i], desired);
                     }
                     end.replaced = false;
                     decided = values[0];
