@@ -857,12 +857,9 @@ private:
     std::optional<Value> _held;
     // The chunks the value held was set on, each with the epoch it was.
     std::map<uint64_t, uint64_t> _chunks;
-    // The newest record of each chunk this process has seen.
-    struct Record {
-        uint64_t epoch = 0;
-        Value value{};
-    };
-    std::map<uint64_t, Record> _seen;
+    // The values each chunk has been seen with, each with the newest epoch: a
+    // later one does not make an earlier one unseen.
+    std::map<uint64_t, std::map<Value, uint64_t>> _seen;
     // A swap ended with its value on some chunks only.
     bool _lost = false;
     // The values the swaps of this process are putting on the chunks, one for
@@ -893,8 +890,13 @@ private:
             _chunks.begin(), _chunks.end(), [&](const auto& chunk) {
                 auto seen = _seen.find(chunk.first);
                 return seen != _seen.end() &&
-                       seen->second.epoch > chunk.second &&
-                       seen->second.value != *_held;
+                       std::any_of(
+                           seen->second.begin(), seen->second.end(),
+                           [&](const auto& value) {
+                               return value.second > chunk.second &&
+                                      value.first != *_held;
+                           }
+                       );
             }
         );
     }
@@ -908,10 +910,8 @@ public:
     // The register of the chunk at `offset` holds `data` at `epoch`.
     void check(uint64_t offset, uint64_t epoch, const uint8_t* data) {
         std::lock_guard<std::mutex> guard(_mutex);
-        Record& seen = _seen[offset];
-        if (epoch >= seen.epoch) {
-            seen = {epoch, _value(data)};
-        }
+        uint64_t& seen = _seen[offset][_value(data)];
+        seen = std::max(seen, epoch);
         if (_held && _chunks.count(offset) != 0 && !_is(*_held, data) &&
             _pending.count(_value(data)) == 0) {
             _fenced.store(true, std::memory_order_release);
@@ -940,6 +940,10 @@ public:
         _held = _value(value);
         for (const auto& [offset, epoch] : at) {
             _chunks[offset] = epoch;
+            // What was seen before the value was set here tells nothing now.
+            std::erase_if(_seen[offset], [epoch](const auto& value) {
+                return value.second <= epoch;
+            });
         }
         _lost = false;
         const bool replaced = _replaced();
