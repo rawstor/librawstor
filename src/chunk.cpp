@@ -263,9 +263,11 @@ bool member_matches_config(
 // A member in-sync under an earlier configuration of the same sync set: it
 // missed the later one, which changed roles but not the set. A member is
 // excluded with a new sync_id before any write is acknowledged without it,
-// so this one holds every acknowledged write. It keeps its own role only
-// while the later configuration is known to be undecided (see
-// undecided_config()): a decided one may exclude it.
+// so this one holds every acknowledged write. A data copy keeps its own role
+// only while the later configuration is known to be undecided (see
+// undecided_config()): a decided one may exclude it. A witness holds no data
+// and keeps it either way: the data copies may have decided a round it never
+// got (RegisterTransport::data_first), and its vote still counts.
 bool member_behind_in_sync(
     const RawstorObjectMeta& member, const RawstorObjectConfig& config
 ) noexcept {
@@ -2547,7 +2549,7 @@ struct Chunk::RegisterTransport {
             if (holds(i) &&
                 member.meta.config.role != RAWSTOR_OBJECT_MEMBER_UNKNOWN) {
                 result.roles[i] = member.meta.config.role;
-            } else if (undecided &&
+            } else if ((undecided || (member.witness && heard[i])) &&
                        member_behind_in_sync(member.meta, latest.config)) {
                 result.roles[i] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
                 incomplete = true;
@@ -3233,8 +3235,9 @@ void Chunk::_reconcile_sync_set() {
         }
         undecided = undecided_config(*_control->voters(), holders, heard);
     }
-    auto behind_in_sync = [&](const RawstorObjectMeta& meta) {
-        return undecided && member_behind_in_sync(meta, *current);
+    auto behind_in_sync = [&](const Member& m) {
+        return (undecided || m.witness) &&
+               member_behind_in_sync(m.meta, *current);
     };
     size_t data_sources = 0;
     for (size_t i = 0; i < _members.size(); ++i) {
@@ -3242,7 +3245,7 @@ void Chunk::_reconcile_sync_set() {
             continue;
         }
         if (!current || (!member_matches_config(_members[i].meta, *current) &&
-                         !behind_in_sync(_members[i].meta))) {
+                         !behind_in_sync(_members[i]))) {
             state[i] = MemberState::STALE;
         } else {
             data_sources +=
@@ -3258,7 +3261,7 @@ void Chunk::_reconcile_sync_set() {
             (newest != 0 && own.sync_history[0] == 0) ||
             (current && own.sync_history[0] == current->sync_history[0] &&
              !member_has_config(member.meta, *current) &&
-             !behind_in_sync(member.meta))) {
+             !behind_in_sync(member))) {
             continue;
         }
         reachable[i] = true;

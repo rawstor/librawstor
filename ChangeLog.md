@@ -11,12 +11,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - OST clients and servers can use RDMA for reads and writes on a trusted storage network.
 
-### Fixed
-
-- A writer no longer gets `EIO` when a round it met would have left the chunk without a quorum of copies of its sync set.
-- A writer no longer gets `EIO` after following a value that only a member being added had taken.
-- Writers and `object mirrors` changing a chunk's configuration at once now back off between attempts instead of refusing each other back to back.
-
 ## [0.3.9] - Unreleased
 
 ### Added
@@ -51,6 +45,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A writer no longer gets `EIO` when a round it met would have left the chunk without a quorum of copies of its sync set.
+- A writer no longer gets `EIO` after following a value that only a member being added had taken.
+- Writers and `object mirrors` changing a chunk's configuration at once now back off between attempts instead of refusing each other back to back.
+- A writer no longer gets `EIO` after opening a mirrored object whose previous client was killed during a resync.
 - An `lvm://` object creation that takes over 5 minutes is no longer failed by another process cleaning up its unfinished volume.
 - `location drain` no longer fails with `ESTALE` on an object with a version after its number of mirrors was lowered.
 - A writer no longer freezes a chunk when it meets another writer's unfinished change while one member does not answer.
