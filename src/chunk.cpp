@@ -912,12 +912,16 @@ public:
     bool fenced() const noexcept {
         return _fenced.load(std::memory_order_acquire);
     }
-    // Whether this process set `value` on the chunk at `offset` and has not
-    // found it replaced since.
-    bool holds(uint64_t offset, const uint8_t* value) const noexcept {
+    // Whether this process set `value` on the chunks at all of `offsets` and
+    // has not found it replaced since.
+    bool holds(
+        const std::vector<uint64_t>& offsets, const uint8_t* value
+    ) const noexcept {
         std::lock_guard<std::mutex> guard(_mutex);
         return _held && !fenced() && _is(*_held, value) &&
-               _chunks.count(offset) != 0;
+               std::all_of(offsets.begin(), offsets.end(), [&](uint64_t o) {
+                   return _chunks.count(o) != 0;
+               });
     }
 };
 
@@ -1468,9 +1472,6 @@ public:
         }
     }
     void hold_value(const uint8_t* value) { _hold->hold(_offset, value); }
-    bool holds_value(const uint8_t* value) const noexcept {
-        return _hold->holds(_offset, value);
-    }
     UserDataHold& hold() const noexcept { return *_hold; }
     bool fenced() const noexcept { return _hold->fenced(); }
     void adopt_locked(const MirrorConfig& configuration) {
@@ -3355,9 +3356,11 @@ rawstd::Task<bool> Chunk::user_data_accept(
     co_return true;
 }
 
-bool Chunk::user_data_held(const uint8_t* value) const {
+bool Chunk::user_data_held(
+    const uint8_t* value, const std::vector<uint64_t>& offsets
+) const {
     std::lock_guard<std::mutex> guard(_control->mutex());
-    return _control->holds_value(value);
+    return _control->hold().holds(offsets, value);
 }
 
 void Chunk::user_data_begin(const uint8_t* desired) {
@@ -4334,13 +4337,19 @@ struct Chunk::FanOutWriteState {
 };
 
 rawstd::Task<void> Chunk::_fan_out_write_one(
-    size_t idx, std::function<rawstd::Task<size_t>(Slot&)> issue,
+    size_t idx, std::function<rawstd::Task<size_t>(Slot&, uint64_t)> issue,
     std::shared_ptr<FanOutWriteState> st
 ) {
     for (;;) {
+        // Read before the fence is: an epoch another writer decided is taken
+        // over only once the hold has seen its value.
         uint64_t epoch = _epoch();
+        if (_control->fenced()) {
+            st->stale = true;
+            co_return;
+        }
         try {
-            size_t result = co_await issue(*_members[idx].slot);
+            size_t result = co_await issue(*_members[idx].slot, epoch);
             st->any_success = true;
             st->result = std::min(st->result, result);
             co_return;
@@ -4374,11 +4383,16 @@ rawstd::Task<void> Chunk::_fan_out_write_one(
 // every member (this one included) has settled.
 rawstd::Task<void> Chunk::_fan_out_write_syncing_one(
     size_t idx, size_t expected_size,
-    std::function<rawstd::Task<size_t>(Slot&)> issue,
+    std::function<rawstd::Task<size_t>(Slot&, uint64_t)> issue,
     std::shared_ptr<FanOutWriteState> st
 ) {
+    const uint64_t epoch = _epoch();
+    if (_control->fenced()) {
+        st->stale = true;
+        co_return;
+    }
     try {
-        size_t result = co_await issue(*_members[idx].slot);
+        size_t result = co_await issue(*_members[idx].slot, epoch);
         st->syncing_ok = result == expected_size;
     } catch (const std::system_error& e) {
         rawstd_error("%s\n", strerror(e.code().value()));
@@ -4391,11 +4405,16 @@ rawstd::Task<void> Chunk::_fan_out_write_syncing_one(
 // like any other failed write, and the resync it belongs to ends with that.
 rawstd::Task<void> Chunk::_fan_out_write_follower_one(
     size_t idx, size_t expected_size,
-    std::function<rawstd::Task<size_t>(Slot&)> issue,
+    std::function<rawstd::Task<size_t>(Slot&, uint64_t)> issue,
     std::shared_ptr<FanOutWriteState> st
 ) {
+    const uint64_t epoch = _epoch();
+    if (_control->fenced()) {
+        st->stale = true;
+        co_return;
+    }
     try {
-        size_t result = co_await issue(*_members[idx].slot);
+        size_t result = co_await issue(*_members[idx].slot, epoch);
         if (result != expected_size) {
             st->failed.push_back(idx);
         }
@@ -4419,7 +4438,7 @@ rawstd::Task<void> Chunk::_fan_out_write_follower_one(
  */
 rawstd::Task<size_t> Chunk::_fan_out_write_once(
     uint64_t offset, size_t size,
-    std::function<rawstd::Task<size_t>(Slot&)> issue, bool& stale
+    std::function<rawstd::Task<size_t>(Slot&, uint64_t)> issue, bool& stale
 ) {
     // Marks the write failed on every way out but its two co_returns.
     struct Outcome {
@@ -4608,7 +4627,7 @@ rawstd::Task<size_t> Chunk::_fan_out_write_once(
 // attempt wrote is written again, to the same place.
 rawstd::Task<size_t> Chunk::_fan_out_write(
     uint64_t offset, size_t size,
-    std::function<rawstd::Task<size_t>(Slot&)> issue
+    std::function<rawstd::Task<size_t>(Slot&, uint64_t)> issue
 ) {
     for (size_t attempt = 0; attempt < 16; ++attempt) {
         // The user data this process set has been replaced: another writer
@@ -4634,8 +4653,8 @@ rawstd::Task<size_t> Chunk::_fan_out_write(
     RAWSTD_THROW_SYSTEM_ERROR(EIO);
 }
 
-rawstd::Task<size_t> Chunk::_flush_one(Slot& slot) {
-    co_await slot.flush(_epoch());
+rawstd::Task<size_t> Chunk::_flush_one(Slot& slot, uint64_t epoch) {
+    co_await slot.flush(epoch);
     co_return 0;
 }
 
@@ -6772,13 +6791,13 @@ Chunk::pwrite(const void* buf, size_t size, uint64_t offset, bool sync) {
         size_t result = co_await _fan_out_write(
             offset, size,
             [this, buf, size, offset, sync,
-             zero](Slot& slot) -> rawstd::Task<size_t> {
+             zero](Slot& slot, uint64_t epoch) -> rawstd::Task<size_t> {
                 if (zero) {
                     return slot.write_zeroes(
-                        size, offset, true, sync, _epoch()
+                        size, offset, true, sync, epoch
                     );
                 }
-                return slot.pwrite(buf, size, offset, sync, _epoch());
+                return slot.pwrite(buf, size, offset, sync, epoch);
             }
         );
         _unflushed = true;
@@ -6821,13 +6840,13 @@ rawstd::Task<size_t> Chunk::pwritev(
         size_t result = co_await _fan_out_write(
             offset, size,
             [this, iov, niov, size, offset, sync,
-             zero](Slot& slot) -> rawstd::Task<size_t> {
+             zero](Slot& slot, uint64_t epoch) -> rawstd::Task<size_t> {
                 if (zero) {
                     return slot.write_zeroes(
-                        size, offset, true, sync, _epoch()
+                        size, offset, true, sync, epoch
                     );
                 }
-                return slot.pwritev(iov, niov, size, offset, sync, _epoch());
+                return slot.pwritev(iov, niov, size, offset, sync, epoch);
             }
         );
         _unflushed = true;
@@ -6871,8 +6890,10 @@ rawstd::Task<size_t> Chunk::discard(size_t size, uint64_t offset) {
     // other in-sync member, purely for its own space-accounting consistency.
     try {
         size_t result = co_await _fan_out_write(
-            0, 0, [this, size, offset](Slot& slot) -> rawstd::Task<size_t> {
-                return slot.discard(size, offset, _epoch());
+            0, 0,
+            [this, size,
+             offset](Slot& slot, uint64_t epoch) -> rawstd::Task<size_t> {
+                return slot.discard(size, offset, epoch);
             }
         );
         RAWSTD_TRACE_EVENT_MESSAGE(
@@ -6911,8 +6932,8 @@ Chunk::write_zeroes(size_t size, uint64_t offset, bool unmap, bool sync) {
         size_t result = co_await _fan_out_write(
             offset, size,
             [this, size, offset, unmap,
-             sync](Slot& slot) -> rawstd::Task<size_t> {
-                return slot.write_zeroes(size, offset, unmap, sync, _epoch());
+             sync](Slot& slot, uint64_t epoch) -> rawstd::Task<size_t> {
+                return slot.write_zeroes(size, offset, unmap, sync, epoch);
             }
         );
         _unflushed = true;
@@ -6965,8 +6986,8 @@ rawstd::Task<void> Chunk::flush() {
     }
     try {
         co_await _fan_out_write(
-            0, 0, [this](Slot& slot) -> rawstd::Task<size_t> {
-                return _flush_one(slot);
+            0, 0, [this](Slot& slot, uint64_t epoch) -> rawstd::Task<size_t> {
+                return _flush_one(slot, epoch);
             }
         );
         _unflushed = false;

@@ -391,24 +391,24 @@ private:
     struct FanOutWriteState;
     rawstd::Task<size_t> _fan_out_write(
         uint64_t offset, size_t size,
-        std::function<rawstd::Task<size_t>(Slot&)> issue
+        std::function<rawstd::Task<size_t>(Slot&, uint64_t)> issue
     );
     rawstd::Task<size_t> _fan_out_write_once(
         uint64_t offset, size_t size,
-        std::function<rawstd::Task<size_t>(Slot&)> issue, bool& stale
+        std::function<rawstd::Task<size_t>(Slot&, uint64_t)> issue, bool& stale
     );
     rawstd::Task<void> _fan_out_write_follower_one(
         size_t idx, size_t expected_size,
-        std::function<rawstd::Task<size_t>(Slot&)> issue,
+        std::function<rawstd::Task<size_t>(Slot&, uint64_t)> issue,
         std::shared_ptr<FanOutWriteState> st
     );
     rawstd::Task<void> _fan_out_write_one(
-        size_t idx, std::function<rawstd::Task<size_t>(Slot&)> issue,
+        size_t idx, std::function<rawstd::Task<size_t>(Slot&, uint64_t)> issue,
         std::shared_ptr<FanOutWriteState> st
     );
     rawstd::Task<void> _fan_out_write_syncing_one(
         size_t idx, size_t expected_size,
-        std::function<rawstd::Task<size_t>(Slot&)> issue,
+        std::function<rawstd::Task<size_t>(Slot&, uint64_t)> issue,
         std::shared_ptr<FanOutWriteState> st
     );
 
@@ -546,7 +546,7 @@ private:
     // Task<size_t> issue signature -- a named coroutine, not a lambda one:
     // an immediately-invoked lambda coroutine would dangle its own
     // closure, which must outlive every suspension of its coroutine.
-    rawstd::Task<size_t> _flush_one(Slot& slot);
+    rawstd::Task<size_t> _flush_one(Slot& slot, uint64_t epoch);
 
     // Chunk is final -- unlike Backend::Private (which every backend
     // subclass's own constructor also needs to name), only create()
@@ -719,9 +719,12 @@ public:
     user_data_accept(const uint8_t* desired, uint8_t* current, uint64_t* epoch);
     rawstd::Task<void> user_data_unlock();
 
-    // Whether this process set `value` on this chunk and has not found it
-    // replaced since: what a confirmation of `value` relies on.
-    bool user_data_held(const uint8_t* value) const;
+    // Whether this process set `value` on the chunks of this object at all of
+    // `offsets` and has not found it replaced since: what a confirmation of
+    // `value` relies on.
+    bool user_data_held(
+        const uint8_t* value, const std::vector<uint64_t>& offsets
+    ) const;
     // A swap over all chunks of an object is about to set `desired`
     // (user_data_begin()), has set it on this chunk, all of them having taken
     // it (user_data_commit()), and is over (user_data_end(), once for each

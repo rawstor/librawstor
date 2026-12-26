@@ -793,9 +793,11 @@ rawstd::Task<bool> MultiChunkObject::user_data_cas(
                 refs[i] = co_await _chunk(static_cast<uint32_t>(i));
             }
         );
-        if (std::all_of(refs.begin(), refs.end(), [&](ChunkRef* ref) {
-                return ref->chunk->user_data_held(desired);
-            })) {
+        std::vector<uint64_t> offsets;
+        for (ChunkRef* ref : refs) {
+            offsets.push_back(ref->chunk->offset());
+        }
+        if (refs[0]->chunk->user_data_held(desired, offsets)) {
             auto op = [=](Chunk& chunk) -> rawstd::Task<size_t> {
                 co_return co_await chunk.user_data_cas(
                     expected, desired, current, epoch
@@ -804,9 +806,7 @@ rawstd::Task<bool> MultiChunkObject::user_data_cas(
             const bool confirmed = co_await _run(*refs[0], IO::Write, op) != 0;
             // A change through one chunk alone may have run meanwhile.
             if (!confirmed ||
-                std::all_of(refs.begin(), refs.end(), [&](ChunkRef* ref) {
-                    return ref->chunk->user_data_held(desired);
-                })) {
+                refs[0]->chunk->user_data_held(desired, offsets)) {
                 co_return confirmed;
             }
         }
