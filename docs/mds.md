@@ -1271,6 +1271,10 @@ running `--reconstruct` with missing members. A 0.3.8 client rejects an
 empty slot address with `EIO` before checking quorum. Keep compatible
 clients in place until the layout has no addressless slots.
 
+**Metadata format.** A copy written by a build with another record format is
+unreadable: the scan logs and skips it, and upgrading does not convert it.
+Without a database, an object all of whose copies are such is not rebuilt.
+
 **Chunks with reconfiguration.** Stop writers and migration executors
 before the scan. The MDS uses only `LIST` and `META` on OSTs. It restores
 the revision, phase and plan ID from the highest accepted ballot it sees
