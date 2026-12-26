@@ -688,7 +688,7 @@ void Queue::setup_fd(int fd) {
     }
 
     // No-op on Linux (send()/sendmsg() suppress SIGPIPE per-call via
-    // MSG_NOSIGNAL instead); kept for parity with the poll backend, which
+    // MSG_NOSIGNAL instead); kept for parity with the libc backend, which
     // also runs on macOS, where this is the only way to suppress it.
     res = rawstd_socket_set_nosigpipe(fd);
     if (res) {

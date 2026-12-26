@@ -588,7 +588,7 @@ connect_socket(rawio::Queue& queue, const RawstdSocketAddress& servaddr) {
     std::exception_ptr connect_error;
     try {
         // Also puts fd in non-blocking mode, which the async connect()
-        // below relies on (the poll backend needs a non-blocking
+        // below relies on (the libc backend needs a non-blocking
         // ::connect() to return EINPROGRESS instead of blocking inline).
         rawio::Queue::setup_fd(fd);
 

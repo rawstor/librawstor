@@ -48,13 +48,3 @@ else
                            libc_stream.hpp
     librawio_la_LIBADD += -lpthread
 endif
-
-
-# The poll() backend is not part of any build.
-EXTRA_DIST = poll_event.cpp \
-             poll_event.hpp \
-             poll_queue.cpp \
-             poll_queue.hpp \
-             poll_session.cpp \
-             poll_session.hpp \
-             poll_stream_backend.hpp

@@ -84,14 +84,10 @@ std::pair<std::shared_ptr<rawstor::ostserver::Client>, int> connect_client(
     }
 
     // A real accept()ed fd gets this for free, set internally by
-    // rawio_accept_multishot()'s own setup_fd() call (both backends --
-    // see e.g. librawio/src/poll_event.cpp's EventSimplexAcceptMultishot);
-    // fabricating a fake "accepted" fd via socketpair() instead, bypassing
-    // rawio_accept_multishot() entirely, skips that. Needed regardless: the
-    // poll backend's recv_multishot loops recv() until EAGAIN to know it
-    // has drained everything currently available, which a still-blocking
-    // fd never delivers -- that next recv() call blocks the whole event
-    // loop solid instead. io_uring doesn't care either way.
+    // rawio_accept_multishot()'s own setup_fd() call; fabricating a fake
+    // "accepted" fd via socketpair() instead, bypassing
+    // rawio_accept_multishot() entirely, skips that. The libc backend
+    // expects non-blocking sockets; io_uring doesn't care either way.
     res = rawstd_socket_set_nonblock(fds[0]);
     if (res < 0) {
         RAWSTD_THROW_SYSTEM_ERROR(-res);
@@ -456,20 +452,6 @@ TEST(OstClientTest, unknown_command_answers_enosys_then_closes) {
 // caught there: on the pre-fix code, enough iterations reliably abort the
 // process; on the fixed code, weak_ptr::lock() just no-ops and the loop
 // completes.
-//
-// Each iteration drains right after server_client.reset() -- not just for
-// timing, but because skipping it entirely (an earlier version of this
-// test did, to give draining a single generous pass at the end instead)
-// starved the poll backend's completion queue (librawio/src/poll_queue.hpp's
-// _cqes, a fixed-capacity rawstd::RingBuf sized to the Queue's `depth`) of
-// ever being serviced across all 100 iterations. Once _cqes fills up,
-// RingBuf::push() throws ENOBUFS from inside rawio_cancel() itself, so the
-// cancel never completes and that client's registration -- and the
-// weak_ptr<Client> its callback data owns (_arm_recv()) -- is orphaned
-// for good; no amount of draining afterwards recovers from a cancel that
-// already failed. CI's asan job (--without-liburing) caught exactly this,
-// twice, as a LeakSanitizer failure even after the drain-more-at-the-end
-// attempt.
 // close() ends the connection for the peer, and does not mind a peer that is
 // gone already.
 TEST(OstClientTest, close_ends_the_connection_for_the_peer) {
@@ -534,10 +516,7 @@ TEST(OstClientTest, disconnect_races_client_destruction) {
         // Service whatever's ready so far. If the terminal completion was
         // already queued before server_client.reset() ran above, this is
         // where the old code dereferenced freed memory; the fixed code's
-        // weak_ptr::lock() just no-ops. Just as importantly, this keeps
-        // the poll backend's completion queue from filling up over 100
-        // iterations -- see the comment above the test for what happens
-        // if it does.
+        // weak_ptr::lock() just no-ops.
         int res = rawio_wait_timeout(queue, 5);
         ASSERT_TRUE(res >= 0 || res == -ETIME);
     }
