@@ -279,6 +279,21 @@ bool member_behind_in_sync(
            member.config.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC;
 }
 
+// A member whose own record names it in-sync on the sync set of `config` at an
+// epoch no older than it: it took a round of that set which the value read does
+// not carry. A member is excluded with a new sync_id before any write is
+// acknowledged without it, so this one holds every acknowledged write.
+bool member_ahead_in_sync(
+    const RawstorObjectMeta& member, const RawstorObjectConfig& config
+) noexcept {
+    return config.sync_history[0] != 0 && member.config.epoch >= config.epoch &&
+           memcmp(
+               member.config.sync_history, config.sync_history,
+               sizeof(config.sync_history)
+           ) == 0 &&
+           member.config.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+}
+
 // A copy that took `config` or the configuration just before it, in sync or
 // healing on the same sync set. One that was left out earlier records an older
 // epoch, though its sync id may still be the same.
@@ -2550,8 +2565,10 @@ struct Chunk::RegisterTransport {
             if (holds(i) &&
                 member.meta.config.role != RAWSTOR_OBJECT_MEMBER_UNKNOWN) {
                 result.roles[i] = member.meta.config.role;
-            } else if ((undecided || (member.witness && heard[i])) &&
-                       member_behind_in_sync(member.meta, latest.config)) {
+            } else if (((undecided || (member.witness && heard[i])) &&
+                        member_behind_in_sync(member.meta, latest.config)) ||
+                       (heard[i] &&
+                        member_ahead_in_sync(member.meta, latest.config))) {
                 result.roles[i] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
                 incomplete = true;
             } else {
@@ -2601,6 +2618,16 @@ struct Chunk::RegisterTransport {
             begin_sync_set(result.config);
         }
         if (incomplete) {
+            // Above every copy the value keeps: one that is ahead takes no
+            // lower epoch.
+            for (size_t i = 0; i < chunk._members.size(); ++i) {
+                if (heard[i] &&
+                    result.roles[i] == RAWSTOR_OBJECT_MEMBER_IN_SYNC) {
+                    result.config.epoch = std::max(
+                        result.config.epoch, chunk._members[i].meta.config.epoch
+                    );
+                }
+            }
             result.config.resync_owner = 0;
             if (result.config.epoch == UINT64_MAX) {
                 RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
