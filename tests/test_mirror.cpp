@@ -6091,7 +6091,13 @@ TEST(MirrorUserDataTest, replaced_holder_is_refused_on_every_handle) {
     memcpy(decided.user_data, theirs.data(), theirs.size());
     ASSERT_EQ(target_set_config(queue, members.target(0), decided), 0);
 
+    // A handle opened after the replacement is refused, before any other has
+    // seen it.
     std::string data = "data";
+    RawstorObject* late = nullptr;
+    ASSERT_EQ(target_open(queue, members.target_all(), &late), 0);
+    object_write(queue, late, data.data(), data.size(), 0, ESTALE);
+    object_close_clean(queue, late);
     object_write(queue, other, data.data(), data.size(), 0, ESTALE);
     object_write(queue, holder, data.data(), data.size(), 0, ESTALE);
     EXPECT_EQ(object_flush(queue, holder), -ESTALE);

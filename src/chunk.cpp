@@ -1168,6 +1168,7 @@ public:
         std::lock_guard<std::mutex> lock(_mutex);
         _states[0]->reset(MemberState::IN_SYNC);
         _size = meta.spec.size;
+        _hold->check(_offset, meta.config.user_data);
         _configuration.config = meta.config;
         _configuration.roles = {RAWSTOR_OBJECT_MEMBER_IN_SYNC};
         _valid = true;
@@ -6465,6 +6466,9 @@ rawstd::Task<size_t> Chunk::_read(
 ) {
     // Keep the epoch captured by issue before replica selection, even if
     // the configuration changes while checking candidates.
+    // What is read is no newer than this epoch: a repair of it is sent with
+    // it.
+    const uint64_t read_epoch = _epoch();
     co_await _connect_missing();
     std::vector<size_t> order;
     order.reserve(_members.size());
@@ -6532,7 +6536,9 @@ rawstd::Task<size_t> Chunk::_read(
                     } else if (ferror == EPROTO) {
                         std::vector<char> data(result);
                         copy_to(data, result);
-                        _read_repair(fidx, offset, std::move(data), _alive);
+                        _read_repair(
+                            fidx, offset, std::move(data), read_epoch, _alive
+                        );
                     } else if (_control->dirty()) {
                         /*
                          * While DIRTY a lost session may hide a restarted
@@ -6591,7 +6597,7 @@ rawstd::Task<size_t> Chunk::_read(
  * from the read that triggered it.
  */
 rawstd::DetachedTask Chunk::_read_repair(
-    size_t idx, uint64_t offset, std::vector<char> data,
+    size_t idx, uint64_t offset, std::vector<char> data, uint64_t epoch,
     std::weak_ptr<void> alive
 ) {
     BackgroundGuard guard(*this);
@@ -6611,7 +6617,10 @@ rawstd::DetachedTask Chunk::_read_repair(
         co_return;
     }
 
-    if (_state(idx) != MemberState::IN_SYNC) {
+    // Past a change of the configuration, and for a fenced writer, the data
+    // may be older than what the copy holds: a later read repairs it.
+    if (_state(idx) != MemberState::IN_SYNC || _epoch() != epoch ||
+        _control->fenced()) {
         co_return;
     }
 
@@ -6619,13 +6628,22 @@ rawstd::DetachedTask Chunk::_read_repair(
 
     try {
         size_t result = co_await _members[idx].slot->pwrite(
-            data.data(), data.size(), offset, false, _epoch()
+            data.data(), data.size(), offset, false, epoch
         );
         if (alive.expired()) {
             co_return;
         }
         if (result != data.size()) {
             rawstd_error("Read repair failed: short write\n");
+            _degrade_detached({idx}, alive);
+        }
+    } catch (const std::system_error& e) {
+        if (alive.expired()) {
+            co_return;
+        }
+        rawstd_error("Read repair failed: %s\n", e.what());
+        // Refused for another writer's epoch: the copy is not at fault.
+        if (e.code().value() != ESTALE) {
             _degrade_detached({idx}, alive);
         }
     } catch (const std::exception& e) {

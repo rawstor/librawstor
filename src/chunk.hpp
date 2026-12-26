@@ -536,7 +536,7 @@ private:
         std::function<void(std::vector<char>&, size_t)> copy_to
     );
     rawstd::DetachedTask _read_repair(
-        size_t idx, uint64_t offset, std::vector<char> data,
+        size_t idx, uint64_t offset, std::vector<char> data, uint64_t epoch,
         std::weak_ptr<void> alive
     );
     rawstd::DetachedTask
