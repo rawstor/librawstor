@@ -241,6 +241,13 @@ jobs:
       run: |
         cd ${LIBRAWSTOR}
         make -j${nproc}
+    # The module is not installed: point at the one just built, and require it,
+    # so that a failure to load it does not pass on the libc backend.
+    - name: use the io_uring module
+      if: matrix.without-liburing == '--with-liburing=plugin'
+      run: |
+        echo "RAWSTOR_OPTS_RAWIO=uring" >> $GITHUB_ENV
+        echo "RAWSTOR_OPTS_RAWIO_URING_PLUGIN=${GITHUB_WORKSPACE}/${LIBRAWSTOR}/librawio/src/.libs/librawio-uring.so" >> $GITHUB_ENV
     - name: start rawstor-ost
       run: |
         mkdir /tmp/ost_objects
@@ -381,7 +388,7 @@ jobs:
         echo '```' >> $GITHUB_STEP_SUMMARY
     - name: ls
       run: |
-        for i in librawstor_*.deb librawstor-dev_*.deb rawstor-ost_*.deb rawstor-vhost_*.deb rawstor-vduse_*.deb rawstor-mds_*.deb *.ddeb; do \
+        for i in librawstor_*.deb librawstor-uring_*.deb librawstor-dev_*.deb rawstor-ost_*.deb rawstor-vhost_*.deb rawstor-vduse_*.deb rawstor-mds_*.deb *.ddeb; do \
           [ -e "$i" ] || continue; \
           echo "# $i" >> $GITHUB_STEP_SUMMARY; \
           echo '```' >> $GITHUB_STEP_SUMMARY
@@ -393,6 +400,7 @@ jobs:
         name: librawstor.deb
         path: |
           librawstor_*.deb
+          librawstor-uring_*.deb
           librawstor-dev_*.deb
           rawstor-ost_*.deb
           rawstor-vhost_*.deb
