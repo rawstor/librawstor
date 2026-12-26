@@ -2036,6 +2036,47 @@ TEST(ObjectTest, mds_user_data_holder_writes_a_chunk_added_by_a_resize) {
     run(*o.queue, grown->close());
 }
 
+// A holder's own writes go on while it changes the value it holds.
+TEST(ObjectTest, mds_user_data_holder_writes_while_it_changes_the_value) {
+    UserDataObject o(8826, 8827);
+    uint8_t current[RAWSTOR_OBJECT_USER_DATA_SIZE];
+    uint64_t epoch = 0;
+    ASSERT_TRUE(
+        run(*o.queue, o.object->user_data_cas(o.zero, o.first, current, &epoch))
+    );
+    const std::string data(16, 'x');
+    const uint8_t* held = o.first;
+    const uint8_t* next = o.foreign;
+    for (size_t round = 0; round < 8; ++round) {
+        bool swapped = false;
+        std::vector<size_t> written(UserDataObject::chunks * 4);
+        run(*o.queue, [&]() -> rawstd::Task<void> {
+            co_await rawstd::gather(
+                written.size() + 1, [&](size_t i) -> rawstd::Task<void> {
+                    if (i == 0) {
+                        swapped = co_await o.object->user_data_cas(
+                            held, next, current, &epoch
+                        );
+                        co_return;
+                    }
+                    const size_t n = i - 1;
+                    written[n] = co_await o.object->pwrite(
+                        data.data(), data.size(),
+                        (n % UserDataObject::chunks) *
+                            UserDataObject::chunk_size,
+                        false
+                    );
+                }
+            );
+        }());
+        EXPECT_TRUE(swapped) << round;
+        for (size_t n : written) {
+            EXPECT_EQ(n, data.size()) << round;
+        }
+        std::swap(held, next);
+    }
+}
+
 TEST(ObjectMetaTest, chunk_uris_do_not_probe_for_witness_records) {
     rawstor::tests::ObjectEnv env(8796, 8797);
     std::string uri =

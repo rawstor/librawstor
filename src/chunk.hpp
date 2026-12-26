@@ -546,6 +546,7 @@ private:
     // Task<size_t> issue signature -- a named coroutine, not a lambda one:
     // an immediately-invoked lambda coroutine would dangle its own
     // closure, which must outlive every suspension of its coroutine.
+    rawstd::Task<void> _await_hold();
     rawstd::Task<size_t> _flush_one(Slot& slot, uint64_t epoch);
 
     // Chunk is final -- unlike Backend::Private (which every backend

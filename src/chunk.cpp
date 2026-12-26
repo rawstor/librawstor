@@ -869,6 +869,19 @@ private:
     // each between its begin() and end().
     std::multiset<Value> _pending;
     std::atomic<bool> _fenced{false};
+    // A held chunk shows the value of a swap still under way: this process's
+    // own, or another writer's who set the same one first. Which of the two is
+    // known when the swap ends, and writes wait until then.
+    std::atomic<bool> _undecided{false};
+    rawthread::Condition _decided;
+
+    // With _mutex held, after what it depends on has changed.
+    void _review() noexcept {
+        _undecided.store(
+            !_pending.empty() && _held && _replaced(), std::memory_order_release
+        );
+        _decided.notify_all();
+    }
 
     static bool _is(const Value& value, const uint8_t* data) noexcept {
         return memcmp(value.data(), data, value.size()) == 0;
@@ -903,10 +916,12 @@ public:
             _pending.count(_value(data)) == 0) {
             _fenced.store(true, std::memory_order_release);
         }
+        _review();
     }
     void begin(const uint8_t* desired) {
         std::lock_guard<std::mutex> guard(_mutex);
         _pending.insert(_value(desired));
+        _review();
     }
     // This process set `value` on the chunks `at`, each an offset and the
     // epoch it was set at: it holds it. A value other than the one held, or one
@@ -929,6 +944,7 @@ public:
         _lost = false;
         const bool replaced = _replaced();
         _fenced.store(replaced, std::memory_order_release);
+        _review();
     }
     // The swap that began with `desired` is over. With `replaced`, it ends
     // without its value on every chunk, while some register may hold it in
@@ -947,9 +963,26 @@ public:
         if (_held && _replaced()) {
             _fenced.store(true, std::memory_order_release);
         }
+        _review();
     }
     bool fenced() const noexcept {
         return _fenced.load(std::memory_order_acquire);
+    }
+    bool undecided() const noexcept {
+        return _undecided.load(std::memory_order_acquire);
+    }
+    // Suspends on `queue` while a swap leaves it open whether this process has
+    // lost what it holds; `give_up()` ends the wait too.
+    rawstd::Task<void>
+    decided(rawio::Queue& queue, std::function<bool()> give_up) {
+        co_await _decided.wait(queue, _mutex, [this, &give_up]() {
+            return !undecided() || give_up();
+        });
+    }
+    // Makes the waiters of decided() ask their give_up() again.
+    void wake() noexcept {
+        std::lock_guard<std::mutex> guard(_mutex);
+        _decided.notify_all();
     }
     // Whether this process set `value` on the chunks at all of `offsets` and
     // has not found it replaced since.
@@ -1175,6 +1208,7 @@ public:
     // anew, with a control of its own.
     void set_superseded() noexcept {
         _superseded.store(true, std::memory_order_release);
+        _hold->wake();
     }
     bool superseded() const noexcept {
         return _superseded.load(std::memory_order_acquire);
@@ -1518,6 +1552,10 @@ public:
     }
     UserDataHold& hold() const noexcept { return *_hold; }
     bool fenced() const noexcept { return _hold->fenced(); }
+    // Whether nothing of this process may be sent now.
+    bool write_barred() const noexcept {
+        return _hold->fenced() || _hold->undecided();
+    }
     void adopt_locked(const MirrorConfig& configuration) {
         _hold->check(
             _offset, configuration.config.epoch, configuration.config.user_data
@@ -4392,7 +4430,7 @@ rawstd::Task<void> Chunk::_fan_out_write_one(
         // Read before the fence is: an epoch another writer decided is taken
         // over only once the hold has seen its value.
         uint64_t epoch = _epoch();
-        if (_control->fenced()) {
+        if (_control->write_barred()) {
             st->stale = true;
             co_return;
         }
@@ -4435,7 +4473,7 @@ rawstd::Task<void> Chunk::_fan_out_write_syncing_one(
     std::shared_ptr<FanOutWriteState> st
 ) {
     const uint64_t epoch = _epoch();
-    if (_control->fenced()) {
+    if (_control->write_barred()) {
         st->stale = true;
         co_return;
     }
@@ -4457,7 +4495,7 @@ rawstd::Task<void> Chunk::_fan_out_write_follower_one(
     std::shared_ptr<FanOutWriteState> st
 ) {
     const uint64_t epoch = _epoch();
-    if (_control->fenced()) {
+    if (_control->write_barred()) {
         st->stale = true;
         co_return;
     }
@@ -4678,6 +4716,8 @@ rawstd::Task<size_t> Chunk::_fan_out_write(
     std::function<rawstd::Task<size_t>(Slot&, uint64_t)> issue
 ) {
     for (size_t attempt = 0; attempt < 16; ++attempt) {
+        // Nothing is held yet that a swap could wait for.
+        co_await _await_hold();
         // The user data this process set has been replaced: another writer
         // holds the chunk now, and nothing of this process is written.
         if (_control->fenced()) {
@@ -4699,6 +4739,20 @@ rawstd::Task<size_t> Chunk::_fan_out_write(
         _unlock();
     }
     RAWSTD_THROW_SYSTEM_ERROR(EIO);
+}
+
+// Waits out a swap that leaves it open whether this process still holds its
+// user data. A Chunk superseded meanwhile fails instead: the write is repeated
+// on the one opened anew.
+rawstd::Task<void> Chunk::_await_hold() {
+    MirrorControl& c = *_control;
+    if (!c.hold().undecided()) {
+        co_return;
+    }
+    co_await c.hold().decided(_queue, [&c]() { return c.superseded(); });
+    if (c.hold().undecided()) {
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
 }
 
 rawstd::Task<size_t> Chunk::_flush_one(Slot& slot, uint64_t epoch) {
@@ -6667,7 +6721,7 @@ rawstd::DetachedTask Chunk::_read_repair(
     // Past a change of the configuration, and for a fenced writer, the data
     // may be older than what the copy holds: a later read repairs it.
     if (_state(idx) != MemberState::IN_SYNC || _epoch() != epoch ||
-        _control->fenced()) {
+        _control->write_barred()) {
         co_return;
     }
 
@@ -7036,6 +7090,9 @@ rawstd::Task<void> Chunk::flush() {
     if (!_unflushed) {
         // A fenced writer is refused with nothing to flush as well. close()
         // is no write of the process: it leaves the copies as they are.
+        if (!_closing && _control) {
+            co_await _await_hold();
+        }
         if (!_closing && _control && _control->fenced()) {
             RAWSTD_TRACE_EVENT_MESSAGE(trace_event, "error = %d\n", ESTALE);
             RAWSTD_THROW_SYSTEM_ERROR(ESTALE);

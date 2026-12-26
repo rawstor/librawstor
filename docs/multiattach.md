@@ -354,6 +354,11 @@ handles: once a chunk it set the value on shows another one -- a read of the
 value through the first chunk, say -- the writes to every chunk are refused. A
 chunk it has not set it on, one a resize added say, takes nothing from it.
 
+While a swap of the process is under way, a chunk it holds may already show the
+value the swap is setting: put there by the swap itself, or by another writer
+that set the same value first. Writes wait until the swap ends, which tells the
+two apart.
+
 The epoch is a chunk's own, so a writer learns of a new value from a chunk once
 that chunk's register has moved to it, and not before. For an object of several
 chunks, `rawstor_object_user_data_cas()` therefore decides the value on the
