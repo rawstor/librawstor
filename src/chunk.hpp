@@ -121,6 +121,9 @@ private:
     // the write quorum. RAWSTOR_FORCE without READONLY is not honoured.
     bool _skip_quorum;
 
+    // Opened on a version, which stays where it is.
+    bool _version;
+
     struct RegisterTransport;
     void _adopt_locked(const MirrorConfig& v);
     // With the transition lock held: records that the member this Chunk
@@ -622,14 +625,18 @@ public:
     }
 
     // The next flush() reaches the members even if nothing was written
-    // through this Chunk: what it covers was written through another one.
-    inline void owe_flush() noexcept { _unflushed = true; }
+    // through this Chunk: what it covers was written through another one. A
+    // READONLY Chunk has nothing to flush.
+    inline void owe_flush() noexcept { _unflushed = !_readonly; }
 
     // The locations of the members, in their order.
     const std::vector<rawstd::URI>& locations() const noexcept;
 
     // Set once the chunk's membership is no longer the one this Chunk was
     // opened on: it takes no write, and the chunk is to be opened anew.
+    // Those of create()'s `flags` a chunk opened anew in place of this one
+    // is opened with.
+    int reopen_flags() const noexcept;
     bool superseded() const noexcept;
 
     // Whether the member at `location` is reachable and in sync: what a

@@ -2326,6 +2326,49 @@ TEST_F(MissedMoveTest, a_read_follows_a_move_off_a_dead_ost) {
     check_read();
 }
 
+// An object open for reading alone follows the chunk as well, and stays
+// read-only.
+class MissedReadOnlyTest : public MissedMoveTest {
+protected:
+    void read_past_move(const std::function<void()>& lose_old) {
+        rawstor::Target target(rawstd::URI::uriv(object().c_str()));
+        auto reader = run(*_queue, target.open(*_queue, RAWSTOR_READONLY));
+        char buf[6] = {};
+        run(*_queue, reader->pread(buf, sizeof(buf), 0));
+
+        decide(
+            _elsewhere, RAWSTOR_OBJECT_PHASE_JOINT,
+            RAWSTOR_OBJECT_MEMBER_EXCLUDED
+        );
+        decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+        finish();
+        write(*_queue, copy_target(_new), "after!");
+        lose_old();
+
+        EXPECT_EQ(run(*_queue, reader->pread(buf, sizeof(buf), 0)), 6u);
+        EXPECT_EQ(std::string(buf, sizeof(buf)), "after!");
+        EXPECT_THROW(
+            run(*_queue, reader->pwrite("write!", 6, 0, true)),
+            std::system_error
+        );
+        run(*_queue, reader->close());
+        EXPECT_EQ(read(*_queue, copy_target(_new)), "after!");
+    }
+};
+
+TEST_F(MissedReadOnlyTest, a_read_follows_a_move_off_a_released_copy) {
+    read_past_move([this] { release_old(); });
+}
+
+TEST_F(MissedReadOnlyTest, a_read_follows_a_move_off_a_dead_ost) {
+    read_past_move([this] { _env.stop_ost(); });
+}
+
+// The old copy is still there, fenced by the move.
+TEST_F(MissedReadOnlyTest, a_read_follows_a_move_off_a_copy_left_behind) {
+    read_past_move([] {});
+}
+
 // The MDS is away when the writer asks it where the chunk went: the writer
 // asks again.
 TEST_F(MissedMoveTest, a_write_follows_once_the_mds_is_back) {

@@ -146,8 +146,8 @@ rawstd::Task<void> Object::_reopen(ChunkRef& ref) {
         // From the members the stale Chunk has: the open follows what
         // their registers name.
         ref.chunk = co_await Chunk::create(
-            _queue, stale->locations(), stale->id(), stale->offset(), 0,
-            RawstdUUID{}, stale->mds()
+            _queue, stale->locations(), stale->id(), stale->offset(),
+            stale->reopen_flags(), RawstdUUID{}, stale->mds()
         );
         replaced = true;
         // What was written through the stale Chunk is flushed by this one.

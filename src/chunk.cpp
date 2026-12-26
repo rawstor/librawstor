@@ -1485,6 +1485,7 @@ Chunk::Chunk(
     _record_configs(std::move(record_configs)),
     _readonly(readonly),
     _skip_quorum(readonly && force),
+    _version(version),
     _control(std::move(control)),
     _alive(std::make_shared<char>()),
     _closing(false),
@@ -3503,6 +3504,11 @@ rawstd::Task<std::vector<rawstd::URI>> Chunk::current_copies(
 
 const std::vector<rawstd::URI>& Chunk::locations() const noexcept {
     return _control->locations();
+}
+
+int Chunk::reopen_flags() const noexcept {
+    return (_readonly ? RAWSTOR_READONLY : 0) |
+           (_skip_quorum ? RAWSTOR_FORCE : 0);
 }
 
 bool Chunk::superseded() const noexcept {
@@ -6160,12 +6166,13 @@ rawstd::Task<size_t> Chunk::_read_fenced(
             error = std::current_exception();
             stale = e.code().value() == ESTALE;
         }
+        // A writer takes another writer's epoch over from the members; a
+        // READONLY chunk takes part in no decision and asks the MDS. A
+        // version is not where the chunk is published.
+        if (!_version && (!stale || _readonly) && co_await _moved_away()) {
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        }
         if (!stale) {
-            // A READONLY chunk may be of a version, which is not where the
-            // chunk is published.
-            if (!_readonly && co_await _moved_away()) {
-                RAWSTD_THROW_SYSTEM_ERROR(EIO);
-            }
             std::rethrow_exception(error);
         }
         // This process may have raised the epoch of the copies while its
