@@ -1256,6 +1256,22 @@ void finish_operation(Database& db, Operation& current) {
     }
 }
 
+// The operation `ender` holds is left to a run once no plan of it is worked on:
+// those still in flight are the ones `ender` has let go of.
+void let_go_of_operation(
+    Database& db, const RawstdUUID& object, const RawstdUUID& ender
+) {
+    auto update = db.prepare(
+        "UPDATE operations SET lease_until = 0 WHERE object_id = ?1"
+        " AND operation_id = ?2 AND NOT EXISTS (SELECT 1 FROM plans"
+        " WHERE object_id = ?1 AND state IN (1, 2) AND lease_until > ?3);"
+    );
+    update->bind_blob(1, object.bytes, sizeof(object.bytes))
+        .bind_blob(2, ender.bytes, sizeof(ender.bytes))
+        .bind_int64(3, now_ms())
+        .step();
+}
+
 // finish_operation() of one whose run is gone.
 void finish_abandoned(Database& db, Operation& current) {
     // Given up with chunks left as they were: the width stays.
@@ -2804,16 +2820,7 @@ void ObjectStore::leave_plan(const Plan& plan, const RawstdUUID& ender) {
             .bind_int64(2, plan.generation)
             .step();
     }
-    // The operation is let go of with the last plan under way.
-    auto update = _db->prepare(
-        "UPDATE operations SET lease_until = 0 WHERE object_id = ?1"
-        " AND operation_id = ?2 AND NOT EXISTS (SELECT 1 FROM plans"
-        " WHERE object_id = ?1 AND state IN (1, 2) AND lease_until > ?3);"
-    );
-    update->bind_blob(1, plan.object.bytes, sizeof(plan.object.bytes))
-        .bind_blob(2, ender.bytes, sizeof(ender.bytes))
-        .bind_int64(3, now_ms())
-        .step();
+    let_go_of_operation(*_db, plan.object, ender);
     tx.commit();
 }
 
@@ -2824,9 +2831,12 @@ void ObjectStore::finish_taken(
     Transaction tx(*_db);
     std::optional<Operation> current = load_operation(*_db, object);
     if (current && current->state != OperationState::done &&
-        rawstd_uuid_cmp(&current->id, &ender) == 0 &&
-        !plan_in_flight(*_db, object)) {
-        finish_abandoned(*_db, *current);
+        rawstd_uuid_cmp(&current->id, &ender) == 0) {
+        if (plan_in_flight(*_db, object)) {
+            let_go_of_operation(*_db, object, ender);
+        } else {
+            finish_abandoned(*_db, *current);
+        }
     }
     tx.commit();
 }

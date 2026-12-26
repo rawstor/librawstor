@@ -737,7 +737,8 @@ public:
     // wait for its lease.
     void leave_plan(const Plan& plan, const RawstdUUID& ender);
 
-    // Finishes the operation `ender` holds, once no plan of it is in flight.
+    // Finishes the operation `ender` holds once no plan of it is in flight,
+    // and lets go of it once none is worked on.
     void finish_taken(const RawstdUUID& object, const RawstdUUID& ender);
 
     BallotBox& ballots() noexcept { return _ballots; }
