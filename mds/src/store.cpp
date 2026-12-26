@@ -4561,8 +4561,21 @@ void ObjectStore::_restore_version(
         row.revision = select->column_int64(6);
     }
 
+    const bool database = known && known->chunk_size == row.chunk_size;
+    // An object only grows, so no version of it is larger. A mark that says
+    // otherwise is wrong, or chunks of the object itself are lost: the size
+    // of the version is not known, and a later scan may register it.
+    if (!database && found && found->size > row.logical_size) {
+        rawstd_warning(
+            "reconstruct: a version marked larger than its object\n"
+        );
+        const RawstdUUID unconfirmed{};
+        _insert_version_hold(origin, id, &unconfirmed);
+        return;
+    }
+
     std::set<uint64_t> offsets;
-    if (known && known->chunk_size == row.chunk_size) {
+    if (database) {
         row = *known;
         for (const auto& [offset, slots] : known->slots) {
             offsets.insert(offset);

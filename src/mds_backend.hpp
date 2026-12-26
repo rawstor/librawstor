@@ -404,7 +404,8 @@ public:
         const RawstdUUID& id, const RawstdUUID& version_id = {}
     ) override;
 
-    rawstd::Task<mds::WireShape> resolve_shape(const RawstdUUID& id) override;
+    rawstd::Task<mds::WireShape>
+    resolve_shape(const RawstdUUID& id, const RawstdUUID& version_id) override;
 
     rawstd::Task<void> close() override;
 

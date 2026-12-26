@@ -1065,6 +1065,20 @@ TEST_F(DrainTest, the_versions_on_a_location_move_with_the_object) {
     for (const auto& [version, held] : versions) {
         EXPECT_GT(marked(_old, version), 0u);
     }
+    // A copy whose marking failed: the one moved from it is marked anyway.
+    {
+        std::vector<std::filesystem::path> marks;
+        for (const auto& entry :
+             std::filesystem::recursive_directory_iterator(_env.ost_store())) {
+            if (entry.path().filename() == "registered" &&
+                entry.path().parent_path().filename() == versions[0].first) {
+                marks.push_back(entry.path());
+            }
+        }
+        ASSERT_EQ(marks.size(), 1u);
+        std::filesystem::remove(marks[0]);
+        ASSERT_EQ(marked(_old, versions[0].first), 0u);
+    }
 
     EXPECT_EQ(drain(_old.str()), 1);
     EXPECT_EQ(held_by(_old), 0u);

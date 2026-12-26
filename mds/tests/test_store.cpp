@@ -2064,6 +2064,31 @@ TEST_F(ObjectStoreTest, reconstruct_takes_the_size_of_a_version_from_a_mark) {
     EXPECT_EQ(errno_of([&] { store.open(id, cut); }), EIO);
 }
 
+// The size of a mark is not taken past the object's own.
+TEST_F(ObjectStoreTest, reconstruct_refuses_a_version_larger_than_its_object) {
+    ObjectStore& store = make_store();
+    const RawstdUUID id = make_id();
+    const RawstdUUID ost = make_id();
+    const RawstdUUID version_id = make_id();
+    const ScanRecord first =
+        copy_with_versions(ost, id, 0, {{version_id, uint64_t{1} << 62}});
+
+    store.reconstruct({first});
+    EXPECT_TRUE(store.list_versions(id).empty());
+    EXPECT_EQ(
+        errno_of([&] { store.begin_version(make_id(), id, version_id); }),
+        ECANCELED
+    );
+
+    // A chunk of the object the scan missed makes room for the version.
+    const ScanRecord honest =
+        copy_with_versions(ost, id, 0, {{version_id, 2 * chunk_size}});
+    store.reconstruct({honest});
+    EXPECT_TRUE(store.list_versions(id).empty());
+    store.reconstruct({honest, copy_with_versions(ost, id, chunk_size, {})});
+    EXPECT_EQ(names_of(store.list_versions(id)), names_of({version_id}));
+}
+
 // A mark the first scan did not reach counts for the next one.
 TEST_F(ObjectStoreTest, reconstruct_registers_a_version_marked_on_a_late_copy) {
     ObjectStore& store = make_store();

@@ -267,7 +267,8 @@ public:
 
     // The size and the chunk size of the object `id`, as the placement
     // authority records them: no member is asked. Default: ENOTSUP.
-    virtual rawstd::Task<mds::WireShape> resolve_shape(const RawstdUUID& id);
+    virtual rawstd::Task<mds::WireShape>
+    resolve_shape(const RawstdUUID& id, const RawstdUUID& version_id = {});
 
     // The membership record of the live chunk at `offset` of `id` by its exact
     // `revision` (docs/migration.md, "Resolving slots during a change"): its

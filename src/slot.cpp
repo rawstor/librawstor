@@ -2260,7 +2260,8 @@ Slot::resolve_targets(const RawstdUUID& id, const RawstdUUID& version_id) {
     }
 }
 
-rawstd::Task<mds::WireShape> Slot::resolve_shape(const RawstdUUID& id) {
+rawstd::Task<mds::WireShape>
+Slot::resolve_shape(const RawstdUUID& id, const RawstdUUID& version_id) {
     const char* func_name = __FUNCTION__;
     rawstd::TraceEvent trace_event =
         RAWSTD_TRACE_EVENT('c', "%s()\n", func_name);
@@ -2268,7 +2269,7 @@ rawstd::Task<mds::WireShape> Slot::resolve_shape(const RawstdUUID& id) {
 
     try {
         mds::WireShape result = co_await _with_retry(
-            func_name, trace_event, &Backend::resolve_shape, id
+            func_name, trace_event, &Backend::resolve_shape, id, version_id
         );
         _finish(t_call);
         co_return result;
