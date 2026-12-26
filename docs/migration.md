@@ -1062,6 +1062,71 @@ A plan in flight stays: ending it takes a register decision on a majority of
 the members, and the MDS takes part in none. The same command run again
 resumes it.
 
+### Plans the MDS ends
+
+*Proposed, not implemented.*
+
+A plan of a dead run is ended by the MDS and the OSTs together, so that it
+waits for no command. Neither can do it alone: a run may have died after a
+majority accepted the commit and before it published, which the MDS database
+does not show, and one OST cannot tell from its own record whether a majority
+holds the commit. So the MDS proposes and the members accept, each in its own
+copy. The MDS connects to no OST, and no OST connects to another.
+
+**When.** A plan in flight of an operation whose lease lapsed a whole lease ago,
+counted from the start of the MDS at the earliest, as for
+[an abandoned operation](#what-the-mds-cleans-up). Until then the same command
+resumes it. The MDS takes the plan over as a later run does (`generation++`,
+under an owner of its own) and renews its lease while it works on it, so an
+executor that wakes up is `-ESTALE` and a later run is `-EBUSY`.
+
+**What is decided** is what an executor that gives the plan up decides
+([Completing a commit](#completing-a-commit)): the abort revision over the
+voters `S`; or, when the joint value of this plan is found, the commit again on
+the added members and then on `S`, the publish, and the settle on `S'`. Nothing
+is copied: a commit is proposed only once the added members are filled. Then
+the plan is closed or aborted as by an executor, the copies it leaves are
+release debts ([Releases an OST collects](#releases-an-ost-collects)), and the
+operation is finished as an abandoned one. The decisions and the recovery of
+local roles are the code the executor runs, with another transport, not a
+second implementation of them.
+
+**Transport.** The MDS runs the proposer (`rawstd::caspaxos::Proposer`) with a
+random proposer id. A request to a member is held in memory until its OST asks
+for it:
+
+| Command | Direction | Carries |
+|---|---|---|
+| `OST_BALLOTS` | OST asks, every heartbeat interval | the OST's id and a cursor; answered with a page of requests: plan, object, chunk, and a `SYNC_PREPARE` or `SYNC_ACCEPT` body |
+| `OST_VOTE` | OST answers | the plan, the ballot, and the `SYNC_*` reply: whether it was taken and the copy's record |
+
+The OST applies a request to its own copy exactly as one of a writer
+(`Slot::sync_prepare()`, `Slot::sync_accept()`: the record's lock, the epoch
+raised under the writes in flight, the record persisted before the answer). A
+copy it does not have answers `-ENOENT`. An OST asks about its own id only. The
+witness the MDS hosts is asked directly.
+
+A request unanswered for three heartbeat intervals counts as an unreachable
+member. With the default interval of 10 s an abort takes tens of seconds, and
+completing a commit about a minute.
+
+**Safety.** The MDS is one more proposer of the register: it races writers and a
+woken executor by ballots, as they race each other. It persists nothing of a
+round: after a restart it starts again with a ballot above what the members
+report. It publishes the abort or the settled layout only after the register
+decided it.
+
+**What it changes in trust.** An OST writes its copy's record as the MDS asks,
+where so far it only removes copies the MDS names. An OST takes a request only
+for a copy whose record is of the plan the request names, or settled at the
+plan's source revision.
+
+**What it does not end.** A chunk whose majority is not on registered OSTs
+waits: for the members to come back, or for a run. That includes members at
+`file://` locations, which have no server to ask. A database restored by
+[reconstruct](#reconstructing-after-loss-of-the-mds-database) has no plan
+records and ends nothing.
+
 ### Releases an OST collects
 
 A copy that a closed plan's leaving member or an aborted plan's added member
