@@ -162,12 +162,14 @@ WireLayout decode_object_layout(const std::vector<unsigned char>& data) {
 
     layout.id = uuid_from_bytes(descriptor.id);
     layout.logical_size = descriptor.logical_size;
-    // An mds:// object's chunk_size is a nonzero power of two;
-    // 1ull << chunk_shift is undefined from 64 on.
-    if (descriptor.chunk_shift == 0 || descriptor.chunk_shift >= 64) {
+    // 1ull << chunk_shift is undefined from 64 on. 0 is one chunk that spans
+    // the object.
+    if (descriptor.chunk_shift >= 64 ||
+        (descriptor.chunk_shift == 0 && descriptor.nchunks != 1)) {
         RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
     }
-    layout.chunk_size = 1ull << descriptor.chunk_shift;
+    layout.chunk_size =
+        descriptor.chunk_shift == 0 ? 0 : 1ull << descriptor.chunk_shift;
     layout.policy = descriptor.policy;
     layout.revision = descriptor.revision;
     // Every chunk entry takes at least sizeof(RawstorFrameObjChunkEntry)
@@ -267,14 +269,14 @@ chunk_locations(const WireLayout& layout, uint64_t index) {
 }
 
 // `offset` resolved to its own real chunk index, for meta() below. Not landing
-// on a real chunk boundary (including a WireLayout whose own chunk_size is
-// somehow 0) is -ENOENT, same as a plain target's own chunk_uris_at_offset()
-// (target.cpp) finding no chunk there.
+// on a real chunk boundary is -ENOENT, same as a plain target's own
+// chunk_uris_at_offset() (target.cpp) finding no chunk there.
 uint64_t chunk_index_at(const WireLayout& layout, uint64_t offset) {
-    if (layout.chunk_size == 0 || offset % layout.chunk_size != 0) {
+    if (layout.chunk_size == 0 ? offset != 0
+                               : offset % layout.chunk_size != 0) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
     }
-    uint64_t index = offset / layout.chunk_size;
+    uint64_t index = layout.chunk_size == 0 ? 0 : offset / layout.chunk_size;
     if (index >= layout.chunks.size()) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
     }
@@ -300,10 +302,11 @@ std::vector<rawstd::URI> chunk_targets(
 }
 
 // Every chunk is exactly chunk_size (the object's own size is always a
-// whole number of them -- Target::create()'s own check).
+// whole number of them -- Target::create()'s own check), or the whole object
+// with a chunk_size of 0.
 RawstorObjectSpec chunk_spec(const WireLayout& layout) {
     RawstorObjectSpec sp{};
-    sp.size = layout.chunk_size;
+    sp.size = layout.chunk_size != 0 ? layout.chunk_size : layout.logical_size;
     // The chunk's own placement identity is the target string's own
     // id/offset segment (chunk_slot_target() above), not a field of the
     // spec (RawstorObjectSpec's own doc comment in target.h). member_role
@@ -478,10 +481,9 @@ rawstd::Task<uint64_t> Backend::_obj_create(
     uuid_to_bytes(id, request.payload.id);
     uuid_to_bytes(idempotency_key, request.payload.idempotency_key);
     request.payload.logical_size = logical_size;
-    // mds::Backend::create() only gets here with a nonzero power-of-two
-    // chunk_size (Target::create()'s own check).
+    // mds::Backend::create() only gets here with 0 or a power of two above 1.
     request.payload.chunk_shift =
-        static_cast<uint8_t>(__builtin_ctzll(chunk_size));
+        chunk_size == 0 ? 0 : static_cast<uint8_t>(__builtin_ctzll(chunk_size));
     request.payload.policy = policy;
 
     std::vector<unsigned char> data = co_await exchange(
@@ -1152,9 +1154,10 @@ rawstd::Task<void> Backend::create(
     if (member_role != RAWSTOR_MEMBER_DATA || offset != 0) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
-    // An mds:// object is always chunked: the MDS layout is per-chunk, and
-    // there is no single-chunk layout for it to fall back on.
-    if (sp.size == 0 || sp.chunk_size == 0) {
+    // A chunk_size of 0 is one chunk that spans the object. 1 would read as 0
+    // on the wire, which carries log2(chunk_size).
+    if (sp.size == 0 || sp.chunk_size == 1 ||
+        (sp.chunk_size & (sp.chunk_size - 1)) != 0) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
 
@@ -1277,7 +1280,11 @@ rawstd::Task<void> Backend::resize(
     // Growth only ever adds whole chunks (create()'s own invariant: every
     // chunk is exactly chunk_size), and an object without a chunk_size
     // has no chunk to grow by at all.
-    if (before.chunk_size == 0 || new_size % before.chunk_size != 0) {
+    if (before.chunk_size == 0) {
+        rawstd_error("A one-chunk object cannot be resized\n");
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    if (new_size % before.chunk_size != 0) {
         rawstd_error(
             "New size (%llu) is not a multiple of chunk_size (%llu)\n",
             static_cast<unsigned long long>(new_size),

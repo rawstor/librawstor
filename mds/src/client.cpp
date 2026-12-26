@@ -134,10 +134,14 @@ encode_object_layout(const Topology& topology, const ObjectLayout& layout) {
         .failure_domain =
             static_cast<uint8_t>(layout.descriptor.policy.failure_domain),
     };
-    // The store only ever holds a nonzero power-of-two chunk_size
+    // The store only ever holds 0 or a power of two above 1
     // (validate_geometry(), store.cpp).
     descriptor.chunk_shift =
-        static_cast<uint8_t>(__builtin_ctzll(layout.descriptor.chunk_size));
+        layout.descriptor.chunk_size == 0
+            ? 0
+            : static_cast<uint8_t>(
+                  __builtin_ctzll(layout.descriptor.chunk_size)
+              );
     descriptor.nchunks = static_cast<uint32_t>(layout.chunks.size());
 
     std::vector<unsigned char> data(sizeof(descriptor));
@@ -635,9 +639,8 @@ rawstd::Task<void> Client::_dispatch(
                 client->_transport->peer(), head.cmd, uuid_of(payload.id),
                 uuid_of(payload.account_id)
             );
-            // 1ull << chunk_shift is undefined from 64 on; 0 would be a
-            // chunk_size of 0, which an mds:// object never has.
-            if (payload.chunk_shift == 0 || payload.chunk_shift >= 64) {
+            // 1ull << chunk_shift is undefined from 64 on.
+            if (payload.chunk_shift >= 64) {
                 RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
             }
             RawstdUUID object = uuid_of(payload.id);
@@ -652,7 +655,9 @@ rawstd::Task<void> Client::_dispatch(
             };
             ObjectDescriptor descriptor = store.create(
                 owner, uuid_of(payload.idempotency_key), uuid_of(payload.id),
-                payload.logical_size, 1ull << payload.chunk_shift, policy
+                payload.logical_size,
+                payload.chunk_shift == 0 ? 0 : 1ull << payload.chunk_shift,
+                policy
             );
             out.revision = descriptor.revision;
         } catch (const std::system_error& e) {

@@ -975,6 +975,41 @@ TEST(ObjectResizeTest, grows_and_creates_new_chunks) {
     EXPECT_EQ(target_remove(*queue, target), 0);
 }
 
+// A chunk_size of 0 is one chunk of any size on mds://: it is written and read
+// back whole, a version of it is taken, and it cannot be resized.
+TEST(ObjectSpecTest, a_one_chunk_mds_object_has_any_size) {
+    rawstor::tests::ObjectEnv env(18242, 18243);
+    std::string target =
+        object_target(env, "018f4e2a-3000-7000-8000-000000000007");
+
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(4);
+
+    RawstorObjectSpec spec{};
+    spec.size = (5ull << 20) + 4096;
+    spec.width = 1;
+    ASSERT_EQ(target_create(*queue, target, spec), 0);
+
+    RawstorObjectSpec read_spec{};
+    ASSERT_EQ(target_spec(*queue, target, &read_spec), 0);
+    EXPECT_EQ(read_spec.size, spec.size);
+    EXPECT_EQ(read_spec.chunk_size, 0u);
+
+    RawstorObjectMeta meta{};
+    ASSERT_EQ(target_meta(*queue, target, 0, &meta, 1), 1);
+    EXPECT_EQ(meta.spec.size, spec.size);
+    EXPECT_EQ(meta.spec.chunk_size, 0u);
+
+    std::string version_target;
+    EXPECT_GT(
+        object_create_version(*queue, target, nullptr, &version_target), 0
+    );
+
+    EXPECT_EQ(object_resize(*queue, target, 2 * spec.size), -EINVAL);
+
+    EXPECT_EQ(target_remove(*queue, version_target), 0);
+    EXPECT_EQ(target_remove(*queue, target), 0);
+}
+
 // Every chunk of an mds:// object starts its register at the chunk's
 // membership record in the MDS (docs/migration.md, "Membership and local
 // slot records"): a settled value naming the record's revision, whose
@@ -1378,9 +1413,9 @@ TEST(ObjectResizeTest, not_chunk_multiple_is_einval) {
     EXPECT_EQ(target_remove(*queue, target), 0);
 }
 
-// An mds:// object is always chunked: there is no chunk_size to derive
-// for it, so 0 is rejected.
-TEST(ObjectCreateTest, mds_without_chunk_size_is_einval) {
+// The wire carries log2(chunk_size), where 0 is one chunk that spans the
+// object, so a chunk_size of 1 is rejected.
+TEST(ObjectCreateTest, mds_chunk_size_of_one_is_einval) {
     rawstor::tests::ObjectEnv env(8798, 8799);
     std::string target =
         object_target(env, "018f4e2a-3000-7000-8000-000000000021");
@@ -1388,7 +1423,7 @@ TEST(ObjectCreateTest, mds_without_chunk_size_is_einval) {
     std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(4);
 
     RawstorObjectSpec spec = one_chunk_spec();
-    spec.chunk_size = 0;
+    spec.chunk_size = 1;
     EXPECT_EQ(target_create(*queue, target, spec), -EINVAL);
 }
 
