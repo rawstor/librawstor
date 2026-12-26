@@ -1316,7 +1316,10 @@ the MDS database](migration.md#reconstructing-after-loss-of-the-mds-database).
     address, is not used;
   - `failure_domain`, `stripe_width` and the placement seed are the
     database's, and so is the logical size where it is the larger one. A chunk
-    past that size, reserved by a resize that has not ended, is left out;
+    past that size, reserved by a resize that has not ended, is left out, the
+    copies the resize has made for it included, unless a copy past the size
+    has accepted a configuration: the resize has then ended since the database
+    was written;
   - `width` is the one every chunk of the scan agrees on, and the database's
     where they differ, a change of it not having ended;
   - an object the scan finds no copy of stays as the database has it. A

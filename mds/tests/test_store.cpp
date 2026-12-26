@@ -3313,6 +3313,33 @@ TEST_F(PlanTest, reconstruct_leaves_out_the_chunks_of_an_unfinished_resize) {
     EXPECT_NO_THROW(store.operation_start(RawstdUUID{}, ask));
 }
 
+// The resize has made a copy of its new chunk and has not ended.
+TEST_F(PlanTest, reconstruct_does_not_grow_an_object_for_an_unfinished_resize) {
+    ObjectStore& store = make_hosts_store(3);
+    const RawstdUUID id = make_object(store, 1);
+    Operation ask = operation_on(id, OperationType::resize);
+    ask.size = 2 * chunk_size;
+    store.operation_start(RawstdUUID{}, ask);
+    const std::vector<ScanRecord> copies{
+        {make_id(), id, 0, make_meta(chunk_size, 1)},
+        {make_id(), id, chunk_size, make_meta(chunk_size, 1)}
+    };
+    store.reconstruct(copies);
+    EXPECT_EQ(store.open(id, {}).descriptor.logical_size, chunk_size);
+    ask.id = make_id();
+    EXPECT_EQ(
+        store.operation_start(RawstdUUID{}, ask).state, OperationState::running
+    );
+
+    // A copy past the size that a writer has opened: the database is behind.
+    RecoveryScan opened;
+    opened.id = id;
+    opened.add(true, false, RAWSTOR_OBJECT_PHASE_SETTLED);
+    opened.copies.front().offset = chunk_size;
+    store.reconstruct({copies.front(), opened.copies.front()});
+    EXPECT_EQ(store.open(id, {}).descriptor.logical_size, 2 * chunk_size);
+}
+
 // The first chunk has left a change of the width behind, the second has not.
 TEST_F(PlanTest, reconstruct_keeps_the_width_of_an_unfinished_change) {
     ObjectStore& store = make_hosts_store(3);

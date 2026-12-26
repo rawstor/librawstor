@@ -3916,6 +3916,39 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
         c.copies.push_back(&r);
     }
 
+    // A resize makes the copies of the chunks it has reserved before the size
+    // takes them in. No writer opens a chunk past the size: a copy there that
+    // has accepted a configuration is of a resize that has ended since the
+    // database was written.
+    for (auto it = objects.begin(); it != objects.end();) {
+        auto& [key, o] = *it;
+        const auto found = saved.find(key);
+        if (found == saved.end() || found->second.chunk_size != o.chunk_size) {
+            ++it;
+            continue;
+        }
+        const SavedObject& known = found->second;
+        const auto past = o.chunks.lower_bound(known.logical_size);
+        const bool opened =
+            std::any_of(past, o.chunks.end(), [](const auto& chunk) {
+                return std::any_of(
+                    chunk.second.copies.begin(), chunk.second.copies.end(),
+                    [](const ScanRecord* r) {
+                        return !rawstor_object_uuid_nil(
+                            r->meta.config.revision
+                        );
+                    }
+                );
+            });
+        if (!opened) {
+            std::erase_if(o.chunks, [&](const auto& chunk) {
+                return chunk.first >= known.logical_size &&
+                       known.chunks.contains(chunk.first);
+            });
+        }
+        it = o.chunks.empty() ? objects.erase(it) : std::next(it);
+    }
+
     Transaction tx(*_db);
 
     // The version ids in use stay used: their copies may still be on the
