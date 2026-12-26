@@ -1177,53 +1177,6 @@ rawstd::Task<IoResult> Store::read(
 ) {
     return impl_->read(q, obj_id, lba_au, buf, len_aus, snap_gen);
 }
-rawstd::Task<void> Store::Impl::wait_writable(rawio::Queue&) {
-    co_return;
-}
-
-bool Store::Impl::should_auto_compact(bool) const {
-    return false;
-}
-
-rawstd::Task<bool>
-Store::Impl::compact_oldest_meta_seg(rawio::Queue&, bool, bool*) {
-    co_return true;
-}
-
-void Store::Impl::apply_live_overwrite(
-    ObjectState& obj, uint32_t lba_au, uint16_t len_aus, uint32_t pba_au,
-    uint32_t birth_gen, bool track_quarantine, uint8_t staging_idx
-) {
-    const auto previous = obj.compact_bytes();
-    obj.live.set_range(
-        lba_au, len_aus, pba_au, birth_gen,
-        [&](uint32_t /*old_lba*/, uint32_t old_pba, uint16_t old_len,
-            uint32_t /*old_birth*/) {
-            if (track_quarantine)
-                quarantine_run(old_pba, old_len, staging_idx);
-        }
-    );
-    if (track_quarantine)
-        compact_bytes_ += obj.compact_bytes() - previous;
-}
-
-void Store::Impl::apply_live_discard(
-    ObjectState& obj, uint32_t lba_au, uint16_t len_aus, bool track_quarantine,
-    uint8_t staging_idx
-) {
-    const auto previous = obj.compact_bytes();
-    obj.live.clear_range(
-        lba_au, len_aus,
-        [&](uint32_t /*old_lba*/, uint32_t old_pba, uint16_t old_len,
-            uint32_t /*old_birth*/) {
-            if (track_quarantine)
-                quarantine_run(old_pba, old_len, staging_idx);
-        }
-    );
-    if (track_quarantine)
-        compact_bytes_ += obj.compact_bytes() - previous;
-}
-
 bool Store::faulted() const {
     return impl_->faulted();
 }
