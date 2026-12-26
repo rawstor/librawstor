@@ -1079,6 +1079,21 @@ rawstd::Task<void> Backend::mark_version(
     std::string path = _device_path(id, offset, version_id);
     co_await _check_version_origin(id, offset, version_id);
 
+    // One mark to a snapshot: every tag takes room in the metadata the whole
+    // VG shares. The lock keeps a concurrent request from adding a second.
+    rawthread::Lock& vg_lock = allocation_lock(_vg_name);
+    co_await vg_lock.lock(_queue);
+    AllocationLockGuard vg_guard{vg_lock};
+    const std::string marked =
+        find_tag(co_await _lv_tags(path), registered_tag_prefix);
+    if (marked == std::to_string(size)) {
+        co_return;
+    }
+    if (!marked.empty()) {
+        rawstd_error("lvm: %s is marked with another size\n", path.c_str());
+        RAWSTD_THROW_SYSTEM_ERROR(EEXIST);
+    }
+
     std::vector<std::string> argv = {
         "lvchange",
         "--config",

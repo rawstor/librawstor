@@ -124,7 +124,8 @@ extern "C" {
  * database lost"): rides RawstorFrameBasicPayload (object_id, offset = the
  * chunk, version_id, val = the logical size of the object the version is of,
  * never 0). META of a marked version reports it as `version_size`. ENOENT if
- * there is no such version; marking a marked one succeeds.
+ * there is no such version; marking a marked one with the same size
+ * succeeds. LVM keeps the first size and answers EEXIST to another.
  */
 #define RAWSTOR_CMD_MARK_VERSION 0x16
 /*

@@ -819,8 +819,9 @@ allocated under, 0 for none.
 marked as one of a registered version, to the `val` it gave, the logical size
 of the object the version is of
 ([design](mds.md#a-version-the-database-lost)); it is 0 otherwise. `MARK_VERSION`
-answers `-ENOENT` if the location has no such version, and succeeds on a
-marked one.
+answers `-ENOENT` if the location has no such version, and succeeds on one
+marked with the same size. LVM keeps the first size and answers `-EEXIST` to
+another.
 
 ### SyncReply — 234 bytes
 
