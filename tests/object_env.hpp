@@ -99,8 +99,8 @@ public:
     void start_mds();
     // The store of the MDS.
     mdsserver::ObjectStore& store() { return *_store; }
-    // Where the OST keeps its copies.
-    std::string ost_store() const { return _ost_dir.uri(); }
+    // The location of the directory the OST keeps its copies in.
+    std::string ost_location() const { return _ost_dir.uri(); }
     // Ends the plans dead runs have left, as rawstor-mds does; none does
     // until then.
     void start_plan_ender();
