@@ -1137,7 +1137,9 @@ and only if at least one accepted: the witness never holds a sync id that no
 data member holds. When the data members fail together while a decision is
 under way, the witness stays behind them and the next open takes the data
 members' sync set, rather than finding every data member older than the
-witness.
+witness. A witness left behind within their sync set stays a voter:
+it holds no data, and without its vote the one data member left beside a
+resync target would be no quorum.
 
 Rejoin uses the same STALE → SYNCING → IN_SYNC transitions for both member
 types. DATA members receive a full data copy and concurrent client writes;

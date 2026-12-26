@@ -548,6 +548,33 @@ TEST_F(WitnessTest, partial_decision_on_a_data_member_keeps_the_set) {
     }
 }
 
+// A writer killed during a resync, before its last decision reached the
+// witness: the data copies decided it, and the witness that missed it still
+// votes, the resync target being of no use to the quorum.
+TEST_F(WitnessTest, witness_behind_an_interrupted_resync_still_votes) {
+    for (uint64_t behind : {1, 2}) {
+        SCOPED_TRACE(behind);
+        id = new_id();
+        create();
+        seed();
+        auto config = proposed_config();
+        config.config.epoch += behind - 1;
+        config.roles[1] = RAWSTOR_OBJECT_MEMBER_SYNCING;
+        run(*queue, rawstor::tests::force_config(*queue, *target, 0, config));
+        run(*queue, rawstor::tests::force_config(*queue, *target, 1, config));
+        auto object = run(*queue, target->open(*queue, 0));
+        write(*object, "newer");
+        run(*queue, object->close(true));
+        const auto metadata = metas();
+        EXPECT_EQ(metadata[2].config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+        EXPECT_EQ(metadata[2].config.epoch, metadata[0].config.epoch);
+        EXPECT_EQ(
+            metadata[2].config.sync_history[0],
+            metadata[0].config.sync_history[0]
+        );
+    }
+}
+
 TEST_F(WitnessTest, data_quorum_works_when_witness_is_down) {
     create();
     seed();
