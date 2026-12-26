@@ -781,10 +781,11 @@ open applies the same rule. Where the members out of reach would make a quorum
 with those that recorded it, the configuration may have been decided, and the
 open waits for them. An incomplete
 configuration releases the resync owner and excludes syncing and healing copies, so
-recovery starts a new resync. Where the configuration is a heal's and that
-would leave no quorum, which nothing could accept, the copies of the same sync
-set that took it or the one before it stay instead, in-sync or `HEALING` with no
-owner: a heal leaves no member out. This is what a writer meets in the middle of
+recovery starts a new resync. Where that would leave no quorum, which nothing
+could accept, the copies of the same sync set that took the configuration or the
+one before it stay instead, in-sync or `HEALING` with no owner: a member is
+excluded with a new `sync_id`, so they hold every acknowledged write. This is
+what a writer meets in the middle of
 another writer's round. A configuration that excludes a copy whose own record
 still names its sync set starts a new `sync_id`, as any other exclusion does,
 and a client that has the chunk open writes on under that one. Full role vectors are internal client-side values. Each SYNC_ACCEPT
