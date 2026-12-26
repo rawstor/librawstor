@@ -28,6 +28,8 @@
 namespace {
 
 const char* const rawstor_property = "rawstor:meta";
+// The mark of a registered version, set on its snapshot only.
+const char* const registered_property = "rawstor:registered";
 
 std::string parse_parent_dataset(const rawstd::URI& location) {
     if (location.scheme() != "zfs") {
@@ -535,6 +537,15 @@ rawstd::Task<std::vector<RawstorObjectMeta>> Backend::meta(
     ret.config = config;
     ret.promised = promised;
     ret.accepted = accepted;
+    if (!rawstd_uuid_is_nil(&version_id)) {
+        std::vector<std::string> argv = {"zfs",  "get",   "-H",
+                                         "-o",   "value", registered_property,
+                                         dataset};
+        std::string value =
+            co_await rawstor::run_command_capture(_queue, std::move(argv));
+        // "-" for a property that is not set.
+        ret.registered = value.compare(0, 1, "1") == 0;
+    }
 
     co_return std::vector<RawstorObjectMeta>{ret};
 }
@@ -685,6 +696,30 @@ rawstd::Task<void> Backend::create_version(
         rawstd_error(
             "zfs: failed to create snapshot %s: %s\n", snapshot.c_str(),
             e.what()
+        );
+        throw;
+    }
+}
+
+rawstd::Task<void> Backend::mark_version(
+    const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id
+) {
+    if (rawstd_uuid_is_nil(&version_id)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    std::string snapshot = _dataset(id, offset, version_id);
+    if (!co_await _exists(_device_path(id, offset, version_id))) {
+        rawstd_error("zfs: snapshot %s does not exist\n", snapshot.c_str());
+        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+    }
+
+    std::string prop = std::string(registered_property) + "=1";
+    std::vector<std::string> argv = {"zfs", "set", prop, snapshot};
+    try {
+        co_await rawstor::run_command(_queue, std::move(argv));
+    } catch (const std::system_error& e) {
+        rawstd_error(
+            "zfs: failed to mark %s: %s\n", snapshot.c_str(), e.what()
         );
         throw;
     }

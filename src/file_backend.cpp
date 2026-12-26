@@ -259,6 +259,9 @@ remove_partial_files(rawio::Queue& queue, const std::string& version_dir) {
     co_return !partial.empty();
 }
 
+// The mark of a registered version, a file in its directory.
+const char* const mark_name = "registered";
+
 // The versions kept in a chunk's directory: the UUID-named subdirectories
 // that hold a `data` file (one still being created has none yet).
 std::vector<RawstdUUID> versions_in(const std::string& target_dir) {
@@ -797,6 +800,14 @@ rawstd::Task<std::vector<RawstorObjectMeta>> Backend::meta(
     ret.config = config;
     ret.promised = promised;
     ret.accepted = accepted;
+    if (!rawstd_uuid_is_nil(&version_id)) {
+        std::error_code ec;
+        ret.registered = std::filesystem::exists(
+            get_target_dir(location_path, uuid_string, offset, version_id) +
+                "/" + mark_name,
+            ec
+        );
+    }
 
     co_return std::vector<RawstorObjectMeta>{ret};
 }
@@ -1078,6 +1089,9 @@ rawstd::Task<void> Backend::remove_version(
         get_target_dir(location_path, uuid_string, offset), version_string
     );
     found = co_await remove_partial_files(_queue, version_dir) || found;
+    // The mark goes first: what is left of a removed version is not marked.
+    found = co_await unlink_if_there(_queue, version_dir + "/" + mark_name) ||
+            found;
     found = co_await unlink_if_there(_queue, version_dir + "/data") || found;
     found = co_await unlink_if_there(_queue, version_dir + "/meta") || found;
     if (rmdir(version_dir.c_str()) == 0) {
@@ -1092,6 +1106,30 @@ rawstd::Task<void> Backend::remove_version(
     }
 
     co_return;
+}
+
+rawstd::Task<void> Backend::mark_version(
+    const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id
+) {
+    if (rawstd_uuid_is_nil(&version_id)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    std::string location_path = get_location_path(location());
+
+    RawstdUUIDString uuid_string;
+    rawstd_uuid_to_string(&id, &uuid_string);
+
+    std::string version_dir =
+        get_target_dir(location_path, uuid_string, offset, version_id);
+    struct stat st;
+    co_await _queue.stat((version_dir + "/data").c_str(), &st);
+
+    const std::string mark = version_dir + "/" + mark_name;
+    int fd = co_await _queue.open(
+        mark.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644
+    );
+    co_await _queue.close(fd);
+    co_await sync_dir(_queue, version_dir);
 }
 
 rawstd::Task<std::vector<RawstdUUID>>

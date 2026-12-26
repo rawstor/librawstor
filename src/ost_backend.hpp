@@ -56,6 +56,10 @@ public:
         uint64_t offset, const RawstdUUID& version_id
     ) override;
 
+    rawstd::Task<void> mark_version(
+        const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id
+    ) override;
+
     rawstd::Task<std::vector<RawstdUUID>>
     list_versions(const RawstdUUID& id, uint64_t offset) override;
 

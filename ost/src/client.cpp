@@ -594,6 +594,27 @@ rawstd::DetachedTask Client::_recv_pump(std::weak_ptr<Client> weak, int fd) {
                 rawstd::DetachedTask::rethrow_if_pending();
                 break;
             }
+            case RAWSTOR_CMD_MARK_VERSION: {
+                RawstorFrameBasicPayload basic;
+                co_await recv_frame(
+                    stream, &basic, sizeof(basic), fd, "request payload"
+                );
+                client = weak.lock();
+                if (client == nullptr) {
+                    co_return;
+                }
+                if (int error = co_await client->_authorize(
+                        head.cmd, basic.object_id, basic.offset, nullptr, 0
+                    )) {
+                    co_await client->_send_response(
+                        head.cmd, head.cid, -error, 0
+                    );
+                    break;
+                }
+                _mark_version(weak, head, basic);
+                rawstd::DetachedTask::rethrow_if_pending();
+                break;
+            }
             case RAWSTOR_CMD_FREEZE:
             case RAWSTOR_CMD_THAW: {
                 RawstorFrameBasicPayload basic;
@@ -1392,6 +1413,48 @@ rawstd::DetachedTask Client::_set_owner(
     try {
         co_await client->_send_response(
             RAWSTOR_CMD_SET_OWNER, head.cid, result, 0
+        );
+    } catch (const std::exception& e) {
+        rawstd_error("%s\n", e.what());
+        send_failed = true;
+    }
+    if (send_failed) {
+        co_await client->_server.del_client(client->_fd);
+    }
+}
+
+// MARK_VERSION of the version `payload` names.
+rawstd::DetachedTask Client::_mark_version(
+    std::weak_ptr<Client> weak, RawstorFrameHead head,
+    RawstorFrameBasicPayload payload
+) {
+    std::shared_ptr<Client> client = weak.lock();
+    if (client == nullptr) {
+        co_return;
+    }
+
+    RawstdUUID uuid;
+    memcpy(uuid.bytes, payload.object_id, sizeof(payload.object_id));
+    RawstdUUID version_id;
+    memcpy(version_id.bytes, payload.version_id, sizeof(payload.version_id));
+
+    int result = 0;
+    try {
+        co_await with_slot(
+            client->_queue, client->_server.locations(),
+            client->_server.meta_cache(),
+            [&](rawstor::Slot& slot) -> rawstd::Task<void> {
+                co_await slot.mark_version(uuid, payload.offset, version_id);
+            }
+        );
+    } catch (const std::system_error& error) {
+        result = -error.code().value();
+    }
+
+    bool send_failed = false;
+    try {
+        co_await client->_send_response(
+            RAWSTOR_CMD_MARK_VERSION, head.cid, result, 0
         );
     } catch (const std::exception& e) {
         rawstd_error("%s\n", e.what());

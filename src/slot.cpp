@@ -1409,6 +1409,28 @@ rawstd::Task<void> Slot::create_version(
     }
 }
 
+rawstd::Task<void> Slot::mark_version(
+    const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id
+) {
+    OperationGuard operation(*this);
+
+    const char* func_name = __FUNCTION__;
+    rawstd::TraceEvent trace_event =
+        RAWSTD_TRACE_EVENT('c', "%s()\n", func_name);
+    rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
+
+    try {
+        co_await _with_retry(
+            func_name, trace_event, &Backend::mark_version, id, offset,
+            version_id
+        );
+        _finish(t_call);
+    } catch (...) {
+        _finish(t_call);
+        throw;
+    }
+}
+
 rawstd::Task<void>
 Slot::resize(const RawstdUUID& id, uint64_t offset, uint64_t new_size) {
     const char* func_name = __FUNCTION__;

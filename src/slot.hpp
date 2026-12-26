@@ -301,6 +301,10 @@ public:
         const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id
     );
 
+    rawstd::Task<void> mark_version(
+        const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id
+    );
+
     rawstd::Task<void>
     resize(const RawstdUUID& id, uint64_t offset, uint64_t new_size);
 

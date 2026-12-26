@@ -159,6 +159,68 @@ ssize_t sync_op_wait(SyncOp& op, int res) {
     return op.result;
 }
 
+// The versions of the copy `chunk` names, with their marks. Like its META,
+// what cannot be read is skipped (logged).
+void scan_versions(
+    RawIOQueue* queue, const std::string& chunk,
+    rawstor::mdsserver::ScanRecord& record
+) {
+    RawstorStringList* versions = nullptr;
+    SyncOp op;
+    op.queue = queue;
+    ssize_t n = sync_op_wait(
+        op, rawstor_target_versions(
+                queue, chunk.c_str(), &versions, sync_op_cb, &op
+            )
+    );
+    std::vector<std::string> targets;
+    if (n >= 0) {
+        for (const char** it = rawstor_string_list_iter(versions); it;
+             it = rawstor_string_list_next(it)) {
+            targets.emplace_back(*it);
+        }
+    }
+    rawstor_string_list_delete(versions);
+    if (n < 0) {
+        rawstd_error(
+            "reconstruct: skipping the versions of %s: %s\n",
+            rawstor::printable_location(chunk).c_str(),
+            strerror(static_cast<int>(-n))
+        );
+        return;
+    }
+
+    for (const std::string& target : targets) {
+        RawstdUUIDString uuid_string;
+        rawstor::mdsserver::ScanRecord::Version version{};
+        if (rawstor_target_version_id(
+                target.c_str(), uuid_string, sizeof(uuid_string)
+            ) < 0 ||
+            rawstd_uuid_from_string(&version.id, uuid_string) < 0) {
+            rawstd_error("reconstruct: malformed target: %s\n", target.c_str());
+            continue;
+        }
+        RawstorObjectMeta meta{};
+        SyncOp meta_op;
+        meta_op.queue = queue;
+        ssize_t mr = sync_op_wait(
+            meta_op, rawstor_target_meta(
+                         queue, target.c_str(), &meta, 1, sync_op_cb, &meta_op
+                     )
+        );
+        // A copy that cannot be read is listed still: its id stays used.
+        if (mr < 0 || meta.state == RAWSTOR_OBJECT_SYNC_STATE_UNREACHABLE) {
+            rawstd_error(
+                "reconstruct: unreadable metadata of version %s\n",
+                rawstor::printable_location(target).c_str()
+            );
+        } else {
+            version.registered = meta.registered;
+        }
+        record.versions.push_back(version);
+    }
+}
+
 // One OST's own share of --reconstruct's scan: every object it stores,
 // full metadata included -- the same LIST + META per object a caller
 // composing this from the public API would do anyway, paid at O(n)
@@ -268,6 +330,9 @@ void scan_ost(
                 record.obj_id = obj_id;
                 record.offset = offset;
                 record.meta = meta;
+                if (meta.member_role == RAWSTOR_MEMBER_DATA) {
+                    scan_versions(queue, chunk, record);
+                }
                 records.push_back(record);
             }
         }

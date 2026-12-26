@@ -120,6 +120,13 @@ extern "C" {
  */
 #define RAWSTOR_CMD_LIST_VERSIONS 0x0e
 /*
+ * Marks a native version the MDS has registered (docs/mds.md, "A version the
+ * database lost"): rides RawstorFrameBasicPayload (object_id, offset = the
+ * chunk, version_id). META of a marked version reports `registered`. ENOENT
+ * if there is no such version; marking a marked one succeeds.
+ */
+#define RAWSTOR_CMD_MARK_VERSION 0x16
+/*
  * A session's clean departure from the object it set (Basic, unused): the
  * server closes it cleanly, and a copy with no session open for writing
  * left marks itself CLEAN (docs/mirroring.md, "DIRTY, CLEAN and LOST").
@@ -732,6 +739,8 @@ struct RawstorFrameMetaPayload {
     /* The object's placement policy, as allocated; 0 for none. */
     uint64_t stripe_width;
     uint8_t failure_domain; /* RAWSTOR_OBJ_DOMAIN_* */
+    /* META of a version: the copy is marked (MARK_VERSION). */
+    uint8_t registered;
 } RAWSTOR_PACKED;
 
 /*
@@ -1152,6 +1161,7 @@ static inline int rawstor_frame_meta_encode(
     out->accepted = in->accepted;
     out->stripe_width = in->spec.stripe_width;
     out->failure_domain = (uint8_t)in->spec.failure_domain;
+    out->registered = in->registered;
     return rawstor_frame_config_encode(&out->config, &in->config);
 }
 
@@ -1180,6 +1190,7 @@ static inline int rawstor_frame_meta_decode(
     out->accepted = in->accepted;
     out->spec.stripe_width = in->stripe_width;
     out->spec.failure_domain = in->failure_domain;
+    out->registered = in->registered;
     return rawstor_frame_config_decode(&in->config, &out->config);
 }
 
@@ -1254,8 +1265,8 @@ RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameConfig, 152);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameSyncProposePayload, 208);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameAllocatePayload, 60);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameResponseBody, 12);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameMetaPayload, 225);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameSyncReplyPayload, 226);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameMetaPayload, 226);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameSyncReplyPayload, 227);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjPolicy, 11);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjCreatePayload, 68);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjOpPayload, 56);

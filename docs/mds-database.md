@@ -16,7 +16,11 @@ object and its versions together.
 A row with `deleted` set is no version: it keeps a version id from being
 used again. `rawstor-mds` records one before the first copy of a version is
 taken, naming in `creation_key` the creation that may register it, keeps it when
-the version is removed, and removes it with the object.
+the version is removed, and removes it with the object. `creation_key` is NULL
+for a removed version. It is the nil UUID for an id that no creation holds, but
+that `--reconstruct` has not seen removed either: a reservation the database
+had, or an id found on unmarked copies only. A later scan registers such a
+version if it finds a marked copy of it.
 
 MDS routes objects and versions using `slots`. Each row names a location
 in `osts` for one byte offset, membership revision and slot index. Live

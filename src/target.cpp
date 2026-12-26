@@ -2190,6 +2190,28 @@ Target::create_version(rawio::Queue& queue, bool frozen) const {
     }
 }
 
+rawstd::Task<void> Target::mark_version(rawio::Queue& queue) const {
+    if (is_logical_chunk(_uris) || rawstd_uuid_is_nil(&_version_id)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    for (const auto& uri : _uris) {
+        const RawstdUUID id = uuid_from_target(uri);
+        const uint64_t offset = extract_offset(uri);
+        std::unique_ptr<rawstor::Slot> slot =
+            co_await rawstor::Slot::create(queue, strip_path(uri));
+        std::exception_ptr error;
+        try {
+            co_await slot->mark_version(id, offset, _version_id);
+        } catch (...) {
+            error = std::current_exception();
+        }
+        co_await slot->close();
+        if (error) {
+            std::rethrow_exception(error);
+        }
+    }
+}
+
 // Only ever touches the target's own first real chunk -- a multi-chunk
 // target's later chunks may have a different width, but spec() has room
 // for exactly one answer, so it can't generalize across every chunk the

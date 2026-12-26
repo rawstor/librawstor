@@ -406,6 +406,13 @@ public:
         uint64_t offset, const RawstdUUID& version_id
     );
 
+    // Marks the version `version_id` of `id`/`offset` as registered
+    // (RAWSTOR_CMD_MARK_VERSION): meta() of the version reports it. ENOENT if
+    // there is no such version. ENOTSUP by default, as create_version().
+    virtual rawstd::Task<void> mark_version(
+        const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id
+    );
+
     // The write barrier of a consistent version (RAWSTOR_CMD_FREEZE/THAW,
     // docs/mds.md "Versions"): freeze() stops new writes to `id`/`offset`,
     // waits for the admitted ones and flushes it; `token` names the holder

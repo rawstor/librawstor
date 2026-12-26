@@ -62,6 +62,8 @@ const char* const lvm_config =
 // metadata under (see blk::Backend::meta_encode()) -- e.g.
 // "rawstor.meta=version=1:state=0:epoch=0:...".
 const char* const rawstor_tag_prefix = "rawstor.meta=";
+// The mark of a registered version, a tag of its snapshot LV.
+const char* const registered_tag_prefix = "rawstor.registered=";
 
 // Prefix of the LVM tag create_version() puts on its snapshot LV, with an
 // id unique to the attempt: the rollback of a failed attempt removes an LV
@@ -942,6 +944,8 @@ rawstd::Task<std::vector<RawstorObjectMeta>> Backend::meta(
     ret.config = config;
     ret.promised = promised;
     ret.accepted = accepted;
+    ret.registered = !rawstd_uuid_is_nil(&version_id) &&
+                     !find_tag(tags, registered_tag_prefix).empty();
 
     co_return std::vector<RawstorObjectMeta>{ret};
 }
@@ -1058,6 +1062,31 @@ Backend::list_versions(const RawstdUUID& id, uint64_t offset) {
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
     co_return ret;
+}
+
+rawstd::Task<void> Backend::mark_version(
+    const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id
+) {
+    if (rawstd_uuid_is_nil(&version_id)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    std::string path = _device_path(id, offset, version_id);
+    co_await _check_version_origin(id, offset, version_id);
+
+    std::vector<std::string> argv = {
+        "lvchange",
+        "--config",
+        lvm_config,
+        "--addtag",
+        std::string(registered_tag_prefix) + "1",
+        path
+    };
+    try {
+        co_await rawstor::run_command(_queue, std::move(argv));
+    } catch (const std::system_error& e) {
+        rawstd_error("lvm: failed to mark %s: %s\n", path.c_str(), e.what());
+        throw;
+    }
 }
 
 rawstd::Task<void> Backend::create_version(

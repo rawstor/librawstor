@@ -207,6 +207,11 @@ rawstd::Task<void> Backend::create_version(
 }
 
 rawstd::Task<void>
+Backend::mark_version(const RawstdUUID&, uint64_t, const RawstdUUID&) {
+    RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
+}
+
+rawstd::Task<void>
 Backend::freeze(const RawstdUUID&, uint64_t, const RawstdUUID&, uint64_t) {
     co_return;
 }

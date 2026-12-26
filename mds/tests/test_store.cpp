@@ -1940,9 +1940,9 @@ TEST_F(ObjectStoreTest, reconstruct_keeps_an_object_no_copy_of_which_is_found) {
     };
     store.reconstruct(records);
 
-    // The object stays as the database has it; its version record does not.
+    // The object and its version stay as the database has them.
     EXPECT_NO_THROW(store.open(stale_id, RawstdUUID{}));
-    EXPECT_THROW(store.open(stale_id, stale_version), std::system_error);
+    EXPECT_NO_THROW(store.open(stale_id, stale_version));
     EXPECT_NO_THROW(store.open(rebuilt_id, RawstdUUID{}));
 }
 
@@ -1958,13 +1958,140 @@ TEST_F(ObjectStoreTest, reconstruct_keeps_the_version_ids_in_use) {
 
     store.reconstruct({ScanRecord{make_id(), id, 0, make_meta(chunk_size, 1)}});
 
-    for (const RawstdUUID& version_id : {registered, held}) {
-        EXPECT_EQ(
-            errno_of([&] { store.begin_version(make_id(), id, version_id); }),
-            ECANCELED
-        );
+    EXPECT_EQ(
+        errno_of([&] { store.begin_version(make_id(), id, registered); }),
+        EEXIST
+    );
+    EXPECT_EQ(
+        errno_of([&] { store.begin_version(make_id(), id, held); }), ECANCELED
+    );
+    const auto versions = store.list_versions(id);
+    ASSERT_EQ(versions.size(), 1u);
+    EXPECT_EQ(rawstd_uuid_cmp(&versions[0], &registered), 0);
+    const ObjectLayout layout = store.open(id, registered);
+    ASSERT_EQ(layout.chunks.size(), 1u);
+    ASSERT_EQ(layout.chunks[0].size(), 1u);
+    EXPECT_EQ(rawstd_uuid_cmp(&layout.chunks[0][0].ost_id, &ost), 0);
+}
+
+// The OSTs of a version's chunk, in the order of the layout.
+std::vector<std::string> version_osts(
+    ObjectStore& store, const RawstdUUID& id, const RawstdUUID& version_id,
+    size_t index
+) {
+    std::vector<std::string> ret;
+    const ObjectLayout layout = store.open(id, version_id);
+    for (const auto& slot : layout.chunks.at(index)) {
+        RawstdUUIDString text;
+        rawstd_uuid_to_string(&slot.ost_id, &text);
+        ret.push_back(text);
     }
+    std::sort(ret.begin(), ret.end());
+    return ret;
+}
+
+std::vector<std::string> names_of(const std::vector<RawstdUUID>& ids) {
+    std::vector<std::string> ret;
+    for (const RawstdUUID& id : ids) {
+        RawstdUUIDString text;
+        rawstd_uuid_to_string(&id, &text);
+        ret.push_back(text);
+    }
+    std::sort(ret.begin(), ret.end());
+    return ret;
+}
+
+ScanRecord copy_with_versions(
+    const RawstdUUID& ost, const RawstdUUID& id, uint64_t offset,
+    std::vector<ScanRecord::Version> versions
+) {
+    return ScanRecord{
+        ost, id, offset, make_meta(chunk_size, 2), std::move(versions)
+    };
+}
+
+TEST_F(ObjectStoreTest, reconstruct_registers_the_marked_versions) {
+    ObjectStore& store = make_store();
+    const RawstdUUID id = make_id();
+    const RawstdUUID ost0 = make_id();
+    const RawstdUUID ost1 = make_id();
+    const RawstdUUID marked = make_id();
+    const RawstdUUID abandoned = make_id();
+
+    // The mark of `marked` is on one copy of chunk 0 and on none of chunk 1.
+    store.reconstruct(
+        {copy_with_versions(ost0, id, 0, {{marked, true}, {abandoned, false}}),
+         copy_with_versions(ost1, id, 0, {{marked, false}}),
+         copy_with_versions(ost0, id, chunk_size, {{marked, false}}),
+         copy_with_versions(ost1, id, chunk_size, {{marked, false}})}
+    );
+
+    EXPECT_EQ(names_of(store.list_versions(id)), names_of({marked}));
+    EXPECT_EQ(version_osts(store, id, marked, 0), names_of({ost0}));
+    EXPECT_EQ(version_osts(store, id, marked, 1), names_of({ost0, ost1}));
+    EXPECT_EQ(
+        errno_of([&] { store.begin_version(make_id(), id, abandoned); }),
+        ECANCELED
+    );
+    EXPECT_EQ(
+        errno_of([&] { store.commit_version({}, id, abandoned, {}); }),
+        ECANCELED
+    );
+}
+
+// A mark the first scan did not reach counts for the next one.
+TEST_F(ObjectStoreTest, reconstruct_registers_a_version_marked_on_a_late_copy) {
+    ObjectStore& store = make_store();
+    const RawstdUUID id = make_id();
+    const RawstdUUID ost0 = make_id();
+    const RawstdUUID ost1 = make_id();
+    const RawstdUUID version_id = make_id();
+    const ScanRecord unmarked =
+        copy_with_versions(ost0, id, 0, {{version_id, false}});
+
+    store.reconstruct({unmarked});
     EXPECT_TRUE(store.list_versions(id).empty());
+
+    store.reconstruct(
+        {unmarked, copy_with_versions(ost1, id, 0, {{version_id, true}})}
+    );
+    EXPECT_EQ(names_of(store.list_versions(id)), names_of({version_id}));
+}
+
+TEST_F(ObjectStoreTest, reconstruct_does_not_bring_back_a_removed_version) {
+    ObjectStore& store = make_store();
+    const RawstdUUID id = make_id();
+    store.create({}, {}, id, chunk_size, chunk_size, make_policy(1));
+    const auto ost = store.open(id, {}).chunks[0][0].ost_id;
+    const RawstdUUID version_id = make_id();
+    create_version(store, id, version_id, {copy_of(store, id, 0, ost)});
+    store.remove_version(make_id(), id, version_id);
+
+    store.reconstruct({copy_with_versions(ost, id, 0, {{version_id, true}})});
+
+    EXPECT_TRUE(store.list_versions(id).empty());
+}
+
+// The database names the members of a version, unless a marked copy shows
+// that it is behind.
+TEST_F(ObjectStoreTest, reconstruct_follows_a_version_past_the_database) {
+    ObjectStore& store = make_store();
+    const RawstdUUID id = make_id();
+    store.create({}, {}, id, chunk_size, chunk_size, make_policy(1));
+    const auto ost = store.open(id, {}).chunks[0][0].ost_id;
+    const RawstdUUID version_id = make_id();
+    create_version(store, id, version_id, {copy_of(store, id, 0, ost)});
+    const RawstdUUID moved = make_id();
+
+    store.reconstruct({copy_with_versions(moved, id, 0, {{version_id, true}})});
+    // `ost` did not answer, so it may still hold its copy.
+    EXPECT_EQ(version_osts(store, id, version_id, 0), names_of({ost, moved}));
+
+    store.reconstruct(
+        {copy_with_versions(ost, id, 0, {}),
+         copy_with_versions(make_id(), id, 0, {{version_id, true}})}
+    );
+    EXPECT_EQ(version_osts(store, id, version_id, 0).size(), 2u);
 }
 
 // A live copy left of a removed object may bear an id that a version took

@@ -87,6 +87,7 @@ uint32_t member_permission(RawstorCommandType command, uint64_t flags) {
     case RAWSTOR_CMD_ALLOCATE:
     case RAWSTOR_CMD_RELEASE:
     case RAWSTOR_CMD_CREATE_VERSION:
+    case RAWSTOR_CMD_MARK_VERSION:
     case RAWSTOR_CMD_FREEZE:
     case RAWSTOR_CMD_THAW:
         return RAWSTOR_PERM_MANAGE;
@@ -102,12 +103,13 @@ bool provider_member(Type type, RawstorCommandType command) {
     case RAWSTOR_CMD_META:
     case RAWSTOR_CMD_LIST:
     case RAWSTOR_CMD_LOCATION_INFO:
+    // --reconstruct finds the versions of the chunks it scans.
+    case RAWSTOR_CMD_LIST_VERSIONS:
         return type == Type::admin || type == Type::mds;
     // The data of every account: a migration or a drain copies it as one more
     // writer of the chunk.
     case RAWSTOR_CMD_SET_OBJECT:
     case RAWSTOR_CMD_READ:
-    case RAWSTOR_CMD_LIST_VERSIONS:
     case RAWSTOR_CMD_WRITE:
     case RAWSTOR_CMD_FLUSH:
     case RAWSTOR_CMD_LEAVE:
@@ -118,6 +120,7 @@ bool provider_member(Type type, RawstorCommandType command) {
     case RAWSTOR_CMD_ALLOCATE:
     case RAWSTOR_CMD_RELEASE:
     case RAWSTOR_CMD_CREATE_VERSION:
+    case RAWSTOR_CMD_MARK_VERSION:
     case RAWSTOR_CMD_FREEZE:
     case RAWSTOR_CMD_THAW:
     case RAWSTOR_CMD_SET_OWNER:

@@ -1268,6 +1268,21 @@ rawstd::Task<void> Backend::_wire_create_version(
     co_return;
 }
 
+rawstd::Task<void> Backend::_wire_mark_version(
+    const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id
+) {
+    try {
+        co_await _basic_request(
+            RAWSTOR_CMD_MARK_VERSION, "mark_version", id, offset, 0, version_id
+        );
+    } catch (const std::system_error&) {
+        throw;
+    } catch (...) {
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
+    co_return;
+}
+
 rawstd::Task<void> Backend::_wire_freeze(
     const RawstdUUID& id, uint64_t offset, const RawstdUUID& token,
     uint64_t lease_ms

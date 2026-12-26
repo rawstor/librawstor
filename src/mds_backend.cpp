@@ -1700,10 +1700,11 @@ rawstd::Task<void> Backend::create_version(
     }
 
     std::vector<mds::WireVersionMember> members;
+    std::vector<Target> copies;
     bool copying = !error;
     if (!error) {
         try {
-            co_await _copy_version(version_id, layout, members);
+            co_await _copy_version(version_id, layout, members, copies);
         } catch (...) {
             error = std::current_exception();
         }
@@ -1750,6 +1751,7 @@ rawstd::Task<void> Backend::create_version(
     }
 
     if (!error) {
+        co_await _mark_version(copies);
         co_return;
     }
     // Nothing was copied: the call may be retried as it is.
@@ -1764,6 +1766,7 @@ rawstd::Task<void> Backend::create_version(
      */
     if (unknown) {
         if (co_await _is_registered(id, version_id)) {
+            co_await _mark_version(copies);
             co_return;
         }
     } else {
@@ -1800,6 +1803,18 @@ rawstd::Task<void> Backend::create_version(
     RAWSTD_THROW_SYSTEM_ERROR(ECANCELED);
 }
 
+// Marks the copies of the version just registered (docs/mds.md, "A version the
+// database lost"). The version is there whatever becomes of the marks.
+rawstd::Task<void> Backend::_mark_version(const std::vector<Target>& copies) {
+    for (const Target& t : copies) {
+        try {
+            co_await t.mark_version(_queue);
+        } catch (const std::system_error& e) {
+            rawstd_warning("Version mark: %s\n", e.what());
+        }
+    }
+}
+
 rawstd::Task<bool>
 Backend::_is_registered(const RawstdUUID& id, const RawstdUUID& version_id) {
     try {
@@ -1832,7 +1847,7 @@ Backend::_is_registered(const RawstdUUID& id, const RawstdUUID& version_id) {
 
 rawstd::Task<void> Backend::_copy_version(
     const RawstdUUID& version_id, const WireLayout& layout,
-    std::vector<mds::WireVersionMember>& members
+    std::vector<mds::WireVersionMember>& members, std::vector<Target>& copies
 ) {
     /*
      * Chunks are CoW'd in descending index order (docs/mds.md): a crash
@@ -1890,6 +1905,7 @@ rawstd::Task<void> Backend::_copy_version(
                         throw;
                     }
                 }
+                copies.push_back(t);
                 members.push_back(
                     mds::WireVersionMember{
                         i, slot.ost_id, layout.memberships[i].revision

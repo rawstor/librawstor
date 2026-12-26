@@ -187,6 +187,8 @@ private:
         const RawstdUUID& version_id
     );
 
+    rawstd::Task<void> _mark_version(const std::vector<Target>& copies);
+
     // Whether the MDS has `version_id` as a version, asked on a connection of
     // its own: false as well if it could not be asked.
     rawstd::Task<bool>
@@ -198,7 +200,8 @@ private:
     // member's write barrier: fills `members` with the copies there are.
     rawstd::Task<void> _copy_version(
         const RawstdUUID& version_id, const WireLayout& layout,
-        std::vector<mds::WireVersionMember>& members
+        std::vector<mds::WireVersionMember>& members,
+        std::vector<Target>& copies
     );
 
     // Shared by remove_version() below.

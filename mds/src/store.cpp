@@ -73,7 +73,8 @@ constexpr const char* SCHEMA =
      * A version id that names no version: one a creation reserved, or a
      * removed one. The row only keeps the id from being used again.
      * `creation_key` is the idempotency_key of the creation that may register
-     * it, NULL for none.
+     * it. NULL for a removed version, nil for an id that no creation holds
+     * but a reconstruct has not seen removed either.
      */
     "  deleted INTEGER NOT NULL DEFAULT 0,"
     "  creation_key BLOB"
@@ -3517,6 +3518,40 @@ MembershipRecord ObjectStore::_record(
     return ret;
 }
 
+// What the database has of a version id of an object.
+struct SavedVersion {
+    bool committed = false;
+    // Removed, as opposed to reserved by a creation or not confirmed by an
+    // earlier scan.
+    bool removed = false;
+    RawstdUUID account;
+    uint64_t logical_size = 0;
+    uint64_t chunk_size = 0;
+    unsigned int width = 0;
+    uint64_t failure_domain = 0;
+    uint64_t stripe_width = 0;
+    uint64_t revision = 0;
+    std::map<uint64_t, std::vector<RawstdUUID>> slots;
+};
+
+// The copies of a version the scan has found, by chunk offset.
+struct ScannedVersion {
+    struct Copy {
+        RawstdUUID ost;
+        bool registered;
+    };
+    std::map<uint64_t, std::vector<Copy>> chunks;
+
+    bool registered() const {
+        return std::any_of(chunks.begin(), chunks.end(), [](const auto& chunk) {
+            return std::any_of(
+                chunk.second.begin(), chunk.second.end(),
+                [](const Copy& c) { return c.registered; }
+            );
+        });
+    }
+};
+
 namespace {
 
 // A set keeps its name across phases. An older copy can still identify
@@ -3742,6 +3777,51 @@ scanned_policy(const std::map<uint64_t, ScannedChunk>& chunks, const char* id) {
         [](const auto& a, const auto& b) { return a.second < b.second; }
     );
     return {best->first.first, best->first.second};
+}
+
+// The origin's id and the version's.
+using VersionKey = std::pair<std::string, std::string>;
+
+bool uuid_in(const std::vector<RawstdUUID>& ids, const RawstdUUID& id) {
+    return std::any_of(ids.begin(), ids.end(), [&](const RawstdUUID& other) {
+        return rawstd_uuid_cmp(&other, &id) == 0;
+    });
+}
+
+/*
+ * The members of one chunk of a version that is to be registered. A mark
+ * tells a copy of the version from one a chunk move failed to make, so the
+ * marked copies of a chunk are taken, and the others only where the chunk has
+ * no mark and the database no member. The database's members stand, unless a
+ * marked copy shows it is behind: then those the scan did not ask stay.
+ */
+std::vector<RawstdUUID> version_members(
+    const std::vector<RawstdUUID>& saved,
+    const std::vector<ScannedVersion::Copy>& scanned,
+    const std::vector<RawstdUUID>& answered
+) {
+    std::vector<RawstdUUID> marked;
+    std::vector<RawstdUUID> all;
+    for (const ScannedVersion::Copy& copy : scanned) {
+        all.push_back(copy.ost);
+        if (copy.registered) {
+            marked.push_back(copy.ost);
+        }
+    }
+    if (saved.empty()) {
+        return marked.empty() ? all : marked;
+    }
+    if (std::all_of(marked.begin(), marked.end(), [&](const RawstdUUID& ost) {
+            return uuid_in(saved, ost);
+        })) {
+        return saved;
+    }
+    for (const RawstdUUID& ost : saved) {
+        if (!uuid_in(marked, ost) && !uuid_in(answered, ost)) {
+            marked.push_back(ost);
+        }
+    }
+    return marked;
 }
 
 const SavedRecord*
@@ -4008,18 +4088,77 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
 
     Transaction tx(*_db);
 
-    // The version ids in use stay used: their copies may still be on the
-    // OSTs, whatever becomes of the records of the versions.
-    std::vector<std::pair<RawstdUUID, RawstdUUID>> used;
+    // Every version id the database or the scan knows stays used: there may
+    // be copies under it on the OSTs, whatever becomes of its version.
+    std::map<VersionKey, SavedVersion> saved_versions;
     {
         auto select = _db->prepare(
-            "SELECT origin_id, id FROM objects WHERE origin_id IS NOT NULL;"
+            "SELECT origin_id, id, deleted, creation_key IS NULL, account_id,"
+            " logical_size, chunk_size, width, failure_domain, stripe_width,"
+            " revision FROM objects WHERE origin_id IS NOT NULL;"
         );
         while (select->step()) {
-            std::pair<RawstdUUID, RawstdUUID> ids{};
-            select->column_uuid(0, &ids.first);
-            select->column_uuid(1, &ids.second);
-            used.push_back(ids);
+            RawstdUUID origin{};
+            RawstdUUID id{};
+            SavedVersion v{};
+            select->column_uuid(0, &origin);
+            select->column_uuid(1, &id);
+            v.committed = !select->column_int64(2);
+            v.removed = !v.committed && select->column_int64(3);
+            select->column_uuid(4, &v.account);
+            v.logical_size = select->column_int64(5);
+            v.chunk_size = select->column_int64(6);
+            v.width = static_cast<unsigned>(select->column_int64(7));
+            v.failure_domain = select->column_int64(8);
+            v.stripe_width = select->column_int64(9);
+            v.revision = select->column_int64(10);
+            saved_versions.emplace(
+                VersionKey{key_of_id(origin), key_of_id(id)}, std::move(v)
+            );
+        }
+    }
+    for (auto& [key, v] : saved_versions) {
+        if (!v.committed) {
+            continue;
+        }
+        RawstdUUID id;
+        memcpy(id.bytes, key.second.data(), sizeof(id.bytes));
+        try {
+            auto select = _db->prepare(
+                "SELECT offset, ost_id FROM slots WHERE object_id = ?"
+                " ORDER BY offset, slot_index;"
+            );
+            select->bind_blob(1, id.bytes, sizeof(id.bytes));
+            while (select->step()) {
+                RawstdUUID ost{};
+                const uint64_t offset = select->column_int64(0);
+                select->column_uuid(1, &ost);
+                v.slots[offset].push_back(ost);
+            }
+        } catch (const std::exception& e) {
+            rawstd_warning(
+                "reconstruct: a version of the database: %s\n", e.what()
+            );
+            v.slots.clear();
+        }
+    }
+
+    std::map<VersionKey, ScannedVersion> scanned_versions;
+    for (const auto& [key, o] : objects) {
+        for (const auto& [offset, chunk] : o.chunks) {
+            for (const ScanRecord* r : chunk.copies) {
+                for (const ScanRecord::Version& v : r->versions) {
+                    scanned_versions[{key, key_of_id(v.id)}]
+                        .chunks[offset]
+                        .push_back({r->ost_id, v.registered});
+                }
+            }
+        }
+    }
+    std::vector<RawstdUUID> answered;
+    for (const ScanRecord& r : records) {
+        if (!uuid_in(answered, r.ost_id)) {
+            answered.push_back(r.ost_id);
         }
     }
 
@@ -4230,10 +4369,43 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
         }
     }
 
-    // Nothing is inserted for an object that was not rebuilt, or for an id
-    // that a rebuilt object has, which keeps it used by itself.
-    for (const auto& [origin_id, version_id] : used) {
-        _insert_version_hold(origin_id, version_id, nullptr);
+    // Nothing is inserted for a version of an object that was not rebuilt, or
+    // for an id that a rebuilt object has, which keeps it used by itself.
+    std::set<VersionKey> ids;
+    for (const auto& [key, v] : saved_versions) {
+        ids.insert(key);
+    }
+    for (const auto& [key, v] : scanned_versions) {
+        ids.insert(key);
+    }
+    // The id of a hold that may yet be confirmed: no creation draws it.
+    const RawstdUUID unconfirmed{};
+    for (const VersionKey& key : ids) {
+        RawstdUUID origin;
+        RawstdUUID id;
+        memcpy(origin.bytes, key.first.data(), sizeof(origin.bytes));
+        memcpy(id.bytes, key.second.data(), sizeof(id.bytes));
+
+        const auto saved_it = saved_versions.find(key);
+        const SavedVersion* known =
+            saved_it == saved_versions.end() ? nullptr : &saved_it->second;
+        const auto scanned_it = scanned_versions.find(key);
+        const ScannedVersion* found = scanned_it == scanned_versions.end()
+                                          ? nullptr
+                                          : &scanned_it->second;
+
+        if (known && known->removed) {
+            _insert_version_hold(origin, id, nullptr);
+            continue;
+        }
+        const bool committed = known && known->committed;
+        if (!committed && !(found && found->registered())) {
+            _insert_version_hold(origin, id, &unconfirmed);
+            continue;
+        }
+        _restore_version(
+            origin, id, committed ? known : nullptr, found, answered
+        );
     }
 
     tx.commit();
@@ -4354,6 +4526,110 @@ std::vector<RawstdUUID> ObjectStore::list_versions(const RawstdUUID& id) {
     return ret;
 }
 
+void ObjectStore::_restore_version(
+    const RawstdUUID& origin, const RawstdUUID& id, const SavedVersion* known,
+    const ScannedVersion* found, const std::vector<RawstdUUID>& answered
+) {
+    SavedVersion row{};
+    {
+        auto select = _db->prepare(
+            "SELECT account_id, logical_size, chunk_size, width,"
+            " failure_domain, stripe_width, revision FROM objects"
+            " WHERE id = ?1 AND origin_id IS NULL"
+            " AND NOT EXISTS (SELECT 1 FROM objects WHERE id = ?2);"
+        );
+        select->bind_blob(1, origin.bytes, sizeof(origin.bytes))
+            .bind_blob(2, id.bytes, sizeof(id.bytes));
+        if (!select->step()) {
+            return;
+        }
+        select->column_uuid(0, &row.account);
+        row.logical_size = select->column_int64(1);
+        row.chunk_size = select->column_int64(2);
+        row.width = static_cast<unsigned>(select->column_int64(3));
+        row.failure_domain = select->column_int64(4);
+        row.stripe_width = select->column_int64(5);
+        row.revision = select->column_int64(6);
+    }
+
+    std::set<uint64_t> offsets;
+    if (known && known->chunk_size == row.chunk_size) {
+        row = *known;
+        for (const auto& [offset, slots] : known->slots) {
+            offsets.insert(offset);
+        }
+    } else if (found && row.chunk_size != 0) {
+        // The version ends with its last chunk, whatever the object has
+        // grown to since.
+        row.logical_size = std::min(
+            row.logical_size, found->chunks.rbegin()->first + row.chunk_size
+        );
+    }
+    if (found) {
+        for (const auto& [offset, copies] : found->chunks) {
+            if (offset < row.logical_size) {
+                offsets.insert(offset);
+            }
+        }
+    }
+
+    {
+        auto insert = _db->prepare(
+            "INSERT INTO objects"
+            " (id, origin_id, account_id, logical_size, chunk_size, width,"
+            " failure_domain, stripe_width, revision)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);"
+        );
+        insert->bind_blob(1, id.bytes, sizeof(id.bytes))
+            .bind_blob(2, origin.bytes, sizeof(origin.bytes))
+            .bind_blob(3, row.account.bytes, sizeof(row.account.bytes))
+            .bind_int64(4, row.logical_size)
+            .bind_int64(5, row.chunk_size)
+            .bind_int64(6, row.width)
+            .bind_int64(7, row.failure_domain)
+            .bind_int64(8, row.stripe_width)
+            .bind_int64(9, row.revision)
+            .step();
+    }
+
+    auto insert = _db->prepare(
+        "INSERT INTO slots (object_id, offset, slot_index, ost_id)"
+        " VALUES (?, ?, ?, ?);"
+    );
+    for (uint64_t offset : offsets) {
+        std::vector<RawstdUUID> saved_slots;
+        if (known) {
+            if (const auto it = known->slots.find(offset);
+                it != known->slots.end()) {
+                saved_slots = it->second;
+            }
+        }
+        std::vector<ScannedVersion::Copy> copies;
+        if (found) {
+            if (const auto it = found->chunks.find(offset);
+                it != found->chunks.end()) {
+                copies = it->second;
+            }
+        }
+        std::vector<RawstdUUID> members =
+            version_members(saved_slots, copies, answered);
+        std::sort(
+            members.begin(), members.end(),
+            [](const RawstdUUID& a, const RawstdUUID& b) {
+                return rawstd_uuid_cmp(&a, &b) < 0;
+            }
+        );
+        for (size_t i = 0; i < members.size() && i <= UINT8_MAX; ++i) {
+            insert->reset();
+            insert->bind_blob(1, id.bytes, sizeof(id.bytes))
+                .bind_int64(2, offset)
+                .bind_int64(3, i)
+                .bind_blob(4, members[i].bytes, sizeof(members[i].bytes))
+                .step();
+        }
+    }
+}
+
 void ObjectStore::_insert_version_hold(
     const RawstdUUID& id, const RawstdUUID& version_id,
     const RawstdUUID* creation_key
@@ -4409,6 +4685,9 @@ bool ObjectStore::_holds_version(
     const RawstdUUID& idempotency_key, const RawstdUUID& id,
     const RawstdUUID& version_id
 ) {
+    if (rawstd_uuid_is_nil(&idempotency_key)) {
+        return false;
+    }
     auto select = _db->prepare(
         "SELECT 1 FROM objects"
         " WHERE id = ? AND origin_id = ? AND deleted AND creation_key = ?;"

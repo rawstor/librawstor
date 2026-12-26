@@ -225,6 +225,9 @@ protected:
         uint64_t offset, const RawstdUUID& version_id
     );
 
+    rawstd::Task<void> _wire_mark_version(
+        const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id
+    );
     rawstd::Task<void> _wire_create_version(
         const RawstdUUID& idempotency_key, const RawstdUUID& id,
         uint64_t offset, const RawstdUUID& version_id

@@ -300,6 +300,10 @@ public:
     rawstd::Task<void>
     create_version(rawio::Queue& queue, bool frozen = false) const;
 
+    // Marks the bound version on every URI of the target as a registered one
+    // (Backend::mark_version()).
+    rawstd::Task<void> mark_version(rawio::Queue& queue) const;
+
     // The write barrier of a consistent version (docs/mds.md, "Versions"):
     // on every DATA member of the target, stops new writes, waits for the
     // admitted ones and flushes, all-or-nothing. The version id this target
