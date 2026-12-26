@@ -77,8 +77,8 @@ TEST(RegisterTest, file_member_promises_and_accepts) {
         .size = 1u << 20,
         .width = 1,
         .chunk_size = 0,
-        .stripe_width = 0,
-        .failure_domain = 0,
+        .stripe_width = 2,
+        .failure_domain = RAWSTOR_OBJ_DOMAIN_RACK,
     };
     run(*queue, target.create(*queue, spec));
 
@@ -106,6 +106,9 @@ TEST(RegisterTest, file_member_promises_and_accepts) {
     RawstorObjectMeta meta =
         run(*queue, run(*queue, target.chunks(*queue)).front().meta(*queue))
             .front();
+    // The policy the copy was created under outlives a rewrite of its record.
+    EXPECT_EQ(meta.spec.stripe_width, 2u);
+    EXPECT_EQ(meta.spec.failure_domain, RAWSTOR_OBJ_DOMAIN_RACK);
     EXPECT_EQ(meta.config.epoch, 9u);
     EXPECT_EQ(meta.config.sync_history[0], 0x99u);
     EXPECT_EQ(meta.config.resync_owner, 1u);

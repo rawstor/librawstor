@@ -445,6 +445,8 @@ TEST(BlkBackendTest, meta_encode_decode_round_trip) {
     identity.width = 3;
     identity.chunk_size = 0x1000;
     identity.size = 0x123456789abcdef0ull;
+    identity.failure_domain = RAWSTOR_OBJ_DOMAIN_RACK;
+    identity.stripe_width = 0xfedcba9876543210ull;
 
     std::string encoded = MetadataBackend::meta_encode(
         state, config, promised, accepted, identity
@@ -476,6 +478,8 @@ TEST(BlkBackendTest, meta_encode_decode_round_trip) {
     EXPECT_EQ(decoded_identity.width, identity.width);
     EXPECT_EQ(decoded_identity.chunk_size, identity.chunk_size);
     EXPECT_EQ(decoded_identity.size, identity.size);
+    EXPECT_EQ(decoded_identity.failure_domain, identity.failure_domain);
+    EXPECT_EQ(decoded_identity.stripe_width, identity.stripe_width);
 }
 
 // The widest record -- every field at its widest, every member's role --
@@ -497,7 +501,7 @@ TEST(BlkBackendTest, meta_encode_fits_the_widest_record) {
     accepted = {~0ull, ~0ull};
 
     rawstor::blk::Backend::ChunkIdentity identity{
-        RAWSTOR_MEMBER_WITNESS, 255, ~0ull, ~0ull, {}
+        RAWSTOR_MEMBER_WITNESS, 255, ~0ull, ~0ull, 255, ~0ull, {}
     };
 
     std::string encoded = MetadataBackend::meta_encode(
@@ -652,7 +656,7 @@ TEST(BlkBackendTest, meta_encode_decode_round_trips_the_membership) {
     const RawstorObjectConfig c = widest_membership();
     RawstorObjectBallot ballot{~0ull, ~0ull};
     rawstor::blk::Backend::ChunkIdentity identity{
-        RAWSTOR_MEMBER_WITNESS, 255, ~0ull, ~0ull, {}
+        RAWSTOR_MEMBER_WITNESS, 255, ~0ull, ~0ull, 255, ~0ull, {}
     };
     std::string encoded = MetadataBackend::meta_encode(
         RAWSTOR_OBJECT_SYNC_STATE_LOST, c, ballot, ballot, identity
@@ -684,7 +688,7 @@ TEST(BlkBackendTest, meta_encode_decode_round_trips_the_membership) {
 // with a target, a joint value without one, or a revision with no voters.
 TEST(BlkBackendTest, meta_rejects_a_malformed_membership) {
     rawstor::blk::Backend::ChunkIdentity identity{
-        RAWSTOR_MEMBER_DATA, 1, 0, 0x1000, {}
+        RAWSTOR_MEMBER_DATA, 1, 0, 0x1000, 0, 0, {}
     };
     RawstorObjectBallot ballot{};
     RawstorObjectConfig settled_with_target = widest_membership();

@@ -89,6 +89,10 @@ public:
         uint8_t width;
         uint64_t chunk_size;
         uint64_t size;
+        // The object's placement policy, for --reconstruct to restore; 0 for
+        // an object created without one.
+        uint8_t failure_domain;
+        uint64_t stripe_width;
         // The account that owns the object (docs/accounts.md); nil for none.
         RawstdUUID account;
     };

@@ -72,6 +72,8 @@ const RawstorFrameMetaPayload clean_meta_1mb = {
         },
     .promised = {},
     .accepted = {},
+    .stripe_width = 0,
+    .failure_domain = 0,
 };
 
 int callback(size_t result, int error, void* data) {

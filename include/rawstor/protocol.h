@@ -729,6 +729,9 @@ struct RawstorFrameMetaPayload {
     /* The copy's replica of the register: its ballots. */
     struct RawstorObjectBallot promised;
     struct RawstorObjectBallot accepted;
+    /* The object's placement policy, as allocated; 0 for none. */
+    uint64_t stripe_width;
+    uint8_t failure_domain; /* RAWSTOR_OBJ_DOMAIN_* */
 } RAWSTOR_PACKED;
 
 /*
@@ -1130,6 +1133,7 @@ static inline int rawstor_frame_meta_encode(
         (in->member_role != RAWSTOR_MEMBER_DATA &&
          in->member_role != RAWSTOR_MEMBER_WITNESS) ||
         in->spec.width == 0 || in->spec.width > UINT8_MAX ||
+        in->spec.failure_domain > UINT8_MAX ||
         (in->spec.chunk_size != 0 &&
          (in->spec.chunk_size & (in->spec.chunk_size - 1)) != 0)) {
         return EINVAL;
@@ -1145,6 +1149,8 @@ static inline int rawstor_frame_meta_encode(
     out->state = in->state;
     out->promised = in->promised;
     out->accepted = in->accepted;
+    out->stripe_width = in->spec.stripe_width;
+    out->failure_domain = (uint8_t)in->spec.failure_domain;
     return rawstor_frame_config_encode(&out->config, &in->config);
 }
 
@@ -1171,6 +1177,8 @@ static inline int rawstor_frame_meta_decode(
         in->chunk_shift == 0 ? 0 : UINT64_C(1) << in->chunk_shift;
     out->promised = in->promised;
     out->accepted = in->accepted;
+    out->spec.stripe_width = in->stripe_width;
+    out->spec.failure_domain = in->failure_domain;
     return rawstor_frame_config_decode(&in->config, &out->config);
 }
 
@@ -1245,8 +1253,8 @@ RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameConfig, 152);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameSyncProposePayload, 208);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameAllocatePayload, 60);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameResponseBody, 12);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameMetaPayload, 216);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameSyncReplyPayload, 217);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameMetaPayload, 225);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameSyncReplyPayload, 226);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjPolicy, 11);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjCreatePayload, 68);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjOpPayload, 56);

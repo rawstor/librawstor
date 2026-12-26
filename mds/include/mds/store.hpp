@@ -715,12 +715,10 @@ public:
      * records are skipped (stage 2)"): no backend's own list()
      * enumerates them yet, so the scan never sees one to register.
      *
-     * The placement policy knobs (failure_domain, stripe_width) are
-     * deliberately not persisted on chunks: the rebuilt descriptor gets
-     * the weakest constraints (per-OST domain, spread) and width from the
-     * records. The layout itself is explicit, so existing chunks keep their
-     * placement; only a later resize places new chunks under the reset
-     * policy.
+     * The placement policy (failure_domain, stripe_width) is the
+     * database's; for an object it does not have, the one the scanned copies
+     * were allocated under, and with none the weakest (per-OST domain,
+     * spread).
      */
     void reconstruct(const std::vector<ScanRecord>& records);
 };

@@ -354,6 +354,7 @@ std::string Backend::meta_encode(
         ":h2=%" PRIx64 ":h3=%" PRIx64 ":h4=%" PRIx64 ":resync_owner=%" PRIx64
         ":promised=%" PRIx64 ".%" PRIx64 ":accepted=%" PRIx64 ".%" PRIx64
         ":role=%u:member_role=%u:width=%u:chunk_size=%" PRIx64 ":size=%" PRIx64
+        ":failure_domain=%u:stripe_width=%" PRIx64
         ":account=%s:revision=%s:phase=%u:plan_id=%s:plan_gen=%" PRIx64
         ":source=%s.%x.%x.%x:target=%s.%x.%x.%x",
         META_FORMAT_VERSION, (unsigned int)state, c.epoch, c.sync_history[0],
@@ -361,10 +362,12 @@ std::string Backend::meta_encode(
         c.sync_history[4], c.resync_owner, promised.counter, promised.proposer,
         accepted.counter, accepted.proposer, (unsigned int)c.role,
         (unsigned int)identity.member_role, (unsigned int)identity.width,
-        identity.chunk_size, identity.size, account_text, revision_text,
-        (unsigned int)c.phase, plan_text, c.plan_gen, source_text,
-        (unsigned int)c.source.data, (unsigned int)c.source.witnesses,
-        (unsigned int)c.source.member, target_text, (unsigned int)c.target.data,
+        identity.chunk_size, identity.size,
+        (unsigned int)identity.failure_domain, identity.stripe_width,
+        account_text, revision_text, (unsigned int)c.phase, plan_text,
+        c.plan_gen, source_text, (unsigned int)c.source.data,
+        (unsigned int)c.source.witnesses, (unsigned int)c.source.member,
+        target_text, (unsigned int)c.target.data,
         (unsigned int)c.target.witnesses, (unsigned int)c.target.member
     );
     if (n < 0 || static_cast<size_t>(n) >= sizeof(buf)) {
@@ -389,6 +392,7 @@ void Backend::meta_decode(
     unsigned int member_role = 0;
     unsigned int role = 0;
     unsigned int width = 0;
+    unsigned int failure_domain = 0;
     char account_text[sizeof(RawstdUUIDString)] = {};
     int consumed = 0;
 
@@ -399,19 +403,19 @@ void Backend::meta_decode(
         ":h2=%" SCNx64 ":h3=%" SCNx64 ":h4=%" SCNx64 ":resync_owner=%" SCNx64
         ":promised=%" SCNx64 ".%" SCNx64 ":accepted=%" SCNx64 ".%" SCNx64
         ":role=%u:member_role=%u:width=%u:chunk_size=%" SCNx64 ":size=%" SCNx64
-        ":account=%36[0-9a-fA-F-]%n",
+        ":failure_domain=%u:stripe_width=%" SCNx64 ":account=%36[0-9a-fA-F-]%n",
         &version, &parsed_state, &c.epoch, &c.sync_history[0],
         &c.sync_history[1], &c.sync_history[2], &c.sync_history[3],
         &c.sync_history[4], &c.resync_owner, &(*promised).counter,
         &(*promised).proposer, &(*accepted).counter, &(*accepted).proposer,
         &role, &member_role, &width, &identity->chunk_size, &identity->size,
-        account_text, &consumed
+        &failure_domain, &identity->stripe_width, account_text, &consumed
     );
-    if (n != 19 || role > RAWSTOR_OBJECT_MEMBER_HEALING ||
+    if (n != 21 || role > RAWSTOR_OBJECT_MEMBER_HEALING ||
         rawstd_uuid_from_string(&identity->account, account_text) < 0 ||
         version != META_FORMAT_VERSION ||
         parsed_state > RAWSTOR_OBJECT_SYNC_STATE_LOST || width == 0 ||
-        width > UINT8_MAX ||
+        width > UINT8_MAX || failure_domain > UINT8_MAX ||
         (member_role != RAWSTOR_MEMBER_DATA &&
          member_role != RAWSTOR_MEMBER_WITNESS)) {
         RAWSTD_THROW_SYSTEM_ERROR(EILSEQ);
@@ -460,6 +464,7 @@ void Backend::meta_decode(
     identity->member_role = static_cast<RawstorMemberRole>(member_role);
     c.role = static_cast<RawstorObjectMemberRole>(role);
     identity->width = static_cast<uint8_t>(width);
+    identity->failure_domain = static_cast<uint8_t>(failure_domain);
 
     if (!rawstor_object_membership_valid(&c)) {
         RAWSTD_THROW_SYSTEM_ERROR(EILSEQ);

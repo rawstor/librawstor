@@ -271,6 +271,7 @@ chunk_meta {
   version                  // version_id this slot belongs to; nil = live
   redundancy               // mirror{R} | ec{k,m} — how to decode
   slot_index
+  failure_domain, stripe_width  // the object's policy, for --reconstruct
   member_role              // DATA = 1 | WITNESS = 2; witnesses hold metadata only
   created_at, project_id
   // per-slot consistency (exists today, per mirroring.md)
@@ -1329,9 +1330,10 @@ the MDS database](migration.md#reconstructing-after-loss-of-the-mds-database).
     do not open.
 
   A part of the database that cannot be read is logged and left out.
-- **Without a database the policy knobs are not restored.** They are not
-  persisted on chunks: the rebuilt descriptor gets the weakest constraints
-  (per-OST domain, spread), and `width` comes from the records.
+- **Without a database the policy comes from the copies.** Each one records
+  the `failure_domain` and `stripe_width` it was allocated under, and the
+  rebuilt descriptor takes what most of them carry; with none, the weakest
+  constraints (per-OST domain, spread). `width` comes from the records.
 - A degraded managed chunk keeps its full voter counts. A surviving DATA
   copy plus a witness can form a majority of three. Without the required
   quorum, resolving the layout alone does not make the chunk usable.

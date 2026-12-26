@@ -731,7 +731,7 @@ null-terminated. An OST answers `-ENOSYS`.
      +---------------------+
 ```
 
-### Meta — 216 bytes
+### Meta — 225 bytes
 
 The response describes one copy. `config.role` is its own
 `RawstorObjectMemberRole` at `config.epoch`. Clients reconstruct membership from the
@@ -800,14 +800,23 @@ local roles reported by the members.
 208  |                                                                                       |
      |                                                                                       |
      +---------------------------------------------------------------------------------------+
-216
+216  |                                 uint64_t stripe_width                                 |
+     |                                                                                       |
+     +----------+----------------------------------------------------------------------------+
+224  | failure_ |
+     |  domain  |
+     +----------+
+225
 ```
 
+`stripe_width` and `failure_domain` are the placement policy the copy was
+allocated under, 0 for none.
 
-### SyncReply — 217 bytes
+
+### SyncReply — 226 bytes
 
 `SYNC_PREPARE` and `SYNC_ACCEPT` return an `ok` byte followed by
-[Meta](#meta--216-bytes) at offset 1. Both acceptance and refusal return the
+[Meta](#meta--225-bytes) at offset 1. Both acceptance and refusal return the
 copy's actual record. The C callback returns 1 for acceptance, 0 for
 refusal, or negative errno for failure.
 
