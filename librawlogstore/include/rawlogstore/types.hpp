@@ -153,8 +153,13 @@ struct StoreStats {
     uint64_t dense_compactions = 0;
     uint64_t append_allocs = 0;
     uint64_t threaded_allocs = 0;
+    uint64_t slab_allocs = 0;
+    uint64_t degraded_allocs = 0;
+    uint64_t gang_allocs = 0;
     uint64_t quarantine_flushes = 0;
     uint64_t free_segments = 0;
+    uint64_t holey_segments = 0;
+    uint64_t degraded_segments = 0;
     uint64_t live_aus = 0;
     uint64_t quarantined_aus = 0;
     uint64_t extent_regions = 0;
