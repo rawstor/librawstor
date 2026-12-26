@@ -705,6 +705,10 @@ protected:
         _plan =
             run(*_queue, moving->plan_create(_id, 0, _operation_id, _owner));
         run(*_queue, moving->close());
+        // Leases of 1 ms (see _env): they lapse before the test goes on, so
+        // that a run takes the operation over at once, without a wait that
+        // would ask its cancellation.
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 
     // The new copy made by hand, as an executor would.
@@ -2075,6 +2079,27 @@ TEST_F(UnreachableTest, a_cancelled_run_does_not_try_again) {
                 .migrate(*_queue, _old.str(), _new.str(), 1, 3, cancelled, {}));
     EXPECT_TRUE(result.failed.empty());
     EXPECT_EQ(result.left, 1u);
+}
+
+// A run asked to stop before it takes up a chunk leaves the plan an earlier run
+// made there, and so the operation: it reports the chunk as left, and the next
+// run moves it.
+TEST_F(ExecutorTest, a_run_cancelled_before_a_left_plan_reports_the_chunk) {
+    auto migrate = [this](const std::function<bool()>& cancelled) {
+        return run(
+            *_queue,
+            rawstor::Target(rawstd::URI::uriv(object().c_str()))
+                .migrate(*_queue, _old.str(), _new.str(), 1, 3, cancelled, {})
+        );
+    };
+    rawstor::MigrateResult result;
+    ASSERT_NO_THROW(result = migrate([] { return true; }));
+    EXPECT_TRUE(result.failed.empty());
+    EXPECT_EQ(result.left, 1u);
+
+    result = migrate({});
+    EXPECT_EQ(result.moved, 1u);
+    EXPECT_EQ(read(*_queue, copy_target(_new)), "before");
 }
 
 // A commit that reached the added member alone is carried on to both voter
