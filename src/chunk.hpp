@@ -140,6 +140,10 @@ private:
     // no sign of life for the lease.
     rawstd::DetachedTask _resync_watch();
     rawstd::Task<void> _adopt();
+    // For a register that could not be reached: supersedes the chunk when the
+    // MDS has published another membership of it, so it is opened anew, and
+    // pauses acknowledgements otherwise. Throws EIO.
+    rawstd::Task<void> _lose_quorum();
     // Throws EIO, and pauses acknowledgements, unless the members this
     // Chunk writes to are the ones `v` names.
     void _expect_membership(const MirrorConfig& v);

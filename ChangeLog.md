@@ -55,6 +55,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `rawstor-mds --reconstruct` without a database restores the failure domain and stripe width of an object from its copies; incompatible: upgrade servers and clients together, and copies made by an earlier build are not read.
+- A writer of an mds:// object no longer gets `EIO` when a migration or a change of mirrors ends between two of its writes.
 - A writer no longer gets `EIO` when a round it met would have left the chunk without a quorum of copies of its sync set.
 - A writer no longer gets `EIO` after following a value that only a member being added had taken.
 - Writers and `object mirrors` changing a chunk's configuration at once now back off between attempts instead of refusing each other back to back.

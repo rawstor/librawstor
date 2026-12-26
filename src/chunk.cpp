@@ -2746,6 +2746,7 @@ rawstd::Task<void> Chunk::_decide(
     // A configuration decided by another writer is taken over, not
     // overwritten with this process' view of the chunk.
     std::optional<MirrorConfig> foreign;
+    bool unreachable = false;
     try {
         auto decided = co_await c.proposer().change(
             transport,
@@ -2794,9 +2795,10 @@ rawstd::Task<void> Chunk::_decide(
         if (e.code().value() != EHOSTUNREACH) {
             throw;
         }
-        std::lock_guard<std::mutex> guard(c.mutex());
-        c.freeze_locked();
-        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        unreachable = true;
+    }
+    if (unreachable) {
+        co_await _lose_quorum();
     }
     if (foreign) {
         _expect_membership(*foreign);
@@ -2862,6 +2864,7 @@ rawstd::Task<void> Chunk::_adopt() {
         std::vector<bool>(_members.size(), false)
     };
     MirrorConfig decided;
+    bool unreachable = false;
     try {
         decided = co_await c.proposer().change(
             transport,
@@ -2876,14 +2879,48 @@ rawstd::Task<void> Chunk::_adopt() {
         if (e.code().value() != EHOSTUNREACH) {
             throw;
         }
-        std::lock_guard<std::mutex> guard(c.mutex());
-        c.freeze_locked();
-        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        unreachable = true;
+    }
+    if (unreachable) {
+        co_await _lose_quorum();
     }
     std::lock_guard<std::mutex> guard(c.mutex());
     if (decided.config.epoch > c.epoch_locked()) {
         _adopt_locked(decided);
     }
+}
+
+/*
+ * A chunk whose old members are gone cannot be read from its register: the
+ * copies a move leaves are released once it is over, and a writer that has not
+ * looked since then has no majority of them to ask. The MDS knows.
+ */
+rawstd::Task<void> Chunk::_lose_quorum() {
+    MirrorControl& c = *_control;
+    bool published_elsewhere = false;
+    if (_mds) {
+        try {
+            const mds::WireChunkMembership published =
+                co_await _resolve_membership(
+                    _queue, *_mds, _id, _offset, RawstdUUID{}
+                );
+            const RawstdUUID known = c.revision();
+            published_elsewhere =
+                rawstd_uuid_cmp(&published.membership.revision, &known) != 0;
+        } catch (const std::system_error& e) {
+            rawstd_warning(
+                "Failed to ask the MDS about the chunk: %s\n", e.what()
+            );
+        }
+    }
+    if (published_elsewhere) {
+        rawstd_info("The chunk's membership changed: it is opened anew\n");
+        c.set_superseded();
+    } else {
+        std::lock_guard<std::mutex> guard(c.mutex());
+        c.freeze_locked();
+    }
+    RAWSTD_THROW_SYSTEM_ERROR(EIO);
 }
 
 /*
