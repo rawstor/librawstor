@@ -314,7 +314,7 @@ class TestTarget(unittest.TestCase):
                 size=65536, width=1)
             value = bytes([3]) * rawstor.OBJECT_USER_DATA_SIZE
             config = rawstor.librawstor.ObjectConfig(
-                epoch=1, sync_history=[41, 0, 0, 0, 0],
+                epoch=2, sync_history=[41, 0, 0, 0, 0],
                 role=rawstor.OBJECT_MEMBER_IN_SYNC, user_data=value)
             self.assertTrue(target.sync_accept(config, 5, 1))
             self.assertEqual(target.meta()[0].user_data, value)
