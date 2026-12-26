@@ -771,7 +771,8 @@ fresh resync.
 Each member persists its own `role` with the configuration epoch and
 register ballots. A role change requires a higher epoch. After prepare,
 the client reconstructs the role vector from local records matching the
-selected accepted ballot and configuration. Missing or older records become excluded in a higher epoch,
+selected accepted ballot and configuration. The ballot is selected among the
+voters: a value only other members took was never decided. Missing or older records become excluded in a higher epoch,
 except one case: when the members that recorded the selected configuration,
 together with every member not heard from, are no quorum, it was never decided
 (a writer died after its first accept). A member in-sync under an earlier configuration of the same sync set
