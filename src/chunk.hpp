@@ -140,9 +140,11 @@ private:
     // no sign of life for the lease.
     rawstd::DetachedTask _resync_watch();
     rawstd::Task<void> _adopt();
-    // For a register that could not be reached: supersedes the chunk when the
-    // MDS has published another membership of it, so it is opened anew, and
-    // pauses acknowledgements otherwise. Throws EIO.
+    // Whether the MDS has published another membership of the chunk, which
+    // supersedes this one, so it is opened anew.
+    rawstd::Task<bool> _moved_away();
+    // For a register that could not be reached: pauses acknowledgements,
+    // unless the chunk moved away. Throws EIO.
     rawstd::Task<void> _lose_quorum();
     // Throws EIO, and pauses acknowledgements, unless the members this
     // Chunk writes to are the ones `v` names.

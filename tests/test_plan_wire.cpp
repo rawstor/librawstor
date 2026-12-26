@@ -724,7 +724,7 @@ protected:
         RawstorObjectMemberRole role
     ) {
         const bool joint = phase == RAWSTOR_OBJECT_PHASE_JOINT;
-        const bool old = location.str() == _old.str();
+        const bool old = location.str() != _new.str();
         RawstorObjectConfig config = _before.config;
         config.epoch += joint ? 2 : 1;
         if (joint) {
@@ -2254,23 +2254,76 @@ TEST_F(MoveTest, a_running_writer_follows_a_move) {
     EXPECT_EQ(read(*_queue, copy_target(_new)), "after!");
 }
 
-// The move is over before the writer writes again, the copy it moved off gone:
-// there is no majority of the old members left for it to ask.
-TEST_F(MoveTest, a_writer_follows_a_move_whose_source_is_already_gone) {
-    rawstor::Target target(rawstd::URI::uriv(object().c_str()));
-    auto writer = run(*_queue, target.open(*_queue, 0));
-    run(*_queue, writer->pwrite("first!", 6, 0, true));
+// A move made by another process: it reaches the OST under another name, so
+// that nothing it learns of the copies is shared with the writer here.
+class MissedMoveTest : public MoveTest {
+protected:
+    const rawstd::URI _elsewhere{"ost://localhost:8997"};
+    std::unique_ptr<rawstor::Target> _target;
+    std::unique_ptr<rawstor::Object> _writer;
 
-    decide(_old, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
-    decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
-    run(*_queue, writer->pwrite("joint!", 6, 0, true));
-    finish();
-    rawstor::Target old(rawstd::URI::uriv(copy_target(_old).c_str()));
-    run(*_queue, old.remove(*_queue));
+    // A writer that has written, then saw nothing of the whole move.
+    void move_past_writer() {
+        _target = std::make_unique<rawstor::Target>(
+            rawstd::URI::uriv(object().c_str())
+        );
+        _writer = run(*_queue, _target->open(*_queue, 0));
+        run(*_queue, _writer->pwrite("first!", 6, 0, true));
 
-    EXPECT_EQ(run(*_queue, writer->pwrite("after!", 6, 0, true)), 6u);
-    run(*_queue, writer->close());
-    EXPECT_EQ(read(*_queue, copy_target(_new)), "after!");
+        decide(
+            _elsewhere, RAWSTOR_OBJECT_PHASE_JOINT,
+            RAWSTOR_OBJECT_MEMBER_EXCLUDED
+        );
+        decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+        finish();
+    }
+
+    void release_old() {
+        rawstor::Target old(rawstd::URI::uriv(copy_target(_elsewhere).c_str()));
+        run(*_queue, old.remove(*_queue));
+    }
+
+    void check_written() {
+        EXPECT_EQ(run(*_queue, _writer->pwrite("after!", 6, 0, true)), 6u);
+        run(*_queue, _writer->close());
+        EXPECT_EQ(read(*_queue, copy_target(_new)), "after!");
+    }
+
+    void check_read() {
+        char buf[6] = {};
+        EXPECT_EQ(run(*_queue, _writer->pread(buf, sizeof(buf), 0)), 6u);
+        EXPECT_EQ(std::string(buf, sizeof(buf)), "first!");
+        run(*_queue, _writer->close());
+    }
+
+    // The new copy holds what the old one did, as the resync leaves it.
+    void copy_to_new() { write(*_queue, copy_target(_new), "first!"); }
+};
+
+TEST_F(MissedMoveTest, a_write_follows_a_move_off_a_released_copy) {
+    move_past_writer();
+    release_old();
+    check_written();
+}
+
+TEST_F(MissedMoveTest, a_write_follows_a_move_off_a_dead_ost) {
+    move_past_writer();
+    _env.stop_ost();
+    check_written();
+}
+
+TEST_F(MissedMoveTest, a_read_follows_a_move_off_a_released_copy) {
+    move_past_writer();
+    copy_to_new();
+    release_old();
+    check_read();
+}
+
+TEST_F(MissedMoveTest, a_read_follows_a_move_off_a_dead_ost) {
+    move_past_writer();
+    copy_to_new();
+    _env.stop_ost();
+    check_read();
 }
 
 // The new copy cannot be opened for a while after the change: the write waits

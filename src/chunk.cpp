@@ -2891,34 +2891,36 @@ rawstd::Task<void> Chunk::_adopt() {
 }
 
 /*
- * A chunk whose old members are gone cannot be read from its register: the
- * copies a move leaves are released once it is over, and a writer that has not
- * looked since then has no majority of them to ask. The MDS knows.
+ * The copies a move leaves are released once it is over, and their OST may be
+ * gone: a chunk that has not looked since then finds no one to ask among its
+ * members. The MDS knows.
  */
-rawstd::Task<void> Chunk::_lose_quorum() {
+rawstd::Task<bool> Chunk::_moved_away() {
     MirrorControl& c = *_control;
-    bool published_elsewhere = false;
-    if (_mds) {
-        try {
-            const mds::WireChunkMembership published =
-                co_await _resolve_membership(
-                    _queue, *_mds, _id, _offset, RawstdUUID{}
-                );
-            const RawstdUUID known = c.revision();
-            published_elsewhere =
-                rawstd_uuid_cmp(&published.membership.revision, &known) != 0;
-        } catch (const std::system_error& e) {
-            rawstd_warning(
-                "Failed to ask the MDS about the chunk: %s\n", e.what()
-            );
-        }
+    if (!_mds || superseded()) {
+        co_return superseded();
     }
-    if (published_elsewhere) {
-        rawstd_info("The chunk's membership changed: it is opened anew\n");
-        c.set_superseded();
-    } else {
-        std::lock_guard<std::mutex> guard(c.mutex());
-        c.freeze_locked();
+    try {
+        const mds::WireChunkMembership published = co_await _resolve_membership(
+            _queue, *_mds, _id, _offset, RawstdUUID{}
+        );
+        const RawstdUUID known = c.revision();
+        if (rawstd_uuid_cmp(&published.membership.revision, &known) == 0) {
+            co_return false;
+        }
+    } catch (const std::system_error& e) {
+        rawstd_warning("Failed to ask the MDS about the chunk: %s\n", e.what());
+        co_return false;
+    }
+    rawstd_info("The chunk's membership changed: it is opened anew\n");
+    c.set_superseded();
+    co_return true;
+}
+
+rawstd::Task<void> Chunk::_lose_quorum() {
+    if (!co_await _moved_away()) {
+        std::lock_guard<std::mutex> guard(_control->mutex());
+        _control->freeze_locked();
     }
     RAWSTD_THROW_SYSTEM_ERROR(EIO);
 }
@@ -4076,7 +4078,11 @@ rawstd::Task<size_t> Chunk::_fan_out_write_once(
         // A member that answered and refused the request itself (no
         // space, no rights, ...) is alive and stays: the refusal may not
         // last. A single copy has no set to leave: its next write tries
-        // it again.
+        // it again. A chunk moved elsewhere meanwhile takes the write there.
+        if (co_await _moved_away()) {
+            outcome.done = true;
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        }
         std::vector<size_t> unreachable;
         for (size_t idx : st->failed) {
             if (std::find(st->refused.begin(), st->refused.end(), idx) ==
@@ -6132,6 +6138,8 @@ rawstd::Task<size_t> Chunk::_read_fenced(
 ) {
     for (size_t attempt = 0; attempt < 16; ++attempt) {
         uint64_t epoch = _epoch();
+        std::exception_ptr error;
+        bool stale = false;
         try {
             co_return co_await _read(
                 offset,
@@ -6139,9 +6147,16 @@ rawstd::Task<size_t> Chunk::_read_fenced(
                 copy_to
             );
         } catch (const std::system_error& e) {
-            if (e.code().value() != ESTALE) {
-                throw;
+            error = std::current_exception();
+            stale = e.code().value() == ESTALE;
+        }
+        if (!stale) {
+            // A READONLY chunk may be of a version, which is not where the
+            // chunk is published.
+            if (!_readonly && co_await _moved_away()) {
+                RAWSTD_THROW_SYSTEM_ERROR(EIO);
             }
+            std::rethrow_exception(error);
         }
         // This process may have raised the epoch of the copies while its
         // configuration is still being persisted: finish that transition
