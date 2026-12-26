@@ -393,70 +393,67 @@ rawstd::Task<void> PlanChange::settle() {
 
 rawstd::Task<bool> PlanChange::give_up() {
     Proposer proposer(_proposer_id, _members.size());
-        Decision decision;
-        for (const PlanMember* m : _members) {
-            decision.accepting.push_back(m->source);
-            decision.source.push_back(m->source);
-            decision.in_source.push_back(m->source);
-            decision.in_target.push_back(false);
-        }
-        proposer.set_quorum([&decision](const std::vector<bool>& acked) {
-            return majority(decision.source, acked);
-        });
-        const uint8_t (&abort_revision)[16] = _plan.abort_revision.bytes;
-        Transport transport{
-            *this, decision, abort_revision,
-            [](const PlanMember& m) { return kept_role(m.meta); }
-        };
-        // Only the plan's owner gives it up.
-        transport.fenced = true;
-        try {
-            co_await proposer.change(
-                transport, [&](const Value& cur) -> std::optional<Value> {
-                    const bool mine = same(cur.plan_id, _plan.plan_id.bytes);
-                    if (mine && cur.plan_gen > _plan.generation) {
-                        RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
-                    }
-                    if (mine &&
-                        (same(cur.revision, _plan.joint_revision.bytes) ||
-                         same(cur.revision, _plan.settled_revision.bytes))) {
-                        // The commit is under way: it is completed, not undone.
-                        // That takes a decision of both voter sets, which this
-                        // one, of the old voters, must not stand in for.
-                        throw Committed{};
-                    }
-                    if (mine &&
-                        same(cur.revision, _plan.abort_revision.bytes)) {
-                        return std::nullopt;
-                    }
-                    // The members as they were are given the abort revision
-                    // too, also when nothing was decided yet: the MDS publishes
-                    // it, and the register has to agree with what it publishes.
-                    const bool untouched =
-                        cur.phase == RAWSTOR_OBJECT_PHASE_SETTLED &&
-                        same(cur.revision, _plan.source_revision.bytes);
-                    if (!untouched &&
-                        (!mine ||
-                         !same(cur.revision, _plan.add_revision.bytes))) {
-                        RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
-                    }
-                    Value v = cur;
-                    ++v.epoch;
-                    memcpy(v.plan_id, _plan.plan_id.bytes, sizeof(v.plan_id));
-                    v.plan_gen = _plan.generation;
-                    memcpy(
-                        v.revision, _plan.abort_revision.bytes,
-                        sizeof(v.revision)
-                    );
-                    v.phase = RAWSTOR_OBJECT_PHASE_SETTLED;
-                    v.target = RawstorObjectVoterSet{};
-                    v.resync_owner = 0;
-                    return v;
+    Decision decision;
+    for (const PlanMember* m : _members) {
+        decision.accepting.push_back(m->source);
+        decision.source.push_back(m->source);
+        decision.in_source.push_back(m->source);
+        decision.in_target.push_back(false);
+    }
+    proposer.set_quorum([&decision](const std::vector<bool>& acked) {
+        return majority(decision.source, acked);
+    });
+    const uint8_t (&abort_revision)[16] = _plan.abort_revision.bytes;
+    Transport transport{
+        *this, decision, abort_revision,
+        [](const PlanMember& m) { return kept_role(m.meta); }
+    };
+    // Only the plan's owner gives it up.
+    transport.fenced = true;
+    try {
+        co_await proposer.change(
+            transport, [&](const Value& cur) -> std::optional<Value> {
+                const bool mine = same(cur.plan_id, _plan.plan_id.bytes);
+                if (mine && cur.plan_gen > _plan.generation) {
+                    RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
                 }
-            );
-        } catch (const Committed&) {
-            co_return true;
-        }
+                if (mine &&
+                    (same(cur.revision, _plan.joint_revision.bytes) ||
+                     same(cur.revision, _plan.settled_revision.bytes))) {
+                    // The commit is under way: it is completed, not undone.
+                    // That takes a decision of both voter sets, which this
+                    // one, of the old voters, must not stand in for.
+                    throw Committed{};
+                }
+                if (mine && same(cur.revision, _plan.abort_revision.bytes)) {
+                    return std::nullopt;
+                }
+                // The members as they were are given the abort revision
+                // too, also when nothing was decided yet: the MDS publishes
+                // it, and the register has to agree with what it publishes.
+                const bool untouched =
+                    cur.phase == RAWSTOR_OBJECT_PHASE_SETTLED &&
+                    same(cur.revision, _plan.source_revision.bytes);
+                if (!untouched &&
+                    (!mine || !same(cur.revision, _plan.add_revision.bytes))) {
+                    RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+                }
+                Value v = cur;
+                ++v.epoch;
+                memcpy(v.plan_id, _plan.plan_id.bytes, sizeof(v.plan_id));
+                v.plan_gen = _plan.generation;
+                memcpy(
+                    v.revision, _plan.abort_revision.bytes, sizeof(v.revision)
+                );
+                v.phase = RAWSTOR_OBJECT_PHASE_SETTLED;
+                v.target = RawstorObjectVoterSet{};
+                v.resync_owner = 0;
+                return v;
+            }
+        );
+    } catch (const Committed&) {
+        co_return true;
+    }
     co_return false;
 }
 

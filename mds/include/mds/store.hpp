@@ -4,6 +4,7 @@
 #include <optional>
 #include <rawtls/spiffe.hpp>
 
+#include "ballot_box.hpp"
 #include "opts.hpp"
 #include "ost_registration.hpp"
 #include "placement.hpp"
@@ -256,6 +257,7 @@ private:
     // The witness this MDS hosts itself, nil for none: always available.
     RawstdUUID _local_witness{};
     bool _reconstructing = false;
+    BallotBox _ballots;
     std::unordered_map<std::string, Digests> _digests;
     std::function<void(const TopologyOST&)> _on_disagreement;
 
@@ -717,6 +719,31 @@ public:
      * left on the witness this MDS hosts.
      */
     void clean_up();
+
+    /*
+     * The plans the MDS ends itself (docs/migration.md, "Plans the MDS ends"):
+     * the ones in flight of an operation whose run is gone for a lease past
+     * its own, and of the operations `ender` holds already. None for a lease
+     * after the start of the MDS, nor while it reconstructs.
+     */
+    std::vector<Plan> abandoned_plans(const RawstdUUID& ender);
+
+    // Takes one of them over for `ender`, as a later OBJ_OPERATION_START
+    // takes an operation over; none if it is not abandoned any more.
+    std::optional<Plan>
+    take_plan(const RawstdUUID& plan_id, const RawstdUUID& ender);
+
+    // Lets go of a taken plan that could not be ended, so that a run need not
+    // wait for its lease.
+    void leave_plan(const Plan& plan, const RawstdUUID& ender);
+
+    // Finishes the operation `ender` holds, once no plan of it is in flight.
+    void finish_taken(const RawstdUUID& object, const RawstdUUID& ender);
+
+    BallotBox& ballots() noexcept { return _ballots; }
+    bool local_witness(const RawstdUUID& ost) const noexcept {
+        return rawstd_uuid_cmp(&ost, &_local_witness) == 0;
+    }
 
     /* The plan by its id, none for an unknown one. */
     std::optional<Plan> find_plan(const RawstdUUID& plan_id);

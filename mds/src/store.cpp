@@ -1159,6 +1159,28 @@ void hold_operation(
         .step();
 }
 
+// Passes the operation of the object to the run `operation_id`. Its plans pass
+// along, under a generation the earlier run does not have, and held by no run
+// until this one asks for them.
+void pass_operation(
+    Database& db, const RawstdUUID& object, const RawstdUUID& operation_id
+) {
+    auto update = db.prepare(
+        "UPDATE operations SET operation_id = ? WHERE object_id = ?;"
+    );
+    update->bind_blob(1, operation_id.bytes, sizeof(operation_id.bytes))
+        .bind_blob(2, object.bytes, sizeof(object.bytes))
+        .step();
+    auto fence = db.prepare(
+        "UPDATE plans SET operation_id = ?,"
+        " generation = generation + 1, lease_until = 0"
+        " WHERE object_id = ? AND state IN (1, 2);"
+    );
+    fence->bind_blob(1, operation_id.bytes, sizeof(operation_id.bytes))
+        .bind_blob(2, object.bytes, sizeof(object.bytes))
+        .step();
+}
+
 // Extends the lease of the operation `operation_id`, if the object still has it
 // under that id.
 void renew_operation(
@@ -1232,6 +1254,20 @@ void finish_operation(Database& db, Operation& current) {
             .bind_blob(2, object.bytes, sizeof(object.bytes))
             .step();
     }
+}
+
+// finish_operation() of one whose run is gone.
+void finish_abandoned(Database& db, Operation& current) {
+    // Given up with chunks left as they were: the width stays.
+    if (current.state == OperationState::running &&
+        current.type == OperationType::mirrors &&
+        !has_width(db, current.object, current.width)) {
+        current.state = OperationState::aborting;
+    }
+    finish_operation(db, current);
+    RawstdUUIDString name;
+    rawstd_uuid_to_string(&current.object, &name);
+    rawstd_info("Finished the abandoned operation of object %s\n", name);
 }
 
 } // namespace
@@ -1337,22 +1373,7 @@ Operation ObjectStore::operation_start(
                 RAWSTD_THROW_SYSTEM_ERROR(EAGAIN);
             }
             ret.id = ask.id;
-            auto update = _db->prepare(
-                "UPDATE operations SET operation_id = ? WHERE object_id = ?;"
-            );
-            update->bind_blob(1, ask.id.bytes, sizeof(ask.id.bytes))
-                .bind_blob(2, ask.object.bytes, sizeof(ask.object.bytes))
-                .step();
-            // Its plans pass along, under a generation the earlier run does
-            // not have, and held by no run until this one asks for them.
-            auto fence = _db->prepare(
-                "UPDATE plans SET operation_id = ?,"
-                " generation = generation + 1, lease_until = 0"
-                " WHERE object_id = ? AND state IN (1, 2);"
-            );
-            fence->bind_blob(1, ask.id.bytes, sizeof(ask.id.bytes))
-                .bind_blob(2, ask.object.bytes, sizeof(ask.object.bytes))
-                .step();
+            pass_operation(*_db, ask.object, ask.id);
         }
     } else {
         if (plan_in_flight(*_db, ask.object)) {
@@ -2692,16 +2713,120 @@ void ObjectStore::clean_up() {
             plan_in_flight(*_db, object)) {
             continue;
         }
-        // Given up with chunks left as they were: the width stays.
-        if (current->state == OperationState::running &&
-            current->type == OperationType::mirrors &&
-            !has_width(*_db, object, current->width)) {
-            current->state = OperationState::aborting;
+        finish_abandoned(*_db, *current);
+    }
+    tx.commit();
+}
+
+std::vector<Plan> ObjectStore::abandoned_plans(const RawstdUUID& ender) {
+    std::lock_guard<std::recursive_mutex> guard(_mutex);
+    const std::chrono::milliseconds lease(_opts.plan_lease);
+    if (_reconstructing || Clock::now() - _started < lease) {
+        return {};
+    }
+    Transaction tx(*_db, db::TransactionMode::read);
+    std::vector<RawstdUUID> ids;
+    {
+        auto select = _db->prepare(
+            "SELECT p.plan_id FROM plans p JOIN operations o"
+            " ON o.object_id = p.object_id"
+            " WHERE p.state IN (1, 2) AND o.state != ?"
+            " AND (o.operation_id = ? OR o.lease_until + ? <= ?);"
+        );
+        select->bind_int64(1, static_cast<uint64_t>(OperationState::done))
+            .bind_blob(2, ender.bytes, sizeof(ender.bytes))
+            .bind_int64(3, _opts.plan_lease)
+            .bind_int64(4, now_ms());
+        while (select->step()) {
+            select->column_uuid(0, &ids.emplace_back());
         }
-        finish_operation(*_db, *current);
-        RawstdUUIDString name;
-        rawstd_uuid_to_string(&object, &name);
-        rawstd_info("Finished the abandoned operation of object %s\n", name);
+    }
+    std::vector<Plan> ret;
+    for (const RawstdUUID& id : ids) {
+        if (std::optional<Plan> plan = load_plan(*_db, id)) {
+            ret.push_back(*plan);
+        }
+    }
+    tx.commit();
+    return ret;
+}
+
+std::optional<Plan>
+ObjectStore::take_plan(const RawstdUUID& plan_id, const RawstdUUID& ender) {
+    std::lock_guard<std::recursive_mutex> guard(_mutex);
+    Transaction tx(*_db);
+    std::optional<Plan> plan = load_plan(*_db, plan_id);
+    if (!plan || !in_flight(*plan)) {
+        return std::nullopt;
+    }
+    const std::optional<Operation> operation =
+        load_operation(*_db, plan->object);
+    if (!operation || operation->state == OperationState::done) {
+        return std::nullopt;
+    }
+    if (rawstd_uuid_cmp(&operation->id, &ender) != 0) {
+        auto select = _db->prepare(
+            "SELECT 1 FROM operations WHERE object_id = ?"
+            " AND lease_until + ? <= ?;"
+        );
+        select->bind_blob(1, plan->object.bytes, sizeof(plan->object.bytes))
+            .bind_int64(2, _opts.plan_lease)
+            .bind_int64(3, now_ms());
+        if (!select->step()) {
+            return std::nullopt;
+        }
+        pass_operation(*_db, plan->object, ender);
+    }
+    {
+        auto update = _db->prepare(
+            "UPDATE plans SET owner = ?, lease_until = ? WHERE plan_id = ?;"
+        );
+        update->bind_blob(1, ender.bytes, sizeof(ender.bytes))
+            .bind_int64(2, now_ms() + _opts.plan_lease)
+            .bind_blob(3, plan_id.bytes, sizeof(plan_id.bytes))
+            .step();
+    }
+    hold_operation(*_db, plan->object, _opts.plan_lease);
+    plan = load_plan(*_db, plan_id);
+    tx.commit();
+    return plan;
+}
+
+void ObjectStore::leave_plan(const Plan& plan, const RawstdUUID& ender) {
+    std::lock_guard<std::recursive_mutex> guard(_mutex);
+    Transaction tx(*_db);
+    {
+        auto update = _db->prepare(
+            "UPDATE plans SET lease_until = 0"
+            " WHERE plan_id = ? AND generation = ?;"
+        );
+        update->bind_blob(1, plan.plan_id.bytes, sizeof(plan.plan_id.bytes))
+            .bind_int64(2, plan.generation)
+            .step();
+    }
+    // The operation is let go of with the last plan under way.
+    auto update = _db->prepare(
+        "UPDATE operations SET lease_until = 0 WHERE object_id = ?1"
+        " AND operation_id = ?2 AND NOT EXISTS (SELECT 1 FROM plans"
+        " WHERE object_id = ?1 AND state IN (1, 2) AND lease_until > ?3);"
+    );
+    update->bind_blob(1, plan.object.bytes, sizeof(plan.object.bytes))
+        .bind_blob(2, ender.bytes, sizeof(ender.bytes))
+        .bind_int64(3, now_ms())
+        .step();
+    tx.commit();
+}
+
+void ObjectStore::finish_taken(
+    const RawstdUUID& object, const RawstdUUID& ender
+) {
+    std::lock_guard<std::recursive_mutex> guard(_mutex);
+    Transaction tx(*_db);
+    std::optional<Operation> current = load_operation(*_db, object);
+    if (current && current->state != OperationState::done &&
+        rawstd_uuid_cmp(&current->id, &ender) == 0 &&
+        !plan_in_flight(*_db, object)) {
+        finish_abandoned(*_db, *current);
     }
     tx.commit();
 }

@@ -183,6 +183,13 @@ public:
     virtual rawstd::Task<void>
     ost_released(const RawstdUUID& ost_id, const RawstdUUID& plan_id);
 
+    // The register requests waiting for the copies of the OST `ost_id`
+    // (OST_BALLOTS), and the answer to one of them (OST_VOTE). MDS only.
+    virtual rawstd::Task<std::vector<OstBallot>>
+    ost_ballots(const RawstdUUID& ost_id);
+    virtual rawstd::Task<void>
+    ost_vote(const RawstdUUID& ost_id, const OstVote& vote);
+
     // Creates one data or metadata-only witness member. member_role is
     // placement identity, distinct from the chunk-wide specification. `owner`
     // is the account the object belongs to (docs/accounts.md), recorded with it

@@ -36,7 +36,9 @@ namespace ostserver {
  * OST as leaving and ends loop(); stop() and members_changed() may be called
  * from any thread, stop() from a signal handler too. While registered, it also
  * releases, every heartbeat interval, the copies ended plans of the MDS left in
- * the store (docs/migration.md, "Releases an OST collects").
+ * the store (docs/migration.md, "Releases an OST collects"), and applies to its
+ * copies the register requests the MDS has for them (docs/migration.md, "Plans
+ * the MDS ends").
  */
 class Registrar final {
 public:
@@ -99,6 +101,11 @@ private:
     rawstd::Task<void> _samples();
     rawstd::Task<void> _releases();
     rawstd::Task<void> _release_pass();
+    // The register requests of the MDS, applied to the copies of `slot`,
+    // which is opened for the first of them.
+    rawstd::Task<void> _ballot_pass(std::unique_ptr<Slot>& slot);
+    rawstd::Task<void> _ask_ballots(std::vector<OstBallot>& out);
+    rawstd::Task<void> _send_vote(const OstVote& vote);
     rawstd::Task<void> _ask_releases(
         const RawstdUUID& plan_id, bool one, std::vector<OstRelease>& out
     );

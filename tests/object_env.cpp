@@ -71,7 +71,7 @@ void enter_topology(
 ObjectEnv::ObjectEnv(
     unsigned int mds_port, unsigned int ost_port,
     const std::vector<mdsserver::TopologyOST>& extra_backends,
-    unsigned int plan_lease
+    unsigned int plan_lease, unsigned int heartbeat_interval
 ) :
     _ost_listen_fd(-1),
     _ost_wake_write_fd(-1),
@@ -135,6 +135,9 @@ ObjectEnv::ObjectEnv(
     if (plan_lease != 0) {
         _mds_opts.plan_lease = plan_lease;
     }
+    if (heartbeat_interval != 0) {
+        _mds_opts.heartbeat_interval = heartbeat_interval;
+    }
     _start_mds(topology);
 }
 
@@ -153,6 +156,7 @@ void ObjectEnv::_start_mds(const mdsserver::Topology& topology) {
                 mdsserver::ObjectStore store(mds_db, _mds_opts);
                 enter_topology(store, topology, RawstorLocationInfo{123, 456});
                 mdsserver::Server s(256, fd, store, mds_wake_read_fd);
+                _store = &store;
                 ready->set_value();
                 s.loop();
             } catch (...) {
@@ -199,7 +203,17 @@ void ObjectEnv::stop_ost() {
     }
 }
 
+void ObjectEnv::start_plan_ender() {
+    _ender = std::make_unique<mdsserver::PlanEnder>(*_store);
+    _ender_thread = std::thread([this]() { _ender->loop(); });
+}
+
 void ObjectEnv::stop_mds() {
+    // Before the store it works on goes with the MDS's thread.
+    if (_ender_thread.joinable()) {
+        _ender->stop();
+        _ender_thread.join();
+    }
     char byte = 0;
     if (_mds_wake_write_fd != -1) {
         ssize_t ignored = write(_mds_wake_write_fd, &byte, 1);

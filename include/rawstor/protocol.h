@@ -288,6 +288,16 @@ extern "C" {
  */
 #define RAWSTOR_CMD_OST_RELEASES 0x58
 #define RAWSTOR_CMD_OST_RELEASED 0x59
+/*
+ * The register requests the MDS has for the copies of an OST, of the plans it
+ * ends itself (docs/migration.md, "Plans the MDS ends"). OST_BALLOTS, a
+ * RawstorFrameOstBallots, answers with a RawstorFrameOstBallotEntry per
+ * request waiting, at most RAWSTOR_OST_BALLOT_PAGE; each is handed out once.
+ * The OST applies it to its own copy and answers with OST_VOTE, a
+ * RawstorFrameOstVote.
+ */
+#define RAWSTOR_CMD_OST_BALLOTS 0x5a
+#define RAWSTOR_CMD_OST_VOTE 0x5b
 
 typedef uint16_t RawstorCommandType;
 
@@ -776,6 +786,45 @@ struct RawstorFrameSyncPropose {
 struct RawstorFrameSyncReplyPayload {
     uint8_t ok;
     struct RawstorFrameMetaPayload meta;
+} RAWSTOR_PACKED;
+
+/* OST_BALLOTS request: the OST that asks. */
+struct RawstorFrameOstBallotsPayload {
+    uint8_t ost_id[16];
+} RAWSTOR_PACKED;
+
+#define RAWSTOR_OST_BALLOT_PAGE 16
+
+struct RawstorFrameOstBallots {
+    struct RawstorFrameHead head;
+    struct RawstorFrameOstBallotsPayload payload;
+} RAWSTOR_PACKED;
+
+/* One register request: `cmd` is SYNC_PREPARE or SYNC_ACCEPT. */
+struct RawstorFrameOstBallotEntry {
+    uint64_t request; /* names the request in its OST_VOTE */
+    uint8_t plan_id[16];
+    uint16_t cmd;
+    uint8_t reserved[6];
+    struct RawstorFrameSyncProposePayload propose;
+} RAWSTOR_PACKED;
+
+/*
+ * OST_VOTE request: what the request named `request` came to. `res` is 0, or
+ * the negative errno of a request the copy could not take, and then `reply`
+ * is zeroed.
+ */
+struct RawstorFrameOstVotePayload {
+    uint8_t ost_id[16];
+    uint64_t request;
+    int32_t res;
+    uint8_t reserved[4];
+    struct RawstorFrameSyncReplyPayload reply;
+} RAWSTOR_PACKED;
+
+struct RawstorFrameOstVote {
+    struct RawstorFrameHead head;
+    struct RawstorFrameOstVotePayload payload;
 } RAWSTOR_PACKED;
 
 /*
@@ -1269,6 +1318,11 @@ RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameAllocatePayload, 60);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameResponseBody, 12);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameMetaPayload, 233);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameSyncReplyPayload, 234);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameOstBallotsPayload, 16);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameOstBallots, 24);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameOstBallotEntry, 240);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameOstVotePayload, 266);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameOstVote, 274);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjPolicy, 11);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjCreatePayload, 68);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjOpPayload, 56);

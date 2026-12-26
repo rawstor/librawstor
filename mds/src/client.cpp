@@ -1162,6 +1162,78 @@ rawstd::Task<void> Client::_dispatch(
         }
         break;
     }
+    case RAWSTOR_CMD_OST_BALLOTS: {
+        RawstorFrameOstBallotsPayload payload{};
+        co_await recv_all(stream, &payload, sizeof(payload));
+        int32_t res = 0;
+        std::vector<unsigned char> data;
+        try {
+            const RawstdUUID ost = uuid_of(payload.ost_id);
+            rawstor::mdsserver::ObjectStore::authorize_registration(
+                client->_transport->peer(), ost
+            );
+            for (const rawstor::OstBallot& ballot :
+                 store.ballots().take(ost, RAWSTOR_OST_BALLOT_PAGE)) {
+                RawstorFrameOstBallotEntry out{};
+                out.request = ballot.request;
+                memcpy(out.plan_id, ballot.plan_id.bytes, sizeof(out.plan_id));
+                out.cmd = ballot.cmd;
+                memcpy(
+                    out.propose.object_id, ballot.id.bytes,
+                    sizeof(out.propose.object_id)
+                );
+                out.propose.chunk_offset = ballot.offset;
+                out.propose.ballot = ballot.ballot;
+                out.propose.next = ballot.next;
+                if (ballot.cmd == RAWSTOR_CMD_SYNC_ACCEPT) {
+                    if (int error = rawstor_frame_config_encode(
+                            &out.propose.config, &ballot.config
+                        )) {
+                        RAWSTD_THROW_SYSTEM_ERROR(error);
+                    }
+                }
+                append(data, &out, sizeof(out));
+            }
+        } catch (const std::system_error& e) {
+            res = -e.code().value();
+        }
+        if (res < 0) {
+            co_await client->_send_response(head.cmd, head.cid, res);
+        } else {
+            co_await client->_send_response(
+                head.cmd, head.cid, static_cast<int32_t>(data.size()),
+                data.data(), data.size()
+            );
+        }
+        break;
+    }
+    case RAWSTOR_CMD_OST_VOTE: {
+        RawstorFrameOstVotePayload payload{};
+        co_await recv_all(stream, &payload, sizeof(payload));
+        int32_t res = 0;
+        try {
+            const RawstdUUID ost = uuid_of(payload.ost_id);
+            rawstor::mdsserver::ObjectStore::authorize_registration(
+                client->_transport->peer(), ost
+            );
+            rawstor::OstVote vote;
+            vote.request = payload.request;
+            vote.error = -payload.res;
+            if (payload.res == 0) {
+                vote.ok = payload.reply.ok != 0;
+                if (int error = rawstor_frame_meta_decode(
+                        &payload.reply.meta, &vote.meta
+                    )) {
+                    RAWSTD_THROW_SYSTEM_ERROR(error);
+                }
+            }
+            store.ballots().vote(ost, vote);
+        } catch (const std::system_error& e) {
+            res = -e.code().value();
+        }
+        co_await client->_send_response(head.cmd, head.cid, res);
+        break;
+    }
     case RAWSTOR_CMD_OBJ_OPERATION_ABORT:
     case RAWSTOR_CMD_OBJ_OPERATION_FINISH:
     case RAWSTOR_CMD_OBJ_PLAN_RENEW:

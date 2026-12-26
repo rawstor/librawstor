@@ -18,7 +18,9 @@ AM_CXXFLAGS = $(GENERIC_CXXFLAGS) \
 AM_LDFLAGS = $(ASAN_LDFLAGS) $(COVERAGE_LDFLAGS)
 
 
-libmdsstore_la_SOURCES = database.cpp \
+libmdsstore_la_SOURCES = ballot_box.cpp \
+                         $(top_srcdir)/mds/include/mds/ballot_box.hpp \
+                         database.cpp \
                          database.hpp \
                          sqlite_database.cpp \
                          sqlite_database.hpp \
@@ -35,6 +37,8 @@ libmdsstore_la_SOURCES = database.cpp \
 # Object::create_version()/version_remove()'s actual MDS wire path would be
 # untestable outside of spawning the rawstor-mds binary itself.
 libmds_la_SOURCES = opts.cpp \
+                    $(top_srcdir)/mds/include/mds/plan_ender.hpp \
+                    plan_ender.cpp \
                     $(top_srcdir)/mds/include/mds/reconciler.hpp \
                     reconciler.cpp \
                     $(top_srcdir)/mds/include/mds/opts.hpp \

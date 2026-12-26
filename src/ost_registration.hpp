@@ -4,6 +4,7 @@
 #include <rawstd/uuid.h>
 
 #include <rawstor/location.h>
+#include <rawstor/target.h>
 
 #include <string>
 
@@ -56,6 +57,32 @@ struct OstRelease {
     RawstdUUID plan_id{};
     RawstdUUID id{};
     uint64_t offset = 0;
+};
+
+/*
+ * A register request the MDS has for a copy of an OST, of a plan it ends
+ * itself (OST_BALLOTS, <rawstor/protocol.h>).
+ */
+struct OstBallot {
+    uint64_t request = 0;
+    RawstdUUID plan_id{};
+    // RAWSTOR_CMD_SYNC_PREPARE or RAWSTOR_CMD_SYNC_ACCEPT.
+    uint16_t cmd = 0;
+    RawstdUUID id{};
+    uint64_t offset = 0;
+    RawstorObjectBallot ballot{};
+    // Of an accept alone.
+    RawstorObjectBallot next{};
+    RawstorObjectConfig config{};
+};
+
+/* What an OstBallot came to (OST_VOTE). */
+struct OstVote {
+    uint64_t request = 0;
+    // An errno, 0 when the copy answered.
+    int error = 0;
+    bool ok = false;
+    RawstorObjectMeta meta{};
 };
 
 /*
