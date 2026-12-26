@@ -121,11 +121,10 @@ deciding how to deploy.
 ## Platform
 
 - **`io_uring` needs Linux** and a kernel that allows it
-  (`kernel.io_uring_disabled`). The packages load it from `librawstor-uring`
-  and use the `libc` engine (`poll()` and a thread pool for blocking calls) if
-  the package is not installed or io_uring cannot be set up
-  ([`RAWSTOR_OPTS_RAWIO`](configuration.md)). A source build has one engine:
-  io_uring by default, which then has to work, or `libc` with
+  (`kernel.io_uring_disabled`). It is a module (the `librawstor-uring`
+  package); the `libc` engine (`poll()` and a thread pool for blocking calls)
+  is used if the module is not installed or io_uring cannot be set up
+  ([`RAWSTOR_OPTS_RAWIO`](configuration.md)), and is the only one in a build
   `--without-liburing`. Some Ubuntu kernels fail to register provided buffer
   rings; see [Troubleshooting](troubleshooting.md).
 - **VDUSE is Linux-only** and needs the `vduse` kernel module and

@@ -52,10 +52,16 @@ jobs:
         pushd .
         cd ./librawstor
         ./autogen.sh
-        ./configure --disable-shared --disable-tests --without-python3 ${{ matrix.without-liburing }}
+        ./configure --disable-tests --without-python3 ${{ matrix.without-liburing }}
         make -j$(nproc)
         sudo make install
+        sudo ldconfig
         popd
+    # Require io_uring, so that a failure to load it is not measured as the
+    # libc backend.
+    - name: use the io_uring module
+      if: matrix.without-liburing == ''
+      run: echo "RAWSTOR_OPTS_RAWIO=uring" >> $GITHUB_ENV
     - uses: actions/checkout@v7
       with:
         repository: rawstor/fio

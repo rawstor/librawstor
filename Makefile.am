@@ -113,7 +113,7 @@ endif
 endif
 
 # The module is not installed yet: point the tests at the one just built.
-if LIBURING_PLUGIN
+if WITH_LIBURING
 TEST_ENV = RAWSTOR_OPTS_RAWIO_URING_PLUGIN=$(abs_top_builddir)/librawio/src/.libs/librawio-uring.so
 else
 TEST_ENV =

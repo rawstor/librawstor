@@ -37,7 +37,7 @@ test_all_LDADD = $(top_builddir)/librawio/src/librawio.la \
                  $(top_builddir)/librawstd/src/librawstd.la
 
 
-if LIBURING_PLUGIN
+if WITH_LIBURING
 # Both backends of the build.
 test: all
 	RAWSTOR_OPTS_RAWIO=uring \

@@ -1,6 +1,6 @@
 # Troubleshooting
 
-With the packages, `io_uring` comes from `librawstor-uring`, and
+`io_uring` is a module (the `librawstor-uring` package), and
 `RAWSTOR_OPTS_RAWIO=libc` runs without it while you look into a problem. The
 default, `auto`, falls back by itself only if `io_uring` cannot be set up at
 all.

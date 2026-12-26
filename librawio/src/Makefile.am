@@ -28,9 +28,21 @@ librawio_la_SOURCES = $(top_srcdir)/librawio/include/rawio/awaitable.hpp \
 librawio_la_LIBADD =
 
 
-if LIBURING_PLUGIN
-    # The libc backend is part of the library, the io_uring one is a module
-    # loaded at runtime (backend.cpp).
+# The libc backend is part of the library.
+AM_CFLAGS += -pthread
+AM_CXXFLAGS += -pthread
+librawio_la_SOURCES += libc_op.hpp \
+                       libc_pool.cpp \
+                       libc_pool.hpp \
+                       libc_queue.cpp \
+                       libc_queue.hpp \
+                       libc_stream.cpp \
+                       libc_stream.hpp
+librawio_la_LIBADD += -lpthread
+
+
+if WITH_LIBURING
+    # The io_uring backend is a module loaded at runtime (backend.cpp).
     AM_CXXFLAGS += -DRAWIO_URING_PLUGIN_PATH='"$(pkglibdir)/librawio-uring.so"'
     librawio_la_SOURCES += backend.cpp \
                            backend.hpp
@@ -44,27 +56,4 @@ if LIBURING_PLUGIN
     librawio_uring_la_CXXFLAGS = $(AM_CXXFLAGS) $(LIBURING_CFLAGS)
     librawio_uring_la_LDFLAGS = $(AM_LDFLAGS) -module -avoid-version -shared
     librawio_uring_la_LIBADD = $(LIBURING_LIBS)
-endif
-
-if BUILTIN_URING
-    AM_CFLAGS += $(LIBURING_CFLAGS)
-    AM_CXXFLAGS += $(LIBURING_CFLAGS)
-    librawio_la_SOURCES += uring_buffer.cpp \
-                           uring_buffer.hpp \
-                           uring_queue.cpp \
-                           uring_queue.hpp
-    librawio_la_LIBADD += $(LIBURING_LIBS)
-endif
-
-if LIBC_BACKEND
-    AM_CFLAGS += -pthread
-    AM_CXXFLAGS += -pthread
-    librawio_la_SOURCES += libc_op.hpp \
-                           libc_pool.cpp \
-                           libc_pool.hpp \
-                           libc_queue.cpp \
-                           libc_queue.hpp \
-                           libc_stream.cpp \
-                           libc_stream.hpp
-    librawio_la_LIBADD += -lpthread
 endif

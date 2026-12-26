@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - OST clients and servers can use RDMA for reads and writes on a trusted storage network.
-- The `RAWSTOR_OPTS_RAWIO` environment variable chooses between the `uring` and `libc` I/O engines of a packaged build.
+- The `RAWSTOR_OPTS_RAWIO` environment variable chooses between the `uring` and `libc` I/O engines.
 - An mds:// object opened for writing replaces the members `rawstor-mds` has no address for by itself.
 - An mds:// object can be created with `chunk_size` 0, one chunk of any size that cannot be resized; upgrade `rawstor-mds` and clients together.
 
@@ -20,6 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - With TLS the owner of an object can migrate it with `rawstor object migrate`, not only an `admin` certificate; upgrade `rawstor-mds`.
 - `rawstor object mirrors` with the number of copies the object already has replaces the members `--reconstruct` could not find.
 - `rawstor-mds --reconstruct` reads what is left of the database: it keeps the MDS's own witnesses, the addresses of members that did not answer, the placement policy and the objects it found no copy of.
+
+### Removed
+
+- Static builds (`--disable-shared`) are not supported.
 
 ## [0.3.9] - Unreleased
 
