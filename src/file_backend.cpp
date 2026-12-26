@@ -252,7 +252,7 @@ remove_partial_files(rawio::Queue& queue, const std::string& version_dir) {
         std::string name = entry.path().filename().string();
         if (name.rfind("data.partial.", 0) == 0 ||
             name.rfind("meta.partial.", 0) == 0 ||
-            name == std::string(mark_name) + ".partial") {
+            name.rfind(std::string(mark_name) + ".partial.", 0) == 0) {
             partial.push_back(entry.path());
         }
     }
@@ -1131,9 +1131,12 @@ rawstd::Task<void> Backend::mark_version(
     struct stat st;
     co_await _queue.stat((version_dir + "/data").c_str(), &st);
 
-    // Written aside and renamed: a mark is there whole or not at all.
+    // Written aside, under a name of this attempt's own, and renamed: a mark
+    // is there whole or not at all, however many requests make it at once.
+    static std::atomic<uint64_t> counter{0};
     const std::string mark = version_dir + "/" + mark_name;
-    const std::string partial = mark + ".partial";
+    const std::string partial = mark + ".partial." + std::to_string(getpid()) +
+                                "." + std::to_string(counter.fetch_add(1));
     int fd = co_await _queue.open(
         partial.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644
     );

@@ -950,6 +950,10 @@ not tell: a `registered` file in a `file://` version's directory, the
   object, so one larger than the rebuilt object, which only grows, is not
   taken: the version stays unregistered, its id used.
 
+A mark is trusted no further than a registration: whoever may manage the object
+may write one on a copy that was never committed, and may as well register
+that copy with `OBJ_COMMIT_VERSION`.
+
 A version with no mark at all is not registered without the database, even if
 `OBJ_COMMIT_VERSION` had registered it: the client died or lost the members
 before it marked any. The id of every version the database or the scan knows
