@@ -458,7 +458,7 @@ does the wrong thing. So every mutating request is made idempotent:
 
 An object created with `chunk_size = 0` is a single chunk at offset 0, as long
 as the object, of any size. Its copies record `chunk_size = 0`, and it cannot
-be resized (`-EINVAL`): a resize adds whole chunks. A `chunk_size` of 1 is
+be resized (`-EINVAL`, its own size included): a resize adds whole chunks. A `chunk_size` of 1 is
 refused, since the wire carries its logarithm.
 
 ### Resize

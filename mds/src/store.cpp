@@ -1306,6 +1306,12 @@ Operation ObjectStore::operation_start(
         ret.width = descriptor.policy.width;
     }
     const Operation asked = ret;
+    // A resize adds whole chunks, and this object has no chunk size to add
+    // them by: refused whatever the size asked.
+    if (ask.type == OperationType::resize && descriptor.chunk_size == 0) {
+        rawstd_error("A one-chunk object cannot be resized\n");
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
     // Nothing to add: no operation to run, or for anything to wait on.
     if (ask.type == OperationType::resize &&
         ask.size == descriptor.logical_size) {
@@ -1357,12 +1363,6 @@ Operation ObjectStore::operation_start(
             }
         }
         if (ask.type == OperationType::resize) {
-            // A resize adds whole chunks, and this object has no chunk size
-            // to add them by.
-            if (descriptor.chunk_size == 0) {
-                rawstd_error("A one-chunk object cannot be resized\n");
-                RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
-            }
             validate_geometry(ask.size, descriptor.chunk_size);
             /* Grow-only in v1: shrink interacts with GC and versions. */
             if (ask.size < descriptor.logical_size) {

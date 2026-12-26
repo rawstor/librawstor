@@ -982,6 +982,7 @@ TEST_F(ObjectStoreTest, a_chunk_size_of_zero_is_one_chunk_of_any_size) {
     EXPECT_EQ(store.open(id, version_id).chunks.size(), 1u);
 
     EXPECT_EQ(errno_of([&] { resize(store, id, 2 * size); }), EINVAL);
+    EXPECT_EQ(errno_of([&] { resize(store, id, size); }), EINVAL);
     EXPECT_EQ(store.open(id, RawstdUUID{}).descriptor.logical_size, size);
 }
 
