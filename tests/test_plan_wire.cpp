@@ -2326,6 +2326,30 @@ TEST_F(MissedMoveTest, a_read_follows_a_move_off_a_dead_ost) {
     check_read();
 }
 
+// The MDS is away when the writer asks it where the chunk went: the writer
+// asks again.
+TEST_F(MissedMoveTest, a_write_follows_once_the_mds_is_back) {
+    rawstor::Target target(rawstd::URI::uriv(object().c_str()));
+    auto writer = run(*_queue, target.open(*_queue, 0));
+    run(*_queue, writer->pwrite("first!", 6, 0, true));
+    decide(_old, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    run(*_queue, writer->pwrite("joint!", 6, 0, true));
+    finish();
+    rawstor::Target old(rawstd::URI::uriv(copy_target(_old).c_str()));
+    run(*_queue, old.remove(*_queue));
+
+    _env.stop_mds();
+    EXPECT_THROW(
+        run(*_queue, writer->pwrite("lost!!", 6, 0, true)), std::system_error
+    );
+    _env.start_mds();
+
+    EXPECT_EQ(run(*_queue, writer->pwrite("after!", 6, 0, true)), 6u);
+    run(*_queue, writer->close());
+    EXPECT_EQ(read(*_queue, copy_target(_new)), "after!");
+}
+
 // The new copy cannot be opened for a while after the change: the write waits
 // for it.
 TEST_F(MoveTest, a_write_waits_for_a_chunk_that_cannot_be_opened_yet) {

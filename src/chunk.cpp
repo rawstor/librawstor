@@ -57,6 +57,9 @@
 
 namespace {
 
+// How often a frozen chunk asks the MDS whether it has moved away.
+constexpr std::chrono::seconds frozen_ask_interval{1};
+
 // An optional witness occupies the last location beyond the data width.
 bool has_witness(const RawstorObjectSpec& spec, size_t members) noexcept {
     return members == spec.width + 1;
@@ -3522,6 +3525,13 @@ rawstd::Task<void> Chunk::_with_dirty() {
     }
 
     if (_control->frozen()) {
+        // It may have moved away since it froze, or while the MDS could not
+        // be asked.
+        const auto now = std::chrono::steady_clock::now();
+        if (now - _asked_frozen >= frozen_ask_interval) {
+            _asked_frozen = now;
+            co_await _moved_away();
+        }
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
 
