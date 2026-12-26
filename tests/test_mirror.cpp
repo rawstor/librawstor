@@ -3549,6 +3549,48 @@ TEST(MirrorResyncTest, two_values_of_one_epoch_leave_the_writer_a_copy) {
     write_beside_a_half_recorded_heal(true, 1, 0);
 }
 
+// A copy that took a later round of the sync set alone, under a lower ballot
+// than the value the writer reads, is ahead of that value and stays in the set.
+TEST(MirrorResyncTest, a_copy_ahead_of_the_value_read_is_kept) {
+    ScopedLease lease(30000, 30000);
+    Queue queue(16);
+    Members members(3, "00000000-0000-7000-8000-0000000000f8");
+    RawstorObjectSpec spec{
+        .size = 1ull << 20,
+        .width = 3,
+        .chunk_size = 0,
+        .stripe_width = 0,
+        .failure_domain = 0,
+    };
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+    RawstorObject* object = nullptr;
+    ASSERT_EQ(target_open(queue, members.target_all(), &object), 0);
+    std::string data = "data";
+    object_write(queue, object, data.data(), data.size(), 0, 0);
+
+    RawstorObjectMeta before{};
+    ASSERT_EQ(target_meta(queue, members.target(1), &before), 0);
+    rawstor::tests::Configuration next = before.config;
+    next.roles.assign(3, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    next.config.epoch += 2;
+    ASSERT_EQ(target_set_config(queue, members.target(1), next, 1), 0);
+    --next.config.epoch;
+    for (int i = 0; i < 6; ++i) {
+        ASSERT_EQ(target_set_config(queue, members.target(0), next, 0), 0);
+        ASSERT_EQ(target_set_config(queue, members.target(2), next, 2), 0);
+    }
+
+    object_write(queue, object, data.data(), data.size(), 16, 0);
+    for (size_t i = 0; i < 3; ++i) {
+        RawstorObjectMeta meta{};
+        ASSERT_EQ(target_meta(queue, members.target(i), &meta), 0);
+        EXPECT_EQ(meta.config.sync_history[0], before.config.sync_history[0])
+            << i;
+        EXPECT_EQ(meta.config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC) << i;
+    }
+    EXPECT_EQ(object_close(queue, object), 0);
+}
+
 // A copy that missed a whole configuration may have been left out of it, and
 // is not taken back.
 TEST(MirrorResyncTest, a_copy_two_epochs_behind_is_not_taken_back) {

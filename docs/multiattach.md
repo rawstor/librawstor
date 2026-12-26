@@ -200,9 +200,12 @@ succeeded or not. A writer changing the configuration:
 1. Sends `SYNC_PREPARE` with a ballot above any it has seen, to every
    reachable member, and waits for promises from a majority.
 2. Selects the common fields with the highest `accepted` ballot and
-   reconstructs roles from matching local records. A missing or older
-   accepted record becomes excluded. An incomplete reconstruction advances
-   the epoch, releases the recovery owner and excludes syncing and healing copies, so
+   reconstructs roles from matching local records. A member that answered
+   and records itself in-sync on the same sync set, at an epoch no older
+   than that value's, stays in the set: an exclusion always starts a new
+   one. Any other missing or older accepted record becomes excluded. An
+   incomplete reconstruction advances the epoch above every member it
+   keeps, releases the recovery owner and excludes syncing and healing copies, so
    their resync restarts. The writer applies its change to this configuration. The change
    is a function of that value: "exclude member 2", "member 1 → syncing,
    owner w". **If the actual value already has the change -- another

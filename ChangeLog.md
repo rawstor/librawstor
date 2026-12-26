@@ -85,6 +85,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Closing an object while a heal completes no longer leaves its copies to be healed again at the next open.
 - A witness can be created on an `lvm://` location.
 - A build outside the source tree no longer fails on the headers that `configure` generates.
+- A writer no longer gets `EIO` after meeting another writer's unfinished change that only one copy had taken.
 
 ## [0.3.8] - 2026-12-14
 
