@@ -353,6 +353,24 @@ TEST(CasPaxosProposerTest, waits_before_each_round_after_a_refused_one) {
     EXPECT_EQ(transport.waits, (std::vector<size_t>{1, 2}));
 }
 
+TEST(CasPaxosProposerTest, a_failed_wait_does_not_end_the_change) {
+    struct Transport : MemoryTransport {
+        int error = ENOBUFS;
+        rawstd::Task<void> backoff(size_t) {
+            throw std::system_error(error, std::generic_category());
+            co_return;
+        }
+    } transport;
+    transport.before_accept = [&](size_t index) {
+        auto& state = transport.states[index];
+        state.prepare(Ballot{state.promised().counter + 10, 9});
+    };
+    IntProposer proposer(1, 3);
+    expect_error(proposer.change(transport, increment, 2), EAGAIN);
+    transport.error = ECANCELED;
+    expect_error(proposer.change(transport, increment, 2), ECANCELED);
+}
+
 TEST(CasPaxosRetryTest, delay_stays_under_a_doubling_ceiling) {
     for (int i = 0; i < 100; ++i) {
         EXPECT_LE(rawstd::caspaxos::retry_delay_usec(1), 4000u);

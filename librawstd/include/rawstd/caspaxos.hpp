@@ -267,7 +267,15 @@ public:
         for (size_t attempt = 0; attempt < attempts; ++attempt) {
             if constexpr (requires { transport.backoff(attempt); }) {
                 if (refused) {
-                    co_await transport.backoff(attempt);
+                    // The wait only keeps proposers apart: without it
+                    // the round is still tried, unless it is cancelled.
+                    try {
+                        co_await transport.backoff(attempt);
+                    } catch (const std::system_error& e) {
+                        if (e.code().value() == ECANCELED) {
+                            throw;
+                        }
+                    }
                 }
             }
             refused = false;
