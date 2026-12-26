@@ -695,7 +695,16 @@ rawstd::Task<void> Backend::create(
         } catch (...) {
             init_eptr = std::current_exception();
         }
-        co_await _queue.close(fd);
+        // Only warned about: after the lvrename the LV is published, and the
+        // create() has succeeded whatever close() says.
+        try {
+            co_await _queue.close(fd);
+        } catch (const std::system_error& e) {
+            rawstd_warning(
+                "lvm: failed to close LV %s in VG %s: %s\n", uuid_str,
+                _vg_name.c_str(), e.what()
+            );
+        }
         if (init_eptr) {
             std::rethrow_exception(init_eptr);
         }
