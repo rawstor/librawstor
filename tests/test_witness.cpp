@@ -575,6 +575,24 @@ TEST_F(WitnessTest, witness_behind_an_interrupted_resync_still_votes) {
     }
 }
 
+// A behind witness that no longer answers is no part of a recovered value: a
+// value counting it would leave out the healing copy the round needs.
+TEST_F(WitnessTest, unreachable_behind_witness_keeps_no_healing_copy_out) {
+    create();
+    seed();
+    auto object = run(*queue, target->open(*queue, 0));
+    auto config = proposed_config();
+    config.roles[1] = RAWSTOR_OBJECT_MEMBER_HEALING;
+    config.config.resync_owner = 1;
+    run(*queue, rawstor::tests::force_config(*queue, *target, 0, config));
+    run(*queue, rawstor::tests::force_config(*queue, *target, 1, config));
+    {
+        HiddenLocation offline(w);
+        write(*object, "newer");
+        run(*queue, object->close(false));
+    }
+}
+
 TEST_F(WitnessTest, data_quorum_works_when_witness_is_down) {
     create();
     seed();

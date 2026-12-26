@@ -1154,6 +1154,8 @@ With N data members and one witness, a quorum is strictly more than
 IN_SYNC. CLEAN, DIRTY and LOST follow the same reconciliation rules for both
 member roles. A missing, empty, excluded or mismatching member cannot vote;
 a blank member recreated during this open must first complete its rejoin.
+The one mismatch that still votes is a reachable witness in-sync under an
+earlier epoch of the same `sync_id` history.
 
 | Data copies | Minimum data copies with a valid witness | Minimum without witness |
 |---|---|---|

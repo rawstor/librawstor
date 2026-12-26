@@ -2549,7 +2549,7 @@ struct Chunk::RegisterTransport {
             if (holds(i) &&
                 member.meta.config.role != RAWSTOR_OBJECT_MEMBER_UNKNOWN) {
                 result.roles[i] = member.meta.config.role;
-            } else if ((undecided || member.witness) &&
+            } else if ((undecided || (member.witness && heard[i])) &&
                        member_behind_in_sync(member.meta, latest.config)) {
                 result.roles[i] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
                 incomplete = true;
