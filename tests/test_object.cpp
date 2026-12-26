@@ -2077,6 +2077,17 @@ TEST(ObjectTest, mds_user_data_holder_writes_while_it_changes_the_value) {
     }
 }
 
+// The answer may come back in the buffer the expected value was passed in.
+TEST(ObjectTest, mds_user_data_swap_answers_into_its_own_arguments) {
+    UserDataObject o(8828, 8829);
+    uint8_t buffer[RAWSTOR_OBJECT_USER_DATA_SIZE] = {};
+    uint64_t epoch = 0;
+    EXPECT_TRUE(
+        run(*o.queue, o.object->user_data_cas(buffer, o.first, buffer, &epoch))
+    );
+    EXPECT_EQ(memcmp(buffer, o.first, sizeof(o.first)), 0);
+}
+
 TEST(ObjectMetaTest, chunk_uris_do_not_probe_for_witness_records) {
     rawstor::tests::ObjectEnv env(8796, 8797);
     std::string uri =

@@ -846,6 +846,15 @@ rawstd::Task<bool> MultiChunkObject::_user_data_swap(
 
     using Value = std::array<uint8_t, size>;
 
+    // `current` may be the caller's `expected` or `desired` buffer, and is
+    // written before the swap ends.
+    Value expected_value;
+    Value desired_value;
+    memcpy(expected_value.data(), expected, size);
+    memcpy(desired_value.data(), desired, size);
+    expected = expected_value.data();
+    desired = desired_value.data();
+
     // A swap that ends without its value on every chunk leaves a holder of
     // another value without it, once any register may have taken it.
     struct End {
