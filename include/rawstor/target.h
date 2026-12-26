@@ -388,10 +388,10 @@ struct RawstorObjectMeta {
     /** Ballot `config` was accepted under. */
     struct RawstorObjectBallot accepted;
     /**
-     * For a version: nonzero if the copy is marked as one of a registered
-     * version (docs/mds.md, "A version the database lost").
+     * For a version marked as a registered one (docs/mds.md, "A version the
+     * database lost"): the logical size of the object it is of. 0 otherwise.
      */
-    uint8_t registered;
+    uint64_t version_size;
 };
 
 /**

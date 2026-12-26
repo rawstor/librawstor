@@ -2021,10 +2021,12 @@ TEST_F(ObjectStoreTest, reconstruct_registers_the_marked_versions) {
 
     // The mark of `marked` is on one copy of chunk 0 and on none of chunk 1.
     store.reconstruct(
-        {copy_with_versions(ost0, id, 0, {{marked, true}, {abandoned, false}}),
-         copy_with_versions(ost1, id, 0, {{marked, false}}),
-         copy_with_versions(ost0, id, chunk_size, {{marked, false}}),
-         copy_with_versions(ost1, id, chunk_size, {{marked, false}})}
+        {copy_with_versions(
+             ost0, id, 0, {{marked, 2 * chunk_size}, {abandoned, 0}}
+         ),
+         copy_with_versions(ost1, id, 0, {{marked, 0}}),
+         copy_with_versions(ost0, id, chunk_size, {{marked, 0}}),
+         copy_with_versions(ost1, id, chunk_size, {{marked, 0}})}
     );
 
     EXPECT_EQ(names_of(store.list_versions(id)), names_of({marked}));
@@ -2040,6 +2042,28 @@ TEST_F(ObjectStoreTest, reconstruct_registers_the_marked_versions) {
     );
 }
 
+// The mark tells how large the version is, whatever chunks are found and
+// whatever the object has grown to since.
+TEST_F(ObjectStoreTest, reconstruct_takes_the_size_of_a_version_from_a_mark) {
+    ObjectStore& store = make_store();
+    const RawstdUUID id = make_id();
+    const RawstdUUID ost = make_id();
+    const RawstdUUID shorter = make_id();
+    const RawstdUUID cut = make_id();
+
+    store.reconstruct(
+        {copy_with_versions(
+             ost, id, 0, {{shorter, chunk_size}, {cut, 3 * chunk_size}}
+         ),
+         copy_with_versions(ost, id, chunk_size, {}),
+         copy_with_versions(ost, id, 2 * chunk_size, {})}
+    );
+
+    EXPECT_EQ(store.open(id, shorter).descriptor.logical_size, chunk_size);
+    // Its chunks past the first are lost: it does not open as a shorter one.
+    EXPECT_EQ(errno_of([&] { store.open(id, cut); }), EIO);
+}
+
 // A mark the first scan did not reach counts for the next one.
 TEST_F(ObjectStoreTest, reconstruct_registers_a_version_marked_on_a_late_copy) {
     ObjectStore& store = make_store();
@@ -2048,13 +2072,13 @@ TEST_F(ObjectStoreTest, reconstruct_registers_a_version_marked_on_a_late_copy) {
     const RawstdUUID ost1 = make_id();
     const RawstdUUID version_id = make_id();
     const ScanRecord unmarked =
-        copy_with_versions(ost0, id, 0, {{version_id, false}});
+        copy_with_versions(ost0, id, 0, {{version_id, 0}});
 
     store.reconstruct({unmarked});
     EXPECT_TRUE(store.list_versions(id).empty());
 
     store.reconstruct(
-        {unmarked, copy_with_versions(ost1, id, 0, {{version_id, true}})}
+        {unmarked, copy_with_versions(ost1, id, 0, {{version_id, chunk_size}})}
     );
     EXPECT_EQ(names_of(store.list_versions(id)), names_of({version_id}));
 }
@@ -2068,7 +2092,9 @@ TEST_F(ObjectStoreTest, reconstruct_does_not_bring_back_a_removed_version) {
     create_version(store, id, version_id, {copy_of(store, id, 0, ost)});
     store.remove_version(make_id(), id, version_id);
 
-    store.reconstruct({copy_with_versions(ost, id, 0, {{version_id, true}})});
+    store.reconstruct(
+        {copy_with_versions(ost, id, 0, {{version_id, chunk_size}})}
+    );
 
     EXPECT_TRUE(store.list_versions(id).empty());
 }
@@ -2084,13 +2110,15 @@ TEST_F(ObjectStoreTest, reconstruct_follows_a_version_past_the_database) {
     create_version(store, id, version_id, {copy_of(store, id, 0, ost)});
     const RawstdUUID moved = make_id();
 
-    store.reconstruct({copy_with_versions(moved, id, 0, {{version_id, true}})});
+    store.reconstruct(
+        {copy_with_versions(moved, id, 0, {{version_id, chunk_size}})}
+    );
     // `ost` did not answer, so it may still hold its copy.
     EXPECT_EQ(version_osts(store, id, version_id, 0), names_of({ost, moved}));
 
     store.reconstruct(
         {copy_with_versions(ost, id, 0, {}),
-         copy_with_versions(make_id(), id, 0, {{version_id, true}})}
+         copy_with_versions(make_id(), id, 0, {{version_id, chunk_size}})}
     );
     EXPECT_EQ(version_osts(store, id, version_id, 0).size(), 2u);
 }
@@ -2106,10 +2134,10 @@ TEST_F(ObjectStoreTest, reconstruct_keeps_a_version_member_it_could_not_read) {
     create_version(store, id, version_id, {copy_of(store, id, 0, ost)});
     const RawstdUUID moved = make_id();
     const ScanRecord marked =
-        copy_with_versions(moved, id, 0, {{version_id, true}});
+        copy_with_versions(moved, id, 0, {{version_id, chunk_size}});
 
     store.reconstruct(
-        {marked, copy_with_versions(ost, id, 0, {{version_id, false}})}
+        {marked, copy_with_versions(ost, id, 0, {{version_id, 0}})}
     );
     EXPECT_EQ(version_osts(store, id, version_id, 0), names_of({ost, moved}));
 

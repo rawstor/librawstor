@@ -90,10 +90,11 @@ struct MembershipRecord {
  * returned) disambiguates which of that object's chunks this is.
  */
 struct ScanRecord {
-    // A version the copy has; `registered` is its mark.
+    // A version the copy has. `size` is what its mark records, the size of
+    // the object the version is of; 0 for a copy that is not marked.
     struct Version {
         RawstdUUID id;
-        bool registered;
+        uint64_t size;
     };
 
     RawstdUUID ost_id;

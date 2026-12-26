@@ -25,6 +25,7 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -235,6 +236,10 @@ unlink_if_there(rawio::Queue& queue, const std::string& path) {
     co_return true;
 }
 
+// The mark of a registered version, a file in its directory: the size of the
+// object the version is of, in decimal.
+const char* const mark_name = "registered";
+
 // Removes the partial files in a version's directory: they are no part of a
 // version, and would keep the directory from being replaced or removed. True
 // if there was one.
@@ -246,7 +251,8 @@ remove_partial_files(rawio::Queue& queue, const std::string& version_dir) {
          std::filesystem::directory_iterator(version_dir, ec)) {
         std::string name = entry.path().filename().string();
         if (name.rfind("data.partial.", 0) == 0 ||
-            name.rfind("meta.partial.", 0) == 0) {
+            name.rfind("meta.partial.", 0) == 0 ||
+            name == std::string(mark_name) + ".partial") {
             partial.push_back(entry.path());
         }
     }
@@ -258,9 +264,6 @@ remove_partial_files(rawio::Queue& queue, const std::string& version_dir) {
     }
     co_return !partial.empty();
 }
-
-// The mark of a registered version, a file in its directory.
-const char* const mark_name = "registered";
 
 // The versions kept in a chunk's directory: the UUID-named subdirectories
 // that hold a `data` file (one still being created has none yet).
@@ -801,12 +804,15 @@ rawstd::Task<std::vector<RawstorObjectMeta>> Backend::meta(
     ret.promised = promised;
     ret.accepted = accepted;
     if (!rawstd_uuid_is_nil(&version_id)) {
-        std::error_code ec;
-        ret.registered = std::filesystem::exists(
+        const std::string mark =
             get_target_dir(location_path, uuid_string, offset, version_id) +
-                "/" + mark_name,
-            ec
-        );
+            "/" + mark_name;
+        // No mark, or one cut short before its content was written.
+        std::ifstream in(mark);
+        uint64_t size = 0;
+        if (in >> size) {
+            ret.version_size = size;
+        }
     }
 
     co_return std::vector<RawstorObjectMeta>{ret};
@@ -1109,9 +1115,10 @@ rawstd::Task<void> Backend::remove_version(
 }
 
 rawstd::Task<void> Backend::mark_version(
-    const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id
+    const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id,
+    uint64_t size
 ) {
-    if (rawstd_uuid_is_nil(&version_id)) {
+    if (rawstd_uuid_is_nil(&version_id) || size == 0) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
     std::string location_path = get_location_path(location());
@@ -1124,11 +1131,30 @@ rawstd::Task<void> Backend::mark_version(
     struct stat st;
     co_await _queue.stat((version_dir + "/data").c_str(), &st);
 
+    // Written aside and renamed: a mark is there whole or not at all.
     const std::string mark = version_dir + "/" + mark_name;
+    const std::string partial = mark + ".partial";
     int fd = co_await _queue.open(
-        mark.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644
+        partial.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644
     );
+    const std::string text = std::to_string(size);
+    std::exception_ptr eptr;
+    try {
+        if (co_await _queue.pwrite(fd, text.data(), text.size(), 0, false) !=
+            text.size()) {
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        }
+        co_await _queue.fsync(fd, false);
+    } catch (...) {
+        eptr = std::current_exception();
+    }
     co_await _queue.close(fd);
+    if (eptr) {
+        std::rethrow_exception(eptr);
+    }
+    if (rename(partial.c_str(), mark.c_str()) == -1) {
+        RAWSTD_THROW_ERRNO();
+    }
     co_await sync_dir(_queue, version_dir);
 }
 

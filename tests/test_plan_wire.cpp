@@ -1060,10 +1060,10 @@ TEST_F(DrainTest, the_versions_on_a_location_move_with_the_object) {
                             const std::string& version) {
         const std::string target = copy_target(location) + "/" + version;
         rawstor::Target t(rawstd::URI::uriv(target.c_str()));
-        return run(*_queue, t.meta(*_queue)).at(0).registered;
+        return run(*_queue, t.meta(*_queue)).at(0).version_size;
     };
     for (const auto& [version, held] : versions) {
-        EXPECT_TRUE(marked(_old, version));
+        EXPECT_GT(marked(_old, version), 0u);
     }
 
     EXPECT_EQ(drain(_old.str()), 1);
@@ -1078,7 +1078,7 @@ TEST_F(DrainTest, the_versions_on_a_location_move_with_the_object) {
             read(*_queue, copy_target(_new) + "/" + version, RAWSTOR_READONLY),
             held
         );
-        EXPECT_TRUE(marked(_new, version));
+        EXPECT_GT(marked(_new, version), 0u);
     }
 }
 

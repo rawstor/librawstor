@@ -148,9 +148,10 @@ rawstd::Task<void> Backend::set_version(
 }
 
 rawstd::Task<void> Backend::mark_version(
-    const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id
+    const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id,
+    uint64_t size
 ) {
-    return _wire_mark_version(id, offset, version_id);
+    return _wire_mark_version(id, offset, version_id, size);
 }
 
 rawstd::Task<void> Backend::create_version(

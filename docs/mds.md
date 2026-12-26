@@ -927,10 +927,11 @@ The MDS registers only versions whose barrier held. The OSTs do not know
 which of their native copies those are: a `rawstor version create` that failed
 or was abandoned may have left some behind. So once `OBJ_COMMIT_VERSION` has
 registered a version, the client marks each of its copies (`MARK_VERSION`), and
-a chunk move marks the copies it makes. The mark is a `registered` file in a
-`file://` version's directory, the `rawstor.registered=1` tag of an LVM
-snapshot and the `rawstor:registered` property of a ZFS one; `META` of the
-version reports it.
+a chunk move gives the copies it makes the mark of their source. The mark
+records the logical size of the object the version is of, which the copies do
+not tell: a `registered` file in a `file://` version's directory, the
+`rawstor.registered=<size>` tag of an LVM snapshot and the
+`rawstor:registered` property of a ZFS one; `META` of the version reports it.
 
 `--reconstruct` lists the versions of every copy it scans (`LIST_VERSIONS` and
 `META`) and registers, for each object it rebuilds:
@@ -943,8 +944,9 @@ version reports it.
 - any other version with a marked copy, unless the database has it as
   removed. A mark on one copy is enough, since nothing is marked before the
   registration. Each chunk takes its marked copies, or all of its copies where
-  none is marked, a client having died between the marks. A chunk no copy of
-  which is found is left without members, and opening the version fails.
+  none is marked, a client having died between the marks. Its size is the
+  mark's: a chunk no copy of which is found is left without members, and
+  opening the version fails.
 
 A version with no mark at all is not registered without the database, even if
 `OBJ_COMMIT_VERSION` had registered it: the client died or lost the members

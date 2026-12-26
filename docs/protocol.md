@@ -128,7 +128,7 @@ role), `0x01..0x1f` data (OST), `0x20..0x3f` metadata shared by OST and MDS,
 | `0x13` | `THAW` | OST | Basic (`offset` = chunk offset, `version_id` = the holder's token) | — |
 | `0x14` | `SET_OWNER` | OST / MDS (witness only) | Basic (`offset` = chunk offset, `version_id` = the new owner) | — |
 | `0x15` | `RDMA_CONNECT` | OST with RDMA negotiated | RDMA connection parameters (40 bytes) | Same layout |
-| `0x16` | `MARK_VERSION` | OST | Basic (`offset` = chunk offset, `version_id`) | — |
+| `0x16` | `MARK_VERSION` | OST | Basic (`offset` = chunk offset, `version_id`, `val` = the size of the object) | — |
 | `0x20` | Reserved | — | — | — |
 | `0x21` | `LIST_LOCATIONS` | MDS | ListLocations | Location rows |
 | `0x40` | `OBJ_CREATE` | MDS | ObjCreate | ObjCreated |
@@ -732,7 +732,7 @@ null-terminated. An OST answers `-ENOSYS`.
      +---------------------+
 ```
 
-### Meta — 226 bytes
+### Meta — 233 bytes
 
 The response describes one copy. `config.role` is its own
 `RawstorObjectMemberRole` at `config.epoch`. Clients reconstruct membership from the
@@ -803,26 +803,29 @@ local roles reported by the members.
      +---------------------------------------------------------------------------------------+
 216  |                                 uint64_t stripe_width                                 |
      |                                                                                       |
-     +----------+----------+-----------------------------------------------------------------+
-224  | failure_ |registered|
-     |  domain  |          |
-     +----------+----------+
-226
+     +----------+----------------------------------------------------------------------------+
+224  | failure_ |                           uint64_t version_size                            |
+     |  domain  |                                                                            |
+     +----------+----------------------------------------------------------------------------+
+232  |          |
+     +----------+
+233
 ```
 
 `stripe_width` and `failure_domain` are the placement policy the copy was
 allocated under, 0 for none.
 
-`registered` is 1 in the `META` of a version whose copy `MARK_VERSION` has
-marked as one of a registered version
-([design](mds.md#a-version-the-database-lost)), 0 otherwise. `MARK_VERSION`
+`version_size` is set in the `META` of a version whose copy `MARK_VERSION` has
+marked as one of a registered version, to the `val` it gave, the logical size
+of the object the version is of
+([design](mds.md#a-version-the-database-lost)); it is 0 otherwise. `MARK_VERSION`
 answers `-ENOENT` if the location has no such version, and succeeds on a
 marked one.
 
-### SyncReply — 227 bytes
+### SyncReply — 234 bytes
 
 `SYNC_PREPARE` and `SYNC_ACCEPT` return an `ok` byte followed by
-[Meta](#meta--226-bytes) at offset 1. Both acceptance and refusal return the
+[Meta](#meta--233-bytes) at offset 1. Both acceptance and refusal return the
 copy's actual record. The C callback returns 1 for acceptance, 0 for
 refusal, or negative errno for failure.
 

@@ -1444,7 +1444,9 @@ rawstd::DetachedTask Client::_mark_version(
             client->_queue, client->_server.locations(),
             client->_server.meta_cache(),
             [&](rawstor::Slot& slot) -> rawstd::Task<void> {
-                co_await slot.mark_version(uuid, payload.offset, version_id);
+                co_await slot.mark_version(
+                    uuid, payload.offset, version_id, payload.val
+                );
             }
         );
     } catch (const std::system_error& error) {

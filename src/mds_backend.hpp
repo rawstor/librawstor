@@ -187,7 +187,8 @@ private:
         const RawstdUUID& version_id
     );
 
-    rawstd::Task<void> _mark_version(const std::vector<Target>& copies);
+    rawstd::Task<void>
+    _mark_version(const std::vector<Target>& copies, uint64_t size);
 
     // Whether the MDS has `version_id` as a version, asked on a connection of
     // its own: false as well if it could not be asked.

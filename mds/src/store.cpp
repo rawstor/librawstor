@@ -3540,6 +3540,8 @@ struct ScannedVersion {
         RawstdUUID ost;
         bool registered;
     };
+    // The size the marks record; 0 with none.
+    uint64_t size = 0;
     std::map<uint64_t, std::vector<Copy>> chunks;
 
     bool registered() const {
@@ -4153,9 +4155,10 @@ void ObjectStore::reconstruct(
         for (const auto& [offset, chunk] : o.chunks) {
             for (const ScanRecord* r : chunk.copies) {
                 for (const ScanRecord::Version& v : r->versions) {
-                    scanned_versions[{key, key_of_id(v.id)}]
-                        .chunks[offset]
-                        .push_back({r->ost_id, v.registered});
+                    ScannedVersion& found =
+                        scanned_versions[{key, key_of_id(v.id)}];
+                    found.chunks[offset].push_back({r->ost_id, v.size != 0});
+                    found.size = std::max(found.size, v.size);
                 }
             }
         }
@@ -4564,12 +4567,10 @@ void ObjectStore::_restore_version(
         for (const auto& [offset, slots] : known->slots) {
             offsets.insert(offset);
         }
-    } else if (found && row.chunk_size != 0) {
-        // The version ends with its last chunk, whatever the object has
-        // grown to since.
-        row.logical_size = std::min(
-            row.logical_size, found->chunks.rbegin()->first + row.chunk_size
-        );
+    } else if (found && found->size != 0) {
+        // Whatever the object has grown to since, and whichever of the
+        // version's chunks are found.
+        row.logical_size = found->size;
     }
     if (found) {
         for (const auto& [offset, copies] : found->chunks) {

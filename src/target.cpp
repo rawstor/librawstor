@@ -2190,7 +2190,8 @@ Target::create_version(rawio::Queue& queue, bool frozen) const {
     }
 }
 
-rawstd::Task<void> Target::mark_version(rawio::Queue& queue) const {
+rawstd::Task<void>
+Target::mark_version(rawio::Queue& queue, uint64_t size) const {
     if (is_logical_chunk(_uris) || rawstd_uuid_is_nil(&_version_id)) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
@@ -2201,7 +2202,7 @@ rawstd::Task<void> Target::mark_version(rawio::Queue& queue) const {
             co_await rawstor::Slot::create(queue, strip_path(uri));
         std::exception_ptr error;
         try {
-            co_await slot->mark_version(id, offset, _version_id);
+            co_await slot->mark_version(id, offset, _version_id, size);
         } catch (...) {
             error = std::current_exception();
         }

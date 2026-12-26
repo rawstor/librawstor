@@ -112,7 +112,8 @@ public:
     // Native per-copy mirror metadata, stored in the zvol's own
     // "rawstor:meta" user property -- see blk::Backend::meta_encode().
     rawstd::Task<void> mark_version(
-        const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id
+        const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id,
+        uint64_t size
     ) override;
 
     rawstd::Task<std::vector<RawstdUUID>>

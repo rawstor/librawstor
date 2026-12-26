@@ -62,7 +62,8 @@ const char* const lvm_config =
 // metadata under (see blk::Backend::meta_encode()) -- e.g.
 // "rawstor.meta=version=1:state=0:epoch=0:...".
 const char* const rawstor_tag_prefix = "rawstor.meta=";
-// The mark of a registered version, a tag of its snapshot LV.
+// The mark of a registered version, a tag of its snapshot LV with the size of
+// the object the version is of.
 const char* const registered_tag_prefix = "rawstor.registered=";
 
 // Prefix of the LVM tag create_version() puts on its snapshot LV, with an
@@ -944,8 +945,12 @@ rawstd::Task<std::vector<RawstorObjectMeta>> Backend::meta(
     ret.config = config;
     ret.promised = promised;
     ret.accepted = accepted;
-    ret.registered = !rawstd_uuid_is_nil(&version_id) &&
-                     !find_tag(tags, registered_tag_prefix).empty();
+    if (!rawstd_uuid_is_nil(&version_id)) {
+        // An empty tag, a version that is not marked, reads as 0.
+        ret.version_size = strtoull(
+            find_tag(tags, registered_tag_prefix).c_str(), nullptr, 10
+        );
+    }
 
     co_return std::vector<RawstorObjectMeta>{ret};
 }
@@ -1065,9 +1070,10 @@ Backend::list_versions(const RawstdUUID& id, uint64_t offset) {
 }
 
 rawstd::Task<void> Backend::mark_version(
-    const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id
+    const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id,
+    uint64_t size
 ) {
-    if (rawstd_uuid_is_nil(&version_id)) {
+    if (rawstd_uuid_is_nil(&version_id) || size == 0) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
     std::string path = _device_path(id, offset, version_id);
@@ -1078,7 +1084,7 @@ rawstd::Task<void> Backend::mark_version(
         "--config",
         lvm_config,
         "--addtag",
-        std::string(registered_tag_prefix) + "1",
+        std::string(registered_tag_prefix) + std::to_string(size),
         path
     };
     try {

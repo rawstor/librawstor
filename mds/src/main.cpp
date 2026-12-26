@@ -215,7 +215,7 @@ bool scan_versions(
                 rawstor::printable_location(target).c_str()
             );
         } else {
-            version.registered = meta.registered;
+            version.size = meta.version_size;
         }
         record.versions.push_back(version);
     }

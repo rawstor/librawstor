@@ -302,7 +302,8 @@ public:
     );
 
     rawstd::Task<void> mark_version(
-        const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id
+        const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id,
+        uint64_t size
     );
 
     rawstd::Task<void>

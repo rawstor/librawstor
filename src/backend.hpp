@@ -410,7 +410,8 @@ public:
     // (RAWSTOR_CMD_MARK_VERSION): meta() of the version reports it. ENOENT if
     // there is no such version. ENOTSUP by default, as create_version().
     virtual rawstd::Task<void> mark_version(
-        const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id
+        const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id,
+        uint64_t size
     );
 
     // The write barrier of a consistent version (RAWSTOR_CMD_FREEZE/THAW,

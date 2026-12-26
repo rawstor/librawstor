@@ -1410,7 +1410,8 @@ rawstd::Task<void> Slot::create_version(
 }
 
 rawstd::Task<void> Slot::mark_version(
-    const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id
+    const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id,
+    uint64_t size
 ) {
     OperationGuard operation(*this);
 
@@ -1422,7 +1423,7 @@ rawstd::Task<void> Slot::mark_version(
     try {
         co_await _with_retry(
             func_name, trace_event, &Backend::mark_version, id, offset,
-            version_id
+            version_id, size
         );
         _finish(t_call);
     } catch (...) {

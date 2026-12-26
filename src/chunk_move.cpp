@@ -734,8 +734,16 @@ rawstd::Task<void> ChunkMove::_copy_version(
             );
             RAWSTD_THROW_SYSTEM_ERROR(EIO);
         }
-        // Only a registered version is copied.
-        co_await copy->mark_version(_plan.object_id, _plan.offset, version_id);
+        // The copy takes the mark of its source.
+        const uint64_t marked =
+            (co_await source->meta(_plan.object_id, _plan.offset, version_id))
+                .at(0)
+                .version_size;
+        if (marked != 0) {
+            co_await copy->mark_version(
+                _plan.object_id, _plan.offset, version_id, marked
+            );
+        }
     } catch (...) {
         error = std::current_exception();
     }

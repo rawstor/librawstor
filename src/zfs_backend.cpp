@@ -28,7 +28,8 @@
 namespace {
 
 const char* const rawstor_property = "rawstor:meta";
-// The mark of a registered version, set on its snapshot only.
+// The mark of a registered version, set on its snapshot only: the size of the
+// object the version is of.
 const char* const registered_property = "rawstor:registered";
 
 std::string parse_parent_dataset(const rawstd::URI& location) {
@@ -543,8 +544,8 @@ rawstd::Task<std::vector<RawstorObjectMeta>> Backend::meta(
                                          dataset};
         std::string value =
             co_await rawstor::run_command_capture(_queue, std::move(argv));
-        // "-" for a property that is not set.
-        ret.registered = value.compare(0, 1, "1") == 0;
+        // "-" for a property that is not set, which reads as 0.
+        ret.version_size = strtoull(value.c_str(), nullptr, 10);
     }
 
     co_return std::vector<RawstorObjectMeta>{ret};
@@ -702,9 +703,10 @@ rawstd::Task<void> Backend::create_version(
 }
 
 rawstd::Task<void> Backend::mark_version(
-    const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id
+    const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id,
+    uint64_t size
 ) {
-    if (rawstd_uuid_is_nil(&version_id)) {
+    if (rawstd_uuid_is_nil(&version_id) || size == 0) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
     std::string snapshot = _dataset(id, offset, version_id);
@@ -713,7 +715,8 @@ rawstd::Task<void> Backend::mark_version(
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
     }
 
-    std::string prop = std::string(registered_property) + "=1";
+    std::string prop =
+        std::string(registered_property) + "=" + std::to_string(size);
     std::vector<std::string> argv = {"zfs", "set", prop, snapshot};
     try {
         co_await rawstor::run_command(_queue, std::move(argv));
