@@ -1644,45 +1644,11 @@ rawstd::DetachedTask Backend::_recv_pump(
             // Drain incrementally via next_some() so ring slots are returned
             // immediately and fragmented TCP receives or multi-MiB bodies
             // cannot exhaust the 16-slot receive ring.
-            rawio::RecvStream::Item first =
-                co_await stream.next_some(body_size);
-
-            backend = weak.lock();
-            if (backend == nullptr) {
-                co_return;
-            }
-
-            if (first.size() == 0) {
-                RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
-            }
-
-            if (first.size() == body_size) {
-                RAWSTD_TRACE_EVENT_MESSAGE(
-                    trace_event, "%zu of %zu\n", first.size(), body_size
-                );
-
-                op = backend->_find_op(cid);
-                if (op == nullptr) {
-                    rawstd_error("Unexpected cid: %u\n", cid);
-                    RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
-                }
-
-                op->response_body_cb(first.iov(), first.niov(), first.size());
-            } else {
-                // Grow with received bytes instead of pre-allocating
-                // body_size up front so a peer declaring a large response and
-                // stalling after one byte cannot pin that memory.
-                std::vector<unsigned char> body_buf;
-                body_buf.resize(first.size());
-                rawstd_iovec_to_buf(
-                    first.iov(), first.niov(), 0, body_buf.data(), first.size()
-                );
-                // Release the first item before awaiting more bytes so any
-                // ring slots it holds are returned to the kernel first.
-                first = {};
-                while (body_buf.size() < body_size) {
+            if (op->streams_response_body()) {
+                size_t offset = 0;
+                while (offset < body_size) {
                     rawio::RecvStream::Item chunk =
-                        co_await stream.next_some(body_size - body_buf.size());
+                        co_await stream.next_some(body_size - offset);
 
                     backend = weak.lock();
                     if (backend == nullptr) {
@@ -1693,38 +1659,115 @@ rawstd::DetachedTask Backend::_recv_pump(
                         RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
                     }
 
-                    size_t offset = body_buf.size();
-                    size_t next_size = offset + chunk.size();
-                    if (next_size > body_buf.capacity()) {
-                        size_t doubled = body_buf.capacity() > body_size / 2
-                                             ? body_size
-                                             : body_buf.capacity() * 2;
-                        body_buf.reserve(
-                            std::min(body_size, std::max(next_size, doubled))
-                        );
+                    // Re-derive op across each co_await: it may have been
+                    // failed and removed from _ops while this read was in
+                    // flight.
+                    op = backend->_find_op(cid);
+                    if (op == nullptr) {
+                        rawstd_error("Unexpected cid: %u\n", cid);
+                        RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
                     }
-                    body_buf.resize(next_size);
-                    rawstd_iovec_to_buf(
-                        chunk.iov(), chunk.niov(), 0, body_buf.data() + offset,
-                        chunk.size()
+
+                    op->response_body_chunk(
+                        chunk.iov(), chunk.niov(), offset, chunk.size()
                     );
+                    offset += chunk.size();
                 }
 
                 RAWSTD_TRACE_EVENT_MESSAGE(
-                    trace_event, "%zu of %zu\n", body_buf.size(), body_size
+                    trace_event, "%zu of %zu\n", offset, body_size
                 );
+                op->response_body_done(body_size);
+            } else {
+                rawio::RecvStream::Item first =
+                    co_await stream.next_some(body_size);
 
-                op = backend->_find_op(cid);
-                if (op == nullptr) {
-                    rawstd_error("Unexpected cid: %u\n", cid);
+                backend = weak.lock();
+                if (backend == nullptr) {
+                    co_return;
+                }
+
+                if (first.size() == 0) {
                     RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
                 }
 
-                iovec body_iov = {
-                    .iov_base = body_buf.data(),
-                    .iov_len = body_buf.size(),
-                };
-                op->response_body_cb(&body_iov, 1, body_buf.size());
+                if (first.size() == body_size) {
+                    RAWSTD_TRACE_EVENT_MESSAGE(
+                        trace_event, "%zu of %zu\n", first.size(), body_size
+                    );
+
+                    op = backend->_find_op(cid);
+                    if (op == nullptr) {
+                        rawstd_error("Unexpected cid: %u\n", cid);
+                        RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+                    }
+
+                    op->response_body_cb(
+                        first.iov(), first.niov(), first.size()
+                    );
+                } else {
+                    // Grow with received bytes instead of pre-allocating
+                    // body_size up front so a peer declaring a large response
+                    // and stalling after one byte cannot pin that memory.
+                    std::vector<unsigned char> body_buf;
+                    body_buf.resize(first.size());
+                    rawstd_iovec_to_buf(
+                        first.iov(), first.niov(), 0, body_buf.data(),
+                        first.size()
+                    );
+                    // Release the first item before awaiting more bytes so any
+                    // ring slots it holds are returned to the kernel first.
+                    first = {};
+                    while (body_buf.size() < body_size) {
+                        rawio::RecvStream::Item chunk =
+                            co_await stream.next_some(
+                                body_size - body_buf.size()
+                            );
+
+                        backend = weak.lock();
+                        if (backend == nullptr) {
+                            co_return;
+                        }
+
+                        if (chunk.size() == 0) {
+                            RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+                        }
+
+                        size_t offset = body_buf.size();
+                        size_t next_size = offset + chunk.size();
+                        if (next_size > body_buf.capacity()) {
+                            size_t doubled = body_buf.capacity() > body_size / 2
+                                                 ? body_size
+                                                 : body_buf.capacity() * 2;
+                            body_buf.reserve(
+                                std::min(
+                                    body_size, std::max(next_size, doubled)
+                                )
+                            );
+                        }
+                        body_buf.resize(next_size);
+                        rawstd_iovec_to_buf(
+                            chunk.iov(), chunk.niov(), 0,
+                            body_buf.data() + offset, chunk.size()
+                        );
+                    }
+
+                    RAWSTD_TRACE_EVENT_MESSAGE(
+                        trace_event, "%zu of %zu\n", body_buf.size(), body_size
+                    );
+
+                    op = backend->_find_op(cid);
+                    if (op == nullptr) {
+                        rawstd_error("Unexpected cid: %u\n", cid);
+                        RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+                    }
+
+                    iovec body_iov = {
+                        .iov_base = body_buf.data(),
+                        .iov_len = body_buf.size(),
+                    };
+                    op->response_body_cb(&body_iov, 1, body_buf.size());
+                }
             }
         }
     } catch (const std::system_error& e) {
