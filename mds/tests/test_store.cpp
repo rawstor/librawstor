@@ -3152,7 +3152,6 @@ TEST_F(ObjectStoreTest, an_operation_ask_has_to_fit_its_kind) {
     auto code = [&](const Operation& ask) {
         return errno_of([&] { store.operation_start(RawstdUUID{}, ask); });
     };
-    EXPECT_EQ(code(mirrors_of(id, 0)), EINVAL);
     EXPECT_EQ(code(mirrors_of(id, 256)), EINVAL);
     Operation drain = migrate_of(id, ost1);
     drain.type = OperationType::drain;
@@ -3301,6 +3300,16 @@ protected:
 };
 
 } // namespace
+
+TEST_F(PlanTest, a_change_of_width_0_takes_the_width_the_object_has) {
+    ObjectStore& store = make_hosts_store(3);
+    const RawstdUUID id = make_object(store, 2);
+    const Operation started = store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationType::mirrors, 0)
+    );
+    EXPECT_EQ(started.width, 2u);
+    EXPECT_EQ(store.operation(id)->width, 2u);
+}
 
 TEST_F(PlanTest, a_change_to_the_same_width_replaces_a_missing_member) {
     ObjectStore& store = make_hosts_store(3);

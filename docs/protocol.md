@@ -1209,8 +1209,9 @@ operation commands (`idempotency_key` nil). `id` is the object;
 2, `DRAIN` = 3 or `RESIZE` = 4; `state` is `RUNNING` = 1, `ABORTING` = 2 or `DONE` = 3.
 `from_ost` and `to_ost` are the entries of a `MIGRATE` or `DRAIN`, `width` the
 data copies a `MIRRORS` asks for and `size` the bytes a `RESIZE` grows the
-object to; what a type does not use is nil or 0. `account_id` is answered: the
-owner of the object.
+object to; what a type does not use is nil or 0. A `MIRRORS` of `width` 0 asks
+for as many copies as the object has when the MDS starts it, and is answered
+with that number. `account_id` is answered: the owner of the object.
 
 A request may name an entry by its location URI instead of its id: the id is
 then nil, and `from_len` or `to_len` bytes follow the payload, not

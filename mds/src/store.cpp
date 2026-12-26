@@ -1110,7 +1110,7 @@ bool well_formed(const Operation& ask) {
         return from && ask.width == 0 &&
                !(to && rawstd_uuid_cmp(&ask.from, &ask.to) == 0);
     case OperationType::mirrors:
-        return !from && !to && ask.width >= 1 && ask.width <= UINT8_MAX;
+        return !from && !to && ask.width <= UINT8_MAX;
     case OperationType::drain:
         return from && !to && ask.width == 0;
     case OperationType::resize:
@@ -1290,6 +1290,12 @@ Operation ObjectStore::operation_start(
     const ObjectDescriptor descriptor = _descriptor(ask.object);
 
     Operation ret = ask;
+    // A change to the width the object has, taken here so that no other change
+    // comes in between.
+    if (ask.type == OperationType::mirrors && ask.width == 0) {
+        ret.width = descriptor.policy.width;
+    }
+    const Operation asked = ret;
     // Nothing to add: no operation to run, or for anything to wait on.
     if (ask.type == OperationType::resize &&
         ask.size == descriptor.logical_size) {
@@ -1300,7 +1306,7 @@ Operation ObjectStore::operation_start(
     ret.state = OperationState::running;
     if (std::optional<Operation> current = load_operation(*_db, ask.object);
         current && current->state != OperationState::done) {
-        if (!same_ask(*current, ask)) {
+        if (!same_ask(*current, asked)) {
             rawstd_error("The object has another operation\n");
             RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
         }
@@ -1366,7 +1372,7 @@ Operation ObjectStore::operation_start(
             .bind_int64(3, static_cast<uint64_t>(ask.type))
             .bind_blob(4, ask.from.bytes, sizeof(ask.from.bytes))
             .bind_blob(5, ask.to.bytes, sizeof(ask.to.bytes))
-            .bind_int64(6, ask.width)
+            .bind_int64(6, asked.width)
             .bind_int64(7, static_cast<uint64_t>(ret.state))
             .bind_int64(8, ask.size)
             .step();

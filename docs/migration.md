@@ -548,7 +548,9 @@ data copy in one change, 3 → 2 does the reverse, 1 → 2 adds a copy and a wit
 
 An object opened for writing with no flags that meets a chunk with a member
 without an address starts the change to its own width itself, once for the
-open, beside its I/O. It needs `manage` on the object; a `close` cancels the
+open, beside its I/O. It leaves the width to the MDS (`width` 0), which takes
+the one the object has as it starts the operation, so that the run does not
+undo a change of the width that ended meanwhile. It needs `manage` on the object; a `close` cancels the
 run ([Stopping a run](#stopping-a-run)). What cannot be replaced, and a
 refusal, are logged and left for the next open. A member whose location is
 known is not replaced this way, whether it answers or not.

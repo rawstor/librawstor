@@ -980,8 +980,9 @@ struct RawstorFrameObjVersionCommittedPayload {
  * id is then nil and `from_len` or `to_len` bytes follow the payload, not
  * null-terminated, `from` before `to`. -ENOENT for a location the topology
  * does not have, -EINVAL for one that several entries are at; an answer has no
- * such bytes. `width` is the DATA copies a MIRRORS asks for and `size` the
- * bytes a RESIZE grows the object to; what a type does not use is nil or 0.
+ * such bytes. `width` is the DATA copies a MIRRORS asks for, 0 for as many
+ * as the object has (answered with that number), and `size` the bytes a RESIZE
+ * grows the object to; what a type does not use is nil or 0.
  * `account_id` is answered: the owner of the object.
  */
 struct RawstorFrameObjOperationPayload {

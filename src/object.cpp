@@ -1,9 +1,7 @@
 #include "object.hpp"
 
 #include "chunk.hpp"
-#include "mds_backend.hpp"
 #include "opts.h"
-#include "slot.hpp"
 #include "target.hpp"
 
 #include <rawio/awaitable.hpp>
@@ -73,42 +71,26 @@ constexpr std::chrono::seconds reopen_patience{3};
 constexpr unsigned int reopen_pause_min_us = 10 * 1000;
 constexpr unsigned int reopen_pause_max_us = 500 * 1000;
 
-// Gives the object the number of copies it has, which replaces the members the
-// MDS has no address for. What cannot be replaced now is left for the next
-// open.
+// Replaces the members the MDS has no address for. What cannot be replaced now
+// is left for the next open.
 static rawstd::DetachedTask heal_object(
     rawio::Queue& queue, rawstd::URI mds, RawstdUUID id,
     std::shared_ptr<const bool> closing, std::function<void()> done
 ) {
     try {
-        std::unique_ptr<Slot> slot = co_await Slot::create(queue, mds);
-        unsigned int width = 0;
-        std::exception_ptr error;
-        try {
-            width = (co_await slot->resolve_shape(id)).width;
-        } catch (...) {
-            error = std::current_exception();
-        }
-        co_await slot->close();
-        if (error) {
-            std::rethrow_exception(error);
-        }
-        if (!*closing) {
-            RawstdUUIDString name;
-            rawstd_uuid_to_string(&id, &name);
-            rawstd_info("Healing object %s\n", name);
-            const Target target({rawstd::URI(mds, name)});
-            const MigrateResult result = co_await target.mirrors(
-                queue, width, rawstor_opts_reconfigure_parallel(),
-                rawstor_opts_reconfigure_attempts(),
-                [closing] { return *closing; }, {}
+        RawstdUUIDString name;
+        rawstd_uuid_to_string(&id, &name);
+        rawstd_info("Healing object %s\n", name);
+        const Target target({rawstd::URI(mds, name)});
+        const MigrateResult result = co_await target.heal(
+            queue, rawstor_opts_reconfigure_parallel(),
+            rawstor_opts_reconfigure_attempts(), [closing] { return *closing; }
+        );
+        if (!result.failed.empty()) {
+            rawstd_warning(
+                "Object %s: %zu chunks could not be healed\n", name,
+                result.failed.size()
             );
-            if (!result.failed.empty()) {
-                rawstd_warning(
-                    "Object %s: %zu chunks could not be healed\n", name,
-                    result.failed.size()
-                );
-            }
         }
     } catch (const std::exception& e) {
         rawstd_warning("Healing the object: %s\n", e.what());
