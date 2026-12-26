@@ -1612,6 +1612,26 @@ TEST(ObjectCreateTest, location_create_with_chunk_size_creates_one_object) {
     EXPECT_EQ(target_remove(*queue, target_str), 0);
 }
 
+// An mds:// chunk_size that is not a power of two has no chunk_shift on the
+// wire. rawstor_location_create() hands an mds:// object to its backend as
+// one URI, so the check for multi-chunk targets does not apply to it.
+TEST(ObjectCreateTest, mds_location_create_chunk_size_not_power_of_two) {
+    rawstor::tests::ObjectEnv env(8790, 8791);
+
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(4);
+
+    RawstorObjectSpec spec{};
+    spec.size = 1280ull << 10; /* 5 * 256 KiB */
+    spec.width = 1;
+    spec.chunk_size = spec.size;
+
+    char target[65536];
+    EXPECT_EQ(
+        location_create(*queue, env.location(), spec, target, sizeof(target)),
+        -EINVAL
+    );
+}
+
 TEST(ObjectLocationInfoTest, mds_returns_cached_database_statistics) {
     rawstor::tests::ObjectEnv env(18100, 18101);
     auto queue = rawio::Queue::create(4);
