@@ -2538,21 +2538,16 @@ struct Chunk::RegisterTransport {
                 incomplete = true;
             }
         }
-        // An incomplete value releases the resync, unless it is a heal's and
-        // what would be left is no quorum, which none could accept. A heal
-        // leaves no member out, so the copies of its sync set that took it or
-        // the value before it hold every acknowledged write.
+        // An incomplete value releases the resync, unless what would be left
+        // is no quorum, which none could accept: then the copies of its sync
+        // set that took it or the value before it stay. A member is excluded
+        // with a new sync id, so they hold every acknowledged write.
         std::vector<bool> kept(chunk._members.size(), false);
         for (size_t i = 0; i < kept.size(); ++i) {
             kept[i] = result.roles[i] == RAWSTOR_OBJECT_MEMBER_IN_SYNC;
         }
-        bool heal = false;
-        for (size_t i = 0; i < chunk._members.size(); ++i) {
-            heal |= holders[i] && chunk._members[i].meta.config.role ==
-                                      RAWSTOR_OBJECT_MEMBER_HEALING;
-        }
         const bool keeps_quorum =
-            !incomplete || !heal || chunk._control->voters()->decided(kept);
+            !incomplete || chunk._control->voters()->decided(kept);
         if (!keeps_quorum) {
             for (size_t i = 0; i < chunk._members.size(); ++i) {
                 const auto& member = chunk._members[i];

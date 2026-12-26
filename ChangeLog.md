@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - OST clients and servers can use RDMA for reads and writes on a trusted storage network.
 
+### Fixed
+
+- A writer no longer gets `EIO` when a round it met would have left the chunk without a quorum of copies of its sync set.
+
 ## [0.3.9] - Unreleased
 
 ### Added
