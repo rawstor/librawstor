@@ -222,6 +222,7 @@ private:
     // reconnect attempt it started is still in flight.
     bool _probe_pending;
     bool _recover_pending = false;
+    size_t _read_cursor = 0;
 
     // The member this Chunk started the resync of, or -1: the register
     // names this process its owner until the rejoin or a release.
