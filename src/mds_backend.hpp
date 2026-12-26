@@ -284,6 +284,12 @@ public:
     rawstd::Task<OstRegistered>
     register_ost(const OstRegistration& registration) override;
 
+    rawstd::Task<std::vector<OstRelease>> ost_releases(
+        const RawstdUUID& ost_id, const RawstdUUID& plan_id, bool one
+    ) override;
+    rawstd::Task<void>
+    ost_released(const RawstdUUID& ost_id, const RawstdUUID& plan_id) override;
+
     // DATA creates a whole placed object; WITNESS creates one metadata member.
     rawstd::Task<void> create(
         const RawstdUUID& idempotency_key, const RawstdUUID& id,

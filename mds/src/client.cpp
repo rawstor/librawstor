@@ -1117,6 +1117,48 @@ rawstd::Task<void> Client::_dispatch(
         }
         break;
     }
+    case RAWSTOR_CMD_OST_RELEASES:
+    case RAWSTOR_CMD_OST_RELEASED: {
+        RawstorFrameOstReleasePayload payload{};
+        co_await recv_all(stream, &payload, sizeof(payload));
+        int32_t res = 0;
+        std::vector<unsigned char> data;
+        try {
+            const RawstdUUID ost = uuid_of(payload.ost_id);
+            // An OST asks about its own copies only.
+            rawstor::mdsserver::ObjectStore::authorize_registration(
+                client->_transport->peer(), ost
+            );
+            const RawstdUUID plan_id = uuid_of(payload.plan_id);
+            if (head.cmd == RAWSTOR_CMD_OST_RELEASED) {
+                store.plan_released(plan_id, ost);
+            } else {
+                for (const rawstor::OstRelease& release : store.ost_releases(
+                         ost, plan_id, payload.flags & RAWSTOR_OST_RELEASE_ONE,
+                         RAWSTOR_OST_RELEASE_PAGE
+                     )) {
+                    RawstorFrameOstReleaseEntry out{};
+                    memcpy(
+                        out.plan_id, release.plan_id.bytes, sizeof(out.plan_id)
+                    );
+                    memcpy(out.id, release.id.bytes, sizeof(out.id));
+                    out.offset = release.offset;
+                    append(data, &out, sizeof(out));
+                }
+            }
+        } catch (const std::system_error& e) {
+            res = -e.code().value();
+        }
+        if (res < 0) {
+            co_await client->_send_response(head.cmd, head.cid, res);
+        } else {
+            co_await client->_send_response(
+                head.cmd, head.cid, static_cast<int32_t>(data.size()),
+                data.data(), data.size()
+            );
+        }
+        break;
+    }
     case RAWSTOR_CMD_OBJ_OPERATION_ABORT:
     case RAWSTOR_CMD_OBJ_OPERATION_FINISH:
     case RAWSTOR_CMD_OBJ_PLAN_RENEW:

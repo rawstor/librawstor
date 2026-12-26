@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <gtest/gtest.h>
 #include <memory>
+#include <optional>
 #include <rawio/awaitable.hpp>
 #include <rawio/queue.hpp>
 #include <rawstd/uri.hpp>
@@ -208,6 +209,61 @@ TEST_F(WitnessTest, a_bounded_release_takes_the_copy_of_its_plan_only) {
         EXPECT_THROW(run(*queue, slot->meta(id, 0)), std::system_error);
         run(*queue, slot->close());
     }
+}
+
+// A copy owed as a release goes only while the debt is confirmed, under the
+// lock of its record.
+TEST_F(WitnessTest, an_owed_copy_is_removed_only_while_it_is_owed) {
+    spec.size = 65536;
+    spec.width = 1;
+    id = new_id();
+    auto slot =
+        run(*queue, rawstor::Slot::create(*queue, rawstd::URI(a.uri())));
+    run(*queue,
+        slot->create(
+            id, 0, spec, RAWSTOR_MEMBER_DATA, rawstor::tests::default_owner()
+        ));
+    auto answer = [](bool owed) -> std::function<rawstd::Task<bool>()> {
+        return [owed]() -> rawstd::Task<bool> { co_return owed; };
+    };
+
+    EXPECT_FALSE(run(*queue, slot->remove_owed(id, 0, answer(false))));
+    EXPECT_EQ(run(*queue, slot->meta(id, 0)).size(), 1u);
+    EXPECT_TRUE(run(*queue, slot->remove_owed(id, 0, answer(true))));
+    EXPECT_THROW(run(*queue, slot->meta(id, 0)), std::system_error);
+    // Gone already: the debt is paid.
+    EXPECT_TRUE(run(*queue, slot->remove_owed(id, 0, answer(true))));
+    run(*queue, slot->close());
+}
+
+// The debt is confirmed with the copy gone already and paid right after: an
+// allocation that comes then is not taken for the owed copy.
+TEST_F(WitnessTest, an_allocation_waits_for_the_removal_of_an_owed_copy) {
+    spec.size = 65536;
+    spec.width = 1;
+    id = new_id();
+    auto collector =
+        run(*queue, rawstor::Slot::create(*queue, rawstd::URI(a.uri())));
+    auto executor =
+        run(*queue, rawstor::Slot::create(*queue, rawstd::URI(a.uri())));
+    // create() takes its arguments by reference and outlives the expression
+    // that starts it here.
+    const RawstdUUID owner = rawstor::tests::default_owner();
+    std::optional<rawstd::Task<void>> allocation;
+    auto owed = [&]() -> rawstd::Task<bool> {
+        allocation.emplace(
+            executor->create(id, 0, spec, RAWSTOR_MEMBER_DATA, owner)
+        );
+        // Long enough for an allocation that nothing holds back.
+        co_await queue->timeout(100000);
+        co_return true;
+    };
+
+    EXPECT_TRUE(run(*queue, collector->remove_owed(id, 0, owed)));
+    run(*queue, std::move(*allocation));
+    EXPECT_EQ(run(*queue, executor->meta(id, 0)).size(), 1u);
+    run(*queue, collector->close());
+    run(*queue, executor->close());
 }
 
 TEST_F(WitnessTest, metadata_only_creation_and_clean_close) {

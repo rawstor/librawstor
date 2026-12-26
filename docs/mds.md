@@ -1420,6 +1420,9 @@ ost://<this host>:<port> --domain-path PATH [--weight N]` (and `--id`, without
 TLS): a witness candidate only, always available while the MDS runs, its id
 that of the MDS. No OST may register under it (`-EEXIST`).
 
+While registered, an OST also collects the copies ended plans left in its
+store ([migration](migration.md#releases-an-ost-collects)).
+
 ### Space and the member digest
 
 Every registration carries the OST's latest sample of its store: `used` and

@@ -40,6 +40,7 @@ private:
     rawstd::Task<void> _reconcile(TopologyOST ost);
     rawstd::Task<void> _wake_reader();
     rawstd::Task<void> _control();
+    rawstd::Task<void> _cleaner();
 
 public:
     explicit Reconciler(ObjectStore& store);

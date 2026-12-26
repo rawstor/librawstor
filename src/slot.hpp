@@ -279,6 +279,19 @@ public:
     rawstd::Task<OstRegistered>
     register_ost(const OstRegistration& registration);
 
+    rawstd::Task<std::vector<OstRelease>>
+    ost_releases(const RawstdUUID& ost_id, const RawstdUUID& plan_id, bool one);
+    rawstd::Task<void>
+    ost_released(const RawstdUUID& ost_id, const RawstdUUID& plan_id);
+
+    // remove() of a copy that is owed as a release: `owed` is asked under the
+    // copy's record lock, and the copy is kept if it answers false. Whether it
+    // answered true and there is no copy now.
+    rawstd::Task<bool> remove_owed(
+        const RawstdUUID& id, uint64_t offset,
+        std::function<rawstd::Task<bool>()> owed
+    );
+
     // Records `owner` as the owner of the copy `id`/`offset`, under the copy's
     // record lock like every other rewrite of its metadata.
     rawstd::Task<void>

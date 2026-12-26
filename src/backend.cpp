@@ -162,6 +162,15 @@ rawstd::Task<OstRegistered> Backend::register_ost(const OstRegistration&) {
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
 }
 
+rawstd::Task<std::vector<OstRelease>>
+Backend::ost_releases(const RawstdUUID&, const RawstdUUID&, bool) {
+    RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
+}
+
+rawstd::Task<void> Backend::ost_released(const RawstdUUID&, const RawstdUUID&) {
+    RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
+}
+
 rawstd::Task<void> Backend::set_version(
     const RawstdUUID&, const RawstdUUID&, uint64_t, const RawstdUUID&
 ) {

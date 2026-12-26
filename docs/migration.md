@@ -30,7 +30,9 @@ document's own numbering (see [Implementation stages](#implementation-stages));
 | `rawstor object mirrors TARGET WIDTH`, `rawstor_target_mirrors()` | 3 | ✅ | `Target::mirrors()`; `MirrorMoveTest` (2 → 3 and 3 → 2: the witness follows the parity). A run that leaves chunks unchanged gives the operation up |
 | Stopping a run: Ctrl-C (`SIGINT`/`SIGTERM`) gives up the plans that have not reached their commit and finishes the ones that have | 3 | ✅ | `ChunkMove::abort()`, the `cancel` flag of `rawstor_target_migrate()`/`rawstor_target_mirrors()`; `AbortTest`, `MirrorMoveTest` (a run cancelled before its first step, then run again) ([Stopping a run](#stopping-a-run)) |
 | One run per operation and one owner per chunk plan: a lease that holds keeps another run of the same command waiting, and a plan whose lease holds is `-EBUSY` to another run, one whose lease lapsed passes to the run that asks, under the next generation | 3 | ✅ | `ObjectStore::plan_create`; the executor waits on `-EBUSY` up to two minutes ([Running a command again](#running-a-command-again)) |
-| Plans of dead executors cleaned up by the MDS itself once their leases lapsed (a thread beside the `Reconciler`) | 3 | ❌ | Until then the same command run again resumes them |
+| Operations of dead executors with no plan in flight finished by the MDS | 3 | ✅ | `ObjectStore::clean_up()`, run by the `Reconciler`'s thread; [What the MDS cleans up](#what-the-mds-cleans-up) |
+| Plans in flight of dead executors ended without a run | 3 | ❌ | Until then the same command run again resumes them |
+| Copies ended plans left behind released by their OST, and by the MDS on its own witness | 3 | ✅ | `OST_RELEASES`, `OST_RELEASED`; `Registrar` (`ost/src/registrar.cpp`), `Slot::remove_owed()`; [Releases an OST collects](#releases-an-ost-collects) |
 | Progress of the command: the chunks dealt with, out of the object's, after each batch | 3 | ✅ | `Target::migrate()` and `Target::mirrors()`, the `progress` argument of `rawstor_target_migrate()`; `cli/migrate.c` |
 | `rawstor location drain MDS LOCATION`, `rawstor_location_drain()`, pyrawstor `Location.drain()` | 4 | ✅ | `Location::drain()` (`src/location.cpp`): the entry by its URI, every object it holds migrated off it one after another with the MDS placing the new members; progress per object, Ctrl-C and `cancel` as for `object migrate`, a repeated call takes up what is left; `DrainTest`. Weight 0 first: [Draining a location](#draining-a-location) |
 | `rawstor location drain MDS LOCATION --dead` and `rawstor object migrate TARGET --from LOCATION --dead`, the `dead` argument of `rawstor_location_drain()`, `rawstor_target_migrate()`, `Location.drain()` and `Target.migrate()` | 4 | ✅ | `ChunkMove` (`src/chunk_move.cpp`) never connects to the member on that location, and tells the MDS its release is done instead of sending it; `move_chunk()` (`src/target.cpp`) leaves a chunk whose voters that stay are not a majority as it is, before a plan is made; `MirrorMoveTest` (a location that is declared dead, one that is really gone, a one-copy chunk) |
@@ -1027,18 +1029,52 @@ A run that cannot be stopped this way (`SIGKILL`, a lost host) leaves its plans
 until their leases lapse. Running the command again resumes them; the plan of
 a chunk is not held against the operator longer than that.
 
+### What the MDS cleans up
+
+A run that dies leaves its operation, and the object refuses another one and a
+resize until it is finished. The MDS finishes it by itself once no plan of it
+is in flight and its lease lapsed a whole lease ago, counted from its own
+start at the earliest: a `migrate` with the chunks moved so far left moved, a
+`mirrors` with the new `width` if every chunk has it and as an aborted one
+otherwise. A `resize` has no lease and stays until it is run again.
+
+A plan in flight stays: ending it takes a register decision on a majority of
+the members, and the MDS takes part in none. The same command run again
+resumes it.
+
+### Releases an OST collects
+
+A copy that a closed plan's leaving member or an aborted plan's added member
+left is normally released by the executor. What it could not release, the OST
+releases itself: while registered it asks the MDS every heartbeat interval
+(`OST_RELEASES`), removes each copy and reports it (`OST_RELEASED`). The MDS
+does the same for the witness it hosts.
+
+The record of the copy does not tell whether it is the one that is owed: a
+member that missed the commit names an earlier plan, and a bounded `RELEASE`
+answers it `-ESTALE`; a blank copy a newer plan has just allocated names none.
+So the OST takes the lock of the copy's record and only then asks the MDS
+again about that one plan. While the MDS lists the release, it places no copy
+of the chunk on that OST, so the copy under the name is the one left behind.
+`ALLOCATE` takes the same lock: a release reported while the OST is removing
+the copy lets a new plan place one there, which is created after the removal.
+A `file://` location has nobody to do this: its copies wait for a later run.
+
+A copy of a plan the MDS does not know is in no list and is never removed this
+way ([A copy of an unknown plan](#idempotency)).
+
 ### When a run gets stuck
 
 | Situation | What happens | What the operator sees and does |
 |---|---|---|
-| Executor killed, host lost | Writers go on (the added members stay non-voters, excluded once the resync lease runs out). The object refuses version and removal while its plan is in flight, and resize until the operation is done | Run the command again: it resumes the plans once their leases lapsed |
+| Executor killed, host lost | Writers go on (the added members stay non-voters, excluded once the resync lease runs out). The object refuses version and removal while its plan is in flight, and resize until the operation is done, which the MDS does by itself [once no plan is in flight](#what-the-mds-cleans-up) | Run the command again: it resumes the plans once their leases lapsed |
 | Executor hung (stopped process, blocked I/O) | Its renewals stop: the same as killed for everyone else. When it wakes up it is refused (`-ESTALE`) and exits | As above |
 | The fill never completes (the added member keeps failing; `-ENOBUFS` under random writes, [Executor](#executor)) | An attempt ends after three resyncs given up, or a minute with the added member out of reach; after `RAWSTOR_OPTS_RECONFIGURE_ATTEMPTS` (3 by default) the executor aborts that chunk's plan and goes on with the next chunk | The command ends with the failed chunks listed and a nonzero exit; the object is not blocked by them |
 | No location satisfies the placement | `OBJ_PLAN_CREATE` fails for that chunk; recorded the same way | Add capacity or relax the operation (`--to`, the failure domain), run again |
 | An added member does not accept the commit, or a writer left it out after its fill | The executor sends nothing to `S`, the commit is void; it retries, then counts it as a failed attempt | As for a failing fill |
 | `S'` loses its majority after the commit | The chunk is not writable, as after any lost majority; the plan stays committed and cannot be aborted | Bring the members back; the run resumes and publishes |
 | The MDS is unreachable | Plan creation, renewal and publish wait with backoff. A lease is counted by the MDS and survives its restart, so an executor that could not renew during an outage may find its plans taken over when the MDS is back | Nothing; the run goes on, or another one has taken over |
-| A leaving location cannot be released (dead, unreachable) | The plan stays in `releasing` and is retried by later runs of an operation on the object; the layout and the version records no longer name it, so drain status is 0. The pending release keeps the location's entry in the topology until it is done | Bring the location back and run an operation on the object again; there is no command that drops the release of a location that is gone |
+| A leaving location cannot be released (dead, unreachable) | The plan stays in `releasing`; the layout and the version records no longer name it, so drain status is 0. Its OST releases the copy [once it is back](#releases-an-ost-collects), a later run of an operation on the object may too. The pending release keeps the location's entry in the topology until it is done | Bring the location back. There is no command that drops the release of a location that is gone |
 | An `ALLOCATE` meets a copy of another plan | The executor stops on that chunk without touching the copy and records the error in the operation. On an OST the MDS binds the copy back or releases it after its member digest reports it ([A copy of an unknown plan](#idempotency)), and a later run goes on | On a `file://` location, or a copy the MDS keeps and reports: check the copy, bind it back or remove it with an unbounded `RELEASE`, run again |
 | Settle fails (`S'` briefly short of a majority) | Retried. Until it succeeds every decision needs both majorities ([Completing a commit](#completing-a-commit)); a published plan is finished with a majority of `S'`, the rest of it out of reach | Nothing |
 

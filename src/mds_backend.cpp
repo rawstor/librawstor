@@ -1101,6 +1101,49 @@ Backend::register_ost(const OstRegistration& registration) {
     };
 }
 
+rawstd::Task<std::vector<OstRelease>> Backend::ost_releases(
+    const RawstdUUID& ost_id, const RawstdUUID& plan_id, bool one
+) {
+    RawstorFrameOstRelease request{};
+    request.head = {
+        .magic = RAWSTOR_MAGIC, .cmd = RAWSTOR_CMD_OST_RELEASES, .cid = 0
+    };
+    memcpy(request.payload.ost_id, ost_id.bytes, sizeof(ost_id.bytes));
+    memcpy(request.payload.plan_id, plan_id.bytes, sizeof(plan_id.bytes));
+    request.payload.flags = one ? RAWSTOR_OST_RELEASE_ONE : 0;
+
+    std::vector<unsigned char> data = co_await exchange(
+        &request, sizeof(request), RAWSTOR_CMD_OST_RELEASES,
+        RAWSTOR_OST_RELEASE_PAGE * sizeof(RawstorFrameOstReleaseEntry)
+    );
+    if (data.size() % sizeof(RawstorFrameOstReleaseEntry) != 0) {
+        RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+    }
+    std::vector<OstRelease> ret(
+        data.size() / sizeof(RawstorFrameOstReleaseEntry)
+    );
+    for (size_t i = 0; i < ret.size(); ++i) {
+        RawstorFrameOstReleaseEntry entry;
+        memcpy(&entry, data.data() + i * sizeof(entry), sizeof(entry));
+        memcpy(ret[i].plan_id.bytes, entry.plan_id, sizeof(entry.plan_id));
+        memcpy(ret[i].id.bytes, entry.id, sizeof(entry.id));
+        ret[i].offset = entry.offset;
+    }
+    co_return ret;
+}
+
+rawstd::Task<void>
+Backend::ost_released(const RawstdUUID& ost_id, const RawstdUUID& plan_id) {
+    RawstorFrameOstRelease request{};
+    request.head = {
+        .magic = RAWSTOR_MAGIC, .cmd = RAWSTOR_CMD_OST_RELEASED, .cid = 0
+    };
+    memcpy(request.payload.ost_id, ost_id.bytes, sizeof(ost_id.bytes));
+    memcpy(request.payload.plan_id, plan_id.bytes, sizeof(plan_id.bytes));
+
+    co_await exchange(&request, sizeof(request), RAWSTOR_CMD_OST_RELEASED, 0);
+}
+
 rawstd::Task<void> Backend::create(
     const RawstdUUID& idempotency_key, const RawstdUUID& id, uint64_t offset,
     const RawstorObjectSpec& sp, RawstorMemberRole member_role,

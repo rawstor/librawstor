@@ -271,6 +271,14 @@ extern "C" {
  * another creation or of a removed version. The id is never freed.
  */
 #define RAWSTOR_CMD_OBJ_BEGIN_VERSION 0x57
+/*
+ * An OST's own requests about the copies ended plans left on it, both riding
+ * RawstorFrameOstRelease (docs/migration.md, "Releases an OST collects"):
+ * RELEASES answers with a RawstorFrameOstReleaseEntry per copy still to be
+ * released, RELEASED reports the copy of one plan gone.
+ */
+#define RAWSTOR_CMD_OST_RELEASES 0x58
+#define RAWSTOR_CMD_OST_RELEASED 0x59
 
 typedef uint16_t RawstorCommandType;
 
@@ -507,6 +515,35 @@ struct RawstorFrameOstRegisteredPayload {
     uint32_t info_interval;
     uint32_t info_refresh_delay;
     uint32_t reserved;
+} RAWSTOR_PACKED;
+
+/*
+ * OST_RELEASES' request: the OST `ost_id` asks for the copies it still has to
+ * release, those of plans after `plan_id` (nil: from the start) in the order
+ * of their ids, or with RAWSTOR_OST_RELEASE_ONE that of `plan_id` alone. The
+ * answer holds at most RAWSTOR_OST_RELEASE_PAGE entries. OST_RELEASED's: the
+ * copy `plan_id` left on `ost_id` is gone; `flags` is 0.
+ */
+struct RawstorFrameOstReleasePayload {
+    uint8_t ost_id[16];
+    uint8_t plan_id[16];
+    uint8_t flags; /* RAWSTOR_OST_RELEASE_* */
+    uint8_t reserved[7];
+} RAWSTOR_PACKED;
+
+#define RAWSTOR_OST_RELEASE_ONE (1u << 0)
+#define RAWSTOR_OST_RELEASE_PAGE 256
+
+struct RawstorFrameOstRelease {
+    struct RawstorFrameHead head;
+    struct RawstorFrameOstReleasePayload payload;
+} RAWSTOR_PACKED;
+
+/* One copy to release: the plan that left it, its object and chunk. */
+struct RawstorFrameOstReleaseEntry {
+    uint8_t plan_id[16];
+    uint8_t id[16];
+    uint64_t offset;
 } RAWSTOR_PACKED;
 
 /* One LIST_VERSIONS response row. */
