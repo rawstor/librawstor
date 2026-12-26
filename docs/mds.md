@@ -1315,7 +1315,10 @@ the MDS database](migration.md#reconstructing-after-loss-of-the-mds-database).
     does not name every member the scan has found, or has a member without an
     address, is not used;
   - `failure_domain`, `stripe_width` and the placement seed are the
-    database's, and so is the logical size where it is the larger one;
+    database's, and so is the logical size where it is the larger one. A chunk
+    past that size, reserved by a resize that has not ended, is left out;
+  - `width` is the one every chunk of the scan agrees on, and the database's
+    where they differ, a change of it not having ended;
   - an object the scan finds no copy of stays as the database has it. A
     database restored from a backup may bring back removed objects so; they
     do not open.

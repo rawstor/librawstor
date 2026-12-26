@@ -3301,6 +3301,35 @@ protected:
 
 } // namespace
 
+TEST_F(PlanTest, reconstruct_leaves_out_the_chunks_of_an_unfinished_resize) {
+    ObjectStore& store = make_hosts_store(3);
+    const RawstdUUID id = make_object(store, 1);
+    Operation ask = operation_on(id, OperationType::resize);
+    ask.size = 2 * chunk_size;
+    store.operation_start(RawstdUUID{}, ask);
+    store.reconstruct({});
+    EXPECT_EQ(store.open(id, {}).chunks.size(), 1u);
+    ask.id = make_id();
+    EXPECT_NO_THROW(store.operation_start(RawstdUUID{}, ask));
+}
+
+// The first chunk has left a change of the width behind, the second has not.
+TEST_F(PlanTest, reconstruct_keeps_the_width_of_an_unfinished_change) {
+    ObjectStore& store = make_hosts_store(3);
+    const RawstdUUID id = make_object(store, 2, 2);
+    RecoveryScan changed;
+    changed.id = id;
+    changed.add(true, false, RAWSTOR_OBJECT_PHASE_SETTLED);
+    changed.copies.front().meta.config.source.data = 3;
+    std::vector<ScanRecord> copies = changed.copies;
+    copies.push_back({make_id(), id, chunk_size, make_meta(chunk_size, 2)});
+    store.reconstruct(copies);
+    EXPECT_EQ(store.open(id, {}).descriptor.policy.width, 2u);
+    // Every chunk scanned agrees: the database is behind them.
+    store.reconstruct(changed.copies);
+    EXPECT_EQ(store.open(id, {}).descriptor.policy.width, 3u);
+}
+
 TEST_F(PlanTest, a_change_of_width_0_takes_the_width_the_object_has) {
     ObjectStore& store = make_hosts_store(3);
     const RawstdUUID id = make_object(store, 2);

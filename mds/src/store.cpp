@@ -4031,10 +4031,23 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
         }
         ++rebuilt;
         const auto& first = o.chunks.begin()->second;
-        const unsigned width = first.valid && first.latest
+        // The width every chunk of the scan agrees on. Chunks that differ are
+        // of a change of the width that has not ended, and the object has
+        // the one the database has for it.
+        std::set<unsigned int> widths;
+        for (const auto& [offset, chunk] : o.chunks) {
+            if (chunk.valid && chunk.latest) {
+                widths.insert(chunk.latest->config.source.data);
+            }
+        }
+        if (o.width != 0) {
+            widths.insert(o.width);
+        }
+        const unsigned width = widths.size() == 1 ? *widths.begin()
+                               : known            ? known->width
+                               : first.valid && first.latest
                                    ? first.latest->config.source.data
-                               : known ? known->width
-                                       : first.copies.front()->meta.spec.width;
+                                   : first.copies.front()->meta.spec.width;
 
         /*
          * The policy knobs are not persisted on chunks: they are the
@@ -4078,7 +4091,9 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
         }
         if (known) {
             for (const auto& [offset, records_of_chunk] : known->chunks) {
-                if (o.chunks.contains(offset)) {
+                // Past the size are the chunks a resize that has not ended
+                // reserved: the next one places them anew.
+                if (o.chunks.contains(offset) || offset >= logical_size) {
                     continue;
                 }
                 if (const SavedRecord* record = known->find(offset, nullptr)) {
@@ -4118,6 +4133,9 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
             .bind_int64(9, o.revision)
             .step();
         for (const auto& [offset, records_of_chunk] : o.chunks) {
+            if (offset >= o.logical_size) {
+                continue;
+            }
             if (const SavedRecord* record = o.find(offset, nullptr)) {
                 record->restore(*_db, id, offset);
             }
