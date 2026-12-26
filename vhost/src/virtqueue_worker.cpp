@@ -680,42 +680,48 @@ void VirtQueue::_run(
     uint64_t poll_ns = 0;
     uint64_t polled_ns = 0;
 
+    auto handle_reopens = [&]() {
+        // process_queue() is suppressed while a reopen is pending, so
+        // _inflight only drains from here. Outside any dispatch of
+        // _queue, so close_object()/open_object() may spin it.
+        if (_pending_reopens.empty() || _inflight != 0) {
+            return;
+        }
+        auto dones = std::move(_pending_reopens);
+        _pending_reopens.clear();
+        std::exception_ptr error;
+        try {
+            RawstorObject* old = _object;
+            _object = nullptr;
+            close_object(_queue, old);
+            _object = open_object(_queue, target, readonly, force);
+        } catch (...) {
+            error = std::current_exception();
+        }
+        if (!error) {
+            // Whatever accumulated on the ring meanwhile has no kick
+            // of its own to be popped by.
+            try {
+                process_queue();
+            } catch (const std::exception& e) {
+                rawstd_error(
+                    "%s: vq %zu: error processing virtqueue: %s\n", "vhost",
+                    _index, e.what()
+                );
+            }
+            flush_notify();
+        }
+        for (auto& done : dones) {
+            done(error);
+        }
+    };
+
     while (!_stop_requested) {
         uint64_t wait_start = monotonic_ns();
         int res = rawio_wait(_queue);
         uint64_t block_ns = monotonic_ns() - wait_start;
         flush_notify();
-        // process_queue() is suppressed while a reopen is pending, so
-        // _inflight only drains from here. Outside any dispatch of
-        // _queue, so close_object()/open_object() may spin it.
-        if (!_pending_reopens.empty() && _inflight == 0) {
-            auto dones = std::move(_pending_reopens);
-            _pending_reopens.clear();
-            std::exception_ptr error;
-            try {
-                RawstorObject* old = _object;
-                _object = nullptr;
-                close_object(_queue, old);
-                _object = open_object(_queue, target, readonly, force);
-            } catch (...) {
-                error = std::current_exception();
-            }
-            if (!error) {
-                // Whatever accumulated on the ring meanwhile has no kick
-                // of its own to be popped by.
-                try {
-                    process_queue();
-                } catch (const std::exception& e) {
-                    rawstd_error(
-                        "%s: vq %zu: error processing virtqueue: %s\n", "vhost",
-                        _index, e.what()
-                    );
-                }
-            }
-            for (auto& done : dones) {
-                done(error);
-            }
-        }
+        handle_reopens();
         if (res == -EINTR) {
             // Mirrors Device::loop()'s own EINTR handling in intent, but
             // not in effect: a signal reaching this worker thread rather
@@ -802,6 +808,9 @@ void VirtQueue::_run(
                 }
             }
             flush_notify();
+            if (!fatal && !_stop_requested) {
+                handle_reopens();
+            }
             if (fatal) {
                 break;
             }

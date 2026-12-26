@@ -350,6 +350,15 @@ TEST_F(RawioCApiTest, poll_once_basic) {
     }
     EXPECT_EQ(polled, 1);
     EXPECT_EQ(count, 1);
+    if (count == 0) {
+        rawio_cancel_all(_queue.get(), _fd);
+        for (int i = 0; i < 100 && count == 0; ++i) {
+            if (rawio_wait_timeout(_queue.get(), 10000000) < 0) {
+                break;
+            }
+        }
+        return;
+    }
     EXPECT_EQ(strcmp(client_buf, server_buf), 0);
     EXPECT_EQ(rawio_poll_once(_queue.get()), 0);
 }
