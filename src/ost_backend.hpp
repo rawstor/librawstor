@@ -3,11 +3,154 @@
 
 #include "wire_backend.hpp"
 
+#include <cerrno>
+#include <coroutine>
+#include <cstddef>
+#include <system_error>
+
 namespace rawstor {
 namespace ost {
 
+// Per-connection inflight write byte window (2.5 MiB default). Caps inflight
+// write payload bytes below Linux's default 4 MiB tcp_wmem so high-QD large
+// writes do not saturate Send-Q and trigger convoy oscillation.
+class WriteWindow final {
+public:
+    static constexpr size_t default_limit = 5u << 19; // 2.5 MiB
+
+    struct Waiter {
+        size_t size;
+        std::coroutine_handle<> handle;
+        Waiter* prev;
+        Waiter* next;
+        bool queued;
+        bool aborted;
+    };
+
+    class Acquire final {
+    private:
+        WriteWindow& _window;
+        Waiter _waiter;
+
+    public:
+        Acquire(WriteWindow& window, size_t size) noexcept :
+            _window(window),
+            _waiter{size, {}, nullptr, nullptr, false, false} {}
+        Acquire(const Acquire&) = delete;
+        Acquire& operator=(const Acquire&) = delete;
+        ~Acquire() {
+            if (_waiter.queued) {
+                _window._unlink(&_waiter);
+            }
+        }
+
+        bool await_ready() noexcept {
+            if (_window._closed) {
+                _waiter.aborted = true;
+                return true;
+            }
+            if (_window._limit == 0 || _waiter.size == 0) {
+                return true;
+            }
+            if (_window._head == nullptr &&
+                (_window._inflight == 0 ||
+                 _window._inflight + _waiter.size <= _window._limit)) {
+                _window._inflight += _waiter.size;
+                return true;
+            }
+            return false;
+        }
+
+        void await_suspend(std::coroutine_handle<> h) noexcept {
+            _waiter.handle = h;
+            _window._push_back(&_waiter);
+        }
+
+        void await_resume() {
+            if (_waiter.aborted) {
+                throw std::system_error(ECONNABORTED, std::generic_category());
+            }
+        }
+    };
+
+private:
+    size_t _limit;
+    size_t _inflight = 0;
+    size_t _waiting = 0;
+    bool _closed = false;
+    Waiter* _head = nullptr;
+    Waiter* _tail = nullptr;
+
+    void _push_back(Waiter* w) noexcept {
+        w->prev = _tail;
+        w->next = nullptr;
+        w->queued = true;
+        if (_tail != nullptr) {
+            _tail->next = w;
+        } else {
+            _head = w;
+        }
+        _tail = w;
+        ++_waiting;
+    }
+
+    void _unlink(Waiter* w) noexcept {
+        if (w->prev != nullptr) {
+            w->prev->next = w->next;
+        } else {
+            _head = w->next;
+        }
+        if (w->next != nullptr) {
+            w->next->prev = w->prev;
+        } else {
+            _tail = w->prev;
+        }
+        w->prev = nullptr;
+        w->next = nullptr;
+        w->queued = false;
+        --_waiting;
+    }
+
+public:
+    explicit WriteWindow(size_t limit = default_limit) noexcept :
+        _limit(limit) {}
+
+    Acquire acquire(size_t size) noexcept { return Acquire(*this, size); }
+
+    void release(size_t size) noexcept {
+        if (_limit == 0 || size == 0) {
+            return;
+        }
+        _inflight -= size;
+        while (!_closed && _head != nullptr) {
+            Waiter* w = _head;
+            if (_inflight != 0 && _inflight + w->size > _limit) {
+                break;
+            }
+            _unlink(w);
+            _inflight += w->size;
+            w->handle.resume();
+        }
+    }
+
+    void close() noexcept {
+        _closed = true;
+        while (_head != nullptr) {
+            Waiter* w = _head;
+            _unlink(w);
+            w->aborted = true;
+            w->handle.resume();
+        }
+    }
+
+    size_t inflight() const noexcept { return _inflight; }
+    size_t waiting() const noexcept { return _waiting; }
+};
+
 class Backend final : public wire::Backend {
 private:
+    WriteWindow _write_window;
+
     rawstd::Task<void> _connect() override;
 
     rawstd::Task<size_t> _write_zeroes(
