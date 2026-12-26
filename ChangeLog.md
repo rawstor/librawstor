@@ -54,6 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Creating an mds:// object with a `chunk_size` that is not a power of two fails with `EINVAL`, instead of using its largest power-of-two divisor.
 - `rawstor-mds --reconstruct` without a database restores the failure domain and stripe width of an object from its copies; incompatible: upgrade servers and clients together, and copies made by an earlier build are not read.
 - A writer no longer gets `EIO` when a round it met would have left the chunk without a quorum of copies of its sync set.
 - A writer no longer gets `EIO` after following a value that only a member being added had taken.
