@@ -3684,6 +3684,42 @@ struct ScannedChunk {
     }
 };
 
+struct StoredPolicy {
+    uint64_t failure_domain;
+    uint64_t stripe_width;
+};
+
+// The policy most copies of the object carry. Every copy is allocated under
+// the one of its object, so they disagree only if one is damaged.
+StoredPolicy
+scanned_policy(const std::map<uint64_t, ScannedChunk>& chunks, const char* id) {
+    std::map<std::pair<unsigned int, uint64_t>, size_t> votes;
+    for (const auto& [offset, chunk] : chunks) {
+        for (const auto* copy : chunk.copies) {
+            const RawstorObjectSpec& spec = copy->meta.spec;
+            if (spec.failure_domain >= RAWSTOR_OBJ_DOMAIN_OST &&
+                spec.failure_domain <= RAWSTOR_OBJ_DOMAIN_DC) {
+                ++votes[{spec.failure_domain, spec.stripe_width}];
+            }
+        }
+    }
+    if (votes.empty()) {
+        return {
+            static_cast<uint64_t>(rawstor::mdsserver::Level::OST), STRIPE_ALL
+        };
+    }
+    if (votes.size() > 1) {
+        rawstd_warning(
+            "reconstruct: %s: the copies differ in the placement policy\n", id
+        );
+    }
+    const auto best = std::max_element(
+        votes.begin(), votes.end(),
+        [](const auto& a, const auto& b) { return a.second < b.second; }
+    );
+    return {best->first.first, best->first.second};
+}
+
 const SavedRecord*
 SavedObject::find(uint64_t offset, const ScannedChunk* chunk) const {
     const auto records = chunks.find(offset);
@@ -4076,10 +4112,13 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
                                    : first.copies.front()->meta.spec.width;
 
         /*
-         * The policy knobs are not persisted on chunks: they are the
-         * database's, and for an object it does not have the weakest domain,
-         * so a reduced post-disaster topology never fails validation.
+         * The policy is the database's, and for an object it does not have
+         * the one its copies were allocated under. With neither, the weakest
+         * domain, so a reduced post-disaster topology never fails validation.
          */
+        const StoredPolicy policy =
+            known ? StoredPolicy{known->failure_domain, known->stripe_width}
+                  : scanned_policy(o.chunks, id_str);
         {
             auto insert = _db->prepare(
                 "INSERT INTO objects"
@@ -4092,13 +4131,8 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
                 .bind_int64(3, logical_size)
                 .bind_int64(4, o.chunk_size)
                 .bind_int64(5, width)
-                .bind_int64(
-                    6,
-                    known
-                        ? known->failure_domain
-                        : static_cast<uint64_t>(rawstor::mdsserver::Level::OST)
-                )
-                .bind_int64(7, known ? known->stripe_width : STRIPE_ALL)
+                .bind_int64(6, policy.failure_domain)
+                .bind_int64(7, policy.stripe_width)
                 .bind_int64(8, known ? known->revision : 1)
                 .step();
         }

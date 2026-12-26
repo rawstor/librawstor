@@ -625,6 +625,8 @@ rawstd::Task<void> Backend::create(
         identity.width = static_cast<uint8_t>(sp.width);
         identity.chunk_size = sp.chunk_size;
         identity.size = sp.size;
+        identity.failure_domain = static_cast<uint8_t>(sp.failure_domain);
+        identity.stripe_width = sp.stripe_width;
         identity.account = owner;
 
         // meta_encode()'s own (shorter, variable-length) return value
@@ -786,6 +788,8 @@ rawstd::Task<std::vector<RawstorObjectMeta>> Backend::meta(
     ret.spec.size = identity.size;
     ret.spec.width = identity.width;
     ret.spec.chunk_size = identity.chunk_size;
+    ret.spec.failure_domain = identity.failure_domain;
+    ret.spec.stripe_width = identity.stripe_width;
     ret.member_role = identity.member_role;
 
     memcpy(ret.account_id, identity.account.bytes, sizeof(ret.account_id));

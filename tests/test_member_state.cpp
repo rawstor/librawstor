@@ -898,8 +898,8 @@ TEST(ProtocolTest, metadata_round_trip_preserves_members_and_register) {
             .size = UINT64_C(1) << 63,
             .width = 254,
             .chunk_size = UINT64_C(1) << 63,
-            .stripe_width = 0,
-            .failure_domain = 0
+            .stripe_width = UINT64_MAX,
+            .failure_domain = 5
         };
         input.member_role = role;
         input.state = RAWSTOR_OBJECT_SYNC_STATE_LOST;
@@ -918,6 +918,8 @@ TEST(ProtocolTest, metadata_round_trip_preserves_members_and_register) {
         EXPECT_EQ(output.spec.size, input.spec.size);
         EXPECT_EQ(output.spec.width, input.spec.width);
         EXPECT_EQ(output.spec.chunk_size, input.spec.chunk_size);
+        EXPECT_EQ(output.spec.stripe_width, input.spec.stripe_width);
+        EXPECT_EQ(output.spec.failure_domain, input.spec.failure_domain);
         EXPECT_EQ(output.member_role, role);
         EXPECT_EQ(output.state, input.state);
         EXPECT_EQ(output.writers, input.writers);

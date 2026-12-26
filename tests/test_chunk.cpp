@@ -236,6 +236,8 @@ void expect_flush_write_order(bool later_first) {
             },
         .promised = {},
         .accepted = {},
+        .stripe_width = 0,
+        .failure_domain = 0,
     };
 
     // Left open for the whole test -- see server.hpp's Session::~Session()
@@ -421,6 +423,8 @@ TEST(ChunkTest, flush_flushes_the_write_it_waited_for) {
             },
         .promised = {},
         .accepted = {},
+        .stripe_width = 0,
+        .failure_domain = 0,
     };
 
     // Left open for the whole test, see

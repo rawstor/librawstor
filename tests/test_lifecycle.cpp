@@ -931,6 +931,8 @@ TEST(OstLifecycleTest, create_spec_remove) {
             },
         .promised = {},
         .accepted = {},
+        .stripe_width = 0,
+        .failure_domain = 0,
     };
 
     {
@@ -1048,6 +1050,8 @@ TEST(OstLifecycleTest, meta_of_bound_version_carries_version_id) {
             },
         .promised = {},
         .accepted = {},
+        .stripe_width = 0,
+        .failure_domain = 0,
     };
 
     auto requested = std::make_shared<RawstdUUID>();
@@ -1196,6 +1200,8 @@ TEST(OstLifecycleTest, create_at_default_spec_remove) {
             },
         .promised = {},
         .accepted = {},
+        .stripe_width = 0,
+        .failure_domain = 0,
     };
 
     {
@@ -1284,6 +1290,8 @@ TEST(OstLifecycleTest, create_at_spec_remove) {
             },
         .promised = {},
         .accepted = {},
+        .stripe_width = 0,
+        .failure_domain = 0,
     };
 
     {

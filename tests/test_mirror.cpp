@@ -1887,6 +1887,8 @@ TEST(MirrorResyncTest, write_failing_on_rejoining_member_degrades_it) {
             },
         .promised = {},
         .accepted = {},
+        .stripe_width = 0,
+        .failure_domain = 0,
     };
     std::atomic<bool> final_state_sent(false);
     auto s = std::make_unique<rawstor::tests::Session>(server);
@@ -2043,6 +2045,8 @@ TEST(MirrorResyncTest, member_refusing_its_rejoin_is_excluded_again) {
             },
         .promised = {},
         .accepted = {},
+        .stripe_width = 0,
+        .failure_domain = 0,
     };
     std::atomic<uint64_t> rejoin_epoch{0};
     {
@@ -2818,6 +2822,8 @@ TEST(MirrorResyncTest, resync_renews_the_register_while_a_write_is_pending) {
             },
         .promised = {},
         .accepted = {},
+        .stripe_width = 0,
+        .failure_domain = 0,
     };
     std::atomic<bool> answered(false);
     {
@@ -4075,6 +4081,8 @@ TEST(MirrorResyncTest, closing_during_the_rejoin_keeps_the_member) {
             },
         .promised = {},
         .accepted = {},
+        .stripe_width = 0,
+        .failure_domain = 0,
     };
     RawstorFrameMetaPayload syncing = stale;
     syncing.config.role = RAWSTOR_OBJECT_MEMBER_SYNCING;
@@ -4826,6 +4834,8 @@ TEST(MirrorOstTest, read_failover_and_repair) {
             },
         .promised = {},
         .accepted = {},
+        .stripe_width = 0,
+        .failure_domain = 0,
     };
 
     /*
@@ -4918,6 +4928,8 @@ TEST(MirrorOstTest, two_members_freeze_below_majority) {
             },
         .promised = {},
         .accepted = {},
+        .stripe_width = 0,
+        .failure_domain = 0,
     };
 
     {
@@ -4986,6 +4998,8 @@ RawstorFrameMetaPayload clean_legacy_meta() {
             },
         .promised = {},
         .accepted = {},
+        .stripe_width = 0,
+        .failure_domain = 0,
     };
 }
 
@@ -5134,6 +5148,8 @@ TEST(MirrorOstTest, all_mirrors_stale_write_reports_eio) {
             },
         .promised = {},
         .accepted = {},
+        .stripe_width = 0,
+        .failure_domain = 0,
     };
 
     {
@@ -5214,6 +5230,8 @@ TEST(MirrorOstTest, session_loss_while_dirty_excludes_member) {
             },
         .promised = {},
         .accepted = {},
+        .stripe_width = 0,
+        .failure_domain = 0,
     };
 
     {

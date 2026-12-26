@@ -1728,6 +1728,57 @@ TEST_F(ObjectStoreTest, reconstruct_rebuilds_single_chunk_object) {
     EXPECT_EQ(rawstd_uuid_cmp(&layout.chunks[0][0].ost_id, &ost_id), 0);
 }
 
+// Without the database the policy is the one most copies were allocated
+// under.
+TEST_F(ObjectStoreTest, reconstruct_takes_the_policy_from_the_copies) {
+    ObjectStore& store = make_store();
+    const RawstdUUID id = make_id();
+
+    RawstorObjectMeta rack = make_meta(chunk_size, 1);
+    rack.spec.failure_domain = RAWSTOR_OBJ_DOMAIN_RACK;
+    rack.spec.stripe_width = 4;
+    RawstorObjectMeta other = make_meta(chunk_size, 1);
+    other.spec.failure_domain = RAWSTOR_OBJ_DOMAIN_DC;
+
+    store.reconstruct(
+        {ScanRecord{make_id(), id, 0, other},
+         ScanRecord{make_id(), id, chunk_size, rack},
+         ScanRecord{make_id(), id, 2 * chunk_size, rack}}
+    );
+
+    const ObjectLayout layout = store.open(id, RawstdUUID{});
+    EXPECT_EQ(layout.descriptor.policy.failure_domain, Level::Rack);
+    EXPECT_EQ(layout.descriptor.policy.stripe_width, 4u);
+}
+
+TEST_F(ObjectStoreTest, reconstruct_keeps_the_policy_of_the_database) {
+    ObjectStore& store = make_store();
+    const RawstdUUID id = make_id();
+    store.create({}, {}, id, chunk_size, chunk_size, make_policy(1));
+
+    RawstorObjectMeta meta = make_meta(chunk_size, 1);
+    meta.spec.failure_domain = RAWSTOR_OBJ_DOMAIN_RACK;
+    meta.spec.stripe_width = 4;
+    store.reconstruct({ScanRecord{make_id(), id, 0, meta}});
+
+    const ObjectLayout layout = store.open(id, RawstdUUID{});
+    EXPECT_EQ(layout.descriptor.policy.failure_domain, Level::OST);
+    EXPECT_EQ(layout.descriptor.policy.stripe_width, 1u);
+}
+
+// Copies allocated without a policy leave the weakest one.
+TEST_F(ObjectStoreTest, reconstruct_defaults_the_policy_no_copy_has) {
+    ObjectStore& store = make_store();
+    const RawstdUUID id = make_id();
+    store.reconstruct({ScanRecord{make_id(), id, 0, make_meta(chunk_size, 1)}});
+
+    const ObjectLayout layout = store.open(id, RawstdUUID{});
+    EXPECT_EQ(layout.descriptor.policy.failure_domain, Level::OST);
+    EXPECT_EQ(
+        layout.descriptor.policy.stripe_width, rawstor::mdsserver::STRIPE_ALL
+    );
+}
+
 TEST_F(ObjectStoreTest, reconstruct_rebuilds_multi_chunk_object) {
     ObjectStore& store = make_store();
     RawstdUUID id = make_id();
