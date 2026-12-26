@@ -2254,6 +2254,25 @@ TEST_F(MoveTest, a_running_writer_follows_a_move) {
     EXPECT_EQ(read(*_queue, copy_target(_new)), "after!");
 }
 
+// The move is over before the writer writes again, the copy it moved off gone:
+// there is no majority of the old members left for it to ask.
+TEST_F(MoveTest, a_writer_follows_a_move_whose_source_is_already_gone) {
+    rawstor::Target target(rawstd::URI::uriv(object().c_str()));
+    auto writer = run(*_queue, target.open(*_queue, 0));
+    run(*_queue, writer->pwrite("first!", 6, 0, true));
+
+    decide(_old, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    run(*_queue, writer->pwrite("joint!", 6, 0, true));
+    finish();
+    rawstor::Target old(rawstd::URI::uriv(copy_target(_old).c_str()));
+    run(*_queue, old.remove(*_queue));
+
+    EXPECT_EQ(run(*_queue, writer->pwrite("after!", 6, 0, true)), 6u);
+    run(*_queue, writer->close());
+    EXPECT_EQ(read(*_queue, copy_target(_new)), "after!");
+}
+
 // The new copy cannot be opened for a while after the change: the write waits
 // for it.
 TEST_F(MoveTest, a_write_waits_for_a_chunk_that_cannot_be_opened_yet) {
