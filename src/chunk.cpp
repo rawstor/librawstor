@@ -2486,6 +2486,12 @@ struct Chunk::RegisterTransport {
     size_t data_accepted = 0;
     rawstd::caspaxos::Ballot round_ballot{};
 
+    rawstd::Task<void> backoff(size_t attempt) {
+        co_await chunk._queue.timeout(
+            rawstd::caspaxos::retry_delay_usec(attempt)
+        );
+    }
+
     rawstd::Task<rawstd::caspaxos::Reply<MirrorConfig>>
     prepare(size_t index, rawstd::caspaxos::Ballot ballot) {
         Member& member = chunk._members[index];

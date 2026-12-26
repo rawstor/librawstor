@@ -211,7 +211,9 @@ succeeded or not. A writer changing the configuration:
 3. Sends `SYNC_ACCEPT` with the new value; decided once a majority accepted.
 
 A rejection carries the higher `promised` it saw: the writer retries from
-step 1 with a higher counter. The writer that decided a chunk's last
+step 1 with a higher counter, after a random wait under a ceiling that
+doubles with each rejection (4 ms up to 256 ms), so competing proposers stop
+meeting. The writer that decided a chunk's last
 transition passes its next ballot as `next` and sends its next
 `SYNC_ACCEPT` without `SYNC_PREPARE`: the common case is one record write
 per member ([CASPaxos](caspaxos.md#one-round-changes)).
