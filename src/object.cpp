@@ -922,9 +922,11 @@ rawstd::Task<bool> MultiChunkObject::_user_data_swap(
                     std::all_of(accepted.begin(), accepted.end(), [](bool ok) {
                         return ok;
                     })) {
+                    std::vector<std::pair<uint64_t, uint64_t>> at;
                     for (size_t i = 0; i < n; ++i) {
-                        chunks[i]->user_data_commit(epochs[i], desired);
+                        at.emplace_back(chunks[i]->offset(), epochs[i]);
                     }
+                    chunks[0]->user_data_commit(at, desired);
                     end.replaced = false;
                     decided = values[0];
                     decided_epoch = epochs[0];

@@ -896,18 +896,24 @@ public:
         std::lock_guard<std::mutex> guard(_mutex);
         _pending.insert(_value(desired));
     }
-    // This process set `value` on the chunk at `offset` at `epoch`: it holds
-    // it. A value other than the one held, or one held again after a swap that
-    // lost it, is held on that chunk alone until set on the others. The fence
-    // is lifted unless a chunk the value is held on has been seen with another
-    // one since it was set there.
-    void hold(uint64_t offset, uint64_t epoch, const uint8_t* value) {
+    // This process set `value` on the chunks `at`, each an offset and the
+    // epoch it was set at: it holds it. A value other than the one held, or one
+    // held again after a swap that lost it, is held on those chunks alone until
+    // set on the others. The fence is lifted unless a chunk the value is held
+    // on has been seen with another one since it was set there -- decided over
+    // all of them at once, so that it is never lifted in between.
+    void hold(
+        const std::vector<std::pair<uint64_t, uint64_t>>& at,
+        const uint8_t* value
+    ) {
         std::lock_guard<std::mutex> guard(_mutex);
         if (!_held || !_is(*_held, value) || _lost) {
             _chunks.clear();
         }
         _held = _value(value);
-        _chunks[offset] = epoch;
+        for (const auto& [offset, epoch] : at) {
+            _chunks[offset] = epoch;
+        }
         _lost = false;
         const bool replaced =
             std::any_of(_chunks.begin(), _chunks.end(), [&](const auto& chunk) {
@@ -1498,7 +1504,7 @@ public:
         }
     }
     void hold_value(uint64_t epoch, const uint8_t* value) {
-        _hold->hold(_offset, epoch, value);
+        _hold->hold({{_offset, epoch}}, value);
     }
     UserDataHold& hold() const noexcept { return *_hold; }
     bool fenced() const noexcept { return _hold->fenced(); }
@@ -3398,9 +3404,11 @@ void Chunk::user_data_begin(const uint8_t* desired) {
     _control->hold().begin(desired);
 }
 
-void Chunk::user_data_commit(uint64_t epoch, const uint8_t* desired) {
+void Chunk::user_data_commit(
+    const std::vector<std::pair<uint64_t, uint64_t>>& at, const uint8_t* desired
+) {
     std::lock_guard<std::mutex> guard(_control->mutex());
-    _control->hold_value(epoch, desired);
+    _control->hold().hold(at, desired);
 }
 
 void Chunk::user_data_end(const uint8_t* desired, bool replaced) {
