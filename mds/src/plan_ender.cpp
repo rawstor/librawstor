@@ -29,6 +29,26 @@ std::string key_of(const RawstdUUID& id) {
     );
 }
 
+// A request posted for an OST, withdrawn however the wait for its answer ends.
+class PostedBallot {
+private:
+    rawstor::mdsserver::BallotBox& _box;
+    const uint64_t _request;
+
+public:
+    PostedBallot(
+        rawstor::mdsserver::BallotBox& box, const RawstdUUID& ost,
+        const rawstor::OstBallot& ballot
+    ) :
+        _box(box),
+        _request(box.post(ost, ballot)) {}
+    PostedBallot(const PostedBallot&) = delete;
+    PostedBallot& operator=(const PostedBallot&) = delete;
+    ~PostedBallot() { _box.withdraw(_request); }
+
+    std::optional<rawstor::OstVote> collect() { return _box.collect(_request); }
+};
+
 } // namespace
 
 namespace rawstor {
@@ -77,12 +97,11 @@ private:
         const auto deadline = std::chrono::steady_clock::now() + patience;
         auto renewed = std::chrono::steady_clock::now();
         store.plan_renew(_plan.plan_id, _plan.generation);
-        const uint64_t request = store.ballots().post(ost, ballot);
+        PostedBallot posted(store.ballots(), ost, ballot);
         std::optional<OstVote> vote;
-        while (!(vote = store.ballots().collect(request))) {
+        while (!(vote = posted.collect())) {
             const auto now = std::chrono::steady_clock::now();
             if (_ender._stop || now >= deadline) {
-                store.ballots().withdraw(request);
                 RAWSTD_THROW_SYSTEM_ERROR(_ender._stop ? ECANCELED : ENOTCONN);
             }
             if (now - renewed >= renew_every) {
