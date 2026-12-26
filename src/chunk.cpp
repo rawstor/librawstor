@@ -856,12 +856,18 @@ private:
     mutable std::mutex _mutex;
     std::optional<Value> _held;
     std::set<uint64_t> _chunks;
-    // The value a swap of this process is putting on the chunks.
-    std::optional<Value> _pending;
+    // The values the swaps of this process are putting on the chunks, one for
+    // each between its begin() and end().
+    std::multiset<Value> _pending;
     std::atomic<bool> _fenced{false};
 
     static bool _is(const Value& value, const uint8_t* data) noexcept {
         return memcmp(value.data(), data, value.size()) == 0;
+    }
+    static Value _value(const uint8_t* data) noexcept {
+        Value value;
+        memcpy(value.data(), data, value.size());
+        return value;
     }
 
 public:
@@ -869,14 +875,13 @@ public:
     void check(uint64_t offset, const uint8_t* data) noexcept {
         std::lock_guard<std::mutex> guard(_mutex);
         if (_held && _chunks.count(offset) != 0 && !_is(*_held, data) &&
-            !(_pending && _is(*_pending, data))) {
+            _pending.count(_value(data)) == 0) {
             _fenced.store(true, std::memory_order_release);
         }
     }
-    void begin(const uint8_t* desired) noexcept {
+    void begin(const uint8_t* desired) {
         std::lock_guard<std::mutex> guard(_mutex);
-        _pending.emplace();
-        memcpy(_pending->data(), desired, _pending->size());
+        _pending.insert(_value(desired));
     }
     // This process set `value` on the chunk at `offset`: it holds it, and is no
     // longer fenced. A value other than the one held, or one held again, is
@@ -889,17 +894,20 @@ public:
         _held.emplace();
         memcpy(_held->data(), value, _held->size());
         _chunks.insert(offset);
-        _pending.reset();
         _fenced.store(false, std::memory_order_release);
     }
-    // A swap ends without its value on every chunk. With `replaced`, some
-    // register may hold it in place of the value held.
-    void abandon(bool replaced) noexcept {
+    // The swap that began with `desired` is over. With `replaced`, it ends
+    // without its value on every chunk, while some register may hold it in
+    // place of the value held.
+    void end(const uint8_t* desired, bool replaced) noexcept {
         std::lock_guard<std::mutex> guard(_mutex);
-        if (replaced && _held && _pending && *_held != *_pending) {
+        if (replaced && _held && !_is(*_held, desired)) {
             _fenced.store(true, std::memory_order_release);
         }
-        _pending.reset();
+        auto it = _pending.find(_value(desired));
+        if (it != _pending.end()) {
+            _pending.erase(it);
+        }
     }
     bool fenced() const noexcept {
         return _fenced.load(std::memory_order_acquire);
@@ -3362,9 +3370,9 @@ void Chunk::user_data_commit(const uint8_t* desired) {
     _control->hold_value(desired);
 }
 
-void Chunk::user_data_abandon(bool replaced) {
+void Chunk::user_data_end(const uint8_t* desired, bool replaced) {
     std::lock_guard<std::mutex> guard(_control->mutex());
-    _control->hold().abandon(replaced);
+    _control->hold().end(desired, replaced);
 }
 
 rawstd::Task<void> Chunk::user_data_unlock() {

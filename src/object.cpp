@@ -801,7 +801,14 @@ rawstd::Task<bool> MultiChunkObject::user_data_cas(
                     expected, desired, current, epoch
                 );
             };
-            co_return co_await _run(*refs[0], IO::Write, op) != 0;
+            const bool confirmed = co_await _run(*refs[0], IO::Write, op) != 0;
+            // A change through one chunk alone may have run meanwhile.
+            if (!confirmed ||
+                std::all_of(refs.begin(), refs.end(), [&](ChunkRef* ref) {
+                    return ref->chunk->user_data_held(desired);
+                })) {
+                co_return confirmed;
+            }
         }
     }
     co_return co_await _user_data_swap(expected, desired, current, epoch);
@@ -841,18 +848,17 @@ rawstd::Task<bool> MultiChunkObject::_user_data_swap(
 
     // A swap that ends without its value on every chunk leaves a holder of
     // another value without it, once any register may have taken it.
-    struct Abandon {
-        std::vector<ChunkRef*>& refs;
-        bool armed = false;
+    struct End {
+        ChunkRef* ref;
+        const uint8_t* desired;
+        bool begun = false;
         bool replaced = false;
-        ~Abandon() {
-            if (armed) {
-                for (ChunkRef* ref : refs) {
-                    ref->chunk->user_data_abandon(replaced);
-                }
+        ~End() {
+            if (begun) {
+                ref->chunk->user_data_end(desired, replaced);
             }
         }
-    } abandon{refs};
+    } end{refs[0], desired};
 
     unsigned int pause_us = reopen_pause_min_us;
     for (size_t attempt = 0; attempt < 16; ++attempt) {
@@ -888,10 +894,10 @@ rawstd::Task<bool> MultiChunkObject::_user_data_swap(
             } else {
                 std::vector<Value> values(n);
                 std::vector<uint64_t> epochs(n);
-                for (auto& chunk : chunks) {
-                    chunk->user_data_begin(desired);
+                if (!end.begun) {
+                    chunks[0]->user_data_begin(desired);
+                    end.begun = true;
                 }
-                abandon.armed = true;
                 // The first chunk alone, before any other: a swap it refuses
                 // has set nothing anywhere else.
                 bool first = false;
@@ -900,10 +906,10 @@ rawstd::Task<bool> MultiChunkObject::_user_data_swap(
                         desired, values[0].data(), &epochs[0]
                     );
                 } catch (...) {
-                    abandon.replaced = true;
+                    end.replaced = true;
                     throw;
                 }
-                abandon.replaced = abandon.replaced || first;
+                end.replaced = end.replaced || first;
                 std::vector<bool> accepted;
                 if (first) {
                     accepted = co_await rawstd::gather(n - 1, [&](size_t i) {
@@ -919,7 +925,7 @@ rawstd::Task<bool> MultiChunkObject::_user_data_swap(
                     for (auto& chunk : chunks) {
                         chunk->user_data_commit(desired);
                     }
-                    abandon.armed = false;
+                    end.replaced = false;
                     decided = values[0];
                     decided_epoch = epochs[0];
                     swapped = true;

@@ -723,12 +723,13 @@ public:
     // replaced since: what a confirmation of `value` relies on.
     bool user_data_held(const uint8_t* value) const;
     // A swap over all chunks of an object is about to set `desired`
-    // (user_data_begin()), has set it on all of them (user_data_commit()), or
-    // gives up, having possibly set it on some (user_data_abandon()): only a
-    // committed value is held.
+    // (user_data_begin()), has set it on this chunk, all of them having taken
+    // it (user_data_commit()), and is over (user_data_end(), once for each
+    // begin). begin and end are the object's, asked of any one of its chunks;
+    // `replaced` tells that it gave up having possibly set the value on some.
     void user_data_begin(const uint8_t* desired);
     void user_data_commit(const uint8_t* desired);
-    void user_data_abandon(bool replaced);
+    void user_data_end(const uint8_t* desired, bool replaced);
 
     // flush()es (see above); for a mirrored object that is DIRTY, also
     // durably marks the in-sync members CLEAN with the current epoch/sync_id
