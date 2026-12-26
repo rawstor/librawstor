@@ -3564,7 +3564,8 @@ struct SavedObject {
     // The record that names every member of the chunk the scan has found: the
     // one of the revision the copies have accepted, or the published one for
     // a chunk whose copies have accepted none. A record that misses a member
-    // itself adds nothing to the scan.
+    // itself adds nothing to the scan. With no `chunk`, the scan has found no
+    // copy, and it is the published record.
     const SavedRecord* find(uint64_t offset, const ScannedChunk* chunk) const;
 };
 
@@ -3690,13 +3691,14 @@ SavedObject::find(uint64_t offset, const ScannedChunk* chunk) const {
         return nullptr;
     }
     for (const SavedRecord& record : records->second) {
-        if (!record.complete()) {
-            continue;
-        }
+        // With no copy found, the published record is all there is.
         if (!chunk) {
             if (record.published) {
                 return &record;
             }
+            continue;
+        }
+        if (!record.complete()) {
             continue;
         }
         if (chunk->latest) {

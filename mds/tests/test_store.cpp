@@ -1577,6 +1577,20 @@ TEST_F(ObjectStoreTest, reconstruct_fills_a_missing_member_from_the_database) {
     EXPECT_EQ(store.open(id, {}).chunks[0].size(), 2u);
 }
 
+// The database is all there is for a chunk the scan finds no copy of, a member
+// without an address included.
+TEST_F(ObjectStoreTest, reconstruct_keeps_a_record_with_a_missing_member) {
+    auto& store = make_store();
+    RecoveryScan scan;
+    scan.add(true, false, RAWSTOR_OBJECT_PHASE_SETTLED);
+    scan.copies.front().meta.config.source.data = 2;
+    store.reconstruct(scan.copies);
+    store.reconstruct({});
+    auto layout = store.open(scan.id, {});
+    ASSERT_EQ(layout.chunks[0].size(), 2u);
+    EXPECT_TRUE(rawstd_uuid_is_nil(&layout.chunks[0][1].ost_id));
+}
+
 TEST_F(ObjectStoreTest, reconstruct_takes_the_local_witness_from_the_database) {
     auto& store = make_store();
     TopologyOST mds = make_ost("00000000-0000-7000-8000-000000000004", "host4");
