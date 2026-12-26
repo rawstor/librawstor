@@ -333,6 +333,35 @@ TEST(CasPaxosProposerTest, repeated_conflicts_are_bounded) {
     EXPECT_EQ(transport.accepts, 6u);
 }
 
+TEST(CasPaxosProposerTest, waits_before_each_round_after_a_refused_one) {
+    struct Transport : MemoryTransport {
+        std::vector<size_t> waits;
+        rawstd::Task<void> backoff(size_t refusals) {
+            waits.push_back(refusals);
+            co_return;
+        }
+    } transport;
+    IntProposer proposer(1, 3);
+    proposer.change(transport, increment).get();
+    EXPECT_TRUE(transport.waits.empty());
+
+    transport.before_accept = [&](size_t index) {
+        auto& state = transport.states[index];
+        state.prepare(Ballot{state.promised().counter + 10, 9});
+    };
+    expect_error(proposer.change(transport, increment, 3), EAGAIN);
+    EXPECT_EQ(transport.waits, (std::vector<size_t>{1, 2}));
+}
+
+TEST(CasPaxosRetryTest, delay_stays_under_a_doubling_ceiling) {
+    for (int i = 0; i < 100; ++i) {
+        EXPECT_LE(rawstd::caspaxos::retry_delay_usec(1), 4000u);
+        EXPECT_LE(rawstd::caspaxos::retry_delay_usec(3), 16000u);
+        EXPECT_LE(rawstd::caspaxos::retry_delay_usec(100), 256000u);
+        EXPECT_GE(rawstd::caspaxos::retry_delay_usec(100), 1u);
+    }
+}
+
 TEST(CasPaxosProposerTest, counter_overflow_and_invalid_identity_are_rejected) {
     EXPECT_THROW(IntProposer(0, 3), std::invalid_argument);
     EXPECT_THROW(IntProposer(1, 0), std::invalid_argument);

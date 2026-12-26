@@ -139,6 +139,12 @@ struct ChunkMove::Transport {
         };
     }
 
+    rawstd::Task<void> backoff(size_t attempt) {
+        co_await move._queue.timeout(
+            rawstd::caspaxos::retry_delay_usec(attempt)
+        );
+    }
+
     rawstd::Task<rawstd::caspaxos::Reply<Value>>
     prepare(size_t index, rawstd::caspaxos::Ballot ballot) {
         Member& member = move._members[index];

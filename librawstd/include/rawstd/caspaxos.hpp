@@ -10,6 +10,7 @@
 #include <functional>
 #include <limits>
 #include <optional>
+#include <random>
 #include <stdexcept>
 #include <system_error>
 #include <utility>
@@ -106,6 +107,20 @@ struct Reply {
     bool ok;
     Acceptor<V> state;
 };
+
+// How long to wait before the round that follows the refused one number
+// `attempt`, from 1: random, so that competing proposers stop meeting, under a
+// ceiling that doubles with each refusal.
+inline unsigned int retry_delay_usec(size_t attempt) {
+    constexpr unsigned int base = 4000;
+    constexpr unsigned int max = 256000;
+    unsigned int ceiling = base;
+    for (size_t i = 1; i < attempt && ceiling < max; ++i) {
+        ceiling *= 2;
+    }
+    static thread_local std::mt19937 rng{std::random_device{}()};
+    return std::uniform_int_distribution<unsigned int>(1, ceiling)(rng);
+}
 
 // One instance drives one fixed register. Its nonzero id must be unique
 // among live proposers; calls must be serialized on the caller's queue.
@@ -231,7 +246,8 @@ public:
 
     // The transport and this proposer must outlive the returned task.
     // The change is owned by the coroutine and may be reapplied on a
-    // conflict. nullopt means retain the current value; that value still
+    // conflict, after transport.backoff(refusals so far) if it has one.
+    // nullopt means retain the current value; that value still
     // goes through accept to establish a majority decision.
     // No majority: EHOSTUNREACH; exhausted conflict attempts: EAGAIN;
     // exhausted ballot counters: EOVERFLOW; overlapping calls: EBUSY.
@@ -247,7 +263,14 @@ public:
             ~Guard() { busy = false; }
         } guard{_busy};
         std::optional<Ballot> reserved = std::exchange(_next, {});
+        bool refused = false;
         for (size_t attempt = 0; attempt < attempts; ++attempt) {
+            if constexpr (requires { transport.backoff(attempt); }) {
+                if (refused) {
+                    co_await transport.backoff(attempt);
+                }
+            }
+            refused = false;
             Ballot ballot;
             std::optional<V> current;
             if (reserved) {
@@ -264,6 +287,7 @@ public:
                 });
                 if (!_has_quorum(prepared)) {
                     if (prepared.refused) {
+                        refused = true;
                         continue;
                     }
                     RAWSTD_THROW_SYSTEM_ERROR(EHOSTUNREACH);
@@ -300,6 +324,7 @@ public:
             if (!accepted.refused) {
                 RAWSTD_THROW_SYSTEM_ERROR(EHOSTUNREACH);
             }
+            refused = true;
         }
         RAWSTD_THROW_SYSTEM_ERROR(EAGAIN);
     }
