@@ -392,7 +392,7 @@ TEST_F(CancelTest, cancel_all_cancels_fds_and_timers) {
 }
 
 #ifndef RAWIO_WITH_LIBURING
-// Cancelled events go through the poll() backend's bounded completion
+// Cancelled events go through the libc backend's bounded completion
 // ring: cancel_all() stops short of overflowing it, reports ENOBUFS and
 // finishes the job when called again.
 TEST_F(CancelTest, cancel_all_reports_a_full_completion_ring) {

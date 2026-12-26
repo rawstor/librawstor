@@ -612,7 +612,7 @@ inline thread_local std::exception_ptr detached_task_pending_exception;
  *   ordinary (non-coroutine) function of the same name that launches it,
  *   discards the result, and calls `rethrow_if_pending()`, so none of
  *   those call sites need to know this mechanism exists at all.
- * - `uring::Queue::_dispatch()` and `poll::Queue::_wait_timeout()`, the
+ * - `uring::Queue::_dispatch()` and `libc::Queue::_dispatch()`, the
  *   only two places that ever resume an *already-suspended* coroutine in
  *   this codebase -- the resume-later case.
  */

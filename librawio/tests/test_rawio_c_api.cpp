@@ -273,8 +273,8 @@ TEST_F(RawioCApiTest, fallocate_basic) {
 
     struct stat st = {};
 #if defined(RAWSTD_ON_MACOS)
-    // No macOS equivalent of Linux's fallocate() -- poll::Queue::fallocate()
-    // (librawio/src/poll_queue.cpp) always reports ENOSYS there by design,
+    // No macOS equivalent of Linux's fallocate() -- libc::Queue::fallocate()
+    // (librawio/src/libc_queue.cpp) always reports ENOSYS there by design,
     // same as every real caller already expects (see its own comment).
     EXPECT_EQ(result, -ENOSYS);
     ASSERT_EQ(fstat(fd, &st), 0);

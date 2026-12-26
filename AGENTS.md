@@ -43,8 +43,7 @@ The two headline consumers are:
   with two interchangeable backends selected at `configure` time:
   `rawio::uring` (io_uring, default, requires liburing >= 2.3) and
   `rawio::libc` (`poll()` plus a per-`Queue` thread pool for blocking
-  calls, `--without-liburing`; `librawio/src/poll_*` is kept in the tree
-  but not built). Fully
+  calls, `--without-liburing`). Fully
   C++20-coroutine-based: single-shot ops (`read`/`write`/`accept`/...)
   return a `co_await`-able `Queue::Awaitable<T>`; the 3 multishot ops
   (`poll_multishot`/`accept_multishot`/`recv_multishot`) return a

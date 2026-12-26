@@ -56,8 +56,8 @@ bool uuid_parse(const char* text, uint8_t bytes[16]) {
 // Either errno a fallocate() mode can fail with when the underlying
 // filesystem/backing store just doesn't implement it -- distinct from a
 // real failure (e.g. EIO, EINVAL for an out-of-range request), which
-// callers below still propagate. ENOSYS is what rawio::poll::Queue's own
-// fallocate() (librawio/src/poll_queue.cpp) reports on macOS, which has no
+// callers below still propagate. ENOSYS is what rawio::libc::Queue's own
+// fallocate() (librawio/src/libc_queue.cpp) reports on macOS, which has no
 // equivalent syscall at all; EOPNOTSUPP is what Linux itself reports for a
 // mode a given filesystem doesn't support.
 bool fallocate_not_supported(int error) noexcept {

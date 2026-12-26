@@ -23,7 +23,7 @@ class PollStream final {
 public:
     // Must stay public: implemented by backend-specific classes outside
     // this header (e.g. rawio::PollStream::Backend is a base class named
-    // from uring_queue.cpp/poll_event.hpp).
+    // from uring_queue.cpp/libc_queue.cpp).
     class Backend {
     public:
         virtual ~Backend() = default;
@@ -104,7 +104,7 @@ class AcceptStream final {
 public:
     // Must stay public: implemented by backend-specific classes outside
     // this header (e.g. rawio::AcceptStream::Backend is a base class named
-    // from uring_queue.cpp/poll_event.hpp).
+    // from uring_queue.cpp/libc_queue.cpp).
     class Backend {
     public:
         virtual ~Backend() = default;
@@ -188,7 +188,7 @@ class TimeoutStream final {
 public:
     // Must stay public: implemented by backend-specific classes outside
     // this header (e.g. rawio::TimeoutStream::Backend is a base class
-    // named from uring_queue.cpp/poll_event.hpp).
+    // named from uring_queue.cpp/libc_queue.cpp).
     class Backend {
     public:
         virtual ~Backend() = default;
@@ -309,7 +309,7 @@ public:
 
     // Must stay public: implemented by backend-specific classes outside
     // this header (e.g. rawio::RecvStream::Backend is a base class named
-    // from uring_buffer.hpp/poll_event.hpp).
+    // from uring_buffer.hpp/libc_queue.cpp).
     class Backend {
     public:
         virtual ~Backend() = default;
