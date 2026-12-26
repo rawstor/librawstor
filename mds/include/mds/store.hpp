@@ -715,7 +715,7 @@ public:
      * records are skipped (stage 2)"): no backend's own list()
      * enumerates them yet, so the scan never sees one to register.
      *
-     * The placement policy knobs (failure_domain, stripe_width, seed) are
+     * The placement policy knobs (failure_domain, stripe_width) are
      * deliberately not persisted on chunks: the rebuilt descriptor gets
      * the weakest constraints (per-OST domain, spread) and width from the
      * records. The layout itself is explicit, so existing chunks keep their

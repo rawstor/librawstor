@@ -199,7 +199,6 @@ RawstorFrameObjPolicy policy_of(const RawstorObjectSpec& sp) {
                              ? static_cast<uint8_t>(sp.failure_domain)
                              : RAWSTOR_OBJ_DOMAIN_SERVER;
     ret.stripe_width = sp.stripe_width;
-    ret.placement_seed = 0;
     return ret;
 }
 

@@ -51,7 +51,7 @@ TEST(PlacementTest, rejects_width_zero) {
     topology.add(
         make_ost("00000000-0000-7000-8000-000000000001", 100, "host1")
     );
-    PlacementPolicy policy{0, Level::OST, 1, 0};
+    PlacementPolicy policy{0, Level::OST, 1};
 
     EXPECT_THROW(place(topology, make_id(), 0, policy), std::system_error);
 }
@@ -64,7 +64,7 @@ TEST(PlacementTest, rejects_unsatisfiable_width) {
     // Only one populated OST-level domain -- width 2 can never be
     // satisfied (own doc comment, placement.hpp: "never a silently
     // under-protected placement").
-    PlacementPolicy policy{2, Level::OST, 1, 0};
+    PlacementPolicy policy{2, Level::OST, 1};
 
     EXPECT_THROW(place(topology, make_id(), 0, policy), std::system_error);
 }
@@ -72,7 +72,7 @@ TEST(PlacementTest, rejects_unsatisfiable_width) {
 TEST(PlacementTest, zero_weight_ost_never_populates_a_domain) {
     Topology topology;
     topology.add(make_ost("00000000-0000-7000-8000-000000000001", 0, "host1"));
-    PlacementPolicy policy{1, Level::OST, 1, 0};
+    PlacementPolicy policy{1, Level::OST, 1};
 
     // The only OST has weight 0, so no failure domain is actually
     // populated -- same as an empty topology for width 1.
@@ -91,7 +91,7 @@ TEST(PlacementTest, single_ost_width_one) {
     TopologyOST ost =
         make_ost("00000000-0000-7000-8000-000000000001", 100, "host1");
     topology.add(ost);
-    PlacementPolicy policy{1, Level::OST, 1, 0};
+    PlacementPolicy policy{1, Level::OST, 1};
 
     std::vector<PlacementSlot> slots = place(topology, make_id(), 0, policy);
 
@@ -112,7 +112,7 @@ TEST(PlacementTest, is_deterministic_for_the_same_inputs) {
         make_ost("00000000-0000-7000-8000-000000000003", 100, "host3")
     );
     RawstdUUID id = make_id();
-    PlacementPolicy policy{2, Level::OST, 1, 42};
+    PlacementPolicy policy{2, Level::OST, 1};
 
     std::vector<PlacementSlot> first = place(topology, id, 0, policy);
     std::vector<PlacementSlot> second = place(topology, id, 0, policy);
@@ -135,7 +135,7 @@ TEST(PlacementTest, width_equal_to_domain_count_uses_every_domain) {
     topology.add(
         make_ost("00000000-0000-7000-8000-000000000003", 100, "host3")
     );
-    PlacementPolicy policy{3, Level::OST, 1, 0};
+    PlacementPolicy policy{3, Level::OST, 1};
 
     std::vector<PlacementSlot> slots = place(topology, make_id(), 0, policy);
 
@@ -168,7 +168,7 @@ TEST(PlacementTest, object_local_stripe_repeats_the_same_placement) {
     RawstdUUID id = make_id();
     // stripe_width 1: object-local -- every chunk of the same object lands
     // on the same OSTs (own doc comment, placement.hpp).
-    PlacementPolicy policy{2, Level::OST, 1, 0};
+    PlacementPolicy policy{2, Level::OST, 1};
 
     std::vector<PlacementSlot> chunk0 = place(topology, id, 0, policy);
     std::vector<PlacementSlot> chunk1 = place(topology, id, 1, policy);
@@ -188,7 +188,7 @@ TEST(PlacementTest, different_objects_can_land_on_different_placements) {
         snprintf(host, sizeof(host), "host%d", i);
         topology.add(make_ost(id, 100, host));
     }
-    PlacementPolicy policy{2, Level::OST, STRIPE_ALL, 0};
+    PlacementPolicy policy{2, Level::OST, STRIPE_ALL};
 
     // Sampling a handful of distinct object ids against a topology wide
     // enough to actually vary: not every hash draw is guaranteed to
@@ -225,7 +225,7 @@ RawstdUUID sequential_id(unsigned i) {
 
 std::map<std::string, unsigned>
 count_primaries(const Topology& topology, unsigned objects) {
-    PlacementPolicy policy{1, Level::OST, STRIPE_ALL, 0};
+    PlacementPolicy policy{1, Level::OST, STRIPE_ALL};
     std::map<std::string, unsigned> counts;
     for (unsigned i = 0; i < objects; ++i) {
         auto slots = place(topology, sequential_id(i), 0, policy);
@@ -278,7 +278,7 @@ TEST(PlacementTest, even_data_width_adds_one_witness_on_an_unused_domain) {
     mds.roles = {rawstor::mdsserver::Role::Witness};
     topology.add(mds);
     for (uint64_t stripe : {uint64_t(0), uint64_t(1), uint64_t(2)}) {
-        PlacementPolicy policy{2, Level::Server, stripe, 7};
+        PlacementPolicy policy{2, Level::Server, stripe};
         auto id = make_id();
         for (uint64_t index = 0; index < 8; ++index) {
             const auto slots =
@@ -309,7 +309,7 @@ TEST(PlacementTest, witness_can_use_an_ost_and_is_not_added_for_odd_width) {
         topology.add(make_ost(uuid, 100, std::to_string(i).c_str()));
     }
     for (unsigned width : {1u, 2u, 3u, 4u, 5u}) {
-        PlacementPolicy policy{width, Level::OST, 0, 0};
+        PlacementPolicy policy{width, Level::OST, 0};
         auto slots =
             rawstor::mdsserver::place_chunk(topology, make_id(), 0, policy);
         EXPECT_EQ(slots.size(), width + (width % 2 == 0));
@@ -336,13 +336,13 @@ TEST(PlacementTest, witness_needs_a_distinct_populated_failure_domain) {
     topology.add(mds);
     EXPECT_THROW(
         rawstor::mdsserver::place_chunk(
-            topology, make_id(), 0, PlacementPolicy{2, Level::Server, 0, 0}
+            topology, make_id(), 0, PlacementPolicy{2, Level::Server, 0}
         ),
         std::system_error
     );
     EXPECT_EQ(
         rawstor::mdsserver::place_chunk(
-            topology, make_id(), 0, PlacementPolicy{2, Level::OST, 0, 0}
+            topology, make_id(), 0, PlacementPolicy{2, Level::OST, 0}
         )
             .size(),
         3u
@@ -351,7 +351,7 @@ TEST(PlacementTest, witness_needs_a_distinct_populated_failure_domain) {
     only_mds.add(mds);
     EXPECT_THROW(
         rawstor::mdsserver::place_chunk(
-            only_mds, make_id(), 0, PlacementPolicy{1, Level::OST, 0, 0}
+            only_mds, make_id(), 0, PlacementPolicy{1, Level::OST, 0}
         ),
         std::system_error
     );
@@ -373,7 +373,7 @@ TEST(PlacementTest, witness_shares_the_object_pinned_partial_stripe_pool) {
     for (uint64_t stripe :
          {uint64_t(1), uint64_t(2), uint64_t(4), uint64_t(6)}) {
         std::set<std::string> domains;
-        PlacementPolicy policy{2, Level::Server, stripe, 0};
+        PlacementPolicy policy{2, Level::Server, stripe};
         for (uint64_t index = 0; index < 64; ++index) {
             const auto slots =
                 rawstor::mdsserver::place_chunk(topology, id, index, policy);
@@ -407,7 +407,7 @@ TEST(PlacementTest, mixed_roles_reserve_the_only_witness_capable_domain) {
             for (uint64_t chunk = 0; chunk < 8; ++chunk) {
                 const auto slots = rawstor::mdsserver::place_chunk(
                     topology, id, chunk,
-                    PlacementPolicy{2, Level::Server, stripe, 0}
+                    PlacementPolicy{2, Level::Server, stripe}
                 );
                 ASSERT_EQ(slots.size(), 3u);
                 EXPECT_EQ(rawstd_uuid_cmp(&slots.back().ost_id, &both.id), 0);
@@ -433,14 +433,14 @@ TEST(PlacementTest, data_only_backends_cannot_supply_a_witness) {
         EXPECT_THROW(
             rawstor::mdsserver::place_chunk(
                 topology, make_id(), 0,
-                (PlacementPolicy{2, Level::Server, stripe, 0})
+                (PlacementPolicy{2, Level::Server, stripe})
             ),
             std::system_error
         );
         EXPECT_EQ(
             rawstor::mdsserver::place_chunk(
                 topology, make_id(), 0,
-                PlacementPolicy{3, Level::Server, stripe, 0}
+                PlacementPolicy{3, Level::Server, stripe}
             )
                 .size(),
             3u
@@ -484,7 +484,7 @@ TEST(PlacementTest, slots_the_chunk_keeps_are_not_placed_again) {
     for (uint64_t stripe : {uint64_t(0), uint64_t(1), uint64_t(3)}) {
         for (unsigned width : {2u, 3u, 4u}) {
             SCOPED_TRACE(width);
-            PlacementPolicy policy{width, Level::Server, stripe, 5};
+            PlacementPolicy policy{width, Level::Server, stripe};
             auto id = make_id();
             for (uint64_t index = 0; index < 6; ++index) {
                 const auto whole = place_chunk(topology, id, index, policy);
@@ -518,7 +518,7 @@ TEST(PlacementTest, a_chunk_that_keeps_everything_places_nothing) {
     Topology topology;
     add_hosts(topology, 5);
     for (unsigned width : {1u, 2u, 3u}) {
-        PlacementPolicy policy{width, Level::Server, 0, 1};
+        PlacementPolicy policy{width, Level::Server, 0};
         auto id = make_id();
         const auto whole = place_chunk(topology, id, 0, policy);
         ASSERT_EQ(whole.size(), width + (width % 2 == 0));
@@ -531,7 +531,7 @@ TEST(PlacementTest, a_chunk_that_keeps_everything_places_nothing) {
 TEST(PlacementTest, growing_to_an_odd_width_places_only_a_data_slot) {
     Topology topology;
     const auto ids = add_hosts(topology, 4);
-    PlacementPolicy policy{3, Level::Server, STRIPE_ALL, 0};
+    PlacementPolicy policy{3, Level::Server, STRIPE_ALL};
     const auto placed =
         place_chunk(topology, make_id(), 0, policy, {{0, ids[0]}, {1, ids[1]}});
     ASSERT_EQ(placed.size(), 1u);
@@ -563,7 +563,7 @@ TEST(PlacementTest, shrinking_to_an_even_width_places_a_witness) {
     witness.roles = {Role::Witness};
     topology.add(witness);
     for (uint64_t stripe : {uint64_t(0), uint64_t(1), uint64_t(3)}) {
-        PlacementPolicy policy{2, Level::Server, stripe, 0};
+        PlacementPolicy policy{2, Level::Server, stripe};
         const auto placed = place_chunk(
             topology, make_id(), 0, policy, {{0, ids[0]}, {1, ids[1]}}
         );
@@ -577,7 +577,7 @@ TEST(PlacementTest, shrinking_to_an_even_width_places_a_witness) {
 TEST(PlacementTest, placed_slots_of_an_object_local_stripe_repeat) {
     Topology topology;
     const auto ids = add_hosts(topology, 5);
-    PlacementPolicy policy{2, Level::Server, 1, 0};
+    PlacementPolicy policy{2, Level::Server, 1};
     auto id = make_id();
     const auto first =
         place_chunk(topology, id, 0, policy, {{0, ids[0]}, {2, ids[1]}});
@@ -595,8 +595,8 @@ TEST(PlacementTest, placed_slots_of_an_object_local_stripe_repeat) {
 TEST(PlacementTest, kept_members_that_do_not_fit_the_chunk_are_refused) {
     Topology topology;
     const auto ids = add_hosts(topology, 3);
-    PlacementPolicy odd{3, Level::Server, 1, 0};
-    PlacementPolicy even{2, Level::Server, 1, 0};
+    PlacementPolicy odd{3, Level::Server, 1};
+    PlacementPolicy even{2, Level::Server, 1};
     // A witness in a chunk of odd width.
     EXPECT_THROW(
         place_chunk(topology, make_id(), 0, odd, {{3, ids[0]}}),
@@ -654,7 +654,7 @@ TEST(PlacementTest, a_kept_member_of_weight_zero_does_not_refuse_a_witness) {
         rawstd_uuid_from_string(&kept, "00000000-0000-7000-8000-000000000001"),
         0
     );
-    PlacementPolicy policy{2, Level::Server, STRIPE_ALL, 0};
+    PlacementPolicy policy{2, Level::Server, STRIPE_ALL};
     const auto placed =
         place_chunk(topology, make_id(), 0, policy, {{0, kept}});
     ASSERT_EQ(placed.size(), 2u);
@@ -669,7 +669,7 @@ TEST(PlacementTest, a_kept_member_of_weight_zero_does_not_refuse_a_witness) {
 TEST(PlacementTest, placed_slots_stay_in_the_pool_of_a_partial_stripe) {
     Topology topology;
     const auto ids = add_hosts(topology, 9);
-    PlacementPolicy policy{3, Level::Server, 4, 0};
+    PlacementPolicy policy{3, Level::Server, 4};
     auto id = make_id();
     std::set<std::string> used;
     for (uint64_t index = 0; index < 60; ++index) {

@@ -306,7 +306,6 @@ object_descriptor {
     redundancy    = mirror{ copies R } | ec{ data k, parity m },  // width = R | k+m
     failure_domain = ost | server | rack | row | dc,  // level at which slots must differ
     stripe_width  = K | all,               // locality: over how many OSTs spread
-    placement_seed
   },
   project_id,
   revision                              // monotonic, ++ on any layout or descriptor
@@ -356,7 +355,6 @@ classDiagram
       redundancy: mirror R | ec k+m
       failure_domain: ost..dc
       stripe_width
-      placement_seed
     }
     class chunk_layout {
       <<one per chunk>>
@@ -1318,11 +1316,11 @@ the MDS database](migration.md#reconstructing-after-loss-of-the-mds-database).
     chunk whose copies have accepted none, the published record. A record that
     does not name every member the scan has found, or has a member without an
     address, is not used;
-  - `failure_domain`, `stripe_width` and the placement seed are the
-    database's, and so is the logical size where it is the larger one. A chunk
-    past that size, reserved by a resize that has not ended, is left out, the
-    copies the resize has made for it included, unless a copy past the size
-    has accepted a configuration: the resize has then ended since the database
+  - `failure_domain` and `stripe_width` are the database's, and so is the
+    logical size where it is the larger one. A chunk past that size, reserved
+    by a resize that has not ended, is left out, the copies the resize has
+    made for it included, unless a copy past the size has accepted a
+    configuration: the resize has then ended since the database
     was written;
   - `width` is the one every chunk of the scan agrees on, and the database's
     where they differ, a change of it not having ended;

@@ -231,7 +231,7 @@ TEST(RegistrationTest, a_membership_is_resolved_by_its_revision) {
     mds.store().create(
         RawstdUUID{}, RawstdUUID{}, id, 2 * chunk_size, chunk_size,
         rawstor::mdsserver::PlacementPolicy{
-            1, rawstor::mdsserver::Level::OST, 1, 0
+            1, rawstor::mdsserver::Level::OST, 1
         }
     );
     auto layout = mds.store().open(id, RawstdUUID{});
@@ -313,7 +313,7 @@ TEST(RegistrationTest, an_ost_releases_what_an_ended_plan_left_on_it) {
     mds.store().create(
         RawstdUUID{}, RawstdUUID{}, id, chunk_size, chunk_size,
         rawstor::mdsserver::PlacementPolicy{
-            1, rawstor::mdsserver::Level::OST, 1, 0
+            1, rawstor::mdsserver::Level::OST, 1
         }
     );
     auto queue = rawio::Queue::create(64);

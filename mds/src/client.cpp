@@ -129,7 +129,6 @@ encode_object_layout(const Topology& topology, const ObjectLayout& layout) {
     descriptor.revision = layout.descriptor.revision;
     descriptor.policy = RawstorFrameObjPolicy{
         .stripe_width = layout.descriptor.policy.stripe_width,
-        .placement_seed = layout.descriptor.policy.seed,
         .redundancy = RAWSTOR_OBJ_REDUNDANCY_MIRROR,
         .width = static_cast<uint8_t>(layout.descriptor.policy.width),
         .failure_domain =
@@ -650,7 +649,6 @@ rawstd::Task<void> Client::_dispatch(
                 .width = payload.policy.width,
                 .failure_domain = level_of(payload.policy.failure_domain),
                 .stripe_width = payload.policy.stripe_width,
-                .seed = payload.policy.placement_seed,
             };
             ObjectDescriptor descriptor = store.create(
                 owner, uuid_of(payload.idempotency_key), uuid_of(payload.id),

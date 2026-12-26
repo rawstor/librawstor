@@ -18,7 +18,6 @@ struct PlacementPolicy {
     unsigned width;        /* DATA copies per chunk: mirror R | ec k+m */
     Level failure_domain;  /* level at which slots must differ */
     uint64_t stripe_width; /* K; 1 = object-local, STRIPE_ALL = spread */
-    uint64_t seed;
 };
 
 struct PlacementSlot {
