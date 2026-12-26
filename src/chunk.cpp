@@ -857,8 +857,9 @@ private:
     std::optional<Value> _held;
     // The chunks the value held was set on, each with the epoch it was.
     std::map<uint64_t, uint64_t> _chunks;
-    // The values each chunk has been seen with, each with the newest epoch: a
-    // later one does not make an earlier one unseen.
+    // The two values each chunk has been seen with at the newest epochs, each
+    // with that epoch: a later one does not make an earlier one unseen, and
+    // of two, one is the newest that is not the value held, whichever it is.
     std::map<uint64_t, std::map<Value, uint64_t>> _seen;
     // A swap ended with its value on some chunks only.
     bool _lost = false;
@@ -910,10 +911,22 @@ public:
     // The register of the chunk at `offset` holds `data` at `epoch`.
     void check(uint64_t offset, uint64_t epoch, const uint8_t* data) {
         std::lock_guard<std::mutex> guard(_mutex);
-        uint64_t& seen = _seen[offset][_value(data)];
-        seen = std::max(seen, epoch);
-        if (_held && _chunks.count(offset) != 0 && !_is(*_held, data) &&
-            _pending.count(_value(data)) == 0) {
+        std::map<Value, uint64_t>& seen = _seen[offset];
+        uint64_t& newest = seen[_value(data)];
+        newest = std::max(newest, epoch);
+        if (seen.size() > 2) {
+            seen.erase(
+                std::min_element(
+                    seen.begin(), seen.end(), [](const auto& a, const auto& b) {
+                        return a.second < b.second;
+                    }
+                )
+            );
+        }
+        // A record no newer than the value set here tells nothing.
+        auto chunk = _chunks.find(offset);
+        if (_held && chunk != _chunks.end() && epoch > chunk->second &&
+            !_is(*_held, data) && _pending.count(_value(data)) == 0) {
             _fenced.store(true, std::memory_order_release);
         }
         _review();
