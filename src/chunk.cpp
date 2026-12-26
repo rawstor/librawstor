@@ -846,15 +846,16 @@ constexpr auto member_transitions =
 namespace rawstor {
 
 // What this process holds of the user data of an object, shared by all of its
-// chunks and writable handles: the value it set (a successful user_data_cas()).
-// Once a chunk's register is found holding another one, this process has lost
-// what it set, and its writes are refused on every chunk until it sets a value
-// again.
+// chunks and writable handles: the value it set (a successful user_data_cas())
+// and the chunks, by offset, it set it on. Once one of those is found holding
+// another value, this process has lost what it set, and its writes are refused
+// on every chunk until it sets a value again.
 class UserDataHold {
 private:
     using Value = std::array<uint8_t, RAWSTOR_OBJECT_USER_DATA_SIZE>;
     mutable std::mutex _mutex;
     std::optional<Value> _held;
+    std::set<uint64_t> _chunks;
     // The value a swap of this process is putting on the chunks.
     std::optional<Value> _pending;
     std::atomic<bool> _fenced{false};
@@ -864,10 +865,10 @@ private:
     }
 
 public:
-    // A register holds `data`.
-    void check(const uint8_t* data) noexcept {
+    // The register of the chunk at `offset` holds `data`.
+    void check(uint64_t offset, const uint8_t* data) noexcept {
         std::lock_guard<std::mutex> guard(_mutex);
-        if (_held && !_is(*_held, data) &&
+        if (_held && _chunks.count(offset) != 0 && !_is(*_held, data) &&
             !(_pending && _is(*_pending, data))) {
             _fenced.store(true, std::memory_order_release);
         }
@@ -877,11 +878,17 @@ public:
         _pending.emplace();
         memcpy(_pending->data(), desired, _pending->size());
     }
-    // Every chunk holds `value`, set by this process.
-    void hold(const uint8_t* value) noexcept {
+    // This process set `value` on the chunk at `offset`: it holds it, and is no
+    // longer fenced. A value other than the one held, or one held again, is
+    // held on that chunk alone until set on the others.
+    void hold(uint64_t offset, const uint8_t* value) {
         std::lock_guard<std::mutex> guard(_mutex);
+        if (!_held || !_is(*_held, value) || fenced()) {
+            _chunks.clear();
+        }
         _held.emplace();
         memcpy(_held->data(), value, _held->size());
+        _chunks.insert(offset);
         _pending.reset();
         _fenced.store(false, std::memory_order_release);
     }
@@ -897,10 +904,12 @@ public:
     bool fenced() const noexcept {
         return _fenced.load(std::memory_order_acquire);
     }
-    // Whether this process set `value` and has not found it replaced since.
-    bool holds(const uint8_t* value) const noexcept {
+    // Whether this process set `value` on the chunk at `offset` and has not
+    // found it replaced since.
+    bool holds(uint64_t offset, const uint8_t* value) const noexcept {
         std::lock_guard<std::mutex> guard(_mutex);
-        return _held && !fenced() && _is(*_held, value);
+        return _held && !fenced() && _is(*_held, value) &&
+               _chunks.count(offset) != 0;
     }
 };
 
@@ -952,6 +961,8 @@ private:
     // shares the object's (join_hold()).
     std::shared_ptr<UserDataHold> _hold = std::make_shared<UserDataHold>();
     bool _hold_joined = false;
+    // The offset of the chunk this controls.
+    uint64_t _offset = 0;
 
     void _fill_roles(MirrorConfig& configuration) const {
         configuration.roles.resize(_states.size());
@@ -1160,7 +1171,7 @@ public:
             _states[i]->reset(states[i]);
         }
         _size = size;
-        _hold->check(configuration.config.user_data);
+        _hold->check(_offset, configuration.config.user_data);
         _configuration = configuration;
         _unrecorded_stale = unrecorded_stale;
         _valid = true;
@@ -1437,18 +1448,25 @@ public:
         }
         return excluded;
     }
-    // Before the chunk is written through: take the object's `hold`.
-    void join_hold(std::shared_ptr<UserDataHold> hold) noexcept {
+    // Before the chunk is written through: take the object's `hold`, as its
+    // chunk at `offset`.
+    void
+    join_hold(std::shared_ptr<UserDataHold> hold, uint64_t offset) noexcept {
         std::lock_guard<std::mutex> guard(_mutex);
         if (!_hold_joined) {
             _hold = std::move(hold);
+            _offset = offset;
             _hold_joined = true;
         }
+    }
+    void hold_value(const uint8_t* value) { _hold->hold(_offset, value); }
+    bool holds_value(const uint8_t* value) const noexcept {
+        return _hold->holds(_offset, value);
     }
     UserDataHold& hold() const noexcept { return *_hold; }
     bool fenced() const noexcept { return _hold->fenced(); }
     void adopt_locked(const MirrorConfig& configuration) {
-        _hold->check(configuration.config.user_data);
+        _hold->check(_offset, configuration.config.user_data);
         _configuration = configuration;
     }
     void announce_resync_locked(const MirrorConfig& configuration) {
@@ -2149,7 +2167,7 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     // Every writable live open shares what this process holds of the object's
     // user data, with a control of its own too.
     if (rawstd_uuid_is_nil(&version_id) && (flags & RAWSTOR_READONLY) == 0) {
-        control->join_hold(shared_hold(id));
+        control->join_hold(shared_hold(id), offset);
     }
     co_await control->lock_transition(queue);
     control->retain();
@@ -3191,7 +3209,7 @@ rawstd::Task<bool> Chunk::_user_data_change(
             // Holding the value first: taking over the decision that set it
             // must not find it replaced.
             if (matched && desired != nullptr) {
-                c.hold().hold(desired);
+                c.hold_value(desired);
             }
             if (decided.config.epoch > c.epoch_locked()) {
                 _adopt_locked(decided);
@@ -3331,7 +3349,7 @@ rawstd::Task<bool> Chunk::user_data_accept(
 
 bool Chunk::user_data_held(const uint8_t* value) const {
     std::lock_guard<std::mutex> guard(_control->mutex());
-    return _control->hold().holds(value);
+    return _control->holds_value(value);
 }
 
 void Chunk::user_data_begin(const uint8_t* desired) {
@@ -3341,7 +3359,7 @@ void Chunk::user_data_begin(const uint8_t* desired) {
 
 void Chunk::user_data_commit(const uint8_t* desired) {
     std::lock_guard<std::mutex> guard(_control->mutex());
-    _control->hold().hold(desired);
+    _control->hold_value(desired);
 }
 
 void Chunk::user_data_abandon(bool replaced) {

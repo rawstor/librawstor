@@ -350,8 +350,9 @@ the process (`WRITE`, `WRITE_ZEROES`, `DISCARD` and `FLUSH`) fails with
 not held to any and takes every decision over as before.
 
 What a process holds is the object's, shared by all of its chunks and writable
-handles: once any of them shows another value -- a read of the value through the
-first chunk, say -- the writes through every one are refused.
+handles: once a chunk it set the value on shows another one -- a read of the
+value through the first chunk, say -- the writes to every chunk are refused. A
+chunk it has not set it on, one a resize added say, takes nothing from it.
 
 The epoch is a chunk's own, so a writer learns of a new value from a chunk once
 that chunk's register has moved to it, and not before. For an object of several

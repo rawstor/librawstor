@@ -1973,6 +1973,69 @@ TEST(ObjectTest, mds_user_data_lost_on_one_chunk_is_lost_on_all) {
     }
 }
 
+// A value set through one chunk alone is not taken for the whole object's: a
+// confirmation through the object still sets it on the other chunks.
+TEST(ObjectTest, mds_user_data_set_on_one_chunk_is_not_held_on_all) {
+    UserDataObject o(8822, 8823);
+    std::string chunk_target;
+    ASSERT_EQ(
+        resolve_chunk_target(*o.queue, o.target_string, 0, chunk_target), 0
+    );
+    rawstor::Target single(rawstd::URI::uriv(chunk_target.c_str()));
+    auto chunk = run(*o.queue, single.open(*o.queue, 0));
+    uint8_t current[RAWSTOR_OBJECT_USER_DATA_SIZE];
+    uint64_t epoch = 0;
+    ASSERT_TRUE(
+        run(*o.queue, chunk->user_data_cas(o.zero, o.first, current, &epoch))
+    );
+
+    EXPECT_TRUE(run(
+        *o.queue, o.object->user_data_cas(o.first, o.first, current, &epoch)
+    ));
+    for (size_t i = 0; i < UserDataObject::chunks; ++i) {
+        EXPECT_EQ(
+            memcmp(o.meta(i).config.user_data, o.first, sizeof(o.first)), 0
+        ) << i;
+    }
+    run(*o.queue, chunk->close());
+}
+
+// A chunk that has not had the value yet, as one a resize adds, takes nothing
+// from the holder; the next confirmation sets the value there too.
+TEST(ObjectTest, mds_user_data_holder_writes_a_chunk_added_by_a_resize) {
+    UserDataObject o(8824, 8825);
+    uint8_t current[RAWSTOR_OBJECT_USER_DATA_SIZE];
+    uint64_t epoch = 0;
+    ASSERT_TRUE(
+        run(*o.queue, o.object->user_data_cas(o.zero, o.first, current, &epoch))
+    );
+    const uint64_t added = UserDataObject::chunks * UserDataObject::chunk_size;
+    ASSERT_EQ(
+        object_resize(
+            *o.queue, o.target_string, added + UserDataObject::chunk_size
+        ),
+        0
+    );
+    auto grown = run(*o.queue, o.target->open(*o.queue, 0));
+
+    const std::string data(16, 'x');
+    EXPECT_EQ(
+        run(*o.queue, grown->pwrite(data.data(), data.size(), added, false)),
+        data.size()
+    );
+    EXPECT_TRUE(
+        run(*o.queue, grown->user_data_cas(o.first, o.first, current, &epoch))
+    );
+    EXPECT_EQ(
+        memcmp(
+            o.meta(UserDataObject::chunks).config.user_data, o.first,
+            sizeof(o.first)
+        ),
+        0
+    );
+    run(*o.queue, grown->close());
+}
+
 TEST(ObjectMetaTest, chunk_uris_do_not_probe_for_witness_records) {
     rawstor::tests::ObjectEnv env(8796, 8797);
     std::string uri =

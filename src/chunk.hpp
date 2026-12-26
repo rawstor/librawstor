@@ -719,8 +719,8 @@ public:
     user_data_accept(const uint8_t* desired, uint8_t* current, uint64_t* epoch);
     rawstd::Task<void> user_data_unlock();
 
-    // Whether this process set `value` on the chunks of this object and has not
-    // found it replaced since: what a confirmation of `value` relies on.
+    // Whether this process set `value` on this chunk and has not found it
+    // replaced since: what a confirmation of `value` relies on.
     bool user_data_held(const uint8_t* value) const;
     // A swap over all chunks of an object is about to set `desired`
     // (user_data_begin()), has set it on all of them (user_data_commit()), or
