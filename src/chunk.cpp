@@ -873,6 +873,18 @@ private:
     static bool _is(const Value& value, const uint8_t* data) noexcept {
         return memcmp(value.data(), data, value.size()) == 0;
     }
+    // With _mutex held: whether a chunk the value is held on has been seen
+    // with another one since it was set there.
+    bool _replaced() const noexcept {
+        return std::any_of(
+            _chunks.begin(), _chunks.end(), [&](const auto& chunk) {
+                auto seen = _seen.find(chunk.first);
+                return seen != _seen.end() &&
+                       seen->second.epoch > chunk.second &&
+                       seen->second.value != *_held;
+            }
+        );
+    }
     static Value _value(const uint8_t* data) noexcept {
         Value value;
         memcpy(value.data(), data, value.size());
@@ -915,13 +927,7 @@ public:
             _chunks[offset] = epoch;
         }
         _lost = false;
-        const bool replaced =
-            std::any_of(_chunks.begin(), _chunks.end(), [&](const auto& chunk) {
-                auto seen = _seen.find(chunk.first);
-                return seen != _seen.end() &&
-                       seen->second.epoch > chunk.second &&
-                       seen->second.value != *_held;
-            });
+        const bool replaced = _replaced();
         _fenced.store(replaced, std::memory_order_release);
     }
     // The swap that began with `desired` is over. With `replaced`, it ends
@@ -936,6 +942,10 @@ public:
         auto it = _pending.find(_value(desired));
         if (it != _pending.end()) {
             _pending.erase(it);
+        }
+        // What was let pass as the value of this swap counts now.
+        if (_held && _replaced()) {
+            _fenced.store(true, std::memory_order_release);
         }
     }
     bool fenced() const noexcept {

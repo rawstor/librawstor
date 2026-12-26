@@ -14,7 +14,7 @@ separately.
 | A copy's record carries the register: `promised`, `accepted`, and `resync_owner` in the configuration | 1 | ✅ | `src/blk_backend.cpp` (`meta_encode()`) |
 | `SYNC_PREPARE` / `SYNC_ACCEPT` on every member, reply carries the actual record | 1 | ✅ | `src/slot.cpp`, `ost/src/client.cpp` (`_sync`), `rawstor_target_sync_prepare()` / `_accept()` |
 | Each member persists only its own role; prepare reconstructs the role vector | 2 | ✅ | `role`, `Chunk::RegisterTransport::recover()` |
-| Role changes require a higher epoch | 2 | ✅ | `Slot::_sync_accept()`, `ObjectStore::sync_accept()`, `Chunk::_decide()` |
+| Role and user data changes require a higher epoch | 2 | ✅ | `Slot::_sync_accept()`, `ObjectStore::sync_accept()`, `Chunk::_decide()` |
 | Local `HEALING` role preserves the quorum during repair and clears only its own `LOST` on completion | 2 | ✅ | `RawstorObjectConfig.role`, `src/slot.cpp` (`clears_lost()`) |
 | One record lock and one writer count per copy in a process (`Slot::CopyState`) | 1 | ✅ | `src/slot.cpp` |
 | Copies keep their own `DIRTY` / `CLEAN`; `LOST`; `LEAVE`; `rawstor_object_abandon()` | 1 | ✅ | [Mirroring](mirroring.md#dirty-clean-and-lost) |
@@ -164,7 +164,7 @@ Every copy's record keeps, next to its own `state`:
 |---|---|
 | `promised` | Highest ballot this member promised |
 | `accepted` | Ballot under which the value below was accepted |
-| value: `epoch` | Configuration epoch; a role change requires a higher epoch |
+| value: `epoch` | Configuration epoch; a role or user data change requires a higher epoch |
 | value: `sync_history[5]` | Sync-set identity and lineage; membership changes advance both the sync ID and epoch |
 | `role` | This member's role at its recorded epoch, persisted independently of other members' roles |
 | value: `resync_owner` | The resync or heal owner, 0 when none: the proposer running it (high 48 bits) and the number of the run (low 16 bits), which is new with every recovery run |
@@ -192,7 +192,7 @@ Two requests, each persisted with fsync before the reply:
   not below `promised` and above `accepted`, setting
   `promised = max(ballot, next)`, `accepted = ballot`. The proposed epoch
   must be at least the recorded epoch, and a change of the receiver's role
-  requires a strictly higher epoch.
+  or of the user data requires a strictly higher epoch.
 
 **Every reply carries the member's actual record** -- `promised`,
 `accepted`, the value, the live writer count -- whether the request

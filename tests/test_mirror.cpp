@@ -6107,6 +6107,24 @@ TEST(MirrorUserDataTest, replaced_holder_is_refused_on_every_handle) {
     object_close_clean(queue, other);
 }
 
+// The user data is what writers are fenced by: a member takes another value
+// only at a higher epoch.
+TEST(MirrorUserDataTest, another_value_takes_a_higher_epoch) {
+    Queue queue(16);
+    Members members(1, "00000000-0000-7000-8000-0000000000e9");
+    ASSERT_EQ(target_create(queue, members.target_all(), mirror_spec(1)), 0);
+
+    RawstorObjectMeta before{};
+    ASSERT_EQ(target_meta(queue, members.target(0), &before), 0);
+    RawstorObjectConfig decided = before.config;
+    const UserData theirs = user_data_of(50);
+    memcpy(decided.user_data, theirs.data(), theirs.size());
+    EXPECT_NE(target_set_config(queue, members.target(0), decided), 0);
+
+    ++decided.epoch;
+    EXPECT_EQ(target_set_config(queue, members.target(0), decided), 0);
+}
+
 // Setting nothing, a process is not fenced by another writer's decision.
 TEST(MirrorUserDataTest, process_that_set_nothing_is_not_refused) {
     Queue queue(16);
