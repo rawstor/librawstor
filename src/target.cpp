@@ -1536,11 +1536,13 @@ rawstd::Task<rawstor::MigrateResult> run_operation(
         const rawstor::mds::WireShape shape = co_await slot->resolve_shape(id);
         const uint64_t size = shape.size;
         const uint64_t chunk_size = shape.chunk_size;
-        if (chunk_size == 0 || size == 0) {
+        if (size == 0) {
             RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
         }
+        // A chunk_size of 0 is one chunk that spans the object.
+        const uint64_t step = chunk_size != 0 ? chunk_size : size;
         std::vector<uint64_t> offsets;
-        for (uint64_t offset = 0; offset < size; offset += chunk_size) {
+        for (uint64_t offset = 0; offset < size; offset += step) {
             offsets.push_back(offset);
         }
         const size_t width = std::max(1u, parallel);

@@ -964,6 +964,40 @@ TEST_F(ObjectStoreTest, resize_rejects_zero_size) {
     EXPECT_THROW(resize(store, id, 0), std::system_error);
 }
 
+TEST_F(ObjectStoreTest, a_chunk_size_of_zero_is_one_chunk_of_any_size) {
+    ObjectStore& store = make_store();
+    RawstdUUID id = make_id();
+    const uint64_t size = 3 * chunk_size + 4096;
+    store.create(RawstdUUID{}, RawstdUUID{}, id, size, 0, make_policy(1));
+
+    ObjectLayout live = store.open(id, RawstdUUID{});
+    EXPECT_EQ(live.descriptor.logical_size, size);
+    EXPECT_EQ(live.descriptor.chunk_size, 0u);
+    ASSERT_EQ(live.chunks.size(), 1u);
+
+    const RawstdUUID version_id = make_id();
+    create_version(
+        store, id, version_id, {copy_of(store, id, 0, live.chunks[0][0].ost_id)}
+    );
+    EXPECT_EQ(store.open(id, version_id).chunks.size(), 1u);
+
+    EXPECT_EQ(errno_of([&] { resize(store, id, 2 * size); }), EINVAL);
+    EXPECT_EQ(store.open(id, RawstdUUID{}).descriptor.logical_size, size);
+}
+
+TEST_F(ObjectStoreTest, a_chunk_size_of_one_is_refused) {
+    ObjectStore& store = make_store();
+    EXPECT_EQ(
+        errno_of([&] {
+            store.create(
+                RawstdUUID{}, RawstdUUID{}, make_id(), chunk_size, 1,
+                make_policy(1)
+            );
+        }),
+        EINVAL
+    );
+}
+
 TEST_F(ObjectStoreTest, remove_deletes_object) {
     ObjectStore& store = make_store();
     RawstdUUID id = make_id();
@@ -1777,6 +1811,35 @@ TEST_F(ObjectStoreTest, reconstruct_defaults_the_policy_no_copy_has) {
     EXPECT_EQ(
         layout.descriptor.policy.stripe_width, rawstor::mdsserver::STRIPE_ALL
     );
+}
+
+TEST_F(ObjectStoreTest, reconstruct_takes_the_size_of_a_one_chunk_object) {
+    ObjectStore& store = make_store();
+    const RawstdUUID id = make_id();
+    const uint64_t size = chunk_size + 4096;
+    RawstorObjectMeta meta = make_meta(size, 1);
+    meta.spec.chunk_size = 0;
+    store.reconstruct({ScanRecord{make_id(), id, 0, meta}});
+
+    const ObjectLayout layout = store.open(id, RawstdUUID{});
+    EXPECT_EQ(layout.descriptor.logical_size, size);
+    EXPECT_EQ(layout.descriptor.chunk_size, 0u);
+    EXPECT_EQ(layout.chunks.size(), 1u);
+}
+
+TEST_F(ObjectStoreTest, reconstruct_rejects_one_chunk_copies_of_two_sizes) {
+    ObjectStore& store = make_store();
+    const RawstdUUID id = make_id();
+    RawstorObjectMeta first = make_meta(chunk_size, 1);
+    first.spec.chunk_size = 0;
+    RawstorObjectMeta second = first;
+    second.spec.size += 4096;
+    std::vector<ScanRecord> records{
+        ScanRecord{make_id(), id, 0, first},
+        ScanRecord{make_id(), id, 0, second},
+    };
+
+    EXPECT_EQ(errno_of([&] { store.reconstruct(records); }), EINVAL);
 }
 
 TEST_F(ObjectStoreTest, reconstruct_rebuilds_multi_chunk_object) {

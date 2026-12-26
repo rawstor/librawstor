@@ -810,7 +810,8 @@ struct RawstorFrameObjPolicy {
 
 /*
  * chunk_shift is log2(chunk_size), like RawstorFrameAllocatePayload's:
- * an mds:// object's chunk_size is always a nonzero power of two.
+ * 0 is one chunk that spans the object, any other chunk_size a power of two
+ * above 1.
  */
 struct RawstorFrameObjCreatePayload {
     uint8_t account_id[16];

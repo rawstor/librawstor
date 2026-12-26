@@ -192,8 +192,22 @@ constexpr const char* SCHEMA =
 // The releases of its own witness the MDS does in one clean_up().
 constexpr unsigned int clean_up_batch = 256;
 
+// A chunk_size of 0 is one chunk that spans the object, whatever its size.
 uint64_t nchunks_of(uint64_t logical_size, uint64_t chunk_size) {
-    return (logical_size + chunk_size - 1) / chunk_size;
+    return chunk_size == 0 ? 1 : (logical_size + chunk_size - 1) / chunk_size;
+}
+
+uint64_t chunk_index_of(uint64_t offset, uint64_t chunk_size) {
+    return chunk_size == 0 ? 0 : offset / chunk_size;
+}
+
+bool chunk_boundary(uint64_t offset, uint64_t chunk_size) {
+    return chunk_size == 0 ? offset == 0 : offset % chunk_size == 0;
+}
+
+// 1 is refused: the wire carries log2(chunk_size), where 0 means "one chunk".
+bool chunk_size_valid(uint64_t chunk_size) {
+    return chunk_size != 1 && (chunk_size & (chunk_size - 1)) == 0;
 }
 
 void validate_geometry(uint64_t logical_size, uint64_t chunk_size) {
@@ -202,11 +216,11 @@ void validate_geometry(uint64_t logical_size, uint64_t chunk_size) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
     /* architecture.md: the chunk size must be a power of two. */
-    if (chunk_size == 0 || (chunk_size & (chunk_size - 1)) != 0) {
+    if (!chunk_size_valid(chunk_size)) {
         rawstd_error("Chunk size is not a power of two\n");
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
-    if (logical_size % chunk_size != 0) {
+    if (chunk_size != 0 && logical_size % chunk_size != 0) {
         rawstd_error("Object size is not a multiple of chunk size\n");
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
@@ -1343,6 +1357,12 @@ Operation ObjectStore::operation_start(
             }
         }
         if (ask.type == OperationType::resize) {
+            // A resize adds whole chunks, and this object has no chunk size
+            // to add them by.
+            if (descriptor.chunk_size == 0) {
+                rawstd_error("A one-chunk object cannot be resized\n");
+                RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+            }
             validate_geometry(ask.size, descriptor.chunk_size);
             /* Grow-only in v1: shrink interacts with GC and versions. */
             if (ask.size < descriptor.logical_size) {
@@ -1956,7 +1976,7 @@ Plan ObjectStore::plan_create(
     drop_old_plans(*_db);
 
     const ObjectDescriptor descriptor = _descriptor(object);
-    if (offset % descriptor.chunk_size != 0 ||
+    if (!chunk_boundary(offset, descriptor.chunk_size) ||
         offset >= descriptor.logical_size) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
     }
@@ -2214,7 +2234,8 @@ Plan ObjectStore::plan_create(
         // Reserve an explicit migration destination before filling gaps.
         kept.insert(kept.end(), added.begin(), added.end());
         auto placed = place_chunk(
-            pool, object, offset / descriptor.chunk_size, policy, kept
+            pool, object, chunk_index_of(offset, descriptor.chunk_size), policy,
+            kept
         );
         added.insert(added.end(), placed.begin(), placed.end());
     }
@@ -3381,13 +3402,16 @@ ObjectLayout ObjectStore::_open_layout(
     select->bind_blob(1, row_id.bytes, sizeof(row_id.bytes));
     if (live) {
         // Past the size are the chunks a resize has reserved.
-        select->bind_int64(2, nchunks * chunk_size);
+        select->bind_int64(
+            2,
+            chunk_size == 0 ? ret.descriptor.logical_size : nchunks * chunk_size
+        );
     }
 
     while (select->step()) {
         uint64_t offset = select->column_int64(0);
-        uint64_t index = offset / chunk_size;
-        if (index >= nchunks || offset % chunk_size != 0) {
+        uint64_t index = chunk_index_of(offset, chunk_size);
+        if (index >= nchunks || !chunk_boundary(offset, chunk_size)) {
             rawstd_error("MDS store: invalid chunk offset\n");
             RAWSTD_THROW_SYSTEM_ERROR(EIO);
         }
@@ -3439,7 +3463,7 @@ MembershipRecord ObjectStore::membership(
     std::lock_guard<std::recursive_mutex> lock(_mutex);
     Transaction tx(*_db, db::TransactionMode::read);
     ObjectDescriptor descriptor = _descriptor(id);
-    if (offset % descriptor.chunk_size != 0 ||
+    if (!chunk_boundary(offset, descriptor.chunk_size) ||
         offset >= descriptor.logical_size) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
     }
@@ -3768,6 +3792,8 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
     std::lock_guard<std::recursive_mutex> lock(_mutex);
     struct Object {
         uint64_t chunk_size;
+        // The size of the object, for a chunk_size of 0: its copies' size.
+        uint64_t size;
         unsigned width = 0;
         std::map<uint64_t, ScannedChunk> chunks;
     };
@@ -3895,14 +3921,16 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
         Object& o = it->second;
         if (fresh) {
             o.chunk_size = r.meta.spec.chunk_size;
-            if (o.chunk_size == 0 || (o.chunk_size & (o.chunk_size - 1)) != 0 ||
-                r.meta.spec.width == 0) {
+            o.size = r.meta.spec.size;
+            if (!chunk_size_valid(o.chunk_size) ||
+                (o.chunk_size == 0 && o.size == 0) || r.meta.spec.width == 0) {
                 rawstd_error(
                     "reconstruct: %s: malformed stored identity\n", obj_str
                 );
                 RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
             }
-        } else if (o.chunk_size != r.meta.spec.chunk_size) {
+        } else if (o.chunk_size != r.meta.spec.chunk_size ||
+                   (o.chunk_size == 0 && o.size != r.meta.spec.size)) {
             rawstd_error(
                 "reconstruct: %s: identity conflicts with its object\n", obj_str
             );
@@ -3919,7 +3947,7 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
             o.width = r.meta.spec.width;
         }
 
-        if (r.offset % o.chunk_size != 0 ||
+        if (!chunk_boundary(r.offset, o.chunk_size) ||
             r.offset > UINT64_MAX - o.chunk_size) {
             rawstd_error("reconstruct: %s: invalid chunk offset\n", obj_str);
             RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
@@ -4022,11 +4050,13 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
             }
         }
 
-        uint64_t logical_size = o.chunks.rbegin()->first + o.chunk_size;
+        uint64_t logical_size = o.chunk_size == 0
+                                    ? o.size
+                                    : o.chunks.rbegin()->first + o.chunk_size;
         if (known) {
             logical_size = std::max(logical_size, known->logical_size);
         }
-        uint64_t nchunks = logical_size / o.chunk_size;
+        uint64_t nchunks = nchunks_of(logical_size, o.chunk_size);
         if (o.chunks.size() < nchunks) {
             rawstd_error(
                 "reconstruct: %s: no surviving copy of %llu of %llu "
@@ -4578,7 +4608,7 @@ std::vector<VersionMember> ObjectStore::remove_version(
         while (select->step()) {
             VersionMember member{};
             member.logical_index =
-                select->column_int64(0) / descriptor.chunk_size;
+                chunk_index_of(select->column_int64(0), descriptor.chunk_size);
             select->column_uuid(1, &member.ost_id);
             ret.push_back(member);
         }

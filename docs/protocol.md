@@ -845,8 +845,8 @@ ObjDescriptor's `nchunks` stays aligned.
 
 ### ObjCreate — 68 bytes
 
-`chunk_shift` is `log2(chunk_size)`; an mds:// object's `chunk_size` is always
-a nonzero power of two, so 0 (and anything from 64 on) is rejected.
+`chunk_shift` is `log2(chunk_size)`; 0 is one chunk that spans the object, and
+anything from 64 on is rejected.
 
 ```text
      +0         +1         +2         +3         +4         +5         +6         +7

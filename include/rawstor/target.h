@@ -60,10 +60,10 @@ enum RawstorMemberRole {
  * Use 1 for an ordinary single-copy object or the desired data redundancy
  * for an mds:// object. Zero is refused. chunk_size, when nonzero, must be a
  * power of two and size a multiple of it (@c -EINVAL otherwise): every chunk is
- * exactly chunk_size. It is mandatory for an mds:// object, and for a
- * target string naming more than one chunk's own uris (see
- * docs/concepts.md); 0 means one chunk spans the whole object, which then
- * can't be resized (rawstor_target_resize() only ever adds whole chunks).
+ * exactly chunk_size. It is mandatory for a target string naming more than
+ * one chunk's own uris (see docs/concepts.md); 0 means one chunk spans the
+ * whole object, which then can't be resized (rawstor_target_resize() only
+ * ever adds whole chunks). An mds:// object's chunk_size cannot be 1.
  *
  * When used with rawstor_target_spec(), the fields are filled with the
  * actual shape of the existing object: its size in bytes, the number of

@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - OST clients and servers can use RDMA for reads and writes on a trusted storage network.
 - An mds:// object opened for writing replaces the members `rawstor-mds` has no address for by itself.
+- An mds:// object can be created with `chunk_size` 0, one chunk of any size that cannot be resized; upgrade `rawstor-mds` and clients together.
 
 ### Changed
 

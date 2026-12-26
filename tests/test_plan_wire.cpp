@@ -1181,11 +1181,13 @@ struct MirroredObject {
 
     MirroredObject(
         unsigned int width, unsigned int mds_port, unsigned int plan_lease = 0,
-        uint64_t size = chunk_size
+        uint64_t size = chunk_size,
+        // One chunk that spans the object, with a chunk_size of 0.
+        bool whole = false
     ) :
         env(mds_port, mds_port + 1, extra(dirs), plan_lease) {
         spec.size = size;
-        spec.chunk_size = size;
+        spec.chunk_size = whole ? 0 : size;
         spec.width = width;
         spec.failure_domain = RAWSTOR_OBJ_DOMAIN_OST;
         rawstd_uuid_to_string(&id, &text);
@@ -1375,6 +1377,29 @@ TEST(MirrorMoveTest, the_witness_of_a_mirrored_chunk_is_replaced) {
 // 2 -> 3 copies: a copy is added and the witness, not needed any more, goes.
 TEST(MirrorMoveTest, a_third_copy_replaces_the_witness) {
     mirrors_change(2, 3, 3, 8888);
+}
+
+// A chunk_size of 0 goes through a move and a change of the number of copies,
+// with a size that is not a power of two.
+TEST(MirrorMoveTest, a_one_chunk_object_of_any_size_is_moved_and_remirrored) {
+    MirroredObject o(2, 18240, 0, (5u << 20) + 4096, true);
+    const std::string leaving =
+        rawstor::mds::slot_location(o.layout().slots.at(0)).str();
+
+    const rawstor::MigrateResult moved =
+        run(*o.queue, rawstor::Target(rawstd::URI::uriv(o.object.c_str()))
+                          .migrate(*o.queue, leaving, {}, 1, 1, {}, {}));
+    EXPECT_EQ(moved.moved, 1u);
+    EXPECT_TRUE(moved.failed.empty());
+    o.check_whole(o.layout());
+
+    write(*o.queue, o.object, "mirror");
+    const rawstor::MigrateResult changed =
+        run(*o.queue, rawstor::Target(rawstd::URI::uriv(o.object.c_str()))
+                          .mirrors(*o.queue, 3, 1, 1, {}, {}));
+    EXPECT_EQ(changed.moved, 1u);
+    EXPECT_TRUE(changed.failed.empty());
+    o.check_whole(o.layout());
 }
 
 // A version outlives the copies it was taken over: it is read from the fewer

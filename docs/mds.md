@@ -454,6 +454,13 @@ does the wrong thing. So every mutating request is made idempotent:
     request to that member.
   - *version remove*: destroys the replayed member set.
 
+### One-chunk objects
+
+An object created with `chunk_size = 0` is a single chunk at offset 0, as long
+as the object, of any size. Its copies record `chunk_size = 0`, and it cannot
+be resized (`-EINVAL`): a resize adds whole chunks. A `chunk_size` of 1 is
+refused, since the wire carries its logarithm.
+
 ### Resize
 
 An object grows by a `RESIZE` [operation](migration.md#resize), so that its
@@ -1349,8 +1356,9 @@ the MDS database](migration.md#reconstructing-after-loss-of-the-mds-database).
   previous owner. The MDS logs and skips an object if current members
   disagree on ownership. A scan cannot finish a partial transfer.
 - The highest observed offset plus `chunk_size` gives the reconstructed
-  logical size of an object the database does not have. A scan alone cannot detect missing trailing chunks or an
-  object with no surviving records. An allocation's physical size may be
+  logical size of an object the database does not have; with a `chunk_size` of
+  0 it is the size its copies record, which must agree. A scan alone cannot
+  detect missing trailing chunks or an object with no surviving records. An allocation's physical size may be
   rounded up by LVM or ZFS and does not determine the object size.
 - Version records are skipped (stage 2); the full MDS serving the
   same `LIST` + per-object `META` scan from its own index (the scrub
