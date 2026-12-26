@@ -430,6 +430,13 @@ public:
         const std::function<void(uint64_t done, uint64_t total)>& progress
     ) const;
 
+    // Replaces the members the MDS has no address for: mirrors() to the width
+    // the object has when the MDS starts the change.
+    rawstd::Task<MigrateResult> heal(
+        rawio::Queue& queue, unsigned int parallel, unsigned int attempts,
+        const std::function<bool()>& cancelled
+    ) const;
+
     // Makes `account` the owner of the object (docs/accounts.md): of every
     // member's own record and the MDS layout for an mds:// target. EINVAL for
     // the nil account. Repeating it after a failure finishes the job.

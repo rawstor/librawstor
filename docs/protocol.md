@@ -1170,9 +1170,9 @@ it for a plan lease, extended by the calls about its plans: the same ask under
 another id is `-EAGAIN` while the lease holds, and once it has lapsed takes the
 operation over under its id, after which the earlier one is `-ESTALE`: the
 plans in flight get the next `generation`, with no lease. A resize
-is held by nobody and keeps its id. A migration and a drain are started, aborted and finished by an
-administrator only (`-EACCES`). `OBJ_OPERATION_ABORT` and `_FINISH` answer with
-it too; `_FINISH` is
+is held by nobody and keeps its id. A drain is started, aborted and finished by
+an administrator only (`-EACCES`). `OBJ_OPERATION_ABORT` and `_FINISH` answer
+with it too; `_FINISH` is
 `-EBUSY` while a plan is in flight, and `-EINVAL` for a running `MIRRORS` that
 not every chunk has the width of yet.
 A `RESIZE` to the size the object has is answered with `state` done and starts
@@ -1209,8 +1209,9 @@ operation commands (`idempotency_key` nil). `id` is the object;
 2, `DRAIN` = 3 or `RESIZE` = 4; `state` is `RUNNING` = 1, `ABORTING` = 2 or `DONE` = 3.
 `from_ost` and `to_ost` are the entries of a `MIGRATE` or `DRAIN`, `width` the
 data copies a `MIRRORS` asks for and `size` the bytes a `RESIZE` grows the
-object to; what a type does not use is nil or 0. `account_id` is answered: the
-owner of the object.
+object to; what a type does not use is nil or 0. A `MIRRORS` of `width` 0 asks
+for as many copies as the object has when the MDS starts it, and is answered
+with that number. `account_id` is answered: the owner of the object.
 
 A request may name an entry by its location URI instead of its id: the id is
 then nil, and `from_len` or `to_len` bytes follow the payload, not

@@ -64,7 +64,8 @@ document's own numbering (see [Implementation stages](#implementation-stages)).
 - An account is untrusted: it must not read, write, list or delete another
   account's objects, and must not learn that they exist.
 - The provider's `admin` principal is trusted with the data of every account:
-  it reads and writes any object, which is what a migration or a drain needs.
+  it reads and writes any object, which is what a migration or a drain of another
+  account's object needs.
   Its key deserves the protection of all the data it opens.
 - An OST/MDS host administrator (or someone who steals a disk) is untrusted
   with respect to account **data** (stage 6). They are trusted with
@@ -366,8 +367,8 @@ MDS commands:
 | `LIST_VERSIONS` | `reader` | — | — | yes |
 | `LIST` | default role grants `read`; answers only the certificate account | — | — | yes: any account or all |
 | `OBJ_CREATE`, `OBJ_REMOVE`, `OBJ_BEGIN_VERSION`, `OBJ_COMMIT_VERSION`, `OBJ_REMOVE_VERSION` | `manager` | — | — | yes |
-| `OBJ_OPERATION_*` of a resize or a change of the number of mirrors, `OBJ_PLAN_*` | `manager` of the object; of a plan, of its object | — | — | yes |
-| `OBJ_OPERATION_*` of a migration or a drain, which choose locations | — | — | — | yes |
+| `OBJ_OPERATION_*` of a resize, a change of the number of mirrors or a migration, `OBJ_PLAN_*` | `manager` of the object; of a plan, of its object | — | — | yes |
+| `OBJ_OPERATION_*` of a `DRAIN` | — | — | — | yes |
 | `ALLOCATE`, `RELEASE`, `META`, `SET_OWNER`, `SYNC_PREPARE`, `SYNC_ACCEPT` on a witness hosted by the MDS | as the same command on an OST (`SYNC_*`: `write`), by certificate | — | — | as on an OST |
 | `LOCATION_INFO`, `LIST_LOCATIONS` | — | — | — | yes |
 | `OBJ_TRANSFER` (changes the owner of an object) | — | — | — | yes |
@@ -375,8 +376,9 @@ MDS commands:
 | `OST_RELEASES`, `OST_RELEASED` (the copies ended plans left on the OST) | — | yes: its own id only | — | — |
 
 A provider `admin` has the data access of a writer to the objects of every
-account: a migration or a drain copies data as one more writer of the chunk
-([Migration](migration.md#executor)), and the same certificate reads and writes
+account: a change of a chunk's members that it runs copies data as one more
+writer of the chunk ([Migration](migration.md#executor)), and the same
+certificate reads and writes
 any object outside of one. Snapshots stay immutable for it too. `ost` and `mds`
 principals never open an object, so they read and write no data. `admin` also
 uses the membership register to initialize newly created objects and to manage

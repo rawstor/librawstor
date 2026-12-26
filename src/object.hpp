@@ -96,23 +96,41 @@ protected:
     class Operation;
     class Ticket;
 
+    // The run that replaces the members the MDS has no address for. Held by
+    // the run too, as ending it may resume a close() that ends the object.
+    struct Healing {
+        bool started = false;
+        bool closing = false;
+        rawstd::Gate gate;
+    };
+
     // The writes and all the operations of the object, whichever Chunk runs
     // them and across their repeats: a flush() waits for the former, a
     // close() for the latter. Held by every ticket too, as finishing one may
     // resume a close() that ends the object.
     std::shared_ptr<rawstd::OrderedBarrier> _writes;
     std::shared_ptr<Operations> _operations;
+    std::shared_ptr<Healing> _healing;
+    // Whether the object heals itself: one opened for writing, with no flags.
+    bool _heals;
 
     Object(
         rawio::Queue& queue, const RawstdUUID& id, const RawstdUUID& version_id,
-        uint64_t size
+        uint64_t size, bool heals = false
     ) :
         _queue(queue),
         _id(id),
         _version_id(version_id),
         _size(size),
         _writes(std::make_shared<rawstd::OrderedBarrier>()),
-        _operations(std::make_shared<Operations>()) {}
+        _operations(std::make_shared<Operations>()),
+        _healing(std::make_shared<Healing>()),
+        _heals(heals) {}
+
+    // Starts the run, once for the object, if `chunk` of an mds:// object has
+    // a member without an address. It goes on beside the object's I/O, and a
+    // close() cancels it.
+    void _heal(const Chunk& chunk);
 
     enum class IO { Read, Write, Flush };
 
@@ -189,7 +207,7 @@ private:
     // it never needs to remember its own locations past this call.
     SingleChunkObject(
         rawio::Queue& queue, const RawstdUUID& id, const RawstdUUID& version_id,
-        uint64_t size, std::unique_ptr<Chunk> chunk
+        uint64_t size, int flags, std::unique_ptr<Chunk> chunk
     );
 
     friend class Target;

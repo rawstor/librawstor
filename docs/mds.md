@@ -1309,12 +1309,31 @@ the MDS database](migration.md#reconstructing-after-loss-of-the-mds-database).
   case: that one record is skipped (logged), the same "salvage the readable
   copies" tolerance the next bullet's degraded-chunk handling already relies
   on.
-- **The layout is restored, the policy knobs are not.** `failure_domain`,
-  `stripe_width` and the placement seed are deliberately not persisted on
-  chunks (descriptor-only state); the rebuilt descriptor gets the weakest
-  constraints (per-OST domain, spread), `width` comes from the records.
-  Existing chunks keep their placement — the layout is explicit — so only a
-  post-disaster resize places new chunks under the reset policy.
+- **What is left of the database is read.** The scan has the last word, and
+  the database fills what the scan cannot tell:
+  - the MDS's own witness records join the scan of the chunks that have a
+    DATA copy;
+  - a chunk takes the membership record of the revision its copies have
+    accepted, with the addresses of the members that did not answer; for a
+    chunk whose copies have accepted none, the published record. A record that
+    does not name every member the scan has found, or has a member without an
+    address, is not used;
+  - `failure_domain`, `stripe_width` and the placement seed are the
+    database's, and so is the logical size where it is the larger one. A chunk
+    past that size, reserved by a resize that has not ended, is left out, the
+    copies the resize has made for it included, unless a copy past the size
+    has accepted a configuration: the resize has then ended since the database
+    was written;
+  - `width` is the one every chunk of the scan agrees on, and the database's
+    where they differ, a change of it not having ended;
+  - an object the scan finds no copy of stays as the database has it. A
+    database restored from a backup may bring back removed objects so; they
+    do not open.
+
+  A part of the database that cannot be read is logged and left out.
+- **Without a database the policy knobs are not restored.** They are not
+  persisted on chunks: the rebuilt descriptor gets the weakest constraints
+  (per-OST domain, spread), and `width` comes from the records.
 - A degraded managed chunk keeps its full voter counts. A surviving DATA
   copy plus a witness can form a majority of three. Without the required
   quorum, resolving the layout alone does not make the chunk usable.
@@ -1326,7 +1345,7 @@ the MDS database](migration.md#reconstructing-after-loss-of-the-mds-database).
   previous owner. The MDS logs and skips an object if current members
   disagree on ownership. A scan cannot finish a partial transfer.
 - The highest observed offset plus `chunk_size` gives the reconstructed
-  logical size. A scan alone cannot detect missing trailing chunks or an
+  logical size of an object the database does not have. A scan alone cannot detect missing trailing chunks or an
   object with no surviving records. An allocation's physical size may be
   rounded up by LVM or ZFS and does not determine the object size.
 - Version records are skipped (stage 2); the full MDS serving the
@@ -1534,7 +1553,6 @@ their chunk. They take part in configuration barriers and quorum, but receive
 no data I/O or CoW versions. Version layouts contain DATA members only. Witnesses
 must not turn a failed DATA snapshot into a successful version.
 
-On managed chunks, `--reconstruct` records witness votes from OSTs and
-reserves missing voters without inventing their ballots. The scan leaves local
-witness records alone. This is distinct from restarting with the existing MDS
-database, which preserves both chunk layouts and native witness records.
+On managed chunks, `--reconstruct` takes witness votes from the OSTs and from
+the local witness records, and reserves missing voters without inventing their
+ballots. The scan changes no witness record.

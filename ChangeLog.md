@@ -10,6 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - OST clients and servers can use RDMA for reads and writes on a trusted storage network.
+- An mds:// object opened for writing replaces the members `rawstor-mds` has no address for by itself.
+
+### Changed
+
+- With TLS the owner of an object can migrate it with `rawstor object migrate`, not only an `admin` certificate; upgrade `rawstor-mds`.
+- `rawstor object mirrors` with the number of copies the object already has replaces the members `--reconstruct` could not find.
+- `rawstor-mds --reconstruct` reads what is left of the database: it keeps the MDS's own witnesses, the addresses of members that did not answer, the placement policy and the objects it found no copy of.
 
 ## [0.3.9] - Unreleased
 

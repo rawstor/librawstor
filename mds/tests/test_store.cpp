@@ -1561,6 +1561,68 @@ TEST_F(ObjectStoreTest, reconstruct_keeps_absent_votes_and_counts_the_witness) {
     EXPECT_EQ(rawstd_uuid_cmp(&layout.chunks[0][2].ost_id, &witness.ost_id), 0);
 }
 
+TEST_F(ObjectStoreTest, reconstruct_fills_a_missing_member_from_the_database) {
+    auto& store = make_store();
+    const RawstdUUID ost0 = make_id(), ost1 = make_id(), id = make_id();
+    store.reconstruct(
+        {ScanRecord{ost0, id, 0, make_meta(chunk_size, 2)},
+         ScanRecord{ost1, id, 0, make_meta(chunk_size, 2)}}
+    );
+    store.reconstruct({ScanRecord{ost0, id, 0, make_meta(chunk_size, 2)}});
+    auto layout = store.open(id, {});
+    ASSERT_EQ(layout.chunks[0].size(), 2u);
+    EXPECT_EQ(rawstd_uuid_cmp(&layout.chunks[0][1].ost_id, &ost1), 0);
+    // With no copy found, the object stays.
+    store.reconstruct({});
+    EXPECT_EQ(store.open(id, {}).chunks[0].size(), 2u);
+}
+
+// The database is all there is for a chunk the scan finds no copy of, a member
+// without an address included.
+TEST_F(ObjectStoreTest, reconstruct_keeps_a_record_with_a_missing_member) {
+    auto& store = make_store();
+    RecoveryScan scan;
+    scan.add(true, false, RAWSTOR_OBJECT_PHASE_SETTLED);
+    scan.copies.front().meta.config.source.data = 2;
+    store.reconstruct(scan.copies);
+    store.reconstruct({});
+    auto layout = store.open(scan.id, {});
+    ASSERT_EQ(layout.chunks[0].size(), 2u);
+    EXPECT_TRUE(rawstd_uuid_is_nil(&layout.chunks[0][1].ost_id));
+}
+
+TEST_F(ObjectStoreTest, reconstruct_takes_the_local_witness_from_the_database) {
+    auto& store = make_store();
+    TopologyOST mds = make_ost("00000000-0000-7000-8000-000000000004", "host4");
+    mds.roles = {rawstor::mdsserver::Role::Witness};
+    store.set_local_witness(mds);
+    RecoveryScan scan;
+    scan.add(true, false, RAWSTOR_OBJECT_PHASE_SETTLED);
+    auto& m = scan.copies.front().meta;
+    m.config.source.data = 2;
+    m.config.source.witnesses = 1;
+    auto other = scan.copies.front();
+    other.ost_id = make_id();
+    scan.copies.push_back(other);
+
+    RawstorObjectSpec spec{};
+    spec.size = chunk_size;
+    spec.chunk_size = chunk_size;
+    spec.width = 2;
+    store.create_witness({}, scan.id, 0, spec);
+    bool ok = false;
+    store.sync_accept(
+        scan.id, 0, scan.copies.front().meta.accepted, {9, 1},
+        scan.copies.front().meta.config, ok
+    );
+    ASSERT_TRUE(ok);
+
+    store.reconstruct(scan.copies);
+    auto layout = store.open(scan.id, {});
+    ASSERT_EQ(layout.chunks[0].size(), 3u);
+    EXPECT_EQ(rawstd_uuid_cmp(&layout.chunks[0][2].ost_id, &mds.id), 0);
+}
+
 TEST_F(
     ObjectStoreTest, bad_memberships_leave_only_their_own_objects_unavailable
 ) {
@@ -1743,7 +1805,7 @@ TEST_F(ObjectStoreTest, reconstruct_fails_on_conflicting_identity) {
     EXPECT_THROW(store.reconstruct(records), std::system_error);
 }
 
-TEST_F(ObjectStoreTest, reconstruct_replaces_every_existing_object) {
+TEST_F(ObjectStoreTest, reconstruct_keeps_an_object_no_copy_of_which_is_found) {
     ObjectStore& store = make_store();
     RawstdUUID stale_id = make_id();
     store.create(
@@ -1763,10 +1825,8 @@ TEST_F(ObjectStoreTest, reconstruct_replaces_every_existing_object) {
     };
     store.reconstruct(records);
 
-    // reconstruct() replaces every stored object in one transaction (own
-    // doc comment, store.hpp) -- an object created before it that isn't
-    // among the scanned records is gone.
-    EXPECT_THROW(store.open(stale_id, RawstdUUID{}), std::system_error);
+    // The object stays as the database has it; its version record does not.
+    EXPECT_NO_THROW(store.open(stale_id, RawstdUUID{}));
     EXPECT_THROW(store.open(stale_id, stale_version), std::system_error);
     EXPECT_NO_THROW(store.open(rebuilt_id, RawstdUUID{}));
 }
@@ -2427,7 +2487,7 @@ TEST_F(
     peer.permissions({RAWSTOR_ROLE_MANAGER, {}});
     error(EACCES, [&] { store.authorize(&peer, RAWSTOR_CMD_OBJ_TRANSFER); });
     // The commands of operations and plans take what a resize takes; an account
-    // starts no operation but a change of the number of mirrors.
+    // starts any operation but a drain.
     for (RawstorCommandType command :
          {RAWSTOR_CMD_OBJ_OPERATION_ABORT, RAWSTOR_CMD_OBJ_OPERATION_FINISH,
           RAWSTOR_CMD_OBJ_PLAN_CREATE, RAWSTOR_CMD_OBJ_PLAN_RENEW,
@@ -2451,17 +2511,17 @@ TEST_F(
         );
     };
     start(OperationType::mirrors);
-    error(EACCES, [&] { start(OperationType::migrate); });
+    start(OperationType::migrate);
     error(EACCES, [&] { start(OperationType::drain); });
     error(EACCES, [&] { start(std::nullopt); });
-    // The migration an administrator started is not the owner's to abort or
+    // The drain an administrator started is not the owner's to abort or
     // finish.
     const RawstdUUID slot_ost =
         store.open(object, RawstdUUID{}).chunks[0][0].ost_id;
     Operation move;
     move.id = make_id();
     move.object = object;
-    move.type = OperationType::migrate;
+    move.type = OperationType::drain;
     move.from = slot_ost;
     const Operation migration = store.operation_start(RawstdUUID{}, move);
     for (RawstorCommandType command :
@@ -3092,7 +3152,6 @@ TEST_F(ObjectStoreTest, an_operation_ask_has_to_fit_its_kind) {
     auto code = [&](const Operation& ask) {
         return errno_of([&] { store.operation_start(RawstdUUID{}, ask); });
     };
-    EXPECT_EQ(code(mirrors_of(id, 0)), EINVAL);
     EXPECT_EQ(code(mirrors_of(id, 256)), EINVAL);
     Operation drain = migrate_of(id, ost1);
     drain.type = OperationType::drain;
@@ -3241,6 +3300,96 @@ protected:
 };
 
 } // namespace
+
+TEST_F(PlanTest, reconstruct_leaves_out_the_chunks_of_an_unfinished_resize) {
+    ObjectStore& store = make_hosts_store(3);
+    const RawstdUUID id = make_object(store, 1);
+    Operation ask = operation_on(id, OperationType::resize);
+    ask.size = 2 * chunk_size;
+    store.operation_start(RawstdUUID{}, ask);
+    store.reconstruct({});
+    EXPECT_EQ(store.open(id, {}).chunks.size(), 1u);
+    ask.id = make_id();
+    EXPECT_NO_THROW(store.operation_start(RawstdUUID{}, ask));
+}
+
+// The resize has made a copy of its new chunk and has not ended.
+TEST_F(PlanTest, reconstruct_does_not_grow_an_object_for_an_unfinished_resize) {
+    ObjectStore& store = make_hosts_store(3);
+    const RawstdUUID id = make_object(store, 1);
+    Operation ask = operation_on(id, OperationType::resize);
+    ask.size = 2 * chunk_size;
+    store.operation_start(RawstdUUID{}, ask);
+    const std::vector<ScanRecord> copies{
+        {make_id(), id, 0, make_meta(chunk_size, 1)},
+        {make_id(), id, chunk_size, make_meta(chunk_size, 1)}
+    };
+    store.reconstruct(copies);
+    EXPECT_EQ(store.open(id, {}).descriptor.logical_size, chunk_size);
+    ask.id = make_id();
+    EXPECT_EQ(
+        store.operation_start(RawstdUUID{}, ask).state, OperationState::running
+    );
+
+    // A copy past the size that a writer has opened: the database is behind.
+    RecoveryScan opened;
+    opened.id = id;
+    opened.add(true, false, RAWSTOR_OBJECT_PHASE_SETTLED);
+    opened.copies.front().offset = chunk_size;
+    store.reconstruct({copies.front(), opened.copies.front()});
+    EXPECT_EQ(store.open(id, {}).descriptor.logical_size, 2 * chunk_size);
+}
+
+// The first chunk has left a change of the width behind, the second has not.
+TEST_F(PlanTest, reconstruct_keeps_the_width_of_an_unfinished_change) {
+    ObjectStore& store = make_hosts_store(3);
+    const RawstdUUID id = make_object(store, 2, 2);
+    RecoveryScan changed;
+    changed.id = id;
+    changed.add(true, false, RAWSTOR_OBJECT_PHASE_SETTLED);
+    changed.copies.front().meta.config.source.data = 3;
+    std::vector<ScanRecord> copies = changed.copies;
+    copies.push_back({make_id(), id, chunk_size, make_meta(chunk_size, 2)});
+    store.reconstruct(copies);
+    EXPECT_EQ(store.open(id, {}).descriptor.policy.width, 2u);
+    // Every chunk scanned agrees: the database is behind them.
+    store.reconstruct(changed.copies);
+    EXPECT_EQ(store.open(id, {}).descriptor.policy.width, 3u);
+}
+
+TEST_F(PlanTest, a_change_of_width_0_takes_the_width_the_object_has) {
+    ObjectStore& store = make_hosts_store(3);
+    const RawstdUUID id = make_object(store, 2);
+    const Operation started = store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationType::mirrors, 0)
+    );
+    EXPECT_EQ(started.width, 2u);
+    EXPECT_EQ(store.operation(id)->width, 2u);
+}
+
+TEST_F(PlanTest, a_change_to_the_same_width_replaces_a_missing_member) {
+    ObjectStore& store = make_hosts_store(3);
+    const auto hosts = make_hosts(3);
+    const RawstdUUID id = make_id();
+    store.reconstruct(
+        {ScanRecord{hosts.osts()[0].id, id, 0, make_meta(chunk_size, 2)},
+         ScanRecord{hosts.osts()[1].id, id, 0, make_meta(chunk_size, 2)}}
+    );
+    // Leaves the second member without an address.
+    execute("UPDATE slots SET ost_id = zeroblob(16) WHERE slot_index = 1;");
+
+    store.operation_start(
+        RawstdUUID{}, operation_on(id, OperationType::mirrors, 2)
+    );
+    const Plan plan =
+        store.plan_create(RawstdUUID{}, id, 0, op_of(store, id), make_id());
+    const auto settled = store.membership(id, 0, plan.settled);
+    // The witness an even width takes, which the chunk lacks, comes too.
+    ASSERT_EQ(settled.slots.size(), 3u);
+    for (const auto& slot : settled.slots) {
+        EXPECT_FALSE(rawstd_uuid_is_nil(&slot.ost_id));
+    }
+}
 
 TEST_F(PlanTest, grow_replaces_missing_voters_without_shrinking_the_source) {
     auto& store = make_hosts_store(7);

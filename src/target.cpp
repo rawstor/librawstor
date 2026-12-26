@@ -1463,7 +1463,8 @@ rawstd::Task<Outcome> move_chunk(
 }
 
 // A migration off `from` (to `to`, the MDS's choice when nil), or with
-// `mirrors` a change of the number of copies to it, carried out on every chunk
+// `mirrors` a change of the number of copies to it (0 for the number the object
+// has), carried out on every chunk
 // of the object. With `dead`, `from` is a location that is gone: it is never
 // asked.
 rawstd::Task<rawstor::MigrateResult> run_operation(
@@ -1518,6 +1519,10 @@ rawstd::Task<rawstor::MigrateResult> run_operation(
         }
         if (dead) {
             gone = operation.from_ost;
+        }
+        // The width the MDS has taken the change for.
+        if (mirrors) {
+            mirrors = static_cast<uint8_t>(operation.width);
         }
         const RawstdUUID operation_id = operation.operation_id;
         const RawstdUUID owner = fresh_uuid();
@@ -2548,6 +2553,20 @@ rawstd::Task<MigrateResult> Target::mirrors(
     );
 }
 
+rawstd::Task<MigrateResult> Target::heal(
+    rawio::Queue& queue, unsigned int parallel, unsigned int attempts,
+    const std::function<bool()>& cancelled
+) const {
+    if (is_logical_chunk(_uris) || _uris.size() != 1 ||
+        _uris.front().scheme() != "mds" || !rawstd_uuid_is_nil(&_version_id)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    co_return co_await run_operation(
+        queue, strip_path(_uris.front()), uuid_from_target(_uris.front()), {},
+        {}, uint8_t{0}, parallel, attempts, cancelled, {}, false
+    );
+}
+
 rawstd::Task<void>
 Target::transfer(rawio::Queue& queue, const RawstdUUID& account) const {
     if (is_logical_chunk(_uris)) {
@@ -2693,7 +2712,7 @@ Target::open(rawio::Queue& queue, int flags) const {
 
     if (chunks.size() == 1) {
         co_return std::unique_ptr<Object>(new SingleChunkObject(
-            queue, last_id, last_version_id, size, std::move(last)
+            queue, last_id, last_version_id, size, flags, std::move(last)
         ));
     }
 

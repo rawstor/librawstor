@@ -33,6 +33,8 @@ struct Operation {
     RawstdUUID account_id{};
     // The entry a migration or a drain leaves; nil for any other type.
     RawstdUUID from_ost;
+    // The data copies a change of mirrors gives the object; 0 for any other.
+    unsigned int width = 0;
     OperationState state = OperationState::RUNNING;
 };
 

@@ -62,6 +62,7 @@ Operation decode_operation(const std::vector<unsigned char>& data) {
         .operation_id = uuid_from_bytes(payload.operation_id),
         .account_id = uuid_from_bytes(payload.account_id),
         .from_ost = uuid_from_bytes(payload.from_ost),
+        .width = payload.width,
         .state = static_cast<OperationState>(payload.state),
     };
 }

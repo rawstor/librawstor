@@ -1,6 +1,8 @@
 #include "object.hpp"
 
 #include "chunk.hpp"
+#include "opts.h"
+#include "target.hpp"
 
 #include <rawio/awaitable.hpp>
 #include <rawio/queue.hpp>
@@ -69,6 +71,53 @@ constexpr std::chrono::seconds reopen_patience{3};
 constexpr unsigned int reopen_pause_min_us = 10 * 1000;
 constexpr unsigned int reopen_pause_max_us = 500 * 1000;
 
+// Replaces the members the MDS has no address for. What cannot be replaced now
+// is left for the next open.
+static rawstd::DetachedTask heal_object(
+    rawio::Queue& queue, rawstd::URI mds, RawstdUUID id,
+    std::shared_ptr<const bool> closing, std::function<void()> done
+) {
+    try {
+        RawstdUUIDString name;
+        rawstd_uuid_to_string(&id, &name);
+        rawstd_info("Healing object %s\n", name);
+        const Target target({rawstd::URI(mds, name)});
+        const MigrateResult result = co_await target.heal(
+            queue, rawstor_opts_reconfigure_parallel(),
+            rawstor_opts_reconfigure_attempts(), [closing] { return *closing; }
+        );
+        if (!result.failed.empty()) {
+            rawstd_warning(
+                "Object %s: %zu chunks could not be healed\n", name,
+                result.failed.size()
+            );
+        }
+    } catch (const std::exception& e) {
+        rawstd_warning("Healing the object: %s\n", e.what());
+    }
+    done();
+}
+
+void Object::_heal(const Chunk& chunk) {
+    if (!_heals || _healing->started || _healing->closing || !chunk.mds()) {
+        return;
+    }
+    const std::vector<rawstd::URI>& locations = chunk.locations();
+    if (std::none_of(
+            locations.begin(), locations.end(),
+            [](const rawstd::URI& uri) { return uri.scheme() == "missing"; }
+        )) {
+        return;
+    }
+    _healing->started = true;
+    _healing->gate.begin();
+    heal_object(
+        _queue, *chunk.mds(), _id,
+        std::shared_ptr<const bool>(_healing, &_healing->closing),
+        [healing = _healing] { healing->gate.end(); }
+    );
+}
+
 // Closes a Chunk that was replaced: nothing waits on its outcome.
 static rawstd::Task<void> close_superseded(Chunk& chunk) {
     try {
@@ -103,6 +152,7 @@ rawstd::Task<void> Object::_reopen(ChunkRef& ref) {
         replaced = true;
         // What was written through the stale Chunk is flushed by this one.
         ref.chunk->owe_flush();
+        _heal(*ref.chunk);
     } catch (const std::exception& e) {
         rawstd_warning("Opening the chunk anew: %s\n", e.what());
     }
@@ -192,7 +242,9 @@ rawstd::Task<void> Object::_flush(OpenChunks open_chunks) {
 
 template <class OpenChunks>
 rawstd::Task<void> Object::_close(OpenChunks open_chunks, bool clean) {
+    _healing->closing = true;
     co_await _operations->gate.settle();
+    co_await _healing->gate.settle();
     const auto refs = open_chunks();
     auto close_one = [this, clean](ChunkRef* ref) -> rawstd::Task<void> {
         // A superseded Chunk flushes nothing: the one that replaces it does.
@@ -209,10 +261,11 @@ rawstd::Task<void> Object::_close(OpenChunks open_chunks, bool clean) {
 
 SingleChunkObject::SingleChunkObject(
     rawio::Queue& queue, const RawstdUUID& id, const RawstdUUID& version_id,
-    uint64_t size, std::unique_ptr<Chunk> chunk
+    uint64_t size, int flags, std::unique_ptr<Chunk> chunk
 ) :
-    Object(queue, id, version_id, size) {
+    Object(queue, id, version_id, size, flags == 0) {
     _chunk.chunk = std::move(chunk);
+    _heal(*_chunk.chunk);
 }
 
 SingleChunkObject::~SingleChunkObject() = default;
@@ -294,7 +347,7 @@ MultiChunkObject::MultiChunkObject(
     std::unique_ptr<Chunk> last_chunk, std::optional<rawstd::URI> mds,
     std::vector<RawstdUUID> revisions
 ) :
-    Object(queue, id, version_id, size),
+    Object(queue, id, version_id, size, flags == 0),
     _chunk_size(chunk_size),
     _flags(flags),
     _mds(std::move(mds)),
@@ -304,6 +357,7 @@ MultiChunkObject::MultiChunkObject(
         _chunks[i].locations = std::move(chunk_locations[i]);
     }
     _chunks.back().chunk.chunk = std::move(last_chunk);
+    _heal(*_chunks.back().chunk.chunk);
 }
 
 MultiChunkObject::~MultiChunkObject() = default;
@@ -344,6 +398,7 @@ rawstd::Task<Object::ChunkRef*> MultiChunkObject::_chunk(uint32_t index) {
             static_cast<size_t>(index) < _revisions.size() ? _revisions[index]
                                                            : RawstdUUID{}
         );
+        _heal(*entry.chunk.chunk);
     } catch (const std::system_error& e) {
         entry.open_errno = e.code().value();
         error = std::current_exception();

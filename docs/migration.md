@@ -534,9 +534,29 @@ The reader can reopen the object to resolve the current membership.
    descriptor's policy `width` to `N`, so that a resize places its new chunks
    with it. An aborted operation leaves `width` as it was.
 
+A member without an address, which [`--reconstruct`](mds.md#reconstruct--dr)
+leaves for one it could not find, is replaced by any change of a chunk's
+members. `N` equal to the width the object has does only that, and gives a
+chunk of an even width the witness it lacks: a chunk that misses nothing is
+skipped.
+
 The witness follows the parity of the width: 2 → 3 replaces the witness by a
 data copy in one change, 3 → 2 does the reverse, 1 → 2 adds a copy and a witness,
 2 → 1 removes both.
+
+### Healing by the client
+
+An object opened for writing with no flags that meets a chunk with a member
+without an address starts the change to its own width itself, once for the
+open, beside its I/O. It leaves the width to the MDS (`width` 0), which takes
+the one the object has as it starts the operation, so that the run does not
+undo a change of the width that ended meanwhile. It needs `manage` on the object; a `close` cancels the
+run ([Stopping a run](#stopping-a-run)). What cannot be replaced, and a
+refusal, are logged and left for the next open. A member whose location is
+known is not replaced this way, whether it answers or not.
+
+The copy is made by the client, at `RAWSTOR_OPTS_COPY_RATE`, which by default
+does not limit it.
 
 ### Resize
 
@@ -770,7 +790,7 @@ observed revision published for each managed chunk is available.
 ### Reconstructing after loss of the MDS database
 
 [`--reconstruct`](mds.md#reconstruct--dr) rebuilds the MDS database from
-`LIST` and `META`. Quiesce writers and migration executors before scanning.
+`LIST`, `META` and what is left of the database. Quiesce writers and migration executors before scanning.
 The scan does not fence them, change promises, advance epochs, allocate
 copies or schedule releases.
 
@@ -800,8 +820,8 @@ with missing members ([compatibility](mds.md#reconstruct--dr)).
 The scan needs no majority. Clients still need the register quorums for
 I/O. Rerun the scan with returning OSTs present to recover their addresses.
 
-The operation, owner, lease and complete plan exist only in the lost
-database. The MDS neither recreates them nor chooses an outcome. Renewal
+The operation, owner, lease and complete plan are only in the database,
+and a reconstruct does not restore them. The MDS neither recreates them nor chooses an outcome. Renewal
 of a lost plan fails with `-ENOENT`. The migration initiator must handle
 the interruption, including cancellation where the register permits it.
 While an observed `add` or `joint` remains published, the MDS rejects
@@ -820,11 +840,11 @@ balancer daemon over the same code would be a later consumer, not another
 mechanism.
 
 With mTLS the executor needs the data access of a writer (`SET_OBJECT`,
-`READ`, `WRITE`), since it fills a new copy itself. A migration or a drain
-takes an `admin` certificate, which has it for the objects of every account
-([Security](security.md#roles-and-permissions-per-command)); a change of
-mirrors may also be run with a `manager` certificate of the account. An added
-copy belongs to the account of the object, whoever runs the command.
+`READ`, `WRITE`), since it fills a new copy itself. A migration or a change of
+mirrors takes a `manager` certificate of the account, or an `admin` one, which
+has it for the objects of every account
+([Security](security.md#roles-and-permissions-per-command)). An added copy
+belongs to the account of the object, whoever runs the command.
 
 - A bounded number of chunks in flight (`RAWSTOR_OPTS_RECONFIGURE_PARALLEL`); every step idempotent,
   so a killed executor is resumed by the same command from the plan in the MDS
@@ -1111,9 +1131,10 @@ and the objects of a test stand are replaced together.
 ## Permissions and capacity
 
 - **Who may do what** ([Accounts](accounts.md)): changing the number of mirrors
-  of an object is an operation on the object, allowed to its owner like resize.
-  Migrating a disk and draining a location choose locations and are allowed to
-  the provider administrator only; an account cannot name a location. Each versioned
+  of an object and migrating it are operations on the object, allowed to its
+  owner like resize; a migration may name the location it leaves and the one it
+  goes to. The `DRAIN` operation is allowed to the provider administrator only.
+  Each versioned
   `RESOLVE_OBJECT` uses the ordinary object authorization and returns slots only
   for the requested chunk of that object.
 - **Capacity.** Adding mirrors multiplies the space an object takes; copied
