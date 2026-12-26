@@ -98,7 +98,8 @@ private:
     template <typename T = char>
     rawstd::Task<std::vector<T>> _basic_request(
         RawstorCommandType cmd, const char* op_name, const RawstdUUID& id,
-        uint64_t offset, uint64_t val = 0, const RawstdUUID& version_id = {}
+        uint64_t offset, uint64_t val = 0, const RawstdUUID& version_id = {},
+        size_t max_response_size = 0
     );
     // SYNC_PREPARE/SYNC_ACCEPT: sends `request` and returns the member's
     // reply.

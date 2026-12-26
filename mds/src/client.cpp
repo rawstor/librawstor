@@ -763,26 +763,59 @@ rawstd::Task<void> Client::_dispatch(
             } else if (scoped) {
                 account = uuid_of(payload.account_id);
             }
+            // Cap LIST responses at 64 MiB (matching the client wire limit) on
+            // ID boundaries so large pages paginate cleanly via the resume
+            // cursor.
+            constexpr size_t max_list_entries =
+                (1ULL << 26) / sizeof(RawstorFrameListEntry) - 1;
             auto records = store.list_chunks(account, token, limit, held_by);
-            for (const auto& record : records) {
+            RawstdUUID last_id{};
+            bool have_last = false;
+            for (size_t i = 0; i < records.size();) {
+                size_t j = i + 1;
+                while (j < records.size() &&
+                       rawstd_uuid_cmp(&records[j].id, &records[i].id) == 0) {
+                    ++j;
+                }
+                const RawstdUUID& group_id = records[i].id;
                 if (client->_transport->peer() &&
                     client->_transport->peer()->type() ==
                         rawtls::Type::account &&
                     !(client->_transport->peer()->permissions().mask(
-                          record.id.bytes
+                          group_id.bytes
                       ) &
                       RAWSTOR_PERM_READ)) {
+                    last_id = group_id;
+                    have_last = true;
+                    i = j;
                     continue;
                 }
-                RawstorFrameListEntry entry{};
-                memcpy(entry.id, record.id.bytes, sizeof(entry.id));
-                memcpy(
-                    entry.account_id, record.account.bytes,
-                    sizeof(entry.account_id)
-                );
-                entry.chunk_offset = record.offset;
-                entry.type = record.type;
-                entries.push_back(entry);
+                size_t group_rows = j - i;
+                if (group_rows > max_list_entries) {
+                    RAWSTD_THROW_SYSTEM_ERROR(EMSGSIZE);
+                }
+                if (entries.size() + group_rows > max_list_entries) {
+                    if (!have_last) {
+                        RAWSTD_THROW_SYSTEM_ERROR(EMSGSIZE);
+                    }
+                    token = last_id;
+                    break;
+                }
+                for (size_t k = i; k < j; ++k) {
+                    const auto& record = records[k];
+                    RawstorFrameListEntry entry{};
+                    memcpy(entry.id, record.id.bytes, sizeof(entry.id));
+                    memcpy(
+                        entry.account_id, record.account.bytes,
+                        sizeof(entry.account_id)
+                    );
+                    entry.chunk_offset = record.offset;
+                    entry.type = record.type;
+                    entries.push_back(entry);
+                }
+                last_id = group_id;
+                have_last = true;
+                i = j;
             }
             RawstorFrameListEntry cursor{};
             memcpy(cursor.id, token.bytes, sizeof(cursor.id));
@@ -860,6 +893,11 @@ rawstd::Task<void> Client::_dispatch(
             );
             std::vector<RawstdUUID> ids =
                 store.list_versions(uuid_of(payload.object_id));
+            constexpr size_t max_list_versions_bytes = 1ULL << 26;
+            if (ids.size() >
+                max_list_versions_bytes / sizeof(RawstorFrameVersionEntry)) {
+                RAWSTD_THROW_SYSTEM_ERROR(EMSGSIZE);
+            }
             data.resize(ids.size() * sizeof(RawstorFrameVersionEntry));
             for (size_t i = 0; i < ids.size(); ++i) {
                 RawstorFrameVersionEntry entry{};

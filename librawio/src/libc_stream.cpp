@@ -153,6 +153,7 @@ RecvBuffers::RecvBuffers(
     _pending(0),
     _waiter(),
     _waiter_want(0),
+    _waiter_exact(true),
     _waiter_item(nullptr),
     _waiter_error(nullptr),
     _has_terminal(false),
@@ -236,16 +237,16 @@ void RecvBuffers::_cancel_operation() noexcept {
 }
 
 bool RecvBuffers::try_produce(
-    size_t want, rawio::RecvStream::Item& out, int& error
+    size_t want, rawio::RecvStream::Item& out, int& error, bool exact
 ) noexcept {
-    if (want > 0 && _pending >= want) {
-        _extract(want, out);
+    if (want > 0 && (exact ? _pending >= want : _pending > 0)) {
+        _extract(std::min(_pending, want), out);
         error = 0;
         return true;
     }
     // Every buffer is full or partly handed out and still the stream's own,
     // and that is not enough for `want`: nothing can make room.
-    if (want > _pending && !_has_terminal && !_closed &&
+    if (exact && want > _pending && !_has_terminal && !_closed &&
         _buffers.size() == _entries && !wants_data()) {
         _has_terminal = true;
         _terminal_error = ENOBUFS;
@@ -268,10 +269,11 @@ bool RecvBuffers::try_produce(
 
 void RecvBuffers::set_waiter(
     std::coroutine_handle<> h, size_t want, rawio::RecvStream::Item* out,
-    int* error
+    int* error, bool exact
 ) noexcept {
     _waiter = h;
     _waiter_want = want;
+    _waiter_exact = exact;
     _waiter_item = out;
     _waiter_error = error;
 }
@@ -289,7 +291,7 @@ void RecvBuffers::on_completion(int error) {
     if (_waiter) {
         rawio::RecvStream::Item out;
         int out_error = 0;
-        if (try_produce(_waiter_want, out, out_error)) {
+        if (try_produce(_waiter_want, out, out_error, _waiter_exact)) {
             std::coroutine_handle<> h = std::exchange(_waiter, nullptr);
             if (!out_error) {
                 *_waiter_item = std::move(out);

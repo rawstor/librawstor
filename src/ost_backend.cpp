@@ -218,8 +218,9 @@ public:
         }
 
         if (!error && response->body.res > 0) {
-            // Trust the server's own reported byte count for how much
-            // body follows, not our own originally-requested _size.
+            if (static_cast<size_t>(response->body.res) > _size) {
+                RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+            }
             _hash = response->body.hash;
             return static_cast<size_t>(response->body.res);
         }
@@ -301,8 +302,9 @@ public:
         }
 
         if (!error && response->body.res > 0) {
-            // Trust the server's own reported byte count for how much
-            // body follows, not our own originally-requested _size.
+            if (static_cast<size_t>(response->body.res) > _size) {
+                RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+            }
             _hash = response->body.hash;
             return static_cast<size_t>(response->body.res);
         }

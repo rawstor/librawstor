@@ -69,6 +69,7 @@ BufferRing::BufferRing(
     _pending_entries(entries),
     _waiter(),
     _waiter_want(0),
+    _waiter_exact(true),
     _waiter_item(nullptr),
     _waiter_error(nullptr),
     _has_terminal(false),
@@ -229,7 +230,7 @@ void BufferRing::_wake_waiter() {
     if (_waiter) {
         rawio::RecvStream::Item out;
         int out_error = 0;
-        if (try_produce(_waiter_want, out, out_error)) {
+        if (try_produce(_waiter_want, out, out_error, _waiter_exact)) {
             auto h = std::exchange(_waiter, nullptr);
             if (!out_error) {
                 *_waiter_item = std::move(out);
@@ -243,17 +244,17 @@ void BufferRing::_wake_waiter() {
 }
 
 bool BufferRing::try_produce(
-    size_t want, rawio::RecvStream::Item& out, int& error
+    size_t want, rawio::RecvStream::Item& out, int& error, bool exact
 ) noexcept {
-    if (want > 0 && _pending_size >= want) {
-        _extract(want, out);
+    if (want > 0 && (exact ? _pending_size >= want : _pending_size > 0)) {
+        _extract(std::min(_pending_size, want), out);
         error = 0;
         return true;
     }
     // Every buffer of the ring holds data that is not enough for `want`:
     // nothing can free one, so the stream cannot be refilled -- what is wanted
     // does not fit the ring.
-    if (_starved && !_has_terminal && _free == 0 &&
+    if (exact && _starved && !_has_terminal && _free == 0 &&
         _pending_entries.size() == _entries && _pending_size < want) {
         _has_terminal = true;
         _terminal_error = ENOBUFS;
@@ -280,10 +281,11 @@ bool BufferRing::try_produce(
 
 void BufferRing::set_waiter(
     std::coroutine_handle<> h, size_t want, rawio::RecvStream::Item* out,
-    int* error
+    int* error, bool exact
 ) noexcept {
     _waiter = h;
     _waiter_want = want;
+    _waiter_exact = exact;
     _waiter_item = out;
     _waiter_error = error;
 }

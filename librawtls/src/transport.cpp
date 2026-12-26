@@ -858,6 +858,7 @@ private:
 
     std::coroutine_handle<> _waiter;
     size_t _want = 0;
+    bool _exact = true;
     rawio::RecvStream::Item* _item = nullptr;
     int* _error = nullptr;
 
@@ -921,14 +922,16 @@ private:
     }
 
     // The part of try_produce() that does not touch the session.
-    bool _take(size_t want, rawio::RecvStream::Item& out, int& error) noexcept {
+    bool _take(
+        size_t want, rawio::RecvStream::Item& out, int& error, bool exact
+    ) noexcept {
         if (_t == nullptr || _cancelled) {
             _fail(ECANCELED);
         }
         size_t available = _available();
         try {
-            if (want > 0 && available >= want) {
-                _extract(want, out);
+            if (want > 0 && (exact ? available >= want : available > 0)) {
+                _extract(std::min(available, want), out);
                 error = 0;
                 return true;
             }
@@ -959,7 +962,7 @@ private:
         }
         rawio::RecvStream::Item out;
         int error = 0;
-        if (!_take(_want, out, error)) {
+        if (!_take(_want, out, error, _exact)) {
             return false;
         }
         std::coroutine_handle<> h = std::exchange(_waiter, nullptr);
@@ -1029,18 +1032,19 @@ public:
         _scratch(record_size) {}
 
     bool try_produce(
-        size_t want, rawio::RecvStream::Item& out, int& error
+        size_t want, rawio::RecvStream::Item& out, int& error, bool exact = true
     ) noexcept override {
         _decrypt_buffered();
-        return _take(want, out, error);
+        return _take(want, out, error, exact);
     }
 
     void set_waiter(
         std::coroutine_handle<> h, size_t want, rawio::RecvStream::Item* out,
-        int* error
+        int* error, bool exact = true
     ) noexcept override {
         _waiter = h;
         _want = want;
+        _exact = exact;
         _item = out;
         _error = error;
         if (!_reading) {
