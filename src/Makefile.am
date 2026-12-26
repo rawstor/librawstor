@@ -71,6 +71,8 @@ librawstor_la_SOURCES = 3rdparty/nlohmann/json.hpp \
                         opts.c \
                         opts.h \
                         pki.cpp \
+                        plan_change.cpp \
+                        plan_change.hpp \
                         wire_backend.cpp \
                         wire_backend.hpp \
                         wire_backend_op.hpp \
