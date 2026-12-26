@@ -1593,9 +1593,13 @@ rawstd::Task<rawstor::MigrateResult> run_operation(
             }
             co_await slot->operation_finish(id, operation_id);
         } catch (const std::system_error& e) {
-            // The operation is not this run's any more: another run took it
-            // over, or another operation follows it.
-            if (e.code().value() != ESTALE) {
+            // ESTALE: the operation is not this run's any more, another run
+            // took it over, or another operation follows it. EBUSY of a run
+            // that left chunks unchanged: one of them still has a plan, never
+            // taken up or not given up, and the operation stays with it for
+            // the next run.
+            const int code = e.code().value();
+            if (code != ESTALE && !(code == EBUSY && incomplete)) {
                 throw;
             }
         }
