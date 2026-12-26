@@ -151,6 +151,12 @@ public:
         return ret;
     }
 
+    // Whether the member at `index` counts towards a decision.
+    bool votes(size_t index) const noexcept {
+        return (index < _source.size() && _source[index]) ||
+               (index < _target.size() && _target[index]);
+    }
+
     // Whether the members marked in `present`, by position, decide.
     bool decided(const std::vector<bool>& present) const noexcept {
         return majority(_source, _source_size, present) &&
@@ -2498,7 +2504,13 @@ struct Chunk::RegisterTransport {
             throw;
         }
         member.meta = meta;
-        co_return reply(ok, meta);
+        auto ret = reply(ok, meta);
+        // A value only members outside the voters took was never decided:
+        // their ballots do not choose the value the round takes over.
+        if (!chunk._control->voters()->votes(index)) {
+            ret.state = {ret.state.promised(), {}, ret.state.value()};
+        }
+        co_return ret;
     }
 
     MirrorConfig

@@ -739,6 +739,57 @@ TEST(MirrorQuorumTest, an_added_member_is_not_a_voter) {
     EXPECT_EQ(object_close(queue, object), 0);
 }
 
+// A value only an added member took was never decided: its higher ballot does
+// not make a writer follow it instead of the voters' own.
+TEST(MirrorQuorumTest, a_value_only_an_added_member_took_is_not_followed) {
+    Queue queue(16);
+    Members members(4, "00000000-0000-7000-8000-0000000000c4");
+    RawstorObjectSpec spec{
+        .size = 1ull << 20,
+        .width = 4,
+        .chunk_size = 0,
+        .stripe_width = 0,
+        .failure_domain = 0,
+    };
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+    set_voted_members(
+        queue, members, RAWSTOR_OBJECT_PHASE_ADD,
+        rawstor::tests::voter_set(7, 3, 0, 0), {true, true, true, false},
+        rawstor::tests::voter_set(8, 4, 0, 0), {true, true, true, true}
+    );
+
+    RawstorObject* object = nullptr;
+    ASSERT_EQ(target_open(queue, members.target_all(), &object), 0);
+    std::string data = "data";
+    object_write(queue, object, data.data(), data.size(), 0, 0);
+
+    // The voters move to a new epoch; the added member alone takes another
+    // value, under a higher ballot than theirs.
+    for (size_t i : {0, 1, 2}) {
+        RawstorObjectMeta meta{};
+        ASSERT_EQ(target_meta(queue, members.target(i), &meta), 0);
+        rawstor::tests::Configuration next = meta.config;
+        ++next.config.epoch;
+        ASSERT_EQ(target_set_config(queue, members.target(i), next), 0);
+    }
+    RawstorObjectMeta meta{};
+    ASSERT_EQ(target_meta(queue, members.target(3), &meta), 0);
+    rawstor::tests::Configuration other = meta.config;
+    ++other.config.epoch;
+    other.config.sync_history[1] = other.config.sync_history[0];
+    other.config.sync_history[0] = 0x5151515151515151ull;
+    for (int i = 0; i < 4; ++i) {
+        ASSERT_EQ(target_set_config(queue, members.target(3), other), 0);
+    }
+
+    object_write(queue, object, data.data(), data.size(), 16, 0);
+    for (size_t i : {0, 1, 2}) {
+        ASSERT_EQ(target_meta(queue, members.target(i), &meta), 0);
+        EXPECT_EQ(meta.config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC) << i;
+    }
+    EXPECT_EQ(object_close(queue, object), 0);
+}
+
 // A joint change needs a majority of the old voters and of the new ones. Three
 // of five members are a majority of the members, and of the old voters, but
 // one of the three new voters.

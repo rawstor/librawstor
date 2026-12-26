@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - A writer no longer gets `EIO` when a round it met would have left the chunk without a quorum of copies of its sync set.
+- A writer no longer gets `EIO` after following a value that only a member being added had taken.
 
 ## [0.3.9] - Unreleased
 
