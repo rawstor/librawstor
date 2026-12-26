@@ -47,6 +47,7 @@ using rawstor::mdsserver::PendingRelease;
 using rawstor::mdsserver::PlacementPolicy;
 using rawstor::mdsserver::Plan;
 using rawstor::mdsserver::PlanState;
+using rawstor::mdsserver::ScanFailure;
 using rawstor::mdsserver::ScanRecord;
 using rawstor::mdsserver::STRIPE_ALL;
 using rawstor::mdsserver::Topology;
@@ -2092,6 +2093,38 @@ TEST_F(ObjectStoreTest, reconstruct_follows_a_version_past_the_database) {
          copy_with_versions(make_id(), id, 0, {{version_id, true}})}
     );
     EXPECT_EQ(version_osts(store, id, version_id, 0).size(), 2u);
+}
+
+// A member of the database stays unless the scan shows it has no copy: it has
+// one, marked or not, or what it has could not be read.
+TEST_F(ObjectStoreTest, reconstruct_keeps_a_version_member_it_could_not_read) {
+    ObjectStore& store = make_store();
+    const RawstdUUID id = make_id();
+    store.create({}, {}, id, chunk_size, chunk_size, make_policy(1));
+    const auto ost = store.open(id, {}).chunks[0][0].ost_id;
+    const RawstdUUID version_id = make_id();
+    create_version(store, id, version_id, {copy_of(store, id, 0, ost)});
+    const RawstdUUID moved = make_id();
+    const ScanRecord marked =
+        copy_with_versions(moved, id, 0, {{version_id, true}});
+
+    store.reconstruct(
+        {marked, copy_with_versions(ost, id, 0, {{version_id, false}})}
+    );
+    EXPECT_EQ(version_osts(store, id, version_id, 0), names_of({ost, moved}));
+
+    // Its list of versions failed.
+    store.reconstruct(
+        {marked, copy_with_versions(ost, id, 0, {})}, {ScanFailure{ost, id, 0}}
+    );
+    EXPECT_EQ(version_osts(store, id, version_id, 0), names_of({ost, moved}));
+
+    // Its META failed, and it has another chunk that could be read.
+    store.reconstruct(
+        {marked, copy_with_versions(ost, id, chunk_size, {})},
+        {ScanFailure{ost, id, 0}}
+    );
+    EXPECT_EQ(version_osts(store, id, version_id, 0), names_of({ost, moved}));
 }
 
 // A live copy left of a removed object may bear an id that a version took

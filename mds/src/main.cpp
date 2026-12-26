@@ -160,8 +160,8 @@ ssize_t sync_op_wait(SyncOp& op, int res) {
 }
 
 // The versions of the copy `chunk` names, with their marks. Like its META,
-// what cannot be read is skipped (logged).
-void scan_versions(
+// what cannot be read is skipped (logged); false if their list cannot be.
+bool scan_versions(
     RawIOQueue* queue, const std::string& chunk,
     rawstor::mdsserver::ScanRecord& record
 ) {
@@ -187,7 +187,7 @@ void scan_versions(
             rawstor::printable_location(chunk).c_str(),
             strerror(static_cast<int>(-n))
         );
-        return;
+        return false;
     }
 
     for (const std::string& target : targets) {
@@ -219,6 +219,7 @@ void scan_versions(
         }
         record.versions.push_back(version);
     }
+    return true;
 }
 
 // One OST's own share of --reconstruct's scan: every object it stores,
@@ -234,7 +235,8 @@ void scan_versions(
 // partial scan is never silently accepted).
 void scan_ost(
     RawIOQueue* queue, const std::string& location, const RawstdUUID& ost_id,
-    std::vector<rawstor::mdsserver::ScanRecord>& records
+    std::vector<rawstor::mdsserver::ScanRecord>& records,
+    std::vector<rawstor::mdsserver::ScanFailure>& failures
 ) {
     RawstorPaginationToken token = {};
     do {
@@ -312,6 +314,7 @@ void scan_ost(
                         target, (unsigned long long)offset,
                         strerror(static_cast<int>(-mr))
                     );
+                    failures.push_back({ost_id, obj_id, offset});
                     continue;
                 }
                 // rawstor_target_meta() reports a copy that didn't answer
@@ -322,6 +325,7 @@ void scan_ost(
                         "metadata\n",
                         target, (unsigned long long)offset
                     );
+                    failures.push_back({ost_id, obj_id, offset});
                     continue;
                 }
 
@@ -330,8 +334,9 @@ void scan_ost(
                 record.obj_id = obj_id;
                 record.offset = offset;
                 record.meta = meta;
-                if (meta.member_role == RAWSTOR_MEMBER_DATA) {
-                    scan_versions(queue, chunk, record);
+                if (meta.member_role == RAWSTOR_MEMBER_DATA &&
+                    !scan_versions(queue, chunk, record)) {
+                    failures.push_back({ost_id, obj_id, offset});
                 }
                 records.push_back(record);
             }
@@ -400,6 +405,7 @@ void reconstruct(
     }
 
     std::vector<rawstor::mdsserver::ScanRecord> records;
+    std::vector<rawstor::mdsserver::ScanFailure> failures;
     try {
         for (const rawstor::mdsserver::TopologyOST& ost : osts) {
             const std::string& location = ost.location;
@@ -415,7 +421,7 @@ void reconstruct(
             if (uri.scheme() == "ost") {
                 rawstor::tls::expect_ost(uri.host(), ost.id);
             }
-            scan_ost(queue, location, ost.id, records);
+            scan_ost(queue, location, ost.id, records, failures);
         }
     } catch (...) {
         rawio_queue_delete(queue);
@@ -427,7 +433,7 @@ void reconstruct(
         "reconstruct: %zu chunk records from %zu OST(s), rebuilding layout\n",
         records.size(), osts.size()
     );
-    store.reconstruct(records);
+    store.reconstruct(records, failures);
     rawstd_info("reconstruct: done\n");
 }
 

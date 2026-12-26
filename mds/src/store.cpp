@@ -3793,12 +3793,13 @@ bool uuid_in(const std::vector<RawstdUUID>& ids, const RawstdUUID& id) {
  * tells a copy of the version from one a chunk move failed to make, so the
  * marked copies of a chunk are taken, and the others only where the chunk has
  * no mark and the database no member. The database's members stand, unless a
- * marked copy shows it is behind: then those the scan did not ask stay.
+ * marked copy shows it is behind: then those the scan has not seen to be
+ * without a copy stay. `read` are the OSTs that would have shown one.
  */
 std::vector<RawstdUUID> version_members(
     const std::vector<RawstdUUID>& saved,
     const std::vector<ScannedVersion::Copy>& scanned,
-    const std::vector<RawstdUUID>& answered
+    const std::vector<RawstdUUID>& read
 ) {
     std::vector<RawstdUUID> marked;
     std::vector<RawstdUUID> all;
@@ -3817,7 +3818,8 @@ std::vector<RawstdUUID> version_members(
         return saved;
     }
     for (const RawstdUUID& ost : saved) {
-        if (!uuid_in(marked, ost) && !uuid_in(answered, ost)) {
+        if (!uuid_in(marked, ost) &&
+            (uuid_in(all, ost) || !uuid_in(read, ost))) {
             marked.push_back(ost);
         }
     }
@@ -3868,7 +3870,10 @@ SavedObject::find(uint64_t offset, const ScannedChunk* chunk) const {
 }
 } // namespace
 
-void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
+void ObjectStore::reconstruct(
+    const std::vector<ScanRecord>& records,
+    const std::vector<ScanFailure>& failures
+) {
     std::lock_guard<std::recursive_mutex> lock(_mutex);
     struct Object {
         uint64_t chunk_size;
@@ -4404,7 +4409,7 @@ void ObjectStore::reconstruct(const std::vector<ScanRecord>& records) {
             continue;
         }
         _restore_version(
-            origin, id, committed ? known : nullptr, found, answered
+            origin, id, committed ? known : nullptr, found, answered, failures
         );
     }
 
@@ -4528,7 +4533,8 @@ std::vector<RawstdUUID> ObjectStore::list_versions(const RawstdUUID& id) {
 
 void ObjectStore::_restore_version(
     const RawstdUUID& origin, const RawstdUUID& id, const SavedVersion* known,
-    const ScannedVersion* found, const std::vector<RawstdUUID>& answered
+    const ScannedVersion* found, const std::vector<RawstdUUID>& answered,
+    const std::vector<ScanFailure>& failures
 ) {
     SavedVersion row{};
     {
@@ -4611,8 +4617,19 @@ void ObjectStore::_restore_version(
                 copies = it->second;
             }
         }
+        // The OSTs that would have shown a copy of this chunk.
+        std::vector<RawstdUUID> read = answered;
+        std::erase_if(read, [&](const RawstdUUID& ost) {
+            return std::any_of(
+                failures.begin(), failures.end(), [&](const ScanFailure& f) {
+                    return f.offset == offset &&
+                           rawstd_uuid_cmp(&f.obj_id, &origin) == 0 &&
+                           rawstd_uuid_cmp(&f.ost_id, &ost) == 0;
+                }
+            );
+        });
         std::vector<RawstdUUID> members =
-            version_members(saved_slots, copies, answered);
+            version_members(saved_slots, copies, read);
         std::sort(
             members.begin(), members.end(),
             [](const RawstdUUID& a, const RawstdUUID& b) {

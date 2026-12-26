@@ -103,6 +103,14 @@ struct ScanRecord {
     std::vector<Version> versions = {};
 };
 
+// A chunk an OST holds that the scan could not read in full: its META or the
+// list of its versions. What it holds is unknown.
+struct ScanFailure {
+    RawstdUUID ost_id;
+    RawstdUUID obj_id;
+    uint64_t offset;
+};
+
 /*
  * What an object's operation asks for (docs/migration.md, "MDS side"):
  * `migrate` replaces the slots on the entry `from` by ones on `to`, placed
@@ -260,7 +268,8 @@ private:
     void _restore_version(
         const RawstdUUID& origin, const RawstdUUID& id,
         const SavedVersion* known, const ScannedVersion* found,
-        const std::vector<RawstdUUID>& answered
+        const std::vector<RawstdUUID>& answered,
+        const std::vector<ScanFailure>& failures
     );
     bool _holds_version(
         const RawstdUUID& idempotency_key, const RawstdUUID& id,
@@ -740,7 +749,10 @@ public:
      * were allocated under, and with none the weakest (per-OST domain,
      * spread).
      */
-    void reconstruct(const std::vector<ScanRecord>& records);
+    void reconstruct(
+        const std::vector<ScanRecord>& records,
+        const std::vector<ScanFailure>& failures = {}
+    );
 };
 
 } // namespace mdsserver

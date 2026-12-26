@@ -937,7 +937,9 @@ version reports it.
 
 - the versions the database has, with the members it records. A marked copy
   on a member it does not name shows that the database is behind: the chunk
-  then takes the marked copies and the recorded members that did not answer;
+  then takes the marked copies and the recorded members, except those the
+  scan has seen to have no copy. One whose `META` or `LIST_VERSIONS` failed
+  stays;
 - any other version with a marked copy, unless the database has it as
   removed. A mark on one copy is enough, since nothing is marked before the
   registration. Each chunk takes its marked copies, or all of its copies where
