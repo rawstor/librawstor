@@ -3,6 +3,7 @@ Section: libs
 Priority: optional
 Maintainer: @MAINTAINER@
 Build-Depends: debhelper (>= 12),
+               liburing-dev (>= @LIBURING_MIN_VERSION@),
                libssl-dev,
                libsqlite3-dev
 Standards-Version: 4.7.0
@@ -11,9 +12,18 @@ Package: @PACKAGE_NAME@
 Architecture: any
 Depends: ${misc:Depends},
          ${shlibs:Depends},
-         liburing2 (>= @LIBURING_MIN_VERSION@),
          libxxhash0
+Recommends: @PACKAGE_NAME@-uring (= ${binary:Version})
 Description: Rawstor client library and command line tools
+Homepage: https://github.com/rawstor/librawstor
+
+Package: @PACKAGE_NAME@-uring
+Architecture: any
+Depends: ${misc:Depends},
+         ${shlibs:Depends},
+         liburing2 (>= @LIBURING_MIN_VERSION@),
+         @PACKAGE_NAME@ (= ${binary:Version})
+Description: io_uring support for @PACKAGE_NAME@
 Homepage: https://github.com/rawstor/librawstor
 
 Package: @PACKAGE_NAME@-dev

@@ -43,7 +43,9 @@ The two headline consumers are:
   with two interchangeable backends selected at `configure` time:
   `rawio::uring` (io_uring, default, requires liburing >= 2.3) and
   `rawio::libc` (`poll()` plus a per-`Queue` thread pool for blocking
-  calls, `--without-liburing`). Fully
+  calls, `--without-liburing`). `--with-liburing=plugin` builds `rawio::libc` in and
+  `rawio::uring` as a module loaded at runtime, chosen once per process by
+  `RAWSTOR_OPTS_RAWIO` (`librawio/src/backend.cpp`). Fully
   C++20-coroutine-based: single-shot ops (`read`/`write`/`accept`/...)
   return a `co_await`-able `Queue::Awaitable<T>`; the 3 multishot ops
   (`poll_multishot`/`accept_multishot`/`recv_multishot`) return a
@@ -124,6 +126,7 @@ Notable `configure` flags:
 | `--enable-asan` | build with `-fsanitize=address` |
 | `--disable-telemetry` | skip collecting/reporting I/O latency/queue-depth stats (collected by default, reported on `rawstor_terminate()`) |
 | `--without-liburing` | use librawio's `libc` backend instead of io_uring |
+| `--with-liburing=plugin` | `libc` built in, io_uring a runtime module (what the packages use) |
 | `--without-libxxhash` | disable xxhash support |
 | `--without-python3` | skip `pyrawstor` |
 | `--disable-tests` | skip building all `tests/` subdirs |

@@ -10,7 +10,7 @@ AM_CXXFLAGS = $(GENERIC_CXXFLAGS) \
               -I$(top_srcdir)/librawstd/include \
               -I$(top_srcdir)/include
 
-AM_LDFLAGS = $(ASAN_LDFLAGS) $(COVERAGE_LDFLAGS) -pthread \
+AM_LDFLAGS = $(ASAN_LDFLAGS) $(COVERAGE_LDFLAGS) $(PLUGIN_HOST_LDFLAGS) -pthread \
              $(GTEST_LIBS)
 
 

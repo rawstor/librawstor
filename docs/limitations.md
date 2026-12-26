@@ -120,9 +120,11 @@ deciding how to deploy.
 
 ## Platform
 
-- **Linux with `io_uring`.** The default I/O engine needs a kernel that allows
-  it (`kernel.io_uring_disabled`); a build `--without-liburing` uses the
-  `libc` engine instead (`poll()` and a thread pool for blocking calls). Some Ubuntu kernels fail to register provided buffer rings; see
-  [Troubleshooting](troubleshooting.md).
+- **`io_uring` needs Linux** and a kernel that allows it
+  (`kernel.io_uring_disabled`). Without it, the `libc` engine (`poll()` and a
+  thread pool for blocking calls) is used: the packages load io_uring from
+  `librawstor-uring` if it is installed
+  ([`RAWSTOR_OPTS_RAWIO`](configuration.md)). Some Ubuntu kernels fail to
+  register provided buffer rings; see [Troubleshooting](troubleshooting.md).
 - **VDUSE is Linux-only** and needs the `vduse` kernel module and
   `CAP_NET_ADMIN` to attach the device to the vDPA bus.

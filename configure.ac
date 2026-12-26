@@ -111,18 +111,40 @@ AS_IF([test "x$enable_telemetry" = "xyes"], [
 
 AC_SUBST([LIBURING_MIN_VERSION], ["2.3"])
 
-AC_ARG_WITH([liburing], [AS_HELP_STRING([--without-liburing],
-    [disable support for liburing])],
+AC_ARG_WITH([liburing], [AS_HELP_STRING([--with-liburing=@<:@yes|no|plugin@:>@],
+    [use io_uring: built into the library, not at all, or as a module
+     loaded at runtime if installed (default: yes)])],
     [with_liburing=$withval],
     [with_liburing="yes"])
-AM_CONDITIONAL([WITH_LIBURING], [test "x$with_liburing" = "xyes"])
-AS_IF([test "x$with_liburing" = "xyes"], [
+AS_CASE([$with_liburing],
+    [yes|no|plugin], [],
+    [AC_MSG_ERROR([--with-liburing must be yes, no or plugin])]
+)
+AM_CONDITIONAL([WITH_LIBURING], [test "x$with_liburing" != "xno"])
+AM_CONDITIONAL([BUILTIN_URING], [test "x$with_liburing" = "xyes"])
+AM_CONDITIONAL([LIBURING_PLUGIN], [test "x$with_liburing" = "xplugin"])
+AM_CONDITIONAL([LIBC_BACKEND], [test "x$with_liburing" != "xyes"])
+AS_IF([test "x$with_liburing" != "xno"], [
     PKG_CHECK_MODULES([LIBURING], [liburing >= $LIBURING_MIN_VERSION])
-    AC_SUBST([maybe_liburing], ["liburing"])
-    AC_DEFINE([RAWIO_WITH_LIBURING], 1, [Enable liburing integration])
-], [
-    AC_SUBST([maybe_liburing], [""])
 ])
+AC_SUBST([maybe_liburing], [""])
+AC_SUBST([PLUGIN_HOST_LDFLAGS], [""])
+AS_CASE([$with_liburing],
+    [yes], [
+        AC_SUBST([maybe_liburing], ["liburing"])
+        AC_DEFINE([RAWIO_WITH_LIBURING], 1, [Enable liburing integration])
+    ],
+    [plugin], [
+        AS_IF([test "x$enable_shared" != "xyes"], [
+            AC_MSG_ERROR([--with-liburing=plugin needs shared libraries])
+        ])
+        AC_SEARCH_LIBS([dlopen], [dl])
+        AC_DEFINE([RAWIO_URING_PLUGIN], 1, [io_uring is a runtime module])
+        # An executable that links librawio statically has to export its
+        # symbols to the module.
+        AC_SUBST([PLUGIN_HOST_LDFLAGS], ["-export-dynamic"])
+    ]
+)
 
 
 AC_ARG_WITH([libxxhash], [AS_HELP_STRING([--without-libxxhash],

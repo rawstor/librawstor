@@ -39,10 +39,10 @@ int rawstor_initialize(const RawstorOpts* opts) noexcept {
     try {
         int res = 0;
 
-        rawstd_info(
-            "Rawstor compiled with IO queue engine: %s\n",
-            rawio::Queue::engine_name().c_str()
-        );
+        // Not an argument of the log call: choosing the engine logs too, and
+        // the arguments are evaluated under the logging lock.
+        const std::string& engine = rawio::Queue::engine_name();
+        rawstd_info("Rawstor IO queue engine: %s\n", engine.c_str());
 
         res = rawstor_opts_initialize(opts);
         if (res) {

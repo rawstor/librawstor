@@ -233,10 +233,10 @@ TEST_F(CancelTest, cancel_all) {
     EXPECT_EQ(error_poll, ECANCELED);
     EXPECT_EQ(result_read, (size_t)0);
     EXPECT_EQ(error_read, ECANCELED);
-#ifndef RAWIO_WITH_LIBURING
-    EXPECT_EQ(result_write, (size_t)0);
-    EXPECT_EQ(error_write, ECANCELED);
-#endif
+    if (rawio::Queue::engine_name() != "uring") {
+        EXPECT_EQ(result_write, (size_t)0);
+        EXPECT_EQ(error_write, ECANCELED);
+    }
 }
 
 // Queue::close() (uring_queue.cpp) is a plain IORING_OP_CLOSE with no
@@ -391,11 +391,14 @@ TEST_F(CancelTest, cancel_all_cancels_fds_and_timers) {
     close(pipe_fds[1]);
 }
 
-#ifndef RAWIO_WITH_LIBURING
 // Cancelled events go through the libc backend's bounded completion
 // ring: cancel_all() stops short of overflowing it, reports ENOBUFS and
 // finishes the job when called again.
 TEST_F(CancelTest, cancel_all_reports_a_full_completion_ring) {
+    if (rawio::Queue::engine_name() == "uring") {
+        GTEST_SKIP() << "io_uring has no completion ring of this kind";
+    }
+
     int pipes[2][2];
     std::vector<rawstd::Task<void>> polls;
     int results[6] = {};
@@ -443,6 +446,10 @@ TEST_F(CancelTest, cancel_all_reports_a_full_completion_ring) {
 // An fd with more events pending than the completion ring holds is
 // cancelled in parts: each call makes progress.
 TEST_F(CancelTest, cancel_all_splits_an_fd_larger_than_the_ring) {
+    if (rawio::Queue::engine_name() == "uring") {
+        GTEST_SKIP() << "io_uring has no completion ring of this kind";
+    }
+
     std::vector<rawstd::Task<void>> polls;
     int results[5] = {};
     int errors[5] = {};
@@ -487,6 +494,10 @@ rawstd::DetachedTask throw_when_resumed(rawio::Awaitable<int> aw) {
 // threw -- delivers that completion and then ends instead of being
 // re-armed.
 TEST_F(CancelTest, cancel_all_ends_a_multishot_awaiting_dispatch) {
+    if (rawio::Queue::engine_name() == "uring") {
+        GTEST_SKIP() << "io_uring has no completion ring of this kind";
+    }
+
     throw_when_resumed(_queue->poll(_fd, POLLIN));
     rawio::PollStream stream = _queue->poll_multishot(_fd, POLLIN);
 
@@ -518,6 +529,10 @@ TEST_F(CancelTest, cancel_all_ends_a_multishot_awaiting_dispatch) {
 // Same for a multishot accept: the connection it already accepted reaches
 // the consumer instead of being dropped with its fd.
 TEST_F(CancelTest, cancel_all_delivers_a_queued_accept) {
+    if (rawio::Queue::engine_name() == "uring") {
+        GTEST_SKIP() << "io_uring has no completion ring of this kind";
+    }
+
     rawio::tests::Socket listen_socket;
     listen_socket.listen();
     throw_when_resumed(_queue->poll(listen_socket.fd(), POLLIN));
@@ -568,6 +583,10 @@ rawstd::Task<void> cancel_while_dispatched(
 // A multishot cancelled while it is being dispatched still tells its
 // stream it has ended, instead of leaving the next next() waiting.
 TEST_F(CancelTest, cancel_all_ends_a_multishot_being_dispatched) {
+    if (rawio::Queue::engine_name() == "uring") {
+        GTEST_SKIP() << "io_uring has no completion ring of this kind";
+    }
+
     rawio::PollStream stream = _queue->poll_multishot(_fd, POLLIN);
     int first = 0;
     int error = 0;
@@ -588,6 +607,5 @@ TEST_F(CancelTest, cancel_all_ends_a_multishot_being_dispatched) {
     EXPECT_EQ(first, POLLIN);
     EXPECT_EQ(error, ECANCELED);
 }
-#endif
 
 } // unnamed namespace
