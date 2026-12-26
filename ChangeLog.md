@@ -86,6 +86,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A witness can be created on an `lvm://` location.
 - A build outside the source tree no longer fails on the headers that `configure` generates.
 - A writer no longer gets `EIO` after meeting another writer's unfinished change that only one copy had taken.
+- A writer no longer drops its healthy copy when another writer's unfinished change had reached only that copy.
 
 ## [0.3.8] - 2026-12-14
 

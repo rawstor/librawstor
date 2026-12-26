@@ -203,7 +203,10 @@ succeeded or not. A writer changing the configuration:
    reconstructs roles from matching local records. A member that answered
    and records itself in-sync on the same sync set, at an epoch no older
    than that value's, stays in the set: an exclusion always starts a new
-   one. Any other missing or older accepted record becomes excluded. An
+   one. So does one that records itself in-sync on the set following that
+   one, if this process holds it for a member of the value's set: the new
+   set was not decided. Any other missing or older accepted record becomes
+   excluded. An
    incomplete reconstruction advances the epoch above every member it
    keeps, releases the recovery owner and excludes syncing and healing copies, so
    their resync restarts. The writer applies its change to this configuration. The change
