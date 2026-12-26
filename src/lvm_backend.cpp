@@ -90,14 +90,10 @@ constexpr uint64_t snapshot_reserve_percent = 20;
 // no dedicated filtering needed there.
 const char* const staging_suffix = ".creating";
 
-// _cleanup_staging_lvs() below only removes a "*.creating" LV at least
-// this old: it's a per-VG, once-per-process, name-agnostic sweep (unlike
-// the per-attempt random staging name create() itself now uses -- see
-// its own doc comment -- this one can't tell a stale, crashed-process
-// leftover apart from a live sibling's still-in-progress create() by
-// name alone). Anything younger is presumed to still possibly be a live
-// create() in progress and is left alone; a real orphan just waits for
-// the next process that touches this VG.
+// A "*.creating" LV is abandoned when nothing holds its device open and it
+// is at least this old. create() keeps the device open from right after
+// lvcreate until the lvrename is done, and lvremove refuses an open LV; the
+// age covers the moment between lvcreate and that open.
 constexpr long staging_min_age_seconds = 300;
 
 // Guards Backend::_cleanup_staging_lvs() so the orphan sweep for a given
@@ -448,8 +444,16 @@ rawstd::Task<void> Backend::_cleanup_staging_lvs() {
     }
 
     std::vector<std::string> list_argv = {
-        "lvs", "--config",        lvm_config, "--reportformat",     "json",
-        "-o",  "lv_name,lv_time", "--select", "vg_name=" + _vg_name
+        "lvs",
+        "--config",
+        lvm_config,
+        "--reportformat",
+        "json",
+        "-o",
+        "lv_name,lv_time,lv_device_open",
+        "--binary",
+        "--select",
+        "vg_name=" + _vg_name
     };
     std::string output;
     try {
@@ -475,10 +479,10 @@ rawstd::Task<void> Backend::_cleanup_staging_lvs() {
             }
             long created_at = std::stol(lv.at("lv_time").get<std::string>());
             if (now - created_at < staging_min_age_seconds) {
-                // Too young to trust: this name-agnostic sweep can't tell
-                // a genuine crashed-process leftover apart from a live
-                // sibling's still-in-progress create() -- see
-                // staging_min_age_seconds's own doc comment.
+                continue;
+            }
+            // "-1" (unknown, an inactive LV) is not open.
+            if (lv.at("lv_device_open").get<std::string>() == "1") {
                 continue;
             }
             orphans.push_back(std::move(name));
@@ -674,23 +678,27 @@ rawstd::Task<void> Backend::create(
         int fd =
             co_await _queue.open(staging_path.c_str(), O_RDWR | O_CLOEXEC, 0);
 
-        std::exception_ptr zero_eptr;
+        // The device stays open across the lvrename: that is what keeps
+        // another process's _cleanup_staging_lvs() off the staging LV.
+        std::exception_ptr init_eptr;
         try {
             if (member_role != RAWSTOR_MEMBER_WITNESS) {
                 co_await _zero_fill(fd, 0, sp.size, /*unmap=*/false);
             }
+            // The zeros must be durable before the LV takes its real name.
+            co_await _queue.fsync(fd, /*datasync=*/true);
+
+            std::vector<std::string> rename_argv = {"lvrename",   "--config",
+                                                    lvm_config,   _vg_name,
+                                                    staging_name, real_name};
+            co_await rawstor::run_command(_queue, std::move(rename_argv));
         } catch (...) {
-            zero_eptr = std::current_exception();
+            init_eptr = std::current_exception();
         }
         co_await _queue.close(fd);
-        if (zero_eptr) {
-            std::rethrow_exception(zero_eptr);
+        if (init_eptr) {
+            std::rethrow_exception(init_eptr);
         }
-
-        std::vector<std::string> rename_argv = {"lvrename",   "--config",
-                                                lvm_config,   _vg_name,
-                                                staging_name, real_name};
-        co_await rawstor::run_command(_queue, std::move(rename_argv));
     } catch (const std::system_error& e) {
         rawstd_error(
             "lvm: failed to initialize LV %s in VG %s: %s\n", uuid_str,
