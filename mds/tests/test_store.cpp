@@ -2268,6 +2268,14 @@ TEST_F(ObjectStoreTest, reconstruct_keeps_a_version_member_it_could_not_read) {
         {ScanFailure{ost, id, 0}}
     );
     EXPECT_EQ(version_osts(store, id, version_id, 0), names_of({ost, moved}));
+
+    // Its chunks of the object could not be listed, and it answered for
+    // another object.
+    store.reconstruct(
+        {marked, copy_with_versions(ost, make_id(), 0, {})},
+        {ScanFailure{ost, id, std::nullopt}}
+    );
+    EXPECT_EQ(version_osts(store, id, version_id, 0), names_of({ost, moved}));
 }
 
 // A live copy left of a removed object may bear an id that a version took

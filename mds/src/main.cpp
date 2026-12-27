@@ -26,6 +26,7 @@
 #include <atomic>
 #include <chrono>
 #include <iostream>
+#include <optional>
 #include <sstream>
 #include <system_error>
 #include <thread>
@@ -287,7 +288,11 @@ void scan_ost(
             }
             rawstor_string_list_delete(chunks);
             if (n < 0) {
-                rawstd_error("reconstruct: malformed target: %s\n", target);
+                rawstd_error(
+                    "reconstruct: skipping %s: cannot list its chunks: %s\n",
+                    target, strerror(static_cast<int>(-n))
+                );
+                failures.push_back({ost_id, obj_id, std::nullopt});
                 continue;
             }
             for (const auto& chunk : chunk_targets) {
@@ -296,6 +301,7 @@ void scan_ost(
                     rawstd_error(
                         "reconstruct: malformed chunk: %s\n", chunk.c_str()
                     );
+                    failures.push_back({ost_id, obj_id, std::nullopt});
                     continue;
                 }
                 RawstorObjectMeta meta{};

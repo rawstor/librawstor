@@ -105,11 +105,12 @@ struct ScanRecord {
 };
 
 // A chunk an OST holds that the scan could not read in full: its META or the
-// list of its versions. What it holds is unknown.
+// list of its versions. What it holds is unknown. With no offset the OST's
+// chunks of the object could not be listed, and that goes for every one.
 struct ScanFailure {
     RawstdUUID ost_id;
     RawstdUUID obj_id;
-    uint64_t offset;
+    std::optional<uint64_t> offset;
 };
 
 /*

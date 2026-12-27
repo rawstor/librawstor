@@ -4678,7 +4678,7 @@ void ObjectStore::_restore_version(
         std::erase_if(read, [&](const RawstdUUID& ost) {
             return std::any_of(
                 failures.begin(), failures.end(), [&](const ScanFailure& f) {
-                    return f.offset == offset &&
+                    return (!f.offset || *f.offset == offset) &&
                            rawstd_uuid_cmp(&f.obj_id, &origin) == 0 &&
                            rawstd_uuid_cmp(&f.ost_id, &ost) == 0;
                 }
