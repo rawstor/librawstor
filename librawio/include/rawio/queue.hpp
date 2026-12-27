@@ -196,6 +196,11 @@ public:
 
     virtual void wait_timeout(unsigned int msec) = 0;
 
+    // Whether a completion of this queue is being handled right now. Code
+    // that may run from one must not wait on the queue: what it would wait
+    // for may need the caller to return first.
+    virtual bool dispatching() const noexcept = 0;
+
     // Best-effort submission of the operations queued so far, without
     // waiting or dispatching completions: it only makes them start earlier
     // than the next wait()/wait_timeout() would. Callers must keep driving

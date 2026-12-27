@@ -548,6 +548,15 @@ T run(rawio::Queue& q, rawstd::Task<T> t) {
     return t.get();
 }
 
+// Closes a Slot nobody waits for: what ~Chunk() does from a completion.
+rawstd::DetachedTask close_detached(std::unique_ptr<rawstor::Slot> slot) {
+    try {
+        co_await slot->close();
+    } catch (const std::exception& e) {
+        rawstd_error("Chunk::~Chunk(): %s\n", e.what());
+    }
+}
+
 } // namespace
 
 namespace rawstor {
@@ -1749,6 +1758,12 @@ Chunk::~Chunk() {
             continue;
         }
         try {
+            // A Chunk dropped by a coroutine is inside a completion, maybe
+            // of the very connection the Slot closes: no waiting there.
+            if (_queue.dispatching()) {
+                close_detached(std::move(m.slot));
+                continue;
+            }
             run(_queue, m.slot->close());
         } catch (const std::exception& e) {
             rawstd_error("Chunk::~Chunk(): %s\n", e.what());

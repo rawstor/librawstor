@@ -536,7 +536,8 @@ namespace uring {
 
 Queue::Queue(unsigned int depth) :
     rawio::Queue(depth),
-    _dispatch_generation(0) {
+    _dispatch_generation(0),
+    _dispatching(0) {
     int res = io_uring_queue_init(
         depth, &_ring, IORING_SETUP_SUBMIT_ALL | IORING_SETUP_COOP_TASKRUN
     );
@@ -591,28 +592,35 @@ Queue::~Queue() {
 }
 
 void Queue::_dispatch() {
-    unsigned int nr = 0;
     std::exception_ptr pending;
 
     ++_dispatch_generation;
 
-    unsigned int head;
-    io_uring_cqe* cqe;
-    io_uring_for_each_cqe(&_ring, head, cqe) {
-        rawstd_trace("cqe->res = %d\n", cqe->res);
-
-        ++nr;
-
+    // Each entry leaves the ring before its completion runs: that may wait on
+    // this queue again (a destructor closing what it holds), which must not
+    // meet the same entry. The count bounds this call to what is ready now.
+    for (unsigned int nr = io_uring_cq_ready(&_ring); nr > 0; --nr) {
+        io_uring_cqe* cqe = nullptr;
+        if (io_uring_peek_cqe(&_ring, &cqe) != 0) {
+            // A wait inside an earlier completion took the rest.
+            break;
+        }
+        const int result = cqe->res;
+        const unsigned int flags = cqe->flags;
         std::unique_ptr<Completion> c(
             static_cast<Completion*>(io_uring_cqe_get_data(cqe))
         );
+        io_uring_cqe_seen(&_ring, cqe);
+
+        rawstd_trace("cqe->res = %d\n", result);
 
         RAWSTD_TRACE_EVENT_MESSAGE(
-            c->trace_event, "result = %d, flags = %u\n", cqe->res, cqe->flags
+            c->trace_event, "result = %d, flags = %u\n", result, flags
         );
 
+        ++_dispatching;
         try {
-            c->complete(cqe->res, cqe->flags);
+            c->complete(result, flags);
             // complete() may have resumed a rawstd::DetachedTask that
             // threw -- see DetachedTask's own doc comment for why
             // that can't be delivered by rethrowing directly out of
@@ -625,22 +633,18 @@ void Queue::_dispatch() {
             // A callback throwing must not abandon the rest of this
             // completion batch: every other cqe still in it owns a
             // heap-allocated Completion (or, for a multishot op, needs its
-            // ownership released below) that would otherwise leak and
-            // never reach io_uring_cq_advance. Run the whole batch and
+            // ownership released below) that would otherwise wait for the
+            // next call. Run the whole batch and
             // re-raise the first exception once it is fully drained.
             if (!pending) {
                 pending = std::current_exception();
             }
         }
+        --_dispatching;
 
-        if (cqe->flags & IORING_CQE_F_MORE) {
+        if (flags & IORING_CQE_F_MORE) {
             c.release();
         }
-    }
-
-    if (nr) {
-        // TODO: use __io_uring_buf_ring_cq_advance here
-        io_uring_cq_advance(&_ring, nr);
     }
 
     if (pending) {
