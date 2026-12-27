@@ -89,6 +89,9 @@ named `test_all` in its `tests/` directory; to run a single test:
 ./tests/test_all --gtest_filter=SuiteName.TestName
 ```
 
+`RAWSTOR_OPTS_RAWIO=uring` or `libc` runs `make test` on one RawIO backend;
+without it the `librawio` suite runs on both.
+
 CI runs the tests with both RawIO backends, so if you touch `librawio` or
 anything I/O-related, also check a `--without-liburing` build. If tests fail
 with `io_uring` errors before reaching your code, see

@@ -38,12 +38,14 @@ test_all_LDADD = $(top_builddir)/librawio/src/librawio.la \
 
 
 if WITH_LIBURING
-# Both backends of the build.
+# The backend RAWSTOR_OPTS_RAWIO names, both if it is not set.
 test: all
-	RAWSTOR_OPTS_RAWIO=uring \
-	RAWSTOR_OPTS_RAWIO_URING_PLUGIN=$(abs_top_builddir)/librawio/src/.libs/librawio-uring.so \
-	./test_all
-	RAWSTOR_OPTS_RAWIO=libc ./test_all
+	for rawio in $${RAWSTOR_OPTS_RAWIO:-uring libc}; do \
+	    echo "RAWSTOR_OPTS_RAWIO=$$rawio"; \
+	    RAWSTOR_OPTS_RAWIO=$$rawio \
+	    RAWSTOR_OPTS_RAWIO_URING_PLUGIN=$(abs_top_builddir)/librawio/src/.libs/librawio-uring.so \
+	    ./test_all || exit 1; \
+	done
 else
 test: all
 	./test_all
