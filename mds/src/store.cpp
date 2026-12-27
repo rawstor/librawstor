@@ -4386,6 +4386,26 @@ void ObjectStore::reconstruct(
     for (const auto& [key, v] : scanned_versions) {
         ids.insert(key);
     }
+    // A version id is one for the whole store, but a copy may bear any: whose
+    // it is, the database says for a version committed or removed, then the
+    // marks, then what the database has reserved. An unmarked copy under
+    // another object takes nothing from them.
+    std::map<std::string, std::string> decided;
+    std::map<std::string, std::set<std::string>> marked;
+    std::map<std::string, std::string> reserved;
+    for (const auto& [key, v] : saved_versions) {
+        if (v.committed || v.removed) {
+            decided.emplace(key.second, key.first);
+        } else {
+            reserved.emplace(key.second, key.first);
+        }
+    }
+    for (const auto& [key, v] : scanned_versions) {
+        if (v.registered()) {
+            marked[key.second].insert(key.first);
+        }
+    }
+
     // The id of a hold that may yet be confirmed: no creation draws it.
     const RawstdUUID unconfirmed{};
     for (const VersionKey& key : ids) {
@@ -4401,6 +4421,28 @@ void ObjectStore::reconstruct(
         const ScannedVersion* found = scanned_it == scanned_versions.end()
                                           ? nullptr
                                           : &scanned_it->second;
+
+        const auto marks = marked.find(key.second);
+        if (const auto it = decided.find(key.second); it != decided.end()) {
+            if (it->second != key.first) {
+                continue;
+            }
+        } else if (marks != marked.end()) {
+            if (marks->second.size() > 1) {
+                // No telling which of them the id was drawn for.
+                rawstd_warning(
+                    "reconstruct: a version id is marked under two objects\n"
+                );
+                _insert_version_hold(origin, id, &unconfirmed);
+                continue;
+            }
+            if (*marks->second.begin() != key.first) {
+                continue;
+            }
+        } else if (const auto it2 = reserved.find(key.second);
+                   it2 != reserved.end() && it2->second != key.first) {
+            continue;
+        }
 
         if (known && known->removed) {
             _insert_version_hold(origin, id, nullptr);

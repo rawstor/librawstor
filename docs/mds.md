@@ -950,6 +950,11 @@ not tell: a `registered` file in a `file://` version's directory, the
   object, so one larger than the rebuilt object, which only grows, is not
   taken: the version stays unregistered, its id used.
 
+A version id is one for the whole store, while a copy may bear any. It goes to
+the object the database has it for as a committed or a removed version, then to
+the object a mark names it under; an unmarked copy elsewhere takes nothing from
+them. An id marked under two objects is registered for neither.
+
 A mark is trusted no further than a registration: whoever may manage the object
 may write one on a copy that was never committed, and may as well register
 that copy with `OBJ_COMMIT_VERSION`.

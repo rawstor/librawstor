@@ -2089,6 +2089,30 @@ TEST_F(ObjectStoreTest, reconstruct_refuses_a_version_larger_than_its_object) {
     EXPECT_EQ(names_of(store.list_versions(id)), names_of({version_id}));
 }
 
+// A copy may bear any id: an unmarked one takes no version from the object
+// the database or a mark gives the id to, whichever object sorts first.
+TEST_F(ObjectStoreTest, reconstruct_keeps_a_version_id_from_unmarked_copies) {
+    ObjectStore& store = make_store();
+    const RawstdUUID low = make_id();
+    const RawstdUUID high = make_id();
+    store.create({}, {}, high, chunk_size, chunk_size, make_policy(1));
+    const auto ost = store.open(high, {}).chunks[0][0].ost_id;
+    const RawstdUUID saved = make_id();
+    create_version(store, high, saved, {copy_of(store, high, 0, ost)});
+    const RawstdUUID scanned = make_id();
+
+    const ScanRecord stray =
+        copy_with_versions(make_id(), low, 0, {{saved, 0}, {scanned, 0}});
+    store.reconstruct(
+        {stray, copy_with_versions(
+                    ost, high, 0, {{saved, chunk_size}, {scanned, chunk_size}}
+                )}
+    );
+
+    EXPECT_EQ(names_of(store.list_versions(high)), names_of({saved, scanned}));
+    EXPECT_TRUE(store.list_versions(low).empty());
+}
+
 // A mark the first scan did not reach counts for the next one.
 TEST_F(ObjectStoreTest, reconstruct_registers_a_version_marked_on_a_late_copy) {
     ObjectStore& store = make_store();
