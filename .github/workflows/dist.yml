@@ -118,6 +118,17 @@ jobs:
     - name: use the io_uring module
       run: |
         echo "RAWSTOR_OPTS_RAWIO_URING_PLUGIN=${GITHUB_WORKSPACE}/${LIBRAWSTOR}/librawio/src/.libs/librawio-uring.so" >> $GITHUB_ENV
+    - name: RDMA devices
+      run: |
+        sudo apt-get install -y ibverbs-utils
+        uname -r
+        ls -l /sys/class/infiniband /sys/class/infiniband_verbs || true
+        ibv_devices || true
+        ibv_devinfo -v || true
+        for gid in /sys/class/infiniband/*/ports/*/gids/*; do
+          [ -e "$gid" ] || continue
+          echo "$gid $(cat $gid) $(cat ${gid/gids/gid_attrs/types} 2>&1)"
+        done
     - name: make test
       run: |
         cd ${LIBRAWSTOR}
