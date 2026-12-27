@@ -3537,14 +3537,16 @@ rawstd::Task<void> Chunk::_with_dirty() {
 
     if (_control->frozen()) {
         // It may have moved away since it froze, or while the MDS could not
-        // be asked. One request at a time: the writes of a whole queue fail
-        // here together.
-        if (!_asking_frozen) {
-            _asking_frozen = true;
+        // be asked. The writes of a whole queue get here together: one asks,
+        // the others wait for the answer.
+        if (_frozen_gate.running()) {
+            co_await _frozen_gate.settle();
+        } else {
+            _frozen_gate.begin();
             struct Asked {
-                bool& asking;
-                ~Asked() { asking = false; }
-            } asked{_asking_frozen};
+                rawstd::Gate& gate;
+                ~Asked() { gate.end(); }
+            } asked{_frozen_gate};
             co_await _moved_away();
         }
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
