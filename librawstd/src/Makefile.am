@@ -32,6 +32,7 @@ librawstd_la_SOURCES = $(top_srcdir)/librawstd/include/rawstd/caspaxos.hpp \
                        $(top_srcdir)/librawstd/include/rawstd/mempool.h \
                        $(top_srcdir)/librawstd/include/rawstd/mempool.hpp \
                        $(top_srcdir)/librawstd/include/rawstd/pipe.hpp \
+                       $(top_srcdir)/librawstd/include/rawstd/plugin.hpp \
                        $(top_srcdir)/librawstd/include/rawstd/ringbuf.hpp \
                        $(top_srcdir)/librawstd/include/rawstd/socket.h \
                        $(top_srcdir)/librawstd/include/rawstd/stats.hpp \

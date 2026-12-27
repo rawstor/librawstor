@@ -6,7 +6,13 @@ control commands and I/O larger than the negotiated RDMA payload limit.
 
 ## Enable RDMA
 
-Build on Linux with libibverbs and `./configure --with-rdma` (off by default). Start the OST
+The transport is a module, `librawrdma-verbs.so`, and the only part of Rawstor
+that needs libibverbs. The packages have it in `librawstor-rdma`; a source build
+on Linux makes it with `./configure --with-rdma` (off by default). Install it on
+both ends. Without it a client logs a warning and stays on TCP, and
+`rawstor-ost --rdma` refuses to start.
+
+Start the OST
 with `--rdma` and set `RAWSTOR_OPTS_RDMA=1` on clients. On either side,
 `RAWSTOR_OPTS_RDMA_DEVICE` selects the local RDMA device. The default chooses
 the first active port with a usable GID, preferring RoCEv2 IPv4 on Ethernet.

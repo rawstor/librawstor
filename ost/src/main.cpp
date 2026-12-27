@@ -6,6 +6,9 @@
 #include "opts.h"
 #include "ost_registration.hpp"
 #include <rawtls/ca.hpp>
+#ifdef RAWSTOR_WITH_RDMA
+#include <rawrdma/provider.hpp>
+#endif
 
 #include <rawstd/exitcode.h>
 #include <rawstd/logging.hpp>
@@ -457,6 +460,10 @@ int main(int argc, char** argv) {
 
         case opt_rdma:
 #ifdef RAWSTOR_WITH_RDMA
+            if (rawrdma::provider() == nullptr) {
+                std::cerr << "RDMA support is not installed" << std::endl;
+                return EX_UNAVAILABLE;
+            }
             ::setenv("RAWSTOR_OPTS_RDMA", "1", 1);
             break;
 #else

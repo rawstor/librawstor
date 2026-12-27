@@ -7,11 +7,13 @@ License: LGPL
 URL: https://github.com/rawstor/librawstor
 Source0: %{name}-@PACKAGE_VERSION@.tar.gz
 
+BuildRequires: libibverbs-devel
 BuildRequires: liburing-devel >= @LIBURING_MIN_VERSION@
 BuildRequires: openssl-devel
 BuildRequires: sqlite-devel
 BuildRequires: systemd-rpm-macros
 Recommends: %{name}-uring = %{version}-%{release}
+Suggests: %{name}-rdma = %{version}-%{release}
 
 %description
 Rawstor client library.
@@ -24,6 +26,14 @@ Requires: liburing >= @LIBURING_MIN_VERSION@
 
 %description uring
 io_uring support for %{name}.
+
+
+%package rdma
+Summary: RDMA transport for %{name}
+Requires: %{name} = %{version}-%{release}
+
+%description rdma
+RDMA transport for %{name}.
 
 
 %package devel
@@ -116,7 +126,7 @@ getent passwd rawstor >/dev/null || useradd -r -g rawstor -d /var/lib/rawstor -s
 %autosetup -n %{name}-@PACKAGE_VERSION@
 
 %build
-%configure --disable-static --without-python3 --disable-tests
+%configure --disable-static --with-rdma --without-python3 --disable-tests
 make %{?_smp_mflags}
 
 %install
@@ -181,6 +191,10 @@ fi
 %files uring
 %dir %{_libdir}/librawstor
 %{_libdir}/librawstor/librawio-uring.so
+
+%files rdma
+%dir %{_libdir}/librawstor
+%{_libdir}/librawstor/librawrdma-verbs.so
 
 %files devel
 %{_includedir}/*

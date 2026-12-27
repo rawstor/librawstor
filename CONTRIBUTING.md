@@ -58,7 +58,9 @@ make -j$(nproc)
 io_uring is loaded from the installation directory: without `make install`, a
 program run from the build tree uses `libc`, unless
 `RAWSTOR_OPTS_RAWIO_URING_PLUGIN` names the module
-(`librawio/src/.libs/librawio-uring.so`). Static builds (`--disable-shared`)
+(`librawio/src/.libs/librawio-uring.so`). The RDMA module is loaded the same way,
+`RAWSTOR_OPTS_RDMA_PLUGIN` naming it in a build tree
+(`librawrdma/src/.libs/librawrdma-verbs.so`). Static builds (`--disable-shared`)
 are not supported.
 
 Useful `configure` flags for development:
@@ -67,6 +69,7 @@ Useful `configure` flags for development:
 |------|--------|
 | `--enable-debug` / `--enable-trace` | More verbose logging. |
 | `--enable-asan` | Build with AddressSanitizer. |
+| `--with-rdma` | Build the RDMA module, which needs libibverbs (`docs/rdma.md`). |
 | `--without-liburing` | Build only RawIO's portable `libc` backend (`poll()` and a thread pool), without the io_uring module (`RAWSTOR_OPTS_RAWIO` chooses between the two at runtime). |
 | `--disable-vduse-backend` | Skip `rawstor-vduse` (disabled automatically off Linux). |
 | `--disable-tests` | Skip building the test suites. |

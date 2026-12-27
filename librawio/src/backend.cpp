@@ -5,15 +5,13 @@
 
 #include <rawstd/gpp.hpp>
 #include <rawstd/logging.hpp>
+#include <rawstd/plugin.hpp>
 
-#include <dlfcn.h>
 #include <unistd.h>
 
 #include <cerrno>
 #include <cstdlib>
-#include <cstring>
 
-#include <exception>
 #include <memory>
 #include <string>
 
@@ -29,68 +27,6 @@ const rawio::Backend libc_backend = {
     rawio::libc::Queue::setup_fd,
     create_libc,
 };
-
-struct LibraryCloser {
-    void operator()(void* handle) const noexcept { dlclose(handle); }
-};
-
-// A reference to a loaded object, dropped unless released.
-using Library = std::unique_ptr<void, LibraryCloser>;
-
-// The plugin takes librawio and librawstd symbols from the object this code
-// is in. Puts that object into the global scope, where it is not yet if the
-// application itself loaded it with RTLD_LOCAL.
-Library promote_host() noexcept {
-    Dl_info info;
-    if (dladdr(&libc_backend, &info) == 0 || info.dli_fname == nullptr) {
-        return nullptr;
-    }
-    // Fails for an executable, whose symbols are global already.
-    return Library(
-        dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD | RTLD_GLOBAL)
-    );
-}
-
-const char* plugin_path() noexcept {
-    // Ignored in a setuid or setgid process.
-    const char* path = secure_getenv("RAWSTOR_OPTS_RAWIO_URING_PLUGIN");
-    return path != nullptr && path[0] != '\0' ? path : RAWIO_URING_PLUGIN_PATH;
-}
-
-// Returns the io_uring backend, or nullptr with the reason in `error`.
-const rawio::Backend* load_uring(const char* path, std::string& error) {
-    Library host = promote_host();
-
-    Library plugin(dlopen(path, RTLD_NOW | RTLD_LOCAL));
-    if (plugin == nullptr) {
-        error = dlerror();
-        return nullptr;
-    }
-
-    auto entry = reinterpret_cast<decltype(&rawio_uring_backend)>(
-        dlsym(plugin.get(), "rawio_uring_backend")
-    );
-    const rawio::Backend* backend = entry != nullptr ? entry() : nullptr;
-    if (backend == nullptr ||
-        std::strcmp(backend->version, PACKAGE_VERSION) != 0) {
-        error = std::string(path) + " is not a plugin of " PACKAGE_STRING;
-        return nullptr;
-    }
-
-    // The kernel may lack io_uring or forbid it (seccomp, sysctl).
-    try {
-        backend->create(1);
-    } catch (const std::exception& e) {
-        error = e.what();
-        return nullptr;
-    }
-
-    // Both stay for the rest of the process: the backend is in use, and the
-    // plugin refers to the symbols of the host.
-    plugin.release();
-    host.release();
-    return backend;
-}
 
 const rawio::Backend& select_backend() {
     const char* env = std::getenv("RAWSTOR_OPTS_RAWIO");
@@ -109,9 +45,15 @@ const rawio::Backend& select_backend() {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
 
-    const char* path = plugin_path();
+    const char* path = rawstd::plugin_path(
+        "RAWSTOR_OPTS_RAWIO_URING_PLUGIN", RAWIO_URING_PLUGIN_PATH
+    );
     std::string error;
-    const rawio::Backend* uring = load_uring(path, error);
+    // The kernel may lack io_uring or forbid it (seccomp, sysctl).
+    const rawio::Backend* uring = rawstd::load_plugin<rawio::Backend>(
+        path, "rawio_uring_backend", &libc_backend,
+        [](const rawio::Backend& backend) { backend.create(1); }, error
+    );
     if (uring != nullptr) {
         return *uring;
     }

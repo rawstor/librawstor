@@ -8,7 +8,7 @@
 #include "backend.hpp"
 
 #ifdef RAWSTOR_WITH_RDMA
-#include <rawrdma/client_session.hpp>
+#include <rawrdma/provider.hpp>
 #endif
 
 #include <rawtls/transport.hpp>
@@ -53,7 +53,7 @@ private:
 
 #ifdef RAWSTOR_WITH_RDMA
     bool _try_rdma;
-    std::shared_ptr<rawrdma::ClientSession> _rdma;
+    std::shared_ptr<rawrdma::Client> _rdma;
 #endif
 
     // True while the receive pump is reading the connection.
@@ -142,8 +142,7 @@ protected:
 
 #ifdef RAWSTOR_WITH_RDMA
     rawstd::Task<void> _wire_rdma_connect();
-    std::shared_ptr<rawrdma::ClientSession>
-    _rdma_session(size_t size) const noexcept {
+    std::shared_ptr<rawrdma::Client> _rdma_session(size_t size) const noexcept {
         return _rdma && size && size <= _rdma->payload_limit() ? _rdma
                                                                : nullptr;
     }

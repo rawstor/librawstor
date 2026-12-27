@@ -18,7 +18,7 @@ AM_LDFLAGS = $(ASAN_LDFLAGS) $(COVERAGE_LDFLAGS) $(PLUGIN_HOST_LDFLAGS) \
 test_all_SOURCES = main.cpp \
                    test_rdma.cpp
 
-test_all_LDADD = $(top_builddir)/librawrdma/src/librawrdma.la \
+test_all_LDADD = $(top_builddir)/librawrdma/src/librawrdma-sessions.la \
                  $(top_builddir)/librawio/src/librawio.la \
                  $(top_builddir)/librawstd/src/librawstd.la \
                  $(IBVERBS_LIBS)

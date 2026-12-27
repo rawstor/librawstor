@@ -1,6 +1,7 @@
 #ifndef RAWRDMA_CLIENT_SESSION_HPP
 #define RAWRDMA_CLIENT_SESSION_HPP
 
+#include <rawrdma/provider.hpp>
 #include <rawrdma/qp.hpp>
 
 #include <sys/uio.h>
@@ -10,7 +11,8 @@
 
 namespace rawrdma {
 
-class ClientSession final : public std::enable_shared_from_this<ClientSession> {
+class ClientSession final : public Client,
+                            public std::enable_shared_from_this<ClientSession> {
 private:
     struct Operation {
         rawstd::CallbackAwaitable<size_t>* completion = nullptr;
@@ -40,28 +42,30 @@ public:
         std::function<void()> check_credentials = {}
     );
 
-    RawstorFrameRdmaConnectPayload local_params() const noexcept {
+    RawstorFrameRdmaConnectPayload local_params() const noexcept override {
         return _qp->local_params();
     }
-    void connect(const RawstorFrameRdmaConnectPayload& remote);
-    void close(int error) noexcept { _qp->close(error); }
-    int error() const noexcept { return _qp->error(); }
-    uint32_t payload_limit() const noexcept { return _qp->payload_limit(); }
+    void connect(const RawstorFrameRdmaConnectPayload& remote) override;
+    void close(int error) noexcept override { _qp->close(error); }
+    int error() const noexcept override { return _qp->error(); }
+    uint32_t payload_limit() const noexcept override {
+        return _qp->payload_limit();
+    }
 
     rawstd::Task<size_t>
-    pread(void* buf, size_t size, uint64_t offset, uint64_t epoch);
+    pread(void* buf, size_t size, uint64_t offset, uint64_t epoch) override;
     rawstd::Task<size_t> preadv(
         iovec* iov, unsigned int niov, size_t size, uint64_t offset,
         uint64_t epoch
-    );
+    ) override;
     rawstd::Task<size_t> pwrite(
         const void* buf, size_t size, uint64_t offset, bool sync,
         uint64_t epoch, bool resync
-    );
+    ) override;
     rawstd::Task<size_t> pwritev(
         const iovec* iov, unsigned int niov, size_t size, uint64_t offset,
         bool sync, uint64_t epoch
-    );
+    ) override;
 };
 
 } // namespace rawrdma

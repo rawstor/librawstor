@@ -1030,7 +1030,7 @@ rawstd::DetachedTask Client::_handshake(
     uint64_t supported = RAWSTOR_FEATURES_SUPPORTED;
 #ifdef RAWSTOR_WITH_RDMA
     if ((payload.features & RAWSTOR_FEATURE_RDMA) != 0 && rawstor_opts_rdma() &&
-        client->_transport->peer()) {
+        client->_transport->peer() && rawrdma::provider() != nullptr) {
         supported |= RAWSTOR_FEATURE_RDMA;
         client->_rdma_negotiated = true;
     }
@@ -1090,13 +1090,13 @@ rawstd::DetachedTask Client::_rdma_connect(
             if (sessions.size() >= Server::max_rdma_sessions) {
                 RAWSTD_THROW_SYSTEM_ERROR(ENOSPC);
             }
-            const char* name = rawstor_opts_rdma_device();
-            auto device = rawrdma::Device::open(name ? name : "");
-            if (!device) {
+            const rawrdma::Provider* provider = rawrdma::provider();
+            if (provider == nullptr) {
                 RAWSTD_THROW_SYSTEM_ERROR(ENODEV);
             }
-            auto session = std::make_shared<rawrdma::ServerSession>(
-                *static_cast<rawio::Queue*>(client->_queue), std::move(device),
+            const char* name = rawstor_opts_rdma_device();
+            auto session = provider->create_server(
+                *static_cast<rawio::Queue*>(client->_queue), name ? name : "",
                 [weak](const RawstorFrameIO& req, void* data) {
                     return _rdma_io(weak, req, data);
                 },
@@ -1107,7 +1107,7 @@ rawstd::DetachedTask Client::_rdma_connect(
                         }
                     }
                 },
-                std::min<uint16_t>(payload.credits, rawrdma::Qp::max_credits)
+                payload.credits
             );
             auto reply = session->accept(payload);
             sessions.push_back(session);

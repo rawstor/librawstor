@@ -60,6 +60,7 @@ EXTRA_DIST = deb/librawstor/compat \
              deb/librawstor/format \
              deb/librawstor/librawstor.install \
              deb/librawstor/librawstor-dev.install \
+             deb/librawstor/librawstor-rdma.install \
              deb/librawstor/librawstor-uring.install \
              deb/librawstor/rawstor-ost.install \
              deb/librawstor/rawstor-ost.postinst \
@@ -113,10 +114,12 @@ endif
 endif
 
 # The module is not installed yet: point the tests at the one just built.
-if WITH_LIBURING
-TEST_ENV = RAWSTOR_OPTS_RAWIO_URING_PLUGIN=$(abs_top_builddir)/librawio/src/.libs/librawio-uring.so
-else
 TEST_ENV =
+if WITH_LIBURING
+TEST_ENV += RAWSTOR_OPTS_RAWIO_URING_PLUGIN=$(abs_top_builddir)/librawio/src/.libs/librawio-uring.so
+endif
+if WITH_RDMA
+TEST_ENV += RAWSTOR_OPTS_RDMA_PLUGIN=$(abs_top_builddir)/librawrdma/src/.libs/librawrdma-verbs.so
 endif
 
 test: all

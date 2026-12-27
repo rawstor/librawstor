@@ -93,7 +93,7 @@ jobs:
     - name: install dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y libxxhash-dev libssl-dev libsqlite3-dev libgtest-dev python3-build gcovr liburing-dev
+        sudo apt-get install -y libxxhash-dev libssl-dev libsqlite3-dev libgtest-dev python3-build gcovr liburing-dev libibverbs-dev
         pip install --user coverage
     - uses: actions/download-artifact@v8
       with:
@@ -109,7 +109,7 @@ jobs:
       run: |
         tar -xzf ${LIBRAWSTOR_TAR_GZ}
         cd ${LIBRAWSTOR}
-        ./configure --enable-asan --enable-coverage
+        ./configure --enable-asan --enable-coverage --with-rdma
     - name: make
       run: |
         cd ${LIBRAWSTOR}
@@ -215,7 +215,7 @@ jobs:
     - name: install dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y libxxhash-dev libssl-dev libsqlite3-dev liburing-dev
+        sudo apt-get install -y libxxhash-dev libssl-dev libsqlite3-dev liburing-dev libibverbs-dev
     - uses: actions/download-artifact@v8
       with:
         name: sources
@@ -230,7 +230,7 @@ jobs:
       run: |
         tar -xzf ${LIBRAWSTOR_TAR_GZ}
         cd ${LIBRAWSTOR}
-        ./configure --enable-asan --disable-tests --without-python3
+        ./configure --enable-asan --disable-tests --without-python3 --with-rdma
     - name: make
       run: |
         cd ${LIBRAWSTOR}
@@ -353,7 +353,7 @@ jobs:
     - name: install dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y libxxhash-dev libssl-dev liburing-dev libsqlite3-dev debhelper build-essential
+        sudo apt-get install -y libxxhash-dev libssl-dev liburing-dev libibverbs-dev libsqlite3-dev debhelper build-essential
     - uses: actions/download-artifact@v8
       with:
         name: sources
@@ -382,6 +382,7 @@ jobs:
         cp deb/librawstor/librawstor.install debian
         cp deb/librawstor/librawstor-dev.install debian
         cp deb/librawstor/librawstor-uring.install debian
+        cp deb/librawstor/librawstor-rdma.install debian
         cp deb/librawstor/rawstor-ost.install debian
         cp deb/librawstor/rawstor-ost.postinst debian
         cp deb/librawstor/rawstor-ost.prerm debian
@@ -405,7 +406,7 @@ jobs:
         echo '```' >> $GITHUB_STEP_SUMMARY
     - name: ls
       run: |
-        for i in librawstor_*.deb librawstor-uring_*.deb librawstor-dev_*.deb rawstor-ost_*.deb rawstor-vhost_*.deb rawstor-vduse_*.deb rawstor-mds_*.deb *.ddeb; do \
+        for i in librawstor_*.deb librawstor-uring_*.deb librawstor-rdma_*.deb librawstor-dev_*.deb rawstor-ost_*.deb rawstor-vhost_*.deb rawstor-vduse_*.deb rawstor-mds_*.deb *.ddeb; do \
           [ -e "$i" ] || continue; \
           echo "# $i" >> $GITHUB_STEP_SUMMARY; \
           echo '```' >> $GITHUB_STEP_SUMMARY
@@ -418,6 +419,7 @@ jobs:
         path: |
           librawstor_*.deb
           librawstor-uring_*.deb
+          librawstor-rdma_*.deb
           librawstor-dev_*.deb
           rawstor-ost_*.deb
           rawstor-vhost_*.deb
@@ -517,7 +519,7 @@ jobs:
     steps:
     - uses: actions/download-artifact@v8
     - name: install-librawstor
-      run: sudo apt install -y ./librawstor.deb/librawstor_*.deb ./librawstor.deb/librawstor-uring_*.deb
+      run: sudo apt install -y ./librawstor.deb/librawstor_*.deb ./librawstor.deb/librawstor-uring_*.deb ./librawstor.deb/librawstor-rdma_*.deb
     - name: test-librawstor
       run: rawstor --version
     - name: issue-certificates
@@ -611,7 +613,7 @@ jobs:
       run: |
         dnf -y install epel-release
         dnf config-manager --set-enabled crb
-        dnf -y install xxhash-devel openssl-devel liburing-devel sqlite-devel gcc-c++ make pkgconfig systemd-rpm-macros rpm-build rpmlint
+        dnf -y install xxhash-devel openssl-devel liburing-devel libibverbs-devel sqlite-devel gcc-c++ make pkgconfig systemd-rpm-macros rpm-build rpmlint
     - uses: actions/download-artifact@v8
       with:
         name: sources
@@ -750,7 +752,7 @@ jobs:
         dnf config-manager --set-enabled crb
     - uses: actions/download-artifact@v8
     - name: install-librawstor
-      run: dnf -y install ./librawstor.rpm/librawstor-[0-9]*.rpm
+      run: dnf -y install ./librawstor.rpm/librawstor-[0-9]*.rpm ./librawstor.rpm/librawstor-uring-*.rpm ./librawstor.rpm/librawstor-rdma-*.rpm
     - name: test-librawstor
       run: rawstor --version
     - name: issue-certificates

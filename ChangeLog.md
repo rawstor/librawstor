@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The packages have RDMA in a separate `librawstor-rdma` package, the only one that needs `libibverbs`.
 - The packages take io_uring from a separate `librawstor-uring` package, recommended by `librawstor`, which no longer depends on `liburing`; without it the `libc` engine is used.
 - With TLS the owner of an object can migrate it with `rawstor object migrate`, not only an `admin` certificate; upgrade `rawstor-mds`.
 - `rawstor object mirrors` with the number of copies the object already has replaces the members `--reconstruct` could not find.
