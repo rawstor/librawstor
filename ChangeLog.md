@@ -61,6 +61,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A read of an object whose copies were being healed no longer fails with a stale file handle error while the change is under way.
 - A client no longer crashes or hangs when a chunk it was opening is dropped while its connections are being handled.
 - Creating an mds:// object with a `chunk_size` that is not a power of two fails with `EINVAL`, instead of using its largest power-of-two divisor.
 - `rawstor-mds --reconstruct` keeps the versions of objects instead of dropping them; without a database it finds the ones taken since; incompatible: upgrade `rawstor-mds`, `rawstor-ost` and clients together.
