@@ -231,12 +231,15 @@ rawstd::Task<size_t> Object::_run(ChunkRef& ref, IO io, Op op) {
             if (!give_up) {
                 give_up = now + reopen_patience;
             }
+            if (!ref.chunk->superseded()) {
+                // Opened anew meanwhile, by another operation.
+                continue;
+            }
             if (now < *give_up) {
                 co_await _queue.timeout(pause_us);
                 pause_us = std::min(pause_us * 2, reopen_pause_max_us);
                 continue;
             }
-            RAWSTD_THROW_SYSTEM_ERROR(EIO);
         }
         if (fallback || !superseded || attempt++ == 4) {
             std::rethrow_exception(error);
