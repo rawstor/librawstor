@@ -28,10 +28,6 @@
 namespace {
 
 const char* const rawstor_property = "rawstor:meta";
-// The mark of a registered version, set on its snapshot only: the size of the
-// object the version is of.
-const char* const committed_property = "rawstor:committed";
-
 std::string parse_parent_dataset(const rawstd::URI& location) {
     if (location.scheme() != "zfs") {
         rawstd_error("Unexpected URI scheme: %s\n", location.str().c_str());
@@ -538,15 +534,7 @@ rawstd::Task<std::vector<RawstorObjectMeta>> Backend::meta(
     ret.config = config;
     ret.promised = promised;
     ret.accepted = accepted;
-    if (!rawstd_uuid_is_nil(&version_id)) {
-        std::vector<std::string> argv = {"zfs",  "get",   "-H",
-                                         "-o",   "value", committed_property,
-                                         dataset};
-        std::string value =
-            co_await rawstor::run_command_capture(_queue, std::move(argv));
-        // "-" for a property that is not set, which reads as 0.
-        ret.version_size = strtoull(value.c_str(), nullptr, 10);
-    }
+    ret.version_size = identity.version_size;
 
     co_return std::vector<RawstorObjectMeta>{ret};
 }
@@ -715,14 +703,16 @@ rawstd::Task<void> Backend::commit_version(
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
     }
 
+    // Set on the snapshot itself: until then it shows the zvol's record.
+    std::string record = co_await _read_property(snapshot);
     std::string prop =
-        std::string(committed_property) + "=" + std::to_string(size);
+        std::string(rawstor_property) + "=" + meta_commit(record, size);
     std::vector<std::string> argv = {"zfs", "set", prop, snapshot};
     try {
         co_await rawstor::run_command(_queue, std::move(argv));
     } catch (const std::system_error& e) {
         rawstd_error(
-            "zfs: failed to mark %s: %s\n", snapshot.c_str(), e.what()
+            "zfs: failed to commit %s: %s\n", snapshot.c_str(), e.what()
         );
         throw;
     }

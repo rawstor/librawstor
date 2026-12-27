@@ -929,9 +929,10 @@ or was abandoned may have left some behind. So once `OBJ_COMMIT_VERSION` has
 registered a version, the client sets a commit mark on each of its copies
 (`COMMIT_VERSION`), and a chunk move marks the copies it makes, asking the MDS
 for the size. The mark records the logical size of the object the version is of, which the copies do
-not tell: a `committed` file in a `file://` version's directory, the
-`rawstor.committed=<size>` tag of an LVM snapshot and the
-`rawstor:committed` property of a ZFS one; `META` of the version reports it.
+not tell. It is one more field, `version_size`, of the metadata record the
+version's copy took from the live one (the `meta` file of `file://`, the
+`rawstor.meta` tag of an LVM snapshot, the `rawstor:meta` property, then set on
+the snapshot itself, of a ZFS one); `META` of the version reports it.
 
 `--reconstruct` lists the versions of every copy it scans (`LIST_VERSIONS` and
 `META`) and registers, for each object it rebuilds:

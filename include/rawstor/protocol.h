@@ -120,13 +120,12 @@ extern "C" {
  */
 #define RAWSTOR_CMD_LIST_VERSIONS 0x0e
 /*
- * Sets the commit mark of a native version the MDS has registered
- * (docs/mds.md, "A version the database lost"): rides RawstorFrameBasicPayload
- * (object_id, offset = the chunk, version_id, val = the logical size of the
- * object the version is of, never 0). META of a marked version reports it as
- * `version_size`. ENOENT if there is no such version; marking a marked one with
- * the same size succeeds. LVM keeps the first size and answers EEXIST to
- * another.
+ * Commits a native version the MDS has registered (docs/mds.md, "A version the
+ * database lost"): rides RawstorFrameBasicPayload (object_id, offset = the
+ * chunk, version_id, val = the logical size of the object the version is of,
+ * never 0). The size goes into the META record of the version's copy, which
+ * reports it as `version_size`. ENOENT if there is no such version; committing
+ * a committed one succeeds.
  */
 #define RAWSTOR_CMD_COMMIT_VERSION 0x16
 /*

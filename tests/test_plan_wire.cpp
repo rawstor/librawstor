@@ -38,6 +38,7 @@
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <utility>
@@ -1065,18 +1066,24 @@ TEST_F(DrainTest, the_versions_on_a_location_move_with_the_object) {
     for (const auto& [version, held] : versions) {
         EXPECT_GT(marked(_old, version), 0u);
     }
-    // A copy whose marking failed: the one moved from it is marked anyway.
+    // A copy whose commit failed: the one moved from it is committed anyway.
     {
-        std::vector<std::filesystem::path> marks;
+        std::vector<std::filesystem::path> records;
         for (const auto& entry :
              std::filesystem::recursive_directory_iterator(_env.ost_store())) {
-            if (entry.path().filename() == "committed" &&
+            if (entry.path().filename() == "meta" &&
                 entry.path().parent_path().filename() == versions[0].first) {
-                marks.push_back(entry.path());
+                records.push_back(entry.path());
             }
         }
-        ASSERT_EQ(marks.size(), 1u);
-        std::filesystem::remove(marks[0]);
+        ASSERT_EQ(records.size(), 1u);
+        // The record is of a fixed length, padded with NULs.
+        std::string record(std::filesystem::file_size(records[0]), '\0');
+        std::ifstream(records[0]).read(record.data(), record.size());
+        const size_t field = record.find(":version_size=");
+        ASSERT_NE(field, std::string::npos);
+        std::fill(record.begin() + field, record.end(), '\0');
+        std::ofstream(records[0]).write(record.data(), record.size());
         ASSERT_EQ(marked(_old, versions[0].first), 0u);
     }
 

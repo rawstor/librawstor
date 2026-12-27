@@ -373,7 +373,30 @@ std::string Backend::meta_encode(
     if (n < 0 || static_cast<size_t>(n) >= sizeof(buf)) {
         RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
     }
-    return std::string(buf, static_cast<size_t>(n));
+    std::string ret(buf, static_cast<size_t>(n));
+    if (identity.version_size != 0) {
+        char field[sizeof(":version_size=") + 16];
+        snprintf(
+            field, sizeof(field), ":version_size=%" PRIx64,
+            identity.version_size
+        );
+        ret += field;
+        if (ret.size() >= META_MAX_SIZE) {
+            RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
+        }
+    }
+    return ret;
+}
+
+std::string Backend::meta_commit(const std::string& value, uint64_t size) {
+    RawstorObjectSyncStateValue state{};
+    RawstorObjectConfig config{};
+    RawstorObjectBallot promised{};
+    RawstorObjectBallot accepted{};
+    ChunkIdentity identity{};
+    meta_decode(value, &state, &config, &promised, &accepted, &identity);
+    identity.version_size = size;
+    return meta_encode(state, config, promised, accepted, identity);
 }
 
 void Backend::meta_decode(
@@ -438,6 +461,15 @@ void Backend::meta_decode(
         &source[1], &source[2], target_text, &target[0], &target[1], &target[2],
         &rest
     );
+    if (m == 12 && static_cast<size_t>(consumed + rest) != v.size()) {
+        int tail = 0;
+        if (sscanf(
+                v.c_str() + consumed + rest, ":version_size=%" SCNx64 "%n",
+                &identity->version_size, &tail
+            ) == 1) {
+            rest += tail;
+        }
+    }
     if (m != 12 || static_cast<size_t>(consumed + rest) != v.size() ||
         phase > RAWSTOR_OBJECT_PHASE_JOINT ||
         !uuid_parse(revision_text, c.revision) ||

@@ -25,7 +25,6 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
-#include <fstream>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -236,10 +235,6 @@ unlink_if_there(rawio::Queue& queue, const std::string& path) {
     co_return true;
 }
 
-// The mark of a registered version, a file in its directory: the size of the
-// object the version is of, in decimal.
-const char* const committed_name = "committed";
-
 // Removes the partial files in a version's directory: they are no part of a
 // version, and would keep the directory from being replaced or removed. True
 // if there was one.
@@ -251,8 +246,7 @@ remove_partial_files(rawio::Queue& queue, const std::string& version_dir) {
          std::filesystem::directory_iterator(version_dir, ec)) {
         std::string name = entry.path().filename().string();
         if (name.rfind("data.partial.", 0) == 0 ||
-            name.rfind("meta.partial.", 0) == 0 ||
-            name.rfind(std::string(committed_name) + ".partial.", 0) == 0) {
+            name.rfind("meta.partial.", 0) == 0) {
             partial.push_back(entry.path());
         }
     }
@@ -803,17 +797,7 @@ rawstd::Task<std::vector<RawstorObjectMeta>> Backend::meta(
     ret.config = config;
     ret.promised = promised;
     ret.accepted = accepted;
-    if (!rawstd_uuid_is_nil(&version_id)) {
-        const std::string mark =
-            get_target_dir(location_path, uuid_string, offset, version_id) +
-            "/" + committed_name;
-        // No mark, or one cut short before its content was written.
-        std::ifstream in(mark);
-        uint64_t size = 0;
-        if (in >> size) {
-            ret.version_size = size;
-        }
-    }
+    ret.version_size = identity.version_size;
 
     co_return std::vector<RawstorObjectMeta>{ret};
 }
@@ -1095,10 +1079,6 @@ rawstd::Task<void> Backend::remove_version(
         get_target_dir(location_path, uuid_string, offset), version_string
     );
     found = co_await remove_partial_files(_queue, version_dir) || found;
-    // The mark goes first: what is left of a removed version is not marked.
-    found =
-        co_await unlink_if_there(_queue, version_dir + "/" + committed_name) ||
-        found;
     found = co_await unlink_if_there(_queue, version_dir + "/data") || found;
     found = co_await unlink_if_there(_queue, version_dir + "/meta") || found;
     if (rmdir(version_dir.c_str()) == 0) {
@@ -1127,39 +1107,46 @@ rawstd::Task<void> Backend::commit_version(
     RawstdUUIDString uuid_string;
     rawstd_uuid_to_string(&id, &uuid_string);
 
-    std::string version_dir =
-        get_target_dir(location_path, uuid_string, offset, version_id);
-    struct stat st;
-    co_await _queue.stat((version_dir + "/data").c_str(), &st);
+    std::string data_path =
+        get_target_path(location_path, uuid_string, offset, version_id);
+    std::string meta_path =
+        get_target_meta_path(location_path, uuid_string, offset, version_id);
 
-    // Written aside, under a name of this attempt's own, and renamed: a mark
-    // is there whole or not at all, however many requests make it at once.
-    static std::atomic<uint64_t> counter{0};
-    const std::string mark = version_dir + "/" + committed_name;
-    const std::string partial = mark + ".partial." + std::to_string(getpid()) +
-                                "." + std::to_string(counter.fetch_add(1));
-    int fd = co_await _queue.open(
-        partial.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644
-    );
-    const std::string text = std::to_string(size);
+    // Held until the record is published: the version it belongs to.
+    int data_fd =
+        co_await _queue.open(data_path.c_str(), O_RDONLY | O_CLOEXEC, 0);
+    int fd = -1;
+    std::array<char, META_MAX_SIZE> disk{};
     std::exception_ptr eptr;
     try {
-        if (co_await _queue.pwrite(fd, text.data(), text.size(), 0, false) !=
-            text.size()) {
-            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        fd = co_await _queue.open(meta_path.c_str(), O_RDONLY | O_CLOEXEC, 0);
+        if (co_await _queue.pread(fd, disk.data(), disk.size(), 0) !=
+            disk.size()) {
+            rawstd_error("Malformed object meta: %s\n", meta_path.c_str());
+            RAWSTD_THROW_SYSTEM_ERROR(EILSEQ);
         }
-        co_await _queue.fsync(fd, false);
+        const std::string encoded = meta_commit(std::string(disk.data()), size);
+        disk.fill('\0');
+        memcpy(disk.data(), encoded.data(), encoded.size());
     } catch (...) {
         eptr = std::current_exception();
     }
-    co_await _queue.close(fd);
+    if (fd != -1) {
+        co_await _queue.close(fd);
+    }
+    if (!eptr) {
+        try {
+            co_await publish_meta(
+                _queue, meta_path, disk.data(), disk.size(), data_path, data_fd
+            );
+        } catch (...) {
+            eptr = std::current_exception();
+        }
+    }
+    co_await _queue.close(data_fd);
     if (eptr) {
         std::rethrow_exception(eptr);
     }
-    if (rename(partial.c_str(), mark.c_str()) == -1) {
-        RAWSTD_THROW_ERRNO();
-    }
-    co_await sync_dir(_queue, version_dir);
 }
 
 rawstd::Task<std::vector<RawstdUUID>>
