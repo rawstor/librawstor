@@ -2412,6 +2412,23 @@ TEST_F(MissedMoveTest, a_write_follows_once_the_mds_is_back) {
     EXPECT_EQ(read(*_queue, copy_target(_new)), "after!");
 }
 
+// What was written and not yet flushed is flushed where the chunk went.
+TEST_F(MissedMoveTest, a_close_follows_a_move_off_a_released_copy) {
+    rawstor::Target target(rawstd::URI::uriv(object().c_str()));
+    auto writer = run(*_queue, target.open(*_queue, 0));
+    run(*_queue, writer->pwrite("first!", 6, 0, true));
+    decide(
+        _elsewhere, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_EXCLUDED
+    );
+    decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    run(*_queue, writer->pwrite("joint!", 6, 0, false));
+    finish();
+    release_old();
+
+    EXPECT_NO_THROW(run(*_queue, writer->close()));
+    EXPECT_EQ(read(*_queue, copy_target(_new)), "joint!");
+}
+
 // The new copy cannot be opened for a while after the change: the write waits
 // for it.
 TEST_F(MoveTest, a_write_waits_for_a_chunk_that_cannot_be_opened_yet) {
