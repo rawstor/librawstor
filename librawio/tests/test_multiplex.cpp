@@ -59,4 +59,35 @@ TEST_F(MultiplexTest, write) {
     EXPECT_EQ(strncmp(server_buf, "data1data2", sizeof(server_buf)), 0);
 }
 
+// A continuation may wait on the queue itself, as a destructor closing what it
+// holds does: the completions taken with its own must not be handled twice.
+TEST_F(MultiplexTest, wait_from_a_continuation) {
+    int first = 0;
+    int second = 0;
+    rawio::Queue& queue = *_queue;
+
+    auto wait_inside = [&]() -> rawstd::Task<void> {
+        co_await queue.write(_fd, "data1", 5);
+        EXPECT_TRUE(queue.dispatching());
+        ++first;
+        rawio::tests::run(queue, rawio::tests::wrap<void>(queue.timeout(1000)));
+    };
+    auto count = [&]() -> rawstd::Task<void> {
+        co_await queue.write(_fd, "data2", 5);
+        ++second;
+    };
+
+    rawstd::Task<void> t1 = wait_inside();
+    rawstd::Task<void> t2 = count();
+
+    EXPECT_FALSE(queue.dispatching());
+    EXPECT_NO_THROW(_wait_all());
+    EXPECT_FALSE(queue.dispatching());
+
+    EXPECT_TRUE(t1.done());
+    EXPECT_TRUE(t2.done());
+    EXPECT_EQ(first, 1);
+    EXPECT_EQ(second, 1);
+}
+
 } // unnamed namespace

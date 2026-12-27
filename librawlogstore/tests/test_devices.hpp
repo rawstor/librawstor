@@ -97,6 +97,7 @@ public:
     rawio::Awaitable<void> cancel_all() override;
     void wait() override;
     void wait_timeout(unsigned int msec) override;
+    bool dispatching() const noexcept override { return false; }
     void submit() override {}
 
     // When true, dispatch_wait() completes ready ops in reverse order and drops

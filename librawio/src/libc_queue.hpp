@@ -69,6 +69,8 @@ private:
     // cancel() behind them in the queue still reaches them.
     std::deque<OpPtr> _staged;
     std::deque<Completion> _cq;
+    // The _dispatch() calls now on the stack.
+    unsigned int _dispatching = 0;
 
     std::unordered_map<int, Waiters> _waiters;
     std::unordered_map<int, Load> _load;
@@ -245,6 +247,7 @@ public:
     void wait() override;
 
     void wait_timeout(unsigned int msec) override;
+    bool dispatching() const noexcept override { return _dispatching > 0; }
 };
 
 } // namespace libc

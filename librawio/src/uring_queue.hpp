@@ -33,6 +33,8 @@ private:
      * single callback invocation.
      */
     unsigned int _dispatch_generation;
+    // The _dispatch() calls now on the stack.
+    unsigned int _dispatching;
 
     io_uring_sqe* _get_sqe();
 
@@ -50,6 +52,8 @@ public:
 
     explicit Queue(unsigned int depth);
     ~Queue();
+
+    bool dispatching() const noexcept override { return _dispatching > 0; }
 
     inline unsigned int dispatch_generation() const noexcept {
         return _dispatch_generation;

@@ -887,6 +887,12 @@ void Queue::_poll(int msec) {
 }
 
 void Queue::_dispatch(const Completion& completion) {
+    struct Depth {
+        unsigned int& n;
+        explicit Depth(unsigned int& depth) : n(depth) { ++n; }
+        ~Depth() { --n; }
+    } depth{_dispatching};
+
     Op& op = *completion.op;
     if (completion.error) {
         RAWSTD_TRACE_EVENT_MESSAGE(
