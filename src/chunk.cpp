@@ -1973,10 +1973,12 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
                   rawstd_uuid_is_nil(&version_id) &&
                   (locations.size() > 1 || mds);
     // Whether the members' registers may name another membership to open:
-    // the live chunk of an `mds` object, opened to be trusted.
-    const bool follows = mds && rawstd_uuid_is_nil(&version_id) &&
-                         (flags & (RAWSTOR_FORCE | RAWSTOR_READONLY)) !=
-                             (RAWSTOR_FORCE | RAWSTOR_READONLY);
+    // the live chunk of an `mds` object, opened to be trusted or following
+    // one already. A forced open otherwise reads the members as they are.
+    const bool forced = (flags & (RAWSTOR_FORCE | RAWSTOR_READONLY)) ==
+                        (RAWSTOR_FORCE | RAWSTOR_READONLY);
+    const bool follows =
+        mds && rawstd_uuid_is_nil(&version_id) && (!forced || followed > 0);
     std::shared_ptr<MirrorControl> control;
     std::shared_ptr<MirrorControl> other;
     if (shared) {

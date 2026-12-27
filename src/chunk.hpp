@@ -590,6 +590,9 @@ public:
         const RawstdUUID& published = {}
     );
 
+    // Opens the chunk at `locations`. `followed` counts the memberships
+    // followed to get there: a chunk opened to replace a superseded one
+    // passes 1 to have a forced open follow too.
     static rawstd::Task<std::unique_ptr<Chunk>> create(
         rawio::Queue& queue, const std::vector<rawstd::URI>& locations,
         const RawstdUUID& id, uint64_t offset, int flags,

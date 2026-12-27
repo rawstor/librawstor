@@ -145,9 +145,13 @@ rawstd::Task<void> Object::_reopen(ChunkRef& ref) {
     try {
         // From the members the stale Chunk has: the open follows what
         // their registers name.
+        // A forced open follows only as one that replaces a superseded
+        // chunk.
+        const int flags = stale->reopen_flags();
         ref.chunk = co_await Chunk::create(
-            _queue, stale->locations(), stale->id(), stale->offset(),
-            stale->reopen_flags(), RawstdUUID{}, stale->mds()
+            _queue, stale->locations(), stale->id(), stale->offset(), flags,
+            RawstdUUID{}, stale->mds(), RawstdUUID{},
+            (flags & RAWSTOR_FORCE) != 0 ? 1 : 0
         );
         replaced = true;
         // What was written through the stale Chunk is flushed by this one.

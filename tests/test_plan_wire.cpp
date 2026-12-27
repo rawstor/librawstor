@@ -2330,9 +2330,11 @@ TEST_F(MissedMoveTest, a_read_follows_a_move_off_a_dead_ost) {
 // read-only.
 class MissedReadOnlyTest : public MissedMoveTest {
 protected:
-    void read_past_move(const std::function<void()>& lose_old) {
+    void read_past_move(
+        const std::function<void()>& lose_old, int flags = RAWSTOR_READONLY
+    ) {
         rawstor::Target target(rawstd::URI::uriv(object().c_str()));
-        auto reader = run(*_queue, target.open(*_queue, RAWSTOR_READONLY));
+        auto reader = run(*_queue, target.open(*_queue, flags));
         char buf[6] = {};
         run(*_queue, reader->pread(buf, sizeof(buf), 0));
 
@@ -2367,6 +2369,23 @@ TEST_F(MissedReadOnlyTest, a_read_follows_a_move_off_a_dead_ost) {
 // The old copy is still there, fenced by the move.
 TEST_F(MissedReadOnlyTest, a_read_follows_a_move_off_a_copy_left_behind) {
     read_past_move([] {});
+}
+
+// A forced open reads the members as they are, until they are not the chunk's.
+TEST_F(MissedReadOnlyTest, a_forced_read_follows_a_move_off_a_released_copy) {
+    read_past_move([this] { release_old(); }, RAWSTOR_READONLY | RAWSTOR_FORCE);
+}
+
+TEST_F(MissedReadOnlyTest, a_forced_read_follows_a_move_off_a_dead_ost) {
+    read_past_move(
+        [this] { _env.stop_ost(); }, RAWSTOR_READONLY | RAWSTOR_FORCE
+    );
+}
+
+TEST_F(
+    MissedReadOnlyTest, a_forced_read_follows_a_move_off_a_copy_left_behind
+) {
+    read_past_move([] {}, RAWSTOR_READONLY | RAWSTOR_FORCE);
 }
 
 // The MDS is away when the writer asks it where the chunk went: the writer
