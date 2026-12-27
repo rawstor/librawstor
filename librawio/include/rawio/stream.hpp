@@ -320,10 +320,12 @@ public:
         // means the awaiting co_await should throw it), or false --
         // nothing ready yet, the caller must suspend and wait to be
         // resumed via set_waiter() below.
-        virtual bool
-        try_produce(size_t want, Item& out, int& error) noexcept = 0;
+        virtual bool try_produce(
+            size_t want, Item& out, int& error, bool exact = true
+        ) noexcept = 0;
         virtual void set_waiter(
-            std::coroutine_handle<> h, size_t want, Item* out, int* error
+            std::coroutine_handle<> h, size_t want, Item* out, int* error,
+            bool exact = true
         ) noexcept = 0;
         virtual void close() noexcept = 0;
         // Requests the end of the stream, see RecvStream::cancel().
@@ -355,22 +357,24 @@ public:
     private:
         Backend* _backend;
         size_t _want;
+        bool _exact;
         Item _item;
         int _error;
 
     public:
-        Next(Backend* backend, size_t want) noexcept :
+        Next(Backend* backend, size_t want, bool exact = true) noexcept :
             _backend(backend),
             _want(want),
+            _exact(exact),
             _item(),
             _error(0) {}
 
         bool await_ready() noexcept {
-            return _backend->try_produce(_want, _item, _error);
+            return _backend->try_produce(_want, _item, _error, _exact);
         }
 
         void await_suspend(std::coroutine_handle<> h) noexcept {
-            _backend->set_waiter(h, _want, &_item, &_error);
+            _backend->set_waiter(h, _want, &_item, &_error, _exact);
         }
 
         Item await_resume() {
@@ -394,7 +398,14 @@ public:
     RecvStream& operator=(RecvStream&&) noexcept = default;
     ~RecvStream() { close(); }
 
-    Next next(size_t want) noexcept { return Next(_backend.get(), want); }
+    Next next(size_t want) noexcept { return Next(_backend.get(), want, true); }
+
+    // Like next(), but resolves as soon as at least one byte is available (up
+    // to max_bytes), releasing ring slots incrementally so callers draining
+    // into their own buffer cannot exhaust the ring under fragmented receives.
+    Next next_some(size_t max_bytes) noexcept {
+        return Next(_backend.get(), max_bytes, false);
+    }
 
     void close() noexcept {
         if (_backend) {

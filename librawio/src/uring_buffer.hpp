@@ -89,6 +89,7 @@ private:
 
     std::coroutine_handle<> _waiter;
     size_t _waiter_want;
+    bool _waiter_exact;
     rawio::RecvStream::Item* _waiter_item;
     int* _waiter_error;
 
@@ -140,11 +141,11 @@ public:
     void on_arrival(int result, unsigned int flags);
 
     bool try_produce(
-        size_t want, rawio::RecvStream::Item& out, int& error
+        size_t want, rawio::RecvStream::Item& out, int& error, bool exact = true
     ) noexcept override;
     void set_waiter(
         std::coroutine_handle<> h, size_t want, rawio::RecvStream::Item* out,
-        int* error
+        int* error, bool exact = true
     ) noexcept override;
     void close() noexcept override;
     void cancel() noexcept override;

@@ -136,26 +136,33 @@ rawstd::Task<void> co_close_fd(RawIOQueue* queue, int fd) {
 rawstd::Task<void> recv_frame(
     rawio::RecvStream* stream, void* dest, size_t size, int fd, const char* what
 ) {
-    rawio::RecvStream::Item item = co_await stream->next(size);
-
-    if (item.size() != size) {
-        // Only the end of the stream leaves a part of what was asked for; the
-        // next call tells how it ended.
-        int reason = 0;
+    // Drain incrementally with next_some() so ring slots are returned as data
+    // arrives: neither multi-MiB WRITE payloads (up to 64MiB) nor fragmented
+    // TCP receives can exhaust the 16-slot ring with ENOBUFS.
+    size_t offset = 0;
+    while (offset < size) {
+        rawio::RecvStream::Item item;
         try {
-            co_await stream->next(0);
+            item = co_await stream->next_some(size - offset);
         } catch (const std::system_error& e) {
-            reason = e.code().value();
+            if (offset > 0 && e.code().value() != ECANCELED) {
+                rawstd_error(
+                    "fd %d: Unexpected %s size: %zu != %zu (stream ended: "
+                    "%s)\n",
+                    fd, what, offset, size, e.what()
+                );
+                RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+            }
+            throw;
         }
-        rawstd_error(
-            "fd %d: Unexpected %s size: %zu != %zu (stream ended: %s)\n", fd,
-            what, item.size(), size, reason ? strerror(reason) : "no reason"
+        // The ring's buffers are only valid while the item is alive: this is
+        // the one copy, straight into the awaiting coroutine's own destination.
+        rawstd_iovec_to_buf(
+            item.iov(), item.niov(), 0,
+            static_cast<unsigned char*>(dest) + offset, item.size()
         );
-        RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+        offset += item.size();
     }
-    // The ring's buffers are only valid while the item is alive: this is the
-    // one copy, straight into the awaiting coroutine's own destination.
-    rawstd_iovec_to_buf(item.iov(), item.niov(), 0, dest, size);
 }
 
 } // namespace
@@ -388,16 +395,16 @@ rawstd::DetachedTask Client::_recv_pump(std::weak_ptr<Client> weak, int fd) {
     if (first == nullptr) {
         co_return;
     }
-    // 256 buffers of 1u<<17 (128KiB) each = 32MiB per connection. A request
-    // is read whole before it is handled, so the ring has to hold the
-    // largest one (a virtio-blk transfer or a resync block, a few MiB) with
-    // room for the buffers that a short receive leaves partly filled. A
-    // ring that runs out of buffers is not an error: what does not fit waits
-    // in the socket, and the ring is refilled as the requests are read.
-    // Every buffer of a ring ends up touched, so its size is the memory a
-    // connection costs the server.
+    // 16 buffers of 1u<<15 (32KiB) each = 512KiB receive ring per connection.
+    // recv_frame() drains incrementally via next_some(), releasing ring slots
+    // as data arrives so requests up to the 64MiB protocol limit and
+    // fragmented TCP receives do not hit ENOBUFS. A ring that runs out of
+    // buffers is not an error: what does not fit waits in the socket, and the
+    // ring is refilled as the requests are read. Every buffer of a ring ends
+    // up touched, so its size is the ring memory a connection costs the
+    // server.
     rawio::RecvStream stream_owner = first->_transport->recv_multishot(
-        1u << 17, 256, sizeof(RawstorFrameHead), 0
+        1u << 15, 16, sizeof(RawstorFrameHead), 0
     );
     rawio::RecvStream* stream = &stream_owner;
     first.reset();
@@ -1216,7 +1223,13 @@ rawstd::DetachedTask Client::_list(
                 );
             }
         );
+        // Cap LIST responses at 64 MiB (matching the client wire limit) on ID
+        // boundaries so large pages paginate cleanly via the resume cursor.
+        constexpr size_t max_list_entries =
+            (1ULL << 26) / sizeof(RawstorFrameListEntry) - 1;
         std::vector<RawstorFrameListEntry> entries;
+        RawstdUUID last_id{};
+        bool have_last = false;
         for (const auto& group : groups) {
             if (client->_transport->peer() &&
                 client->_transport->peer()->type() == rawtls::Type::account &&
@@ -1224,7 +1237,21 @@ rawstd::DetachedTask Client::_list(
                       group.id.bytes
                   ) &
                   RAWSTOR_PERM_READ)) {
+                last_id = group.id;
+                have_last = true;
                 continue;
+            }
+            size_t group_rows =
+                group.offsets.empty() ? 1 : group.offsets.size();
+            if (group_rows > max_list_entries) {
+                RAWSTD_THROW_SYSTEM_ERROR(EMSGSIZE);
+            }
+            if (entries.size() + group_rows > max_list_entries) {
+                if (!have_last) {
+                    RAWSTD_THROW_SYSTEM_ERROR(EMSGSIZE);
+                }
+                token = last_id;
+                break;
             }
             RawstorFrameListEntry entry{};
             memcpy(entry.id, group.id.bytes, sizeof(entry.id));
@@ -1241,6 +1268,8 @@ rawstd::DetachedTask Client::_list(
                     entries.push_back(entry);
                 }
             }
+            last_id = group.id;
+            have_last = true;
         }
         RawstorFrameListEntry cursor{};
         memcpy(cursor.id, token.bytes, sizeof(cursor.id));
@@ -1736,6 +1765,11 @@ rawstd::DetachedTask Client::_list_versions(
             [&](rawstor::Slot& slot) -> rawstd::Task<void> {
                 auto versions =
                     co_await slot.list_versions(uuid, payload.offset);
+                constexpr size_t max_list_versions_bytes = 1ULL << 26;
+                if (versions.size() > max_list_versions_bytes /
+                                          sizeof(RawstorFrameVersionEntry)) {
+                    RAWSTD_THROW_SYSTEM_ERROR(EMSGSIZE);
+                }
                 for (const auto& version : versions) {
                     RawstorFrameVersionEntry entry{};
                     memcpy(

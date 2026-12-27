@@ -1,5 +1,6 @@
 #include "backend.hpp"
 #include "opts.h"
+#include "ost_server.hpp"
 #include "rawio_sync.hpp"
 #include "server.hpp"
 #include "session.hpp"
@@ -2147,6 +2148,202 @@ TEST(OstIOTest, read_issued_from_a_cancelled_read_fails) {
     ASSERT_TRUE(t.done());
     EXPECT_EQ(first_error, ECANCELED);
     EXPECT_NE(second_error, 0);
+    rawstd::Task<void> close = backend->close();
+    while (!close.done()) {
+        queue->wait_timeout(100);
+    }
+}
+
+// Both sides use a 512KiB receive BufferRing (32KiB x 16) and drain larger
+// payloads incrementally via next_some(), so a 4MiB WRITE + READ/READV must
+// round-trip without ENOBUFS.
+TEST(OstIOTest, large_io_exceeding_receive_ring) {
+    rawstor::tests::OstServer server(8821);
+    std::string target =
+        server.location() + "/00000000-0000-7000-8000-000000000042";
+
+    Queue queue(64);
+    constexpr size_t kSize = 4ull << 20;
+    Object object(queue, target, kSize);
+
+    std::vector<unsigned char> write_buf(kSize);
+    for (size_t i = 0; i < kSize; ++i) {
+        write_buf[i] =
+            static_cast<unsigned char>((i * 131u + (i >> 12)) & 0xff);
+    }
+    ASSERT_NO_THROW(object.write(write_buf.data(), write_buf.size()));
+
+    std::vector<unsigned char> read_buf(kSize, 0);
+    ASSERT_NO_THROW(object.read(read_buf.data(), read_buf.size()));
+    EXPECT_EQ(read_buf, write_buf);
+
+    // Also exercise BackendOpReadV's iovec scatter path.
+    std::vector<unsigned char> readv_buf(kSize, 0);
+    iovec iov[4] = {
+        {.iov_base = readv_buf.data(), .iov_len = kSize / 4},
+        {.iov_base = readv_buf.data() + kSize / 4, .iov_len = kSize / 4},
+        {.iov_base = readv_buf.data() + kSize / 2, .iov_len = kSize / 4},
+        {.iov_base = readv_buf.data() + 3 * (kSize / 4), .iov_len = kSize / 4},
+    };
+    bool readv_done = false;
+    auto cb = std::make_unique<std::function<void(size_t, int)>>(
+        [&readv_done](size_t result, int error) {
+            if (error) {
+                RAWSTD_THROW_SYSTEM_ERROR(error);
+            }
+            if (result != kSize) {
+                RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+            }
+            readv_done = true;
+        }
+    );
+    int res = rawstor_object_preadv(
+        object.raw(), iov, 4, kSize, 0, callback, cb.get()
+    );
+    ASSERT_GE(res, 0);
+    cb.release();
+    while (!readv_done) {
+        queue.wait();
+    }
+    EXPECT_EQ(readv_buf, write_buf);
+
+    // Overlapping destination iovecs must still validate wire hash cleanly
+    // because BackendOpReadV hashes received bytes before scattering.
+    unsigned char overlap_buf[2] = {};
+    iovec overlap_iov[2] = {
+        {.iov_base = overlap_buf, .iov_len = sizeof(overlap_buf)},
+        {.iov_base = overlap_buf, .iov_len = sizeof(overlap_buf)},
+    };
+    bool overlap_done = false;
+    auto overlap_cb = std::make_unique<std::function<void(size_t, int)>>(
+        [&overlap_done](size_t result, int error) {
+            if (error) {
+                RAWSTD_THROW_SYSTEM_ERROR(error);
+            }
+            if (result != 4) {
+                RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+            }
+            overlap_done = true;
+        }
+    );
+    res = rawstor_object_preadv(
+        object.raw(), overlap_iov, 2, 4, 0, callback, overlap_cb.get()
+    );
+    ASSERT_GE(res, 0);
+    overlap_cb.release();
+    while (!overlap_done) {
+        queue.wait();
+    }
+    EXPECT_EQ(overlap_buf[0], write_buf[2]);
+    EXPECT_EQ(overlap_buf[1], write_buf[3]);
+}
+
+// A peer declaring a META body larger than RawstorFrameMetaPayload must be
+// rejected with EPROTO before any body buffer is allocated.
+TEST(OstIOTest, meta_oversize_response_rejected) {
+    rawstor::tests::Server server(8822, 256);
+    rawstor::tests::Session s(server);
+    s.cmd_meta_request();
+    RawstorFrameResponse bad_resp = {
+        .head =
+            {
+                .magic = RAWSTOR_MAGIC,
+                .cmd = RAWSTOR_CMD_META,
+                .cid = 0,
+            },
+        .body = {
+            .hash = 0,
+            .res = static_cast<int32_t>(sizeof(RawstorFrameMetaPayload) + 1),
+        },
+    };
+    server.write("META oversize >>>", &bad_resp, sizeof(bad_resp));
+
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(16);
+    rawstd::Task<std::shared_ptr<rawstor::Backend>> create =
+        rawstor::Backend::create(*queue, rawstd::URI("ost://127.0.0.1:8822"));
+    while (!create.done()) {
+        queue->wait_timeout(100);
+    }
+    std::shared_ptr<rawstor::Backend> backend = create.get();
+
+    RawstdUUID id = {};
+    id.bytes[15] = 1;
+    rawstd::Task<std::vector<RawstorObjectMeta>> meta = backend->meta(id, 0);
+    while (!meta.done()) {
+        queue->wait_timeout(100);
+    }
+    try {
+        (void)meta.get();
+        FAIL() << "expected EPROTO for oversized META response";
+    } catch (const std::system_error& e) {
+        EXPECT_EQ(e.code().value(), EPROTO);
+    }
+
+    rawstd::Task<void> close = backend->close();
+    while (!close.done()) {
+        queue->wait_timeout(100);
+    }
+}
+
+// A fragmented non-streaming response (LIST) larger than the 512KiB receive
+// ring must release its first item before awaiting subsequent chunks so it
+// never deadlocks on ring exhaustion.
+TEST(OstIOTest, fragmented_list_response_exceeding_ring) {
+    constexpr size_t kEntries = 12000;
+    constexpr size_t kBodyBytes = kEntries * sizeof(RawstorFrameListEntry);
+    static_assert(kBodyBytes > (512u << 10));
+
+    rawstor::tests::Server server(8823, 256);
+    rawstor::tests::Session s(server);
+    server.read(
+        "RAWSTOR_CMD_LIST <<<", sizeof(RawstorFrameList), [](const void*) {}
+    );
+
+    RawstorFrameResponse resp = {
+        .head =
+            {
+                .magic = RAWSTOR_MAGIC,
+                .cmd = RAWSTOR_CMD_LIST,
+                .cid = 0,
+            },
+        .body = {.hash = 0, .res = static_cast<int32_t>(kBodyBytes)},
+    };
+    server.write("LIST head >>>", &resp, sizeof(resp));
+
+    std::vector<RawstorFrameListEntry> entries(kEntries);
+    for (size_t i = 0; i < kEntries; ++i) {
+        entries[i] = {};
+        entries[i].type = RAWSTOR_LIST_ENTRY_CHUNK;
+        entries[i].id[14] = static_cast<uint8_t>(((i + 1) >> 8) & 0xff);
+        entries[i].id[15] = static_cast<uint8_t>((i + 1) & 0xff);
+    }
+    const unsigned char* ptr =
+        reinterpret_cast<const unsigned char*>(entries.data());
+    constexpr size_t kFrag = 8192;
+    for (size_t off = 0; off < kBodyBytes; off += kFrag) {
+        size_t n = std::min(kFrag, kBodyBytes - off);
+        server.write("LIST chunk >>>", ptr + off, n);
+    }
+
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(16);
+    rawstd::Task<std::shared_ptr<rawstor::Backend>> create =
+        rawstor::Backend::create(*queue, rawstd::URI("ost://127.0.0.1:8823"));
+    while (!create.done()) {
+        queue->wait_timeout(100);
+    }
+    std::shared_ptr<rawstor::Backend> backend = create.get();
+
+    std::vector<rawstor::ChunkGroup> chunks;
+    RawstdUUID token = {};
+    RawstdUUID nil_id = {};
+    rawstd::Task<void> list =
+        backend->list_chunks(nil_id, kEntries, chunks, token);
+    while (!list.done()) {
+        queue->wait_timeout(100);
+    }
+    ASSERT_NO_THROW(list.get());
+    EXPECT_EQ(chunks.size(), kEntries - 1);
+
     rawstd::Task<void> close = backend->close();
     while (!close.done()) {
         queue->wait_timeout(100);

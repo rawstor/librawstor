@@ -1315,7 +1315,7 @@ rawstd::Task<void> Slot::list_chunks(
     rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
 
     try {
-        co_await _with_retry(
+        co_await _with_retry<EMSGSIZE>(
             func_name, trace_event, &Backend::list_chunks, id, limit, chunks,
             token, account, version_id, held_by
         );
@@ -1616,7 +1616,7 @@ Slot::list_versions(const RawstdUUID& id, uint64_t offset) {
     rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
 
     try {
-        std::vector<RawstdUUID> result = co_await _with_retry(
+        std::vector<RawstdUUID> result = co_await _with_retry<EMSGSIZE>(
             func_name, trace_event, &Backend::list_versions, id, offset
         );
         _finish(t_call);

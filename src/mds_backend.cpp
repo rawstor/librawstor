@@ -919,8 +919,10 @@ Backend::_obj_list_versions(const RawstdUUID& id) {
     };
     uuid_to_bytes(id, request.payload.object_id);
 
+    constexpr size_t max_list_versions_bytes = 1ULL << 26;
     std::vector<unsigned char> data = co_await exchange(
-        &request, sizeof(request), RAWSTOR_CMD_LIST_VERSIONS, SIZE_MAX
+        &request, sizeof(request), RAWSTOR_CMD_LIST_VERSIONS,
+        max_list_versions_bytes
     );
     if (data.size() % sizeof(RawstorFrameVersionEntry) != 0) {
         RAWSTD_THROW_SYSTEM_ERROR(EPROTO);

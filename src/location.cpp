@@ -836,6 +836,13 @@ rawstd::Task<void> Location::list(
             capped = true;
             break;
         }
+        // Do not emit IDs past the earliest backend resume cursor: a backend
+        // that stopped earlier (e.g. due to a byte-capped LIST page) may still
+        // hold mirrors of later IDs that will be returned on the next page.
+        if (rawstd_uuid_cmp(&next_token, &empty_id) != 0 &&
+            rawstd_uuid_cmp(&it.first, &next_token) > 0) {
+            break;
+        }
         // Each id's own chunks, sorted by offset -- stable, so two
         // entries sharing one offset (real mirrors of that chunk) keep
         // the order their own locations were listed in, matching every

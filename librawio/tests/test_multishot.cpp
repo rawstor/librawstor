@@ -339,6 +339,38 @@ TEST_F(MultishotTest, recv_larger_than_ring) {
     EXPECT_NO_THROW(_queue->cancel(stream.event()));
 }
 
+// next_some() returns whatever arrived (up to max_bytes) and frees ring slots
+// immediately, so a payload larger than the entire ring drains without ENOBUFS.
+TEST_F(MultishotTest, recv_next_some_drains_beyond_ring) {
+    const std::string expected = "0123456789abcdefghij";
+    _server.write(expected.data(), expected.size());
+    _server.wait();
+
+    rawio::RecvStream stream = _queue->recv_multishot(_fd, 8, 2, 4, 0);
+
+    std::string got;
+    auto drain = [&]() -> rawstd::Task<void> {
+        while (got.size() < expected.size()) {
+            rawio::RecvStream::Item item =
+                co_await stream.next_some(expected.size() - got.size());
+            EXPECT_GT(item.size(), (size_t)0);
+            size_t prev = got.size();
+            got.resize(prev + item.size());
+            rawstd_iovec_to_buf(
+                item.iov(), item.niov(), 0, got.data() + prev, item.size()
+            );
+        }
+    };
+    rawstd::Task<void> task = drain();
+    while (!task.done()) {
+        _queue->wait_timeout(100);
+    }
+    EXPECT_NO_THROW(task.get());
+    EXPECT_EQ(got, expected);
+
+    EXPECT_NO_THROW(_queue->cancel(stream.event()));
+}
+
 TEST_F(MultishotTest, recv_partial) {
     std::vector<MultishotVectorItem> items;
     rawio::RecvStream stream = _queue->recv_multishot(_fd, 4, 4, 3, 0);
