@@ -129,7 +129,7 @@ Notable `configure` flags:
 | `--enable-asan` | build with `-fsanitize=address` |
 | `--disable-telemetry` | skip collecting/reporting I/O latency/queue-depth stats (collected by default, reported on `rawstor_terminate()`) |
 | `--without-liburing` | do not build the io_uring module, leaving librawio's `libc` backend |
-| `--with-rdma` | build the RDMA module (libibverbs), off by default |
+| `--without-rdma` | skip the RDMA module (built by default on Linux with libibverbs) |
 | `--without-libxxhash` | disable xxhash support |
 | `--without-python3` | skip `pyrawstor` |
 | `--disable-tests` | skip building all `tests/` subdirs |

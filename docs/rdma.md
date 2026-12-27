@@ -7,9 +7,9 @@ control commands and I/O larger than the negotiated RDMA payload limit.
 ## Enable RDMA
 
 The transport is a module, `librawrdma-verbs.so`, and the only part of Rawstor
-that needs libibverbs. The packages have it in `librawstor-rdma`; a source build
-on Linux makes it with `./configure --with-rdma` (off by default). Install it on
-both ends. Without it a client logs a warning and stays on TCP, and
+that needs libibverbs. Linux builds include it by default. To skip it, run
+`./configure --without-rdma`. For packaged installations, install
+`librawstor-rdma` on both ends. Without it a client logs a warning and stays on TCP, and
 `rawstor-ost --rdma` refuses to start.
 
 Start the OST

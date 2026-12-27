@@ -159,10 +159,10 @@ AC_ARG_ENABLE([vduse-backend], [AS_HELP_STRING([--disable-vduse-backend],
     [enable_vduse_backend=$vduse_backend_default])
 AM_CONDITIONAL([ENABLE_VDUSE_BACKEND], [test "x$enable_vduse_backend" = "xyes"])
 
-AC_ARG_WITH([rdma], [AS_HELP_STRING([--with-rdma],
-    [build the RDMA module, which needs libibverbs (Linux-only, default: no)])],
+AC_ARG_WITH([rdma], [AS_HELP_STRING([--without-rdma],
+    [skip the RDMA module (built by default on Linux, requires libibverbs)])],
     [with_rdma=$withval],
-    [with_rdma="no"])
+    [with_rdma="yes"])
 AS_CASE([$with_rdma],
     [yes|no], [],
     [AC_MSG_ERROR([--with-rdma must be yes or no])]

@@ -30,8 +30,8 @@ Rawstor python bindings.
 %build
 # Only pyrawstor/config.py is needed from this -- librawstor itself is
 # already installed via the librawstor-devel BuildRequires above, so skip
-# the checks for its own build dependencies (liburing, libxxhash, gtest).
-%configure --without-liburing --without-libxxhash --disable-tests
+# the checks for its own build dependencies (liburing, libibverbs, libxxhash, gtest).
+%configure --without-liburing --without-rdma --without-libxxhash --disable-tests
 
 %install
 rm -rf %{buildroot}
