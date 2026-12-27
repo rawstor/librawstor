@@ -373,7 +373,10 @@ rawstd::Task<void> Registrar::_ballot_pass(std::unique_ptr<Slot>& slot) {
             }
             OstVote vote;
             vote.request = ballot.request;
-            try {
+            // Given an interval like the requests to the MDS: a copy that
+            // does not answer holds neither the votes after it nor the
+            // releases, and a stop reaches it.
+            auto take = [&]() -> rawstd::Task<void> {
                 if (ballot.cmd == RAWSTOR_CMD_SYNC_PREPARE) {
                     vote.ok = co_await slot->sync_prepare(
                         ballot.id, ballot.offset, ballot.ballot, vote.meta
@@ -391,11 +394,18 @@ rawstd::Task<void> Registrar::_ballot_pass(std::unique_ptr<Slot>& slot) {
                     // Only a value of the plan the MDS ends is taken.
                     vote.error = EINVAL;
                 }
+            };
+            try {
+                co_await _within_interval(take());
             } catch (const std::system_error& e) {
-                if (e.code().value() == ECANCELED) {
+                // The interval is over: the vote is refused, and the MDS
+                // asks again. A stop ends the pass.
+                if (e.code().value() == ECANCELED && _stop_requested) {
                     throw;
                 }
-                vote.error = e.code().value();
+                vote.ok = false;
+                vote.error = e.code().value() == ECANCELED ? ETIMEDOUT
+                                                           : e.code().value();
             }
             co_await _within_interval(_send_vote(vote));
         }
