@@ -285,6 +285,12 @@ rawstd::Task<void> Object::_close(OpenChunks open_chunks, bool clean) {
             };
             try {
                 co_await _run(*ref, IO::Flush, op);
+            } catch (const std::system_error& e) {
+                // A writer fenced by another one's user data has nothing to
+                // flush, and closing is no write of it.
+                if (e.code().value() != ESTALE) {
+                    error = std::current_exception();
+                }
             } catch (...) {
                 error = std::current_exception();
             }

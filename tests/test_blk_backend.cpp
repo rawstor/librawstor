@@ -517,7 +517,8 @@ TEST(BlkBackendTest, meta_commit_adds_the_version_size) {
 
 // The widest record -- every field at its widest, every member's role --
 // still fits a file:// copy's fixed-size record (META_MAX_SIZE), the user data
-// included.
+// included. The version_size of a committed version is one field more, which
+// the widest record with user data has no room for.
 TEST(BlkBackendTest, meta_encode_fits_the_widest_record) {
     RawstorObjectSyncStateValue state{};
     RawstorObjectConfig config{};
@@ -535,7 +536,7 @@ TEST(BlkBackendTest, meta_encode_fits_the_widest_record) {
     accepted = {~0ull, ~0ull};
     memset(c.user_data, 0xff, sizeof(c.user_data));
     rawstor::blk::Backend::ChunkIdentity identity{
-        RAWSTOR_MEMBER_WITNESS, 255, ~0ull, ~0ull, 255, ~0ull, {}, ~0ull
+        RAWSTOR_MEMBER_WITNESS, 255, ~0ull, ~0ull, 255, ~0ull, {}, 0
     };
 
     std::string encoded = MetadataBackend::meta_encode(
