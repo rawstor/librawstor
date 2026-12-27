@@ -13,12 +13,15 @@ namespace rawstd {
 
 #define RAWSTD_TRACE_EVENT(appearance, format, ...)                            \
     rawstd::TraceEvent(                                                        \
-        (appearance), __FILE__, __LINE__, __FUNCTION__, format, __VA_ARGS__    \
+        (appearance), __FILE__, __LINE__, __FUNCTION__,                        \
+        format __VA_OPT__(, ) __VA_ARGS__                                      \
     )
 
 #ifdef RAWSTD_TRACE_EVENTS
 #define RAWSTD_TRACE_EVENT_MESSAGE(trace_event, format, ...)                   \
-    trace_event.message(__FILE__, __LINE__, __FUNCTION__, format, __VA_ARGS__)
+    trace_event.message(                                                       \
+        __FILE__, __LINE__, __FUNCTION__, format __VA_OPT__(, ) __VA_ARGS__    \
+    )
 #else
 #define RAWSTD_TRACE_EVENT_MESSAGE(trace_event, format, ...) (void)(trace_event)
 #endif
