@@ -943,8 +943,9 @@ not tell: a `registered` file in a `file://` version's directory, the
   stays;
 - any other version with a marked copy, unless the database has it as
   removed. A mark on one copy is enough, since nothing is marked before the
-  registration. Each chunk takes its marked copies, or all of its copies where
-  none is marked, a client having died between the marks. Its size is the
+  registration. Each chunk takes its marked copies only: one with none is left
+  without members, as an unmarked copy may be what a failed move left, and
+  opening the version fails until a mark is found there. Its size is the
   mark's: a chunk no copy of which is found is left without members, and
   opening the version fails. A mark is written by whoever may manage the
   object, so one larger than the rebuilt object, which only grows, is not

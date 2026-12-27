@@ -2019,19 +2019,19 @@ TEST_F(ObjectStoreTest, reconstruct_registers_the_marked_versions) {
     const RawstdUUID marked = make_id();
     const RawstdUUID abandoned = make_id();
 
-    // The mark of `marked` is on one copy of chunk 0 and on none of chunk 1.
+    // Each chunk of `marked` has one copy marked and one not.
     store.reconstruct(
         {copy_with_versions(
              ost0, id, 0, {{marked, 2 * chunk_size}, {abandoned, 0}}
          ),
          copy_with_versions(ost1, id, 0, {{marked, 0}}),
          copy_with_versions(ost0, id, chunk_size, {{marked, 0}}),
-         copy_with_versions(ost1, id, chunk_size, {{marked, 0}})}
+         copy_with_versions(ost1, id, chunk_size, {{marked, 2 * chunk_size}})}
     );
 
     EXPECT_EQ(names_of(store.list_versions(id)), names_of({marked}));
     EXPECT_EQ(version_osts(store, id, marked, 0), names_of({ost0}));
-    EXPECT_EQ(version_osts(store, id, marked, 1), names_of({ost0, ost1}));
+    EXPECT_EQ(version_osts(store, id, marked, 1), names_of({ost1}));
     EXPECT_EQ(
         errno_of([&] { store.begin_version(make_id(), id, abandoned); }),
         ECANCELED
@@ -2157,6 +2157,22 @@ TEST_F(ObjectStoreTest, reconstruct_registers_an_id_once_one_mark_is_left) {
             << first_stays;
         EXPECT_TRUE(store.list_versions(other).empty()) << first_stays;
     }
+}
+
+// Nothing tells an unmarked copy from one a failed move left.
+TEST_F(
+    ObjectStoreTest, reconstruct_takes_no_unmarked_copy_of_a_marked_version
+) {
+    ObjectStore& store = make_store();
+    const RawstdUUID id = make_id();
+    const RawstdUUID ost = make_id();
+    const RawstdUUID version_id = make_id();
+
+    store.reconstruct(
+        {copy_with_versions(ost, id, 0, {{version_id, 2 * chunk_size}}),
+         copy_with_versions(ost, id, chunk_size, {{version_id, 0}})}
+    );
+    EXPECT_EQ(errno_of([&] { store.open(id, version_id); }), EIO);
 }
 
 // A mark the first scan did not reach counts for the next one.
