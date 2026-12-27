@@ -149,7 +149,7 @@ private:
     // For a register that could not be reached: pauses acknowledgements,
     // unless the chunk moved away. Throws EIO.
     rawstd::Task<void> _lose_quorum();
-    std::chrono::steady_clock::time_point _asked_frozen{};
+    bool _asking_frozen = false;
     // Throws EIO, and pauses acknowledgements, unless the members this
     // Chunk writes to are the ones `v` names.
     void _expect_membership(const MirrorConfig& v);
