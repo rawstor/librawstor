@@ -30,15 +30,25 @@ const rawio::Backend libc_backend = {
     create_libc,
 };
 
+struct LibraryCloser {
+    void operator()(void* handle) const noexcept { dlclose(handle); }
+};
+
+// A reference to a loaded object, dropped unless released.
+using Library = std::unique_ptr<void, LibraryCloser>;
+
 // The plugin takes librawio and librawstd symbols from the object this code
 // is in. Puts that object into the global scope, where it is not yet if the
 // application itself loaded it with RTLD_LOCAL.
-void promote_host() noexcept {
+Library promote_host() noexcept {
     Dl_info info;
-    if (dladdr(&libc_backend, &info) != 0 && info.dli_fname != nullptr) {
-        // Fails for an executable, whose symbols are global already.
-        dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD | RTLD_GLOBAL);
+    if (dladdr(&libc_backend, &info) == 0 || info.dli_fname == nullptr) {
+        return nullptr;
     }
+    // Fails for an executable, whose symbols are global already.
+    return Library(
+        dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD | RTLD_GLOBAL)
+    );
 }
 
 const char* plugin_path() noexcept {
@@ -49,22 +59,21 @@ const char* plugin_path() noexcept {
 
 // Returns the io_uring backend, or nullptr with the reason in `error`.
 const rawio::Backend* load_uring(const char* path, std::string& error) {
-    promote_host();
+    Library host = promote_host();
 
-    void* handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    if (handle == nullptr) {
+    Library plugin(dlopen(path, RTLD_NOW | RTLD_LOCAL));
+    if (plugin == nullptr) {
         error = dlerror();
         return nullptr;
     }
 
     auto entry = reinterpret_cast<decltype(&rawio_uring_backend)>(
-        dlsym(handle, "rawio_uring_backend")
+        dlsym(plugin.get(), "rawio_uring_backend")
     );
     const rawio::Backend* backend = entry != nullptr ? entry() : nullptr;
     if (backend == nullptr ||
         std::strcmp(backend->version, PACKAGE_VERSION) != 0) {
         error = std::string(path) + " is not a plugin of " PACKAGE_STRING;
-        dlclose(handle);
         return nullptr;
     }
 
@@ -73,10 +82,13 @@ const rawio::Backend* load_uring(const char* path, std::string& error) {
         backend->create(1);
     } catch (const std::exception& e) {
         error = e.what();
-        dlclose(handle);
         return nullptr;
     }
 
+    // Both stay for the rest of the process: the backend is in use, and the
+    // plugin refers to the symbols of the host.
+    plugin.release();
+    host.release();
     return backend;
 }
 
