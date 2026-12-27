@@ -168,7 +168,8 @@ and builds/tests across the deb/rpm packaging matrix
 (Ubuntu 24.04/26.04, AlmaLinux 9/10); `perftest.yml` runs fio-based
 performance tests on every push against an `mds://` object whose one
 store is either a local `file://` directory or a `rawstor-ost`
-(the `file`/`ost` backends), across the io_uring/libc RawIO backends.
+(the `file`/`ost` backends), across the io_uring/libc RawIO backends
+(`RAWSTOR_OPTS_RAWIO`).
 
 ## Code style
 
