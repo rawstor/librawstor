@@ -20,6 +20,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <thread>
@@ -559,5 +560,201 @@ TEST(ChunkTest, too_many_copies_is_not_created) {
         FAIL() << "created " << uris.size() << " copies";
     } catch (const std::system_error& e) {
         EXPECT_EQ(e.code().value(), EINVAL);
+    }
+}
+
+TEST(ChunkTest, all_zero_aligned_pwrite_and_pwritev_use_write_zeroes) {
+    rawstor::tests::Server server(8754, 8192);
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(256);
+
+    RawstdUUID id;
+    ASSERT_EQ(rawstd_uuid7_init(&id), 0);
+    rawstd::URI location("ost://127.0.0.1:8754");
+
+    RawstorFrameMetaPayload clean_meta = {
+        .account_id = {},
+        .size = 1ull << 20,
+        .state = RAWSTOR_OBJECT_SYNC_STATE_CLEAN,
+        .chunk_shift = 0,
+        .width = 1,
+        .member_role = RAWSTOR_MEMBER_DATA,
+        .writers = 0,
+        .config =
+            {
+                .epoch = 0,
+                .sync_history = {0},
+                .resync_owner = 0,
+                .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
+                .phase = RAWSTOR_OBJECT_PHASE_SETTLED,
+                .reserved = {},
+                .revision = {},
+                .plan_id = {},
+                .plan_gen = 0,
+                .source = {},
+                .target = {},
+            },
+        .promised = {},
+        .accepted = {},
+        .stripe_width = 0,
+        .failure_domain = 0,
+    };
+
+    rawstor::tests::Session s(server);
+    s.cmd_set_object(RAWSTOR_MAGIC, 0, 0);
+    s.cmd_meta(RAWSTOR_MAGIC, 1, 0, clean_meta);
+
+    std::unique_ptr<rawstor::Chunk> object =
+        run(*queue,
+            rawstor::Chunk::create(*queue, {location}, id, 0, 0, RawstdUUID{}));
+
+    // 1. 4 KiB-aligned all-zero pwrite -> RAWSTOR_CMD_WRITE_ZEROES (no
+    // payload).
+    {
+        std::vector<uint8_t> zeros(8192, 0);
+        rawstd::Task<size_t> task =
+            object->pwrite(zeros.data(), zeros.size(), 4096, true);
+        ASSERT_FALSE(task.done());
+
+        std::atomic<uint16_t> got_req{0};
+        RawstorFrameIO req{};
+        server.read(
+            "WRITE_ZEROES (pwrite) <<<", sizeof(RawstorFrameIO),
+            [&](const void* buf) {
+                std::memcpy(&req, buf, sizeof(req));
+                got_req.store(1, std::memory_order_release);
+            }
+        );
+        wait_for_nonzero(*queue, got_req);
+        EXPECT_EQ(req.head.cmd, RAWSTOR_CMD_WRITE_ZEROES);
+        EXPECT_EQ(req.payload.len, 8192u);
+        EXPECT_EQ(req.payload.offset, 4096u);
+        EXPECT_EQ(req.payload.flags, RAWSTOR_FLAG_UNMAP | RAWSTOR_FLAG_SYNC);
+
+        RawstorFrameResponse resp = {
+            .head{
+                .magic = RAWSTOR_MAGIC,
+                .cmd = RAWSTOR_CMD_WRITE_ZEROES,
+                .cid = req.head.cid,
+            },
+            .body = {.hash = 0, .res = 8192},
+        };
+        server.write("WRITE_ZEROES >>>", &resp, sizeof(resp));
+        while (!task.done()) {
+            queue->wait_timeout(rawstor_opts_tcp_user_timeout());
+        }
+        EXPECT_EQ(task.get(), 8192u);
+    }
+
+    // 2. 4 KiB-aligned all-zero pwritev -> RAWSTOR_CMD_WRITE_ZEROES (no
+    // payload).
+    {
+        std::vector<uint8_t> z1(4096, 0);
+        std::vector<uint8_t> z2(4096, 0);
+        const iovec iov[] = {
+            {.iov_base = z1.data(), .iov_len = z1.size()},
+            {.iov_base = z2.data(), .iov_len = z2.size()},
+        };
+        rawstd::Task<size_t> task = object->pwritev(iov, 2, 8192, 16384, false);
+        ASSERT_FALSE(task.done());
+
+        std::atomic<uint16_t> got_req{0};
+        RawstorFrameIO req{};
+        server.read(
+            "WRITE_ZEROES (pwritev) <<<", sizeof(RawstorFrameIO),
+            [&](const void* buf) {
+                std::memcpy(&req, buf, sizeof(req));
+                got_req.store(1, std::memory_order_release);
+            }
+        );
+        wait_for_nonzero(*queue, got_req);
+        EXPECT_EQ(req.head.cmd, RAWSTOR_CMD_WRITE_ZEROES);
+        EXPECT_EQ(req.payload.len, 8192u);
+        EXPECT_EQ(req.payload.offset, 16384u);
+        EXPECT_EQ(req.payload.flags, RAWSTOR_FLAG_UNMAP);
+
+        RawstorFrameResponse resp = {
+            .head{
+                .magic = RAWSTOR_MAGIC,
+                .cmd = RAWSTOR_CMD_WRITE_ZEROES,
+                .cid = req.head.cid,
+            },
+            .body = {.hash = 0, .res = 8192},
+        };
+        server.write("WRITE_ZEROES >>>", &resp, sizeof(resp));
+        while (!task.done()) {
+            queue->wait_timeout(rawstor_opts_tcp_user_timeout());
+        }
+        EXPECT_EQ(task.get(), 8192u);
+    }
+
+    // 3. Sub-4K all-zero pwrite still uses RAWSTOR_CMD_WRITE.
+    {
+        std::vector<uint8_t> small_zeros(512, 0);
+        rawstd::Task<size_t> task =
+            object->pwrite(small_zeros.data(), small_zeros.size(), 0, false);
+        ASSERT_FALSE(task.done());
+
+        std::atomic<uint16_t> got_req{0};
+        RawstorFrameIO req{};
+        server.read(
+            "WRITE (sub-4K) <<<", sizeof(RawstorFrameIO) + small_zeros.size(),
+            [&](const void* buf) {
+                std::memcpy(&req, buf, sizeof(req));
+                got_req.store(1, std::memory_order_release);
+            }
+        );
+        wait_for_nonzero(*queue, got_req);
+        EXPECT_EQ(req.head.cmd, RAWSTOR_CMD_WRITE);
+        EXPECT_EQ(req.payload.len, 512u);
+
+        RawstorFrameResponse resp = {
+            .head{
+                .magic = RAWSTOR_MAGIC,
+                .cmd = RAWSTOR_CMD_WRITE,
+                .cid = req.head.cid,
+            },
+            .body = {.hash = 0, .res = 512},
+        };
+        server.write("WRITE >>>", &resp, sizeof(resp));
+        while (!task.done()) {
+            queue->wait_timeout(rawstor_opts_tcp_user_timeout());
+        }
+        EXPECT_EQ(task.get(), 512u);
+    }
+
+    // 4. Non-zero 4 KiB pwrite still uses RAWSTOR_CMD_WRITE.
+    {
+        std::vector<uint8_t> nonzero(4096, 0);
+        nonzero[4095] = 0x7f;
+        rawstd::Task<size_t> task =
+            object->pwrite(nonzero.data(), nonzero.size(), 0, false);
+        ASSERT_FALSE(task.done());
+
+        std::atomic<uint16_t> got_req{0};
+        RawstorFrameIO req{};
+        server.read(
+            "WRITE (nonzero) <<<", sizeof(RawstorFrameIO) + nonzero.size(),
+            [&](const void* buf) {
+                std::memcpy(&req, buf, sizeof(req));
+                got_req.store(1, std::memory_order_release);
+            }
+        );
+        wait_for_nonzero(*queue, got_req);
+        EXPECT_EQ(req.head.cmd, RAWSTOR_CMD_WRITE);
+        EXPECT_EQ(req.payload.len, 4096u);
+
+        RawstorFrameResponse resp = {
+            .head{
+                .magic = RAWSTOR_MAGIC,
+                .cmd = RAWSTOR_CMD_WRITE,
+                .cid = req.head.cid,
+            },
+            .body = {.hash = 0, .res = 4096},
+        };
+        server.write("WRITE >>>", &resp, sizeof(resp));
+        while (!task.done()) {
+            queue->wait_timeout(rawstor_opts_tcp_user_timeout());
+        }
+        EXPECT_EQ(task.get(), 4096u);
     }
 }

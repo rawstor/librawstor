@@ -21,6 +21,7 @@
 #include <rawstd/iovec.h>
 #include <rawstd/logging.hpp>
 #include <rawstd/uri.hpp>
+#include <rawstd/zero.h>
 
 #include <rawthread/condition.hpp>
 #include <rawthread/lock.hpp>
@@ -4812,7 +4813,7 @@ rawstd::DetachedTask Chunk::_resync_run(uint64_t generation) {
             // write_zeroes(): no payload on the wire, and the target stays
             // sparse (unmap) instead of being filled with explicit zeros.
             const char* data = buf.data();
-            bool zero = data[0] == 0 && memcmp(data, data + 1, len - 1) == 0;
+            bool zero = rawstd_buffer_is_zero(data, len);
 
             // RESYNC writes preserve every client-written range recorded
             // by the target since it entered SYNCING or HEALING.
@@ -6330,14 +6331,24 @@ Chunk::pwrite(const void* buf, size_t size, uint64_t offset, bool sync) {
         RAWSTD_THROW_SYSTEM_ERROR(EROFS);
     }
 
+    constexpr size_t zero_align = 4096;
+    const bool zero = size >= zero_align && (offset & (zero_align - 1)) == 0 &&
+                      (size & (zero_align - 1)) == 0 &&
+                      rawstd_buffer_is_zero(buf, size);
+
     WriteTicket ticket(*this);
 
     try {
         co_await _with_dirty();
         size_t result = co_await _fan_out_write(
             offset, size,
-            [this, buf, size, offset,
-             sync](Slot& slot) -> rawstd::Task<size_t> {
+            [this, buf, size, offset, sync,
+             zero](Slot& slot) -> rawstd::Task<size_t> {
+                if (zero) {
+                    return slot.write_zeroes(
+                        size, offset, true, sync, _epoch()
+                    );
+                }
                 return slot.pwrite(buf, size, offset, sync, _epoch());
             }
         );
@@ -6369,14 +6380,24 @@ rawstd::Task<size_t> Chunk::pwritev(
         RAWSTD_THROW_SYSTEM_ERROR(EROFS);
     }
 
+    constexpr size_t zero_align = 4096;
+    const bool zero = size >= zero_align && (offset & (zero_align - 1)) == 0 &&
+                      (size & (zero_align - 1)) == 0 &&
+                      rawstd_iov_is_zero(iov, niov, size);
+
     WriteTicket ticket(*this);
 
     try {
         co_await _with_dirty();
         size_t result = co_await _fan_out_write(
             offset, size,
-            [this, iov, niov, size, offset,
-             sync](Slot& slot) -> rawstd::Task<size_t> {
+            [this, iov, niov, size, offset, sync,
+             zero](Slot& slot) -> rawstd::Task<size_t> {
+                if (zero) {
+                    return slot.write_zeroes(
+                        size, offset, true, sync, _epoch()
+                    );
+                }
                 return slot.pwritev(iov, niov, size, offset, sync, _epoch());
             }
         );

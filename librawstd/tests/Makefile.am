@@ -28,7 +28,8 @@ test_all_SOURCES = test_caspaxos.cpp \
                    test_threading.cpp \
                    test_units.cpp \
                    test_uri.cpp \
-                   test_uuid.cpp
+                   test_uuid.cpp \
+                   test_zero.cpp
 test_all_LDADD = $(top_builddir)/librawstd/src/librawstd.la -lgtest_main
 
 

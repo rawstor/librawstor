@@ -14,6 +14,7 @@
 #include <rawstd/gpp.hpp>
 #include <rawstd/logging.hpp>
 #include <rawstd/uri.hpp>
+#include <rawstd/zero.h>
 
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -49,10 +50,6 @@ namespace {
 
 // The unit data moves in, both directions.
 const size_t block_size = 1024 * 1024;
-
-bool is_zero(const char* buf, size_t size) {
-    return size == 0 || (buf[0] == 0 && memcmp(buf, buf + 1, size - 1) == 0);
-}
 
 size_t block_at(uint64_t offset, uint64_t size) {
     return static_cast<size_t>(std::min<uint64_t>(block_size, size - offset));
@@ -197,7 +194,7 @@ rawstd::Task<void> copy_object_to_file(
         // cancelled, and then the block is not read.
         co_await pacer.acquire(queue, n, progress.cancel_flag());
         co_await read_object(source, buf.data(), n, offset);
-        if (!sparse || !is_zero(buf.data(), n)) {
+        if (!sparse || !rawstd_buffer_is_zero(buf.data(), n)) {
             co_await write_file(queue, fd, buf.data(), n, offset);
         }
         progress.report(offset + n, size);
