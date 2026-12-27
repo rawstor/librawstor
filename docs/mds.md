@@ -23,12 +23,13 @@ numbers its stages separately.
 | One connection per (OST, object) serving all its chunks | 1 | 🟡 | one connection pool per chunk slot (`SET_OBJECT` with the chunk offset) |
 | `--reconstruct`: rebuild the live layout from `LIST` + `META` | 1 | ✅ | `mds/src/main.cpp` |
 | `LIST` limited to one location of the topology, told by its URI: the objects with a slot or a version member on it | 1 | ✅ | `mds/src/store.cpp`, `rawstor_location_list_held()`, [Migration](migration.md#mds-side) |
-| `--reconstruct`: register complete versions, collect garbage | 2 | ❌ | version records are skipped |
+| `--reconstruct`: register the versions of the database and the marked ones | 2 | ✅ | `mds/src/store.cpp`, [plan](#a-version-the-database-lost) |
+| `--reconstruct`: collect the leftovers of failed creations and removals | 2 | ❌ | — |
 | Scrub: full MDS serving the same scan from its own index | — | ❌ | — |
 | `OBJ_BEGIN_VERSION` / `OBJ_COMMIT_VERSION` / `OBJ_REMOVE_VERSION` / `LIST_VERSIONS` | 2 | ✅ | `mds/src/client.cpp`, `src/mds_backend.cpp` |
 | Client-generated `version_id`, CoW in descending chunk order | 2 | ✅ | `src/mds_backend.cpp` |
 | Write barrier across a version: `FREEZE`/`THAW` on every DATA member of every chunk, with a lease | 2 | ✅ | `ost/src/freeze_gate.cpp`, `src/target.cpp`, `src/mds_backend.cpp` |
-| Native copies marked as registered, so `--reconstruct` registers only those | 2 | ❌ | [plan](#a-version-the-database-lost) |
+| Commit marks on native copies (`COMMIT_VERSION`) | 2 | ✅ | `src/mds_backend.cpp`, `src/chunk_move.cpp` |
 | Native CoW: `zfs://` | 2 | ✅ | `src/zfs_backend.cpp` |
 | Native CoW: `lvm://` (classic snapshot) | 2 | ✅ | `src/lvm_backend.cpp` |
 | Native CoW: `lvm://` (thin) | 2 | ❌ | — |
@@ -827,8 +828,9 @@ sequenceDiagram
 ```
 
 A crash before commit leaves unregistered native versions on the OSTs —
-the same garbage class as a crashed deletion, reconciled by the
-reconstruct scan (below).
+the same garbage class as a crashed deletion. Nothing collects it yet; the
+reconstruct scan does not register it
+([A version the database lost](#a-version-the-database-lost)).
 
 **A version id is used once.** A copy does not say which creation took it,
 so a creation that found one under its id could register points of different
@@ -921,14 +923,51 @@ of one member may be connected to any of them.
 
 ### A version the database lost
 
-The MDS registers only versions whose barrier held. `--reconstruct`, which
-rebuilds the version records from the OSTs, cannot tell those from copies that
-a failed or abandoned `rawstor version create` left behind: one that died before
-it removed them, or could not reach a member to do it. Telling them apart takes
-a mark on each native copy, written once the version is registered (not
-implemented). `--reconstruct` keeps the used version ids of the objects it rebuilds, taken
-from the database it replaces. Without that database they are lost as
-well: an id used before it must not be passed to a creation again.
+The MDS registers only versions whose barrier held. The OSTs do not know
+which of their native copies those are: a `rawstor version create` that failed
+or was abandoned may have left some behind. So once `OBJ_COMMIT_VERSION` has
+registered a version, the client sets a commit mark on each of its copies
+(`COMMIT_VERSION`), and a chunk move marks the copies it makes, asking the MDS
+for the size. The mark records the logical size of the object the version is of, which the copies do
+not tell. It is one more field, `version_size`, of the metadata record the
+version's copy took from the live one (the `meta` file of `file://`, the
+`rawstor.meta` tag of an LVM snapshot, the `rawstor:meta` property, then set on
+the snapshot itself, of a ZFS one); `META` of the version reports it.
+
+`--reconstruct` lists the versions of every copy it scans (`LIST_VERSIONS` and
+`META`) and registers, for each object it rebuilds:
+
+- the versions the database has, with the members it records. A marked copy
+  on a member it does not name shows that the database is behind: the chunk
+  then takes the marked copies and the recorded members, except those the
+  scan has seen to have no copy. One whose `META` or `LIST_VERSIONS` failed
+  stays;
+- any other version with a marked copy, unless the database has it as
+  removed. A mark on one copy is enough, since nothing is marked before the
+  registration. Each chunk takes its marked copies only: one with none is left
+  without members, as an unmarked copy may be what a failed move left, and
+  opening the version fails until a mark is found there. Its size is the
+  mark's: a chunk no copy of which is found is left without members, and
+  opening the version fails. A mark is written by whoever may manage the
+  object, so one larger than the rebuilt object, which only grows, is not
+  taken: the version stays unregistered, its id used.
+
+A version id is one for the whole store, while a copy may bear any. It goes to
+the object the database has it for as a committed or a removed version, then to
+the object a mark names it under; an unmarked copy elsewhere takes nothing from
+them. An id marked under two objects is registered for neither.
+
+A mark is trusted no further than a registration: whoever may manage the object
+may write one on a copy that was never committed, and may as well register
+that copy with `OBJ_COMMIT_VERSION`.
+
+A version with no mark at all is not registered without the database, even if
+`OBJ_COMMIT_VERSION` had registered it: the client died or lost the members
+before it marked any. The id of every version the database or the scan knows
+stays used. An id reserved by a creation that left no copy anywhere is lost
+with the database, and so is the removal of a version: a copy the removal did
+not reach brings the version back, to be removed again. An id used before must
+not be passed to a creation again.
 
 - **`version` in chunk identity = `version_id`** (nil = live). One namespace, no
   separate counter.
@@ -945,9 +984,9 @@ well: an id used before it must not be passed to a creation again.
   redundancy than the object policy; this is surfaced in status, not silently
   repaired (v1; a repair = copy of an immutable version, safe to add later).
 - **Deletion:** MDS unregisters first (no new readers), then fan-out destroy
-  on members; the reconstruct scan reconciles leftovers from a crash between
-  the two steps (an unreferenced version found on an OST is garbage,
-  collectable).
+  on members. A crash between the two steps leaves copies that nothing refers
+  to: the database keeps the id as removed, so the reconstruct scan does not
+  register them.
 - **`file://` backend has no CoW** → its versions are fake snapshots: under the
   write barrier, `rawstor version create` copies each member's `data` and `meta` to
   `<id>/<offset>/<version_id>/` (no sharing). The copy runs on the member's
@@ -1001,18 +1040,9 @@ well: an id used before it must not be passed to a creation again.
 - **The id never aliases a leftover of a crashed attempt:** it is reserved
   before the first copy (`OBJ_BEGIN_VERSION`, above), and a used one is not
   reserved again.
-- **Chunks are CoW'd in descending index order** (chunk 0 last). A crashed
-  attempt therefore always leaves a hole at the low indices, and the
-  reconstruct scan can never mistake a partial leftover for a complete
-  (legitimately shorter, pre-resize) version: a contiguous `0..max`
-  version proves itself, because index 0 exists only when every higher
-  index was already done. Complete versions found by the scan are
-  registered even if the commit never landed — they are indistinguishable
-  from committed ones; holed versions stay unregistered garbage. The scan
-  cannot tell whether the write barrier outlived the CoWs (a holder that
-  died after its lease ran out leaves a complete set that is not a
-  consistent point), so a version registered this way is crash-consistent
-  per member only, not guaranteed point-in-time across them.
+- **Chunks are CoW'd in descending index order** (chunk 0 last). Nothing
+  relies on it: the reconstruct scan tells a registered version by the mark on
+  its copies ([above](#a-version-the-database-lost)).
 - **Object deletion removes the versions first**: the client removes each
   of the object's versions as `remove_version` does (unregistered at the
   MDS, then destroyed on the members it recorded, found through the
@@ -1246,7 +1276,8 @@ witness tables being the reason `synchronous=FULL` is non-negotiable.
 ```
 rebuild the layout:
   wait a lease (three heartbeat intervals) for the OSTs to register
-  for each registered OST: LIST -> live objects, then META for each chunk
+  for each registered OST: LIST -> live objects, then META for each chunk,
+  LIST_VERSIONS for each data copy and META for each version
   keep DATA records and managed witnesses and group them by object ID and byte offset
   restore each object's owner UUID and placement slots from the chunk metadata
 ```
@@ -1360,7 +1391,10 @@ the MDS database](migration.md#reconstructing-after-loss-of-the-mds-database).
   0 it is the size its copies record, which must agree. A scan alone cannot
   detect missing trailing chunks or an object with no surviving records. An allocation's physical size may be
   rounded up by LVM or ZFS and does not determine the object size.
-- Version records are skipped (stage 2); the full MDS serving the
+- Versions are registered as
+  [A version the database lost](#a-version-the-database-lost) says. A version
+  whose `LIST_VERSIONS` or `META` fails on a copy is logged, as a live copy is.
+  The full MDS serving the
   same `LIST` + per-object `META` scan from its own index (the scrub
   comparison) is not implemented yet.
 

@@ -417,6 +417,7 @@ TEST(BlkBackendTest, discard_reports_requested_size) {
 
 class MetadataBackend : public rawstor::blk::Backend {
 public:
+    using rawstor::blk::Backend::meta_commit;
     using rawstor::blk::Backend::meta_decode;
     using rawstor::blk::Backend::meta_encode;
 };
@@ -482,6 +483,32 @@ TEST(BlkBackendTest, meta_encode_decode_round_trip) {
     EXPECT_EQ(decoded_identity.stripe_width, identity.stripe_width);
 }
 
+// A commit adds the size of the object to the record and changes nothing else.
+TEST(BlkBackendTest, meta_commit_adds_the_version_size) {
+    RawstorObjectConfig config{};
+    rawstor::blk::Backend::ChunkIdentity identity{};
+    identity.member_role = RAWSTOR_MEMBER_DATA;
+    identity.width = 1;
+    identity.size = 0x1000;
+    const std::string live = MetadataBackend::meta_encode(
+        RAWSTOR_OBJECT_SYNC_STATE_CLEAN, config, {}, {}, identity
+    );
+    EXPECT_EQ(live.find("version_size"), std::string::npos);
+
+    const std::string committed = MetadataBackend::meta_commit(live, 0x2000);
+    EXPECT_EQ(committed, live + ":version_size=2000");
+    EXPECT_EQ(MetadataBackend::meta_commit(committed, 0x2000), committed);
+
+    RawstorObjectSyncStateValue state{};
+    RawstorObjectBallot promised{};
+    RawstorObjectBallot accepted{};
+    MetadataBackend::meta_decode(
+        committed, &state, &config, &promised, &accepted, &identity
+    );
+    EXPECT_EQ(identity.version_size, 0x2000u);
+    EXPECT_EQ(identity.size, 0x1000u);
+}
+
 // The widest record -- every field at its widest, every member's role --
 // still fits a file:// copy's fixed-size record (META_MAX_SIZE).
 TEST(BlkBackendTest, meta_encode_fits_the_widest_record) {
@@ -501,7 +528,7 @@ TEST(BlkBackendTest, meta_encode_fits_the_widest_record) {
     accepted = {~0ull, ~0ull};
 
     rawstor::blk::Backend::ChunkIdentity identity{
-        RAWSTOR_MEMBER_WITNESS, 255, ~0ull, ~0ull, 255, ~0ull, {}
+        RAWSTOR_MEMBER_WITNESS, 255, ~0ull, ~0ull, 255, ~0ull, {}, ~0ull
     };
 
     std::string encoded = MetadataBackend::meta_encode(
@@ -656,7 +683,7 @@ TEST(BlkBackendTest, meta_encode_decode_round_trips_the_membership) {
     const RawstorObjectConfig c = widest_membership();
     RawstorObjectBallot ballot{~0ull, ~0ull};
     rawstor::blk::Backend::ChunkIdentity identity{
-        RAWSTOR_MEMBER_WITNESS, 255, ~0ull, ~0ull, 255, ~0ull, {}
+        RAWSTOR_MEMBER_WITNESS, 255, ~0ull, ~0ull, 255, ~0ull, {}, ~0ull
     };
     std::string encoded = MetadataBackend::meta_encode(
         RAWSTOR_OBJECT_SYNC_STATE_LOST, c, ballot, ballot, identity

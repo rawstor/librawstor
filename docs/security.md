@@ -346,13 +346,14 @@ OST commands:
 |---|---|---|---|
 | `HANDSHAKE` | any | any | any |
 | `SET_OBJECT` | `RAWSTOR_READONLY` needs `read`, a read-write open needs `write` | — | yes |
-| `READ`, `LIST_VERSIONS` | `read` | — | yes |
+| `READ` | `read` | — | yes |
+| `LIST_VERSIONS` | `read` | yes | yes |
 | `META` | `read` | yes | yes |
 | `WRITE`, `FLUSH`, `LEAVE` | `write` | — | yes |
 | `SYNC_PREPARE`, `SYNC_ACCEPT` (the chunk membership register, including witnesses) | `write` | — | yes |
 | `DISCARD`, `WRITE_ZEROES` with `UNMAP` | `write` | — | yes |
 | `WRITE_ZEROES` without `UNMAP` | `write` | — | yes |
-| `ALLOCATE`, `RELEASE`, `CREATE_VERSION`, `FREEZE`, `THAW` | `manage` | — | yes |
+| `ALLOCATE`, `RELEASE`, `CREATE_VERSION`, `COMMIT_VERSION`, `FREEZE`, `THAW` | `manage` | — | yes |
 | `SET_OWNER` (records the owner in one member; `rawstor object transfer` sends it to every member) | — | — | yes |
 | `LIST` | `read`, filtered to the certificate account and readable objects | yes | yes |
 | `LOCATION_INFO` | — | yes | yes |
@@ -428,8 +429,9 @@ certificates and the stored object owner UUIDs.
 - `LIST` limits an account client to its own account. An administrator may
   name an account in the location to filter the listing or omit it to list
   all objects.
-- `--reconstruct` uses the MDS certificate to scan `LIST` and `META` on the
-  OSTs and restore live object layouts with their owner UUIDs.
+- `--reconstruct` uses the MDS certificate to scan `LIST`, `LIST_VERSIONS` and
+  `META` on the OSTs and restore object layouts with their owner UUIDs and
+  their versions.
 
 See [Accounts](accounts.md) and [Protocol](protocol.md).
 

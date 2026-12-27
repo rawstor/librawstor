@@ -62,6 +62,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A client no longer crashes or hangs when a chunk it was opening is dropped while its connections are being handled.
 - Creating an mds:// object with a `chunk_size` that is not a power of two fails with `EINVAL`, instead of using its largest power-of-two divisor.
+- `rawstor-mds --reconstruct` keeps the versions of objects instead of dropping them; without a database it finds the ones taken since; incompatible: upgrade `rawstor-mds`, `rawstor-ost` and clients together.
 - `rawstor-mds --reconstruct` without a database restores the failure domain and stripe width of an object from its copies; incompatible: upgrade servers and clients together, and copies made by an earlier build are not read.
 - An open `mds://` object no longer fails when a migration or a change of
   mirrors ends between two of its requests.

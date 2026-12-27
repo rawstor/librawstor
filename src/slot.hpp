@@ -301,6 +301,11 @@ public:
         const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id
     );
 
+    rawstd::Task<void> commit_version(
+        const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id,
+        uint64_t size
+    );
+
     rawstd::Task<void>
     resize(const RawstdUUID& id, uint64_t offset, uint64_t new_size);
 
@@ -331,7 +336,8 @@ public:
     rawstd::Task<std::vector<rawstd::URI>>
     resolve_targets(const RawstdUUID& id, const RawstdUUID& version_id = {});
 
-    rawstd::Task<mds::WireShape> resolve_shape(const RawstdUUID& id);
+    rawstd::Task<mds::WireShape>
+    resolve_shape(const RawstdUUID& id, const RawstdUUID& version_id = {});
 
     rawstd::Task<mds::WireChunkMembership> resolve_membership(
         const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision

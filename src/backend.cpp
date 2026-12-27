@@ -82,7 +82,8 @@ Backend::resolve_targets(const RawstdUUID&, const RawstdUUID&) {
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
 }
 
-rawstd::Task<mds::WireShape> Backend::resolve_shape(const RawstdUUID&) {
+rawstd::Task<mds::WireShape>
+Backend::resolve_shape(const RawstdUUID&, const RawstdUUID&) {
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
 }
 
@@ -202,6 +203,12 @@ rawstd::Task<void> Backend::remove_version(
 
 rawstd::Task<void> Backend::create_version(
     const RawstdUUID&, const RawstdUUID&, uint64_t, const RawstdUUID&
+) {
+    RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
+}
+
+rawstd::Task<void> Backend::commit_version(
+    const RawstdUUID&, uint64_t, const RawstdUUID&, uint64_t
 ) {
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
 }

@@ -90,10 +90,27 @@ struct MembershipRecord {
  * returned) disambiguates which of that object's chunks this is.
  */
 struct ScanRecord {
+    // A version the copy has. `size` is what its mark records, the size of
+    // the object the version is of; 0 for a copy that is not marked.
+    struct Version {
+        RawstdUUID id;
+        uint64_t size;
+    };
+
     RawstdUUID ost_id;
     RawstdUUID obj_id;
     uint64_t offset;
     RawstorObjectMeta meta;
+    std::vector<Version> versions = {};
+};
+
+// A chunk an OST holds that the scan could not read in full: its META or the
+// list of its versions. What it holds is unknown. With no offset the OST's
+// chunks of the object could not be listed, and that goes for every one.
+struct ScanFailure {
+    RawstdUUID ost_id;
+    RawstdUUID obj_id;
+    std::optional<uint64_t> offset;
 };
 
 /*
@@ -182,6 +199,10 @@ struct VersionMember {
     RawstdUUID revision{};
 };
 
+// What reconstruct() knows of a version id (store.cpp).
+struct SavedVersion;
+struct ScannedVersion;
+
 /*
  * The explicit chunk layout, stored in a database (docs/mds.md, "MDS
  * server, v1") whose every committed transaction is durable — crash-safety
@@ -242,6 +263,15 @@ private:
     void _insert_version_hold(
         const RawstdUUID& id, const RawstdUUID& version_id,
         const RawstdUUID* creation_key
+    );
+    // Inserts the version of a rebuilt object that reconstruct() has decided
+    // to register, from what the database (`known`) and the scan (`found`)
+    // have of it.
+    void _restore_version(
+        const RawstdUUID& origin, const RawstdUUID& id,
+        const SavedVersion* known, const ScannedVersion* found,
+        const std::vector<RawstdUUID>& answered,
+        const std::vector<ScanFailure>& failures
     );
     bool _holds_version(
         const RawstdUUID& idempotency_key, const RawstdUUID& id,
@@ -711,16 +741,20 @@ public:
      * chunks and invalid memberships leave holes: opening the affected
      * object fails with EIO. Skip objects with ambiguous ownership.
      *
-     * Versions are not rebuilt (docs/mds.md's own "Version
-     * records are skipped (stage 2)"): no backend's own list()
-     * enumerates them yet, so the scan never sees one to register.
+     * A version is registered if the database has it, or if a scanned copy
+     * of it is marked and the database does not have it as removed. Every
+     * other id the database or the scan knows stays used (docs/mds.md, "A
+     * version the database lost").
      *
      * The placement policy (failure_domain, stripe_width) is the
      * database's; for an object it does not have, the one the scanned copies
      * were allocated under, and with none the weakest (per-OST domain,
      * spread).
      */
-    void reconstruct(const std::vector<ScanRecord>& records);
+    void reconstruct(
+        const std::vector<ScanRecord>& records,
+        const std::vector<ScanFailure>& failures = {}
+    );
 };
 
 } // namespace mdsserver

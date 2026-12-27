@@ -59,7 +59,10 @@ TEST(AuthorizationTest, provider_admin_reads_and_writes_data) {
         EXPECT_EQ(
             authorization.check(connection, command, nullptr, nullptr), 0
         );
-        EXPECT_FALSE(rawtls::provider_member(rawtls::Type::mds, command));
+        EXPECT_EQ(
+            rawtls::provider_member(rawtls::Type::mds, command),
+            command == RAWSTOR_CMD_LIST_VERSIONS
+        );
         EXPECT_FALSE(rawtls::provider_member(rawtls::Type::ost, command));
     }
     RawstdUUID version{};
@@ -82,7 +85,8 @@ TEST(AuthorizationTest, provider_admin_reads_and_writes_data) {
 TEST(AuthorizationTest, providers_read_metadata) {
     for (auto type : {rawtls::Type::admin, rawtls::Type::mds}) {
         for (auto command :
-             {RAWSTOR_CMD_META, RAWSTOR_CMD_LIST, RAWSTOR_CMD_LOCATION_INFO}) {
+             {RAWSTOR_CMD_META, RAWSTOR_CMD_LIST, RAWSTOR_CMD_LOCATION_INFO,
+              RAWSTOR_CMD_LIST_VERSIONS}) {
             EXPECT_TRUE(rawtls::provider_member(type, command));
         }
     }

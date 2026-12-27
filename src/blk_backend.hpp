@@ -95,6 +95,9 @@ public:
         uint64_t stripe_width;
         // The account that owns the object (docs/accounts.md); nil for none.
         RawstdUUID account;
+        // In the record of a committed version, the logical size of the object
+        // it is of (RAWSTOR_CMD_COMMIT_VERSION); 0 in every other record.
+        uint64_t version_size = 0;
     };
 
 protected:
@@ -186,6 +189,7 @@ protected:
     // for why). Only characters valid in all three are used (no comma, no
     // whitespace). meta_encode() throws EINVAL for a configuration whose
     // membership is not well formed (rawstor_object_membership_valid()).
+    // A nonzero version_size is one field more, ":version_size=100000".
     //
     // meta_decode() reverses meta_encode(), throwing EILSEQ if value is
     // not a well-formed encoding of the current META_FORMAT_VERSION
@@ -201,6 +205,9 @@ protected:
         RawstorObjectConfig* config, RawstorObjectBallot* promised,
         RawstorObjectBallot* accepted, ChunkIdentity* identity
     );
+
+    // The record `value` of a version's copy, with `size` as its version_size.
+    static std::string meta_commit(const std::string& value, uint64_t size);
 
 public:
     Backend(Private p, rawio::Queue& queue, const rawstd::URI& location);

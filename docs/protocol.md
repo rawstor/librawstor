@@ -128,6 +128,7 @@ role), `0x01..0x1f` data (OST), `0x20..0x3f` metadata shared by OST and MDS,
 | `0x13` | `THAW` | OST | Basic (`offset` = chunk offset, `version_id` = the holder's token) | — |
 | `0x14` | `SET_OWNER` | OST / MDS (witness only) | Basic (`offset` = chunk offset, `version_id` = the new owner) | — |
 | `0x15` | `RDMA_CONNECT` | OST with RDMA negotiated | RDMA connection parameters (40 bytes) | Same layout |
+| `0x16` | `COMMIT_VERSION` | OST | Basic (`offset` = chunk offset, `version_id`, `val` = the size of the object) | — |
 | `0x20` | Reserved | — | — | — |
 | `0x21` | `LIST_LOCATIONS` | MDS | ListLocations | Location rows |
 | `0x40` | `OBJ_CREATE` | MDS | ObjCreate | ObjCreated |
@@ -209,10 +210,10 @@ follows right after.
 ### Basic — 48 bytes
 
 Shared by every command that only names an object: `RELEASE`,
-`CREATE_VERSION`, `META`, `LOCATION_INFO`, `FLUSH`, `FREEZE`, `THAW` and the
+`CREATE_VERSION`, `COMMIT_VERSION`, `META`, `LOCATION_INFO`, `FLUSH`, `FREEZE`, `THAW` and the
 MDS's `RESOLVE_OBJECT`. `offset` is the chunk offset of the object `object_id` names
 (0 for a plain object); `version_id` binds a version for `RELEASE`,
-`CREATE_VERSION`, `META` and `RESOLVE_OBJECT` (nil = live), and is the holder's token
+`CREATE_VERSION`, `COMMIT_VERSION`, `META` and `RESOLVE_OBJECT` (nil = live), and is the holder's token
 for `FREEZE`/`THAW`; `val` is command-specific: `FLUSH` carries the writer's
 epoch in it, as IO does, `FREEZE` the lease in milliseconds.
 
@@ -731,7 +732,7 @@ null-terminated. An OST answers `-ENOSYS`.
      +---------------------+
 ```
 
-### Meta — 225 bytes
+### Meta — 233 bytes
 
 The response describes one copy. `config.role` is its own
 `RawstorObjectMemberRole` at `config.epoch`. Clients reconstruct membership from the
@@ -803,20 +804,28 @@ local roles reported by the members.
 216  |                                 uint64_t stripe_width                                 |
      |                                                                                       |
      +----------+----------------------------------------------------------------------------+
-224  | failure_ |
-     |  domain  |
+224  | failure_ |                           uint64_t version_size                            |
+     |  domain  |                                                                            |
+     +----------+----------------------------------------------------------------------------+
+232  |          |
      +----------+
-225
+233
 ```
 
 `stripe_width` and `failure_domain` are the placement policy the copy was
 allocated under, 0 for none.
 
+`version_size` is set in the `META` of a version whose copy `COMMIT_VERSION` has
+marked as one of a registered version, to the `val` it gave, the logical size
+of the object the version is of
+([design](mds.md#a-version-the-database-lost)); it is 0 otherwise. `COMMIT_VERSION`
+answers `-ENOENT` if the location has no such version, and succeeds on a
+committed one.
 
-### SyncReply — 226 bytes
+### SyncReply — 234 bytes
 
 `SYNC_PREPARE` and `SYNC_ACCEPT` return an `ok` byte followed by
-[Meta](#meta--225-bytes) at offset 1. Both acceptance and refusal return the
+[Meta](#meta--233-bytes) at offset 1. Both acceptance and refusal return the
 copy's actual record. The C callback returns 1 for acceptance, 0 for
 refusal, or negative errno for failure.
 

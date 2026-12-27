@@ -797,6 +797,7 @@ rawstd::Task<std::vector<RawstorObjectMeta>> Backend::meta(
     ret.config = config;
     ret.promised = promised;
     ret.accepted = accepted;
+    ret.version_size = identity.version_size;
 
     co_return std::vector<RawstorObjectMeta>{ret};
 }
@@ -1092,6 +1093,60 @@ rawstd::Task<void> Backend::remove_version(
     }
 
     co_return;
+}
+
+rawstd::Task<void> Backend::commit_version(
+    const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id,
+    uint64_t size
+) {
+    if (rawstd_uuid_is_nil(&version_id) || size == 0) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    std::string location_path = get_location_path(location());
+
+    RawstdUUIDString uuid_string;
+    rawstd_uuid_to_string(&id, &uuid_string);
+
+    std::string data_path =
+        get_target_path(location_path, uuid_string, offset, version_id);
+    std::string meta_path =
+        get_target_meta_path(location_path, uuid_string, offset, version_id);
+
+    // Held until the record is published: the version it belongs to.
+    int data_fd =
+        co_await _queue.open(data_path.c_str(), O_RDONLY | O_CLOEXEC, 0);
+    int fd = -1;
+    std::array<char, META_MAX_SIZE> disk{};
+    std::exception_ptr eptr;
+    try {
+        fd = co_await _queue.open(meta_path.c_str(), O_RDONLY | O_CLOEXEC, 0);
+        if (co_await _queue.pread(fd, disk.data(), disk.size(), 0) !=
+            disk.size()) {
+            rawstd_error("Malformed object meta: %s\n", meta_path.c_str());
+            RAWSTD_THROW_SYSTEM_ERROR(EILSEQ);
+        }
+        const std::string encoded = meta_commit(std::string(disk.data()), size);
+        disk.fill('\0');
+        memcpy(disk.data(), encoded.data(), encoded.size());
+    } catch (...) {
+        eptr = std::current_exception();
+    }
+    if (fd != -1) {
+        co_await _queue.close(fd);
+    }
+    if (!eptr) {
+        try {
+            co_await publish_meta(
+                _queue, meta_path, disk.data(), disk.size(), data_path, data_fd
+            );
+        } catch (...) {
+            eptr = std::current_exception();
+        }
+    }
+    co_await _queue.close(data_fd);
+    if (eptr) {
+        std::rethrow_exception(eptr);
+    }
 }
 
 rawstd::Task<std::vector<RawstdUUID>>

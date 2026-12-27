@@ -80,6 +80,9 @@ public:
     // environment is built under this location.
     std::string location() const;
     // The SQLite database of the MDS.
+    // The directory the OST keeps its copies in.
+    std::filesystem::path ost_store() const { return _ost_dir.path(); }
+
     std::filesystem::path mds_database() const {
         return _mds_dir.path() / "mds.db";
     }

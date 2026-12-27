@@ -267,7 +267,8 @@ public:
 
     // The size and the chunk size of the object `id`, as the placement
     // authority records them: no member is asked. Default: ENOTSUP.
-    virtual rawstd::Task<mds::WireShape> resolve_shape(const RawstdUUID& id);
+    virtual rawstd::Task<mds::WireShape>
+    resolve_shape(const RawstdUUID& id, const RawstdUUID& version_id = {});
 
     // The membership record of the live chunk at `offset` of `id` by its exact
     // `revision` (docs/migration.md, "Resolving slots during a change"): its
@@ -404,6 +405,14 @@ public:
     virtual rawstd::Task<void> create_version(
         const RawstdUUID& idempotency_key, const RawstdUUID& id,
         uint64_t offset, const RawstdUUID& version_id
+    );
+
+    // Marks the version `version_id` of `id`/`offset` as registered
+    // (RAWSTOR_CMD_COMMIT_VERSION): meta() of the version reports it. ENOENT if
+    // there is no such version. ENOTSUP by default, as create_version().
+    virtual rawstd::Task<void> commit_version(
+        const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id,
+        uint64_t size
     );
 
     // The write barrier of a consistent version (RAWSTOR_CMD_FREEZE/THAW,

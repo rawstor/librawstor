@@ -26,6 +26,7 @@
 #include <atomic>
 #include <chrono>
 #include <iostream>
+#include <optional>
 #include <sstream>
 #include <system_error>
 #include <thread>
@@ -159,6 +160,69 @@ ssize_t sync_op_wait(SyncOp& op, int res) {
     return op.result;
 }
 
+// The versions of the copy `chunk` names, with their marks. Like its META,
+// what cannot be read is skipped (logged); false if their list cannot be.
+bool scan_versions(
+    RawIOQueue* queue, const std::string& chunk,
+    rawstor::mdsserver::ScanRecord& record
+) {
+    RawstorStringList* versions = nullptr;
+    SyncOp op;
+    op.queue = queue;
+    ssize_t n = sync_op_wait(
+        op, rawstor_target_versions(
+                queue, chunk.c_str(), &versions, sync_op_cb, &op
+            )
+    );
+    std::vector<std::string> targets;
+    if (n >= 0) {
+        for (const char** it = rawstor_string_list_iter(versions); it;
+             it = rawstor_string_list_next(it)) {
+            targets.emplace_back(*it);
+        }
+    }
+    rawstor_string_list_delete(versions);
+    if (n < 0) {
+        rawstd_error(
+            "reconstruct: skipping the versions of %s: %s\n",
+            rawstor::printable_location(chunk).c_str(),
+            strerror(static_cast<int>(-n))
+        );
+        return false;
+    }
+
+    for (const std::string& target : targets) {
+        RawstdUUIDString uuid_string;
+        rawstor::mdsserver::ScanRecord::Version version{};
+        if (rawstor_target_version_id(
+                target.c_str(), uuid_string, sizeof(uuid_string)
+            ) < 0 ||
+            rawstd_uuid_from_string(&version.id, uuid_string) < 0) {
+            rawstd_error("reconstruct: malformed target: %s\n", target.c_str());
+            continue;
+        }
+        RawstorObjectMeta meta{};
+        SyncOp meta_op;
+        meta_op.queue = queue;
+        ssize_t mr = sync_op_wait(
+            meta_op, rawstor_target_meta(
+                         queue, target.c_str(), &meta, 1, sync_op_cb, &meta_op
+                     )
+        );
+        // A copy that cannot be read is listed still: its id stays used.
+        if (mr < 0 || meta.state == RAWSTOR_OBJECT_SYNC_STATE_UNREACHABLE) {
+            rawstd_error(
+                "reconstruct: unreadable metadata of version %s\n",
+                rawstor::printable_location(target).c_str()
+            );
+        } else {
+            version.size = meta.version_size;
+        }
+        record.versions.push_back(version);
+    }
+    return true;
+}
+
 // One OST's own share of --reconstruct's scan: every object it stores,
 // full metadata included -- the same LIST + META per object a caller
 // composing this from the public API would do anyway, paid at O(n)
@@ -172,7 +236,8 @@ ssize_t sync_op_wait(SyncOp& op, int res) {
 // partial scan is never silently accepted).
 void scan_ost(
     RawIOQueue* queue, const std::string& location, const RawstdUUID& ost_id,
-    std::vector<rawstor::mdsserver::ScanRecord>& records
+    std::vector<rawstor::mdsserver::ScanRecord>& records,
+    std::vector<rawstor::mdsserver::ScanFailure>& failures
 ) {
     RawstorPaginationToken token = {};
     do {
@@ -223,7 +288,11 @@ void scan_ost(
             }
             rawstor_string_list_delete(chunks);
             if (n < 0) {
-                rawstd_error("reconstruct: malformed target: %s\n", target);
+                rawstd_error(
+                    "reconstruct: skipping %s: cannot list its chunks: %s\n",
+                    target, strerror(static_cast<int>(-n))
+                );
+                failures.push_back({ost_id, obj_id, std::nullopt});
                 continue;
             }
             for (const auto& chunk : chunk_targets) {
@@ -232,6 +301,7 @@ void scan_ost(
                     rawstd_error(
                         "reconstruct: malformed chunk: %s\n", chunk.c_str()
                     );
+                    failures.push_back({ost_id, obj_id, std::nullopt});
                     continue;
                 }
                 RawstorObjectMeta meta{};
@@ -250,6 +320,7 @@ void scan_ost(
                         target, (unsigned long long)offset,
                         strerror(static_cast<int>(-mr))
                     );
+                    failures.push_back({ost_id, obj_id, offset});
                     continue;
                 }
                 // rawstor_target_meta() reports a copy that didn't answer
@@ -260,6 +331,7 @@ void scan_ost(
                         "metadata\n",
                         target, (unsigned long long)offset
                     );
+                    failures.push_back({ost_id, obj_id, offset});
                     continue;
                 }
 
@@ -268,6 +340,10 @@ void scan_ost(
                 record.obj_id = obj_id;
                 record.offset = offset;
                 record.meta = meta;
+                if (meta.member_role == RAWSTOR_MEMBER_DATA &&
+                    !scan_versions(queue, chunk, record)) {
+                    failures.push_back({ost_id, obj_id, offset});
+                }
                 records.push_back(record);
             }
         }
@@ -335,6 +411,7 @@ void reconstruct(
     }
 
     std::vector<rawstor::mdsserver::ScanRecord> records;
+    std::vector<rawstor::mdsserver::ScanFailure> failures;
     try {
         for (const rawstor::mdsserver::TopologyOST& ost : osts) {
             const std::string& location = ost.location;
@@ -350,7 +427,7 @@ void reconstruct(
             if (uri.scheme() == "ost") {
                 rawstor::tls::expect_ost(uri.host(), ost.id);
             }
-            scan_ost(queue, location, ost.id, records);
+            scan_ost(queue, location, ost.id, records, failures);
         }
     } catch (...) {
         rawio_queue_delete(queue);
@@ -362,7 +439,7 @@ void reconstruct(
         "reconstruct: %zu chunk records from %zu OST(s), rebuilding layout\n",
         records.size(), osts.size()
     );
-    store.reconstruct(records);
+    store.reconstruct(records, failures);
     rawstd_info("reconstruct: done\n");
 }
 

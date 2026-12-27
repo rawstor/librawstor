@@ -62,7 +62,6 @@ const char* const lvm_config =
 // metadata under (see blk::Backend::meta_encode()) -- e.g.
 // "rawstor.meta=version=1:state=0:epoch=0:...".
 const char* const rawstor_tag_prefix = "rawstor.meta=";
-
 // Prefix of the LVM tag create_version() puts on its snapshot LV, with an
 // id unique to the attempt: the rollback of a failed attempt removes an LV
 // only if it carries the attempt's own id.
@@ -942,6 +941,7 @@ rawstd::Task<std::vector<RawstorObjectMeta>> Backend::meta(
     ret.config = config;
     ret.promised = promised;
     ret.accepted = accepted;
+    ret.version_size = identity.version_size;
 
     co_return std::vector<RawstorObjectMeta>{ret};
 }
@@ -1058,6 +1058,46 @@ Backend::list_versions(const RawstdUUID& id, uint64_t offset) {
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
     co_return ret;
+}
+
+rawstd::Task<void> Backend::commit_version(
+    const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id,
+    uint64_t size
+) {
+    if (rawstd_uuid_is_nil(&version_id) || size == 0) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    std::string path = _device_path(id, offset, version_id);
+    co_await _check_version_origin(id, offset, version_id);
+
+    // The record is read and replaced under one lock, so that a concurrent
+    // request cannot leave two of them.
+    rawthread::Lock& vg_lock = allocation_lock(_vg_name);
+    co_await vg_lock.lock(_queue);
+    AllocationLockGuard vg_guard{vg_lock};
+    const std::string old_tag =
+        find_tag(co_await _lv_tags(path), rawstor_tag_prefix);
+    const std::string new_tag = meta_commit(old_tag, size);
+    if (new_tag == old_tag) {
+        co_return;
+    }
+
+    std::vector<std::string> argv = {
+        "lvchange",
+        "--config",
+        lvm_config,
+        "--deltag",
+        std::string(rawstor_tag_prefix) + old_tag,
+        "--addtag",
+        std::string(rawstor_tag_prefix) + new_tag,
+        path
+    };
+    try {
+        co_await rawstor::run_command(_queue, std::move(argv));
+    } catch (const std::system_error& e) {
+        rawstd_error("lvm: failed to commit %s: %s\n", path.c_str(), e.what());
+        throw;
+    }
 }
 
 rawstd::Task<void> Backend::create_version(
