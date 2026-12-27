@@ -15,6 +15,9 @@
 #include <rawio/awaitable.hpp>
 #include <rawio/queue.hpp>
 
+#include <ost/registrar.hpp>
+#include <ost/server.hpp>
+
 #include <rawstor/protocol.h>
 #include <rawstor/target.h>
 
@@ -22,6 +25,7 @@
 #include <rawstd/uri.hpp>
 
 #include <rawstd/gpp.hpp>
+#include <rawstd/pipe.hpp>
 #include <rawstd/uuid.h>
 
 #include <gtest/gtest.h>
@@ -39,8 +43,10 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -608,9 +614,11 @@ protected:
 
     // `destination` is the address of the location the plan moves to; empty
     // means a directory of the test's own.
-    explicit MoveTest(const std::string& destination = {}) :
+    explicit MoveTest(
+        const std::string& destination = {}, unsigned int heartbeat = 0
+    ) :
         _local(at(local(_dir), destination)),
-        _env(8996, 8997, {_local}, 1),
+        _env(8996, 8997, {_local}, 1, heartbeat),
         _new(_local.location) {
         _spec.size = chunk_size;
         _spec.chunk_size = chunk_size;
@@ -3070,6 +3078,523 @@ TEST_F(MirrorsTest, a_running_writer_follows_a_commit_and_its_publication) {
         EXPECT_EQ(read(*_queue, copy_target(i), RAWSTOR_FORCE), "again!")
             << _members.slots[i].location;
     }
+}
+
+} // namespace
+
+namespace {
+
+// Keeps the OST of a store registered and at work for the MDS, on a thread of
+// its own.
+class RegisteredOst {
+private:
+    rawstor::ostserver::Registrar _registrar;
+    std::thread _thread;
+
+    static rawstor::ostserver::Registrar::Config config(
+        const char* id, const std::string& location, const char* domain,
+        const std::string& mds
+    ) {
+        rawstor::ostserver::Registrar::Config ret;
+        EXPECT_EQ(rawstd_uuid_from_string(&ret.id, id), 0);
+        ret.mds = mds;
+        ret.location = location;
+        ret.weight = 100;
+        ret.domain = domain;
+        return ret;
+    }
+
+public:
+    RegisteredOst(
+        const char* id, const std::string& location, const char* domain,
+        const std::string& store,
+        const std::string& mds = "mds://127.0.0.1:8996"
+    ) :
+        _registrar(
+            config(id, location, domain, mds), rawstd::URI(store), nullptr
+        ),
+        _thread([this]() { _registrar.loop(); }) {}
+    RegisteredOst(const RegisteredOst&) = delete;
+    RegisteredOst& operator=(const RegisteredOst&) = delete;
+
+    ~RegisteredOst() {
+        _registrar.stop();
+        _thread.join();
+    }
+};
+
+// A second rawstor-ost, on a store of its own.
+class SecondOst {
+private:
+    int _listen_fd;
+    int _wake_write_fd = -1;
+    std::thread _thread;
+
+protected:
+    rawstor::tests::TmpDir _second_store;
+
+public:
+    std::string store() const { return _second_store.uri(); }
+
+    explicit SecondOst(unsigned int port = 8988) :
+        _listen_fd(rawstor::ostserver::Server::bind_listen("127.0.0.1", port)) {
+        rawstd::Pipe wake(rawstd::Pipe::Mode::NonBlocking);
+        _wake_write_fd = wake.release_write();
+        _thread = std::thread([this, wake_fd = wake.release_read(),
+                               store = _second_store.uri()]() {
+            rawstor::ostserver::Server s(
+                64, _listen_fd, store.c_str(), wake_fd
+            );
+            s.loop();
+            close(wake_fd);
+        });
+    }
+    SecondOst(const SecondOst&) = delete;
+    SecondOst& operator=(const SecondOst&) = delete;
+
+    ~SecondOst() {
+        char byte = 0;
+        ssize_t ignored = ::write(_wake_write_fd, &byte, 1);
+        (void)ignored;
+        _thread.join();
+        close(_wake_write_fd);
+        close(_listen_fd);
+    }
+};
+
+bool eventually(const std::function<bool()>& condition) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (!condition()) {
+        if (std::chrono::steady_clock::now() > deadline) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return true;
+}
+
+// A move between two OSTs that the MDS can reach through their registrars,
+// left by its executor where each test says.
+class PlanEnderTest : private SecondOst, public MoveTest {
+protected:
+    std::unique_ptr<RegisteredOst> _old_ost;
+    std::unique_ptr<RegisteredOst> _new_ost;
+
+protected:
+    PlanEnderTest() : MoveTest("ost://127.0.0.1:8988", 200) {}
+
+    // The OSTs heartbeat from the start: the MDS places nothing on one it has
+    // not heard from for a few intervals.
+    void SetUp() override {
+        _old_ost = std::make_unique<RegisteredOst>(
+            "018f4e2a-0000-7000-8000-000000000001", _old.str(),
+            "dc1/row1/rack1/host1", _env.ost_location()
+        );
+        _new_ost = std::make_unique<RegisteredOst>(
+            "018f4e2a-0000-7000-8000-000000000002", _new.str(),
+            "dc1/row1/rack1/host2", _second_store.uri()
+        );
+        prepare();
+    }
+
+    rawstor::mdsserver::PlanState state() {
+        return _env.store().find_plan(_plan.plan_id)->state;
+    }
+
+    // Lets the MDS end the plan, and waits for it to.
+    bool ended_as(rawstor::mdsserver::PlanState expected) {
+        _env.start_plan_ender();
+        return eventually([&] { return state() == expected; });
+    }
+
+    bool released(const rawstd::URI& location) {
+        return eventually([&] { return gone(location); });
+    }
+
+    bool records(const rawstd::URI& location, const RawstdUUID& revision) {
+        return memcmp(
+                   meta(location).config.revision, revision.bytes,
+                   sizeof(revision.bytes)
+               ) == 0;
+    }
+
+    void check_writable() {
+        EXPECT_EQ(read(*_queue, object()), "before");
+        write(*_queue, object(), "after!");
+        EXPECT_EQ(read(*_queue, object()), "after!");
+    }
+
+    // The operation is over: the object takes another one.
+    void check_operation_done() {
+        auto mds =
+            run(*_queue,
+                rawstor::Slot::create(*_queue, rawstd::URI(_env.location())));
+        EXPECT_NO_THROW(
+            run(*_queue, mds->operation_start_mirrors(_id, make_id(), 1))
+        );
+        run(*_queue, mds->close());
+    }
+};
+
+TEST_F(PlanEnderTest, a_plan_nothing_was_decided_of_is_aborted) {
+    ASSERT_TRUE(ended_as(rawstor::mdsserver::PlanState::aborted));
+    EXPECT_TRUE(records(_old, _plan.abort_revision));
+    check_writable();
+    check_operation_done();
+}
+
+TEST_F(PlanEnderTest, an_added_copy_is_given_up_and_released) {
+    allocate_new();
+    decide(_old, RAWSTOR_OBJECT_PHASE_ADD, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    ASSERT_TRUE(ended_as(rawstor::mdsserver::PlanState::aborted));
+    EXPECT_TRUE(records(_old, _plan.abort_revision));
+    EXPECT_TRUE(released(_new));
+    check_writable();
+}
+
+// The commit reached no old voter: it is not decided, and is given up.
+TEST_F(PlanEnderTest, a_commit_the_old_voters_missed_is_given_up) {
+    allocate_new();
+    decide(_old, RAWSTOR_OBJECT_PHASE_ADD, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    ASSERT_TRUE(ended_as(rawstor::mdsserver::PlanState::aborted));
+    EXPECT_TRUE(records(_old, _plan.abort_revision));
+    EXPECT_TRUE(released(_new));
+    check_writable();
+}
+
+TEST_F(PlanEnderTest, a_commit_an_old_voter_took_is_completed) {
+    allocate_new();
+    decide(_old, RAWSTOR_OBJECT_PHASE_ADD, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    decide(_old, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    ASSERT_TRUE(ended_as(rawstor::mdsserver::PlanState::closed));
+    EXPECT_TRUE(records(_new, _plan.settled_revision));
+    EXPECT_TRUE(released(_old));
+    check_writable();
+    check_operation_done();
+}
+
+// Left between publish and close: only settling and releasing remain.
+TEST_F(PlanEnderTest, a_published_plan_is_closed) {
+    allocate_new();
+    decide(_old, RAWSTOR_OBJECT_PHASE_ADD, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    decide(_old, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    Connection mds(8996);
+    ASSERT_GE(
+        mds.request(
+               RAWSTOR_CMD_OBJ_PLAN_PUBLISH,
+               op(_plan.plan_id.bytes, {}, _plan.generation)
+        )
+            .res,
+        0
+    );
+    ASSERT_TRUE(ended_as(rawstor::mdsserver::PlanState::closed));
+    EXPECT_TRUE(records(_new, _plan.settled_revision));
+    EXPECT_TRUE(released(_old));
+    check_writable();
+}
+
+// Without a majority of the old voters nothing is decided: the plan waits for
+// them to be back.
+TEST_F(PlanEnderTest, a_plan_waits_for_a_voter_that_is_away) {
+    const uint64_t generation = _plan.generation;
+    _old_ost.reset();
+    _env.start_plan_ender();
+    ASSERT_TRUE(eventually([&] {
+        return _env.store().find_plan(_plan.plan_id)->generation > generation;
+    }));
+    // Longer than a request is waited for.
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    EXPECT_EQ(state(), rawstor::mdsserver::PlanState::created);
+    _old_ost = std::make_unique<RegisteredOst>(
+        "018f4e2a-0000-7000-8000-000000000001", _old.str(),
+        "dc1/row1/rack1/host1", _env.ost_location()
+    );
+    EXPECT_TRUE(eventually([&] {
+        return state() == rawstor::mdsserver::PlanState::aborted;
+    }));
+    check_writable();
+}
+
+// An executor that wakes up finds its plan ended and changes nothing.
+TEST_F(PlanEnderTest, the_executor_of_an_ended_plan_is_refused) {
+    allocate_new();
+    ASSERT_TRUE(ended_as(rawstor::mdsserver::PlanState::aborted));
+    rawstor::ChunkMove executor(*_queue, rawstd::URI(_env.location()), _plan);
+    EXPECT_THROW(run(*_queue, executor.run(account())), std::system_error);
+    EXPECT_TRUE(records(_old, _plan.abort_revision));
+    check_writable();
+}
+
+// A writer that keeps the object open keeps writing while the MDS ends the plan
+// of the chunk under it.
+class PlanEnderWriterTest : public PlanEnderTest {
+protected:
+    void write_while_ending(rawstor::mdsserver::PlanState expected) {
+        rawstor::Target target(rawstd::URI::uriv(object().c_str()));
+        auto writer = run(*_queue, target.open(*_queue, 0));
+        run(*_queue, writer->pwrite("first!", 6, 0, true));
+
+        _env.start_plan_ender();
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        unsigned int written = 0;
+        std::string last;
+        while (state() != expected) {
+            ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+            last = std::to_string(100000 + written++);
+            ASSERT_EQ(
+                run(*_queue, writer->pwrite(last.data(), 6, 0, true)), 6u
+            );
+        }
+        last = "last!!";
+        ASSERT_EQ(run(*_queue, writer->pwrite(last.data(), 6, 0, true)), 6u);
+        run(*_queue, writer->close());
+        EXPECT_EQ(read(*_queue, object()), last);
+    }
+};
+
+TEST_F(PlanEnderWriterTest, a_writer_goes_on_while_a_plan_is_given_up) {
+    allocate_new();
+    decide(_old, RAWSTOR_OBJECT_PHASE_ADD, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    write_while_ending(rawstor::mdsserver::PlanState::aborted);
+    EXPECT_TRUE(released(_new));
+}
+
+TEST_F(PlanEnderWriterTest, a_writer_follows_a_commit_the_mds_completes) {
+    allocate_new();
+    decide(_old, RAWSTOR_OBJECT_PHASE_ADD, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    decide(_old, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    write_while_ending(rawstor::mdsserver::PlanState::closed);
+    EXPECT_EQ(read(*_queue, copy_target(_new)), "last!!");
+    EXPECT_TRUE(released(_old));
+}
+
+// The requests of a round are held in memory: a restarted MDS asks again.
+TEST_F(PlanEnderTest, an_mds_restarted_amid_a_round_ends_the_plan) {
+    _old_ost.reset();
+    const uint64_t generation = _plan.generation;
+    _env.start_plan_ender();
+    ASSERT_TRUE(eventually([&] {
+        return _env.store().find_plan(_plan.plan_id)->generation > generation;
+    }));
+    _env.stop_mds();
+    _env.start_mds();
+    _old_ost = std::make_unique<RegisteredOst>(
+        "018f4e2a-0000-7000-8000-000000000001", _old.str(),
+        "dc1/row1/rack1/host1", _env.ost_location()
+    );
+    ASSERT_TRUE(ended_as(rawstor::mdsserver::PlanState::aborted));
+    check_writable();
+    check_operation_done();
+}
+
+// A chunk of two copies and a witness on the MDS, over three OSTs that take
+// data: one of them is where a copy can move to.
+class MirrorEnderTest : public ::testing::Test {
+private:
+    SecondOst _second{8962};
+    SecondOst _third{8963};
+
+    static std::vector<rawstor::mdsserver::TopologyOST> topology() {
+        auto backend = [](const char* id, unsigned int port, const char* host,
+                          rawstor::mdsserver::Role role) {
+            rawstor::mdsserver::TopologyOST ret{};
+            EXPECT_EQ(rawstd_uuid_from_string(&ret.id, id), 0);
+            ret.location = "ost://127.0.0.1:" + std::to_string(port);
+            ret.roles = {role};
+            ret.weight = 100;
+            ret.path[0] = "dc1";
+            ret.path[1] = "row1";
+            ret.path[2] = "rack1";
+            ret.path[3] = host;
+            return ret;
+        };
+        return {
+            backend(
+                "018f4e2a-0000-7000-8000-000000000002", 8962, "host2",
+                rawstor::mdsserver::Role::Data
+            ),
+            backend(
+                "018f4e2a-0000-7000-8000-000000000003", 8963, "host3",
+                rawstor::mdsserver::Role::Data
+            ),
+            backend(
+                "018f4e2a-0000-7000-8000-000000000004", 8960, "host4",
+                rawstor::mdsserver::Role::Witness
+            )
+        };
+    }
+
+protected:
+    rawstor::tests::ObjectEnv _env{8960, 8961, topology(), 1, 200};
+    std::unique_ptr<rawio::Queue> _queue = rawio::Queue::create(16);
+    RawstdUUID _id = make_id();
+    std::string _object;
+    std::unique_ptr<rawstor::Slot> _mds;
+    // By the port of the OST's location.
+    std::map<unsigned int, std::unique_ptr<RegisteredOst>> _osts;
+
+    void TearDown() override {
+        if (_mds) {
+            run(*_queue, _mds->close());
+        }
+    }
+
+    static std::string location_of(unsigned int port) {
+        return "ost://127.0.0.1:" + std::to_string(port);
+    }
+
+    void start_ost(unsigned int port) {
+        const std::map<unsigned int, std::pair<const char*, const char*>> ids =
+            {{8961,
+              {"018f4e2a-0000-7000-8000-000000000001", "dc1/row1/rack1/host1"}},
+             {8962,
+              {"018f4e2a-0000-7000-8000-000000000002", "dc1/row1/rack1/host2"}},
+             {8963,
+              {"018f4e2a-0000-7000-8000-000000000003",
+               "dc1/row1/rack1/host3"}}};
+        const std::string store = port == 8961   ? _env.ost_location()
+                                  : port == 8962 ? _second.store()
+                                                 : _third.store();
+        _osts[port] = std::make_unique<RegisteredOst>(
+            ids.at(port).first, location_of(port), ids.at(port).second, store,
+            "mds://127.0.0.1:8960"
+        );
+    }
+
+    // The OSTs heartbeat from the start: the MDS places nothing on one it has
+    // not heard from for a few intervals.
+    void create(unsigned int width) {
+        for (unsigned int port : {8961u, 8962u, 8963u}) {
+            start_ost(port);
+        }
+        _mds =
+            run(*_queue,
+                rawstor::Slot::create(*_queue, rawstd::URI(_env.location())));
+        RawstorObjectSpec spec{};
+        spec.size = chunk_size;
+        spec.chunk_size = chunk_size;
+        spec.width = width;
+        spec.failure_domain = RAWSTOR_OBJ_DOMAIN_OST;
+        // Placement is by the object's id, and a witness may land on an OST
+        // too: ids are drawn until the MDS holds it.
+        for (int tries = 1;; ++tries) {
+            _id = make_id();
+            RawstdUUIDString uuid;
+            rawstd_uuid_to_string(&_id, &uuid);
+            _object = _env.location() + "/" + uuid;
+            rawstor::Target t(rawstd::URI::uriv(_object.c_str()));
+            run(*_queue, t.create(*_queue, spec));
+            if (width % 2 != 0 || witness_location() == location_of(8960)) {
+                break;
+            }
+            run(*_queue, t.remove(*_queue));
+            ASSERT_LT(tries, 100) << "no witness was placed on the MDS";
+        }
+        write(*_queue, _object, "mirror");
+    }
+
+    std::string witness_location() {
+        for (const auto& slot :
+             run(*_queue, _mds->resolve_membership(_id, 0, {})).slots) {
+            if (slot.member_role == RAWSTOR_MEMBER_WITNESS) {
+                const std::string location =
+                    rawstor::mds::slot_location(slot).str();
+                return location.substr(0, location_of(8960).size());
+            }
+        }
+        return {};
+    }
+
+    // The ports of the OSTs holding a data copy of the chunk.
+    std::vector<unsigned int> data_ports() {
+        std::vector<unsigned int> ret;
+        for (const auto& slot :
+             run(*_queue, _mds->resolve_membership(_id, 0, {})).slots) {
+            if (slot.member_role != RAWSTOR_MEMBER_DATA) {
+                continue;
+            }
+            const std::string location =
+                rawstor::mds::slot_location(slot).str();
+            for (unsigned int port : {8961u, 8962u, 8963u}) {
+                if (location.starts_with(location_of(port))) {
+                    ret.push_back(port);
+                }
+            }
+        }
+        return ret;
+    }
+
+    rawstor::mds::Plan plan(const RawstdUUID& operation) {
+        return run(*_queue, _mds->plan_create(_id, 0, operation, make_id()));
+    }
+
+    rawstor::mdsserver::PlanState state(const rawstor::mds::Plan& plan) {
+        return _env.store().find_plan(plan.plan_id)->state;
+    }
+
+    void check_whole() {
+        EXPECT_EQ(read(*_queue, _object), "mirror");
+        write(*_queue, _object, "again!");
+        EXPECT_EQ(read(*_queue, _object), "again!");
+        // The operation is over: the object takes another one.
+        EXPECT_NO_THROW(
+            run(*_queue, _mds->operation_start_mirrors(_id, make_id(), 1))
+        );
+    }
+};
+
+// With one of the two copies away, the other and the witness the MDS holds
+// are the majority that decides; with both away there is none.
+TEST_F(MirrorEnderTest, the_witness_on_the_mds_makes_the_majority) {
+    create(2);
+    const std::vector<unsigned int> ports = data_ports();
+    ASSERT_EQ(ports.size(), 2u);
+    const unsigned int spare = 8961 + 8962 + 8963 - ports[0] - ports[1];
+    const RawstdUUID operation = make_id();
+    run(*_queue, _mds->operation_start_migrate(
+                     _id, operation, location_of(ports[0]), location_of(spare)
+                 ));
+    const rawstor::mds::Plan moving = plan(operation);
+    _osts.erase(ports[0]);
+    _osts.erase(ports[1]);
+
+    _env.start_plan_ender();
+    ASSERT_TRUE(eventually([&] {
+        return _env.store().find_plan(moving.plan_id)->generation >
+               moving.generation;
+    }));
+    // Longer than a request is waited for.
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    EXPECT_EQ(state(moving), rawstor::mdsserver::PlanState::created);
+
+    start_ost(ports[1]);
+    ASSERT_TRUE(eventually([&] {
+        return state(moving) == rawstor::mdsserver::PlanState::aborted;
+    }));
+    start_ost(ports[0]);
+    check_whole();
+}
+
+// A change of mirrors left before it decided anything, adding a copy and a
+// witness.
+TEST_F(MirrorEnderTest, an_abandoned_change_of_mirrors_is_given_up) {
+    create(1);
+    const RawstdUUID operation = make_id();
+    run(*_queue, _mds->operation_start_mirrors(_id, operation, 2));
+    const rawstor::mds::Plan adding = plan(operation);
+
+    _env.start_plan_ender();
+    ASSERT_TRUE(eventually([&] {
+        return state(adding) == rawstor::mdsserver::PlanState::aborted;
+    }));
+    EXPECT_EQ(data_ports().size(), 1u);
+    check_whole();
 }
 
 } // namespace

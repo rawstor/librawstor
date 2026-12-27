@@ -349,6 +349,69 @@ rawstd::Task<void> Registrar::_report_released(const RawstdUUID& plan_id) {
     co_await _releases_mds->ost_released(_config.id, plan_id);
 }
 
+rawstd::Task<void> Registrar::_ask_ballots(std::vector<OstBallot>& out) {
+    if (!_releases_mds) {
+        _releases_mds = co_await Slot::create(*_queue, _mds_location);
+    }
+    out = co_await _releases_mds->ost_ballots(_config.id);
+}
+
+rawstd::Task<void> Registrar::_send_vote(const OstVote& vote) {
+    co_await _releases_mds->ost_vote(_config.id, vote);
+}
+
+rawstd::Task<void> Registrar::_ballot_pass(std::unique_ptr<Slot>& slot) {
+    std::vector<OstBallot> page;
+    do {
+        co_await _within_interval(_ask_ballots(page));
+        if (!page.empty() && !slot) {
+            slot = co_await Slot::create(*_queue, _store, _meta_cache);
+        }
+        for (const OstBallot& ballot : page) {
+            if (_stop_requested) {
+                break;
+            }
+            OstVote vote;
+            vote.request = ballot.request;
+            // Given an interval like the requests to the MDS: a copy that
+            // does not answer holds neither the votes after it nor the
+            // releases, and a stop reaches it.
+            auto take = [&]() -> rawstd::Task<void> {
+                if (ballot.cmd == RAWSTOR_CMD_SYNC_PREPARE) {
+                    vote.ok = co_await slot->sync_prepare(
+                        ballot.id, ballot.offset, ballot.ballot, vote.meta
+                    );
+                } else if (ballot.cmd == RAWSTOR_CMD_SYNC_ACCEPT &&
+                           memcmp(
+                               ballot.config.plan_id, ballot.plan_id.bytes,
+                               sizeof(ballot.config.plan_id)
+                           ) == 0) {
+                    vote.ok = co_await slot->sync_accept(
+                        ballot.id, ballot.offset, 0, ballot.ballot, ballot.next,
+                        ballot.config, vote.meta
+                    );
+                } else {
+                    // Only a value of the plan the MDS ends is taken.
+                    vote.error = EINVAL;
+                }
+            };
+            try {
+                co_await _within_interval(take());
+            } catch (const std::system_error& e) {
+                // The interval is over: the vote is refused, and the MDS
+                // asks again. A stop ends the pass.
+                if (e.code().value() == ECANCELED && _stop_requested) {
+                    throw;
+                }
+                vote.ok = false;
+                vote.error = e.code().value() == ECANCELED ? ETIMEDOUT
+                                                           : e.code().value();
+            }
+            co_await _within_interval(_send_vote(vote));
+        }
+    } while (!page.empty() && !_stop_requested);
+}
+
 /*
  * The copies ended plans left in the store, a page after another. The MDS
  * places no copy of a chunk on an OST that still has one of it to release, so
@@ -359,6 +422,8 @@ rawstd::Task<void> Registrar::_release_pass() {
     std::exception_ptr error;
     std::unique_ptr<Slot> slot;
     try {
+        // First: a plan ended here leaves copies to release.
+        co_await _ballot_pass(slot);
         RawstdUUID after{};
         std::vector<OstRelease> page;
         do {

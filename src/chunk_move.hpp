@@ -2,11 +2,11 @@
 #define RAWSTOR_CHUNK_MOVE_HPP
 
 #include "mds_plan.hpp"
+#include "plan_change.hpp"
 #include "slot.hpp"
 
 #include <rawio/queue.hpp>
 
-#include <rawstd/caspaxos.hpp>
 #include <rawstd/coro.hpp>
 #include <rawstd/uri.hpp>
 #include <rawstd/uuid.h>
@@ -36,55 +36,49 @@ namespace rawstor {
  */
 class ChunkMove final {
 public:
-    // The locations of the plan's layout, in the order of its records: the
-    // data members first. Source members are the voters before the change,
-    // target members the voters after it.
-    struct Member {
+    // A member of the plan's layout and the connection to it.
+    struct Member : PlanMember {
         rawstd::URI location;
         RawstdUUID ost;
-        RawstorMemberRole role;
-        bool source;
-        bool target;
         std::unique_ptr<Slot> slot;
-        // The record the member last answered with.
-        RawstorObjectMeta meta;
-
-        bool added() const noexcept { return target && !source; }
-        bool leaving() const noexcept { return source && !target; }
     };
 
-private:
-    using Value = RawstorObjectConfig;
-    using Proposer = rawstd::caspaxos::Proposer<Value>;
+    // The register requests of the plan, over the members' own slots.
+    class Acceptors final : public PlanAcceptors {
+    private:
+        ChunkMove& _move;
 
-    // Who takes part in a decision and how it counts.
-    struct Decision {
-        std::vector<bool> accepting;
-        // The voters the decision needs a majority of; empty: not needed.
-        std::vector<bool> source;
-        std::vector<bool> target;
-        // The members that take the value only after every member of
-        // `first` has accepted it.
-        std::vector<bool> first;
-        std::vector<RawstorObjectMemberRole> roles;
-        // The sets the decision's value names, and which of them each member
-        // belongs to as the value records it.
-        std::vector<bool> in_source;
-        std::vector<bool> in_target;
+        Slot& _slot(size_t index);
+
+    public:
+        explicit Acceptors(ChunkMove& move) : _move(move) {}
+
+        rawstd::Task<bool> prepare(
+            size_t index, const RawstorObjectBallot& ballot,
+            RawstorObjectMeta& meta
+        ) override;
+
+        rawstd::Task<bool> accept(
+            size_t index, const RawstorObjectBallot& ballot,
+            const RawstorObjectBallot& next, const RawstorObjectConfig& config,
+            RawstorObjectMeta& meta
+        ) override;
+
+        rawstd::Task<void> fence() override;
     };
-
-    struct Transport;
 
     rawio::Queue& _queue;
     rawstd::URI _mds_uri;
     // When the plan's lease was last extended.
     std::chrono::steady_clock::time_point _renewed;
     mds::Plan _plan;
-    uint64_t _proposer_id;
     std::unique_ptr<Slot> _mds;
     // The records of the plan are retired: it is over.
     bool _ended = false;
     std::vector<Member> _members;
+    Acceptors _acceptors{*this};
+    // The decisions of the plan, over `_members`; set once they are open.
+    std::optional<PlanChange> _change;
 
     std::function<bool()> _cancelled;
     // The topology id of a location that will not answer, nil for none: its
@@ -117,15 +111,6 @@ private:
     );
     rawstd::Task<void> _fill();
 
-    Decision _decision_add() const;
-    Decision _decision_joint() const;
-    Decision _decision_settle() const;
-
-    // Whether the plan's commit was found under way: nothing is decided then,
-    // and _commit() is what carries it on.
-    rawstd::Task<bool> _add();
-    rawstd::Task<void> _commit();
-    rawstd::Task<void> _settle();
     rawstd::Task<void> _release();
 
     // Extends the lease; ECANCELED if the operation is no longer running.

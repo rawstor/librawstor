@@ -1148,6 +1148,70 @@ Backend::ost_released(const RawstdUUID& ost_id, const RawstdUUID& plan_id) {
     co_await exchange(&request, sizeof(request), RAWSTOR_CMD_OST_RELEASED, 0);
 }
 
+rawstd::Task<std::vector<OstBallot>>
+Backend::ost_ballots(const RawstdUUID& ost_id) {
+    RawstorFrameOstBallots request{};
+    request.head = {
+        .magic = RAWSTOR_MAGIC, .cmd = RAWSTOR_CMD_OST_BALLOTS, .cid = 0
+    };
+    memcpy(request.payload.ost_id, ost_id.bytes, sizeof(ost_id.bytes));
+
+    std::vector<unsigned char> data = co_await exchange(
+        &request, sizeof(request), RAWSTOR_CMD_OST_BALLOTS,
+        RAWSTOR_OST_BALLOT_PAGE * sizeof(RawstorFrameOstBallotEntry)
+    );
+    if (data.size() % sizeof(RawstorFrameOstBallotEntry) != 0) {
+        RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+    }
+    std::vector<OstBallot> ret(
+        data.size() / sizeof(RawstorFrameOstBallotEntry)
+    );
+    for (size_t i = 0; i < ret.size(); ++i) {
+        RawstorFrameOstBallotEntry entry;
+        memcpy(&entry, data.data() + i * sizeof(entry), sizeof(entry));
+        OstBallot& out = ret[i];
+        out.request = entry.request;
+        memcpy(out.plan_id.bytes, entry.plan_id, sizeof(entry.plan_id));
+        out.cmd = entry.cmd;
+        memcpy(
+            out.id.bytes, entry.propose.object_id,
+            sizeof(entry.propose.object_id)
+        );
+        out.offset = entry.propose.chunk_offset;
+        out.ballot = entry.propose.ballot;
+        out.next = entry.propose.next;
+        if (out.cmd == RAWSTOR_CMD_SYNC_ACCEPT) {
+            if (int error = rawstor_frame_config_decode(
+                    &entry.propose.config, &out.config
+                )) {
+                RAWSTD_THROW_SYSTEM_ERROR(error);
+            }
+        }
+    }
+    co_return ret;
+}
+
+rawstd::Task<void>
+Backend::ost_vote(const RawstdUUID& ost_id, const OstVote& vote) {
+    RawstorFrameOstVote request{};
+    request.head = {
+        .magic = RAWSTOR_MAGIC, .cmd = RAWSTOR_CMD_OST_VOTE, .cid = 0
+    };
+    memcpy(request.payload.ost_id, ost_id.bytes, sizeof(ost_id.bytes));
+    request.payload.request = vote.request;
+    request.payload.res = -vote.error;
+    if (vote.error == 0) {
+        request.payload.reply.ok = vote.ok;
+        if (int error = rawstor_frame_meta_encode(
+                &request.payload.reply.meta, &vote.meta
+            )) {
+            RAWSTD_THROW_SYSTEM_ERROR(error);
+        }
+    }
+
+    co_await exchange(&request, sizeof(request), RAWSTOR_CMD_OST_VOTE, 0);
+}
+
 rawstd::Task<void> Backend::create(
     const RawstdUUID& idempotency_key, const RawstdUUID& id, uint64_t offset,
     const RawstorObjectSpec& sp, RawstorMemberRole member_role,

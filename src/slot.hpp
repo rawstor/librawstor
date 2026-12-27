@@ -284,6 +284,9 @@ public:
     rawstd::Task<void>
     ost_released(const RawstdUUID& ost_id, const RawstdUUID& plan_id);
 
+    rawstd::Task<std::vector<OstBallot>> ost_ballots(const RawstdUUID& ost_id);
+    rawstd::Task<void> ost_vote(const RawstdUUID& ost_id, const OstVote& vote);
+
     // remove() of a copy that is owed as a release: `owed` is asked under the
     // copy's record lock, and the copy is kept if it answers false. Whether it
     // answered true and there is no copy now.

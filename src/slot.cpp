@@ -1689,6 +1689,47 @@ rawstd::Task<std::vector<OstRelease>> Slot::ost_releases(
     }
 }
 
+rawstd::Task<std::vector<OstBallot>>
+Slot::ost_ballots(const RawstdUUID& ost_id) {
+    OperationGuard operation(*this);
+
+    const char* func_name = __FUNCTION__;
+    rawstd::TraceEvent trace_event =
+        RAWSTD_TRACE_EVENT('c', "%s()\n", func_name);
+    rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
+
+    try {
+        std::vector<OstBallot> result = co_await _with_retry(
+            func_name, trace_event, &Backend::ost_ballots, ost_id
+        );
+        _finish(t_call);
+        co_return result;
+    } catch (...) {
+        _finish(t_call);
+        throw;
+    }
+}
+
+rawstd::Task<void>
+Slot::ost_vote(const RawstdUUID& ost_id, const OstVote& vote) {
+    OperationGuard operation(*this);
+
+    const char* func_name = __FUNCTION__;
+    rawstd::TraceEvent trace_event =
+        RAWSTD_TRACE_EVENT('c', "%s()\n", func_name);
+    rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
+
+    try {
+        co_await _with_retry(
+            func_name, trace_event, &Backend::ost_vote, ost_id, vote
+        );
+        _finish(t_call);
+    } catch (...) {
+        _finish(t_call);
+        throw;
+    }
+}
+
 rawstd::Task<void>
 Slot::ost_released(const RawstdUUID& ost_id, const RawstdUUID& plan_id) {
     OperationGuard operation(*this);

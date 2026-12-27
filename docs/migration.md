@@ -33,6 +33,7 @@ document's own numbering (see [Implementation stages](#implementation-stages));
 | Operations of dead executors with no plan in flight finished by the MDS | 3 | ✅ | `ObjectStore::clean_up()`, run by the `Reconciler`'s thread; [What the MDS cleans up](#what-the-mds-cleans-up) |
 | Plans in flight of dead executors ended without a run | 3 | ❌ | Until then the same command run again resumes them |
 | Copies ended plans left behind released by their OST, and by the MDS on its own witness | 3 | ✅ | `OST_RELEASES`, `OST_RELEASED`; `Registrar` (`ost/src/registrar.cpp`), `Slot::remove_owed()`; [Releases an OST collects](#releases-an-ost-collects) |
+| Plans in flight of dead executors ended by the MDS and the OSTs | 3 | ✅ | `PlanChange` (`src/plan_change.cpp`), `PlanEnder` (`mds/src/plan_ender.cpp`), `OST_BALLOTS`, `OST_VOTE`; `PlanEnderTest`; [Plans the MDS ends](#plans-the-mds-ends) |
 | Progress of the command: the chunks dealt with, out of the object's, after each batch | 3 | ✅ | `Target::migrate()` and `Target::mirrors()`, the `progress` argument of `rawstor_target_migrate()`; `cli/migrate.c` |
 | `rawstor location drain MDS LOCATION`, `rawstor_location_drain()`, pyrawstor `Location.drain()` | 4 | ✅ | `Location::drain()` (`src/location.cpp`): the entry by its URI, every object it holds migrated off it one after another with the MDS placing the new members; progress per object, Ctrl-C and `cancel` as for `object migrate`, a repeated call takes up what is left; `DrainTest`. Weight 0 first: [Draining a location](#draining-a-location) |
 | `rawstor location drain MDS LOCATION --dead` and `rawstor object migrate TARGET --from LOCATION --dead`, the `dead` argument of `rawstor_location_drain()`, `rawstor_target_migrate()`, `Location.drain()` and `Target.migrate()` | 4 | ✅ | `ChunkMove` (`src/chunk_move.cpp`) never connects to the member on that location, and tells the MDS its release is done instead of sending it; `move_chunk()` (`src/target.cpp`) leaves a chunk whose voters that stay are not a majority as it is, before a plan is made; `MirrorMoveTest` (a location that is declared dead, one that is really gone, a one-copy chunk) |
@@ -1007,14 +1008,15 @@ executors never sweep one member at once. An executor that wakes up after losing
 a plan gets `-ESTALE` from the MDS on its next request about it, its register
 proposals lose to higher ballots or find their change already made, and it
 drops the chunk. A lapsed lease permits takeover. With the MDS database
-intact, an unattended plan stays pending until an executor resumes or aborts it.
+intact, an unattended plan stays pending until an executor resumes or aborts it,
+or [the MDS ends it](#plans-the-mds-ends).
 
 ### Running a command again
 
 | Second run | Result |
 |---|---|
 | The same command while the first runs | Waits for the operation, up to two minutes, then fails with `-EBUSY`, leaving it to the first. The work is not shared on purpose: `RAWSTOR_OPTS_RECONFIGURE_PARALLEL` is the way to go faster |
-| The same command after the first died | Resumes: waits for the lease of the operation to lapse (60 s at most), takes it over, then its plans and the chunks not started |
+| The same command after the first died | Resumes: waits for the lease of the operation to lapse (60 s at most), takes it over, then its plans and the chunks not started. Once [the MDS has ended](#plans-the-mds-ends) the plans, about two minutes after the death, it is a new operation |
 | The same command after the first finished | Nothing to do: no chunk has a slot on `--from`, or every chunk has width `N`. Exit 0 |
 | Another operation on the object (`--to C` while `--to B` runs, `mirrors 3` while `mirrors 2` runs) | `-EBUSY`, naming the running operation. It is aborted first, or waited for |
 | A run that ends with chunks it could not change | A `mirrors` operation is aborted and finished, leaving `width` as it was; `migrate` and `drain` are finished. Either way the object takes a resize again |
@@ -1058,9 +1060,73 @@ start at the earliest: a `migrate` with the chunks moved so far left moved, a
 `mirrors` with the new `width` if every chunk has it and as an aborted one
 otherwise. A `resize` has no lease and stays until it is run again.
 
-A plan in flight stays: ending it takes a register decision on a majority of
-the members, and the MDS takes part in none. The same command run again
-resumes it.
+A plan in flight takes a register decision to end: the same command run again
+resumes it, and a lease later [the MDS ends it](#plans-the-mds-ends).
+
+### Plans the MDS ends
+
+A plan of a dead run is ended by the MDS and the OSTs together, so that it
+waits for no command. Neither can do it alone: a run may have died after a
+majority accepted the commit and before it published, which the MDS database
+does not show, and one OST cannot tell from its own record whether a majority
+holds the commit. So the MDS proposes and the members accept, each in its own
+copy. The MDS connects to no OST, and no OST connects to another.
+
+**When.** A plan in flight of an operation whose lease lapsed a whole lease ago,
+counted from the start of the MDS at the earliest, as for
+[an abandoned operation](#what-the-mds-cleans-up). Until then the same command
+resumes it. The MDS takes the operation over as a later run does
+(`generation++` of its plans, under an id of its own) and renews the lease of a
+plan while it works on it, so an executor that wakes up is `-ESTALE` and a later
+run waits for the operation, as for any other. A plan the MDS cannot end is let
+go of: a run takes it over at once, and the MDS tries it again a lease later.
+
+**What is decided** is what an executor that gives the plan up decides
+([Completing a commit](#completing-a-commit)): the abort revision over the
+voters `S`; or, when the joint value of this plan is found, the commit again on
+the added members and then on `S`, the publish, and the settle on `S'`. Nothing
+is copied: a commit is proposed only once the added members are filled. Then
+the plan is closed or aborted as by an executor, the copies it leaves are
+release debts ([Releases an OST collects](#releases-an-ost-collects)), and the
+operation is finished as an abandoned one. The decisions and the recovery of
+local roles are the code the executor runs, with another transport, not a
+second implementation of them.
+
+**Transport.** The MDS runs the proposer (`rawstd::caspaxos::Proposer`) with a
+random proposer id. A request to a member is held in memory until its OST asks
+for it:
+
+| Command | Direction | Carries |
+|---|---|---|
+| `OST_BALLOTS` | OST asks, every heartbeat interval | the OST's id and a cursor; answered with a page of requests: plan, object, chunk, and a `SYNC_PREPARE` or `SYNC_ACCEPT` body |
+| `OST_VOTE` | OST answers | the plan, the ballot, and the `SYNC_*` reply: whether it was taken and the copy's record |
+
+A request is handed out once. The OST applies it to its own copy exactly as one of a writer
+(`Slot::sync_prepare()`, `Slot::sync_accept()`: the record's lock, the epoch
+raised under the writes in flight, the record persisted before the answer). A
+copy it does not have answers `-ENOENT`. An OST asks about its own id only. The
+witness the MDS hosts is asked directly.
+
+A request unanswered for three heartbeat intervals counts as an unreachable
+member. With the default interval of 10 s an abort takes tens of seconds, and
+completing a commit about a minute.
+
+**Safety.** The MDS is one more proposer of the register: it races writers and a
+woken executor by ballots, as they race each other. It persists nothing of a
+round: after a restart it starts again with a ballot above what the members
+report. It publishes the abort or the settled layout only after the register
+decided it.
+
+**What it changes in trust.** An OST writes its copy's record as the MDS asks,
+not only removes the copies the MDS names. It accepts only a value that names
+the plan of the request.
+
+**What it does not end.** A chunk whose majority is not on registered OSTs
+waits: for the members to come back, or for a run. So does a commit that was
+found and cannot be completed, an added member being away. That includes members at
+`file://` locations, which have no server to ask. A database restored by
+[reconstruct](#reconstructing-after-loss-of-the-mds-database) has no plan
+records and ends nothing.
 
 ### Releases an OST collects
 
@@ -1087,7 +1153,7 @@ way ([A copy of an unknown plan](#idempotency)).
 
 | Situation | What happens | What the operator sees and does |
 |---|---|---|
-| Executor killed, host lost | Writers go on (the added members stay non-voters, excluded once the resync lease runs out). The object refuses version and removal while its plan is in flight, and resize until the operation is done, which the MDS does by itself [once no plan is in flight](#what-the-mds-cleans-up) | Run the command again: it resumes the plans once their leases lapsed |
+| Executor killed, host lost | Writers go on (the added members stay non-voters, excluded once the resync lease runs out). The object refuses version and removal while its plan is in flight, and resize until the operation is done, which the MDS does by itself [once no plan is in flight](#what-the-mds-cleans-up) | Run the command again: it resumes the plans once their leases lapsed. Left alone, [the MDS ends them](#plans-the-mds-ends) and finishes the operation: chunks not committed are as they were |
 | Executor hung (stopped process, blocked I/O) | Its renewals stop: the same as killed for everyone else. When it wakes up it is refused (`-ESTALE`) and exits | As above |
 | The fill never completes (the added member keeps failing; `-ENOBUFS` under random writes, [Executor](#executor)) | An attempt ends after three resyncs given up, or a minute with the added member out of reach; after `RAWSTOR_OPTS_RECONFIGURE_ATTEMPTS` (3 by default) the executor aborts that chunk's plan and goes on with the next chunk | The command ends with the failed chunks listed and a nonzero exit; the object is not blocked by them |
 | No location satisfies the placement | `OBJ_PLAN_CREATE` fails for that chunk; recorded the same way | Add capacity or relax the operation (`--to`, the failure domain), run again |

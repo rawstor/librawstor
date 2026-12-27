@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The `RAWSTOR_OPTS_RAWIO` environment variable chooses between the `uring` and `libc` I/O engines.
 - An mds:// object opened for writing replaces the members `rawstor-mds` has no address for by itself.
 - An mds:// object can be created with `chunk_size` 0, one chunk of any size that cannot be resized; upgrade `rawstor-mds` and clients together.
+- `rawstor-mds` ends by itself, with the OSTs, the chunk changes a run that died left halfway, so the object takes a version or a removal again; upgrade `rawstor-mds` before the OSTs.
 
 ### Changed
 

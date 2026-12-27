@@ -5,11 +5,13 @@
 
 #include <filesystem>
 #include <mds/opts.hpp>
+#include <mds/plan_ender.hpp>
 #include <mds/store.hpp>
 #include <mds/topology.hpp>
 
 #include <rawstor/location.h>
 
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -56,6 +58,10 @@ private:
 
     // Serves the database of the MDS, entering `topology` into it first.
     void _start_mds(const mdsserver::Topology& topology);
+    // Of the MDS thread, which owns it; set for as long as it serves.
+    mdsserver::ObjectStore* _store = nullptr;
+    std::unique_ptr<mdsserver::PlanEnder> _ender;
+    std::thread _ender_thread;
 
 public:
     // Binds both servers synchronously before returning (a background
@@ -67,7 +73,9 @@ public:
         const std::vector<mdsserver::TopologyOST>& extra_backends = {},
         // How long the MDS holds a chunk plan for its owner; 0 keeps the
         // default.
-        unsigned int plan_lease = 0
+        unsigned int plan_lease = 0,
+        // The heartbeat interval of the MDS; 0 keeps test_mds_opts()'s.
+        unsigned int heartbeat_interval = 0
     );
     ObjectEnv(const ObjectEnv&) = delete;
     ObjectEnv(ObjectEnv&&) = delete;
@@ -89,6 +97,13 @@ public:
     void stop_mds();
     // A stopped rawstor-mds started again on its database.
     void start_mds();
+    // The store of the MDS.
+    mdsserver::ObjectStore& store() { return *_store; }
+    // The location of the directory the OST keeps its copies in.
+    std::string ost_location() const { return _ost_dir.uri(); }
+    // Ends the plans dead runs have left, as rawstor-mds does; none does
+    // until then.
+    void start_plan_ender();
     // The OST stops answering: its connections drop and no new one is taken.
     void stop_ost();
 };

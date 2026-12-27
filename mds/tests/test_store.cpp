@@ -5187,6 +5187,40 @@ TEST_F(PlanTest, an_abandoned_operation_is_finished_once_it_has_no_plan) {
     EXPECT_EQ(store.operation(id)->state, OperationState::done);
 }
 
+// Of two plans the MDS takes, one it lets go of and one it ends afterwards: the
+// operation is left to a run at once.
+TEST_F(PlanTest, an_operation_with_no_plan_worked_on_is_let_go_of) {
+    Opts opts;
+    opts.plan_lease = 200;
+    ObjectStore& store = make_hosts_store(4, opts);
+    const RawstdUUID id = make_object(store, 1, 2);
+    const Operation started =
+        store.operation_start(RawstdUUID{}, mirrors_of(id, 2));
+    const Plan left =
+        store.plan_create(make_id(), id, 0, started.id, make_id());
+    const Plan ended =
+        store.plan_create(make_id(), id, chunk_size, started.id, make_id());
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(450));
+    const RawstdUUID ender = make_id();
+    const std::optional<Plan> first = store.take_plan(left.plan_id, ender);
+    const std::optional<Plan> second = store.take_plan(ended.plan_id, ender);
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(second);
+
+    store.leave_plan(*first, ender);
+    EXPECT_EQ(
+        errno_of([&] { store.operation_start(make_id(), mirrors_of(id, 2)); }),
+        EAGAIN
+    );
+    store.plan_abort(make_id(), second->plan_id, second->generation);
+    store.finish_taken(id, ender);
+    EXPECT_EQ(
+        store.operation_start(make_id(), mirrors_of(id, 2)).state,
+        OperationState::running
+    );
+}
+
 TEST_F(PlanTest, an_operation_is_abandoned_a_lease_after_its_own_lapsed) {
     Opts opts;
     opts.plan_lease = 200;

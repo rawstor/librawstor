@@ -1,4 +1,5 @@
 #include <mds/opts.hpp>
+#include <mds/plan_ender.hpp>
 #include <mds/reconciler.hpp>
 #include <mds/server.hpp>
 
@@ -554,9 +555,9 @@ void mds(
         "OST registration: heartbeat=%u ms, info=%u ms, info refresh=%u ms\n",
         opts.heartbeat_interval, opts.info_interval, opts.info_refresh_delay
     );
-    std::vector<std::exception_ptr> errors(workers + 2);
+    std::vector<std::exception_ptr> errors(workers + 3);
     std::vector<std::thread> threads;
-    threads.reserve(workers + 2);
+    threads.reserve(workers + 3);
     std::atomic<bool> stop{false};
     rawstor::mdsserver::Reconciler reconciler(store);
     store.set_disagreement_listener(
@@ -569,6 +570,15 @@ void mds(
             reconciler.loop();
         } catch (...) {
             errors[workers + 1] = std::current_exception();
+            kill(getpid(), SIGTERM);
+        }
+    });
+    rawstor::mdsserver::PlanEnder ender(store);
+    threads.emplace_back([&errors, &ender, workers]() {
+        try {
+            ender.loop();
+        } catch (...) {
+            errors[workers + 2] = std::current_exception();
             kill(getpid(), SIGTERM);
         }
     });
@@ -621,6 +631,7 @@ void mds(
 
     stop = true;
     reconciler.stop();
+    ender.stop();
     for (const rawstd::Pipe& pipe : wake_pipes) {
         char byte = 0;
         ssize_t n = write(pipe.write_fd(), &byte, 1);

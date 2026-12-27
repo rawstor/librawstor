@@ -168,6 +168,14 @@ Backend::ost_releases(const RawstdUUID&, const RawstdUUID&, bool) {
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
 }
 
+rawstd::Task<std::vector<OstBallot>> Backend::ost_ballots(const RawstdUUID&) {
+    RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
+}
+
+rawstd::Task<void> Backend::ost_vote(const RawstdUUID&, const OstVote&) {
+    RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
+}
+
 rawstd::Task<void> Backend::ost_released(const RawstdUUID&, const RawstdUUID&) {
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
 }
