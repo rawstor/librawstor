@@ -161,6 +161,16 @@ rawstd::Task<void> Object::_reopen(ChunkRef& ref) {
     }
 }
 
+static bool _is_stale(const std::exception_ptr& error) noexcept {
+    try {
+        std::rethrow_exception(error);
+    } catch (const std::system_error& e) {
+        return e.code().value() == ESTALE;
+    } catch (...) {
+        return false;
+    }
+}
+
 template <class Op>
 rawstd::Task<size_t> Object::_run(ChunkRef& ref, IO io, Op op) {
     // A membership that changes faster than the chunk can be opened ends the
@@ -212,6 +222,21 @@ rawstd::Task<size_t> Object::_run(ChunkRef& ref, IO io, Op op) {
         }
         // Only the runs refused as superseded count, not the tries to open
         // the chunk anew.
+        if (fallback && io == IO::Read && ref.chunk->mds() &&
+            _is_stale(error)) {
+            // The members the read fell back to refuse it as stale: the
+            // change the chunk is to follow is still under way, as for a
+            // write.
+            const auto now = std::chrono::steady_clock::now();
+            if (!give_up) {
+                give_up = now + reopen_patience;
+            }
+            if (now < *give_up) {
+                co_await _queue.timeout(pause_us);
+                pause_us = std::min(pause_us * 2, reopen_pause_max_us);
+                continue;
+            }
+        }
         if (fallback || !superseded || attempt++ == 4) {
             std::rethrow_exception(error);
         }
