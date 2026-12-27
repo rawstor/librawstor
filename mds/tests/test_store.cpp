@@ -2113,6 +2113,52 @@ TEST_F(ObjectStoreTest, reconstruct_keeps_a_version_id_from_unmarked_copies) {
     EXPECT_TRUE(store.list_versions(low).empty());
 }
 
+// A copy whose mark could not be read joins the version at the next scan.
+TEST_F(ObjectStoreTest, reconstruct_takes_back_a_copy_whose_mark_it_read_late) {
+    ObjectStore& store = make_store();
+    const RawstdUUID id = make_id();
+    const RawstdUUID first = make_id();
+    const RawstdUUID second = make_id();
+    const RawstdUUID version_id = make_id();
+    const ScanRecord read =
+        copy_with_versions(first, id, 0, {{version_id, chunk_size}});
+
+    store.reconstruct(
+        {read, copy_with_versions(second, id, 0, {{version_id, 0}})}
+    );
+    EXPECT_EQ(version_osts(store, id, version_id, 0).size(), 1u);
+    store.reconstruct(
+        {read, copy_with_versions(second, id, 0, {{version_id, chunk_size}})}
+    );
+    EXPECT_EQ(version_osts(store, id, version_id, 0).size(), 2u);
+}
+
+// An id marked under two objects is registered once one of the marks is gone,
+// whichever of them sorts first.
+TEST_F(ObjectStoreTest, reconstruct_registers_an_id_once_one_mark_is_left) {
+    for (const bool first_stays : {true, false}) {
+        ObjectStore& store = make_store();
+        const RawstdUUID low = make_id();
+        const RawstdUUID high = make_id();
+        const RawstdUUID ost = make_id();
+        const RawstdUUID version_id = make_id();
+        const auto copy = [&](const RawstdUUID& id, uint64_t size) {
+            return copy_with_versions(ost, id, 0, {{version_id, size}});
+        };
+
+        store.reconstruct({copy(low, chunk_size), copy(high, chunk_size)});
+        EXPECT_TRUE(store.list_versions(low).empty());
+        EXPECT_TRUE(store.list_versions(high).empty());
+
+        const RawstdUUID owner = first_stays ? low : high;
+        const RawstdUUID other = first_stays ? high : low;
+        store.reconstruct({copy(owner, chunk_size), copy(other, 0)});
+        EXPECT_EQ(names_of(store.list_versions(owner)), names_of({version_id}))
+            << first_stays;
+        EXPECT_TRUE(store.list_versions(other).empty()) << first_stays;
+    }
+}
+
 // A mark the first scan did not reach counts for the next one.
 TEST_F(ObjectStoreTest, reconstruct_registers_a_version_marked_on_a_late_copy) {
     ObjectStore& store = make_store();
