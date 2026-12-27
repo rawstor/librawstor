@@ -295,16 +295,31 @@ bool member_ahead_in_sync(
            member.config.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC;
 }
 
-// A member whose own record names it in-sync on the set that follows the one
-// of `config`, at an epoch no older: it took the start of that set and the
-// value read does not carry it. Its record alone does not tell that it was in
-// the set of `config` -- one being resynced may take its rejoin by itself.
+// A member whose own record names it in-sync on a set that starts from the one
+// of `config` (`next`) or from the one `config` itself starts from (a sibling
+// of it), when the value read is undecided: another writer started a set from
+// the same one, and neither was decided. Its record alone does not tell that
+// it was in the set they start from -- one being resynced may take its rejoin
+// by itself -- so the caller asks whether it was. A set that follows `config`
+// has an epoch no older than it.
 bool member_on_next_set(
     const RawstorObjectMeta& member, const RawstorObjectConfig& config
 ) noexcept {
     return config.sync_history[0] != 0 && member.config.epoch >= config.epoch &&
            memcmp(
                &member.config.sync_history[1], config.sync_history,
+               (RAWSTOR_OBJECT_SYNC_HISTORY - 1) * sizeof(uint64_t)
+           ) == 0 &&
+           member.config.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+}
+
+bool member_on_sibling_set(
+    const RawstorObjectMeta& member, const RawstorObjectConfig& config
+) noexcept {
+    return config.sync_history[1] != 0 &&
+           member.config.sync_history[0] != config.sync_history[0] &&
+           memcmp(
+               &member.config.sync_history[1], &config.sync_history[1],
                (RAWSTOR_OBJECT_SYNC_HISTORY - 1) * sizeof(uint64_t)
            ) == 0 &&
            member.config.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC;
@@ -955,15 +970,12 @@ public:
         std::lock_guard<std::mutex> guard(_mutex);
         return _leaving[member];
     }
-    // Whether this process holds `member` for in-sync on the sync set of
-    // `config`.
-    bool in_set(size_t member, const RawstorObjectConfig& config) {
+    // Whether this process holds `member` for in-sync on the sync set
+    // `sync_id`.
+    bool in_set(size_t member, uint64_t sync_id) {
         std::lock_guard<std::mutex> lock(_mutex);
         return state(member) == MemberState::IN_SYNC &&
-               memcmp(
-                   _configuration.config.sync_history, config.sync_history,
-                   sizeof(config.sync_history)
-               ) == 0;
+               _configuration.config.sync_history[0] == sync_id;
     }
     bool healing_locked(size_t member) const noexcept {
         return _configuration.roles[member] == RAWSTOR_OBJECT_MEMBER_HEALING;
@@ -2613,12 +2625,17 @@ struct Chunk::RegisterTransport {
                         member_behind_in_sync(member.meta, latest.config)) ||
                        (heard[i] &&
                         (member_ahead_in_sync(member.meta, latest.config) ||
-                         // A copy this process writes to as one of that set
-                         // holds every acknowledged write, unless a decision
-                         // started a set without it, and the value read would
-                         // name that one.
+                         // A copy this process writes to as one of the set the
+                         // new one starts from holds every acknowledged write,
+                         // unless a decision started a set without it, and the
+                         // value read would name that one.
                          (member_on_next_set(member.meta, latest.config) &&
-                          chunk._control->in_set(i, latest.config))))) {
+                          chunk._control
+                              ->in_set(i, latest.config.sync_history[0])) ||
+                         (undecided &&
+                          member_on_sibling_set(member.meta, latest.config) &&
+                          chunk._control
+                              ->in_set(i, latest.config.sync_history[1]))))) {
                 result.roles[i] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
                 incomplete = true;
             } else {

@@ -3646,6 +3646,66 @@ TEST(MirrorResyncTest, a_copy_alone_on_the_next_sync_set_is_kept) {
     EXPECT_EQ(object_close(queue, object), 0);
 }
 
+// Two writers each start a new sync set from the same one: a copy took the
+// start of one, the witness the start of the other, and neither was decided.
+// The copy that is in the set the new ones start from holds every
+// acknowledged write, and the other set's start does not change that.
+TEST(MirrorResyncTest, a_copy_on_a_sibling_sync_set_is_kept) {
+    ScopedLease lease(30000, 30000);
+    Queue queue(16);
+    Members members(3, "00000000-0000-7000-8000-0000000000fb");
+    RawstorObjectSpec spec{
+        .size = 1ull << 20,
+        .width = 2,
+        .chunk_size = 0,
+        .stripe_width = 0,
+        .failure_domain = 0,
+    };
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+    RawstorObject* object = nullptr;
+    ASSERT_EQ(target_open(queue, members.target_all(), &object), 0);
+    std::string data = "data";
+    object_write(queue, object, data.data(), data.size(), 0, 0);
+
+    RawstorObjectMeta before{};
+    ASSERT_EQ(target_meta(queue, members.target(0), &before), 0);
+    auto starts_set = [&](uint64_t sync_id, uint64_t epoch_step) {
+        rawstor::tests::Configuration ret = before.config;
+        ret.roles.assign(3, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+        ret.config.epoch += epoch_step;
+        memmove(
+            &ret.config.sync_history[1], &ret.config.sync_history[0],
+            (RAWSTOR_OBJECT_SYNC_HISTORY - 1) * sizeof(uint64_t)
+        );
+        ret.config.sync_history[0] = sync_id;
+        return ret;
+    };
+    rawstor::tests::Configuration healing = before.config;
+    healing.roles = {
+        RAWSTOR_OBJECT_MEMBER_IN_SYNC, RAWSTOR_OBJECT_MEMBER_HEALING,
+        RAWSTOR_OBJECT_MEMBER_IN_SYNC
+    };
+    ++healing.config.epoch;
+    const auto first = starts_set(0x5151515151515151ull, 2);
+    const auto second = starts_set(0x5252525252525252ull, 3);
+    // The members' ballots rise in this order, so the register reads the
+    // start of the second set as its latest value.
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_EQ(target_set_config(queue, members.target(1), healing, 1), 0);
+    }
+    ASSERT_EQ(target_set_config(queue, members.target(0), first, 0), 0);
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_EQ(target_set_config(queue, members.target(2), second, 2), 0);
+    }
+
+    object_write(queue, object, data.data(), data.size(), 16, 0);
+    RawstorObjectMeta meta{};
+    ASSERT_EQ(target_meta(queue, members.target(0), &meta), 0);
+    EXPECT_EQ(meta.config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    EXPECT_EQ(read_file(members.dat(0)).substr(16, data.size()), data);
+    EXPECT_EQ(object_close(queue, object), 0);
+}
+
 // A copy that missed a whole configuration may have been left out of it, and
 // is not taken back.
 TEST(MirrorResyncTest, a_copy_two_epochs_behind_is_not_taken_back) {
