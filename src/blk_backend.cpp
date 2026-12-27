@@ -160,9 +160,13 @@ Backend::_zero_fill(int target_fd, uint64_t offset, size_t size, bool unmap) {
     off_t at = static_cast<off_t>(offset);
     while (remaining > 0) {
         size_t chunk = std::min(remaining, zeros.size());
-        co_await _queue.pwrite(target_fd, zeros.data(), chunk, at, false);
-        remaining -= chunk;
-        at += static_cast<off_t>(chunk);
+        size_t written =
+            co_await _queue.pwrite(target_fd, zeros.data(), chunk, at, false);
+        if (written == 0) {
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        }
+        remaining -= written;
+        at += static_cast<off_t>(written);
     }
 }
 
