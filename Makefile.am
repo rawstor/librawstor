@@ -123,7 +123,7 @@ TEST_ENV += RAWSTOR_OPTS_RDMA_PLUGIN=$(abs_top_builddir)/librawrdma/src/.libs/li
 endif
 
 test: all
-	@tmp=$$(mktemp -d) && TMPDIR=$$tmp $(MAKE) test-run; res=$$?; rm -rf -- "$$tmp"; exit $$res
+	@tmp=$$(mktemp -d) && tmp=$$(cd "$$tmp" && pwd) && TMPDIR=$$tmp $(MAKE) test-run; res=$$?; rm -rf -- "$$tmp"; exit $$res
 
 test-run:
 	$(TEST_ENV) make -C librawstd test
