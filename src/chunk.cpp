@@ -1973,12 +1973,10 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
                   rawstd_uuid_is_nil(&version_id) &&
                   (locations.size() > 1 || mds);
     // Whether the members' registers may name another membership to open:
-    // the live chunk of an `mds` object, opened to be trusted or following
-    // one already. A forced open otherwise reads the members as they are.
-    const bool forced = (flags & (RAWSTOR_FORCE | RAWSTOR_READONLY)) ==
-                        (RAWSTOR_FORCE | RAWSTOR_READONLY);
-    const bool follows =
-        mds && rawstd_uuid_is_nil(&version_id) && (!forced || followed > 0);
+    // the live chunk of an `mds` object, opened to be trusted.
+    const bool follows = mds && rawstd_uuid_is_nil(&version_id) &&
+                         (flags & (RAWSTOR_FORCE | RAWSTOR_READONLY)) !=
+                             (RAWSTOR_FORCE | RAWSTOR_READONLY);
     std::shared_ptr<MirrorControl> control;
     std::shared_ptr<MirrorControl> other;
     if (shared) {
@@ -3508,9 +3506,23 @@ const std::vector<rawstd::URI>& Chunk::locations() const noexcept {
     return _control->locations();
 }
 
-int Chunk::reopen_flags() const noexcept {
-    return (_readonly ? RAWSTOR_READONLY : 0) |
-           (_skip_quorum ? RAWSTOR_FORCE : 0);
+rawstd::Task<std::unique_ptr<Chunk>> Chunk::reopen() const {
+    std::vector<rawstd::URI> members = locations();
+    RawstdUUID published{};
+    if (_mds) {
+        const mds::WireChunkMembership record = co_await _resolve_membership(
+            _queue, *_mds, _id, _offset, RawstdUUID{}
+        );
+        members = member_locations(record);
+        if (record.membership.phase == RAWSTOR_OBJECT_PHASE_SETTLED) {
+            published = record.membership.revision;
+        }
+    }
+    const int flags =
+        (_readonly ? RAWSTOR_READONLY : 0) | (_skip_quorum ? RAWSTOR_FORCE : 0);
+    co_return co_await create(
+        _queue, members, _id, _offset, flags, RawstdUUID{}, _mds, published
+    );
 }
 
 bool Chunk::superseded() const noexcept {

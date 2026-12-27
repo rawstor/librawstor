@@ -590,9 +590,6 @@ public:
         const RawstdUUID& published = {}
     );
 
-    // Opens the chunk at `locations`. `followed` counts the memberships
-    // followed to get there: a chunk opened to replace a superseded one
-    // passes 1 to have a forced open follow too.
     static rawstd::Task<std::unique_ptr<Chunk>> create(
         rawio::Queue& queue, const std::vector<rawstd::URI>& locations,
         const RawstdUUID& id, uint64_t offset, int flags,
@@ -637,9 +634,10 @@ public:
 
     // Set once the chunk's membership is no longer the one this Chunk was
     // opened on: it takes no write, and the chunk is to be opened anew.
-    // Those of create()'s `flags` a chunk opened anew in place of this one
-    // is opened with.
-    int reopen_flags() const noexcept;
+    // Opens the live chunk anew, to replace this superseded one: on the
+    // members the MDS has published, with the access this one was opened
+    // with.
+    rawstd::Task<std::unique_ptr<Chunk>> reopen() const;
     bool superseded() const noexcept;
 
     // Whether the member at `location` is reachable and in sync: what a
