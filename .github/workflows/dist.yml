@@ -93,7 +93,7 @@ jobs:
     - name: install dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y libxxhash-dev libssl-dev libsqlite3-dev libgtest-dev python3-build gcovr liburing-dev libibverbs-dev
+        sudo apt-get install -y libxxhash-dev libssl-dev libsqlite3-dev libgtest-dev python3-build gcovr liburing-dev
         pip install --user coverage
     - uses: actions/download-artifact@v8
       with:
@@ -109,7 +109,7 @@ jobs:
       run: |
         tar -xzf ${LIBRAWSTOR_TAR_GZ}
         cd ${LIBRAWSTOR}
-        ./configure --enable-asan --enable-coverage
+        ./configure --without-rdma --enable-asan --enable-coverage
     - name: make
       run: |
         cd ${LIBRAWSTOR}
@@ -118,17 +118,6 @@ jobs:
     - name: use the io_uring module
       run: |
         echo "RAWSTOR_OPTS_RAWIO_URING_PLUGIN=${GITHUB_WORKSPACE}/${LIBRAWSTOR}/librawio/src/.libs/librawio-uring.so" >> $GITHUB_ENV
-    - name: RDMA devices
-      run: |
-        sudo apt-get install -y ibverbs-utils
-        uname -r
-        ls -l /sys/class/infiniband /sys/class/infiniband_verbs || true
-        ibv_devices || true
-        ibv_devinfo -v || true
-        for gid in /sys/class/infiniband/*/ports/*/gids/*; do
-          [ -e "$gid" ] || continue
-          echo "$gid $(cat $gid) $(cat ${gid/gids/gid_attrs/types} 2>&1)"
-        done
     - name: make test
       run: |
         cd ${LIBRAWSTOR}
@@ -226,7 +215,7 @@ jobs:
     - name: install dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y libxxhash-dev libssl-dev libsqlite3-dev liburing-dev libibverbs-dev
+        sudo apt-get install -y libxxhash-dev libssl-dev libsqlite3-dev liburing-dev
     - uses: actions/download-artifact@v8
       with:
         name: sources
@@ -241,7 +230,7 @@ jobs:
       run: |
         tar -xzf ${LIBRAWSTOR_TAR_GZ}
         cd ${LIBRAWSTOR}
-        ./configure --enable-asan --disable-tests --without-python3
+        ./configure --without-rdma --enable-asan --disable-tests --without-python3
     - name: make
       run: |
         cd ${LIBRAWSTOR}
