@@ -706,7 +706,7 @@ rawstd::Task<void> Backend::_wire_handshake() {
     uint64_t offered = RAWSTOR_FEATURES_SUPPORTED;
 #ifdef RAWSTOR_WITH_RDMA
     if (location().scheme() == "ost" && _try_rdma && rawstor_opts_rdma() &&
-        _transport->peer()) {
+        _transport->peer() && rawrdma::provider() != nullptr) {
         offered |= RAWSTOR_FEATURE_RDMA;
     }
 #endif
@@ -756,15 +756,15 @@ rawstd::Task<void> Backend::_wire_rdma_connect() {
     request.head = {RAWSTOR_MAGIC, RAWSTOR_CMD_RDMA_CONNECT, 0};
     bool accepted = false;
     try {
-        const char* name = rawstor_opts_rdma_device();
-        auto device = rawrdma::Device::open(name ? name : "");
-        if (!device) {
+        const rawrdma::Provider* provider = rawrdma::provider();
+        if (provider == nullptr) {
             RAWSTD_THROW_SYSTEM_ERROR(ENODEV);
         }
-        auto session = std::make_shared<rawrdma::ClientSession>(
-            _queue, std::move(device),
-            [this] { _transport->check_credentials(); }
-        );
+        const char* name = rawstor_opts_rdma_device();
+        auto session =
+            provider->create_client(_queue, name ? name : "", [this] {
+                _transport->check_credentials();
+            });
         request.payload = session->local_params();
         auto reply = co_await exchange(
             &request, sizeof(request), request.head.cmd, sizeof(request.payload)

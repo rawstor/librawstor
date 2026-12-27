@@ -91,7 +91,8 @@ test_all_LDADD = $(top_builddir)/ost/src/libost.la \
 
 if WITH_RDMA
 test_all_SOURCES += test_rdma.cpp
-test_all_LDADD += $(top_builddir)/librawrdma/src/librawrdma.la $(IBVERBS_LIBS)
+test_all_LDADD += $(top_builddir)/librawrdma/src/librawrdma-sessions.la \
+                  $(IBVERBS_LIBS)
 endif
 
 

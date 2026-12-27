@@ -73,6 +73,9 @@ The two headline consumers are:
 librawstor/
 ├── librawstd/       internal C++ utility library (logging, endian, iovec, gpp helpers)
 ├── librawio/         async I/O abstraction (see RawIO above); src/ (impl) + include/rawio/ (public) + tests/
+├── librawrdma/       RDMA transport (docs/rdma.md): src/ has the loader in librawstor and the
+│                     librawrdma-verbs.so module, the only code that needs libibverbs; hosts see
+│                     only include/rawrdma/provider.hpp
 ├── librawthread/     coroutine sync across threads, each waiter on its own rawio::Queue: Wake, Condition, Lock
 ├── src/              core librawstor C++ library (librawstor.la, rawstor.pc); public C API in include/rawstor/
 ├── include/rawstor/  public C API headers: rawstor.h, object.h, list.h, rawio.h, protocol.h, version.h
@@ -126,6 +129,7 @@ Notable `configure` flags:
 | `--enable-asan` | build with `-fsanitize=address` |
 | `--disable-telemetry` | skip collecting/reporting I/O latency/queue-depth stats (collected by default, reported on `rawstor_terminate()`) |
 | `--without-liburing` | do not build the io_uring module, leaving librawio's `libc` backend |
+| `--without-rdma` | skip the RDMA module (built by default on Linux with libibverbs) |
 | `--without-libxxhash` | disable xxhash support |
 | `--without-python3` | skip `pyrawstor` |
 | `--disable-tests` | skip building all `tests/` subdirs |

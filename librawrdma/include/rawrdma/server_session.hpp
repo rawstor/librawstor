@@ -1,6 +1,7 @@
 #ifndef RAWRDMA_SERVER_SESSION_HPP
 #define RAWRDMA_SERVER_SESSION_HPP
 
+#include <rawrdma/provider.hpp>
 #include <rawrdma/qp.hpp>
 
 #include <array>
@@ -8,11 +9,8 @@
 
 namespace rawrdma {
 
-class ServerSession final : public std::enable_shared_from_this<ServerSession> {
-public:
-    using RequestHandler =
-        std::function<rawstd::Task<size_t>(const RawstorFrameIO&, void*)>;
-
+class ServerSession final : public Server,
+                            public std::enable_shared_from_this<ServerSession> {
 private:
     std::shared_ptr<Qp> _qp;
     RequestHandler _on_request;
@@ -34,9 +32,9 @@ public:
     );
 
     RawstorFrameRdmaConnectPayload
-    accept(const RawstorFrameRdmaConnectPayload&);
-    void close(int error) noexcept { _qp->close(error); }
-    int error() const noexcept { return _qp->error(); }
+    accept(const RawstorFrameRdmaConnectPayload&) override;
+    void close(int error) noexcept override { _qp->close(error); }
+    int error() const noexcept override { return _qp->error(); }
 };
 
 } // namespace rawrdma

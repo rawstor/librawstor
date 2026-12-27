@@ -9,7 +9,7 @@
 #include <rawstor/rawio.h>
 
 #ifdef RAWSTOR_WITH_RDMA
-#include <rawrdma/server_session.hpp>
+#include <rawrdma/provider.hpp>
 #endif
 
 #include <ost/freeze_gate.hpp>
@@ -52,7 +52,7 @@ private:
     bool _handshaken = false;
 #ifdef RAWSTOR_WITH_RDMA
     bool _rdma_negotiated = false;
-    std::shared_ptr<rawrdma::ServerSession> _rdma;
+    std::shared_ptr<rawrdma::Server> _rdma;
 #endif
     rawtls::Authorization _authorization;
     RawstdUUID _bound_object{};

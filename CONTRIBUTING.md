@@ -23,6 +23,7 @@ Rawstor builds with GNU Autotools and a C++20 compiler. It needs:
 
 - `liburing` >= 2.3 (optional, see `--without-liburing` below; Ubuntu 22.04's
   2.1 is too old);
+- `libibverbs` (Linux only, optional, `--without-rdma`);
 - `libxxhash` (optional, `--without-libxxhash`);
 - `sqlite3`, for `rawstor-mds`;
 - GoogleTest for the test suites (optional, `--disable-tests`);
@@ -32,7 +33,7 @@ Ubuntu/Debian:
 
 ```bash
 sudo apt-get install -y build-essential autoconf automake libtool pkg-config \
-    liburing-dev libxxhash-dev libsqlite3-dev libgtest-dev python3-build
+    liburing-dev libibverbs-dev libxxhash-dev libsqlite3-dev libgtest-dev python3-build
 ```
 
 AlmaLinux/RHEL (`liburing-devel` and `gtest-devel` come from EPEL/CRB):
@@ -41,7 +42,7 @@ AlmaLinux/RHEL (`liburing-devel` and `gtest-devel` come from EPEL/CRB):
 sudo dnf -y install epel-release
 sudo dnf config-manager --set-enabled crb
 sudo dnf -y install gcc-c++ make autoconf automake libtool pkgconfig \
-    liburing-devel xxhash-devel sqlite-devel gtest-devel python3-devel
+    liburing-devel libibverbs-devel xxhash-devel sqlite-devel gtest-devel python3-devel
 ```
 
 macOS is supported for everything except the io_uring backend and
@@ -58,7 +59,9 @@ make -j$(nproc)
 io_uring is loaded from the installation directory: without `make install`, a
 program run from the build tree uses `libc`, unless
 `RAWSTOR_OPTS_RAWIO_URING_PLUGIN` names the module
-(`librawio/src/.libs/librawio-uring.so`). Static builds (`--disable-shared`)
+(`librawio/src/.libs/librawio-uring.so`). The RDMA module is loaded the same way,
+`RAWSTOR_OPTS_RDMA_PLUGIN` naming it in a build tree
+(`librawrdma/src/.libs/librawrdma-verbs.so`). Static builds (`--disable-shared`)
 are not supported.
 
 Useful `configure` flags for development:
@@ -67,6 +70,7 @@ Useful `configure` flags for development:
 |------|--------|
 | `--enable-debug` / `--enable-trace` | More verbose logging. |
 | `--enable-asan` | Build with AddressSanitizer. |
+| `--without-rdma` | Skip the RDMA module, built by default on Linux (`docs/rdma.md`). |
 | `--without-liburing` | Build only RawIO's portable `libc` backend (`poll()` and a thread pool), without the io_uring module (`RAWSTOR_OPTS_RAWIO` chooses between the two at runtime). |
 | `--disable-vduse-backend` | Skip `rawstor-vduse` (disabled automatically off Linux). |
 | `--disable-tests` | Skip building the test suites. |

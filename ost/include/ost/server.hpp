@@ -19,7 +19,7 @@
 
 #ifdef RAWSTOR_WITH_RDMA
 namespace rawrdma {
-class ServerSession;
+class Server;
 }
 #endif
 
@@ -68,7 +68,7 @@ private:
 #ifdef RAWSTOR_WITH_RDMA
     static constexpr size_t max_rdma_sessions = 64;
     // A closing session still owns its buffers until admitted I/O settles.
-    std::vector<std::weak_ptr<rawrdma::ServerSession>> _rdma_sessions;
+    std::vector<std::weak_ptr<rawrdma::Server>> _rdma_sessions;
 #endif
 
     // Drives the accept_multishot registration for this Server's whole

@@ -121,14 +121,9 @@ AS_CASE([$with_liburing],
     [AC_MSG_ERROR([--with-liburing must be yes or no])]
 )
 AM_CONDITIONAL([WITH_LIBURING], [test "x$with_liburing" = "xyes"])
-AC_SUBST([PLUGIN_HOST_LDFLAGS], [""])
 AS_IF([test "x$with_liburing" = "xyes"], [
     PKG_CHECK_MODULES([LIBURING], [liburing >= $LIBURING_MIN_VERSION])
-    AC_SEARCH_LIBS([dlopen], [dl])
     AC_DEFINE([RAWIO_WITH_LIBURING], 1, [Load io_uring as a runtime module])
-    # An executable that links librawio statically has to export its symbols
-    # to the module.
-    AC_SUBST([PLUGIN_HOST_LDFLAGS], ["-export-dynamic"])
 ])
 
 
@@ -164,10 +159,14 @@ AC_ARG_ENABLE([vduse-backend], [AS_HELP_STRING([--disable-vduse-backend],
     [enable_vduse_backend=$vduse_backend_default])
 AM_CONDITIONAL([ENABLE_VDUSE_BACKEND], [test "x$enable_vduse_backend" = "xyes"])
 
-AC_ARG_WITH([rdma], [AS_HELP_STRING([--with-rdma],
-    [enable RDMA transport support via libibverbs (Linux-only, default: no)])],
+AC_ARG_WITH([rdma], [AS_HELP_STRING([--without-rdma],
+    [skip the RDMA module (built by default on Linux, requires libibverbs)])],
     [with_rdma=$withval],
-    [with_rdma="no"])
+    [with_rdma="yes"])
+AS_CASE([$with_rdma],
+    [yes|no], [],
+    [AC_MSG_ERROR([--with-rdma must be yes or no])]
+)
 AS_CASE([$host_os],
     [linux*], [],
     [with_rdma="no"]
@@ -178,10 +177,15 @@ AS_IF([test "x$with_rdma" = "xyes"], [
 AM_CONDITIONAL([WITH_RDMA], [test "x$with_rdma" = "xyes"])
 AC_SUBST([WITH_RDMA], [$with_rdma])
 AS_IF([test "x$with_rdma" = "xyes"], [
-    AC_DEFINE([RAWSTOR_WITH_RDMA], [1], [Enable RDMA transport support via libibverbs])
-    AC_SUBST([maybe_libibverbs], ["libibverbs"])
-], [
-    AC_SUBST([maybe_libibverbs], [""])
+    AC_DEFINE([RAWSTOR_WITH_RDMA], [1], [Load the RDMA transport as a runtime module])
+])
+
+# Modules are loaded with dlopen(), and take symbols from the library that
+# loads them: an executable that links its parts statically has to export them.
+AC_SUBST([PLUGIN_HOST_LDFLAGS], [""])
+AS_IF([test "x$with_liburing" = "xyes" || test "x$with_rdma" = "xyes"], [
+    AC_SEARCH_LIBS([dlopen], [dl])
+    AC_SUBST([PLUGIN_HOST_LDFLAGS], ["-export-dynamic"])
 ])
 
 
