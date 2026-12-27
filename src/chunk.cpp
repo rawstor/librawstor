@@ -6227,7 +6227,9 @@ rawstd::Task<size_t> Chunk::_read_fenced(
         // READONLY chunk takes part in no decision and asks the MDS. A
         // version is not where the chunk is published.
         if (!_version && (!stale || _readonly) && co_await _moved_away()) {
-            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+            // A superseded chunk is replaced by the caller, which repeats the
+            // read on the chunk opened anew.
+            RAWSTD_THROW_SYSTEM_ERROR(superseded() && stale ? ESTALE : EIO);
         }
         if (!stale) {
             std::rethrow_exception(error);
