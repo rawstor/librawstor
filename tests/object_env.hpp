@@ -52,6 +52,10 @@ private:
     std::thread _ost_thread;
     std::thread _mds_thread;
     unsigned int _mds_port;
+    mdsserver::Opts _mds_opts;
+
+    // Serves the database of the MDS, entering `topology` into it first.
+    void _start_mds(const mdsserver::Topology& topology);
 
 public:
     // Binds both servers synchronously before returning (a background
@@ -80,6 +84,8 @@ public:
         return _mds_dir.path() / "mds.db";
     }
     void stop_mds();
+    // A stopped rawstor-mds started again on its database.
+    void start_mds();
     // The OST stops answering: its connections drop and no new one is taken.
     void stop_ost();
 };

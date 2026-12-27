@@ -143,12 +143,7 @@ rawstd::Task<void> Object::_reopen(ChunkRef& ref) {
     ref.reopening.begin();
     bool replaced = false;
     try {
-        // From the members the stale Chunk has: the open follows what
-        // their registers name.
-        ref.chunk = co_await Chunk::create(
-            _queue, stale->locations(), stale->id(), stale->offset(), 0,
-            RawstdUUID{}, stale->mds()
-        );
+        ref.chunk = co_await stale->reopen();
         replaced = true;
         // What was written through the stale Chunk is flushed by this one.
         ref.chunk->owe_flush();
@@ -247,12 +242,26 @@ rawstd::Task<void> Object::_close(OpenChunks open_chunks, bool clean) {
     co_await _healing->gate.settle();
     const auto refs = open_chunks();
     auto close_one = [this, clean](ChunkRef* ref) -> rawstd::Task<void> {
-        // A superseded Chunk flushes nothing: the one that replaces it does.
-        if (clean && ref->chunk->superseded()) {
-            co_await _reopen(*ref);
+        std::exception_ptr error;
+        // Only a chunk of an `mds` object moves. It is flushed as any request
+        // is: a superseded Chunk, or one found to have moved only now, is
+        // replaced by the one that flushes.
+        if (clean && (ref->chunk->mds() || ref->chunk->superseded())) {
+            auto op = [](Chunk& chunk) -> rawstd::Task<size_t> {
+                co_await chunk.flush();
+                co_return 0;
+            };
+            try {
+                co_await _run(*ref, IO::Flush, op);
+            } catch (...) {
+                error = std::current_exception();
+            }
         }
         co_await ref->chunk->close(clean);
         ref->chunk.reset();
+        if (error) {
+            std::rethrow_exception(error);
+        }
     };
     co_await rawstd::gather(refs.size(), [&](size_t i) {
         return close_one(refs[i]);

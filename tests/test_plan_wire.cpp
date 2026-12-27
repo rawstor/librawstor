@@ -728,7 +728,7 @@ protected:
         RawstorObjectMemberRole role
     ) {
         const bool joint = phase == RAWSTOR_OBJECT_PHASE_JOINT;
-        const bool old = location.str() == _old.str();
+        const bool old = location.str() != _new.str();
         RawstorObjectConfig config = _before.config;
         config.epoch += joint ? 2 : 1;
         if (joint) {
@@ -2277,6 +2277,181 @@ TEST_F(MoveTest, a_running_writer_follows_a_move) {
     EXPECT_EQ(run(*_queue, writer->pwrite("after!", 6, 0, true)), 6u);
     run(*_queue, writer->close());
     EXPECT_EQ(read(*_queue, copy_target(_new)), "after!");
+}
+
+// A move made by another process: it reaches the OST under another name, so
+// that nothing it learns of the copies is shared with the writer here.
+class MissedMoveTest : public MoveTest {
+protected:
+    const rawstd::URI _elsewhere{"ost://localhost:8997"};
+    std::unique_ptr<rawstor::Target> _target;
+    std::unique_ptr<rawstor::Object> _writer;
+
+    // A writer that has written, then saw nothing of the whole move.
+    void move_past_writer() {
+        _target = std::make_unique<rawstor::Target>(
+            rawstd::URI::uriv(object().c_str())
+        );
+        _writer = run(*_queue, _target->open(*_queue, 0));
+        run(*_queue, _writer->pwrite("first!", 6, 0, true));
+
+        decide(
+            _elsewhere, RAWSTOR_OBJECT_PHASE_JOINT,
+            RAWSTOR_OBJECT_MEMBER_EXCLUDED
+        );
+        decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+        finish();
+    }
+
+    void release_old() {
+        rawstor::Target old(rawstd::URI::uriv(copy_target(_elsewhere).c_str()));
+        run(*_queue, old.remove(*_queue));
+    }
+
+    void check_written() {
+        EXPECT_EQ(run(*_queue, _writer->pwrite("after!", 6, 0, true)), 6u);
+        run(*_queue, _writer->close());
+        EXPECT_EQ(read(*_queue, copy_target(_new)), "after!");
+    }
+
+    void check_read() {
+        char buf[6] = {};
+        EXPECT_EQ(run(*_queue, _writer->pread(buf, sizeof(buf), 0)), 6u);
+        EXPECT_EQ(std::string(buf, sizeof(buf)), "first!");
+        run(*_queue, _writer->close());
+    }
+
+    // The new copy holds what the old one did, as the resync leaves it.
+    void copy_to_new() { write(*_queue, copy_target(_new), "first!"); }
+};
+
+TEST_F(MissedMoveTest, a_write_follows_a_move_off_a_released_copy) {
+    move_past_writer();
+    release_old();
+    check_written();
+}
+
+TEST_F(MissedMoveTest, a_write_follows_a_move_off_a_dead_ost) {
+    move_past_writer();
+    _env.stop_ost();
+    check_written();
+}
+
+TEST_F(MissedMoveTest, a_read_follows_a_move_off_a_released_copy) {
+    move_past_writer();
+    copy_to_new();
+    release_old();
+    check_read();
+}
+
+TEST_F(MissedMoveTest, a_read_follows_a_move_off_a_dead_ost) {
+    move_past_writer();
+    copy_to_new();
+    _env.stop_ost();
+    check_read();
+}
+
+// An object open for reading alone follows the chunk as well, and stays
+// read-only.
+class MissedReadOnlyTest : public MissedMoveTest {
+protected:
+    void read_past_move(
+        const std::function<void()>& lose_old, int flags = RAWSTOR_READONLY
+    ) {
+        rawstor::Target target(rawstd::URI::uriv(object().c_str()));
+        auto reader = run(*_queue, target.open(*_queue, flags));
+        char buf[6] = {};
+        run(*_queue, reader->pread(buf, sizeof(buf), 0));
+
+        decide(
+            _elsewhere, RAWSTOR_OBJECT_PHASE_JOINT,
+            RAWSTOR_OBJECT_MEMBER_EXCLUDED
+        );
+        decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+        finish();
+        write(*_queue, copy_target(_new), "after!");
+        lose_old();
+
+        EXPECT_EQ(run(*_queue, reader->pread(buf, sizeof(buf), 0)), 6u);
+        EXPECT_EQ(std::string(buf, sizeof(buf)), "after!");
+        EXPECT_THROW(
+            run(*_queue, reader->pwrite("write!", 6, 0, true)),
+            std::system_error
+        );
+        run(*_queue, reader->close());
+        EXPECT_EQ(read(*_queue, copy_target(_new)), "after!");
+    }
+};
+
+TEST_F(MissedReadOnlyTest, a_read_follows_a_move_off_a_released_copy) {
+    read_past_move([this] { release_old(); });
+}
+
+TEST_F(MissedReadOnlyTest, a_read_follows_a_move_off_a_dead_ost) {
+    read_past_move([this] { _env.stop_ost(); });
+}
+
+// The old copy is still there, fenced by the move.
+TEST_F(MissedReadOnlyTest, a_read_follows_a_move_off_a_copy_left_behind) {
+    read_past_move([] {});
+}
+
+// A forced open reads the members as they are, until they are not the chunk's.
+TEST_F(MissedReadOnlyTest, a_forced_read_follows_a_move_off_a_released_copy) {
+    read_past_move([this] { release_old(); }, RAWSTOR_READONLY | RAWSTOR_FORCE);
+}
+
+TEST_F(MissedReadOnlyTest, a_forced_read_follows_a_move_off_a_dead_ost) {
+    read_past_move(
+        [this] { _env.stop_ost(); }, RAWSTOR_READONLY | RAWSTOR_FORCE
+    );
+}
+
+TEST_F(
+    MissedReadOnlyTest, a_forced_read_follows_a_move_off_a_copy_left_behind
+) {
+    read_past_move([] {}, RAWSTOR_READONLY | RAWSTOR_FORCE);
+}
+
+// The MDS is away when the writer asks it where the chunk went: the writer
+// asks again.
+TEST_F(MissedMoveTest, a_write_follows_once_the_mds_is_back) {
+    rawstor::Target target(rawstd::URI::uriv(object().c_str()));
+    auto writer = run(*_queue, target.open(*_queue, 0));
+    run(*_queue, writer->pwrite("first!", 6, 0, true));
+    decide(_old, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    run(*_queue, writer->pwrite("joint!", 6, 0, true));
+    finish();
+    rawstor::Target old(rawstd::URI::uriv(copy_target(_old).c_str()));
+    run(*_queue, old.remove(*_queue));
+
+    _env.stop_mds();
+    EXPECT_THROW(
+        run(*_queue, writer->pwrite("lost!!", 6, 0, true)), std::system_error
+    );
+    _env.start_mds();
+
+    EXPECT_EQ(run(*_queue, writer->pwrite("after!", 6, 0, true)), 6u);
+    run(*_queue, writer->close());
+    EXPECT_EQ(read(*_queue, copy_target(_new)), "after!");
+}
+
+// What was written and not yet flushed is flushed where the chunk went.
+TEST_F(MissedMoveTest, a_close_follows_a_move_off_a_released_copy) {
+    rawstor::Target target(rawstd::URI::uriv(object().c_str()));
+    auto writer = run(*_queue, target.open(*_queue, 0));
+    run(*_queue, writer->pwrite("first!", 6, 0, true));
+    decide(
+        _elsewhere, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_EXCLUDED
+    );
+    decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    run(*_queue, writer->pwrite("joint!", 6, 0, false));
+    finish();
+    release_old();
+
+    EXPECT_NO_THROW(run(*_queue, writer->close()));
+    EXPECT_EQ(read(*_queue, copy_target(_new)), "joint!");
 }
 
 // The new copy cannot be opened for a while after the change: the write waits

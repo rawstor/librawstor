@@ -121,6 +121,9 @@ private:
     // the write quorum. RAWSTOR_FORCE without READONLY is not honoured.
     bool _skip_quorum;
 
+    // Opened on a version, which stays where it is.
+    bool _version;
+
     struct RegisterTransport;
     void _adopt_locked(const MirrorConfig& v);
     // With the transition lock held: records that the member this Chunk
@@ -140,6 +143,13 @@ private:
     // no sign of life for the lease.
     rawstd::DetachedTask _resync_watch();
     rawstd::Task<void> _adopt();
+    // Whether the MDS has published another membership of the chunk, which
+    // supersedes this one, so it is opened anew.
+    rawstd::Task<bool> _moved_away();
+    // For a register that could not be reached: pauses acknowledgements,
+    // unless the chunk moved away. Throws EIO.
+    rawstd::Task<void> _lose_quorum();
+    rawstd::Gate _frozen_gate;
     // Throws EIO, and pauses acknowledgements, unless the members this
     // Chunk writes to are the ones `v` names.
     void _expect_membership(const MirrorConfig& v);
@@ -580,13 +590,16 @@ public:
         const RawstdUUID& published = {}
     );
 
+    // A chunk opened with `replaces` takes the place of a superseded one: it
+    // follows the members' registers, a forced open too.
     static rawstd::Task<std::unique_ptr<Chunk>> create(
         rawio::Queue& queue, const std::vector<rawstd::URI>& locations,
         const RawstdUUID& id, uint64_t offset, int flags,
         const RawstdUUID& version_id,
         std::optional<rawstd::URI> mds = std::nullopt,
         const RawstdUUID& published = {}, unsigned int followed = 0,
-        std::optional<rawstd::URI> excluded = std::nullopt
+        std::optional<rawstd::URI> excluded = std::nullopt,
+        bool replaces = false
     );
 
     Chunk(
@@ -615,14 +628,18 @@ public:
     }
 
     // The next flush() reaches the members even if nothing was written
-    // through this Chunk: what it covers was written through another one.
-    inline void owe_flush() noexcept { _unflushed = true; }
+    // through this Chunk: what it covers was written through another one. A
+    // READONLY Chunk has nothing to flush.
+    inline void owe_flush() noexcept { _unflushed = !_readonly; }
 
     // The locations of the members, in their order.
     const std::vector<rawstd::URI>& locations() const noexcept;
 
     // Set once the chunk's membership is no longer the one this Chunk was
     // opened on: it takes no write, and the chunk is to be opened anew.
+    // Opens the live chunk anew, to replace this superseded one, with the
+    // access this one was opened with.
+    rawstd::Task<std::unique_ptr<Chunk>> reopen() const;
     bool superseded() const noexcept;
 
     // Whether the member at `location` is reachable and in sync: what a

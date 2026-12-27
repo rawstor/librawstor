@@ -131,7 +131,15 @@ ObjectEnv::ObjectEnv(
         }
     );
 
-    _mds_listen_fd = mdsserver::Server::bind_listen("127.0.0.1", mds_port);
+    _mds_opts = test_mds_opts();
+    if (plan_lease != 0) {
+        _mds_opts.plan_lease = plan_lease;
+    }
+    _start_mds(topology);
+}
+
+void ObjectEnv::_start_mds(const mdsserver::Topology& topology) {
+    _mds_listen_fd = mdsserver::Server::bind_listen("127.0.0.1", _mds_port);
 
     rawstd::Pipe mds_wake(rawstd::Pipe::Mode::NonBlocking);
     _mds_wake_write_fd = mds_wake.release_write();
@@ -139,14 +147,10 @@ ObjectEnv::ObjectEnv(
 
     std::string mds_db = "sqlite://" + (_mds_dir.path() / "mds.db").string();
     _mds_thread = spawn_server(
-        [fd = _mds_listen_fd, mds_db, topology, plan_lease,
-         mds_wake_read_fd](std::shared_ptr<std::promise<void>> ready) mutable {
+        [this, fd = _mds_listen_fd, mds_db, topology,
+         mds_wake_read_fd](std::shared_ptr<std::promise<void>> ready) {
             try {
-                mdsserver::Opts opts = test_mds_opts();
-                if (plan_lease != 0) {
-                    opts.plan_lease = plan_lease;
-                }
-                mdsserver::ObjectStore store(mds_db, opts);
+                mdsserver::ObjectStore store(mds_db, _mds_opts);
                 enter_topology(store, topology, RawstorLocationInfo{123, 456});
                 mdsserver::Server s(256, fd, store, mds_wake_read_fd);
                 ready->set_value();
@@ -160,6 +164,11 @@ ObjectEnv::ObjectEnv(
             }
         }
     );
+}
+
+void ObjectEnv::start_mds() {
+    // The database already holds the topology.
+    _start_mds({});
 }
 
 ObjectEnv::~ObjectEnv() {

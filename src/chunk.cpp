@@ -1507,6 +1507,7 @@ Chunk::Chunk(
     _record_configs(std::move(record_configs)),
     _readonly(readonly),
     _skip_quorum(readonly && force),
+    _version(version),
     _control(std::move(control)),
     _alive(std::make_shared<char>()),
     _closing(false),
@@ -1973,7 +1974,7 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     const RawstdUUID& id, uint64_t offset, int flags,
     const RawstdUUID& version_id, std::optional<rawstd::URI> mds,
     const RawstdUUID& published, unsigned int followed,
-    std::optional<rawstd::URI> excluded
+    std::optional<rawstd::URI> excluded, bool replaces
 ) {
     if ((flags & ~(RAWSTOR_READONLY | RAWSTOR_FORCE)) != 0 ||
         (!rawstd_uuid_is_nil(&version_id) && (flags & RAWSTOR_READONLY) == 0)) {
@@ -1994,10 +1995,12 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
                   rawstd_uuid_is_nil(&version_id) &&
                   (locations.size() > 1 || mds);
     // Whether the members' registers may name another membership to open:
-    // the live chunk of an `mds` object, opened to be trusted.
-    const bool follows = mds && rawstd_uuid_is_nil(&version_id) &&
-                         (flags & (RAWSTOR_FORCE | RAWSTOR_READONLY)) !=
-                             (RAWSTOR_FORCE | RAWSTOR_READONLY);
+    // the live chunk of an `mds` object, opened to be trusted or to replace
+    // one. A forced open otherwise reads the members as they are.
+    const bool forced = (flags & (RAWSTOR_FORCE | RAWSTOR_READONLY)) ==
+                        (RAWSTOR_FORCE | RAWSTOR_READONLY);
+    const bool follows =
+        mds && rawstd_uuid_is_nil(&version_id) && (!forced || replaces);
     std::shared_ptr<MirrorControl> control;
     std::shared_ptr<MirrorControl> other;
     if (shared) {
@@ -2179,7 +2182,7 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
             membership->membership.phase == RAWSTOR_OBJECT_PHASE_SETTLED
                 ? membership->membership.revision
                 : published,
-            followed + 1, std::move(excluded)
+            followed + 1, std::move(excluded), replaces
         );
     }
     if (!reachable) {
@@ -2416,7 +2419,7 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
         }
         co_return co_await create(
             queue, locations, id, offset, flags, version_id, chunk->_mds,
-            published, followed + 1, chunk->_excluded
+            published, followed + 1, chunk->_excluded, replaces
         );
     }
 
@@ -2777,6 +2780,7 @@ rawstd::Task<void> Chunk::_decide(
     // A configuration decided by another writer is taken over, not
     // overwritten with this process' view of the chunk.
     std::optional<MirrorConfig> foreign;
+    bool unreachable = false;
     try {
         auto decided = co_await c.proposer().change(
             transport,
@@ -2825,9 +2829,10 @@ rawstd::Task<void> Chunk::_decide(
         if (e.code().value() != EHOSTUNREACH) {
             throw;
         }
-        std::lock_guard<std::mutex> guard(c.mutex());
-        c.freeze_locked();
-        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        unreachable = true;
+    }
+    if (unreachable) {
+        co_await _lose_quorum();
     }
     if (foreign) {
         _expect_membership(*foreign);
@@ -2893,6 +2898,7 @@ rawstd::Task<void> Chunk::_adopt() {
         std::vector<bool>(_members.size(), false)
     };
     MirrorConfig decided;
+    bool unreachable = false;
     try {
         decided = co_await c.proposer().change(
             transport,
@@ -2907,14 +2913,50 @@ rawstd::Task<void> Chunk::_adopt() {
         if (e.code().value() != EHOSTUNREACH) {
             throw;
         }
-        std::lock_guard<std::mutex> guard(c.mutex());
-        c.freeze_locked();
-        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        unreachable = true;
+    }
+    if (unreachable) {
+        co_await _lose_quorum();
     }
     std::lock_guard<std::mutex> guard(c.mutex());
     if (decided.config.epoch > c.epoch_locked()) {
         _adopt_locked(decided);
     }
+}
+
+/*
+ * The copies a move leaves are released once it is over, and their OST may be
+ * gone: a chunk that has not looked since then finds no one to ask among its
+ * members. The MDS knows.
+ */
+rawstd::Task<bool> Chunk::_moved_away() {
+    MirrorControl& c = *_control;
+    if (!_mds || superseded()) {
+        co_return superseded();
+    }
+    try {
+        const mds::WireChunkMembership published = co_await _resolve_membership(
+            _queue, *_mds, _id, _offset, RawstdUUID{}
+        );
+        const RawstdUUID known = c.revision();
+        if (rawstd_uuid_cmp(&published.membership.revision, &known) == 0) {
+            co_return false;
+        }
+    } catch (const std::system_error& e) {
+        rawstd_warning("Failed to ask the MDS about the chunk: %s\n", e.what());
+        co_return false;
+    }
+    rawstd_info("The chunk's membership changed: it is opened anew\n");
+    c.set_superseded();
+    co_return true;
+}
+
+rawstd::Task<void> Chunk::_lose_quorum() {
+    if (!co_await _moved_away()) {
+        std::lock_guard<std::mutex> guard(_control->mutex());
+        _control->freeze_locked();
+    }
+    RAWSTD_THROW_SYSTEM_ERROR(EIO);
 }
 
 /*
@@ -3494,6 +3536,17 @@ const std::vector<rawstd::URI>& Chunk::locations() const noexcept {
     return _control->locations();
 }
 
+rawstd::Task<std::unique_ptr<Chunk>> Chunk::reopen() const {
+    const int flags =
+        (_readonly ? RAWSTOR_READONLY : 0) | (_skip_quorum ? RAWSTOR_FORCE : 0);
+    // From the members this one has: the open follows what their registers
+    // name.
+    co_return co_await create(
+        _queue, locations(), _id, _offset, flags, RawstdUUID{}, _mds,
+        RawstdUUID{}, 0, std::nullopt, true
+    );
+}
+
 bool Chunk::superseded() const noexcept {
     return _control && _control->superseded();
 }
@@ -3514,6 +3567,19 @@ rawstd::Task<void> Chunk::_with_dirty() {
     }
 
     if (_control->frozen()) {
+        // It may have moved away since it froze, or while the MDS could not
+        // be asked. The writes of a whole queue get here together: one asks,
+        // the others wait for the answer.
+        if (_frozen_gate.running()) {
+            co_await _frozen_gate.settle();
+        } else {
+            _frozen_gate.begin();
+            struct Asked {
+                rawstd::Gate& gate;
+                ~Asked() { gate.end(); }
+            } asked{_frozen_gate};
+            co_await _moved_away();
+        }
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
 
@@ -4070,7 +4136,11 @@ rawstd::Task<size_t> Chunk::_fan_out_write_once(
         // A member that answered and refused the request itself (no
         // space, no rights, ...) is alive and stays: the refusal may not
         // last. A single copy has no set to leave: its next write tries
-        // it again.
+        // it again. A chunk moved elsewhere meanwhile takes the write there.
+        if (co_await _moved_away()) {
+            outcome.done = true;
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        }
         std::vector<size_t> unreachable;
         for (size_t idx : st->failed) {
             if (std::find(st->refused.begin(), st->refused.end(), idx) ==
@@ -6126,6 +6196,8 @@ rawstd::Task<size_t> Chunk::_read_fenced(
 ) {
     for (size_t attempt = 0; attempt < 16; ++attempt) {
         uint64_t epoch = _epoch();
+        std::exception_ptr error;
+        bool stale = false;
         try {
             co_return co_await _read(
                 offset,
@@ -6133,9 +6205,17 @@ rawstd::Task<size_t> Chunk::_read_fenced(
                 copy_to
             );
         } catch (const std::system_error& e) {
-            if (e.code().value() != ESTALE) {
-                throw;
-            }
+            error = std::current_exception();
+            stale = e.code().value() == ESTALE;
+        }
+        // A writer takes another writer's epoch over from the members; a
+        // READONLY chunk takes part in no decision and asks the MDS. A
+        // version is not where the chunk is published.
+        if (!_version && (!stale || _readonly) && co_await _moved_away()) {
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        }
+        if (!stale) {
+            std::rethrow_exception(error);
         }
         // This process may have raised the epoch of the copies while its
         // configuration is still being persisted: finish that transition
