@@ -3,6 +3,7 @@
 #include "tmp_dir.hpp"
 
 #include "opts.h"
+#include "ports.hpp"
 #include "rawio_sync.hpp"
 
 #include <rawio/queue.hpp>
@@ -901,7 +902,7 @@ TEST(FileLifecycleTest, meta_accepted_config) {
 TEST(OstLifecycleTest, create_spec_remove) {
     rawstor::tests::Server server(8753, 256);
 
-    rawstd::URI location_uri("ost://127.0.0.1:8753");
+    rawstd::URI location_uri((rawstor::tests::loc("ost", 8753)));
     std::string uuid = "00000000-0000-7000-8000-000000000003";
     std::string target = rawstd::URI(location_uri, uuid).str();
 
@@ -1020,7 +1021,7 @@ TEST(OstLifecycleTest, create_spec_remove) {
 TEST(OstLifecycleTest, meta_of_bound_version_carries_version_id) {
     rawstor::tests::Server server(8755, 256);
 
-    rawstd::URI location_uri("ost://127.0.0.1:8755");
+    rawstd::URI location_uri((rawstor::tests::loc("ost", 8755)));
     std::string uuid = "00000000-0000-7000-8000-000000000004";
     std::string version_str = "00000000-0000-7000-8000-000000000005";
     std::string target =
@@ -1090,7 +1091,7 @@ TEST(OstLifecycleTest, meta_of_bound_version_carries_version_id) {
 TEST(OstLifecycleTest, versions_over_wire) {
     rawstor::tests::Server server(8756, 256);
 
-    rawstd::URI location_uri("ost://127.0.0.1:8756");
+    rawstd::URI location_uri((rawstor::tests::loc("ost", 8756)));
     std::string uuid = "00000000-0000-7000-8000-000000000006";
     std::string target = rawstd::URI(location_uri, uuid).str();
     std::string versions[2] = {
@@ -1173,7 +1174,7 @@ TEST(OstLifecycleTest, versions_over_wire) {
 TEST(OstLifecycleTest, create_at_default_spec_remove) {
     rawstor::tests::Server server(8753, 256);
 
-    rawstd::URI location_uri("ost://127.0.0.1:8753");
+    rawstd::URI location_uri((rawstor::tests::loc("ost", 8753)));
     std::string location = location_uri.str();
     std::string target(65536, '\0');
 
@@ -1263,7 +1264,7 @@ TEST(OstLifecycleTest, create_at_default_spec_remove) {
 TEST(OstLifecycleTest, create_at_spec_remove) {
     rawstor::tests::Server server(8753, 256);
 
-    rawstd::URI location_uri("ost://127.0.0.1:8753");
+    rawstd::URI location_uri((rawstor::tests::loc("ost", 8753)));
     std::string location = location_uri.str();
     std::string uuid = "00000000-0000-7000-8000-000000000004";
     std::string target(65536, '\0');

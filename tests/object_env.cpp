@@ -1,4 +1,5 @@
 #include "object_env.hpp"
+#include "ports.hpp"
 
 #include <mds/server.hpp>
 
@@ -86,8 +87,13 @@ ObjectEnv::ObjectEnv(
         RAWSTD_THROW_SYSTEM_ERROR(-res);
     }
 
+    // bind_listen() happens here, on this (the test's) thread, for both
+    // servers -- neither Server's own constructor binds anything itself.
+    // The ports are logical ones, see ports.hpp.
+    _ost_listen_fd =
+        ostserver::Server::bind_listen("127.0.0.1", port(ost_port));
     std::ostringstream ost_addr_oss;
-    ost_addr_oss << "127.0.0.1:" << ost_port;
+    ost_addr_oss << "127.0.0.1:" << port(ost_port);
 
     mdsserver::Topology topology;
     mdsserver::TopologyOST ost{};
@@ -102,10 +108,6 @@ ObjectEnv::ObjectEnv(
     for (const auto& backend : extra_backends) {
         topology.add(backend);
     }
-
-    // bind_listen() happens here, on this (the test's) thread, for both
-    // servers -- neither Server's own constructor binds anything itself.
-    _ost_listen_fd = ostserver::Server::bind_listen("127.0.0.1", ost_port);
 
     rawstd::Pipe ost_wake(rawstd::Pipe::Mode::NonBlocking);
     _ost_wake_write_fd = ost_wake.release_write();
@@ -142,7 +144,8 @@ ObjectEnv::ObjectEnv(
 }
 
 void ObjectEnv::_start_mds(const mdsserver::Topology& topology) {
-    _mds_listen_fd = mdsserver::Server::bind_listen("127.0.0.1", _mds_port);
+    _mds_listen_fd =
+        mdsserver::Server::bind_listen("127.0.0.1", port(_mds_port));
 
     rawstd::Pipe mds_wake(rawstd::Pipe::Mode::NonBlocking);
     _mds_wake_write_fd = mds_wake.release_write();
@@ -234,7 +237,7 @@ void ObjectEnv::stop_mds() {
 
 std::string ObjectEnv::location() const {
     std::ostringstream oss;
-    oss << "mds://127.0.0.1:" << _mds_port;
+    oss << "mds://127.0.0.1:" << port(_mds_port);
     return oss.str();
 }
 

@@ -1,3 +1,4 @@
+#include "ports.hpp"
 #include "rawio_sync.hpp"
 #include "register.hpp"
 #include "server.hpp"
@@ -62,7 +63,11 @@ private:
 public:
     OstServer(unsigned int port, const std::string& location) :
         _wake(rawstd::Pipe::Mode::NonBlocking),
-        _listen_fd(rawstor::ostserver::Server::bind_listen("127.0.0.1", port)) {
+        _listen_fd(
+            rawstor::ostserver::Server::bind_listen(
+                "127.0.0.1", rawstor::tests::port(port)
+            )
+        ) {
         int wake_read_fd = _wake.read_fd();
         auto ready = std::make_shared<std::promise<void>>();
         std::future<void> ready_future = ready->get_future();
@@ -250,9 +255,10 @@ void recovers(Failure failure) {
     }
 
     rawstor::Target target(
-        {all ? rawstd::URI("ost://127.0.0.1:8914/" + uuid) : file_uri(0),
-         rawstd::URI("ost://127.0.0.1:8915/" + uuid),
-         rawstd::URI("ost://127.0.0.1:8916/" + uuid)}
+        {all ? rawstd::URI((rawstor::tests::loc("ost", 8914) + "/") + uuid)
+             : file_uri(0),
+         rawstd::URI((rawstor::tests::loc("ost", 8915) + "/") + uuid),
+         rawstd::URI((rawstor::tests::loc("ost", 8916) + "/") + uuid)}
     );
     auto object = run(*queue, target.open(*queue, 0));
 
@@ -328,9 +334,7 @@ TEST(QuorumRecoveryTest, every_open_of_an_object_recovers) {
     std::vector<rawstd::URI> uris;
     for (size_t i = 0; i < 3; ++i) {
         start(i);
-        uris.emplace_back(
-            "ost://127.0.0.1:" + std::to_string(8914 + i) + "/" + uuid
-        );
+        uris.emplace_back(rawstor::tests::loc("ost", 8914 + i) + "/" + uuid);
     }
 
     rawstor::Target target(uris);
@@ -399,9 +403,7 @@ TEST(QuorumRecoveryTest, an_open_made_during_the_outage_recovers) {
     std::vector<rawstd::URI> uris;
     for (size_t i = 0; i < 3; ++i) {
         start(i);
-        uris.emplace_back(
-            "ost://127.0.0.1:" + std::to_string(8914 + i) + "/" + uuid
-        );
+        uris.emplace_back(rawstor::tests::loc("ost", 8914 + i) + "/" + uuid);
     }
 
     rawstor::Target target(uris);
@@ -455,9 +457,7 @@ TEST(QuorumRecoveryTest, the_copies_are_made_equal_after_a_recovery) {
     std::vector<rawstd::URI> uris;
     for (size_t i = 0; i < 3; ++i) {
         start(i);
-        uris.emplace_back(
-            "ost://127.0.0.1:" + std::to_string(8914 + i) + "/" + uuid
-        );
+        uris.emplace_back(rawstor::tests::loc("ost", 8914 + i) + "/" + uuid);
     }
 
     rawstor::Target target(uris);
@@ -498,9 +498,7 @@ TEST(QuorumRecoveryTest, a_recreated_copy_counts_once_resynced) {
     std::vector<rawstd::URI> uris;
     for (size_t i = 0; i < 3; ++i) {
         start(i);
-        uris.emplace_back(
-            "ost://127.0.0.1:" + std::to_string(8914 + i) + "/" + uuid
-        );
+        uris.emplace_back(rawstor::tests::loc("ost", 8914 + i) + "/" + uuid);
     }
 
     rawstor::Target target(uris);
@@ -555,9 +553,7 @@ TEST(QuorumRecoveryTest, a_set_with_no_sync_id_is_not_recovered) {
     };
     std::vector<rawstd::URI> uris;
     for (size_t i = 0; i < 3; ++i) {
-        uris.emplace_back(
-            "ost://127.0.0.1:" + std::to_string(8914 + i) + "/" + uuid
-        );
+        uris.emplace_back(rawstor::tests::loc("ost", 8914 + i) + "/" + uuid);
     }
 
     // Copies with no record at all, as a set made before sync ids has them.

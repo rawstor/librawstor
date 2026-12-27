@@ -1,6 +1,7 @@
 #ifndef RAWSTOR_TESTS_OST_SERVER_HPP
 #define RAWSTOR_TESTS_OST_SERVER_HPP
 
+#include "ports.hpp"
 #include "tmp_dir.hpp"
 #include <arpa/inet.h>
 #include <future>
@@ -25,9 +26,13 @@ private:
 
 public:
     explicit OstServer(unsigned int port) :
-        _listen_fd(rawstor::ostserver::Server::bind_listen("127.0.0.1", port)),
+        _listen_fd(
+            rawstor::ostserver::Server::bind_listen(
+                "127.0.0.1", rawstor::tests::port(port)
+            )
+        ),
         _wake_write_fd(-1),
-        _port(port) {
+        _port(rawstor::tests::port(port)) {
         rawstd::Pipe wake(rawstd::Pipe::Mode::NonBlocking);
         _wake_write_fd = wake.release_write();
         int wake_read_fd = wake.release_read();

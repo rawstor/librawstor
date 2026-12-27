@@ -1,4 +1,5 @@
 #include "opts.h"
+#include "ports.hpp"
 #include "register.hpp"
 #include "revision.hpp"
 #include "server.hpp"
@@ -281,8 +282,12 @@ TEST(RegisterTest, ost_member_request_and_reply) {
     std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(64);
     RawstdUUID id = new_id();
     rawstor::Target target(
-        {rawstd::URI(rawstd::URI("ost://127.0.0.1:8754"), id_string(id)),
-         rawstd::URI(rawstd::URI("ost://127.0.0.1:8753"), id_string(id))}
+        {rawstd::URI(
+             rawstd::URI((rawstor::tests::loc("ost", 8754))), id_string(id)
+         ),
+         rawstd::URI(
+             rawstd::URI((rawstor::tests::loc("ost", 8753))), id_string(id)
+         )}
     );
 
     // Accepts the connection the request below opens; left open for the

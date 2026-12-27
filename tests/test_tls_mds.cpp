@@ -1,4 +1,5 @@
 #include "object_env.hpp"
+#include "ports.hpp"
 #include "rawio_sync.hpp"
 #include "tls_process.hpp"
 #include "tmp_dir.hpp"
@@ -44,9 +45,13 @@ private:
 
 public:
     explicit MdsServer(unsigned int port) :
-        _listen_fd(rawstor::mdsserver::Server::bind_listen("127.0.0.1", port)),
+        _listen_fd(
+            rawstor::mdsserver::Server::bind_listen(
+                "127.0.0.1", rawstor::tests::port(port)
+            )
+        ),
         _wake_write_fd(-1),
-        _port(port) {
+        _port(rawstor::tests::port(port)) {
         RawstdUUID ost_id;
         int res = rawstd_uuid_from_string(
             &ost_id, "018f4e2a-0000-7000-8000-000000000001"
@@ -189,10 +194,15 @@ TEST(TlsMdsTest, the_witness_an_mds_hosts_is_accepted_at_its_address) {
 
     RawstorLocationInfo info = {};
     // Not known as an MDS yet, an ost:// address is expected to be an OST.
-    EXPECT_NE(location_info(*queue, "ost://127.0.0.1:8911", &info), 0);
+    EXPECT_NE(
+        location_info(*queue, (rawstor::tests::loc("ost", 8911)), &info), 0
+    );
 
     ASSERT_EQ(location_info(*queue, server.location(), &info), -EACCES);
-    EXPECT_EQ(location_info(*queue, "ost://127.0.0.1:8911", &info), -EACCES);
+    EXPECT_EQ(
+        location_info(*queue, (rawstor::tests::loc("ost", 8911)), &info),
+        -EACCES
+    );
 }
 
 TEST(TlsMdsTest, the_witness_an_mds_hosts_needs_the_configured_mds_name) {
@@ -206,7 +216,9 @@ TEST(TlsMdsTest, the_witness_an_mds_hosts_needs_the_configured_mds_name) {
 
     RawstorLocationInfo info = {};
     EXPECT_NE(location_info(*queue, server.location(), &info), 0);
-    EXPECT_NE(location_info(*queue, "ost://127.0.0.1:8912", &info), 0);
+    EXPECT_NE(
+        location_info(*queue, (rawstor::tests::loc("ost", 8912)), &info), 0
+    );
 }
 
 // An address that was tried as an MDS and refused is not one: an ost://
@@ -223,5 +235,8 @@ TEST(TlsMdsTest, an_address_refused_as_an_mds_stays_an_ost_address) {
     RawstorLocationInfo info = {};
     EXPECT_NE(location_info(*queue, server.location(), &info), 0);
     // It was refused as an MDS, so as an OST address it takes an OST.
-    EXPECT_EQ(location_info(*queue, "ost://127.0.0.1:8913", &info), -EACCES);
+    EXPECT_EQ(
+        location_info(*queue, (rawstor::tests::loc("ost", 8913)), &info),
+        -EACCES
+    );
 }

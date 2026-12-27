@@ -1,4 +1,5 @@
 #include "config.h"
+#include "ports.hpp"
 
 #ifdef RAWSTOR_WITH_RDMA
 
@@ -310,7 +311,7 @@ void check_data_path(bool fallback) {
     rawstor::tests::TlsProcess tls(account_identity, "", [](X509* cert) {
         rawtls::certificate_permissions(cert, {RAWSTOR_ROLE_MANAGER, {}});
     });
-    OstProcess server(19777, tls, fallback);
+    OstProcess server(rawstor::tests::port(19777), tls, fallback);
     std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(128);
 
     RawstorObjectSpec spec{};

@@ -1,3 +1,4 @@
+#include "ports.hpp"
 #include "rawio_sync.hpp"
 #include "tmp_dir.hpp"
 
@@ -114,7 +115,7 @@ private:
     std::thread _thread;
 
 public:
-    explicit OstArm(unsigned int port) : _port(port) {}
+    explicit OstArm(unsigned int port) : _port(rawstor::tests::port(port)) {}
     OstArm(const OstArm&) = delete;
     OstArm& operator=(const OstArm&) = delete;
     ~OstArm() { stop(); }
