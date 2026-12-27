@@ -752,7 +752,7 @@ jobs:
         dnf config-manager --set-enabled crb
     - uses: actions/download-artifact@v8
     - name: install-librawstor
-      run: dnf -y install ./librawstor.rpm/librawstor-[0-9]*.rpm ./librawstor.rpm/librawstor-uring-*.rpm ./librawstor.rpm/librawstor-rdma-*.rpm
+      run: dnf -y install ./librawstor.rpm/librawstor-[0-9]*.rpm ./librawstor.rpm/librawstor-uring-[0-9]*.rpm ./librawstor.rpm/librawstor-rdma-[0-9]*.rpm
     - name: test-librawstor
       run: rawstor --version
     - name: issue-certificates
