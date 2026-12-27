@@ -3,15 +3,13 @@
 RawLogStore gives `rawstor-ost` direct control over block placement, snapshot
 lifetimes and the order in which data and metadata reach disk. With `file://`,
 ZFS or LVM, the underlying filesystem or volume manager controls allocation.
-The proposed `raw://` backend manages a shared pool for chunk data and metadata
+The `raw://` backend manages a shared pool for chunk data and metadata
 so it can batch updates across chunks and reclaim overwritten blocks without
 copying live data during log compaction.
 
 Controlling when writes become visible and how they survive a crash also
-lets Rawstor build stronger write guarantees. For erasure coding (EC),
-each OST could stage a new data or parity fragment while keeping the old
-version readable. A coordinator could then use the planned local prepare,
-commit and abort operations to resolve the stripe update across OSTs.
+lets Rawstor build stronger write guarantees (for example, versioned
+redirect-on-write erasure coding on top of the local metadata log).
 
 The same control could support atomic multi-block writes in a future
 client API. The v1 design guarantees atomicity for one aligned 4 KiB
@@ -26,12 +24,12 @@ The implementation stages below link to the corresponding PRs.
 | Feature | Stage | Status | Where |
 |---|---|---|---|
 | Non-blocking `submit()` | 1 | ✅ | `librawio/src/uring_queue.cpp`, `librawio/tests/test_basics.cpp` |
-| `RAWLOGS1` format, `IoUringDevice` and `AdaptiveMap` | 2 | ✅ | `librawlogstore/include/rawlogstore/{types,block_device,adaptive_map}.hpp`, `librawlogstore/tests/test_primitives.cpp` |
+| `RAWLOGS1` format, `IoUringDevice` and `AdaptiveMap` | 2 | ✅ | `librawlogstore/include/rawlogstore/{types,block_device,adaptive_map}.hpp`, `librawlogstore/tests/test_store.cpp` |
 | Bounded TLA+ recovery and snapshot models with TLC CI | 3 | ✅ | `spec/RawLogStore*.tla`, `.github/workflows/logstore-tla.yml` |
-| Store lifecycle, allocation, object metadata, discard, group commit and crash recovery | 4a | ❌ | `librawlogstore/src/{store,io,flush,recovery}.cpp` |
-| O(1) snapshot creation and incremental metadata compaction | 4b | ❌ | `librawlogstore/src/{snapshot,compaction}.cpp` |
-| Sub-AU I/O, local two-phase EC primitives, fast paths and queue adapter | 4c | ❌ | `librawlogstore/src/{io,transaction}.cpp`, `librawlogstore/include/rawlogstore/rawio_adapter.hpp` |
-| `raw://` backend and OST integration | 5 | ❌ | `src/raw_backend.cpp`, `ost/src/main.cpp`, `tests/test_raw_backend.cpp` |
+| Store lifecycle, allocation, object metadata, discard, group commit and crash recovery | 4a | ✅ | `librawlogstore/src/{store,io,flush,recovery}.cpp` |
+| O(1) snapshot creation and incremental metadata compaction | 4b | ✅ | `librawlogstore/src/{snapshot,compaction}.cpp` |
+| Sub-AU I/O, fast paths and crash test suite | 4c | ✅ | `librawlogstore/src/{io,flush}.cpp`, `librawlogstore/tests/test_store.cpp` |
+| `raw://` backend and OST integration | 5 | ✅ | `src/raw_backend.cpp`, `ost/src/main.cpp`, `tests/test_raw_backend.cpp` |
 | Detect a rolled-back `CLEAN` replica with matching `epoch` and `sync_id` | Future | ❌ | [Recovery and mirroring](#recovery-and-mirroring) |
 
 ### Implementation stages
@@ -42,14 +40,14 @@ The implementation stages below link to the corresponding PRs.
 4. **Stage 4** builds the storage engine in three steps.
     - **4a ([#891](https://github.com/rawstor/librawstor/pull/891))** implements format and open, redirect-on-write, object metadata, discard, double-buffered staging, group commit, quarantine and recovery.
     - **4b ([#892](https://github.com/rawstor/librawstor/pull/892))** adds snapshot creation, deletion and space reclamation, plus incremental compaction and replay of compacted records.
-    - **4c ([#893](https://github.com/rawstor/librawstor/pull/893))** adds byte-granular I/O, sub-AU caching, local prepare/commit/abort operations, direct I/O fast paths, `RawioQueueAdapter` and the full crash test suite.
+    - **4c ([#893](https://github.com/rawstor/librawstor/pull/893))** adds byte-granular I/O, sub-AU caching, direct I/O fast paths, and the full crash test suite.
 5. **Stage 5 ([#894](https://github.com/rawstor/librawstor/pull/894))** connects `raw://` to the queue adapter and fast paths, disables the OST metadata cache for this backend and adds end-to-end backend tests.
 
 ---
 
 Standalone C++20 local storage engine for `rawstor-ost` built around **in-RAM hot metadata + compact metadata change log + Threaded Logging without mandatory GC**.
 
-Planned source layout (introduced across Stages 2–4)
+Source layout in `librawlogstore/`
 
 - Format and types: `include/rawlogstore/types.hpp`
 - Block layer (`io_uring`): `include/rawlogstore/block_device.hpp`, `src/block_device.cpp` (test devices in `tests/test_devices.{hpp,cpp}`)
@@ -58,7 +56,7 @@ Planned source layout (introduced across Stages 2–4)
 - `src/io.cpp` handles reads, writes and sub-AU caching.
 - `src/flush.cpp` submits staged data and metadata and coordinates group commit.
 - `src/compaction.cpp` compacts the metadata log. `src/recovery.cpp` replays it and rebuilds the allocator.
-- `src/snapshot.cpp` tracks live mappings and snapshot history. `src/transaction.cpp` implements two-phase writes and EC updates.
+- `src/snapshot.cpp` tracks live mappings and snapshot history.
 
 ---
 
@@ -158,18 +156,15 @@ struct alignas(8) MetaBatchHeader {
 ```cpp
 enum class MetaOp : uint8_t {
     PUT           = 1,  // Standard write (obj, lba, pba, len, aux0=birth_gen, data_hash)
-    PREPARE       = 2,  // Staged write for EC (aux0=tx_id, aux1=ordinal, obj, lba, pba, len, data_hash)
-    COMMIT        = 3,  // Atomic transaction commit (aux0=tx_id)
-    ABORT         = 4,  // Transaction rollback (aux0=tx_id)
-    SNAP_CREATE   = 5,  // O(1) RO snapshot creation (obj, aux0=snap_gen)
-    SNAP_DELETE   = 6,  // RO snapshot deletion (obj, aux0=snap_gen)
-    OBJ_CREATE    = 7,  // Chunk creation (obj, aux0=cur_gen, aux1=size_aus)
-    OBJ_DELETE    = 8,  // Chunk deletion (obj)
-    COMPACT_LIVE  = 9,  // Live extent emitted during incremental compaction (aux0=birth_gen)
-    COMPACT_HIST  = 10, // Snapshot history entry (aux0=birth, aux1=death)
-    LINK_NEXT_SEG = 11, // End of META segment: aux0 = next_meta_seg_id
-    DISCARD       = 12, // Logical range unmap / TRIM (obj, lba, len)
-    OBJ_META      = 13, // Per-chunk metadata blob
+    SNAP_CREATE   = 2,  // O(1) RO snapshot creation (obj, aux0=snap_gen)
+    SNAP_DELETE   = 3,  // RO snapshot deletion (obj, aux0=snap_gen)
+    OBJ_CREATE    = 4,  // Chunk creation (obj, aux0=cur_gen, aux1=size_aus)
+    OBJ_DELETE    = 5,  // Chunk deletion (obj)
+    COMPACT_LIVE  = 6,  // Live extent emitted during incremental compaction (aux0=birth_gen)
+    COMPACT_HIST  = 7,  // Snapshot history entry (aux0=birth, aux1=death)
+    LINK_NEXT_SEG = 8,  // End of META segment: aux0 = next_meta_seg_id
+    DISCARD       = 9,  // Logical range unmap / TRIM (obj, lba, len)
+    OBJ_META      = 10, // Per-chunk metadata blob
 };
 
 struct alignas(8) MetaRecord {
@@ -397,16 +392,30 @@ Wave 2: [Data + Meta LSN=11 (header.durable_lsn = 10)] -> FSYNC -> reusable_lsn 
 
 ```mermaid
 flowchart LR
-    W["write() / prepare()"] -->|"reserve slots"| S["active staging buffer (up to 8 MiB, 4 MiB at 4 KiB AU)"]
-    S -->|"buffer full"| SUB0["submit data and metadata\nno FSYNC"]
+    W["write()"] -->|"reserve slots"| S["active staging buffer (up to 8 MiB, 4 MiB at 4 KiB AU)"]
+    S -->|"buffer full"| SUB0["submit data and metadata\nFSYNC if needed for compaction"]
     F["flush()"] -->|"already flushed?"| RET["instant return (0 I/O)"]
     F -->|"else swap staging 0/1"| SUB1["1 io_uring submit:\ndata runs + metadata batches"]
     SUB1 --> FSYNC["1x IORING_FSYNC_DATASYNC"]
     FSYNC --> Q["release quarantined blocks only through\na durable journal proof"]
-    Q -->|"META chain exceeds target"| COMP["Incremental Meta-Log Compaction\n+ Superblock ping-pong"]
+    Q -->|"over target or rollover below reserve"| COMP["Incremental Meta-Log Compaction\n+ Superblock ping-pong"]
 ```
 
-`flush()` and `flush_async()` drive the same coroutine-based flush and compaction state machines. The synchronous API uses an inline `AsyncIoQueue` adapter over `BlockDevice`; the asynchronous API uses the caller's queue. Both preserve the same staging, group-commit, and barrier semantics. The `raw://` backend also uses the caller's queue for 4 KiB-aligned reads and writes on every AU size. Byte-unaligned RMW keeps its synchronous disk read under the per-AU serialization lock to avoid a separate AU-versioning protocol.
+`flush()` and `flush_async()` drive the same coroutine-based flush and compaction state machines. The synchronous API uses an inline `AsyncIoQueue` adapter over `BlockDevice`; the asynchronous API uses the caller's queue. Both preserve the same staging, group-commit, and barrier semantics. The `raw://` backend uses the caller's queue for all reads, writes (including optimistic versioned async RMW for byte-unaligned ranges), snapshots, discards, and metadata updates without blocking or nested event-loop polling.
+
+After a nonempty durable wave, automatic compaction runs while the chain exceeds
+`2 + 2 * floor(compact_bytes / segment_bytes)`. On rollover it also tries to
+restore two free segments. Each step retires the oldest segment. A pass stops
+when the occupied journal space stops decreasing or all originally closed
+segments have been visited. If a copy cannot fit, automatic compaction rolls
+back the unsubmitted copy and leaves the durable wave intact. Manual compaction
+reports failure in that case.
+
+Each staging buffer keeps only the last OBJ_META per object. Flush and replay
+record its LSN in RAM so older segments can discard superseded values. A
+relocated value retains its original LSN as a lower bound because compaction
+retires segments in order. The reserve is shared with journal growth. A wave
+of distinct updates can still exceed available space before compaction.
 
 The client atomicity unit is one aligned 4 KiB block for all allocation sizes. Larger writes can complete partially. The two staging buffers each hold at most 1024 AUs and at most 8 MiB of data. The sub-AU cache has its own 64 MiB limit.
 
@@ -422,35 +431,11 @@ An asynchronous writer that repeatedly finds the buffer full can reserve slots i
 |---|---|---|---|---|
 | **`write()` (no flush)** | **0** (buffered in RAM, up to 1024 AUs; 4 MiB at 4 KiB AU) | **0** (staged in RAM) | **0** | Repeated 4K writes to the same `lba` in the same generation coalesce **in-place in RAM** (0 allocs, 0 disk writes). Overflowing the staging buffer submits data+meta without `FSYNC`. |
 | **`flush()`** | All dirty slots from the outgoing buffer (coalesced contiguous runs) | Data/metadata batches; an empty barrier batch if a flush that takes the lane must release quarantine | **1** (or **0** with group-commit piggybacking) | The `FSYNC` makes the wave durable. Quarantined blocks are freed only when a durable batch carries a sufficient `durable_lsn` proof; a piggybacked flush does not force reclamation. |
-| **`prepare(tx_id)`** | Written to new RoW `pba` (via the staging buffer) | 1 `PREPARE` (40 B) | **0** (until `flush`) | Old `lba` is **not overwritten** and stays readable until `commit`. |
-| **`commit(tx_id)` / `abort(tx_id)`** | **0** | 1 `COMMIT` / `ABORT` (40 B) | **0** (until `flush`) | On `abort`, staged `pba` extents are quarantined. |
 | **`create_snapshot()`** | **0** | 1 `SNAP_CREATE` (40 B) | **0** (until `flush`) | O(1), increments the object generation. |
 | **`delete_snapshot()`** | **0** | 1 `SNAP_DELETE` (40 B) | **0** (until `flush`) | Walk only the deleted snapshot’s list of retained blocks. Quarantine blocks born after the previous snapshot and transfer the rest to that snapshot. |
-| **Meta-Log Compaction** | **0** (data blocks never move) | Compact dump of surviving metadata from oldest segment + `FSYNC`, then ping-pong `Superblock` + `FSYNC` | **2** (infrequent, incremental 1 seg at a time) | Triggered automatically inside `flush()` / `flush_async()`. |
+| **Meta-Log Compaction** | **0** (data blocks never move) | Compact dump of surviving metadata from oldest segment + `FSYNC`, then ping-pong `Superblock` + `FSYNC` | **up to 2 per segment** | Triggered automatically inside `flush()` / `flush_async()`. |
 
-Each prepared extent carries a one-based ordinal within its transaction.
-Compaction preserves it because moving an older segment to the tail can
-reverse overlapping writes. Replay orders extents by ordinal and applies
-an identical copy only once if a crash leaves both segments visible.
-Transaction IDs can be reused after commit or abort. During compaction, a PREPARE
-that does not match a pending extent is checked against live mappings
-and snapshot history like a PUT.
-
-Compaction can move an object's creation record and older snapshots
-past a COMMIT. Replay keeps committed ranges in a sparse map until a
-PUT, an original SNAP_CREATE or a compacted OBJ_CREATE establishes
-their generation. Discards trim that map. A delete or a fresh object
-creation drops it, so a commit for a deleted object cannot recreate it.
-
-If PREPARE rotates out before COMMIT, compaction also copies the
-snapshot version displaced by that extent. The surviving COMMIT alone
-cannot identify the overwritten range. For a given object, LBA and PBA,
-COMPACT_HIST supplies the exact lifetime, replacing any interval inferred
-from the surviving operations. It also ends any overlapping inferred
-mapping for a different PBA at the same LBA. Otherwise an intervening PUT
-can keep a block already reused by another transaction. This also handles a crash that leaves
-both copies visible after deleting the last snapshot changed the live
-birth generation.
+For a given object, LBA and PBA, COMPACT_HIST supplies the exact lifetime, replacing any interval inferred from the surviving operations. This also handles a crash that leaves both copies visible after deleting the last snapshot changed the live birth generation.
 
 `durable_lsn` tracks data durability, while `reusable_lsn` is the greatest `durable_lsn` value carried by a batch that has itself passed `FSYNC`. Only `reusable_lsn` releases quarantine: a later crash may lose every newer non-durable batch and make its predecessor's header the recovery proof. An empty flush that takes the flush lane with pending quarantine appends a zero-record barrier batch before `FSYNC`. A flush whose sequence was already covered by another wave piggybacks instead and may leave quarantine pending. This keeps group commit independent of space reclamation. Allocation under space pressure explicitly takes a non-piggybacking flush lane and retries until reclamation makes progress; recovery also rebuilds the allocator from live metadata after its durable barrier.
 
@@ -540,12 +525,12 @@ Formulas per OST disk (`seg_aus = 1024`, i.e. 4 MiB segments at 4K AU and 64 MiB
 ## 6. Architectural Items Status
 
 - **Open — Mirror rollback detection.** A `CLEAN` copy can have the same `epoch` and `sync_id` as its peers while missing flushed writes. [Detecting this case before reads and repair](#recovery-and-mirroring) remains outside the current implementation plan.
-- **Planned (Stages 4a and 4b) — Dynamic META segments:** Replaces a fixed meta-log ring with dynamic `META` segments from the unified pool (`LINK_NEXT_SEG`, 2 reserved `FREE` segments) + incremental compaction of 1 oldest segment + `CompactDenseRegion` (2064 B per 256 AUs) + replay with a one-segment read buffer (decoded batches and the recovery reference array remain in RAM as described above).
-- **Planned (Stage 4a) — 32-bit PBA limit:** `uint32_t pba` caps a single device at 16 TiB with 4 KiB AU; `format()` and `open()` will reject configurations whose AU index space overflows (30-60 TiB QLC drives will need a 40-bit PBA or `au_size >= 8-16 KiB`).
-- **Planned (Stages 2 and 4b) — Snapshot history and dense maps.** A slab allocator stores history nodes. Dense regions use a shared generation base and per-AU deltas when possible. Full-region overwrites can convert dense mappings back to extents. Region descriptors are allocated on demand in 64-region pages.
+- **Implemented (Stages 4a and 4b) — Dynamic META segments:** Replaces a fixed meta-log ring with dynamic `META` segments from the unified pool (`LINK_NEXT_SEG`, 2 reserved `FREE` segments) + bounded compaction of the oldest segments + `CompactDenseRegion` (2064 B per 256 AUs) + replay with a one-segment read buffer (decoded batches and the recovery reference array remain in RAM as described above).
+- **Implemented (Stage 4a) — 32-bit PBA limit:** `uint32_t pba` caps a single device at 16 TiB with 4 KiB AU; `format()` and `open()` reject configurations whose AU index space overflows (30-60 TiB QLC drives will need a 40-bit PBA or `au_size >= 8-16 KiB`).
+- **Implemented (Stages 2 and 4b) — Snapshot history and dense maps.** A slab allocator stores history nodes. Dense regions use a shared generation base and per-AU deltas when possible. Full-region overwrites can convert dense mappings back to extents. Region descriptors are allocated on demand in 64-region pages.
 - **Open — Threaded-mode fragmentation:** Large sequential overwrites in Threaded mode can fragment across free holes; an optional idle defragmenter can be added later if needed.
-- **Planned (Stages 4a and 4b) — Discard / TRIM:** `Store::discard()` (`MetaOp::DISCARD`) will preserve blocks needed by active snapshots and auto-demote empty dense regions back to extent mode.
-- **Open — Read-path checksum verification:** `XXH3` data hashes are planned to be verified during crash recovery (`Store::open`), not on regular live `read()` calls (for bitrot / EC Stage 4).
+- **Implemented (Stages 4a and 4b) — Discard / TRIM:** `Store::discard()` (`MetaOp::DISCARD`) preserves blocks needed by active snapshots and auto-demotes empty dense regions back to extent mode.
+- **Open — Read-path checksum verification:** `XXH3` data hashes are verified during crash recovery (`Store::open`). Regular live reads skip this check.
 
 ## 7. Bounded replay checks
 
@@ -576,11 +561,10 @@ the same sector retain submission order. Dropping the remaining writes
 also covers cuts earlier in the wave. The simulator is test-only.
 
 The reference model copies logical blocks at snapshot creation. Each
-modeled update wave fits in one normal batch. The recovered objects,
-snapshot images and prepared transactions must agree with one complete
-state before or after that wave. Committing transactions on a disposable
-copy checks their payloads. Interrupting recovery must preserve its
-chosen state. The matrix also writes, flushes and reopens after recovery.
+modeled update wave fits in one normal batch. The recovered objects and
+snapshot images must agree with one complete state before or after that
+wave. Interrupting recovery must preserve its chosen state. The matrix
+also writes, flushes and reopens after recovery.
 Separate gap tests cover multiple object metadata batches. These checks
 assume atomic 4 KiB sectors and successful flushes. The matrix covers a
 bounded sequence of operations.
@@ -594,5 +578,5 @@ A separate queue test runs every event order for one delayed read and
 two flushes with a snapshot between writes. It checks the recovered
 image at each successful flush callback. In test builds, `stats()`
 also reconstructs physical ownership from the META chain, live blocks,
-snapshot history, pending transactions and quarantine. It checks for
+snapshot history and quarantine. It checks for
 duplicate owners and compares the result with allocator bookkeeping.

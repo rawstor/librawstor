@@ -82,7 +82,37 @@ struct Store::Impl::ReplayState {
     std::unordered_set<uint32_t> awaiting_meta;
     std::unordered_map<uint32_t, ObjMetaValue> deferred_obj_metas;
     std::unordered_set<uint32_t> known_generations;
+    std::unordered_set<uint32_t> compacted_history_objs;
 };
+
+template <typename Obj>
+static void rebuild_obj_deadlists(Obj& obj) {
+    obj.deadlists.clear();
+    struct Entry {
+        uint32_t lba_au;
+        uint32_t pba_au;
+        uint32_t birth_gen;
+        uint32_t death_gen;
+    };
+    std::vector<Entry> orphan;
+    obj.history.for_each([&](uint32_t lba, uint32_t pba, uint32_t bgen,
+                             uint32_t dgen) {
+        auto it = std::lower_bound(
+            obj.alive_snaps.begin(), obj.alive_snaps.end(), dgen
+        );
+        if (it != obj.alive_snaps.begin()) {
+            uint32_t owner_snap = *(it - 1);
+            if (owner_snap >= bgen) {
+                obj.deadlists[owner_snap].push_back({lba, pba, bgen, dgen});
+                return;
+            }
+        }
+        orphan.push_back({lba, pba, bgen, dgen});
+    });
+    for (const auto& e : orphan) {
+        obj.history.erase(e.lba_au, e.pba_au, e.birth_gen, e.death_gen);
+    }
+}
 
 bool Store::Impl::apply_replay_record(
     const MetaRecord& rec, ReplayState& state
@@ -177,6 +207,9 @@ bool Store::Impl::apply_replay_record(
         auto it = objects_.find(rec.obj_id);
         if (it != objects_.end()) {
             auto& obj = it->second;
+            if (state.compacted_history_objs.erase(rec.obj_id) > 0) {
+                rebuild_obj_deadlists(obj);
+            }
             uint32_t sg = static_cast<uint32_t>(rec.aux0);
             auto sit =
                 std::find(obj.alive_snaps.begin(), obj.alive_snaps.end(), sg);
@@ -216,6 +249,7 @@ bool Store::Impl::apply_replay_record(
         uint32_t bgen = static_cast<uint32_t>(rec.aux0);
         uint32_t dgen = static_cast<uint32_t>(rec.aux1);
         obj.history.insert(rec.lba_au, rec.pba_au, bgen, dgen, /*dedup=*/true);
+        state.compacted_history_objs.insert(rec.obj_id);
         break;
     }
     case MetaOp::LINK_NEXT_SEG:
@@ -586,6 +620,13 @@ Store::Impl::replay_meta_log(rawio::Queue& q, const Superblock& sb) {
             }
             if (status == DataVerifyStatus::Mismatch)
                 co_return false;
+        }
+    }
+
+    for (uint32_t oid : state.compacted_history_objs) {
+        auto oit = objects_.find(oid);
+        if (oit != objects_.end()) {
+            rebuild_obj_deadlists(oit->second);
         }
     }
 
