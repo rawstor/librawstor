@@ -9,6 +9,7 @@
 #include <rawstd/gpp.hpp>
 #include <rawstd/logging.h>
 #include <rawstd/uuid.h>
+#include <rawstd/zero.h>
 
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -883,10 +884,6 @@ namespace {
 // event loop keeps serving other requests between blocks.
 constexpr size_t copy_block_size = 1u << 20;
 
-bool all_zero(const char* data, size_t size) {
-    return size == 0 || (data[0] == 0 && memcmp(data, data + 1, size - 1) == 0);
-}
-
 // Copies `source` to a new file `target`, synced before it returns. The
 // copy keeps the source's holes: it is the source's size first, and a block
 // that reads back as zeros is never written.
@@ -923,7 +920,7 @@ rawstd::Task<void> copy_blocks(
                 // The source ended before its size said it would.
                 RAWSTD_THROW_SYSTEM_ERROR(EIO);
             }
-            if (!all_zero(block.data(), got)) {
+            if (!rawstd_buffer_is_zero(block.data(), got)) {
                 size_t done = 0;
                 while (done < got) {
                     done += co_await queue.pwrite(

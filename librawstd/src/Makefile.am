@@ -57,7 +57,7 @@ librawstd_la_SOURCES = $(top_srcdir)/librawstd/include/rawstd/caspaxos.hpp \
                        uri.cpp \
                        uuid.c \
                        uuid_internals.h \
-                       zero.cpp
+                       zero.c
 
 nodist_librawstd_la_SOURCES = \
     $(top_builddir)/librawstd/include/rawstd/logging_config.h

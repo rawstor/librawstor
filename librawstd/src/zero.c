@@ -1,7 +1,10 @@
 #include <rawstd/zero.h>
 
-#include <cstdint>
-#include <cstring>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef bool (*AccelFn)(const void*, size_t);
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
@@ -9,22 +12,20 @@
 #include <arm_neon.h>
 #endif
 
-namespace {
-
-inline uint64_t load_u64_unaligned(const uint8_t* p) noexcept {
+static inline uint64_t load_u64_unaligned(const uint8_t* p) {
     uint64_t v;
-    std::memcpy(&v, p, sizeof(v));
+    memcpy(&v, p, sizeof(v));
     return v;
 }
 
-inline uint32_t load_u32_unaligned(const uint8_t* p) noexcept {
+static inline uint32_t load_u32_unaligned(const uint8_t* p) {
     uint32_t v;
-    std::memcpy(&v, p, sizeof(v));
+    memcpy(&v, p, sizeof(v));
     return v;
 }
 
-bool buffer_is_zero_int_lt256(const void* buf, size_t len) noexcept {
-    const auto* b = static_cast<const uint8_t*>(buf);
+static bool buffer_is_zero_int_lt256(const void* buf, size_t len) {
+    const uint8_t* b = (const uint8_t*)buf;
     if (len <= 3) {
         return true; // sample3 already verified all <= 3 bytes
     }
@@ -33,11 +34,9 @@ bool buffer_is_zero_int_lt256(const void* buf, size_t len) noexcept {
     }
 
     uint64_t t = load_u64_unaligned(b) | load_u64_unaligned(b + len - 8);
-    const uintptr_t addr = reinterpret_cast<uintptr_t>(b);
-    const auto* p =
-        reinterpret_cast<const uint8_t*>((addr + 8) & ~uintptr_t{7});
-    const auto* e =
-        reinterpret_cast<const uint8_t*>((addr + len - 1) & ~uintptr_t{7});
+    const uintptr_t addr = (uintptr_t)b;
+    const uint8_t* p = (const uint8_t*)((addr + 8) & ~(uintptr_t)7);
+    const uint8_t* e = (const uint8_t*)((addr + len - 1) & ~(uintptr_t)7);
     while (p < e) {
         t |= load_u64_unaligned(p);
         p += 8;
@@ -47,14 +46,12 @@ bool buffer_is_zero_int_lt256(const void* buf, size_t len) noexcept {
 
 #if !defined(__x86_64__) && !defined(_M_X64) &&                                \
     !(defined(__aarch64__) && defined(__ARM_NEON))
-bool buffer_is_zero_int_ge256(const void* buf, size_t len) noexcept {
-    const auto* b = static_cast<const uint8_t*>(buf);
+static bool buffer_is_zero_int_ge256(const void* buf, size_t len) {
+    const uint8_t* b = (const uint8_t*)buf;
     uint64_t t = load_u64_unaligned(b) | load_u64_unaligned(b + len - 8);
-    const uintptr_t addr = reinterpret_cast<uintptr_t>(b);
-    const auto* p =
-        reinterpret_cast<const uint8_t*>((addr + 8) & ~uintptr_t{7});
-    const auto* e =
-        reinterpret_cast<const uint8_t*>((addr + len - 1) & ~uintptr_t{7});
+    const uintptr_t addr = (uintptr_t)b;
+    const uint8_t* p = (const uint8_t*)((addr + 8) & ~(uintptr_t)7);
+    const uint8_t* e = (const uint8_t*)((addr + len - 1) & ~(uintptr_t)7);
 
     t |= load_u64_unaligned(e - 56) | load_u64_unaligned(e - 48) |
          load_u64_unaligned(e - 40) | load_u64_unaligned(e - 32) |
@@ -78,18 +75,17 @@ bool buffer_is_zero_int_ge256(const void* buf, size_t len) noexcept {
 
 #if defined(__x86_64__) || defined(_M_X64)
 
-#define RAWSTD_SSE_REASSOC_BARRIER(vec0, vec1) asm("" : "+x"(vec0), "+x"(vec1))
+#define RAWSTD_SSE_REASSOC_BARRIER(vec0, vec1)                                 \
+    __asm__("" : "+x"(vec0), "+x"(vec1))
 
-__attribute__((target("sse2"))) bool
-buffer_zero_sse2(const void* buf, size_t len) noexcept {
-    const auto* b = static_cast<const uint8_t*>(buf);
-    __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b));
-    __m128i w = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + len - 16));
-    const uintptr_t addr = reinterpret_cast<uintptr_t>(b);
-    const auto* p =
-        reinterpret_cast<const __m128i*>((addr + 16) & ~uintptr_t{15});
-    const auto* e =
-        reinterpret_cast<const __m128i*>((addr + len - 1) & ~uintptr_t{15});
+__attribute__((target("sse2"))) static bool
+buffer_zero_sse2(const void* buf, size_t len) {
+    const uint8_t* b = (const uint8_t*)buf;
+    __m128i v = _mm_loadu_si128((const __m128i*)(b));
+    __m128i w = _mm_loadu_si128((const __m128i*)(b + len - 16));
+    const uintptr_t addr = (uintptr_t)b;
+    const __m128i* p = (const __m128i*)((addr + 16) & ~(uintptr_t)15);
+    const __m128i* e = (const __m128i*)((addr + len - 1) & ~(uintptr_t)15);
     const __m128i zero = _mm_setzero_si128();
 
     v = _mm_or_si128(v, _mm_load_si128(&e[-1]));
@@ -129,17 +125,14 @@ buffer_zero_sse2(const void* buf, size_t len) noexcept {
     return _mm_movemask_epi8(_mm_cmpeq_epi8(v, zero)) == 0xFFFF;
 }
 
-__attribute__((target("avx2"))) bool
-buffer_zero_avx2(const void* buf, size_t len) noexcept {
-    const auto* b = static_cast<const uint8_t*>(buf);
-    __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b));
-    __m256i w =
-        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + len - 32));
-    const uintptr_t addr = reinterpret_cast<uintptr_t>(b);
-    const auto* p =
-        reinterpret_cast<const __m256i*>((addr + 32) & ~uintptr_t{31});
-    const auto* e =
-        reinterpret_cast<const __m256i*>((addr + len - 1) & ~uintptr_t{31});
+__attribute__((target("avx2"))) static bool
+buffer_zero_avx2(const void* buf, size_t len) {
+    const uint8_t* b = (const uint8_t*)buf;
+    __m256i v = _mm256_loadu_si256((const __m256i*)(b));
+    __m256i w = _mm256_loadu_si256((const __m256i*)(b + len - 32));
+    const uintptr_t addr = (uintptr_t)b;
+    const __m256i* p = (const __m256i*)((addr + 32) & ~(uintptr_t)31);
+    const __m256i* e = (const __m256i*)((addr + len - 1) & ~(uintptr_t)31);
     const __m256i zero = _mm256_setzero_si256();
 
     v = _mm256_or_si256(v, _mm256_load_si256(&e[-1]));
@@ -156,9 +149,8 @@ buffer_zero_avx2(const void* buf, size_t len) noexcept {
 
     for (; p < e - 7; p += 8) {
         if (__builtin_expect(
-                static_cast<uint32_t>(
-                    _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, zero))
-                ) != 0xFFFFFFFFu,
+                (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, zero)) !=
+                    0xFFFFFFFFu,
                 0
             )) {
             return false;
@@ -178,14 +170,11 @@ buffer_zero_avx2(const void* buf, size_t len) noexcept {
         v = _mm256_or_si256(v, w);
     }
 
-    return static_cast<uint32_t>(
-               _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, zero))
-           ) == 0xFFFFFFFFu;
+    return (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, zero)) ==
+           0xFFFFFFFFu;
 }
 
-using AccelFn = bool (*)(const void*, size_t) noexcept;
-
-AccelFn select_accel() noexcept {
+static AccelFn select_accel(void) {
     __builtin_cpu_init();
     if (__builtin_cpu_supports("avx2")) {
         return buffer_zero_avx2;
@@ -195,19 +184,19 @@ AccelFn select_accel() noexcept {
 
 #elif defined(__aarch64__) && defined(__ARM_NEON)
 
-#define RAWSTD_NEON_REASSOC_BARRIER(vec0, vec1) asm("" : "+w"(vec0), "+w"(vec1))
+#define RAWSTD_NEON_REASSOC_BARRIER(vec0, vec1)                                \
+    __asm__("" : "+w"(vec0), "+w"(vec1))
 
-bool buffer_zero_neon(const void* buf, size_t len) noexcept {
-    const auto* b = static_cast<const uint8_t*>(buf);
+static bool buffer_zero_neon(const void* buf, size_t len) {
+    const uint8_t* b = (const uint8_t*)buf;
     uint32x4_t t0 = vorrq_u32(
         vreinterpretq_u32_u8(vld1q_u8(b)),
         vreinterpretq_u32_u8(vld1q_u8(b + len - 16))
     );
-    const uintptr_t addr = reinterpret_cast<uintptr_t>(b);
-    const auto* p =
-        reinterpret_cast<const uint32x4_t*>((addr + 16) & ~uintptr_t{15});
-    const auto* e =
-        reinterpret_cast<const uint32x4_t*>((addr + len - 1) & ~uintptr_t{15});
+    const uintptr_t addr = (uintptr_t)b;
+    const uint32x4_t* p = (const uint32x4_t*)((addr + 16) & ~(uintptr_t)15);
+    const uint32x4_t* e =
+        (const uint32x4_t*)((addr + len - 1) & ~(uintptr_t)15);
 
     uint32x4_t t1 = vorrq_u32(e[-7], e[-6]);
     uint32x4_t t2 = vorrq_u32(e[-5], e[-4]);
@@ -240,29 +229,28 @@ bool buffer_zero_neon(const void* buf, size_t len) noexcept {
     return vmaxvq_u32(t0) == 0;
 }
 
-using AccelFn = bool (*)(const void*, size_t) noexcept;
-
-AccelFn select_accel() noexcept {
+static AccelFn select_accel(void) {
     return buffer_zero_neon;
 }
 
 #else
 
-using AccelFn = bool (*)(const void*, size_t) noexcept;
-
-AccelFn select_accel() noexcept {
+static AccelFn select_accel(void) {
     return buffer_is_zero_int_ge256;
 }
 
 #endif
 
-} // namespace
-
-extern "C" {
+static _Atomic(AccelFn) accel_fn;
 
 bool rawstd_buffer_is_zero_ge256(const void* buf, size_t len) {
-    static const AccelFn accel = select_accel();
-    return accel(buf, len);
+    AccelFn fn = atomic_load_explicit(&accel_fn, memory_order_relaxed);
+    if (fn == NULL) {
+        // Racing threads all pick the same function, so a lost store is fine.
+        fn = select_accel();
+        atomic_store_explicit(&accel_fn, fn, memory_order_relaxed);
+    }
+    return fn(buf, len);
 }
 
 bool rawstd_buffer_is_zero_lt256(const void* buf, size_t len) {
@@ -273,7 +261,7 @@ bool rawstd_buffer_is_zero_ool(const void* buf, size_t len) {
     if (len == 0) {
         return true;
     }
-    if (!rawstd_buffer_is_zero_sample3(static_cast<const uint8_t*>(buf), len)) {
+    if (!rawstd_buffer_is_zero_sample3((const uint8_t*)buf, len)) {
         return false;
     }
     if (len >= 256) {
@@ -281,5 +269,3 @@ bool rawstd_buffer_is_zero_ool(const void* buf, size_t len) {
     }
     return buffer_is_zero_int_lt256(buf, len);
 }
-
-} // extern "C"
