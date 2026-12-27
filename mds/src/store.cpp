@@ -3793,17 +3793,15 @@ bool uuid_in(const std::vector<RawstdUUID>& ids, const RawstdUUID& id) {
 /*
  * The members of one chunk of a version that is to be registered. A mark
  * tells a copy of the version from one a chunk move failed to make, so only
- * marked copies join it. The database's members stand, unless a marked copy
- * shows it is behind: then those the scan has not seen to be without a copy
- * stay. `read` are the OSTs that would have shown one. A version the database
- * has `committed`, with neither a member nor a mark for the chunk, takes the
- * copies there are; without that a chunk with no mark is left without members,
- * as nothing tells its copies to be the version's data.
+ * marked copies join it: a chunk with neither a mark nor a member of the
+ * database's is left without members. The database's members stand, unless a
+ * marked copy shows it is behind: then those the scan has not seen to be
+ * without a copy stay. `read` are the OSTs that would have shown one.
  */
 std::vector<RawstdUUID> version_members(
     const std::vector<RawstdUUID>& saved,
     const std::vector<ScannedVersion::Copy>& scanned,
-    const std::vector<RawstdUUID>& read, bool committed
+    const std::vector<RawstdUUID>& read
 ) {
     std::vector<RawstdUUID> marked;
     std::vector<RawstdUUID> all;
@@ -3814,7 +3812,7 @@ std::vector<RawstdUUID> version_members(
         }
     }
     if (saved.empty()) {
-        return committed && marked.empty() ? all : marked;
+        return marked;
     }
     if (std::all_of(marked.begin(), marked.end(), [&](const RawstdUUID& ost) {
             return uuid_in(saved, ost);
@@ -4687,7 +4685,7 @@ void ObjectStore::_restore_version(
             );
         });
         std::vector<RawstdUUID> members =
-            version_members(saved_slots, copies, read, database);
+            version_members(saved_slots, copies, read);
         std::sort(
             members.begin(), members.end(),
             [](const RawstdUUID& a, const RawstdUUID& b) {

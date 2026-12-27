@@ -2168,11 +2168,15 @@ TEST_F(
     const RawstdUUID ost = make_id();
     const RawstdUUID version_id = make_id();
 
-    store.reconstruct(
-        {copy_with_versions(ost, id, 0, {{version_id, 2 * chunk_size}}),
-         copy_with_versions(ost, id, chunk_size, {{version_id, 0}})}
-    );
-    EXPECT_EQ(errno_of([&] { store.open(id, version_id); }), EIO);
+    const std::vector<ScanRecord> scan = {
+        copy_with_versions(ost, id, 0, {{version_id, 2 * chunk_size}}),
+        copy_with_versions(ost, id, chunk_size, {{version_id, 0}})
+    };
+    // The second scan finds the version in the database, with the hole.
+    for (int i = 0; i < 2; ++i) {
+        store.reconstruct(scan);
+        EXPECT_EQ(errno_of([&] { store.open(id, version_id); }), EIO) << i;
+    }
 }
 
 // A mark the first scan did not reach counts for the next one.
