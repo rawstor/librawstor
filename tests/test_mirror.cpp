@@ -3438,7 +3438,7 @@ TEST(MirrorResyncTest, dirty_gate_keeps_the_owner_of_another_writers_resync) {
 // syncing under its name and nobody sweeps. Another writer that goes on
 // restarts the heal once the lease is over, keeping the copy in the quorum.
 TEST(MirrorResyncTest, a_vanished_healer_is_replaced_by_a_writer_that_goes_on) {
-    ScopedLease lease(50, 300);
+    ScopedLease lease(2000, 300);
     Queue queue(16);
     Members members(3, "00000000-0000-7000-8000-0000000000e6");
     RawstorObjectSpec spec{
@@ -4024,7 +4024,7 @@ TEST(FileMetaTest, a_session_of_a_removed_copy_leaves_the_new_one_alone) {
 }
 
 TEST(MirrorResyncTest, a_released_heal_is_taken_over_by_a_writer_that_goes_on) {
-    ScopedLease lease(50, 30000);
+    ScopedLease lease(2000, 30000);
     Queue queue(16);
     Members members(3, "00000000-0000-7000-8000-0000000000ee");
     RawstorObjectSpec spec{
