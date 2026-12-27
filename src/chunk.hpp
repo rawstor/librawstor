@@ -590,13 +590,16 @@ public:
         const RawstdUUID& published = {}
     );
 
+    // A chunk opened with `replaces` takes the place of a superseded one: it
+    // follows the members' registers, a forced open too.
     static rawstd::Task<std::unique_ptr<Chunk>> create(
         rawio::Queue& queue, const std::vector<rawstd::URI>& locations,
         const RawstdUUID& id, uint64_t offset, int flags,
         const RawstdUUID& version_id,
         std::optional<rawstd::URI> mds = std::nullopt,
         const RawstdUUID& published = {}, unsigned int followed = 0,
-        std::optional<rawstd::URI> excluded = std::nullopt
+        std::optional<rawstd::URI> excluded = std::nullopt,
+        bool replaces = false
     );
 
     Chunk(
@@ -634,9 +637,8 @@ public:
 
     // Set once the chunk's membership is no longer the one this Chunk was
     // opened on: it takes no write, and the chunk is to be opened anew.
-    // Opens the live chunk anew, to replace this superseded one: on the
-    // members the MDS has published, with the access this one was opened
-    // with.
+    // Opens the live chunk anew, to replace this superseded one, with the
+    // access this one was opened with.
     rawstd::Task<std::unique_ptr<Chunk>> reopen() const;
     bool superseded() const noexcept;
 

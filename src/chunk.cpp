@@ -1952,7 +1952,7 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     const RawstdUUID& id, uint64_t offset, int flags,
     const RawstdUUID& version_id, std::optional<rawstd::URI> mds,
     const RawstdUUID& published, unsigned int followed,
-    std::optional<rawstd::URI> excluded
+    std::optional<rawstd::URI> excluded, bool replaces
 ) {
     if ((flags & ~(RAWSTOR_READONLY | RAWSTOR_FORCE)) != 0 ||
         (!rawstd_uuid_is_nil(&version_id) && (flags & RAWSTOR_READONLY) == 0)) {
@@ -1973,10 +1973,12 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
                   rawstd_uuid_is_nil(&version_id) &&
                   (locations.size() > 1 || mds);
     // Whether the members' registers may name another membership to open:
-    // the live chunk of an `mds` object, opened to be trusted.
-    const bool follows = mds && rawstd_uuid_is_nil(&version_id) &&
-                         (flags & (RAWSTOR_FORCE | RAWSTOR_READONLY)) !=
-                             (RAWSTOR_FORCE | RAWSTOR_READONLY);
+    // the live chunk of an `mds` object, opened to be trusted or to replace
+    // one. A forced open otherwise reads the members as they are.
+    const bool forced = (flags & (RAWSTOR_FORCE | RAWSTOR_READONLY)) ==
+                        (RAWSTOR_FORCE | RAWSTOR_READONLY);
+    const bool follows =
+        mds && rawstd_uuid_is_nil(&version_id) && (!forced || replaces);
     std::shared_ptr<MirrorControl> control;
     std::shared_ptr<MirrorControl> other;
     if (shared) {
@@ -2158,7 +2160,7 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
             membership->membership.phase == RAWSTOR_OBJECT_PHASE_SETTLED
                 ? membership->membership.revision
                 : published,
-            followed + 1, std::move(excluded)
+            followed + 1, std::move(excluded), replaces
         );
     }
     if (!reachable) {
@@ -2395,7 +2397,7 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
         }
         co_return co_await create(
             queue, locations, id, offset, flags, version_id, chunk->_mds,
-            published, followed + 1, chunk->_excluded
+            published, followed + 1, chunk->_excluded, replaces
         );
     }
 
@@ -3507,21 +3509,13 @@ const std::vector<rawstd::URI>& Chunk::locations() const noexcept {
 }
 
 rawstd::Task<std::unique_ptr<Chunk>> Chunk::reopen() const {
-    std::vector<rawstd::URI> members = locations();
-    RawstdUUID published{};
-    if (_mds) {
-        const mds::WireChunkMembership record = co_await _resolve_membership(
-            _queue, *_mds, _id, _offset, RawstdUUID{}
-        );
-        members = member_locations(record);
-        if (record.membership.phase == RAWSTOR_OBJECT_PHASE_SETTLED) {
-            published = record.membership.revision;
-        }
-    }
     const int flags =
         (_readonly ? RAWSTOR_READONLY : 0) | (_skip_quorum ? RAWSTOR_FORCE : 0);
+    // From the members this one has: the open follows what their registers
+    // name.
     co_return co_await create(
-        _queue, members, _id, _offset, flags, RawstdUUID{}, _mds, published
+        _queue, locations(), _id, _offset, flags, RawstdUUID{}, _mds,
+        RawstdUUID{}, 0, std::nullopt, true
     );
 }
 
