@@ -594,7 +594,7 @@ rawstd::DetachedTask Client::_recv_pump(std::weak_ptr<Client> weak, int fd) {
                 rawstd::DetachedTask::rethrow_if_pending();
                 break;
             }
-            case RAWSTOR_CMD_MARK_VERSION: {
+            case RAWSTOR_CMD_COMMIT_VERSION: {
                 RawstorFrameBasicPayload basic;
                 co_await recv_frame(
                     stream, &basic, sizeof(basic), fd, "request payload"
@@ -611,7 +611,7 @@ rawstd::DetachedTask Client::_recv_pump(std::weak_ptr<Client> weak, int fd) {
                     );
                     break;
                 }
-                _mark_version(weak, head, basic);
+                _commit_version(weak, head, basic);
                 rawstd::DetachedTask::rethrow_if_pending();
                 break;
             }
@@ -1423,8 +1423,8 @@ rawstd::DetachedTask Client::_set_owner(
     }
 }
 
-// MARK_VERSION of the version `payload` names.
-rawstd::DetachedTask Client::_mark_version(
+// COMMIT_VERSION of the version `payload` names.
+rawstd::DetachedTask Client::_commit_version(
     std::weak_ptr<Client> weak, RawstorFrameHead head,
     RawstorFrameBasicPayload payload
 ) {
@@ -1444,7 +1444,7 @@ rawstd::DetachedTask Client::_mark_version(
             client->_queue, client->_server.locations(),
             client->_server.meta_cache(),
             [&](rawstor::Slot& slot) -> rawstd::Task<void> {
-                co_await slot.mark_version(
+                co_await slot.commit_version(
                     uuid, payload.offset, version_id, payload.val
                 );
             }
@@ -1456,7 +1456,7 @@ rawstd::DetachedTask Client::_mark_version(
     bool send_failed = false;
     try {
         co_await client->_send_response(
-            RAWSTOR_CMD_MARK_VERSION, head.cid, result, 0
+            RAWSTOR_CMD_COMMIT_VERSION, head.cid, result, 0
         );
     } catch (const std::exception& e) {
         rawstd_error("%s\n", e.what());

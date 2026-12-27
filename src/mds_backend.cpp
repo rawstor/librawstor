@@ -1751,7 +1751,7 @@ rawstd::Task<void> Backend::create_version(
     }
 
     if (!error) {
-        co_await _mark_version(copies, layout.logical_size);
+        co_await _commit_version(copies, layout.logical_size);
         co_return;
     }
     // Nothing was copied: the call may be retried as it is.
@@ -1766,7 +1766,7 @@ rawstd::Task<void> Backend::create_version(
      */
     if (unknown) {
         if (co_await _is_registered(id, version_id)) {
-            co_await _mark_version(copies, layout.logical_size);
+            co_await _commit_version(copies, layout.logical_size);
             co_return;
         }
     } else {
@@ -1806,10 +1806,10 @@ rawstd::Task<void> Backend::create_version(
 // Marks the copies of the version just registered (docs/mds.md, "A version the
 // database lost"). The version is there whatever becomes of the marks.
 rawstd::Task<void>
-Backend::_mark_version(const std::vector<Target>& copies, uint64_t size) {
+Backend::_commit_version(const std::vector<Target>& copies, uint64_t size) {
     for (const Target& t : copies) {
         try {
-            co_await t.mark_version(_queue, size);
+            co_await t.commit_version(_queue, size);
         } catch (const std::system_error& e) {
             rawstd_warning("Version mark: %s\n", e.what());
         }

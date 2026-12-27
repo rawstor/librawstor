@@ -29,7 +29,7 @@ numbers its stages separately.
 | `OBJ_BEGIN_VERSION` / `OBJ_COMMIT_VERSION` / `OBJ_REMOVE_VERSION` / `LIST_VERSIONS` | 2 | ✅ | `mds/src/client.cpp`, `src/mds_backend.cpp` |
 | Client-generated `version_id`, CoW in descending chunk order | 2 | ✅ | `src/mds_backend.cpp` |
 | Write barrier across a version: `FREEZE`/`THAW` on every DATA member of every chunk, with a lease | 2 | ✅ | `ost/src/freeze_gate.cpp`, `src/target.cpp`, `src/mds_backend.cpp` |
-| Native copies marked as registered (`MARK_VERSION`) | 2 | ✅ | `src/mds_backend.cpp`, `src/chunk_move.cpp` |
+| Commit marks on native copies (`COMMIT_VERSION`) | 2 | ✅ | `src/mds_backend.cpp`, `src/chunk_move.cpp` |
 | Native CoW: `zfs://` | 2 | ✅ | `src/zfs_backend.cpp` |
 | Native CoW: `lvm://` (classic snapshot) | 2 | ✅ | `src/lvm_backend.cpp` |
 | Native CoW: `lvm://` (thin) | 2 | ❌ | — |
@@ -926,12 +926,12 @@ of one member may be connected to any of them.
 The MDS registers only versions whose barrier held. The OSTs do not know
 which of their native copies those are: a `rawstor version create` that failed
 or was abandoned may have left some behind. So once `OBJ_COMMIT_VERSION` has
-registered a version, the client marks each of its copies (`MARK_VERSION`), and
-a chunk move marks the copies it makes, asking the MDS for the size. The mark
-records the logical size of the object the version is of, which the copies do
-not tell: a `registered` file in a `file://` version's directory, the
-`rawstor.registered=<size>` tag of an LVM snapshot and the
-`rawstor:registered` property of a ZFS one; `META` of the version reports it.
+registered a version, the client sets a commit mark on each of its copies
+(`COMMIT_VERSION`), and a chunk move marks the copies it makes, asking the MDS
+for the size. The mark records the logical size of the object the version is of, which the copies do
+not tell: a `committed` file in a `file://` version's directory, the
+`rawstor.committed=<size>` tag of an LVM snapshot and the
+`rawstor:committed` property of a ZFS one; `META` of the version reports it.
 
 `--reconstruct` lists the versions of every copy it scans (`LIST_VERSIONS` and
 `META`) and registers, for each object it rebuilds:

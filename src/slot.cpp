@@ -1409,7 +1409,7 @@ rawstd::Task<void> Slot::create_version(
     }
 }
 
-rawstd::Task<void> Slot::mark_version(
+rawstd::Task<void> Slot::commit_version(
     const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id,
     uint64_t size
 ) {
@@ -1422,7 +1422,7 @@ rawstd::Task<void> Slot::mark_version(
 
     try {
         co_await _with_retry(
-            func_name, trace_event, &Backend::mark_version, id, offset,
+            func_name, trace_event, &Backend::commit_version, id, offset,
             version_id, size
         );
         _finish(t_call);

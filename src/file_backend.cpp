@@ -238,7 +238,7 @@ unlink_if_there(rawio::Queue& queue, const std::string& path) {
 
 // The mark of a registered version, a file in its directory: the size of the
 // object the version is of, in decimal.
-const char* const mark_name = "registered";
+const char* const committed_name = "committed";
 
 // Removes the partial files in a version's directory: they are no part of a
 // version, and would keep the directory from being replaced or removed. True
@@ -252,7 +252,7 @@ remove_partial_files(rawio::Queue& queue, const std::string& version_dir) {
         std::string name = entry.path().filename().string();
         if (name.rfind("data.partial.", 0) == 0 ||
             name.rfind("meta.partial.", 0) == 0 ||
-            name.rfind(std::string(mark_name) + ".partial.", 0) == 0) {
+            name.rfind(std::string(committed_name) + ".partial.", 0) == 0) {
             partial.push_back(entry.path());
         }
     }
@@ -806,7 +806,7 @@ rawstd::Task<std::vector<RawstorObjectMeta>> Backend::meta(
     if (!rawstd_uuid_is_nil(&version_id)) {
         const std::string mark =
             get_target_dir(location_path, uuid_string, offset, version_id) +
-            "/" + mark_name;
+            "/" + committed_name;
         // No mark, or one cut short before its content was written.
         std::ifstream in(mark);
         uint64_t size = 0;
@@ -1096,8 +1096,9 @@ rawstd::Task<void> Backend::remove_version(
     );
     found = co_await remove_partial_files(_queue, version_dir) || found;
     // The mark goes first: what is left of a removed version is not marked.
-    found = co_await unlink_if_there(_queue, version_dir + "/" + mark_name) ||
-            found;
+    found =
+        co_await unlink_if_there(_queue, version_dir + "/" + committed_name) ||
+        found;
     found = co_await unlink_if_there(_queue, version_dir + "/data") || found;
     found = co_await unlink_if_there(_queue, version_dir + "/meta") || found;
     if (rmdir(version_dir.c_str()) == 0) {
@@ -1114,7 +1115,7 @@ rawstd::Task<void> Backend::remove_version(
     co_return;
 }
 
-rawstd::Task<void> Backend::mark_version(
+rawstd::Task<void> Backend::commit_version(
     const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id,
     uint64_t size
 ) {
@@ -1134,7 +1135,7 @@ rawstd::Task<void> Backend::mark_version(
     // Written aside, under a name of this attempt's own, and renamed: a mark
     // is there whole or not at all, however many requests make it at once.
     static std::atomic<uint64_t> counter{0};
-    const std::string mark = version_dir + "/" + mark_name;
+    const std::string mark = version_dir + "/" + committed_name;
     const std::string partial = mark + ".partial." + std::to_string(getpid()) +
                                 "." + std::to_string(counter.fetch_add(1));
     int fd = co_await _queue.open(

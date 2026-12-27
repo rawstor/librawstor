@@ -30,7 +30,7 @@ namespace {
 const char* const rawstor_property = "rawstor:meta";
 // The mark of a registered version, set on its snapshot only: the size of the
 // object the version is of.
-const char* const registered_property = "rawstor:registered";
+const char* const committed_property = "rawstor:committed";
 
 std::string parse_parent_dataset(const rawstd::URI& location) {
     if (location.scheme() != "zfs") {
@@ -540,7 +540,7 @@ rawstd::Task<std::vector<RawstorObjectMeta>> Backend::meta(
     ret.accepted = accepted;
     if (!rawstd_uuid_is_nil(&version_id)) {
         std::vector<std::string> argv = {"zfs",  "get",   "-H",
-                                         "-o",   "value", registered_property,
+                                         "-o",   "value", committed_property,
                                          dataset};
         std::string value =
             co_await rawstor::run_command_capture(_queue, std::move(argv));
@@ -702,7 +702,7 @@ rawstd::Task<void> Backend::create_version(
     }
 }
 
-rawstd::Task<void> Backend::mark_version(
+rawstd::Task<void> Backend::commit_version(
     const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id,
     uint64_t size
 ) {
@@ -716,7 +716,7 @@ rawstd::Task<void> Backend::mark_version(
     }
 
     std::string prop =
-        std::string(registered_property) + "=" + std::to_string(size);
+        std::string(committed_property) + "=" + std::to_string(size);
     std::vector<std::string> argv = {"zfs", "set", prop, snapshot};
     try {
         co_await rawstor::run_command(_queue, std::move(argv));

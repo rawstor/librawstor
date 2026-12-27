@@ -87,7 +87,7 @@ uint32_t member_permission(RawstorCommandType command, uint64_t flags) {
     case RAWSTOR_CMD_ALLOCATE:
     case RAWSTOR_CMD_RELEASE:
     case RAWSTOR_CMD_CREATE_VERSION:
-    case RAWSTOR_CMD_MARK_VERSION:
+    case RAWSTOR_CMD_COMMIT_VERSION:
     case RAWSTOR_CMD_FREEZE:
     case RAWSTOR_CMD_THAW:
         return RAWSTOR_PERM_MANAGE;
@@ -120,7 +120,7 @@ bool provider_member(Type type, RawstorCommandType command) {
     case RAWSTOR_CMD_ALLOCATE:
     case RAWSTOR_CMD_RELEASE:
     case RAWSTOR_CMD_CREATE_VERSION:
-    case RAWSTOR_CMD_MARK_VERSION:
+    case RAWSTOR_CMD_COMMIT_VERSION:
     case RAWSTOR_CMD_FREEZE:
     case RAWSTOR_CMD_THAW:
     case RAWSTOR_CMD_SET_OWNER:

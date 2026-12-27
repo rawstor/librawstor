@@ -207,7 +207,7 @@ rawstd::Task<void> Backend::create_version(
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
 }
 
-rawstd::Task<void> Backend::mark_version(
+rawstd::Task<void> Backend::commit_version(
     const RawstdUUID&, uint64_t, const RawstdUUID&, uint64_t
 ) {
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);

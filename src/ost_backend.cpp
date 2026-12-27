@@ -147,11 +147,11 @@ rawstd::Task<void> Backend::set_version(
     return _wire_set_version(session_id, object_id, offset, version_id);
 }
 
-rawstd::Task<void> Backend::mark_version(
+rawstd::Task<void> Backend::commit_version(
     const RawstdUUID& id, uint64_t offset, const RawstdUUID& version_id,
     uint64_t size
 ) {
-    return _wire_mark_version(id, offset, version_id, size);
+    return _wire_commit_version(id, offset, version_id, size);
 }
 
 rawstd::Task<void> Backend::create_version(

@@ -1070,7 +1070,7 @@ TEST_F(DrainTest, the_versions_on_a_location_move_with_the_object) {
         std::vector<std::filesystem::path> marks;
         for (const auto& entry :
              std::filesystem::recursive_directory_iterator(_env.ost_store())) {
-            if (entry.path().filename() == "registered" &&
+            if (entry.path().filename() == "committed" &&
                 entry.path().parent_path().filename() == versions[0].first) {
                 marks.push_back(entry.path());
             }

@@ -738,7 +738,7 @@ rawstd::Task<void> ChunkMove::_copy_version(
         // not its source was.
         const uint64_t object_size =
             (co_await _mds->resolve_shape(_plan.object_id, version_id)).size;
-        co_await copy->mark_version(
+        co_await copy->commit_version(
             _plan.object_id, _plan.offset, version_id, object_size
         );
     } catch (...) {

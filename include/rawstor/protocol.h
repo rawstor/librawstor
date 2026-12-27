@@ -120,14 +120,15 @@ extern "C" {
  */
 #define RAWSTOR_CMD_LIST_VERSIONS 0x0e
 /*
- * Marks a native version the MDS has registered (docs/mds.md, "A version the
- * database lost"): rides RawstorFrameBasicPayload (object_id, offset = the
- * chunk, version_id, val = the logical size of the object the version is of,
- * never 0). META of a marked version reports it as `version_size`. ENOENT if
- * there is no such version; marking a marked one with the same size
- * succeeds. LVM keeps the first size and answers EEXIST to another.
+ * Sets the commit mark of a native version the MDS has registered
+ * (docs/mds.md, "A version the database lost"): rides RawstorFrameBasicPayload
+ * (object_id, offset = the chunk, version_id, val = the logical size of the
+ * object the version is of, never 0). META of a marked version reports it as
+ * `version_size`. ENOENT if there is no such version; marking a marked one with
+ * the same size succeeds. LVM keeps the first size and answers EEXIST to
+ * another.
  */
-#define RAWSTOR_CMD_MARK_VERSION 0x16
+#define RAWSTOR_CMD_COMMIT_VERSION 0x16
 /*
  * A session's clean departure from the object it set (Basic, unused): the
  * server closes it cleanly, and a copy with no session open for writing
@@ -741,7 +742,7 @@ struct RawstorFrameMetaPayload {
     /* The object's placement policy, as allocated; 0 for none. */
     uint64_t stripe_width;
     uint8_t failure_domain; /* RAWSTOR_OBJ_DOMAIN_* */
-    /* META of a marked version: the size MARK_VERSION gave; 0 otherwise. */
+    /* META of a marked version: the size COMMIT_VERSION gave; 0 otherwise. */
     uint64_t version_size;
 } RAWSTOR_PACKED;
 

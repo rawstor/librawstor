@@ -165,7 +165,7 @@ private:
         std::weak_ptr<Client> weak, RawstorFrameHead head,
         RawstorFrameBasicPayload payload
     );
-    static rawstd::DetachedTask _mark_version(
+    static rawstd::DetachedTask _commit_version(
         std::weak_ptr<Client> weak, RawstorFrameHead head,
         RawstorFrameBasicPayload payload
     );

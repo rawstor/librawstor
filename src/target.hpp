@@ -301,8 +301,8 @@ public:
     create_version(rawio::Queue& queue, bool frozen = false) const;
 
     // Marks the bound version on every URI of the target as a registered one
-    // of an object of `size` bytes (Backend::mark_version()).
-    rawstd::Task<void> mark_version(rawio::Queue& queue, uint64_t size) const;
+    // of an object of `size` bytes (Backend::commit_version()).
+    rawstd::Task<void> commit_version(rawio::Queue& queue, uint64_t size) const;
 
     // The write barrier of a consistent version (docs/mds.md, "Versions"):
     // on every DATA member of the target, stops new writes, waits for the

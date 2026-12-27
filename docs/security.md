@@ -353,7 +353,7 @@ OST commands:
 | `SYNC_PREPARE`, `SYNC_ACCEPT` (the chunk membership register, including witnesses) | `write` | — | yes |
 | `DISCARD`, `WRITE_ZEROES` with `UNMAP` | `write` | — | yes |
 | `WRITE_ZEROES` without `UNMAP` | `write` | — | yes |
-| `ALLOCATE`, `RELEASE`, `CREATE_VERSION`, `MARK_VERSION`, `FREEZE`, `THAW` | `manage` | — | yes |
+| `ALLOCATE`, `RELEASE`, `CREATE_VERSION`, `COMMIT_VERSION`, `FREEZE`, `THAW` | `manage` | — | yes |
 | `SET_OWNER` (records the owner in one member; `rawstor object transfer` sends it to every member) | — | — | yes |
 | `LIST` | `read`, filtered to the certificate account and readable objects | yes | yes |
 | `LOCATION_INFO` | — | yes | yes |
