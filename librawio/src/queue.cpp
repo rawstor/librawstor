@@ -3,7 +3,7 @@
 #include "config.h"
 
 #ifdef RAWIO_WITH_LIBURING
-#include "uring_queue.hpp"
+#include "backend.hpp"
 #else
 #include "libc_queue.hpp"
 #endif
@@ -17,7 +17,7 @@ Queue::Queue(unsigned int depth) : _depth(depth) {
 
 std::unique_ptr<Queue> Queue::create(unsigned int depth) {
 #ifdef RAWIO_WITH_LIBURING
-    return std::make_unique<rawio::uring::Queue>(depth);
+    return backend().create(depth);
 #else
     return std::make_unique<rawio::libc::Queue>(depth);
 #endif
@@ -25,7 +25,7 @@ std::unique_ptr<Queue> Queue::create(unsigned int depth) {
 
 const std::string& Queue::engine_name() {
 #ifdef RAWIO_WITH_LIBURING
-    return rawio::uring::Queue::engine_name();
+    return backend().engine_name();
 #else
     return rawio::libc::Queue::engine_name();
 #endif
@@ -33,7 +33,7 @@ const std::string& Queue::engine_name() {
 
 void Queue::setup_fd(int fd) {
 #ifdef RAWIO_WITH_LIBURING
-    rawio::uring::Queue::setup_fd(fd);
+    backend().setup_fd(fd);
 #else
     rawio::libc::Queue::setup_fd(fd);
 #endif

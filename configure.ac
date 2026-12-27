@@ -11,14 +11,15 @@ AC_PROG_CC
 AC_PROG_CXX
 
 LT_INIT
+AS_IF([test "x$enable_shared" != "xyes"], [
+    AC_MSG_ERROR([static builds are not supported: do not pass --disable-shared])
+])
 
 AC_CONFIG_MACRO_DIRS([m4])
 
-# rawstd::Stats::stddev() (librawstd/src/stats.cpp) uses std::sqrt(). A
-# shared build gets libm transitively via libstdc++'s own dependency, but
-# --disable-shared's static archives don't propagate that to consumers --
-# add -lm to LIBS globally so every binary's link line gets it, rather
-# than one static-only fixup per consumer (cli, ost, vhost, tests, ...).
+# rawstd::Stats::stddev() (librawstd/src/stats.cpp) uses std::sqrt(), and
+# librawstd is linked statically: add -lm to LIBS globally so every binary's
+# link line gets it.
 AC_SEARCH_LIBS([sqrt], [m])
 
 
@@ -112,16 +113,22 @@ AS_IF([test "x$enable_telemetry" = "xyes"], [
 AC_SUBST([LIBURING_MIN_VERSION], ["2.3"])
 
 AC_ARG_WITH([liburing], [AS_HELP_STRING([--without-liburing],
-    [disable support for liburing])],
+    [do not build the io_uring module])],
     [with_liburing=$withval],
     [with_liburing="yes"])
+AS_CASE([$with_liburing],
+    [yes|no], [],
+    [AC_MSG_ERROR([--with-liburing must be yes or no])]
+)
 AM_CONDITIONAL([WITH_LIBURING], [test "x$with_liburing" = "xyes"])
+AC_SUBST([PLUGIN_HOST_LDFLAGS], [""])
 AS_IF([test "x$with_liburing" = "xyes"], [
     PKG_CHECK_MODULES([LIBURING], [liburing >= $LIBURING_MIN_VERSION])
-    AC_SUBST([maybe_liburing], ["liburing"])
-    AC_DEFINE([RAWIO_WITH_LIBURING], 1, [Enable liburing integration])
-], [
-    AC_SUBST([maybe_liburing], [""])
+    AC_SEARCH_LIBS([dlopen], [dl])
+    AC_DEFINE([RAWIO_WITH_LIBURING], 1, [Load io_uring as a runtime module])
+    # An executable that links librawio statically has to export its symbols
+    # to the module.
+    AC_SUBST([PLUGIN_HOST_LDFLAGS], ["-export-dynamic"])
 ])
 
 

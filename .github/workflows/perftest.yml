@@ -13,9 +13,9 @@ jobs:
 
     strategy:
       matrix:
-        without-liburing:
-        - 
-        - --without-liburing
+        rawio:
+        - uring
+        - libc
         # Every object goes through an MDS (chunked and placed by it, one
         # copy per chunk) onto the one store registered with it: a local
         # directory the clients reach directly, or a rawstor-ost serving
@@ -31,18 +31,19 @@ jobs:
         numjobs:
         - 1
         include:
-        - packages: liburing-dev
-          without-liburing:
         - store: file:///tmp/objects
           backend: file
         - store: ost://127.0.0.1:7777
           backend: ost
 
+    env:
+      RAWSTOR_OPTS_RAWIO: ${{ matrix.rawio }}
+
     steps:
     - name: install dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y libxxhash-dev libssl-dev libsqlite3-dev libtool pkg-config ${{ matrix.packages }}
+        sudo apt-get install -y libxxhash-dev libssl-dev libsqlite3-dev libtool pkg-config liburing-dev
     - uses: actions/checkout@v7
       with:
         path: librawstor
@@ -52,9 +53,10 @@ jobs:
         pushd .
         cd ./librawstor
         ./autogen.sh
-        ./configure --disable-shared --disable-tests --without-python3 ${{ matrix.without-liburing }}
+        ./configure --disable-tests --without-python3
         make -j$(nproc)
         sudo make install
+        sudo ldconfig
         popd
     - uses: actions/checkout@v7
       with:
@@ -111,7 +113,7 @@ jobs:
     - name: fio
       run: |
         echo "# perftest" >> $GITHUB_STEP_SUMMARY
-        echo "## fio ${{ matrix.without-liburing }} ${{ matrix.backend }}" >> $GITHUB_STEP_SUMMARY
+        echo "## fio ${{ matrix.rawio }} ${{ matrix.backend }}" >> $GITHUB_STEP_SUMMARY
         echo "### bs=${{ matrix.bs }}, iodepth=${{ matrix.iodepth }}, numjobs=${{ matrix.numjobs }}" >> $GITHUB_STEP_SUMMARY
         ./librawstor/.github/tools/fio.sh \
           ${TARGET} \
@@ -125,7 +127,8 @@ jobs:
         echo '```' >> $GITHUB_STEP_SUMMARY
     - uses: actions/upload-artifact@v7
       with:
-        name: perftest${{ matrix.without-liburing }}-${{ matrix.backend }}-${{ matrix.bs }}-${{ matrix.iodepth }}-${{ matrix.numjobs }}
+        # The names the benchmark history is kept under.
+        name: perftest${{ matrix.rawio == 'libc' && '--without-liburing' || '' }}-${{ matrix.backend }}-${{ matrix.bs }}-${{ matrix.iodepth }}-${{ matrix.numjobs }}
         path: |
           ./fio.txt
           ./fio.json

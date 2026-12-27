@@ -81,8 +81,7 @@ test_all_SOURCES += object_env.cpp \
                     test_registration.cpp \
                     test_witness.cpp
 
-# The server libraries come before librawstor, which they take symbols from:
-# a static link (--disable-shared) resolves them left to right.
+# The server libraries come before librawstor, which they take symbols from.
 test_all_LDADD = $(top_builddir)/ost/src/libost.la \
                  $(top_builddir)/mds/src/libmds.la \
                  $(top_builddir)/mds/src/libmdsstore.la \

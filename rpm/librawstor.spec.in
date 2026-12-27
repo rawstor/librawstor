@@ -11,10 +11,19 @@ BuildRequires: liburing-devel >= @LIBURING_MIN_VERSION@
 BuildRequires: openssl-devel
 BuildRequires: sqlite-devel
 BuildRequires: systemd-rpm-macros
-Requires: liburing >= @LIBURING_MIN_VERSION@
+Recommends: %{name}-uring = %{version}-%{release}
 
 %description
 Rawstor client library.
+
+
+%package uring
+Summary: io_uring support for %{name}
+Requires: %{name} = %{version}-%{release}
+Requires: liburing >= @LIBURING_MIN_VERSION@
+
+%description uring
+io_uring support for %{name}.
 
 
 %package devel
@@ -168,6 +177,10 @@ fi
 %{_bindir}/rawstor
 %{_libdir}/librawstor.so.*
 %doc COPYING ChangeLog.md README.md docs
+
+%files uring
+%dir %{_libdir}/librawstor
+%{_libdir}/librawstor/librawio-uring.so
 
 %files devel
 %{_includedir}/*

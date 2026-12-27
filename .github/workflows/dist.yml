@@ -82,20 +82,18 @@ jobs:
 
     strategy:
       matrix:
-        without-liburing:
-        -
-        - --without-liburing
-        include:
-        - packages: liburing-dev
-          without-liburing:
+        rawio:
+        - uring
+        - libc
 
     env:
+      RAWSTOR_OPTS_RAWIO: ${{ matrix.rawio }}
       ASAN_OPTIONS: detect_odr_violation=0
     steps:
     - name: install dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y libxxhash-dev libssl-dev libsqlite3-dev libgtest-dev python3-build gcovr ${{ matrix.packages }}
+        sudo apt-get install -y libxxhash-dev libssl-dev libsqlite3-dev libgtest-dev python3-build gcovr liburing-dev
         pip install --user coverage
     - uses: actions/download-artifact@v8
       with:
@@ -111,25 +109,29 @@ jobs:
       run: |
         tar -xzf ${LIBRAWSTOR_TAR_GZ}
         cd ${LIBRAWSTOR}
-        ./configure --enable-asan --enable-coverage ${{ matrix.without-liburing }}
+        ./configure --enable-asan --enable-coverage
     - name: make
       run: |
         cd ${LIBRAWSTOR}
         make -j${nproc}
+    # The module is not installed: point at the one just built.
+    - name: use the io_uring module
+      run: |
+        echo "RAWSTOR_OPTS_RAWIO_URING_PLUGIN=${GITHUB_WORKSPACE}/${LIBRAWSTOR}/librawio/src/.libs/librawio-uring.so" >> $GITHUB_ENV
     - name: make test
       run: |
         cd ${LIBRAWSTOR}
         make test
     # One matrix leg is enough to report coverage from.
     - name: coverage report (C/C++)
-      if: matrix.without-liburing == ''
+      if: matrix.rawio == 'uring'
       run: |
         cd ${LIBRAWSTOR}
         gcovr --root . --cobertura ${GITHUB_WORKSPACE}/coverage-cpp.xml \
             --exclude '(.*/)?tests/.*' --exclude '(.*/)?3rdparty/.*' \
             --gcov-ignore-parse-errors=negative_hits.warn_once_per_file
     - name: coverage report (Python)
-      if: matrix.without-liburing == ''
+      if: matrix.rawio == 'uring'
       run: |
         cd ${LIBRAWSTOR}/pyrawstor
         export LD_PRELOAD="$(gcc -print-file-name=libasan.so):$(gcc -print-file-name=libstdc++.so)"
@@ -137,14 +139,14 @@ jobs:
         LD_LIBRARY_PATH=../src/.libs python3 -m coverage run --source=rawstor --omit='rawstor/librawstor/*,rawstor/libpki/*' -m unittest discover -s ./tests -t .
         python3 -m coverage xml -o ${GITHUB_WORKSPACE}/coverage-python.xml
     - name: upload coverage artifact (C/C++)
-      if: matrix.without-liburing == ''
+      if: matrix.rawio == 'uring'
       uses: actions/upload-artifact@v7
       with:
         name: coverage-report-c++
         path: coverage-cpp.xml
         if-no-files-found: error
     - name: upload coverage artifact (Python)
-      if: matrix.without-liburing == ''
+      if: matrix.rawio == 'uring'
       uses: actions/upload-artifact@v7
       with:
         name: coverage-report-python
@@ -202,20 +204,18 @@ jobs:
 
     strategy:
       matrix:
-        without-liburing:
-        - 
-        - --without-liburing
-        include:
-        - packages: liburing-dev
-          without-liburing:
+        rawio:
+        - uring
+        - libc
 
     env:
+      RAWSTOR_OPTS_RAWIO: ${{ matrix.rawio }}
       asan_options: detect_odr_violation=0
     steps:
     - name: install dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y libxxhash-dev libssl-dev libsqlite3-dev ${{ matrix.packages }}
+        sudo apt-get install -y libxxhash-dev libssl-dev libsqlite3-dev liburing-dev
     - uses: actions/download-artifact@v8
       with:
         name: sources
@@ -230,11 +230,15 @@ jobs:
       run: |
         tar -xzf ${LIBRAWSTOR_TAR_GZ}
         cd ${LIBRAWSTOR}
-        ./configure --enable-asan --disable-tests --without-python3 ${{ matrix.without-liburing }}
+        ./configure --enable-asan --disable-tests --without-python3
     - name: make
       run: |
         cd ${LIBRAWSTOR}
         make -j${nproc}
+    # The module is not installed: point at the one just built.
+    - name: use the io_uring module
+      run: |
+        echo "RAWSTOR_OPTS_RAWIO_URING_PLUGIN=${GITHUB_WORKSPACE}/${LIBRAWSTOR}/librawio/src/.libs/librawio-uring.so" >> $GITHUB_ENV
     - name: start rawstor-ost
       run: |
         mkdir /tmp/ost_objects
@@ -314,6 +318,32 @@ jobs:
         killall rawstor-ost
         while pgrep -x rawstor-ost > /dev/null; do sleep 0.2; done
 
+  # The build without the io_uring module, on a host with no liburing.
+  sources-without-liburing:
+    needs: sources
+
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get remove -y liburing-dev
+        sudo apt-get install -y libxxhash-dev libssl-dev libsqlite3-dev libgtest-dev
+    - uses: actions/download-artifact@v8
+      with:
+        name: sources
+    - name: make
+      run: |
+        tar -xzf librawstor-*.tar.gz
+        cd $(ls -d librawstor-*/)
+        ./configure --without-liburing --without-python3
+        make -j$(nproc)
+    - name: make test
+      run: |
+        cd $(ls -d librawstor-*/)
+        make -C librawio test
+
   deb-librawstor:
     needs: sources
 
@@ -351,6 +381,7 @@ jobs:
         cp deb/librawstor/format debian/source
         cp deb/librawstor/librawstor.install debian
         cp deb/librawstor/librawstor-dev.install debian
+        cp deb/librawstor/librawstor-uring.install debian
         cp deb/librawstor/rawstor-ost.install debian
         cp deb/librawstor/rawstor-ost.postinst debian
         cp deb/librawstor/rawstor-ost.prerm debian
@@ -374,7 +405,7 @@ jobs:
         echo '```' >> $GITHUB_STEP_SUMMARY
     - name: ls
       run: |
-        for i in librawstor_*.deb librawstor-dev_*.deb rawstor-ost_*.deb rawstor-vhost_*.deb rawstor-vduse_*.deb rawstor-mds_*.deb *.ddeb; do \
+        for i in librawstor_*.deb librawstor-uring_*.deb librawstor-dev_*.deb rawstor-ost_*.deb rawstor-vhost_*.deb rawstor-vduse_*.deb rawstor-mds_*.deb *.ddeb; do \
           [ -e "$i" ] || continue; \
           echo "# $i" >> $GITHUB_STEP_SUMMARY; \
           echo '```' >> $GITHUB_STEP_SUMMARY
@@ -386,6 +417,7 @@ jobs:
         name: librawstor.deb
         path: |
           librawstor_*.deb
+          librawstor-uring_*.deb
           librawstor-dev_*.deb
           rawstor-ost_*.deb
           rawstor-vhost_*.deb
@@ -485,7 +517,7 @@ jobs:
     steps:
     - uses: actions/download-artifact@v8
     - name: install-librawstor
-      run: sudo apt install -y ./librawstor.deb/librawstor_*.deb
+      run: sudo apt install -y ./librawstor.deb/librawstor_*.deb ./librawstor.deb/librawstor-uring_*.deb
     - name: test-librawstor
       run: rawstor --version
     - name: issue-certificates
@@ -949,6 +981,7 @@ jobs:
     - sources
     - sources-unittest
     - sources-testio
+    - sources-without-liburing
     - deb-librawstor
     - deb-python3-rawstor
     - deb-install
@@ -979,6 +1012,7 @@ jobs:
     - sources
     - sources-unittest
     - sources-testio
+    - sources-without-liburing
     - deb-librawstor
     - deb-python3-rawstor
     - deb-install

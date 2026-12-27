@@ -60,6 +60,7 @@ EXTRA_DIST = deb/librawstor/compat \
              deb/librawstor/format \
              deb/librawstor/librawstor.install \
              deb/librawstor/librawstor-dev.install \
+             deb/librawstor/librawstor-uring.install \
              deb/librawstor/rawstor-ost.install \
              deb/librawstor/rawstor-ost.postinst \
              deb/librawstor/rawstor-ost.prerm \
@@ -111,26 +112,33 @@ if WITH_LIBURING
 endif
 endif
 
+# The module is not installed yet: point the tests at the one just built.
+if WITH_LIBURING
+TEST_ENV = RAWSTOR_OPTS_RAWIO_URING_PLUGIN=$(abs_top_builddir)/librawio/src/.libs/librawio-uring.so
+else
+TEST_ENV =
+endif
+
 test: all
-	make -C librawstd test
-	make -C librawio test
+	$(TEST_ENV) make -C librawstd test
+	$(TEST_ENV) make -C librawio test
 	@if [ "x$(ENABLE_LOGSTORE)" = "xyes" ]; then \
-	  make -C librawlogstore test; \
+	  $(TEST_ENV) make -C librawlogstore test; \
 	fi
-	make -C librawthread test
-	make -C librawtls test
+	$(TEST_ENV) make -C librawthread test
+	$(TEST_ENV) make -C librawtls test
 	@if [ "x$(WITH_RDMA)" = "xyes" ]; then \
-	  make -C librawrdma test; \
+	  $(TEST_ENV) make -C librawrdma test; \
 	fi
-	make -C vhost test
+	$(TEST_ENV) make -C vhost test
 	@if [ "x$(ENABLE_VDUSE_BACKEND)" = "xyes" ]; then \
-	  make -C vduse test; \
+	  $(TEST_ENV) make -C vduse test; \
 	fi
-	make -C tests test
-	make -C ost test
-	make -C mds test
+	$(TEST_ENV) make -C tests test
+	$(TEST_ENV) make -C ost test
+	$(TEST_ENV) make -C mds test
 	@if [ "x$(WITH_PYTHON3)" = "xyes" ]; then \
-	  make -C pyrawstor test; \
+	  $(TEST_ENV) make -C pyrawstor test; \
 	fi
 
 .PHONY: test

@@ -55,13 +55,19 @@ macOS is supported for everything except the io_uring backend and
 make -j$(nproc)
 ```
 
+io_uring is loaded from the installation directory: without `make install`, a
+program run from the build tree uses `libc`, unless
+`RAWSTOR_OPTS_RAWIO_URING_PLUGIN` names the module
+(`librawio/src/.libs/librawio-uring.so`). Static builds (`--disable-shared`)
+are not supported.
+
 Useful `configure` flags for development:
 
 | Flag | Effect |
 |------|--------|
 | `--enable-debug` / `--enable-trace` | More verbose logging. |
 | `--enable-asan` | Build with AddressSanitizer. |
-| `--without-liburing` | Use RawIO's portable `libc` backend (`poll()` and a thread pool) instead of io_uring. |
+| `--without-liburing` | Build only RawIO's portable `libc` backend (`poll()` and a thread pool), without the io_uring module (`RAWSTOR_OPTS_RAWIO` chooses between the two at runtime). |
 | `--disable-vduse-backend` | Skip `rawstor-vduse` (disabled automatically off Linux). |
 | `--disable-tests` | Skip building the test suites. |
 
@@ -82,6 +88,9 @@ named `test_all` in its `tests/` directory; to run a single test:
 ```bash
 ./tests/test_all --gtest_filter=SuiteName.TestName
 ```
+
+`RAWSTOR_OPTS_RAWIO=uring` or `libc` runs `make test` on one RawIO backend;
+without it the `librawio` suite runs on both.
 
 CI runs the tests with both RawIO backends, so if you touch `librawio` or
 anything I/O-related, also check a `--without-liburing` build. If tests fail

@@ -40,10 +40,12 @@ The two headline consumers are:
   `docs/mds.md#witness`. Interprocess mirror coordination is multiattach
   stage 2, outside this implementation.
 - **RawIO**: `librawio`'s internal async I/O abstraction (`rawio::Queue`),
-  with two interchangeable backends selected at `configure` time:
-  `rawio::uring` (io_uring, default, requires liburing >= 2.3) and
-  `rawio::libc` (`poll()` plus a per-`Queue` thread pool for blocking
-  calls, `--without-liburing`). Fully
+  with two interchangeable backends: `rawio::libc` (`poll()` plus a
+  per-`Queue` thread pool for blocking calls), built into the library, and
+  `rawio::uring` (io_uring, requires liburing >= 2.3), a module loaded at
+  runtime and chosen once per process by `RAWSTOR_OPTS_RAWIO`
+  (`librawio/src/backend.cpp`); `--without-liburing` leaves the module out.
+  Fully
   C++20-coroutine-based: single-shot ops (`read`/`write`/`accept`/...)
   return a `co_await`-able `Queue::Awaitable<T>`; the 3 multishot ops
   (`poll_multishot`/`accept_multishot`/`recv_multishot`) return a
@@ -123,7 +125,7 @@ Notable `configure` flags:
 | `--enable-debug` / `--enable-trace` | raise `RAWSTD_LOGLEVEL` |
 | `--enable-asan` | build with `-fsanitize=address` |
 | `--disable-telemetry` | skip collecting/reporting I/O latency/queue-depth stats (collected by default, reported on `rawstor_terminate()`) |
-| `--without-liburing` | use librawio's `libc` backend instead of io_uring |
+| `--without-liburing` | do not build the io_uring module, leaving librawio's `libc` backend |
 | `--without-libxxhash` | disable xxhash support |
 | `--without-python3` | skip `pyrawstor` |
 | `--disable-tests` | skip building all `tests/` subdirs |
@@ -166,7 +168,8 @@ and builds/tests across the deb/rpm packaging matrix
 (Ubuntu 24.04/26.04, AlmaLinux 9/10); `perftest.yml` runs fio-based
 performance tests on every push against an `mds://` object whose one
 store is either a local `file://` directory or a `rawstor-ost`
-(the `file`/`ost` backends), across the io_uring/libc RawIO backends.
+(the `file`/`ost` backends), across the io_uring/libc RawIO backends
+(`RAWSTOR_OPTS_RAWIO`).
 
 ## Code style
 
