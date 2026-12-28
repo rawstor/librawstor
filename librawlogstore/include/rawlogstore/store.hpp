@@ -120,7 +120,7 @@ public:
     // Byte-addressed read from 4 KiB-aligned ranges.
     rawstd::Task<IoResult> read_bytes(
         rawio::Queue& q, uint32_t obj_id, uint64_t byte_off, void* buf,
-        size_t len, uint64_t snap_gen = kGenInfinity
+        size_t len, uint64_t snap_gen = gen_infinity
     );
 
     // Unmap / TRIM logical range (frees physical AUs or preserves in active
@@ -130,11 +130,11 @@ public:
     );
     TryStatus try_discard(uint32_t obj_id, uint32_t lba_au, uint16_t len_aus);
 
-    // AU-addressed read from live (snap_gen == kGenInfinity) or from a specific
+    // AU-addressed read from live (snap_gen == gen_infinity) or from a specific
     // RO snapshot.
     rawstd::Task<IoResult> read(
         rawio::Queue& q, uint32_t obj_id, uint32_t lba_au, void* buf,
-        uint16_t len_aus, uint64_t snap_gen = kGenInfinity
+        uint16_t len_aus, uint64_t snap_gen = gen_infinity
     );
 
     // A failed device write or barrier permanently stops mutations on this

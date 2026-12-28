@@ -73,9 +73,9 @@ void Store::Impl::check_allocator() const {
 
     std::vector<bool> seen(total_segments_);
     uint32_t mask = 0, visited = 0, free_segments = 0, free_aus = 0;
-    for (uint32_t b = 0; b < kNumBuckets; ++b) {
-        uint32_t prev = kInvalidSeg;
-        for (auto s = bucket_head_[b]; s != kInvalidSeg;
+    for (uint32_t b = 0; b < num_buckets; ++b) {
+        uint32_t prev = invalid_seg;
+        for (auto s = bucket_head_[b]; s != invalid_seg;
              s = segments_[s].next) {
             if (s >= total_segments_ || seen[s])
                 throw std::logic_error("invalid or repeated bucket member");
@@ -88,7 +88,7 @@ void Store::Impl::check_allocator() const {
                     "inconsistent segment " + std::to_string(s)
                 );
             if (!seg.is_meta() && seg.live_aus > 0 && seg.slab_class() >= 1 &&
-                seg.slab_class() < kNumSlabClasses &&
+                seg.slab_class() < num_slab_classes &&
                 seg.free_slots != count_free_aligned_slots(s, seg.slab_class()))
                 throw std::logic_error(
                     "inconsistent free_slots in segment " + std::to_string(s)

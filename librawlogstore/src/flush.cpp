@@ -27,7 +27,7 @@ Store::Impl::MetaLogCheckpoint Store::Impl::save_meta_log_checkpoint() const {
 }
 
 void Store::Impl::rollback_meta_log_checkpoint(const MetaLogCheckpoint& cp) {
-    WriteGuard lk(mu_);
+    std::unique_lock lk(mu_);
     while (meta_chain_.size() > cp.chain_size) {
         uint32_t seg = meta_chain_.back().seg_id;
         meta_chain_.pop_back();
@@ -41,7 +41,7 @@ void Store::Impl::rollback_meta_log_checkpoint(const MetaLogCheckpoint& cp) {
 }
 
 bool Store::Impl::has_pending_quarantine() const {
-    ReadGuard lk(mu_);
+    std::shared_lock lk(mu_);
     return !quarantine_.empty();
 }
 
@@ -135,11 +135,11 @@ void Store::Impl::collect_staging_data_reqs(
     // Limit individual data writes to 1 MiB for 4 KiB AUs. Keep the
     // staging capacity and the metadata batch unchanged.
     const uint32_t max_run =
-        cfg_.au_size == kBlockAlign ? (1u << 20) / kBlockAlign : staging_slots_;
+        cfg_.au_size == block_align ? (1u << 20) / block_align : staging_slots_;
     uint32_t s = 0;
     while (s < flushing.used) {
         uint32_t pba = flushing.slot_to_pba[s];
-        if (pba == kInvalidPba) {
+        if (pba == invalid_pba) {
             ++s;
             continue;
         }
@@ -207,7 +207,7 @@ rawstd::Task<bool> Store::Impl::flush_wave(
         bool needs_quarantine_barrier = false;
 
         {
-            WriteGuard lk(mu_);
+            std::unique_lock lk(mu_);
             if (retry_flushing_idx_ >= 0) {
                 flushing_idx = static_cast<uint8_t>(retry_flushing_idx_);
                 was_retry = true;
@@ -245,11 +245,42 @@ rawstd::Task<bool> Store::Impl::flush_wave(
                 try {
                     if (needs_quarantine_barrier) {
                         if (!enqueue_meta_batch(
-                                kBatchFlagNormal, nullptr, 0, 0,
+                                batch_flag_normal, nullptr, 0, 0,
                                 owned_meta_bufs, reqs, barrier_lsn
                             )) {
                             rollback_meta_log_checkpoint(cp);
                             co_return false;
+                        }
+                        if (post_open_rollover_fence_ && reqs.size() > 1) {
+                            std::vector<IoRequest> first_reqs(
+                                reqs.begin() + 1, reqs.end()
+                            );
+                            IoRequest link_req = reqs.front();
+                            if (faulted())
+                                co_return false;
+                            {
+                                WriteAttempt attempt(faulted_);
+                                if (!attempt.finish(
+                                        co_await submit_batch(
+                                            q, fd_, first_reqs
+                                        )
+                                    )) {
+                                    rollback_meta_log_checkpoint(cp);
+                                    co_return false;
+                                }
+                            }
+                            if (faulted())
+                                co_return false;
+                            {
+                                WriteAttempt attempt(faulted_);
+                                if (!attempt.finish(
+                                        co_await fsync_device(q, fd_)
+                                    )) {
+                                    rollback_meta_log_checkpoint(cp);
+                                    co_return false;
+                                }
+                            }
+                            reqs = {link_req};
                         }
                         if (faulted())
                             co_return false;
@@ -272,10 +303,13 @@ rawstd::Task<bool> Store::Impl::flush_wave(
                     rollback_meta_log_checkpoint(cp);
                     co_return false;
                 }
-                WriteGuard lk(mu_);
+                std::unique_lock lk(mu_);
                 stats_.flushes_total++;
-                if (needs_quarantine_barrier)
+                if (needs_quarantine_barrier) {
                     reusable_lsn_ = std::max(reusable_lsn_, durable_lsn_);
+                    if (journal_epoch_ > cp.journal_epoch)
+                        post_open_rollover_fence_ = false;
+                }
                 durable_lsn_ = barrier_lsn;
                 uint64_t prev_flushed =
                     flushed_seq_.load(std::memory_order_relaxed);
@@ -355,7 +389,7 @@ rawstd::Task<bool> Store::Impl::flush_wave(
                     const MetaRecord* batch_records =
                         count == 0 ? nullptr : flushing.meta.data() + off;
                     if (!enqueue_meta(
-                            kBatchFlagNormal, batch_records,
+                            batch_flag_normal, batch_records,
                             count * static_cast<uint32_t>(sizeof(MetaRecord)),
                             count
                         )) {
@@ -381,7 +415,7 @@ rawstd::Task<bool> Store::Impl::flush_wave(
                     );
                 }
                 if (!enqueue_meta(
-                        kBatchFlagObjMeta, payload.data(),
+                        batch_flag_obj_meta, payload.data(),
                         static_cast<uint32_t>(payload.size()), 1
                     )) {
                     co_return fail_and_retain();
@@ -393,13 +427,13 @@ rawstd::Task<bool> Store::Impl::flush_wave(
             bool need_empty_barrier = false;
             if (do_fsync && flushing.meta.empty() &&
                 flushing.obj_metas.empty() && reqs.empty()) {
-                ReadGuard lk(mu_);
+                std::shared_lock lk(mu_);
                 need_empty_barrier =
                     !quarantine_.empty() &&
                     quarantine_.front().free_after_lsn > reusable_lsn_;
             }
             if (need_empty_barrier) {
-                if (!enqueue_meta(kBatchFlagNormal, nullptr, 0, 0)) {
+                if (!enqueue_meta(batch_flag_normal, nullptr, 0, 0)) {
                     co_return fail_and_retain();
                 }
                 wrote_meta_batch = true;
@@ -411,8 +445,8 @@ rawstd::Task<bool> Store::Impl::flush_wave(
             // Preserve normal submit cadence unless this rollover spent
             // the reserve. Reclaim it before accepting another wave.
             if (!do_fsync && allow_auto_compact && !link_req_indices.empty()) {
-                ReadGuard lk(mu_);
-                do_fsync = free_seg_count_ < kReservedMetaFreeSegs;
+                std::shared_lock lk(mu_);
+                do_fsync = free_seg_count_ < reserved_meta_free_segs;
             }
 
             if (post_open_rollover_fence_ && !link_req_indices.empty()) {
@@ -468,7 +502,7 @@ rawstd::Task<bool> Store::Impl::flush_wave(
                     co_return fail_and_retain();
             }
             {
-                WriteGuard lk(mu_);
+                std::unique_lock lk(mu_);
                 written_seq_ = std::max(written_seq_, flushing.max_seq);
                 // Publish LSNs only after successful submission. A retry
                 // may assign different positions after a rollback.
@@ -484,7 +518,7 @@ rawstd::Task<bool> Store::Impl::flush_wave(
                     stats_.flushes_total++;
                     if (wrote_meta_batch) {
                         reusable_lsn_ = std::max(reusable_lsn_, durable_lsn_);
-                        if (!link_req_indices.empty())
+                        if (journal_epoch_ > cp.journal_epoch)
                             post_open_rollover_fence_ = false;
                     }
                     durable_lsn_ = batch_lsn;
@@ -554,9 +588,9 @@ bool Store::Impl::enqueue_meta_batch(
 ) {
     uint32_t batch_bytes = align_up(
         static_cast<uint32_t>(sizeof(MetaBatchHeader)) + payload_bytes,
-        kBlockAlign
+        block_align
     );
-    uint32_t usable = seg_bytes_ - kBlockAlign;
+    uint32_t usable = seg_bytes_ - block_align;
     if (batch_bytes > usable)
         return false;
 
@@ -566,16 +600,16 @@ bool Store::Impl::enqueue_meta_batch(
     uint32_t effective_epoch = batch_epoch.value_or(journal_epoch_);
 
     if (meta_head_off_ + batch_bytes > usable) {
-        uint32_t new_seg = kInvalidSeg;
+        uint32_t new_seg = invalid_seg;
         uint64_t link_lsn = 0;
         {
-            WriteGuard lk(mu_);
+            std::unique_lock lk(mu_);
             new_seg = alloc_meta_seg_locked();
-            if (new_seg == kInvalidSeg) {
+            if (new_seg == invalid_seg) {
                 drain_quarantine();
                 new_seg = alloc_meta_seg_locked();
             }
-            if (new_seg == kInvalidSeg)
+            if (new_seg == invalid_seg)
                 return false;
             if (!allow_last_block && batch_bytes == usable &&
                 free_seg_count_ == 0) {
@@ -592,25 +626,25 @@ bool Store::Impl::enqueue_meta_batch(
             Impl* store;
             uint32_t seg;
             ~RolloverSegGuard() {
-                if (seg != kInvalidSeg) {
-                    WriteGuard lk(store->mu_);
+                if (seg != invalid_seg) {
+                    std::unique_lock lk(store->mu_);
                     store->free_meta_seg_locked(seg);
                 }
             }
         } seg_guard{this, new_seg};
 
-        owned_bufs.emplace_back(kBlockAlign, kBlockAlign);
+        owned_bufs.emplace_back(block_align, block_align);
         auto& lbuf = owned_bufs.back();
         MetaRecord lrec{};
         lrec.op = static_cast<uint8_t>(MetaOp::LINK_NEXT_SEG);
         lrec.aux0 = new_seg;
         MetaBatchHeader lhdr{};
-        lhdr.magic = kMetaBatchMagic;
+        lhdr.magic = meta_batch_magic;
         lhdr.lsn = link_lsn;
         lhdr.durable_lsn = cur_durable;
         lhdr.record_count = 1;
-        lhdr.total_bytes = kBlockAlign;
-        lhdr.flags = kBatchFlagNormal;
+        lhdr.total_bytes = block_align;
+        lhdr.flags = batch_flag_normal;
         lhdr.epoch = link_epoch;
         lhdr.header_and_body_hash =
             compute_batch_hash(journal_seed_, lhdr, &lrec, sizeof(lrec));
@@ -619,13 +653,13 @@ bool Store::Impl::enqueue_meta_batch(
         std::memcpy(lbuf.bytes() + record_offset, &lrec, sizeof(lrec));
         reqs.push_back(
             {IoRequest::Op::WRITE, seg_to_disk_offset(cur_seg) + meta_head_off_,
-             kBlockAlign, lbuf.ptr}
+             block_align, lbuf.ptr}
         );
         {
-            WriteGuard lk(mu_);
+            std::unique_lock lk(mu_);
             next_lsn_ = link_lsn + 1;
             meta_chain_.push_back({new_seg, link_lsn + 1});
-            seg_guard.seg = kInvalidSeg;
+            seg_guard.seg = invalid_seg;
         }
         meta_head_off_ = 0;
         cur_seg = new_seg;
@@ -637,49 +671,60 @@ bool Store::Impl::enqueue_meta_batch(
             const uint32_t fenced_epoch = next_recovery_epoch_ + 1;
             if (fenced_epoch == 0)
                 return false;
-            if (flags == kBatchFlagNormal && record_count == 0) {
+            if (flags == batch_flag_normal && record_count == 0) {
                 next_recovery_epoch_ = fenced_epoch;
                 journal_epoch_ = fenced_epoch;
                 effective_epoch = fenced_epoch;
-            } else if (batch_bytes + kBlockAlign <= usable) {
+            } else if (batch_bytes + block_align <= usable) {
                 uint64_t fence_lsn = 0;
                 {
-                    WriteGuard lk(mu_);
+                    std::unique_lock lk(mu_);
                     cur_durable = durable_lsn_;
                     fence_lsn = next_lsn_;
                 }
-                owned_bufs.emplace_back(kBlockAlign, kBlockAlign);
+                owned_bufs.emplace_back(block_align, block_align);
                 auto& fbuf = owned_bufs.back();
                 MetaBatchHeader fhdr{};
-                fhdr.magic = kMetaBatchMagic;
+                fhdr.magic = meta_batch_magic;
                 fhdr.lsn = fence_lsn;
                 fhdr.durable_lsn = cur_durable;
                 fhdr.record_count = 0;
-                fhdr.total_bytes = kBlockAlign;
-                fhdr.flags = kBatchFlagNormal;
+                fhdr.total_bytes = block_align;
+                fhdr.flags = batch_flag_normal;
                 fhdr.epoch = fenced_epoch;
                 fhdr.header_and_body_hash =
                     compute_batch_hash(journal_seed_, fhdr, nullptr, 0);
                 std::memcpy(fbuf.bytes(), &fhdr, sizeof(fhdr));
                 reqs.push_back(
                     {IoRequest::Op::WRITE, seg_to_disk_offset(cur_seg),
-                     kBlockAlign, fbuf.ptr}
+                     block_align, fbuf.ptr}
                 );
                 {
-                    WriteGuard lk(mu_);
+                    std::unique_lock lk(mu_);
                     next_lsn_ = fence_lsn + 1;
                     durable_lsn_ = fence_lsn;
                 }
-                meta_head_off_ = kBlockAlign;
+                meta_head_off_ = block_align;
                 next_recovery_epoch_ = fenced_epoch;
                 journal_epoch_ = fenced_epoch;
                 effective_epoch = fenced_epoch;
+            } else {
+                // Full-size batch overwrites [0, usable) without room for a
+                // leading epoch-bumping barrier. Durably clear the final link
+                // block before publishing the rollover link so replay cannot
+                // follow a stale link left in a reused orphan segment; keep
+                // post_open_rollover_fence_ armed until an epoch bump lands.
+                owned_bufs.emplace_back(block_align, block_align);
+                reqs.push_back(
+                    {IoRequest::Op::WRITE, seg_to_disk_offset(cur_seg) + usable,
+                     block_align, owned_bufs.back().ptr}
+                );
             }
         }
     } else if (!allow_last_block && meta_head_off_ + batch_bytes == usable) {
         // Leave room for a 1-block recovery barrier on reopen (either a block
         // in this segment or a free segment for rollover).
-        WriteGuard lk(mu_);
+        std::unique_lock lk(mu_);
         if (free_seg_count_ == 0) {
             drain_quarantine();
             if (free_seg_count_ == 0)
@@ -689,7 +734,7 @@ bool Store::Impl::enqueue_meta_batch(
 
     uint64_t blsn = 0;
     {
-        WriteGuard lk(mu_);
+        std::unique_lock lk(mu_);
         cur_durable = durable_lsn_;
         blsn = next_lsn_;
     }
@@ -697,16 +742,16 @@ bool Store::Impl::enqueue_meta_batch(
     AlignedBuffer* mbuf = nullptr;
     if (!meta_io_buf_in_reqs_) {
         if (meta_io_buf_.size < batch_bytes)
-            meta_io_buf_ = AlignedBuffer(batch_bytes, kBlockAlign);
+            meta_io_buf_ = AlignedBuffer(batch_bytes, block_align);
         std::memset(meta_io_buf_.ptr, 0, batch_bytes);
         mbuf = &meta_io_buf_;
         meta_io_buf_in_reqs_ = true;
     } else {
-        owned_bufs.emplace_back(batch_bytes, kBlockAlign);
+        owned_bufs.emplace_back(batch_bytes, block_align);
         mbuf = &owned_bufs.back();
     }
     MetaBatchHeader hdr{};
-    hdr.magic = kMetaBatchMagic;
+    hdr.magic = meta_batch_magic;
     hdr.lsn = blsn;
     hdr.durable_lsn = cur_durable;
     hdr.record_count = record_count;
@@ -725,7 +770,7 @@ bool Store::Impl::enqueue_meta_batch(
          batch_bytes, mbuf->ptr}
     );
     {
-        WriteGuard lk(mu_);
+        std::unique_lock lk(mu_);
         next_lsn_ = blsn + 1;
     }
     meta_head_off_ += batch_bytes;
