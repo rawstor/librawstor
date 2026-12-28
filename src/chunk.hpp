@@ -76,6 +76,7 @@ private:
         // and whether that state allowed reading from it.
         uint64_t reconnects_seen = 0;
         bool read_trusted = true;
+        bool completion_pending = false;
         uint64_t recoveries_seen = 0;
     };
 
@@ -446,6 +447,7 @@ private:
     // Every writable mirrored Chunk's watcher: attaches it to a resync
     // another Chunk starts, and follows one that ends.
     rawstd::DetachedTask _lease_watch();
+    rawstd::DetachedTask _completion_watch(size_t idx);
     // Finds a copy another writer's vanishing left LOST while this one goes
     // on, and has it resynced like a failed one, one at a time.
     rawstd::DetachedTask _lost_watch();

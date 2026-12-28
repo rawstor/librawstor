@@ -5400,6 +5400,41 @@ rawstd::DetachedTask Chunk::_resync_lease(uint64_t generation) {
     }
 }
 
+// At most one completion read per member is outstanding. It does not hold
+// the lease watcher pending while waiting for a slow member's response.
+rawstd::DetachedTask Chunk::_completion_watch(size_t idx) {
+    BackgroundGuard guard(*this);
+    if (_closing || _members[idx].completion_pending) {
+        co_return;
+    }
+    _members[idx].completion_pending = true;
+    struct Pending {
+        bool& flag;
+        ~Pending() { flag = false; }
+    } pending{_members[idx].completion_pending};
+    try {
+        const auto meta =
+            (co_await _members[idx].slot->meta(_id, _offset, RawstdUUID{}))
+                .front();
+        if (_closing || meta.config.epoch <= _control->epoch()) {
+            co_return;
+        }
+        co_await _lock();
+        struct TransitionLock {
+            Chunk& chunk;
+            ~TransitionLock() { chunk._unlock(); }
+        } transition{*this};
+        if (!_closing && !_control->superseded() &&
+            meta.config.epoch > _control->epoch()) {
+            co_await _adopt();
+        }
+    } catch (const std::system_error& e) {
+        rawstd_warning(
+            "Mirror resync: checking completion failed: %s\n", e.what()
+        );
+    }
+}
+
 /*
  * A member that is SYNCING in the register while this Chunk runs no resync of
  * it belongs to a resync another writer runs. That writer renews the register
@@ -5438,37 +5473,15 @@ rawstd::DetachedTask Chunk::_lease_watch() {
         RawstorObjectMeta meta =
             (co_await _members[source].slot->meta(_id, _offset, RawstdUUID{}))
                 .front();
-        // Completion can reach a quorum without reaching the lease source.
-        // Any reachable member with a newer epoch is a reason to read the
-        // decided register, not proof of a decision by itself.
-        bool newer = meta.config.epoch > c.epoch();
-        for (size_t i = 0; !newer && i < _members.size(); ++i) {
-            if (i == source || !_members[i].slot || !_members[i].reachable) {
-                continue;
-            }
-            try {
-                const RawstorObjectMeta other =
-                    (co_await _members[i].slot->meta(
-                         _id, _offset, RawstdUUID{}
-                     ))
-                        .front();
-                newer = other.config.epoch > c.epoch();
-            } catch (const std::system_error& e) {
-                rawstd_warning(
-                    "Mirror resync: checking a member failed: %s\n", e.what()
-                );
+        // Completion may reach a quorum without reaching the lease source.
+        // Each extra read runs independently so a slow member cannot delay
+        // lease evaluation or discovery on another member.
+        for (size_t i = 0; i < _members.size(); ++i) {
+            if (i != source && _members[i].slot && _members[i].reachable) {
+                _completion_watch(i);
             }
         }
-        if (!newer) {
-            // The other reads may outlast a renewal. Lease expiry must use
-            // the source's ballot after those reads, not the earlier sample.
-            meta = (co_await _members[source].slot->meta(
-                        _id, _offset, RawstdUUID{}
-                    ))
-                       .front();
-            newer = meta.config.epoch > c.epoch();
-        }
-        if (newer) {
+        if (meta.config.epoch > c.epoch()) {
             co_await _lock();
             struct TransitionLock {
                 Chunk& chunk;
