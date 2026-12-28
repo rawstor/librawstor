@@ -2,11 +2,41 @@ name: dist
 
 on:
   push:
+  pull_request:
+    types: [ready_for_review]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  build-policy:
+    runs-on: ubuntu-latest
+
+    permissions:
+      pull-requests: read
+
+    outputs:
+      build: ${{ steps.policy.outputs.build }}
+
+    steps:
+    - name: decide whether to build sources
+      id: policy
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        build=true
+        if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/* ]]; then
+          draft=$(gh api --method GET "repos/${GITHUB_REPOSITORY}/pulls" \
+            -f state=open -f "head=${GITHUB_REPOSITORY_OWNER}:${GITHUB_REF_NAME}" \
+            --paginate --slurp --jq 'any(.[][]; .draft)')
+          if [[ "$draft" == true ]]; then
+            build=false
+            printf '%s\n' 'Draft PR: sources and dependent jobs are skipped. To build, use Actions → dist → Run workflow and select this branch.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+        fi
+        printf 'build=%s\n' "$build" >> "$GITHUB_OUTPUT"
+
   linter:
 
     runs-on: ubuntu-latest
@@ -52,6 +82,8 @@ jobs:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   sources:
+    needs: build-policy
+    if: needs.build-policy.outputs.build == 'true'
 
     runs-on: ubuntu-latest
 
@@ -978,6 +1010,7 @@ jobs:
   # of the results.
   quality-gate:
     needs:
+    - build-policy
     - linter
     - docs
     - sources

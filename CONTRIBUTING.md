@@ -232,6 +232,22 @@ Every push runs the CI (`.github/workflows/`):
   AlmaLinux 9/10;
 * fio-based performance tests (`perftest.yml`).
 
+For a branch with an open draft PR, `dist.yml` still runs `linter` and
+`docs`, but skips `sources` and all its dependent tests and package builds.
+To run the full pipeline manually, open **Actions → dist → Run workflow**,
+select the PR's branch, and click **Run workflow**. The button is available
+once the workflow with `workflow_dispatch` is on the default branch.
+Marking the PR **Ready for review** also runs the full pipeline automatically.
+The `quality-gate` requires a full successful pipeline; the partial draft
+run does not satisfy it. Other workflows, including `perftest.yml`, are
+unaffected.
+
+A push before the draft PR exists still runs the full pipeline: the push
+policy checks for an open draft PR at the time it runs. Converting a PR to
+a draft does not cancel builds already in progress. Each subsequent push
+checks the draft status again; a manual run does not enable automatic builds
+for later pushes.
+
 ## Backporting to Release Branches
 
 Each supported minor release has its own branch, `releases/vX.Y` (e.g.
