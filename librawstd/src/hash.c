@@ -91,7 +91,7 @@ RawstdHashState* rawstd_hash_create(void) {
 #endif
 }
 
-void rawstd_hash_free(RawstdHashState* state) {
+void rawstd_hash_delete(RawstdHashState* state) {
 #ifdef RAWSTOR_WITH_LIBXXHASH
     if (state != NULL) {
         XXH3_freeState((XXH3_state_t*)state);

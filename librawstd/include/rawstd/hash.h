@@ -25,7 +25,7 @@ int rawstd_hash_vector(
 typedef struct RawstdHashState RawstdHashState;
 
 RawstdHashState* rawstd_hash_create(void);
-void rawstd_hash_free(RawstdHashState* state);
+void rawstd_hash_delete(RawstdHashState* state);
 void rawstd_hash_update_iov(
     RawstdHashState* state, const struct iovec* iov, unsigned int niov
 );

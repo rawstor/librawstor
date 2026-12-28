@@ -46,7 +46,7 @@ public:
     StreamHasher() = default;
     StreamHasher(const StreamHasher&) = delete;
     StreamHasher& operator=(const StreamHasher&) = delete;
-    ~StreamHasher() { rawstd_hash_free(_state); }
+    ~StreamHasher() { rawstd_hash_delete(_state); }
 
     void update(const iovec* iov, unsigned int niov) {
         if (_state == nullptr) {
