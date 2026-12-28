@@ -14,6 +14,7 @@ AM_LDFLAGS = $(ASAN_LDFLAGS) $(COVERAGE_LDFLAGS) \
 
 
 test_all_SOURCES = main.cpp \
+                   test_inflight_log.cpp \
                    test_request.cpp \
                    test_virtqueue.cpp \
                    test_virtqueue_worker.cpp

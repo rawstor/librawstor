@@ -85,6 +85,7 @@ fi
 %package -n rawstor-vduse
 Summary: Rawstor VDUSE virtio-blk backend
 Requires(pre): shadow-utils
+Requires(post): /usr/bin/systemd-tmpfiles
 Requires: %{name} = %{version}-%{release}
 %{?systemd_requires}
 
@@ -97,6 +98,7 @@ getent group rawstor >/dev/null || groupadd -r rawstor
 getent passwd rawstor >/dev/null || useradd -r -g rawstor -d /var/lib/rawstor -s /sbin/nologin -c "Rawstor daemon" rawstor
 
 %post -n rawstor-vduse
+systemd-tmpfiles --create rawstor-vduse.conf || exit $?
 if [ -x /usr/bin/udevadm ]; then
     udevadm control --reload-rules || :
     udevadm trigger --subsystem-match=vduse || :
@@ -142,6 +144,8 @@ mkdir -p %{buildroot}%{_sysconfdir}/rawstor/ost
 mkdir -p %{buildroot}%{_sysconfdir}/rawstor/mds
 mkdir -p %{buildroot}/usr/lib/udev/rules.d
 install -m 644 udev/60-rawstor-vduse.rules %{buildroot}/usr/lib/udev/rules.d/60-rawstor-vduse.rules
+mkdir -p %{buildroot}%{_tmpfilesdir}
+install -m 644 systemd/rawstor-vduse.conf %{buildroot}%{_tmpfilesdir}/rawstor-vduse.conf
 
 %post -n rawstor-ost
 # Nothing is started on install: an instance runs only once
@@ -214,6 +218,7 @@ fi
 %files -n rawstor-vduse
 %{_bindir}/rawstor-vduse
 %{_unitdir}/rawstor-vduse@.service
+%{_tmpfilesdir}/rawstor-vduse.conf
 /usr/lib/udev/rules.d/60-rawstor-vduse.rules
 
 %files -n rawstor-mds

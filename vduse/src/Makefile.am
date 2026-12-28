@@ -22,6 +22,8 @@ libvduse_la_SOURCES = $(top_srcdir)/vduse/include/vduse/inflight.hpp \
                       $(top_srcdir)/include/stdheaders/linux/virtio_config.h \
                       $(top_srcdir)/include/stdheaders/linux/virtio_ring.h \
                       $(top_srcdir)/include/stdheaders/linux/virtio_types.h \
+                      $(top_srcdir)/vduse/include/vduse/inflight_log.hpp \
+                      inflight_log.cpp \
                       device.cpp \
                       device.hpp \
                       iovaregion.cpp \

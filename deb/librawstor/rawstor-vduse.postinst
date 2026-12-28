@@ -10,6 +10,8 @@ case "$1" in
             adduser --system --no-create-home --ingroup rawstor --home /var/lib/rawstor --shell /usr/sbin/nologin rawstor
         fi
 
+        systemd-tmpfiles --create rawstor-vduse.conf
+
         if [ -x /usr/bin/udevadm ]; then
             udevadm control --reload-rules || true
             udevadm trigger --subsystem-match=vduse || true
