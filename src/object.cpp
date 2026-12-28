@@ -65,8 +65,8 @@ public:
     ~Ticket() { _barrier->finish(_ticket); }
 };
 
-// How long a write waits for a superseded chunk that cannot be opened anew,
-// and the pauses between the tries.
+// How long a write or a flush waits for a superseded chunk that cannot be
+// opened anew, and the pauses between the tries.
 constexpr std::chrono::seconds reopen_patience{3};
 constexpr unsigned int reopen_pause_min_us = 10 * 1000;
 constexpr unsigned int reopen_pause_max_us = 500 * 1000;
@@ -190,7 +190,7 @@ rawstd::Task<size_t> Object::_run(ChunkRef& ref, IO io, Op op) {
                 if (!give_up) {
                     give_up = now + reopen_patience;
                 }
-                if (io != IO::Write || !ref.chunk->mds() || now >= *give_up) {
+                if (io == IO::Read || !ref.chunk->mds() || now >= *give_up) {
                     RAWSTD_THROW_SYSTEM_ERROR(EIO);
                 }
                 co_await _queue.timeout(pause_us);

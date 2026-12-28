@@ -63,6 +63,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - A read of an object whose copies were being healed no longer fails with a stale file handle error while the change is under way.
+- Closing or flushing an object whose copies are being healed waits for the chunk to be opened anew, like a write, instead of failing with an input/output error.
 - A client no longer crashes or hangs when a chunk it was opening is dropped while its connections are being handled.
 - A writer no longer loses every copy holding data when two writers start different new sync sets at once.
 - Creating an mds:// object with a `chunk_size` that is not a power of two fails with `EINVAL`, instead of using its largest power-of-two divisor.
