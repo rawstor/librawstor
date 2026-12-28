@@ -12,7 +12,7 @@ binds the device in for a raw block volume.
 ## Architecture
 
 ```mermaid
-flowchart LR
+flowchart TB
     kcm["Kubernetes (external-provisioner, csi-resizer)"] -->|"unix socket"| ctl["rawstor-csi-controller"]
     kubelet["kubelet"] -->|"unix socket"| node["rawstor-csi-node"]
     ctl --> py1["pyrawstor"] --> mds["rawstor-mds"]
