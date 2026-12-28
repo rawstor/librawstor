@@ -2284,7 +2284,9 @@ TEST(OstIOTest, meta_oversize_response_rejected) {
 
     std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(16);
     rawstd::Task<std::shared_ptr<rawstor::Backend>> create =
-        rawstor::Backend::create(*queue, rawstd::URI("ost://127.0.0.1:8822"));
+        rawstor::Backend::create(
+            *queue, rawstd::URI(rawstor::tests::loc("ost", 8822))
+        );
     while (!create.done()) {
         queue->wait_timeout(100);
     }
@@ -2351,7 +2353,9 @@ TEST(OstIOTest, fragmented_list_response_exceeding_ring) {
 
     std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(16);
     rawstd::Task<std::shared_ptr<rawstor::Backend>> create =
-        rawstor::Backend::create(*queue, rawstd::URI("ost://127.0.0.1:8823"));
+        rawstor::Backend::create(
+            *queue, rawstd::URI(rawstor::tests::loc("ost", 8823))
+        );
     while (!create.done()) {
         queue->wait_timeout(100);
     }

@@ -570,7 +570,7 @@ TEST(ChunkTest, all_zero_aligned_pwrite_and_pwritev_use_write_zeroes) {
 
     RawstdUUID id;
     ASSERT_EQ(rawstd_uuid7_init(&id), 0);
-    rawstd::URI location("ost://127.0.0.1:8754");
+    rawstd::URI location(rawstor::tests::loc("ost", 8754));
 
     RawstorFrameMetaPayload clean_meta = {
         .account_id = {},
