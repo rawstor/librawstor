@@ -26,6 +26,8 @@ MULTI_NODE_WRITERS = (
 READ_ONLY = (Mode.SINGLE_NODE_READER_ONLY, Mode.MULTI_NODE_READER_ONLY)
 # The file systems the node can make, mount and grow when the volume does.
 GROWABLE = ("ext2", "ext3", "ext4", "xfs")
+# mkfs.xfs(8) requires a data section of at least 300 MiB.
+FILESYSTEM_MIN_SIZE = {"xfs": 300 << 20}
 
 
 def check_capabilities(caps):
@@ -117,6 +119,9 @@ class Controller(pb_grpc.ControllerServicer):
         location = self._location(params, context)
         spec = self._spec(params, context)
         size = requested_size(request.capacity_range, context)
+        minimum = max((FILESYSTEM_MIN_SIZE.get(cap.mount.fs_type, 0)
+                       for cap in request.volume_capabilities
+                       if cap.HasField("mount")), default=0)
         # A volume is a multiple of its chunk size, which is what lets it grow.
         spec.setdefault("chunk_size", default_chunk_size(size))
         if spec["chunk_size"] <= 0:
@@ -127,10 +132,14 @@ class Controller(pb_grpc.ControllerServicer):
         try:
             found = self._store.info(vid)
             if found is None:
-                size = requested_size(request.capacity_range, context,
+                required = request.capacity_range.required_bytes
+                if 0 < required < spec["chunk_size"]:
+                    context.abort(
+                        grpc.StatusCode.INVALID_ARGUMENT,
+                        "required_bytes must be at least chunk_size "
+                        f"({spec['chunk_size']}) for a new volume")
+                have = requested_size(request.capacity_range, context,
                                       spec["chunk_size"])
-                self._store.create(vid, size, **spec)
-                have = size
             else:
                 have = found[0]
                 rng = request.capacity_range
@@ -139,6 +148,13 @@ class Controller(pb_grpc.ControllerServicer):
                     context.abort(
                         grpc.StatusCode.ALREADY_EXISTS,
                         f"volume exists outside the capacity range: {have}")
+            if have < minimum:
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    f"xfs requires a volume of at least {minimum} bytes "
+                    "(300 MiB)")
+            if found is None:
+                self._store.create(vid, have, **spec)
         except OSError as e:
             context.abort(grpc.StatusCode.INTERNAL, f"create failed: {e}")
         return pb.CreateVolumeResponse(volume=pb.Volume(

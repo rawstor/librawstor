@@ -178,8 +178,12 @@ programs; the node passes it on to the backend.
 ## Known limits
 
 - Positive capacity requests below one MiB are rejected rather than silently
-  inflated. Larger requests are rounded up to a whole chunk, subject to the
-  requested limit; that alignment overhead is not counted by PVC quota.
+  inflated. A new volume also requires at least one configured chunk when a
+  positive capacity is requested. Larger requests are rounded up to a whole
+  chunk, subject to the requested limit; that alignment overhead is not
+  counted by PVC quota.
+- XFS volumes require at least 300 MiB of selected capacity; smaller volumes
+  are rejected before provisioning rather than silently enlarged.
 
 ## Not implemented
 

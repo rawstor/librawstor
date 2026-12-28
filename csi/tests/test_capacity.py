@@ -44,13 +44,19 @@ class TestCapacity(unittest.TestCase):
 
         self.context.abort.side_effect = abort
 
-    def create(self, required=0, limit=0, parameters=None):
-        request = pb.CreateVolumeRequest(
-            name="pvc-capacity",
-            volume_capabilities=[pb.VolumeCapability(
+    def create(self, required=0, limit=0, parameters=None, filesystems=None):
+        caps = [pb.VolumeCapability(
+            mount=pb.VolumeCapability.MountVolume(fs_type=fs),
+            access_mode=pb.VolumeCapability.AccessMode(
+                mode=pb.VolumeCapability.AccessMode.SINGLE_NODE_WRITER))
+                for fs in filesystems] if filesystems is not None else [
+            pb.VolumeCapability(
                 block=pb.VolumeCapability.BlockVolume(),
                 access_mode=pb.VolumeCapability.AccessMode(
-                    mode=pb.VolumeCapability.AccessMode.SINGLE_NODE_WRITER))],
+                    mode=pb.VolumeCapability.AccessMode.SINGLE_NODE_WRITER))]
+        request = pb.CreateVolumeRequest(
+            name="pvc-capacity",
+            volume_capabilities=caps,
             parameters=parameters or {},
             capacity_range=pb.CapacityRange(
                 required_bytes=required, limit_bytes=limit))
@@ -169,6 +175,108 @@ class TestCapacity(unittest.TestCase):
         self.assert_aborts(grpc.StatusCode.INVALID_ARGUMENT, self.expand,
                            volume.volume_id, 1)
         self.assertEqual(self.store.resizes, [])
+
+    def test_xfs_too_small_creation_is_rejected_without_inflation(self):
+        for required, limit in ((ALIGN, 0), (ALIGN, ALIGN),
+                                (299 * ALIGN, 0), (0, 299 * ALIGN)):
+            with self.subTest(required=required, limit=limit):
+                with self.assertRaisesRegex(Abort, "xfs.*300 MiB") as caught:
+                    self.create(required, limit, filesystems=["xfs"])
+                self.assertEqual(caught.exception.code,
+                                 grpc.StatusCode.INVALID_ARGUMENT)
+        self.assertEqual(self.store.creates, [])
+
+    def test_xfs_minimum_creation_is_accepted(self):
+        size = 300 * ALIGN
+        volume = self.create(size, size, filesystems=["xfs"])
+        self.assertEqual(volume.capacity_bytes, size)
+
+    def test_xfs_default_and_limit_only_creation(self):
+        for limit, expected in ((0, DEFAULT_SIZE), (512 * ALIGN, 512 * ALIGN),
+                                (300 * ALIGN, 300 * ALIGN)):
+            with self.subTest(limit=limit):
+                self.setUp()
+                volume = self.create(limit=limit, filesystems=["xfs"])
+                self.assertEqual(volume.capacity_bytes, expected)
+
+    def test_xfs_chunk_rounding_cannot_bypass_minimum_or_limit(self):
+        params = {"chunk_size": str(64 * ALIGN)}
+        self.assert_aborts(grpc.StatusCode.INVALID_ARGUMENT, self.create,
+                           limit=300 * ALIGN, parameters=params,
+                           filesystems=["xfs"])
+        self.assert_aborts(grpc.StatusCode.OUT_OF_RANGE, self.create,
+                           300 * ALIGN, 300 * ALIGN, parameters=params,
+                           filesystems=["xfs"])
+        self.assertEqual(self.store.creates, [])
+        volume = self.create(300 * ALIGN, 320 * ALIGN, parameters=params,
+                             filesystems=["xfs"])
+        self.assertEqual(volume.capacity_bytes, 320 * ALIGN)
+
+    def test_multiple_mount_capabilities_use_strongest_minimum(self):
+        for filesystems in (["ext4", "xfs"], ["xfs", "ext4"], ["", "xfs"]):
+            with self.subTest(filesystems=filesystems):
+                self.assert_aborts(grpc.StatusCode.INVALID_ARGUMENT,
+                                   self.create, ALIGN, filesystems=filesystems)
+        self.assertEqual(self.store.creates, [])
+
+    def test_other_filesystems_keep_minimum_claim(self):
+        for fs in ("", "ext2", "ext3", "ext4"):
+            with self.subTest(fs=fs):
+                self.setUp()
+                self.assertEqual(self.create(ALIGN, filesystems=[fs]).capacity_bytes,
+                                 ALIGN)
+
+    def test_xfs_retry_uses_existing_size_not_requested_lower_bound(self):
+        volume = self.create(300 * ALIGN, filesystems=["xfs"])
+        self.expand(volume.volume_id, 400 * ALIGN)
+        retry = self.create(ALIGN, 500 * ALIGN, filesystems=["xfs"])
+        self.assertEqual(retry.capacity_bytes, 400 * ALIGN)
+        self.assertEqual(len(self.store.creates), 1)
+        self.assert_aborts(grpc.StatusCode.ALREADY_EXISTS, self.create,
+                           ALIGN, 299 * ALIGN, filesystems=["xfs"])
+
+    def test_xfs_retry_rejects_existing_unformattable_volume(self):
+        self.create(ALIGN)
+        self.assert_aborts(grpc.StatusCode.INVALID_ARGUMENT, self.create,
+                           ALIGN, filesystems=["xfs"])
+        self.assertEqual(len(self.store.creates), 1)
+
+    def test_xfs_expansion_does_not_apply_creation_minimum_to_lower_bound(self):
+        volume = self.create(300 * ALIGN, filesystems=["xfs"])
+        response = self.expand(volume.volume_id, ALIGN, 400 * ALIGN)
+        self.assertEqual(response.capacity_bytes, 300 * ALIGN)
+        self.assertEqual(self.store.resizes, [])
+        response = self.expand(volume.volume_id, 301 * ALIGN)
+        self.assertEqual(response.capacity_bytes, 301 * ALIGN)
+
+    def test_required_smaller_than_explicit_chunk_is_rejected(self):
+        with self.assertRaisesRegex(Abort, "required_bytes.*chunk_size") as caught:
+            self.create(ALIGN, parameters={"chunk_size": str(64 * ALIGN)})
+        self.assertEqual(caught.exception.code, grpc.StatusCode.INVALID_ARGUMENT)
+        self.assertEqual(self.store.creates, [])
+
+    def test_required_equal_to_explicit_chunk_is_accepted(self):
+        volume = self.create(64 * ALIGN,
+                             parameters={"chunk_size": str(64 * ALIGN)})
+        self.assertEqual(volume.capacity_bytes, 64 * ALIGN)
+
+    def test_chunk_minimum_does_not_reject_existing_retry_or_noop_expansion(self):
+        params = {"chunk_size": str(64 * ALIGN)}
+        volume = self.create(64 * ALIGN, parameters=params)
+        retry = self.create(ALIGN, 64 * ALIGN, parameters=params)
+        self.assertEqual(retry.capacity_bytes, 64 * ALIGN)
+        self.assertEqual(len(self.store.creates), 1)
+        self.assertEqual(self.expand(volume.volume_id, ALIGN).capacity_bytes,
+                         64 * ALIGN)
+        self.assertEqual(self.store.resizes, [])
+
+    def test_limit_only_with_explicit_chunk_respects_limit(self):
+        params = {"chunk_size": str(64 * ALIGN)}
+        self.assert_aborts(grpc.StatusCode.OUT_OF_RANGE, self.create,
+                           limit=63 * ALIGN, parameters=params)
+        self.assertEqual(self.store.creates, [])
+        volume = self.create(limit=100 * ALIGN, parameters=params)
+        self.assertEqual(volume.capacity_bytes, 64 * ALIGN)
 
     def test_negative_capacity_is_rejected(self):
         for required, limit in ((-1, 0), (0, -1)):
