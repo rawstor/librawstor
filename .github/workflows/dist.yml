@@ -137,11 +137,12 @@ jobs:
       run: |
         tar -xzf ${LIBRAWSTOR_TAR_GZ}
         cd ${LIBRAWSTOR}
-        ./configure --without-rdma --enable-asan --enable-coverage
+        # Keep configure's default -O2 from overriding coverage's -O0.
+        ./configure --without-rdma --enable-asan --enable-coverage CFLAGS="-O0 -g" CXXFLAGS="-O0 -g"
     - name: make
       run: |
         cd ${LIBRAWSTOR}
-        make -j${nproc}
+        make -j$(nproc)
     # The module is not installed: point at the one just built.
     - name: use the io_uring module
       run: |
@@ -262,7 +263,7 @@ jobs:
     - name: make
       run: |
         cd ${LIBRAWSTOR}
-        make -j${nproc}
+        make -j$(nproc)
     # The module is not installed: point at the one just built.
     - name: use the io_uring module
       run: |
