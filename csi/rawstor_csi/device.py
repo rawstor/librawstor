@@ -40,11 +40,15 @@ def _run(*args):
 
 
 def _start_time(pid):
-    """The start time of a process, which tells a process from a later one
-    that reuses its PID."""
+    """The start time of a running process, which tells a process from a
+    later one that reuses its PID. A zombie is not running, though it has a
+    start time until it is reaped."""
     try:
         with open(f"/proc/{pid}/stat") as f:
-            return f.read().rsplit(")", 1)[1].split()[19]
+            fields = f.read().rsplit(")", 1)[1].split()
+        if fields[0] == "Z":
+            return None
+        return fields[19]
     except (OSError, IndexError):
         return None
 

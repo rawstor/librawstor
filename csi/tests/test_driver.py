@@ -286,13 +286,14 @@ class TestDevice(unittest.TestCase):
 
 
 class TestFsProbe(unittest.TestCase):
-    def probe(self, code, out=""):
+    def probe(self, code, out="", blank=True):
         from unittest import mock
 
         from rawstor_csi import node
 
         r = mock.Mock(returncode=code, stdout=out, stderr="boom")
-        with mock.patch.object(node, "_run", lambda *a: r):
+        with mock.patch.object(node, "_run", lambda *a: r), \
+                mock.patch.object(node, "_blank", lambda n: blank):
             return node._fstype("/dev/vda")
 
     def test_found(self):
@@ -301,9 +302,24 @@ class TestFsProbe(unittest.TestCase):
     def test_nothing_on_the_device(self):
         self.assertEqual(self.probe(2), "")
 
+    def test_exit_2_of_a_device_with_data_is_not_empty(self):
+        with self.assertRaises(RuntimeError):
+            self.probe(2, blank=False)
+
     def test_a_failed_probe_is_not_an_empty_device(self):
         with self.assertRaises(RuntimeError):
             self.probe(4)
+
+    def test_an_unreadable_device_is_an_error(self):
+        from unittest import mock
+
+        from rawstor_csi import node
+
+        r = mock.Mock(returncode=2, stdout="", stderr="boom")
+        with mock.patch.object(node, "_run", lambda *a: r), \
+                mock.patch.object(node, "_blank", side_effect=OSError):
+            with self.assertRaises(RuntimeError):
+                node._fstype("/dev/vda")
 
 
 if __name__ == "__main__":

@@ -35,17 +35,38 @@ def _read_only(path):
     return "ro" in r.stdout.strip().split(",")
 
 
+def _blank(node):
+    """Whether the first and last MiB of the device are all zeros. Raises if
+    the device cannot be read: then nothing is known about its content."""
+    name = os.path.basename(node)
+    with open(f"/sys/class/block/{name}/size") as f:
+        size = int(f.read()) * 512
+    span = min(1 << 20, size)
+    with open(node, "rb") as f:
+        head = f.read(span)
+        f.seek(max(size - span, 0))
+        tail = f.read(span)
+    return not any(head) and not any(tail)
+
+
 def _fstype(node):
-    """The file system on the device, "" if there is none. A probe that
-    fails for any other reason is an error: formatting then could destroy
-    a volume's data."""
-    r = _run("blkid", "-o", "value", "-s", "TYPE", node)
-    if r.returncode == 0:
+    """The file system on the device, "" if it is blank. A probe that cannot
+    tell, or a device with data on it that blkid does not know, is an error:
+    formatting then could destroy a volume's data."""
+    r = _run("blkid", "-p", "-o", "value", "-s", "TYPE", node)
+    if r.returncode == 0 and r.stdout.strip():
         return r.stdout.strip()
-    # blkid exits 2 when it finds nothing to identify.
-    if r.returncode == 2:
-        return ""
-    raise RuntimeError(f"cannot probe {node}: {r.stderr.strip()}")
+    if r.returncode not in (0, 2):
+        raise RuntimeError(f"cannot probe {node}: {r.stderr.strip()}")
+    # blkid also exits 2 when it cannot read the device, so a device is only
+    # taken as empty when it reads and its ends are zero.
+    try:
+        blank = _blank(node)
+    except OSError as e:
+        raise RuntimeError(f"cannot read {node}: {e}") from None
+    if not blank:
+        raise RuntimeError(f"unrecognized data on {node}")
+    return ""
 
 
 class Node(pb_grpc.NodeServicer):
@@ -115,8 +136,8 @@ class Node(pb_grpc.NodeServicer):
                             f"unsupported file system {fstype}")
                     reader = cap.access_mode.mode in READ_ONLY
                     if not _fstype(node):
-                        if reader:
-                            raise RuntimeError("the volume has no file system")
+                        # A new volume is formatted here even for a reader: a
+                        # file system to mount read-only has to exist first.
                         self._check(_run("mkfs." + fstype, node))
                     opts = list(cap.mount.mount_flags)
                     if reader:

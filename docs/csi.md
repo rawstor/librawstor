@@ -79,7 +79,10 @@ the manifest mounts them from the `rawstor-tls` secret. Without TLS, pass
   ([multi-attach](multiattach.md)). A file system is not made for several
   writers, so a mounted volume is refused for those two modes; a block volume
   is accepted. A read-only mode mounts with `ro` and without journal replay
-  (`noload` for ext3/ext4, `norecovery` for xfs) and never formats a volume.
+  (`noload` for ext3/ext4, `norecovery` for xfs); a blank device is formatted
+  at stage, as for any new volume. A device is formatted only when `blkid`
+  finds no file system and the device reads as zeros, so a failed probe or
+  unknown data on it is refused.
 - Volumes are multiples of their chunk size, sized by the request (1 MiB up to
   a thousandth of it, at most 64 MiB) unless the storage class sets
   `chunk_size`, which is what lets them grow; a claim gets at most a chunk more
