@@ -896,6 +896,9 @@ void VirtQueue::complete_request(const DescChain& chain, uint32_t len) {
     }
     push(head, len, log.get());
     _notify_pending = true;
+    if (static_cast<uint16_t>(_used_idx - _signalled_used) >= 32768) {
+        flush_notify();
+    }
 
     --_inflight;
     _release_drain_waiters();
