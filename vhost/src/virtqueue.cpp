@@ -504,6 +504,7 @@ void VirtQueue::_set_call_fd(int fd) {
         close_fd(_call_fd, "call_fd");
     }
     _call_fd = fd;
+    _signalled_used_valid = false;
     _prime_call_fd();
 }
 
