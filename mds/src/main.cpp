@@ -601,23 +601,31 @@ void mds(
             }
         });
     }
-    std::atomic<unsigned int> starting{workers};
-    auto ready = [&starting]() {
-        if (starting.fetch_sub(1) == 1) {
+    std::mutex startup_mutex;
+    unsigned int starting = workers;
+    bool startup_failed = false;
+    auto ready = [&]() {
+        std::lock_guard lock(startup_mutex);
+        if (--starting == 0 && !startup_failed) {
             int res = rawstd_notify_ready();
             if (res < 0) {
                 RAWSTD_THROW_SYSTEM_ERROR(-res);
             }
         }
     };
+    auto failed = [&]() {
+        std::lock_guard lock(startup_mutex);
+        startup_failed = true;
+    };
     for (unsigned int i = 0; i < workers; i++) {
-        threads.emplace_back([&errors, &store, &ready, i, queue_size,
+        threads.emplace_back([&errors, &store, &ready, &failed, i, queue_size,
                               fd = listen_fd.get(),
                               wake_fd = wake_pipes[i].read_fd()]() {
             try {
                 rawstor::mdsserver::Server s(queue_size, fd, store, wake_fd);
                 s.loop(ready);
             } catch (...) {
+                failed();
                 errors[i] = std::current_exception();
                 // Wakes the sigwait() below: this is the only thread not
                 // blocking SIGTERM.

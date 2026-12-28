@@ -202,6 +202,8 @@ private:
      * separate rawstd::Pipe from _kick_fd is that it needs no -1 sentinel
      * of its own to track "not yet created". */
     std::mutex _cmd_mutex;
+    std::exception_ptr _worker_error;
+    void _fail(std::exception_ptr error);
     std::deque<Command> _cmds;
     std::optional<rawstd::Pipe> _wake_pipe;
 

@@ -409,7 +409,13 @@ Device::~Device() {
     rawstd_info("vduse: waiting for in-flight requests to complete\n");
     for (auto& vq : _vqs) {
         if (vq != nullptr) {
-            vq->pause();
+            try {
+                vq->pause();
+            } catch (const std::exception& e) {
+                rawstd_warning(
+                    "vduse: cannot drain failed queue: %s\n", e.what()
+                );
+            }
         }
     }
 
@@ -420,7 +426,13 @@ Device::~Device() {
     // thread, which drains it (along with the Shutdown that follows) in
     // order before exiting -- see virtqueue.cpp's top-of-file comment.
     for (size_t i = 0; i < _vqs.size(); ++i) {
-        _disable_queue(i);
+        try {
+            _disable_queue(i);
+        } catch (const std::exception& e) {
+            rawstd_warning(
+                "vduse: cannot disable failed queue: %s\n", e.what()
+            );
+        }
     }
 
     // Each VirtQueue tears down its own kick_fd read, RawstorObject and

@@ -164,6 +164,11 @@ void VirtQueue::start(
     const std::string& target, unsigned int queue_size, bool readonly,
     bool force
 ) {
+    {
+        std::lock_guard lock(_cmd_mutex);
+        _worker_error = nullptr;
+        _stop_requested = false;
+    }
     _wake_pipe.emplace(rawstd::Pipe::Mode::NonBlocking);
 
     std::promise<void> ready;
@@ -213,6 +218,12 @@ void VirtQueue::stop() noexcept {
 void VirtQueue::_post(Command cmd) {
     {
         std::lock_guard<std::mutex> lock(_cmd_mutex);
+        if (_worker_error) {
+            if (std::holds_alternative<Shutdown>(cmd)) {
+                return;
+            }
+            std::rethrow_exception(_worker_error);
+        }
         _cmds.push_back(std::move(cmd));
     }
     char b = 1;
@@ -293,9 +304,25 @@ void VirtQueue::drain_commands() {
         std::lock_guard<std::mutex> lock(_cmd_mutex);
         local.swap(_cmds);
     }
-    for (Command& cmd : local) {
-        std::visit([this](auto&& c) { _apply(std::move(c)); }, std::move(cmd));
+    try {
+        for (Command& cmd : local) {
+            std::visit(
+                [this](auto&& c) { _apply(std::move(c)); }, std::move(cmd)
+            );
+        }
+    } catch (...) {
+        _fail(std::current_exception());
     }
+}
+
+void VirtQueue::_fail(std::exception_ptr error) {
+    std::lock_guard lock(_cmd_mutex);
+    _worker_error = error;
+    _stop_requested = true;
+    // Destroy reply slots so callers already waiting on this worker wake up.
+    // New commands see the stored error instead of waiting for a dead worker.
+    _cmds.clear();
+    _pending_pauses.clear();
 }
 
 void VirtQueue::_apply(SetVringSize&& cmd) {

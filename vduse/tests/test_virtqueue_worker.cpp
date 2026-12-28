@@ -255,3 +255,13 @@ TEST_F(VirtQueueWorkerTest, PauseWithNothingInFlightReturnsImmediately) {
 
     vq.stop();
 }
+
+TEST_F(VirtQueueWorkerTest, FailedCommandUnblocksRepliesAndStop) {
+    VirtQueue vq;
+    vq.start(scratch.target(), kQueueSize, false);
+    vq.post_run([] { throw std::runtime_error("queue setup failed"); });
+    EXPECT_THROW(vq.get_vq_state(), std::exception);
+    EXPECT_THROW(vq.pause(), std::exception);
+    vq.stop();
+    EXPECT_FALSE(vq.running());
+}

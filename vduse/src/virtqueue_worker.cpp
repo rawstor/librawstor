@@ -663,6 +663,11 @@ void VirtQueue::_run(
             rawstd_error(
                 "vduse: vq %zu: rawio_wait failed: %s\n", _index, strerror(-res)
             );
+            _fail(
+                std::make_exception_ptr(
+                    std::system_error(-res, std::generic_category())
+                )
+            );
             break;
         }
     }

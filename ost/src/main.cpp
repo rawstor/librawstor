@@ -29,6 +29,7 @@
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -326,14 +327,21 @@ void ost(
     }
     std::vector<std::thread> threads;
     threads.reserve(workers);
-    std::atomic<unsigned int> starting{workers};
-    auto ready = [&starting]() {
-        if (starting.fetch_sub(1) == 1) {
+    std::mutex startup_mutex;
+    unsigned int starting = workers;
+    bool startup_failed = false;
+    auto ready = [&]() {
+        std::lock_guard lock(startup_mutex);
+        if (--starting == 0 && !startup_failed) {
             int res = rawstd_notify_ready();
             if (res < 0) {
                 RAWSTD_THROW_SYSTEM_ERROR(-res);
             }
         }
+    };
+    auto failed = [&]() {
+        std::lock_guard lock(startup_mutex);
+        startup_failed = true;
     };
     for (unsigned int i = 0; i < workers; i++) {
         // wake_fd is only borrowed here: wake_read_fds stays alive (and
@@ -341,7 +349,7 @@ void ost(
         // thread might still be running, since the loop below joins
         // every one of them before this function returns -- Server never
         // closes it, see its own constructor doc comment.
-        threads.emplace_back([&errors, &ready, i, queue_size,
+        threads.emplace_back([&errors, &ready, &failed, i, queue_size,
                               fd = listen_fd.get(), location, gate, meta_cache,
                               members_changed,
                               wake_fd = wake_read_fds[i].get()]() {
@@ -352,6 +360,7 @@ void ost(
                 );
                 s.loop(ready);
             } catch (...) {
+                failed();
                 errors[i] = std::current_exception();
                 kill(getpid(), SIGTERM);
             }
