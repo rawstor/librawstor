@@ -12,7 +12,51 @@ permissions:
   contents: read
 
 jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libxxhash-dev libssl-dev libsqlite3-dev libtool pkg-config liburing-dev
+    - uses: actions/checkout@v7
+      with:
+        path: librawstor
+        fetch-depth: 0
+    - name: install librawstor
+      working-directory: librawstor
+      run: |
+        ./autogen.sh
+        ./configure --prefix="$GITHUB_WORKSPACE/install" --without-rdma --disable-tests --without-python3
+        make -j$(nproc)
+        make install-strip
+    - uses: actions/checkout@v7
+      with:
+        repository: rawstor/fio
+        path: fio
+        ref: refs/heads/rawstor
+    - name: install fio
+      working-directory: fio
+      # The benchmark runners may have different CPUs.
+      run: |
+        export PKG_CONFIG_PATH="$GITHUB_WORKSPACE/install/lib/pkgconfig"
+        ./configure --prefix="$GITHUB_WORKSPACE/install" --disable-native
+        grep -qx 'CONFIG_LIBRAWSTOR=y' config-host.mak
+        make -j$(nproc)
+        make install
+    - name: pack benchmark tools
+      run: |
+        cp librawstor/.github/tools/fio.sh install/bin/
+        tar -cf tools.tar --exclude='*.a' -C install bin lib
+    - uses: actions/upload-artifact@v7
+      with:
+        name: benchmark-tools
+        path: tools.tar
+        if-no-files-found: error
+
   perftest:
+    needs: build
 
     runs-on: ubuntu-latest
 
@@ -48,34 +92,17 @@ jobs:
     - name: install dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y libxxhash-dev libssl-dev libsqlite3-dev libtool pkg-config liburing-dev
-    - uses: actions/checkout@v7
+        sudo apt-get install -y libxxhash-dev libssl-dev libsqlite3-dev liburing-dev
+    - uses: actions/download-artifact@v8
       with:
-        path: librawstor
-        fetch-depth: 0
-    - name: install librawstor
+        name: benchmark-tools
+    - name: unpack benchmark tools
       run: |
-        pushd .
-        cd ./librawstor
-        ./autogen.sh
-        ./configure --without-rdma --disable-tests --without-python3
-        make -j$(nproc)
-        sudo make install
-        sudo ldconfig
-        popd
-    - uses: actions/checkout@v7
-      with:
-        repository: rawstor/fio
-        path: fio
-        ref: refs/heads/rawstor
-    - name: install fio
-      run: |
-        pushd .
-        cd ./fio
-        ./configure
-        make -j$(nproc)
-        sudo make install
-        popd
+        mkdir install
+        tar -xf tools.tar -C install
+        echo "$GITHUB_WORKSPACE/install/bin" >> "$GITHUB_PATH"
+        echo "LD_LIBRARY_PATH=$GITHUB_WORKSPACE/install/lib" >> "$GITHUB_ENV"
+        echo "RAWSTOR_OPTS_RAWIO_URING_PLUGIN=$GITHUB_WORKSPACE/install/lib/librawstor/librawio-uring.so" >> "$GITHUB_ENV"
     - name: issue the certificates
       run: |
         mkdir ${GITHUB_WORKSPACE}/pki
@@ -120,7 +147,7 @@ jobs:
         echo "# perftest" >> $GITHUB_STEP_SUMMARY
         echo "## fio ${{ matrix.rawio }} ${{ matrix.backend }}" >> $GITHUB_STEP_SUMMARY
         echo "### bs=${{ matrix.bs }}, iodepth=${{ matrix.iodepth }}, numjobs=${{ matrix.numjobs }}" >> $GITHUB_STEP_SUMMARY
-        ./librawstor/.github/tools/fio.sh \
+        fio.sh \
           ${TARGET} \
           ${{ matrix.bs }} \
           ${{ matrix.iodepth }} \
@@ -154,6 +181,7 @@ jobs:
     steps:
     - uses: actions/download-artifact@v8
       with:
+        pattern: perftest-*
         path: ./perftest
     - uses: actions/checkout@v7
       with:
