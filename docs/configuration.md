@@ -60,9 +60,10 @@ systemd-run --unit=rawstor-vduse-example --property=Type=notify \
 | vhost | The Unix socket is bound, listening and ready for a frontend. It does not wait for QEMU or guest queue setup. |
 | VDUSE | The device is set up, existing active queues on a reattached device have their setup acknowledged, and the control, shutdown and resize handlers are armed. A new device does not wait for attachment to the vDPA bus or `DRIVER_OK`. |
 
-VDUSE readiness does not change the in-flight log policy: an unavailable log
-or a fresh log after loss still has the behavior described in [VDUSE](vduse.md).
-It is not a guarantee that outstanding I/O from a lost log was recovered.
+VDUSE requires its private in-flight log before reporting readiness. Reattaching
+an existing device requires an existing compatible log; missing or invalid
+state fails startup rather than creating a fresh replacement. See
+[VDUSE recovery](vduse.md) for the runtime directory and recovery requirements.
 
 No `libsystemd` dependency is needed. Outside systemd, with `NOTIFY_SOCKET`
 unset, the programs run as usual. If a notify socket is set but cannot be

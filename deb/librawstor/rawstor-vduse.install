@@ -1,3 +1,4 @@
 usr/bin/rawstor-vduse
 systemd/rawstor-vduse@.service usr/lib/systemd/system
+systemd/rawstor-vduse.conf usr/lib/tmpfiles.d
 udev/60-rawstor-vduse.rules lib/udev/rules.d

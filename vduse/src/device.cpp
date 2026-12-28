@@ -13,13 +13,16 @@
 #include <rawstor/target.h>
 
 #include <fcntl.h>
+#include <linux/magic.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <memory>
 #include <shared_mutex>
 #include <stdexcept>
@@ -223,8 +226,6 @@ Device::Device(
     _vqs(num_queues),
     _vqs_enabled(num_queues, false),
     _reattached(false),
-    _inflight_addr(nullptr),
-    _inflight_size(0),
     _features(0),
     _write_cache_enabled(write_cache_enabled),
     _wake_fd(wake_fd),
@@ -240,6 +241,7 @@ Device::Device(
         RAWSTD_THROW_SYSTEM_ERROR(-ires);
     }
 
+    bool created = false;
     try {
         // The VDUSE device name is the object's own UUID: it already
         // uniquely and stably identifies what this process exports, so
@@ -355,20 +357,51 @@ Device::Device(
         devcfg->config_size = static_cast<uint32_t>(config_size);
         std::memcpy(devcfg->config, &config, config_size);
 
-        // Tolerate EEXIST: a previous instance of this process may have
-        // crashed, or stopped while the device was still bound to a vDPA
-        // bus driver (which makes VDUSE_DESTROY_DEV fail), leaving the
-        // kernel-side device around; reattach to it instead of failing.
-        if (ioctl(_ctrl_fd, VDUSE_CREATE_DEV, devcfg)) {
-            if (errno != EEXIST) {
+        _inflight_lock = std::make_unique<InflightLock>(
+            "/run/rawstor-vduse", std::string(_name_buf) + ".lock"
+        );
+        // Pin the real sysfs class directory before interpreting ENOENT as
+        // an absent device: an unavailable sysfs must not erase live state.
+        int class_fd =
+            open("/sys/class/vduse", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (class_fd == -1) {
+            RAWSTD_THROW_ERRNO();
+        }
+        struct statfs filesystem;
+        if (fstatfs(class_fd, &filesystem)) {
+            int error = errno;
+            close(class_fd);
+            RAWSTD_THROW_SYSTEM_ERROR(error);
+        }
+        if (filesystem.f_type != SYSFS_MAGIC) {
+            close(class_fd);
+            RAWSTD_THROW_SYSTEM_ERROR(ENODEV);
+        }
+        struct stat existing;
+        // Inspect the class entry itself: its symlink target may be hidden
+        // by the process's mount namespace even while the device is live.
+        int found =
+            fstatat(class_fd, _name_buf, &existing, AT_SYMLINK_NOFOLLOW);
+        int error = errno;
+        close(class_fd);
+        if (found == 0) {
+            _reattached = true;
+        } else if (error != ENOENT) {
+            RAWSTD_THROW_SYSTEM_ERROR(error);
+        }
+        // Prepare recoverable state before publishing a fresh kernel device.
+        // A crash at any later point leaves a complete log for reattachment.
+        _open_inflight();
+        if (!_reattached) {
+            if (ioctl(_ctrl_fd, VDUSE_CREATE_DEV, devcfg)) {
                 RAWSTD_THROW_ERRNO();
             }
-            _reattached = true;
+            created = true;
+        } else {
             rawstd_info(
                 "vduse: reattaching to existing VDUSE device %s\n", _name_buf
             );
         }
-        errno = 0;
 
         std::string dev_path = std::string("/dev/vduse/") + _name_buf;
         _fd = open(dev_path.c_str(), O_RDWR | O_CLOEXEC);
@@ -385,18 +418,16 @@ Device::Device(
             }
         }
 
-        _open_inflight();
-
         rawstd_info("Waiting for connection on %s\n", dev_path.c_str());
     } catch (...) {
-        if (_inflight_addr != nullptr) {
-            munmap(_inflight_addr, _inflight_size);
-        }
         if (_fd != -1) {
             close(_fd);
         }
         if (_ctrl_fd != -1) {
-            ioctl(_ctrl_fd, VDUSE_DESTROY_DEV, _name_buf);
+            // Failed recovery must leave the existing device and log intact.
+            if (created) {
+                ioctl(_ctrl_fd, VDUSE_DESTROY_DEV, _name_buf);
+            }
             close(_ctrl_fd);
         }
         // _wake_fd itself needs no cleanup here: _wake_task() (which is
@@ -473,19 +504,21 @@ Device::~Device() {
         }
     }
 
-    if (_inflight_addr != nullptr) {
-        munmap(_inflight_addr, _inflight_size);
-    }
-
     if (_ctrl_fd != -1) {
         if (ioctl(_ctrl_fd, VDUSE_DESTROY_DEV, _name_buf)) {
             rawstd_error(
                 "Failed to destroy VDUSE device: %s\n", strerror(errno)
             );
             errno = 0;
-        } else if (!_inflight_path.empty()) {
+        } else if (_inflight) {
             // Nothing left for a later instance to resume.
-            unlink(_inflight_path.c_str());
+            try {
+                _inflight->remove();
+            } catch (const std::exception& e) {
+                rawstd_warning(
+                    "vduse: cannot remove in-flight log: %s\n", e.what()
+                );
+            }
         }
         if (close(_ctrl_fd)) {
             rawstd_error(
@@ -724,8 +757,8 @@ void Device::_enable_queue(size_t index, bool resume) {
     InflightRegion* region = _inflight_region(index);
     if (region != nullptr) {
         if (!resume) {
-            std::memset(region, 0, inflight_region_size(_queue_size));
-            region->desc_num = static_cast<uint16_t>(_queue_size);
+            region->version = 0;
+            std::atomic_thread_fence(std::memory_order_release);
         }
         vq.post_set_inflight(region);
     }
@@ -756,86 +789,14 @@ void Device::_enable_queue(size_t index, bool resume) {
 }
 
 void Device::_open_inflight() {
-    std::string path =
-        std::string("/dev/shm/rawstor-vduse-") + _name_buf + ".inflight";
-    size_t size = _vqs.size() * inflight_region_size(_queue_size);
-
-    // /dev/shm is world-writable and the name predictable: never follow a
-    // symlink planted there, and only ever use (let alone truncate) a file
-    // that is entirely our own -- one someone else created or can also
-    // write could truncate a file they pointed it at, or feed us forged
-    // in-flight heads on reattach.
-    int fd =
-        open(path.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd == -1) {
-        rawstd_warning(
-            "vduse: no in-flight log, failed to open %s: %s\n", path.c_str(),
-            strerror(errno)
-        );
-        errno = 0;
-        return;
-    }
-
-    struct stat st;
-    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
-        (st.st_mode & 077) || st.st_nlink != 1) {
-        rawstd_warning(
-            "vduse: no in-flight log, %s is not a private regular file of "
-            "this user\n",
-            path.c_str()
-        );
-        errno = 0;
-        close(fd);
-        return;
-    }
-
-    bool reuse = _reattached && static_cast<size_t>(st.st_size) == size;
-    if (_reattached && !reuse) {
-        rawstd_warning(
-            "vduse: %s doesn't match this device, starting a fresh "
-            "in-flight log\n",
-            path.c_str()
-        );
-    }
-    if (!reuse && (ftruncate(fd, 0) || ftruncate(fd, size))) {
-        rawstd_warning(
-            "vduse: no in-flight log, failed to size %s: %s\n", path.c_str(),
-            strerror(errno)
-        );
-        errno = 0;
-        close(fd);
-        return;
-    }
-
-    void* addr = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    int errsv = errno;
-    close(fd);
-    if (addr == MAP_FAILED) {
-        rawstd_warning(
-            "vduse: no in-flight log, failed to map %s: %s\n", path.c_str(),
-            strerror(errsv)
-        );
-        errno = 0;
-        return;
-    }
-
-    _inflight_path = path;
-    _inflight_addr = addr;
-    _inflight_size = size;
-
-    for (size_t i = 0; i < _vqs.size(); ++i) {
-        _inflight_region(i)->desc_num = static_cast<uint16_t>(_queue_size);
-    }
+    _inflight = std::make_unique<InflightLog>(
+        "/run/rawstor-vduse", std::string(_name_buf) + ".inflight", _vqs.size(),
+        static_cast<uint16_t>(_queue_size), _reattached
+    );
 }
 
 InflightRegion* Device::_inflight_region(size_t index) const noexcept {
-    if (_inflight_addr == nullptr) {
-        return nullptr;
-    }
-    return reinterpret_cast<InflightRegion*>(
-        static_cast<char*>(_inflight_addr) +
-        index * inflight_region_size(static_cast<uint16_t>(_queue_size))
-    );
+    return _inflight->region(index);
 }
 
 void Device::_disable_queue(size_t index) {

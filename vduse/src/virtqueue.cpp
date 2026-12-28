@@ -735,6 +735,13 @@ void VirtQueue::_check_inflight() {
     }
 
     if (log->version == 0) {
+        // Version zero invalidates all mutable state. Keep the queue shape
+        // intact so interruption anywhere in reset remains recoverable.
+        log->features = 0;
+        log->last_batch_head = 0;
+        log->used_idx = 0;
+        std::memset(log->desc, 0, sizeof(InflightDesc) * log->desc_num);
+        std::atomic_thread_fence(std::memory_order_release);
         log->version = inflight_version;
         return;
     }

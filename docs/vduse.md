@@ -41,6 +41,10 @@ vhost-user.
 
 ## Example
 
+Before running the standalone root example below, provision the in-flight
+directory for root as described in [Packaging and access](#packaging-and-access);
+the packaged service instead uses a directory owned by `rawstor`.
+
 ```
 OST_ADDR=192.168.0.1:7777
 OBJECT_ID=...
@@ -118,11 +122,23 @@ kernel's VDUSE message timeout (`/sys/class/vduse/UUID/msg_timeout`, 30 s
 by default), after which the kernel marks the device broken. Requests in
 flight during a crash are resubmitted too: every request is logged, in
 the same format as vhost-user's in-flight memory, in
-`/dev/shm/rawstor-vduse-UUID.inflight`, a tmpfs file that outlives the
-process but not a reboot (which takes the VDUSE device with it anyway),
-and is removed along with the device. A reattached device keeps the
-virtqueue count it was created with, so `--num-queues` must not change
-across restarts.
+`/run/rawstor-vduse/UUID.inflight`, a file that outlives the process but
+not a reboot (which takes the VDUSE device with it anyway), and is removed
+along with the device. A reattached device keeps the virtqueue count and
+queue size it was created with, so `--num-queues` and `--queue-size` must
+not change across restarts.
+
+A stable `UUID.lock` file serializes startup and teardown for each device;
+its lock is held until log cleanup completes and the lock file is never
+removed. A fresh log is initialized before creating the kernel device, so
+interrupted startup does not leave a device without its recovery state.
+
+Reattaching an existing VDUSE device requires its existing in-flight log:
+the file must have exactly the expected size, and every queue's logged
+`desc_num` must match the device's queue size, including queues the driver
+has not enabled. A missing or invalid log aborts startup; the backend does
+not report `READY=1` or replace the log with empty state. Never delete,
+truncate or replace a live device's log to work around a recovery error.
 
 ## Packaging and access
 
@@ -130,7 +146,31 @@ across restarts.
 from `librawstor`), along with the `rawstor-vduse@.service` systemd
 template unit and a udev rule granting the `rawstor` system user/group
 (shared with `rawstor-ost`/`rawstor-vhost`) access to `/dev/vduse/control`
-and the device nodes it creates under `/dev/vduse/`.
+and the device nodes it creates under `/dev/vduse/`. The package also
+installs `/usr/lib/tmpfiles.d/rawstor-vduse.conf`: at boot and package
+configuration it creates `/run/rawstor-vduse` as `rawstor:rawstor` mode
+`0700`. This directory is independent of vhost's `/run/rawstor`. There is
+no timed cleanup or `RuntimeDirectory=` removal: logs survive backend
+stops and restarts while their kernel devices exist.
+
+The in-flight directory is fixed at `/run/rawstor-vduse`; there is no
+environment override. It must already exist, must not be a symlink, must
+be owned by the backend's effective UID, and must have no group or other
+permission bits; the backend refuses an insecure directory. Standalone
+users must provision it before launching the backend. On a host without
+packaged instances, a root-run backend can use a root-owned directory:
+
+```sh
+sudo install -d -m 0700 -o root -g root /run/rawstor-vduse
+```
+
+For an unprivileged standalone backend, provision the directory with
+that user's UID and group instead. All instances sharing the directory
+must run as its owner; do not change ownership while devices are live.
+When overriding the packaged service's `User=`/`Group=`, also override
+`rawstor-vduse.conf` in `/etc/tmpfiles.d/` with the corresponding ownership
+so it is recreated correctly at boot. Changing the packaged directory's
+owner to root prevents the default `rawstor` service from using it.
 
 Creating a VDUSE device requires the `vduse` kernel module (`modprobe
 vduse`), and attaching it to the vDPA bus requires the `vdpa` tool

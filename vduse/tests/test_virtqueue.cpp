@@ -120,6 +120,28 @@ TEST_F(VirtQueueInflightTest, FreshLogIsInitializedAndBaseKept) {
     EXPECT_EQ(vq.last_avail_idx(), 3);
 }
 
+TEST_F(VirtQueueInflightTest, InterruptedResetDiscardsStaleMutableState) {
+    FakeInflightLog log(kQueueSize);
+    log.region->features = 99;
+    log.region->last_batch_head = 2;
+    log.region->used_idx = 17;
+    log.region->desc[2].inflight = 1;
+    log.region->desc[2].counter = 42;
+    log.region->version = 0;
+    vq.set_vring_base(0);
+    vq.set_inflight(log.region);
+
+    EXPECT_EQ(vq.pop(IdentityTranslator()), nullptr);
+    EXPECT_EQ(log.region->version, 1);
+    EXPECT_EQ(log.region->desc_num, kQueueSize);
+    EXPECT_EQ(log.region->features, 0u);
+    EXPECT_EQ(log.region->last_batch_head, 0);
+    EXPECT_EQ(log.region->used_idx, 0);
+    EXPECT_EQ(log.region->desc[2].inflight, 0);
+    EXPECT_EQ(log.region->desc[2].counter, 0u);
+    EXPECT_EQ(vq.last_avail_idx(), 0);
+}
+
 TEST_F(VirtQueueInflightTest, PopMarksHeadAndPushClearsIt) {
     FakeInflightLog log(kQueueSize);
     vq.set_inflight(log.region);

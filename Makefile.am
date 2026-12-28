@@ -81,6 +81,7 @@ EXTRA_DIST = deb/librawstor/compat \
              systemd/rawstor-ost@.service \
              systemd/rawstor-vhost@.service \
              systemd/rawstor-vduse@.service \
+             systemd/rawstor-vduse.conf \
              systemd/rawstor-mds@.service \
              udev/60-rawstor-vduse.rules \
              .github/tools/deb-changelog.sh \

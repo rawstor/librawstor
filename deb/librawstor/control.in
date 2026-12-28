@@ -68,6 +68,7 @@ Architecture: any
 Depends: ${misc:Depends},
          ${shlibs:Depends},
          adduser,
+         systemd | systemd-standalone-tmpfiles,
          @PACKAGE_NAME@ (= ${binary:Version})
 Description: Rawstor VDUSE virtio-blk backend
 Homepage: https://github.com/rawstor/librawstor

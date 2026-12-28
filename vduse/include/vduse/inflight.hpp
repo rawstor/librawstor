@@ -11,10 +11,10 @@ namespace vduse {
  * Per-virtqueue log of which descriptor heads have been popped but not
  * yet completed, laid out exactly as vhost-user's in-flight memory
  * (libvhost-user's VuVirtqInflight, split ring only). VDUSE has no
- * equivalent of its own, so Device keeps these in a file under /dev/shm
- * that outlives the process: a restarted rawstor-vduse reattaching to
- * the same device resubmits whatever its previous instance left in
- * flight -- see VirtQueue::set_inflight().
+ * equivalent of its own, so Device keeps these in a file under
+ * /run/rawstor-vduse that outlives the process: a restarted rawstor-vduse
+ * reattaching to the same device resubmits whatever its previous instance left
+ * in flight -- see VirtQueue::set_inflight().
  */
 struct InflightDesc {
     /* 1 while this head is popped but not yet completed. */
