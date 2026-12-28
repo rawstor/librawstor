@@ -390,6 +390,21 @@ void test_sub_au_flush_stale_incarnation() {
     assert(sync_run(f.q, f.store->read_bytes(f.q, 1, 0, got.ptr, got.size)));
     for (size_t i = 0; i < got.size; ++i)
         assert(got.bytes()[i] == 0);
+
+    // A buffered sub-AU overlay on object 1 must reject pristine deletion of
+    // object 1 without blocking pristine deletion of untouched object 2.
+    assert(sync_run(f.q, f.store->create_object(f.q, 2, 1)));
+    assert(
+        sync_run(f.q, f.store->write_bytes(f.q, 1, 0, patch.ptr, patch.size))
+    );
+    assert(
+        f.store->try_delete_object(1, /*require_pristine=*/true) ==
+        TryStatus::Error
+    );
+    assert(
+        f.store->try_delete_object(2, /*require_pristine=*/true) ==
+        TryStatus::Ok
+    );
 }
 
 void test_concurrent_readers_and_writer() {

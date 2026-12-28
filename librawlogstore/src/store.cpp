@@ -887,9 +887,21 @@ Store::Impl::try_delete_object(uint32_t obj_id, bool require_pristine) {
         auto& obj = it->second;
         // A catalog create cannot have accepted data before publication.
         // Fail closed on unexpected state during exclusive recovery.
-        if (require_pristine && (!obj.meta.blob.empty() || obj.cur_gen ||
-                                 obj.compact_bytes() || sub_au_active_.load()))
-            return TryStatus::Error;
+        if (require_pristine) {
+            bool has_overlay = false;
+            if (sub_au_active_.load(std::memory_order_acquire) != 0) {
+                std::lock_guard<std::mutex> slk(sub_au_mu_);
+                for (const auto& [key, _] : sub_au_cache_) {
+                    if (static_cast<uint32_t>(key >> 32) == obj_id) {
+                        has_overlay = true;
+                        break;
+                    }
+                }
+            }
+            if (!obj.meta.blob.empty() || obj.cur_gen || obj.compact_bytes() ||
+                has_overlay)
+                return TryStatus::Error;
+        }
         obj.live.for_each_live([&](uint32_t, uint32_t pba, uint16_t len,
                                    uint32_t) {
             quarantine_run(pba, len, active_staging_);
