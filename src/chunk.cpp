@@ -5459,6 +5459,15 @@ rawstd::DetachedTask Chunk::_lease_watch() {
                 );
             }
         }
+        if (!newer) {
+            // The other reads may outlast a renewal. Lease expiry must use
+            // the source's ballot after those reads, not the earlier sample.
+            meta = (co_await _members[source].slot->meta(
+                        _id, _offset, RawstdUUID{}
+                    ))
+                       .front();
+            newer = meta.config.epoch > c.epoch();
+        }
         if (newer) {
             co_await _lock();
             struct TransitionLock {
