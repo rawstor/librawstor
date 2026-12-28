@@ -47,6 +47,8 @@ librawstd_la_SOURCES = $(top_srcdir)/librawstd/include/rawstd/caspaxos.hpp \
                        env.c \
                        exitcode.c \
                        hash.c \
+                       hash_simd.h \
+                       hash_simd_impl.h \
                        iovec.c \
                        list.c \
                        logging.cpp \
@@ -73,4 +75,18 @@ librawstd_la_LIBADD =
 if WITH_LIBXXHASH
     AM_CFLAGS += $(LIBXXHASH_CFLAGS)
     librawstd_la_LIBADD += $(LIBXXHASH_LIBS)
+endif
+
+if WITH_XXHASH_AVX2
+    noinst_LTLIBRARIES += librawstd_hash_avx2.la
+    librawstd_hash_avx2_la_SOURCES = hash_avx2.c hash_simd.h hash_simd_impl.h
+    librawstd_hash_avx2_la_CFLAGS = $(AM_CFLAGS) -mavx2
+    librawstd_la_LIBADD += librawstd_hash_avx2.la
+endif
+
+if WITH_XXHASH_AVX512
+    noinst_LTLIBRARIES += librawstd_hash_avx512.la
+    librawstd_hash_avx512_la_SOURCES = hash_avx512.c hash_simd.h hash_simd_impl.h
+    librawstd_hash_avx512_la_CFLAGS = $(AM_CFLAGS) -mavx512f
+    librawstd_la_LIBADD += librawstd_hash_avx512.la
 endif
