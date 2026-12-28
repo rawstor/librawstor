@@ -775,7 +775,6 @@ void VirtQueue::_run(
                 }
                 int pres = rawio_poll_once(_queue);
                 if (pres > 0) {
-                    flush_notify();
                     active = true;
                 } else if (pres < 0 && pres != -EINTR) {
                     rawstd_error(
@@ -786,6 +785,7 @@ void VirtQueue::_run(
                     break;
                 }
                 if (active) {
+                    flush_notify();
                     last_active = monotonic_ns();
                 } else {
                     cpu_pause();
