@@ -203,6 +203,16 @@ public:
 
     virtual void response_body_cb(const iovec*, unsigned int, size_t) {}
 
+    // Streaming alternative for data I/O bodies: when overridden to return
+    // true, _recv_pump() delivers each arrived chunk directly into the op's
+    // destination via response_body_chunk() and finishes with
+    // response_body_done() instead of buffering the whole body first.
+    virtual bool streams_response_body() const noexcept { return false; }
+    virtual void response_body_chunk(
+        const iovec*, unsigned int, size_t /*offset*/, size_t /*size*/
+    ) {}
+    virtual void response_body_done(size_t /*total_size*/) {}
+
     // Awaiter protocol: co_await *op right after submitting the request.
     // await_ready() covers the case where _dispatch() already fired
     // synchronously (an immediate send failure via request_cb()) before

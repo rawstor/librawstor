@@ -38,6 +38,31 @@ uint64_t hash(const iovec* iov, unsigned int niov) {
     return ret;
 }
 
+class StreamHasher final {
+private:
+    RawstdHashState* _state = nullptr;
+
+public:
+    StreamHasher() = default;
+    StreamHasher(const StreamHasher&) = delete;
+    StreamHasher& operator=(const StreamHasher&) = delete;
+    ~StreamHasher() { rawstd_hash_delete(_state); }
+
+    void update(const iovec* iov, unsigned int niov) {
+        if (_state == nullptr) {
+            _state = rawstd_hash_create();
+            if (_state == nullptr) {
+                RAWSTD_THROW_SYSTEM_ERROR(ENOMEM);
+            }
+        }
+        rawstd_hash_updatev(_state, iov, niov);
+    }
+
+    uint64_t digest() const noexcept {
+        return _state != nullptr ? rawstd_hash_digest(_state) : 0;
+    }
+};
+
 } // namespace
 
 namespace rawstor {
@@ -180,6 +205,7 @@ private:
     RawstorFrameIO _request;
 
     uint64_t _hash;
+    StreamHasher _hasher;
 
 public:
     BackendOpRead(
@@ -238,19 +264,22 @@ public:
         return 0;
     }
 
-    void response_body_cb(
-        const iovec* iov, unsigned int niov, size_t result
+    bool streams_response_body() const noexcept override { return true; }
+
+    void response_body_chunk(
+        const iovec* iov, unsigned int niov, size_t offset, size_t size
     ) override {
-        int error = validate_hash(hash(iov, niov), _hash);
-        RAWSTD_TRACE_EVENT_MESSAGE(
-            _trace_event, "niov = %u, result = %zu, error = %d\n", niov, result,
-            error
+        _hasher.update(iov, niov);
+        rawstd_iovec_to_buf(
+            iov, niov, 0, static_cast<unsigned char*>(_buf) + offset, size
         );
+    }
 
-        if (result) {
-            rawstd_iovec_to_buf(iov, niov, 0, _buf, result);
-        }
-
+    void response_body_done(size_t result) override {
+        int error = validate_hash(_hasher.digest(), _hash);
+        RAWSTD_TRACE_EVENT_MESSAGE(
+            _trace_event, "result = %zu, error = %d\n", result, error
+        );
         _dispatch(result, error);
     }
 };
@@ -263,6 +292,9 @@ private:
     RawstorFrameIO _request;
 
     uint64_t _hash;
+    StreamHasher _hasher;
+    unsigned int _dst_idx = 0;
+    size_t _dst_off = 0;
 
 public:
     BackendOpReadV(
@@ -322,19 +354,40 @@ public:
         return 0;
     }
 
-    void response_body_cb(
-        const iovec* iov, unsigned int niov, size_t result
+    bool streams_response_body() const noexcept override { return true; }
+
+    void response_body_chunk(
+        const iovec* iov, unsigned int niov, size_t /*offset*/, size_t /*size*/
     ) override {
-        int error = validate_hash(hash(iov, niov), _hash);
-        RAWSTD_TRACE_EVENT_MESSAGE(
-            _trace_event, "niov = %u, result = %zu, error = %d\n", niov, result,
-            error
-        );
-
-        if (result) {
-            rawstd_iovec_to_iovec(iov, niov, 0, _iov, _niov);
+        _hasher.update(iov, niov);
+        for (unsigned int i = 0; i < niov && _dst_idx < _niov; ++i) {
+            const unsigned char* src =
+                static_cast<const unsigned char*>(iov[i].iov_base);
+            size_t src_rem = iov[i].iov_len;
+            while (src_rem > 0 && _dst_idx < _niov) {
+                size_t dst_rem = _iov[_dst_idx].iov_len - _dst_off;
+                size_t n = std::min(src_rem, dst_rem);
+                memcpy(
+                    static_cast<unsigned char*>(_iov[_dst_idx].iov_base) +
+                        _dst_off,
+                    src, n
+                );
+                src += n;
+                src_rem -= n;
+                _dst_off += n;
+                if (_dst_off == _iov[_dst_idx].iov_len) {
+                    ++_dst_idx;
+                    _dst_off = 0;
+                }
+            }
         }
+    }
 
+    void response_body_done(size_t result) override {
+        int error = validate_hash(_hasher.digest(), _hash);
+        RAWSTD_TRACE_EVENT_MESSAGE(
+            _trace_event, "result = %zu, error = %d\n", result, error
+        );
         _dispatch(result, error);
     }
 };

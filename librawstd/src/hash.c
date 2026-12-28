@@ -76,3 +76,60 @@ err_state:
     return 0;
 #endif
 }
+
+RawstdHashState* rawstd_hash_create(void) {
+#ifdef RAWSTOR_WITH_LIBXXHASH
+    XXH3_state_t* state = XXH3_createState();
+    if (state == NULL) {
+        return NULL;
+    }
+    XXH3_64bits_reset(state);
+    return (RawstdHashState*)state;
+#else
+    static int dummy;
+    return (RawstdHashState*)&dummy;
+#endif
+}
+
+void rawstd_hash_delete(RawstdHashState* state) {
+#ifdef RAWSTOR_WITH_LIBXXHASH
+    if (state != NULL) {
+        XXH3_freeState((XXH3_state_t*)state);
+    }
+#else
+    (void)state;
+#endif
+}
+
+void rawstd_hash_update(RawstdHashState* state, const void* buf, size_t size) {
+#ifdef RAWSTOR_WITH_LIBXXHASH
+    XXH3_64bits_update((XXH3_state_t*)state, buf, size);
+#else
+    (void)state;
+    (void)buf;
+    (void)size;
+#endif
+}
+
+void rawstd_hash_updatev(
+    RawstdHashState* state, const struct iovec* iov, unsigned int niov
+) {
+#ifdef RAWSTOR_WITH_LIBXXHASH
+    for (unsigned int i = 0; i < niov; ++i) {
+        rawstd_hash_update(state, iov[i].iov_base, iov[i].iov_len);
+    }
+#else
+    (void)state;
+    (void)iov;
+    (void)niov;
+#endif
+}
+
+uint64_t rawstd_hash_digest(const RawstdHashState* state) {
+#ifdef RAWSTOR_WITH_LIBXXHASH
+    return XXH3_64bits_digest((const XXH3_state_t*)state);
+#else
+    (void)state;
+    return 0;
+#endif
+}
