@@ -4205,6 +4205,7 @@ rawstd::Task<size_t> Chunk::_fan_out_write(
     uint64_t offset, size_t size,
     std::function<rawstd::Task<size_t>(Slot&)> issue
 ) {
+    unsigned int wait_ms = 1;
     for (size_t attempt = 0; attempt < 16; ++attempt) {
         bool stale = false;
         size_t result =
@@ -4212,6 +4213,7 @@ rawstd::Task<size_t> Chunk::_fan_out_write(
         if (!stale) {
             co_return result;
         }
+        const uint64_t before = _epoch();
         co_await _lock();
         try {
             co_await _adopt();
@@ -4220,6 +4222,20 @@ rawstd::Task<size_t> Chunk::_fan_out_write(
             throw;
         }
         _unlock();
+        if (_epoch() == before && attempt + 1 < 16) {
+            // A member refused the epoch before the other writer's decision
+            // reached the register: it is being persisted. Give it time
+            // rather than spending the attempts at once.
+            co_await _queue.timeout(wait_ms * 1000u);
+            wait_ms = std::min(wait_ms * 2, 64u);
+        }
+    }
+    // The last adoption may have taken a decision over: write once more
+    // on top of it.
+    bool stale = false;
+    size_t result = co_await _fan_out_write_once(offset, size, issue, stale);
+    if (!stale) {
+        co_return result;
     }
     RAWSTD_THROW_SYSTEM_ERROR(EIO);
 }

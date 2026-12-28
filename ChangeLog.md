@@ -62,6 +62,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A write no longer fails with `EIO` when another writer's new configuration reaches the register a moment after a copy refused the write for it: the writer waits for the decision instead of using up its attempts at once.
 - A read of an object whose copies were being healed no longer fails with a stale file handle error while the change is under way.
 - Closing or flushing an object whose copies are being healed waits for the chunk to be opened anew, like a write, instead of failing with an input/output error.
 - A client no longer crashes or hangs when a chunk it was opening is dropped while its connections are being handled.
