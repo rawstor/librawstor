@@ -76,6 +76,8 @@ public:
         size_t size;
         std::exception_ptr error;
         bool done = false;
+        bool settled = false;
+        unsigned int pending_refs = 0;
         std::coroutine_handle<> waiter;
 
         Frame(const msghdr* msg, unsigned int flags) noexcept :
@@ -84,6 +86,14 @@ public:
             size(rawstd_iovec_size(
                 msg->msg_iov, static_cast<unsigned int>(msg->msg_iovlen)
             )) {}
+
+        void release_ref() noexcept {
+            if (--pending_refs == 0 && settled && waiter) {
+                std::coroutine_handle<> h = waiter;
+                waiter = {};
+                h.resume();
+            }
+        }
     };
 
 private:
@@ -100,7 +110,9 @@ private:
 
     public:
         explicit Awaiter(Frame& frame) noexcept : _frame(frame) {}
-        bool await_ready() const noexcept { return _frame.done; }
+        bool await_ready() const noexcept {
+            return _frame.settled && _frame.pending_refs == 0;
+        }
         void await_suspend(std::coroutine_handle<> h) noexcept {
             _frame.waiter = h;
         }
@@ -176,7 +188,8 @@ private:
                     error = std::current_exception();
                 }
             }
-            // The senders are resumed once the whole batch is settled: what
+            // The senders are resumed once the whole batch is settled and no
+            // zero-copy notification still pins their payload buffers: what
             // they send next joins the queue, behind what is already there.
             woken.clear();
             for (Frame* frame : batch) {
@@ -184,8 +197,10 @@ private:
                     frame->error = error;
                     frame->done = true;
                 }
-                if (frame->waiter) {
+                frame->settled = true;
+                if (frame->pending_refs == 0 && frame->waiter) {
                     woken.push_back(frame->waiter);
+                    frame->waiter = {};
                 }
             }
             for (std::coroutine_handle<> h : woken) {
@@ -247,6 +262,32 @@ private:
 
 class PlainTransport final : public SerialTransport {
 private:
+    static constexpr size_t kSendmsgZcThreshold = 16384;
+
+    struct BatchRelease {
+        std::vector<Frame*> frames;
+        std::vector<std::coroutine_handle<>> woken;
+    };
+
+    static void release_single_frame(void* ctx) noexcept {
+        static_cast<Frame*>(ctx)->release_ref();
+    }
+
+    static void release_batch_frames(void* ctx) noexcept {
+        std::unique_ptr<BatchRelease> br(static_cast<BatchRelease*>(ctx));
+        for (Frame* f : br->frames) {
+            if (--f->pending_refs == 0 && f->settled && f->waiter) {
+                br->woken.push_back(f->waiter);
+                f->waiter = {};
+            }
+        }
+        std::vector<std::coroutine_handle<>> woken = std::move(br->woken);
+        br.reset();
+        for (std::coroutine_handle<> h : woken) {
+            h.resume();
+        }
+    }
+
     rawio::Queue& _queue;
     int _fd;
     rawio::RecvStream::Canceller _recv;
@@ -293,7 +334,57 @@ private:
         size_t frame_end = 0;
         try {
             while (sent < total) {
-                size_t n = co_await _queue.sendmsg(_fd, &part, flags);
+                const size_t remaining = total - sent;
+                const bool use_zc = _queue.supports_sendmsg_zc() &&
+                                    remaining >= kSendmsgZcThreshold &&
+                                    part.msg_name == nullptr &&
+                                    part.msg_control == nullptr;
+                size_t n = 0;
+                if (use_zc) {
+                    const size_t active_count = batch.size() - completed;
+                    if (active_count == 1) {
+                        Frame* f = batch[completed];
+                        ++f->pending_refs;
+                        auto op = [&]() {
+                            try {
+                                return _queue.sendmsg_zc(
+                                    _fd, &part, flags, &release_single_frame, f
+                                );
+                            } catch (...) {
+                                --f->pending_refs;
+                                throw;
+                            }
+                        }();
+                        n = co_await op;
+                    } else {
+                        auto br = std::make_unique<BatchRelease>();
+                        br->frames.reserve(active_count);
+                        br->woken.reserve(active_count);
+                        for (size_t i = completed; i < batch.size(); ++i) {
+                            ++batch[i]->pending_refs;
+                            br->frames.push_back(batch[i]);
+                        }
+                        auto op = [&]() {
+                            try {
+                                BatchRelease* raw_br = br.get();
+                                auto a = _queue.sendmsg_zc(
+                                    _fd, &part, flags, &release_batch_frames,
+                                    raw_br
+                                );
+                                br.release();
+                                return a;
+                            } catch (...) {
+                                for (Frame* f : br->frames) {
+                                    --f->pending_refs;
+                                }
+                                throw;
+                            }
+                        }();
+                        n = co_await op;
+                    }
+                } else {
+                    n = co_await _queue.sendmsg(_fd, &part, flags);
+                }
                 if (n == 0) {
                     RAWSTD_THROW_SYSTEM_ERROR(EPIPE);
                 }

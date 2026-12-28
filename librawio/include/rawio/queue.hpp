@@ -150,6 +150,24 @@ public:
     virtual Awaitable<size_t>
     sendmsg(int fd, const msghdr* msg, unsigned int flags) = 0;
 
+    // Whether sendmsg_zc() is supported by this queue backend and kernel.
+    virtual bool supports_sendmsg_zc() const noexcept;
+
+    // Zero-copy sendmsg() with decoupled queuing vs buffer-release
+    // notification:
+    // - The returned Awaitable completes as soon as the bytes are queued onto
+    //   the socket (so a serializing writer can immediately submit the next
+    //   message on the same fd).
+    // - Once the returned Awaitable is created, `on_release(release_ctx)` is
+    //   guaranteed to be invoked exactly once after the kernel finishes
+    //   reading `msg`'s payload buffers (on IORING_CQE_F_NOTIF, or on
+    //   completion if no notification follows / fallback to plain sendmsg).
+    // Call only when supports_sendmsg_zc() is true.
+    virtual Awaitable<size_t> sendmsg_zc(
+        int fd, const msghdr* msg, unsigned int flags,
+        void (*on_release)(void*) noexcept, void* release_ctx
+    );
+
     // A standalone timer, not tied to any fd: resolves successfully once
     // `usec` microseconds have elapsed. Submission already happens before
     // this returns, exactly like every op above -- the clock starts now,

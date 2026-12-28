@@ -32,9 +32,22 @@ private:
      * against this counter to collapse such same-batch duplicates into a
      * single callback invocation.
      */
+public:
+    struct PendingZcNode {
+        PendingZcNode* prev = nullptr;
+        PendingZcNode* next = nullptr;
+        void* owner = nullptr;
+        void (*destroy)(void*) noexcept = nullptr;
+    };
+
+private:
     unsigned int _dispatch_generation;
     // The _dispatch() calls now on the stack.
     unsigned int _dispatching;
+    bool _supports_sendmsg_zc;
+    bool _closing;
+    size_t _pending_zc_notifs;
+    PendingZcNode* _pending_zc_head;
 
     io_uring_sqe* _get_sqe();
 
@@ -133,6 +146,45 @@ public:
 
     rawio::Awaitable<size_t>
     sendmsg(int fd, const msghdr* msg, unsigned int flags) override;
+
+    bool supports_sendmsg_zc() const noexcept override {
+        return _supports_sendmsg_zc;
+    }
+
+    rawio::Awaitable<size_t> sendmsg_zc(
+        int fd, const msghdr* msg, unsigned int flags,
+        void (*on_release)(void*) noexcept, void* release_ctx
+    ) override;
+
+    void inc_pending_zc_notifs() noexcept { ++_pending_zc_notifs; }
+    void dec_pending_zc_notifs() noexcept {
+        if (_pending_zc_notifs > 0) {
+            --_pending_zc_notifs;
+        }
+    }
+    void link_zc_notif(PendingZcNode* node) noexcept {
+        node->prev = nullptr;
+        node->next = _pending_zc_head;
+        if (_pending_zc_head != nullptr) {
+            _pending_zc_head->prev = node;
+        }
+        _pending_zc_head = node;
+    }
+    void unlink_zc_notif(PendingZcNode* node) noexcept {
+        if (node->prev != nullptr) {
+            node->prev->next = node->next;
+        } else if (_pending_zc_head == node) {
+            _pending_zc_head = node->next;
+        }
+        if (node->next != nullptr) {
+            node->next->prev = node->prev;
+        }
+        node->prev = nullptr;
+        node->next = nullptr;
+    }
+    bool resubmit_plain_sendmsg(
+        void* completion, int fd, const msghdr* msg, unsigned int flags
+    ) noexcept;
 
     rawio::Awaitable<void> timeout(unsigned int usec) override;
 

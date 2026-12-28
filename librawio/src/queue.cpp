@@ -1,6 +1,11 @@
+#include <rawio/awaitable.hpp>
 #include <rawio/queue.hpp>
 
 #include "config.h"
+
+#include <rawstd/gpp.hpp>
+
+#include <cerrno>
 
 #ifdef RAWIO_WITH_LIBURING
 #include "backend.hpp"
@@ -37,6 +42,16 @@ void Queue::setup_fd(int fd) {
 #else
     rawio::libc::Queue::setup_fd(fd);
 #endif
+}
+
+bool Queue::supports_sendmsg_zc() const noexcept {
+    return false;
+}
+
+Awaitable<size_t> Queue::sendmsg_zc(
+    int, const msghdr*, unsigned int, void (*)(void*) noexcept, void*
+) {
+    RAWSTD_THROW_SYSTEM_ERROR(EOPNOTSUPP);
 }
 
 } // namespace rawio
