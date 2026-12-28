@@ -15,6 +15,7 @@
 #include <rawstd/logging.hpp>
 #include <rawstd/notify.h>
 #include <rawstd/pipe.hpp>
+#include <rawstd/startup.hpp>
 #include <rawstd/uri.hpp>
 #include <rawstd/uuid.h>
 
@@ -29,7 +30,6 @@
 #include <functional>
 #include <iostream>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -310,32 +310,22 @@ void ost(
         members_changed = [r = registering.get()]() { r->members_changed(); };
     }
 
-    std::mutex startup_mutex;
-    unsigned int starting = workers;
-    bool startup_failed = false;
-    auto ready = [&]() {
-        std::lock_guard lock(startup_mutex);
-        if (--starting == 0 && !startup_failed) {
-            int res = rawstd_notify_ready();
-            if (res < 0) {
-                RAWSTD_THROW_SYSTEM_ERROR(-res);
-            }
+    rawstd::Startup startup(workers, [] {
+        int res = rawstd_notify_ready();
+        if (res < 0) {
+            RAWSTD_THROW_SYSTEM_ERROR(-res);
         }
-    };
-    auto failed = [&]() {
-        std::lock_guard lock(startup_mutex);
-        startup_failed = true;
-    };
+    });
     std::vector<std::exception_ptr> errors(workers + 1);
     std::thread registrar_thread;
     if (registering) {
         registrar = registering.get();
         registrar_thread =
-            std::thread([&errors, &failed, workers, r = registering.get()]() {
+            std::thread([&errors, &startup, workers, r = registering.get()]() {
                 try {
                     r->loop();
                 } catch (...) {
-                    failed();
+                    startup.fail();
                     errors[workers] = std::current_exception();
                     // The OST would serve on, unknown to the MDS: stop instead.
                     kill(getpid(), SIGTERM);
@@ -350,7 +340,7 @@ void ost(
         // thread might still be running, since the loop below joins
         // every one of them before this function returns -- Server never
         // closes it, see its own constructor doc comment.
-        threads.emplace_back([&errors, &ready, &failed, i, queue_size,
+        threads.emplace_back([&errors, &startup, i, queue_size,
                               fd = listen_fd.get(), location, gate, meta_cache,
                               members_changed,
                               wake_fd = wake_read_fds[i].get()]() {
@@ -360,14 +350,14 @@ void ost(
                     members_changed
                 );
                 try {
-                    s.loop(ready);
+                    s.loop([&startup] { startup.ready(); });
                 } catch (...) {
                     // Suppress readiness before ~Server drains any clients.
-                    failed();
+                    startup.fail();
                     throw;
                 }
             } catch (...) {
-                failed();
+                startup.fail();
                 errors[i] = std::current_exception();
                 kill(getpid(), SIGTERM);
             }
