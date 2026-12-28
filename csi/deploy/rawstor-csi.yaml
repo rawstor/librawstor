@@ -1,7 +1,8 @@
 # Rawstor CSI driver: a controller Deployment and a node DaemonSet. Set
 # RAWSTOR_LOCATION (or a `location` parameter in the StorageClass) to the mds://
 # address of the cluster. The node image needs rawstor-vduse and the `vdpa` tool
-# (iproute2), and the hosts the `vduse` and `vdpa` kernel modules.
+# (iproute2), the secret rawstor-tls (tls.crt, tls.key, ca.crt; or run both
+# with --insecure and drop the RAWSTOR_TLS_* variables), and the hosts the `vduse` and `vdpa` kernel modules.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -87,8 +88,13 @@ spec:
           args: ["--mode=controller", "--endpoint=unix:///csi/csi.sock"]
           env:
             - {name: RAWSTOR_LOCATION, value: "mds://mds.example:7776"}
+            - {name: RAWSTOR_TLS_TRUST_DOMAIN, value: "cluster.example"}
+            - {name: RAWSTOR_TLS_CERT, value: /etc/rawstor/tls/tls.crt}
+            - {name: RAWSTOR_TLS_KEY, value: /etc/rawstor/tls/tls.key}
+            - {name: RAWSTOR_TLS_CA, value: /etc/rawstor/tls/ca.crt}
           volumeMounts:
             - {name: socket, mountPath: /csi}
+            - {name: tls, mountPath: /etc/rawstor/tls, readOnly: true}
         - name: provisioner
           image: registry.k8s.io/sig-storage/csi-provisioner:v5.1.0
           args: ["--csi-address=/csi/csi.sock"]
@@ -101,6 +107,7 @@ spec:
             - {name: socket, mountPath: /csi}
       volumes:
         - {name: socket, emptyDir: {}}
+        - {name: tls, secret: {secretName: rawstor-tls}}
 ---
 apiVersion: apps/v1
 kind: DaemonSet
@@ -125,6 +132,10 @@ spec:
           env:
             - name: NODE_NAME
               valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+            - {name: RAWSTOR_TLS_TRUST_DOMAIN, value: "cluster.example"}
+            - {name: RAWSTOR_TLS_CERT, value: /etc/rawstor/tls/tls.crt}
+            - {name: RAWSTOR_TLS_KEY, value: /etc/rawstor/tls/tls.key}
+            - {name: RAWSTOR_TLS_CA, value: /etc/rawstor/tls/ca.crt}
           securityContext: {privileged: true}
           volumeMounts:
             - {name: socket, mountPath: /csi}
@@ -132,6 +143,7 @@ spec:
             - {name: dev, mountPath: /dev}
             - {name: sys, mountPath: /sys}
             - {name: run, mountPath: /run/rawstor-csi}
+            - {name: tls, mountPath: /etc/rawstor/tls, readOnly: true}
         - name: registrar
           image: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.12.0
           args: ["--csi-address=/csi/csi.sock",
@@ -146,3 +158,4 @@ spec:
         - {name: dev, hostPath: {path: /dev}}
         - {name: sys, hostPath: {path: /sys}}
         - {name: run, hostPath: {path: /run/rawstor-csi, type: DirectoryOrCreate}}
+        - {name: tls, secret: {secretName: rawstor-tls}}

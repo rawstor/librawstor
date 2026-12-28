@@ -5,7 +5,7 @@ import uuid
 
 NAMESPACE = uuid.UUID("6f5f3f0e-7a0e-5b0a-9a52-52a3f7b6a001")
 ALIGN = 1 << 20
-DEFAULT_CHUNK_SIZE = 64 << 20
+DEFAULT_CHUNK_SIZE = 16 << 20
 
 
 def volume_id(location, name):

@@ -24,6 +24,13 @@ binds the device in for a raw block volume.
 The driver name is `csi.rawstor.io`. A ready deployment with the sidecars is in
 `csi/deploy/rawstor-csi.yaml`.
 
+## TLS
+
+Both the controller and `rawstor-vduse`, which the node starts, need the
+[TLS settings](configuration.md#tls) (`RAWSTOR_TLS_*`) in their environment:
+the manifest mounts them from the `rawstor-tls` secret. Without TLS, pass
+`--insecure` to the driver, which passes it on.
+
 ## Storage class parameters
 
 | Parameter | Meaning |
@@ -41,9 +48,10 @@ The driver name is `csi.rawstor.io`. A ready deployment with the sidecars is in
   different size for the same name is `ALREADY_EXISTS`.
 - Only single node access modes are supported: an object is open for writing
   on one host at a time (see [multiattach](multiattach.md)).
-- Volumes are multiples of their chunk size, 64 MiB unless the storage class sets `chunk_size`, which is what lets them grow. A request with a snapshot or clone source is refused.
+- Volumes are multiples of their chunk size, 16 MiB unless the storage class sets `chunk_size`, which is what lets them grow; a claim smaller than a chunk gets a whole one, so a quota counts less than is allocated. A request with a snapshot or clone source is refused.
 - Expansion is online: the controller resizes the object, the node sends `SIGHUP` to `rawstor-vduse`, waits for the device to show the new size and grows an `ext*` or `xfs` filesystem.
 - `rawstor-vduse` outlives the driver process; the node keeps its PID and start time in `/run/rawstor-csi` and starts a new one for a device whose backend died.
+- Two volumes whose objects have the same UUID at different locations cannot be attached to one node: the second stage fails.
 - A raw block volume is staged as the file `device` in the staging directory.
 
 ## Not implemented

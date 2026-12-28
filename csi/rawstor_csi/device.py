@@ -52,11 +52,17 @@ def _read_pid(vid):
     or the PID now belongs to another process."""
     try:
         with open(_pidfile(vid)) as f:
-            pid, started = f.read().split()
+            pid, started, target = f.read().split(maxsplit=2)
         pid = int(pid)
     except (OSError, ValueError):
         return None
-    return pid if _start_time(pid) == started else None
+    if _start_time(pid) != started:
+        return None
+    if target != vid:
+        # The device is named by the object UUID alone, so another target
+        # with the same UUID cannot be attached beside it.
+        raise DeviceError(f"{object_uuid(vid)} is attached from {target}")
+    return pid
 
 
 def _serving(vid):
@@ -64,6 +70,10 @@ def _serving(vid):
     has created or taken over the device."""
     pid = _read_pid(vid)
     if pid is None:
+        return False
+    # The in-flight log is made once the device is set up.
+    if not os.path.exists(
+            f"/dev/shm/rawstor-vduse-{object_uuid(vid)}.inflight"):
         return False
     want = "/dev/vduse/" + object_uuid(vid)
     try:
@@ -86,7 +96,7 @@ def _spawn(vid, insecure, extra_args):
     proc = subprocess.Popen(
         cmd, start_new_session=True, stdin=subprocess.DEVNULL)
     with open(_pidfile(vid), "w") as f:
-        f.write(f"{proc.pid} {_start_time(proc.pid)}")
+        f.write(f"{proc.pid} {_start_time(proc.pid)} {vid}")
 
 
 def attach(vid, *, insecure=False, extra_args=()):
