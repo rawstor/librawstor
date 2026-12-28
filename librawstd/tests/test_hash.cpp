@@ -2,12 +2,17 @@
 
 #include "config.h"
 
+#ifdef RAWSTOR_WITH_LIBXXHASH
+#include <xxhash.h>
+#endif
+
 #include <gtest/gtest.h>
 
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 namespace {
 
@@ -47,6 +52,77 @@ TEST(HashTest, vector) {
 #else
     EXPECT_EQ(hash, static_cast<uint64_t>(0));
 #endif
+}
+
+TEST(HashTest, matches_reference_across_sizes_and_apis) {
+    const size_t sizes[] = {
+        0,   1,   3,    15,   16,    17,    128,    240,
+        241, 256, 1024, 4096, 16384, 65536, 262144,
+    };
+    for (size_t sz : sizes) {
+        std::vector<uint8_t> buf(sz);
+        for (size_t i = 0; i < sz; ++i) {
+            buf[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xffu);
+        }
+        const void* ptr = sz > 0 ? buf.data() : nullptr;
+
+        uint64_t scalar_h = rawstd_hash_scalar(ptr, sz);
+#ifdef RAWSTOR_WITH_LIBXXHASH
+        uint64_t ref_h = XXH3_64bits(ptr, sz);
+        EXPECT_EQ(scalar_h, ref_h) << "size=" << sz;
+#else
+        EXPECT_EQ(scalar_h, 0u) << "size=" << sz;
+#endif
+
+        // Single-entry vector fast path.
+        iovec single_iov{const_cast<void*>(ptr), sz};
+        uint64_t single_h = 0;
+        EXPECT_EQ(rawstd_hash_vector(&single_iov, 1, &single_h), 0);
+        EXPECT_EQ(single_h, scalar_h) << "size=" << sz;
+
+        // Multi-entry vector path (up to 16 uneven slices).
+        std::vector<iovec> parts;
+        if (sz == 0) {
+            uint64_t empty_h = 0;
+            EXPECT_EQ(rawstd_hash_vector(nullptr, 0, &empty_h), 0);
+            EXPECT_EQ(empty_h, scalar_h);
+        } else {
+            size_t off = 0;
+            size_t step = std::max<size_t>(1, sz / 16);
+            while (off < sz) {
+                size_t take = std::min(step, sz - off);
+                parts.push_back({buf.data() + off, take});
+                off += take;
+                step = step + 7;
+            }
+            uint64_t vec_h = 0;
+            EXPECT_EQ(
+                rawstd_hash_vector(
+                    parts.data(), static_cast<unsigned int>(parts.size()),
+                    &vec_h
+                ),
+                0
+            );
+            EXPECT_EQ(vec_h, scalar_h) << "size=" << sz;
+
+            // Streaming update + updatev + digest.
+            RawstdHashState* st = rawstd_hash_create();
+            ASSERT_NE(st, nullptr);
+            rawstd_hash_updatev(
+                st, parts.data(), static_cast<unsigned int>(parts.size())
+            );
+            EXPECT_EQ(rawstd_hash_digest(st), scalar_h) << "size=" << sz;
+            rawstd_hash_delete(st);
+
+            RawstdHashState* st2 = rawstd_hash_create();
+            ASSERT_NE(st2, nullptr);
+            for (const auto& iv : parts) {
+                rawstd_hash_update(st2, iv.iov_base, iv.iov_len);
+            }
+            EXPECT_EQ(rawstd_hash_digest(st2), scalar_h) << "size=" << sz;
+            rawstd_hash_delete(st2);
+        }
+    }
 }
 
 TEST(HashTest, stable) {

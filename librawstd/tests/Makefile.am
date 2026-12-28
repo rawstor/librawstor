@@ -12,6 +12,10 @@ AM_CXXFLAGS = $(GENERIC_CXXFLAGS) \
 AM_LDFLAGS = $(ASAN_LDFLAGS) $(COVERAGE_LDFLAGS) \
              $(GTEST_LIBS)
 
+if WITH_LIBXXHASH
+    AM_CXXFLAGS += $(LIBXXHASH_CFLAGS)
+endif
+
 
 test_all_SOURCES = test_caspaxos.cpp \
                    test_coro.cpp \

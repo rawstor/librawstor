@@ -132,13 +132,46 @@ AC_ARG_WITH([libxxhash], [AS_HELP_STRING([--without-libxxhash],
     [with_libxxhash=$withval],
     [with_libxxhash="yes"])
 AM_CONDITIONAL([WITH_LIBXXHASH], [test "x$with_libxxhash" = "xyes"])
+with_xxhash_avx2="no"
+with_xxhash_avx512="no"
 AS_IF([test "x$with_libxxhash" = "xyes"], [
     AC_DEFINE([RAWSTOR_WITH_LIBXXHASH], 1, [With libxxhash])
     PKG_CHECK_MODULES([LIBXXHASH], [libxxhash])
     AC_SUBST([maybe_libxxhash], ["libxxhash"])
+    AS_CASE([$host_cpu], [x86_64|amd64], [
+        saved_CFLAGS="$CFLAGS"
+        CFLAGS="$saved_CFLAGS $LIBXXHASH_CFLAGS -mavx2"
+        AC_MSG_CHECKING([whether C compiler supports -mavx2 for XXH3])
+        AC_LINK_IFELSE([AC_LANG_PROGRAM([[#include <immintrin.h>]], [[
+            __builtin_cpu_init();
+            int ok = __builtin_cpu_supports("avx2");
+            __m256i v = _mm256_setzero_si256();
+            return ok + (int)_mm256_cvtsi256_si32(v);
+        ]])], [
+            with_xxhash_avx2="yes"
+            AC_DEFINE([RAWSTD_WITH_XXHASH_AVX2], 1, [Build runtime-dispatched AVX2 XXH3])
+        ])
+        AC_MSG_RESULT([$with_xxhash_avx2])
+
+        CFLAGS="$saved_CFLAGS $LIBXXHASH_CFLAGS -mavx512f"
+        AC_MSG_CHECKING([whether C compiler supports -mavx512f for XXH3])
+        AC_LINK_IFELSE([AC_LANG_PROGRAM([[#include <immintrin.h>]], [[
+            __builtin_cpu_init();
+            int ok = __builtin_cpu_supports("avx512f");
+            __m512i v = _mm512_setzero_si512();
+            return ok + (int)_mm512_cvtsi512_si32(v);
+        ]])], [
+            with_xxhash_avx512="yes"
+            AC_DEFINE([RAWSTD_WITH_XXHASH_AVX512], 1, [Build runtime-dispatched AVX-512 XXH3])
+        ])
+        AC_MSG_RESULT([$with_xxhash_avx512])
+        CFLAGS="$saved_CFLAGS"
+    ])
 ], [
     AC_SUBST([maybe_libxxhash], [""])
 ])
+AM_CONDITIONAL([WITH_XXHASH_AVX2], [test "x$with_xxhash_avx2" = "xyes"])
+AM_CONDITIONAL([WITH_XXHASH_AVX512], [test "x$with_xxhash_avx512" = "xyes"])
 
 
 AC_SUBST([OPENSSL_MIN_VERSION], ["3.0"])
