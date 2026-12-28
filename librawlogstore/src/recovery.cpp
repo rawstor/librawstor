@@ -79,6 +79,7 @@ Store::Impl::verify_batch_data_hashes(
 }
 
 struct Store::Impl::ReplayState {
+    std::unordered_set<uint32_t> awaiting_meta;
     std::unordered_map<uint32_t, ObjMetaValue> deferred_obj_metas;
     std::unordered_set<uint32_t> known_generations;
 };
@@ -117,6 +118,14 @@ bool Store::Impl::apply_replay_record(
     auto op = static_cast<MetaOp>(rec.op);
     switch (op) {
     case MetaOp::OBJ_CREATE: {
+        // The previous open may have discarded a torn create and allowed
+        // the caller to reuse its id. Never inherit its data or size.
+        if (state.awaiting_meta.erase(rec.obj_id)) {
+            objects_.erase(rec.obj_id);
+            state.known_generations.erase(rec.obj_id);
+        }
+        if (rec.flags & create_requires_meta)
+            state.awaiting_meta.insert(rec.obj_id);
         auto& obj = ensure_obj(rec.obj_id, static_cast<uint32_t>(rec.aux1));
         resolve_generation(obj, static_cast<uint32_t>(rec.aux0));
         if (rec.aux0 > obj.cur_gen)
@@ -124,6 +133,7 @@ bool Store::Impl::apply_replay_record(
         break;
     }
     case MetaOp::OBJ_DELETE: {
+        state.awaiting_meta.erase(rec.obj_id);
         state.known_generations.erase(rec.obj_id);
         objects_.erase(rec.obj_id);
         deferred_obj_metas.erase(rec.obj_id);
@@ -315,6 +325,7 @@ Store::Impl::replay_meta_log(rawio::Queue& q, const Superblock& sb) {
         } else if (b.flags == kBatchFlagObjMeta) {
             auto it = objects_.find(b.obj_meta.obj_id);
             if (it != objects_.end()) {
+                state.awaiting_meta.erase(b.obj_meta.obj_id);
                 it->second.meta = {std::move(b.obj_meta.blob), b.lsn};
                 deferred_obj_metas.erase(b.obj_meta.obj_id);
             } else {
@@ -511,6 +522,9 @@ Store::Impl::replay_meta_log(rawio::Queue& q, const Superblock& sb) {
     }
     journal_epoch_ = current_epoch;
     next_recovery_epoch_ = std::max(max_seen_epoch, current_epoch);
+
+    for (uint32_t id : state.awaiting_meta)
+        objects_.erase(id);
 
     bool has_surviving_mappings = false;
     for (const auto& [_, obj] : objects_) {

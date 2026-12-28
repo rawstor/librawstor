@@ -44,6 +44,8 @@ public:
     Store(const Store&) = delete;
     Store& operator=(const Store&) = delete;
 
+    // The fd (or RawDevice) is borrowed. Keep it open and exclusively
+    // owned until the Store and all outstanding operations are gone.
     // Format a fresh device with superblock pair and empty meta-log.
     static rawstd::Task<std::unique_ptr<Store>> format(
         rawio::Queue& q, int fd, uint64_t size_bytes,
@@ -107,6 +109,8 @@ public:
     // and deferred sub-AU coalescing (e.g. 4 KiB on 64 KiB HDD).
     // With 4 KiB AUs, aligned writes up to 4 MiB are staged as one unit
     // and replayed in one metadata batch. Larger writes can leave a prefix.
+    // Keep the source buffer valid and unchanged until completion.
+    // EAGAIN means readers temporarily pin otherwise reusable space.
     // Success means buffered. A failed flush does not roll back the write.
     rawstd::Task<WriteResult> write_bytes(
         rawio::Queue& q, uint32_t obj_id, uint64_t byte_off, const void* buf,
