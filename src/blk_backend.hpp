@@ -258,7 +258,8 @@ public:
     ) override final;
 
     rawstd::Task<size_t> pwrite(
-        const void* buf, size_t size, uint64_t offset, bool sync, uint64_t epoch
+        const void* buf, size_t size, uint64_t offset, bool sync,
+        uint64_t epoch, std::optional<uint64_t>* hash_cache = nullptr
     ) override final;
 
     rawstd::Task<size_t> resync_pwrite(
@@ -267,7 +268,7 @@ public:
 
     rawstd::Task<size_t> pwritev(
         const iovec* iov, unsigned int niov, size_t size, uint64_t offset,
-        bool sync, uint64_t epoch
+        bool sync, uint64_t epoch, std::optional<uint64_t>* hash_cache = nullptr
     ) override final;
 
     rawstd::Task<size_t>

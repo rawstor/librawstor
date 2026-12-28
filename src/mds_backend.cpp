@@ -2161,8 +2161,9 @@ Backend::preadv(iovec*, unsigned int, size_t, uint64_t, uint64_t) {
     co_return 0;
 }
 
-rawstd::Task<size_t>
-Backend::pwrite(const void*, size_t, uint64_t, bool, uint64_t) {
+rawstd::Task<size_t> Backend::pwrite(
+    const void*, size_t, uint64_t, bool, uint64_t, std::optional<uint64_t>*
+) {
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
     co_return 0;
 }
@@ -2173,8 +2174,10 @@ Backend::resync_pwrite(const void*, size_t, uint64_t, bool, uint64_t) {
     co_return 0;
 }
 
-rawstd::Task<size_t>
-Backend::pwritev(const iovec*, unsigned int, size_t, uint64_t, bool, uint64_t) {
+rawstd::Task<size_t> Backend::pwritev(
+    const iovec*, unsigned int, size_t, uint64_t, bool, uint64_t,
+    std::optional<uint64_t>*
+) {
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
     co_return 0;
 }

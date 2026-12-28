@@ -6442,16 +6442,19 @@ Chunk::pwrite(const void* buf, size_t size, uint64_t offset, bool sync) {
 
     try {
         co_await _with_dirty();
+        std::optional<uint64_t> data_hash;
         size_t result = co_await _fan_out_write(
             offset, size,
-            [this, buf, size, offset, sync,
-             zero](Slot& slot) -> rawstd::Task<size_t> {
+            [this, buf, size, offset, sync, zero,
+             &data_hash](Slot& slot) -> rawstd::Task<size_t> {
                 if (zero) {
                     return slot.write_zeroes(
                         size, offset, true, sync, _epoch()
                     );
                 }
-                return slot.pwrite(buf, size, offset, sync, _epoch());
+                return slot.pwrite(
+                    buf, size, offset, sync, _epoch(), &data_hash
+                );
             }
         );
         _unflushed = true;
@@ -6491,16 +6494,19 @@ rawstd::Task<size_t> Chunk::pwritev(
 
     try {
         co_await _with_dirty();
+        std::optional<uint64_t> data_hash;
         size_t result = co_await _fan_out_write(
             offset, size,
-            [this, iov, niov, size, offset, sync,
-             zero](Slot& slot) -> rawstd::Task<size_t> {
+            [this, iov, niov, size, offset, sync, zero,
+             &data_hash](Slot& slot) -> rawstd::Task<size_t> {
                 if (zero) {
                     return slot.write_zeroes(
                         size, offset, true, sync, _epoch()
                     );
                 }
-                return slot.pwritev(iov, niov, size, offset, sync, _epoch());
+                return slot.pwritev(
+                    iov, niov, size, offset, sync, _epoch(), &data_hash
+                );
             }
         );
         _unflushed = true;

@@ -15,9 +15,14 @@ private:
         bool resync
     );
 
+    rawstd::Task<size_t> _send_write(
+        const std::shared_ptr<wire::BackendOp>& op, const msghdr* msg,
+        const rawstd::TraceEvent& trace_event
+    );
+
     rawstd::Task<size_t> _pwrite(
         const void* buf, size_t size, uint64_t offset, bool sync,
-        uint64_t epoch, bool resync
+        uint64_t epoch, bool resync, std::optional<uint64_t>* hash_cache
     );
 
 public:
@@ -116,7 +121,8 @@ public:
     ) override;
 
     rawstd::Task<size_t> pwrite(
-        const void* buf, size_t size, uint64_t offset, bool sync, uint64_t epoch
+        const void* buf, size_t size, uint64_t offset, bool sync,
+        uint64_t epoch, std::optional<uint64_t>* hash_cache = nullptr
     ) override;
 
     rawstd::Task<size_t> resync_pwrite(
@@ -125,7 +131,7 @@ public:
 
     rawstd::Task<size_t> pwritev(
         const iovec* iov, unsigned int niov, size_t size, uint64_t offset,
-        bool sync, uint64_t epoch
+        bool sync, uint64_t epoch, std::optional<uint64_t>* hash_cache = nullptr
     ) override;
 
     rawstd::Task<size_t>
