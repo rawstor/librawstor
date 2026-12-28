@@ -7,6 +7,7 @@
 
 #include <rawstor/rawio.h>
 
+#include <functional>
 #include <memory>
 #include <set>
 #include <string>
@@ -74,7 +75,7 @@ public:
     ObjectStore& store() noexcept { return _store; }
 
     rawstd::Task<void> del_client(int fd);
-    void loop();
+    void loop(const std::function<void()>& ready = {});
 };
 
 } // namespace mdsserver

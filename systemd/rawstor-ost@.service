@@ -10,7 +10,8 @@ Wants=network-online.target
 AssertPathExists=/etc/rawstor/ost/%i.conf
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
 # User=/Group= and the sandbox below are unit settings, not something the
 # instance's .conf file can change; adjust them with a drop-in instead of
 # editing this file:

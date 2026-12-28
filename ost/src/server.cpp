@@ -295,12 +295,15 @@ rawstd::DetachedTask Server::_wake_task() {
     _stop = true;
 }
 
-void Server::loop() {
+void Server::loop(const std::function<void()>& ready) {
     _accept_task();
     if (_wake_fd != -1) {
         _wake_task();
     }
     rawstd::DetachedTask::rethrow_if_pending();
+    if (ready) {
+        ready();
+    }
 
     while (!_stop) {
         int res = rawio_wait(_queue);

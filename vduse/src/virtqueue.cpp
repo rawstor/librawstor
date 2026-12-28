@@ -121,24 +121,7 @@ struct WakeCtx {
 int wake_cb(ssize_t result, void* data) {
     std::unique_ptr<WakeCtx> ctx(static_cast<WakeCtx*>(data));
 
-    if (result == -ECANCELED) {
-        return 0;
-    }
-
-    if (result < 0) {
-        rawstd_error("vduse: wake_fd read failed: %s\n", strerror(-result));
-        return 0;
-    }
-
-    VirtQueue* vq = ctx->vq;
-
-    vq->drain_commands();
-
-    try {
-        vq->arm_wake();
-    } catch (const std::exception& e) {
-        rawstd_error("vduse: failed to rearm wake_fd: %s\n", e.what());
-    }
+    ctx->vq->handle_wake(result);
 
     return 0;
 }
@@ -164,6 +147,11 @@ void VirtQueue::start(
     const std::string& target, unsigned int queue_size, bool readonly,
     bool force
 ) {
+    {
+        std::lock_guard lock(_cmd_mutex);
+        _worker_error = nullptr;
+        _stop_requested = false;
+    }
     _wake_pipe.emplace(rawstd::Pipe::Mode::NonBlocking);
 
     std::promise<void> ready;
@@ -213,6 +201,12 @@ void VirtQueue::stop() noexcept {
 void VirtQueue::_post(Command cmd) {
     {
         std::lock_guard<std::mutex> lock(_cmd_mutex);
+        if (_worker_error) {
+            if (std::holds_alternative<Shutdown>(cmd)) {
+                return;
+            }
+            std::rethrow_exception(_worker_error);
+        }
         _cmds.push_back(std::move(cmd));
     }
     char b = 1;
@@ -287,15 +281,58 @@ void VirtQueue::post_run(std::function<void()> fn) {
     _post(RunTask{std::move(fn)});
 }
 
+void VirtQueue::handle_wake(ssize_t result) {
+    if (result == -ECANCELED) {
+        return;
+    }
+    try {
+        if (result < 0) {
+            RAWSTD_THROW_SYSTEM_ERROR(-result);
+        }
+        if (result != 1) {
+            RAWSTD_THROW_SYSTEM_ERROR(EPIPE);
+        }
+        drain_commands();
+        if (!_stop_requested) {
+            arm_wake();
+        }
+    } catch (...) {
+        _fail(std::current_exception());
+    }
+}
+
 void VirtQueue::drain_commands() {
     std::deque<Command> local;
     {
         std::lock_guard<std::mutex> lock(_cmd_mutex);
         local.swap(_cmds);
     }
-    for (Command& cmd : local) {
-        std::visit([this](auto&& c) { _apply(std::move(c)); }, std::move(cmd));
+    try {
+        for (Command& cmd : local) {
+            std::visit(
+                [this](auto&& c) { _apply(std::move(c)); }, std::move(cmd)
+            );
+        }
+    } catch (...) {
+        _fail(std::current_exception());
     }
+}
+
+void VirtQueue::_fail(std::exception_ptr error) {
+    if (_device != nullptr) {
+        _device->worker_failed(error);
+    }
+    std::deque<Command> discarded;
+    {
+        std::lock_guard lock(_cmd_mutex);
+        _worker_error = error;
+        _stop_requested = true;
+        discarded.swap(_cmds);
+    }
+    // Destroy callbacks outside the command lock: cancellation may post a
+    // completion to another queue (or discover that this queue also failed).
+    discarded.clear();
+    _pending_pauses.clear();
 }
 
 void VirtQueue::_apply(SetVringSize&& cmd) {

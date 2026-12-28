@@ -31,10 +31,12 @@ librawstd_la_SOURCES = $(top_srcdir)/librawstd/include/rawstd/caspaxos.hpp \
                        $(top_srcdir)/librawstd/include/rawstd/logging.hpp \
                        $(top_srcdir)/librawstd/include/rawstd/mempool.h \
                        $(top_srcdir)/librawstd/include/rawstd/mempool.hpp \
+                       $(top_srcdir)/librawstd/include/rawstd/notify.h \
                        $(top_srcdir)/librawstd/include/rawstd/pipe.hpp \
                        $(top_srcdir)/librawstd/include/rawstd/plugin.hpp \
                        $(top_srcdir)/librawstd/include/rawstd/ringbuf.hpp \
                        $(top_srcdir)/librawstd/include/rawstd/socket.h \
+                       $(top_srcdir)/librawstd/include/rawstd/startup.hpp \
                        $(top_srcdir)/librawstd/include/rawstd/stats.hpp \
                        $(top_srcdir)/librawstd/include/rawstd/target.h \
                        $(top_srcdir)/librawstd/include/rawstd/threading.h \
@@ -49,8 +51,10 @@ librawstd_la_SOURCES = $(top_srcdir)/librawstd/include/rawstd/caspaxos.hpp \
                        list.c \
                        logging.cpp \
                        mempool.c \
+                       notify.c \
                        pipe.cpp \
                        socket.c \
+                       startup.cpp \
                        stats.cpp \
                        target.c \
                        threading.c \

@@ -202,6 +202,8 @@ private:
      * separate rawstd::Pipe from _kick_fd is that it needs no -1 sentinel
      * of its own to track "not yet created". */
     std::mutex _cmd_mutex;
+    std::exception_ptr _worker_error;
+    void _fail(std::exception_ptr error);
     std::deque<Command> _cmds;
     std::optional<rawstd::Pipe> _wake_pipe;
 
@@ -479,6 +481,9 @@ public:
     /* Arms the wake-fd read that lets _post() interrupt this VirtQueue's
      * own rawio_wait() from another thread; see virtqueue.cpp. */
     void arm_wake();
+
+    // Apply the wake read result on the worker; failures stop the device.
+    void handle_wake(ssize_t result);
 
     void drain_commands();
 

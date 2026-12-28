@@ -39,6 +39,36 @@ exits with `EX_CONFIG` (78), which the shipped systemd units do not restart.
 `RAWSTOR_OPTS_MIRROR_RESYNC_CLOSE_WAIT`, and allows no backlog in
 `RAWSTOR_OPTS_WRITE_BACKLOG_CAPACITY`.
 
+## Service readiness
+
+The four shipped systemd templates (`rawstor-ost@`, `rawstor-mds@`,
+`rawstor-vhost@` and `rawstor-vduse@`) use `Type=notify` and
+`NotifyAccess=main`. Their processes send `READY=1` to systemd's
+`NOTIFY_SOCKET` only after local startup succeeds. `systemctl start` waits for
+that notification, and units ordered after them do not start before it.
+A manually created transient unit can use the same contract:
+
+```
+systemd-run --unit=rawstor-vduse-example --property=Type=notify \
+    --property=NotifyAccess=main /usr/bin/rawstor-vduse TARGET
+```
+
+| Service | Ready when |
+|---------|------------|
+| OST | Every configured worker has armed its accept and shutdown handling. Registration with a remote MDS is asynchronous and is not a startup gate. |
+| MDS | Its database is open and every configured worker has armed its accept and shutdown handling. Reconstruction, reconciliation and plan recovery continue in the background; readiness does not mean they have completed. |
+| vhost | The Unix socket is bound, listening and ready for a frontend. It does not wait for QEMU or guest queue setup. |
+| VDUSE | The device is set up, existing active queues on a reattached device have their setup acknowledged, and the control, shutdown and resize handlers are armed. A new device does not wait for attachment to the vDPA bus or `DRIVER_OK`. |
+
+VDUSE readiness does not change the in-flight log policy: an unavailable log
+or a fresh log after loss still has the behavior described in [VDUSE](vduse.md).
+It is not a guarantee that outstanding I/O from a lost log was recovered.
+
+No `libsystemd` dependency is needed. Outside systemd, with `NOTIFY_SOCKET`
+unset, the programs run as usual. If a notify socket is set but cannot be
+notified, startup fails instead of leaving systemd waiting for a process that
+never reported ready.
+
 ## TLS
 
 Every connection between rawstor processes -- a client to an OST or an MDS, an

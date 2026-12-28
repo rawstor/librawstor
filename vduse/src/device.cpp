@@ -7,6 +7,7 @@
 #include <rawstd/coro.hpp>
 #include <rawstd/gpp.hpp>
 #include <rawstd/logging.h>
+#include <rawstd/notify.h>
 #include <rawstd/socket.h>
 
 #include <rawstor/target.h>
@@ -206,6 +207,16 @@ Device::Device(
     _name_buf{},
     _queue(nullptr),
     _target(target),
+    _startup(
+        1,
+        [] {
+            int res = rawstd_notify_ready();
+            if (res < 0) {
+                RAWSTD_THROW_SYSTEM_ERROR(-res);
+            }
+        }
+    ),
+    _failure_pipe(rawstd::Pipe::Mode::NonBlocking),
     _queue_size(queue_size),
     _readonly(readonly),
     _force(force),
@@ -408,7 +419,13 @@ Device::~Device() {
     rawstd_info("vduse: waiting for in-flight requests to complete\n");
     for (auto& vq : _vqs) {
         if (vq != nullptr) {
-            vq->pause();
+            try {
+                vq->pause();
+            } catch (const std::exception& e) {
+                rawstd_warning(
+                    "vduse: cannot drain failed queue: %s\n", e.what()
+                );
+            }
         }
     }
 
@@ -419,7 +436,13 @@ Device::~Device() {
     // thread, which drains it (along with the Shutdown that follows) in
     // order before exiting -- see virtqueue.cpp's top-of-file comment.
     for (size_t i = 0; i < _vqs.size(); ++i) {
-        _disable_queue(i);
+        try {
+            _disable_queue(i);
+        } catch (const std::exception& e) {
+            rawstd_warning(
+                "vduse: cannot disable failed queue: %s\n", e.what()
+            );
+        }
     }
 
     // Each VirtQueue tears down its own kick_fd read, RawstorObject and
@@ -492,6 +515,13 @@ Device::~Device() {
                 "Failed to cancel pending wake fd ops: %s\n", strerror(-cres)
             );
         }
+    }
+
+    int failure_res = rawio_cancel_all(_queue, _failure_pipe.read_fd());
+    if (failure_res && failure_res != -ENOENT) {
+        rawstd_error(
+            "Failed to cancel worker failure pipe: %s\n", strerror(-failure_res)
+        );
     }
 
     int rdres = rawio_cancel_all(_queue, _reopen_pipe.read_fd());
@@ -670,11 +700,7 @@ void Device::_enable_queue(size_t index, bool resume) {
     vduse_vq_info info = {};
     info.index = static_cast<uint32_t>(index);
     if (ioctl(_fd, VDUSE_VQ_GET_INFO, &info)) {
-        rawstd_error(
-            "vduse: failed to get vq[%zu] info: %s\n", index, strerror(errno)
-        );
-        errno = 0;
-        return;
+        RAWSTD_THROW_ERRNO();
     }
 
     if (!info.ready) {
@@ -706,31 +732,26 @@ void Device::_enable_queue(size_t index, bool resume) {
 
     int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (fd == -1) {
-        rawstd_error(
-            "vduse: failed to create kick_fd for vq[%zu]: %s\n", index,
-            strerror(errno)
-        );
-        errno = 0;
-        return;
+        RAWSTD_THROW_ERRNO();
     }
 
     vduse_vq_eventfd ev = {};
     ev.index = static_cast<uint32_t>(index);
     ev.fd = fd;
     if (ioctl(_fd, VDUSE_VQ_SETUP_KICKFD, &ev)) {
-        rawstd_error(
-            "vduse: failed to set up kick_fd for vq[%zu]: %s\n", index,
-            strerror(errno)
-        );
-        errno = 0;
+        int error = errno;
         close(fd);
-        return;
+        RAWSTD_THROW_SYSTEM_ERROR(error);
     }
 
     // Ownership of `fd` passes to the VirtQueue's own thread from here;
     // see VirtQueue::post_set_kick_fd()'s doc comment.
     vq.post_set_kick_fd(fd);
     vq.post_set_enabled(true);
+    // The driver must not receive a successful setup response while its
+    // worker has already failed applying the ring or kick-fd commands.
+    // Replies follow setup commands in order and propagate worker failures.
+    (void)vq.get_vq_state();
     _vqs_enabled[index] = true;
 }
 
@@ -1074,6 +1095,37 @@ void Device::_inject_config_irq() {
     _config_irq_pending = false;
 }
 
+void Device::worker_failed(std::exception_ptr error) {
+    _startup.fail();
+    {
+        std::lock_guard lock(_worker_failure_mutex);
+        if (!_worker_failure) {
+            _worker_failure = error;
+        }
+    }
+    char byte = 1;
+    ssize_t res = write(_failure_pipe.write_fd(), &byte, 1);
+    (void)res;
+}
+
+rawstd::DetachedTask Device::_failure_task() {
+    char byte;
+    rawstd::CallbackAwaitable<void> awaiter;
+    int res = rawio_read(
+        _queue, _failure_pipe.read_fd(), &byte, sizeof(byte),
+        wake_read_trampoline, &awaiter
+    );
+    if (res < 0) {
+        RAWSTD_THROW_SYSTEM_ERROR(-res);
+    }
+    co_await awaiter;
+    {
+        std::lock_guard lock(_worker_failure_mutex);
+        _fatal_error = _worker_failure;
+    }
+    _stop_requested = true;
+}
+
 void Device::loop() {
     // A reattached device may already be in use: the driver has seen
     // DRIVER_OK from it once and won't send VDUSE_SET_STATUS again, so
@@ -1097,7 +1149,9 @@ void Device::loop() {
     if (_resize_fd != -1) {
         _resize_task();
     }
+    _failure_task();
     rawstd::DetachedTask::rethrow_if_pending();
+    _startup.ready();
 
     while (!_stop_requested) {
         int res = rawio_wait(_queue);

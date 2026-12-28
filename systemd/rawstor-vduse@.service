@@ -9,7 +9,8 @@ Wants=network-online.target
 ConditionPathExists=/dev/vduse/control
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
 # User=/Group= (and any other directive here) is a *systemd unit* setting,
 # not something EnvironmentFile= below can touch -- EnvironmentFile= only
 # feeds environment variables to the process, it cannot change unit

@@ -10,6 +10,7 @@
 
 #include <rawstd/coro.hpp>
 #include <rawstd/pipe.hpp>
+#include <rawstd/startup.hpp>
 
 #include <rawstor/object.h>
 #include <rawstor/rawio.h>
@@ -87,6 +88,12 @@ private:
     std::string _target;
     mutable std::shared_mutex _regions_mutex;
     std::vector<std::unique_ptr<IovaRegion>> _regions;
+    rawstd::Startup _startup;
+    rawstd::Pipe _failure_pipe;
+    std::mutex _worker_failure_mutex;
+    std::exception_ptr _worker_failure;
+    rawstd::DetachedTask _failure_task();
+
     unsigned int _queue_size;
     bool _readonly;
     bool _force;
@@ -290,6 +297,9 @@ public:
      * is never destroyed before ~Device()).
      */
     std::vector<VirtQueue*> other_vqs(VirtQueue& requester);
+
+    // Called by a worker on failure; suppresses startup and wakes the reactor.
+    void worker_failed(std::exception_ptr error);
 
     void loop();
 };

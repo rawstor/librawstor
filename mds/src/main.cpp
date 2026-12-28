@@ -12,8 +12,11 @@
 #include <rawtls/ca.hpp>
 
 #include <rawstd/exitcode.h>
+#include <rawstd/gpp.hpp>
 #include <rawstd/logging.hpp>
+#include <rawstd/notify.h>
 #include <rawstd/pipe.hpp>
+#include <rawstd/startup.hpp>
 #include <rawstd/uri.hpp>
 #include <rawstd/uuid.h>
 
@@ -555,6 +558,12 @@ void mds(
         "OST registration: heartbeat=%u ms, info=%u ms, info refresh=%u ms\n",
         opts.heartbeat_interval, opts.info_interval, opts.info_refresh_delay
     );
+    rawstd::Startup startup(workers, [] {
+        int res = rawstd_notify_ready();
+        if (res < 0) {
+            RAWSTD_THROW_SYSTEM_ERROR(-res);
+        }
+    });
     std::vector<std::exception_ptr> errors(workers + 3);
     std::vector<std::thread> threads;
     threads.reserve(workers + 3);
@@ -565,19 +574,21 @@ void mds(
             reconciler.request(ost);
         }
     );
-    threads.emplace_back([&errors, &reconciler, workers]() {
+    threads.emplace_back([&errors, &startup, &reconciler, workers]() {
         try {
             reconciler.loop();
         } catch (...) {
+            startup.fail();
             errors[workers + 1] = std::current_exception();
             kill(getpid(), SIGTERM);
         }
     });
     rawstor::mdsserver::PlanEnder ender(store);
-    threads.emplace_back([&errors, &ender, workers]() {
+    threads.emplace_back([&errors, &startup, &ender, workers]() {
         try {
             ender.loop();
         } catch (...) {
+            startup.fail();
             errors[workers + 2] = std::current_exception();
             kill(getpid(), SIGTERM);
         }
@@ -586,13 +597,14 @@ void mds(
         const std::chrono::milliseconds lease(
             uint64_t{opts.heartbeat_interval} * 3
         );
-        threads.emplace_back([&errors, &store, &stop, &known, workers,
+        threads.emplace_back([&errors, &startup, &store, &stop, &known, workers,
                               lease]() {
             try {
                 reconstruct(store, known, lease, stop);
                 store.set_reconstructing(false);
             } catch (...) {
                 if (!stop) {
+                    startup.fail();
                     errors[workers] = std::current_exception();
                     kill(getpid(), SIGTERM);
                 }
@@ -600,13 +612,20 @@ void mds(
         });
     }
     for (unsigned int i = 0; i < workers; i++) {
-        threads.emplace_back([&errors, &store, i, queue_size,
+        threads.emplace_back([&errors, &store, &startup, i, queue_size,
                               fd = listen_fd.get(),
                               wake_fd = wake_pipes[i].read_fd()]() {
             try {
                 rawstor::mdsserver::Server s(queue_size, fd, store, wake_fd);
-                s.loop();
+                try {
+                    s.loop([&startup] { startup.ready(); });
+                } catch (...) {
+                    // Suppress readiness before ~Server drains any clients.
+                    startup.fail();
+                    throw;
+                }
             } catch (...) {
+                startup.fail();
                 errors[i] = std::current_exception();
                 // Wakes the sigwait() below: this is the only thread not
                 // blocking SIGTERM.
