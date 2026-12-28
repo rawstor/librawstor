@@ -482,6 +482,9 @@ public:
      * own rawio_wait() from another thread; see virtqueue.cpp. */
     void arm_wake();
 
+    // Apply the wake read result on the worker; failures stop the device.
+    void handle_wake(ssize_t result);
+
     void drain_commands();
 
     /**

@@ -121,24 +121,7 @@ struct WakeCtx {
 int wake_cb(ssize_t result, void* data) {
     std::unique_ptr<WakeCtx> ctx(static_cast<WakeCtx*>(data));
 
-    if (result == -ECANCELED) {
-        return 0;
-    }
-
-    if (result < 0) {
-        rawstd_error("vduse: wake_fd read failed: %s\n", strerror(-result));
-        return 0;
-    }
-
-    VirtQueue* vq = ctx->vq;
-
-    vq->drain_commands();
-
-    try {
-        vq->arm_wake();
-    } catch (const std::exception& e) {
-        rawstd_error("vduse: failed to rearm wake_fd: %s\n", e.what());
-    }
+    ctx->vq->handle_wake(result);
 
     return 0;
 }
@@ -296,6 +279,26 @@ void VirtQueue::reopen(std::function<void(std::exception_ptr)> done) {
 
 void VirtQueue::post_run(std::function<void()> fn) {
     _post(RunTask{std::move(fn)});
+}
+
+void VirtQueue::handle_wake(ssize_t result) {
+    if (result == -ECANCELED) {
+        return;
+    }
+    try {
+        if (result < 0) {
+            RAWSTD_THROW_SYSTEM_ERROR(-result);
+        }
+        if (result != 1) {
+            RAWSTD_THROW_SYSTEM_ERROR(EPIPE);
+        }
+        drain_commands();
+        if (!_stop_requested) {
+            arm_wake();
+        }
+    } catch (...) {
+        _fail(std::current_exception());
+    }
 }
 
 void VirtQueue::drain_commands() {
