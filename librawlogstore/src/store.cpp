@@ -26,15 +26,15 @@ Store::Impl::Impl(int fd, uint64_t size_bytes, const StoreFormatConfig& cfg) :
     fd_(fd),
     dev_size_(size_bytes),
     cfg_(cfg),
-    staging_slots_(std::min(kMaxStagingSlots, kStagingBytes / cfg.au_size)),
-    meta_io_buf_(256ULL * 1024, kBlockAlign) {
+    staging_slots_(std::min(max_staging_slots, staging_bytes / cfg.au_size)),
+    meta_io_buf_(256ULL * 1024, block_align) {
     staging_[0].init(staging_slots_, cfg.au_size);
     staging_[1].init(staging_slots_, cfg.au_size);
 
     // Segment 0 starts right after the 2x 4 KiB ping-pong superblocks, aligned
     // to au_size
     data_offset_ =
-        ((2ULL * kBlockAlign + cfg_.au_size - 1) / cfg_.au_size) * cfg_.au_size;
+        ((2ULL * block_align + cfg_.au_size - 1) / cfg_.au_size) * cfg_.au_size;
     seg_bytes_ = cfg_.seg_aus * cfg_.au_size;
 
     if (cfg_.total_bytes > data_offset_ && seg_bytes_ > 0) {
@@ -65,7 +65,7 @@ rawstd::Task<std::unique_ptr<Store>> Store::format(
 
     // Allocate segment 0 as the initial META segment
     uint32_t first_meta_seg = impl.alloc_meta_seg_locked();
-    if (first_meta_seg == Impl::kInvalidSeg)
+    if (first_meta_seg == Impl::invalid_seg)
         co_return nullptr;
 
     // A previous journal can match both the LSN and the physical offset,
@@ -95,11 +95,11 @@ rawstd::Task<std::unique_ptr<Store>> Store::open(
             *out_status = st;
         return nullptr;
     };
-    if (fd < 0 || size_bytes < 2 * kBlockAlign)
+    if (fd < 0 || size_bytes < 2 * block_align)
         co_return set_status(OpenStatus::InvalidDevice);
 
-    AlignedBuffer sb_buf(2 * kBlockAlign, kBlockAlign);
-    if (!co_await pread_exact(q, fd, 0, sb_buf.ptr, 2 * kBlockAlign))
+    AlignedBuffer sb_buf(2 * block_align, block_align);
+    if (!co_await pread_exact(q, fd, 0, sb_buf.ptr, 2 * block_align))
         co_return set_status(OpenStatus::IoError);
 
     Superblock best{};
@@ -108,15 +108,15 @@ rawstd::Task<std::unique_ptr<Store>> Store::open(
     for (int i = 0; i < 2; ++i) {
         Superblock cand{};
         std::memcpy(
-            &cand, sb_buf.bytes() + i * kBlockAlign, sizeof(Superblock)
+            &cand, sb_buf.bytes() + i * block_align, sizeof(Superblock)
         );
         if (cand.magic ==
             0x5241574C4F475330ULL) { // Experimental RAWLOGS0 images
             saw_unsupported_version = true;
             continue;
         }
-        if (cand.magic == kSuperblockMagic) {
-            if (cand.version != kFormatVersion) {
+        if (cand.magic == superblock_magic) {
+            if (cand.version != format_version) {
                 saw_unsupported_version = true;
                 continue;
             }
@@ -135,7 +135,7 @@ rawstd::Task<std::unique_ptr<Store>> Store::open(
             co_return set_status(OpenStatus::UnsupportedVersion);
         bool all_zero = true;
         const uint8_t* p = sb_buf.bytes();
-        for (size_t i = 0; i < 2 * kBlockAlign; ++i) {
+        for (size_t i = 0; i < 2 * block_align; ++i) {
             if (p[i] != 0) {
                 all_zero = false;
                 break;
@@ -196,7 +196,7 @@ void Store::Impl::reset_open_heads() {
 
 uint16_t
 Store::Impl::count_free_aligned_slots(uint32_t seg, uint8_t cls) const {
-    if (cls == 0 || cls >= kNumSlabClasses)
+    if (cls == 0 || cls >= num_slab_classes)
         return 0;
     const uint16_t slot_aus = slab_class_aus(cls);
     const uint64_t slot_mask_base = (1ULL << slot_aus) - 1ULL;
@@ -254,29 +254,29 @@ bool Store::Impl::find_free_aligned_slot(
 uint8_t Store::Impl::compute_seg_bucket(uint32_t seg) const {
     const auto& s = segments_[seg];
     if (s.is_meta())
-        return static_cast<uint8_t>(kFullBucket);
+        return static_cast<uint8_t>(full_bucket);
     uint32_t live = s.live_aus;
     if (live == 0)
         return 0;
     if (live >= cfg_.seg_aus)
-        return static_cast<uint8_t>(kFullBucket);
+        return static_cast<uint8_t>(full_bucket);
     uint8_t cls = s.slab_class();
-    if (cls >= kNumSlabClasses)
+    if (cls >= num_slab_classes)
         cls = 0;
     if (cls >= 1 && s.free_slots == 0)
-        return static_cast<uint8_t>(kHoleyBucketBase + cls);
+        return static_cast<uint8_t>(holey_bucket_base + cls);
     uint32_t occ = std::min<uint32_t>(
-        kSlabOccBuckets - 1, (live * kSlabOccBuckets) / cfg_.seg_aus
+        slab_occ_buckets - 1, (live * slab_occ_buckets) / cfg_.seg_aus
     );
-    return static_cast<uint8_t>(1u + cls * kSlabOccBuckets + occ);
+    return static_cast<uint8_t>(1u + cls * slab_occ_buckets + occ);
 }
 
 void Store::Impl::bucket_insert(uint32_t seg, uint8_t b) {
     uint32_t old_head = bucket_head_[b];
     segments_[seg].bucket = b;
-    segments_[seg].prev = kInvalidSeg;
+    segments_[seg].prev = invalid_seg;
     segments_[seg].next = old_head;
-    if (old_head != kInvalidSeg) {
+    if (old_head != invalid_seg) {
         segments_[old_head].prev = seg;
     }
     bucket_head_[b] = seg;
@@ -289,19 +289,19 @@ void Store::Impl::bucket_remove(uint32_t seg) {
     uint8_t b = segments_[seg].bucket;
     uint32_t p = segments_[seg].prev;
     uint32_t n = segments_[seg].next;
-    if (p != kInvalidSeg) {
+    if (p != invalid_seg) {
         segments_[p].next = n;
     } else {
         bucket_head_[b] = n;
-        if (n == kInvalidSeg) {
+        if (n == invalid_seg) {
             nonempty_bucket_mask_ &= ~(1u << b);
         }
     }
-    if (n != kInvalidSeg) {
+    if (n != invalid_seg) {
         segments_[n].prev = p;
     }
-    segments_[seg].prev = kInvalidSeg;
-    segments_[seg].next = kInvalidSeg;
+    segments_[seg].prev = invalid_seg;
+    segments_[seg].next = invalid_seg;
     if (b == 0)
         free_seg_count_--;
 }
@@ -315,7 +315,7 @@ void Store::Impl::update_seg_bucket(uint32_t seg) {
 }
 
 void Store::Impl::rebuild_segment_buckets() {
-    bucket_head_.fill(kInvalidSeg);
+    bucket_head_.fill(invalid_seg);
     nonempty_bucket_mask_ = 0;
     free_seg_count_ = 0;
     for (uint32_t s = total_segments_; s-- > 0;) {
@@ -331,13 +331,13 @@ void Store::Impl::set_used_bits(uint32_t pba_au, uint16_t len_aus) {
         uint32_t count =
             std::min(remaining, cfg_.seg_aus - (pba_au % cfg_.seg_aus));
         auto& s = segments_[seg];
-        if (!s.is_meta() && s.slab_class() >= kNumSlabClasses) {
+        if (!s.is_meta() && s.slab_class() >= num_slab_classes) {
             s.set_slab_class(0);
             s.free_slots = 0;
         }
         const uint8_t cls = s.slab_class();
         const bool track_slots =
-            !s.is_meta() && cls >= 1 && cls < kNumSlabClasses;
+            !s.is_meta() && cls >= 1 && cls < num_slab_classes;
         const uint32_t slot_aus = track_slots ? slab_class_aus(cls) : 1u;
         const uint64_t slot_mask_base =
             track_slots ? ((1ULL << slot_aus) - 1ULL) : 0ULL;
@@ -372,7 +372,7 @@ void Store::Impl::clear_used_bits(uint32_t pba_au, uint16_t len_aus) {
         auto& s = segments_[seg];
         const uint8_t cls = s.slab_class();
         const bool track_slots =
-            !s.is_meta() && cls >= 1 && cls < kNumSlabClasses;
+            !s.is_meta() && cls >= 1 && cls < num_slab_classes;
         const uint32_t slot_aus = track_slots ? slab_class_aus(cls) : 1u;
         const uint64_t slot_mask_base =
             track_slots ? ((1ULL << slot_aus) - 1ULL) : 0ULL;
@@ -411,7 +411,7 @@ bool Store::Impl::is_used_bit(uint32_t pba_au) const {
 
 uint32_t Store::Impl::alloc_meta_seg_locked() {
     if ((nonempty_bucket_mask_ & 1u) == 0)
-        return kInvalidSeg;
+        return invalid_seg;
     uint32_t seg = bucket_head_[0];
     mark_meta_segment(seg);
     update_seg_bucket(seg);
@@ -458,7 +458,7 @@ void Store::Impl::quarantine_run(
 void Store::Impl::assign_quarantine_lsn(
     uint8_t staging_idx, uint64_t batch_lsn
 ) {
-    WriteGuard lk(mu_);
+    std::unique_lock lk(mu_);
     for (size_t i = quarantine_lsn_scan_begin_; i < quarantine_.size(); ++i) {
         auto& q = quarantine_[i];
         if (q.staging_idx == staging_idx && q.free_after_lsn == UINT64_MAX)
@@ -506,22 +506,22 @@ bool Store::Impl::alloc_aus_locked(
         return false;
 
     auto slab_bucket_mask = [](uint8_t cls) -> uint32_t {
-        return ((1u << kSlabOccBuckets) - 1u) << (1u + cls * kSlabOccBuckets);
+        return ((1u << slab_occ_buckets) - 1u) << (1u + cls * slab_occ_buckets);
     };
 
     auto install_open_head = [&](uint32_t oid, uint8_t cls, uint32_t seg,
                                  uint32_t cur) {
         size_t victim = 0;
         uint64_t oldest = UINT64_MAX;
-        for (size_t i = 0; i < kNumOpenHeads; ++i) {
+        for (size_t i = 0; i < num_open_heads; ++i) {
             if (open_heads_[i].seg == seg ||
-                (open_heads_[i].seg != kInvalidSeg &&
+                (open_heads_[i].seg != invalid_seg &&
                  open_heads_[i].obj_id == oid &&
                  open_heads_[i].slab_class == cls)) {
                 victim = i;
                 break;
             }
-            if (open_heads_[i].seg == kInvalidSeg) {
+            if (open_heads_[i].seg == invalid_seg) {
                 victim = i;
                 break;
             }
@@ -590,7 +590,7 @@ bool Store::Impl::alloc_aus_locked(
         OpenHead* best_head = nullptr;
         OpenHead* fallback_cls_head = nullptr;
         for (auto& h : open_heads_) {
-            if (h.seg == kInvalidSeg || h.slab_class != cls)
+            if (h.seg == invalid_seg || h.slab_class != cls)
                 continue;
             const auto& seg_info = segments_[h.seg];
             if (seg_info.is_meta() || seg_info.slab_class() != cls ||
@@ -636,7 +636,8 @@ bool Store::Impl::alloc_aus_locked(
             }
         }
 
-        // 2. O(1) switch to a FREE segment (if > kReservedMetaFreeSegs remain)
+        // 2. O(1) switch to a FREE segment (if > reserved_meta_free_segs
+        // remain)
         if (can_alloc_free_seg) {
             uint32_t seg = bucket_head_[0];
             segments_[seg].set_slab_class(cls);
@@ -679,11 +680,11 @@ bool Store::Impl::alloc_aus_locked(
         // overwritten by 8K Postgres or 16K InnoDB -> cleanly becomes an 8K/16K
         // slab without raiding other clean slabs!).
         bool demoted_holey = false;
-        for (uint8_t hc = cls + 1; hc < kNumSlabClasses; ++hc) {
-            uint32_t hb = kHoleyBucketBase + hc;
+        for (uint8_t hc = cls + 1; hc < num_slab_classes; ++hc) {
+            uint32_t hb = holey_bucket_base + hc;
             if ((nonempty_bucket_mask_ & (1u << hb)) == 0)
                 continue;
-            for (uint32_t seg = bucket_head_[hb]; seg != kInvalidSeg;
+            for (uint32_t seg = bucket_head_[hb]; seg != invalid_seg;
                  seg = segments_[seg].next) {
                 uint16_t slots =
                     (cls >= 1) ? count_free_aligned_slots(seg, cls)
@@ -741,8 +742,8 @@ bool Store::Impl::alloc_aus_locked(
             }
         } else {
             // cls == 0 (4K): first reclaim holes in HOLEY larger-slab segments
-            uint32_t holey_mask = ((1u << kNumSlabClasses) - 1u)
-                                  << kHoleyBucketBase;
+            uint32_t holey_mask = ((1u << num_slab_classes) - 1u)
+                                  << holey_bucket_base;
             uint32_t avail_h = nonempty_bucket_mask_ & holey_mask;
             if (avail_h != 0) {
                 unsigned best_b =
@@ -760,7 +761,7 @@ bool Store::Impl::alloc_aus_locked(
         // (1..30). Guarantees zero false ENOSPC when free_aus_ >= reserved +
         // want_aus.
         uint32_t all_partial =
-            nonempty_bucket_mask_ & (((1u << kFullBucket) - 1u) & ~1u);
+            nonempty_bucket_mask_ & (((1u << full_bucket) - 1u) & ~1u);
         if (all_partial == 0)
             return false;
         unsigned best_b = static_cast<unsigned>(std::countr_zero(all_partial));
@@ -777,7 +778,7 @@ bool Store::Impl::alloc_aus_locked(
 TryStatus Store::Impl::try_create_object(uint32_t obj_id, uint32_t size_aus) {
     if (compact_quiesce_.load(std::memory_order_acquire))
         return TryStatus::Busy;
-    WriteGuard lk(mu_);
+    std::unique_lock lk(mu_);
     if (compact_quiesce_.load(std::memory_order_acquire))
         return TryStatus::Busy;
     if (faulted())
@@ -805,11 +806,11 @@ TryStatus Store::Impl::try_create_object_with_meta(
     uint32_t obj_id, uint32_t size_aus, const void* data, uint32_t len,
     uint64_t* sequence
 ) {
-    if (len > seg_bytes_ - 2 * kBlockAlign)
+    if (len > seg_bytes_ - 2 * block_align)
         return TryStatus::Error;
     if (compact_quiesce_.load(std::memory_order_acquire))
         return TryStatus::Busy;
-    WriteGuard lk(mu_);
+    std::unique_lock lk(mu_);
     if (compact_quiesce_.load(std::memory_order_acquire))
         return TryStatus::Busy;
     if (faulted())
@@ -874,7 +875,7 @@ Store::Impl::try_delete_object(uint32_t obj_id, bool require_pristine) {
     }
     RmwStripeSetLock rlk(rmw_locks_, std::move(rmw_stripes));
     {
-        WriteGuard lk(mu_);
+        std::unique_lock lk(mu_);
         if (compact_quiesce_.load(std::memory_order_acquire))
             return TryStatus::Busy;
         if (faulted())
@@ -941,11 +942,11 @@ rawstd::Task<bool> Store::Impl::delete_object(
 TryStatus Store::Impl::try_set_object_meta(
     uint32_t obj_id, const void* data, uint32_t len, uint64_t* sequence
 ) {
-    if (len > seg_bytes_ - 2 * kBlockAlign)
+    if (len > seg_bytes_ - 2 * block_align)
         return TryStatus::Error;
     if (compact_quiesce_.load(std::memory_order_acquire))
         return TryStatus::Busy;
-    WriteGuard lk(mu_);
+    std::unique_lock lk(mu_);
     if (compact_quiesce_.load(std::memory_order_acquire))
         return TryStatus::Busy;
     if (faulted())
@@ -981,7 +982,7 @@ rawstd::Task<bool> Store::Impl::set_object_meta(
 bool Store::Impl::get_object_meta(
     uint32_t obj_id, std::vector<uint8_t>& out
 ) const {
-    ReadGuard lk(mu_);
+    std::shared_lock lk(mu_);
     auto it = objects_.find(obj_id);
     if (faulted() || it == objects_.end())
         return false;
@@ -990,7 +991,7 @@ bool Store::Impl::get_object_meta(
 }
 
 bool Store::Impl::list_objects(std::vector<uint32_t>& out) const {
-    ReadGuard lk(mu_);
+    std::shared_lock lk(mu_);
     out.clear();
     if (faulted())
         return false;
@@ -1004,8 +1005,8 @@ bool Store::Impl::list_objects(std::vector<uint32_t>& out) const {
 
 Superblock Store::Impl::make_superblock(const MetaSegEntry& tail) {
     Superblock sb{};
-    sb.magic = kSuperblockMagic;
-    sb.version = kFormatVersion;
+    sb.magic = superblock_magic;
+    sb.version = format_version;
     sb.journal_seed = journal_seed_;
     sb.au_size = cfg_.au_size;
     sb.seg_aus = cfg_.seg_aus;
@@ -1023,14 +1024,14 @@ Superblock Store::Impl::make_superblock(const MetaSegEntry& tail) {
 rawstd::Task<bool> Store::Impl::write_superblock(rawio::Queue& q) {
     Superblock sb = make_superblock(meta_chain_.front());
 
-    AlignedBuffer blk(kBlockAlign, kBlockAlign);
+    AlignedBuffer blk(block_align, block_align);
     std::memcpy(blk.ptr, &sb, sizeof(sb));
-    uint64_t slot_off = (sb.sb_seqno & 1) ? kBlockAlign : 0;
-    co_return co_await pwrite_exact(q, fd_, slot_off, blk.ptr, kBlockAlign);
+    uint64_t slot_off = (sb.sb_seqno & 1) ? block_align : 0;
+    co_return co_await pwrite_exact(q, fd_, slot_off, blk.ptr, block_align);
 }
 
 StoreStats Store::Impl::stats() const {
-    ReadGuard lk(mu_);
+    std::shared_lock lk(mu_);
 #ifdef RAWLOG_TESTING
     check_allocator();
 #endif

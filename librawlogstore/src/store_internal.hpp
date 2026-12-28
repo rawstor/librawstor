@@ -16,7 +16,6 @@
 #include <deque>
 #include <memory>
 #include <mutex>
-#include <pthread.h>
 #include <shared_mutex>
 #include <thread>
 #include <unordered_map>
@@ -52,64 +51,116 @@ private:
     std::mutex mutex_;
 };
 
-// Writer-preferring RWLock (prevents reader floods from starving writers on
-// Linux/glibc)
-#if defined(__GLIBC__)
+// Portable writer-preferring shared mutex built on C++20 atomic wait/notify.
+// Satisfies SharedMutex for std::shared_lock / std::unique_lock while
+// preventing reader floods from starving writers and keeping reads lock-free.
 class WriterPrefRwLock {
-public:
-    WriterPrefRwLock() {
-        pthread_rwlockattr_t attr;
-        pthread_rwlockattr_init(&attr);
-        pthread_rwlockattr_setkind_np(
-            &attr, PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP
-        );
-        pthread_rwlock_init(&rw_, &attr);
-        pthread_rwlockattr_destroy(&attr);
-    }
-    ~WriterPrefRwLock() { pthread_rwlock_destroy(&rw_); }
+    static constexpr uint32_t writer_bit = 1u << 31;
+    static constexpr uint32_t reader_waiter_bit = 1u << 30;
+    static constexpr uint32_t waiting_writer_unit = 1u << 20;
+    static constexpr uint32_t waiting_writers_mask = 0x3FFu << 20;
+    static constexpr uint32_t readers_mask = (1u << 20) - 1u;
+    static constexpr uint32_t writer_or_waiting_mask =
+        writer_bit | waiting_writers_mask;
 
+public:
+    WriterPrefRwLock() = default;
     WriterPrefRwLock(const WriterPrefRwLock&) = delete;
     WriterPrefRwLock& operator=(const WriterPrefRwLock&) = delete;
 
-    void lock() { pthread_rwlock_wrlock(&rw_); }
-    void unlock() { pthread_rwlock_unlock(&rw_); }
-    void lock_shared() { pthread_rwlock_rdlock(&rw_); }
-    void unlock_shared() { pthread_rwlock_unlock(&rw_); }
+    void lock() noexcept {
+        uint32_t expected = 0;
+        if (state_.compare_exchange_strong(
+                expected, writer_bit, std::memory_order_acquire,
+                std::memory_order_relaxed
+            )) {
+            return;
+        }
+        uint32_t s =
+            state_.fetch_add(waiting_writer_unit, std::memory_order_relaxed) +
+            waiting_writer_unit;
+        for (;;) {
+            if ((s & (writer_bit | readers_mask)) == 0) {
+                uint32_t desired = (s - waiting_writer_unit) | writer_bit;
+                if (state_.compare_exchange_weak(
+                        s, desired, std::memory_order_acquire,
+                        std::memory_order_relaxed
+                    )) {
+                    return;
+                }
+            } else {
+                state_.wait(s, std::memory_order_relaxed);
+                s = state_.load(std::memory_order_relaxed);
+            }
+        }
+    }
+
+    bool try_lock() noexcept {
+        uint32_t expected = 0;
+        return state_.compare_exchange_strong(
+            expected, writer_bit, std::memory_order_acquire,
+            std::memory_order_relaxed
+        );
+    }
+
+    void unlock() noexcept {
+        uint32_t prev = state_.fetch_and(
+            ~(writer_bit | reader_waiter_bit), std::memory_order_release
+        );
+        if ((prev & (waiting_writers_mask | reader_waiter_bit)) != 0) {
+            state_.notify_all();
+        }
+    }
+
+    void lock_shared() noexcept {
+        uint32_t s = state_.load(std::memory_order_relaxed);
+        for (;;) {
+            if ((s & writer_or_waiting_mask) != 0) {
+                if ((s & reader_waiter_bit) == 0) {
+                    if (!state_.compare_exchange_weak(
+                            s, s | reader_waiter_bit, std::memory_order_relaxed,
+                            std::memory_order_relaxed
+                        )) {
+                        continue;
+                    }
+                    s |= reader_waiter_bit;
+                }
+                state_.wait(s, std::memory_order_relaxed);
+                s = state_.load(std::memory_order_relaxed);
+                continue;
+            }
+            if (state_.compare_exchange_weak(
+                    s, s + 1, std::memory_order_acquire,
+                    std::memory_order_relaxed
+                )) {
+                return;
+            }
+        }
+    }
+
+    bool try_lock_shared() noexcept {
+        uint32_t s = state_.load(std::memory_order_relaxed);
+        for (;;) {
+            if ((s & writer_or_waiting_mask) != 0)
+                return false;
+            if (state_.compare_exchange_weak(
+                    s, s + 1, std::memory_order_acquire,
+                    std::memory_order_relaxed
+                )) {
+                return true;
+            }
+        }
+    }
+
+    void unlock_shared() noexcept {
+        uint32_t prev = state_.fetch_sub(1, std::memory_order_release);
+        if ((prev & readers_mask) == 1 && (prev & waiting_writers_mask) != 0) {
+            state_.notify_all();
+        }
+    }
 
 private:
-    pthread_rwlock_t rw_{};
-};
-
-#else
-using WriterPrefRwLock = std::shared_mutex;
-#endif
-
-struct ReadGuard {
-    WriterPrefRwLock& lk;
-    explicit ReadGuard(WriterPrefRwLock& m) : lk(m) { lk.lock_shared(); }
-    ~ReadGuard() { lk.unlock_shared(); }
-};
-
-struct WriteGuard {
-    WriterPrefRwLock& lk;
-    bool locked = true;
-    explicit WriteGuard(WriterPrefRwLock& m) : lk(m) { lk.lock(); }
-    ~WriteGuard() {
-        if (locked)
-            lk.unlock();
-    }
-    void unlock() {
-        if (locked) {
-            lk.unlock();
-            locked = false;
-        }
-    }
-    void lock() {
-        if (!locked) {
-            lk.lock();
-            locked = true;
-        }
-    }
+    std::atomic<uint32_t> state_{0};
 };
 
 struct Store::Impl {
@@ -152,7 +203,7 @@ struct Store::Impl {
     );
     rawstd::Task<IoResult> read_bytes(
         rawio::Queue& q, uint32_t obj_id, uint64_t byte_off, void* buf,
-        size_t len, uint64_t snap_gen = kGenInfinity,
+        size_t len, uint64_t snap_gen = gen_infinity,
         uint64_t expected_incarnation = 0
     );
     rawstd::Task<IoResult> read_bytes_slow(
@@ -168,7 +219,7 @@ struct Store::Impl {
 
     rawstd::Task<IoResult> read(
         rawio::Queue& q, uint32_t obj_id, uint32_t lba_au, void* buf,
-        uint16_t len_aus, uint64_t snap_gen = kGenInfinity
+        uint16_t len_aus, uint64_t snap_gen = gen_infinity
     );
 
     // Linear RO snapshots
@@ -195,12 +246,12 @@ struct Store::Impl {
     // Flat slab pool for snapshot history, with no per-entry allocation.
     class HistoryPool {
     public:
-        static constexpr uint32_t kInvalidNode = 0xFFFFFFFFu;
-        static constexpr uint32_t kEmptyLba = 0xFFFFFFFFu;
+        static constexpr uint32_t invalid_node = 0xFFFFFFFFu;
+        static constexpr uint32_t empty_lba = 0xFFFFFFFFu;
 
         struct Node {
-            uint32_t pba = kInvalidPba;
-            uint32_t next = kInvalidNode;
+            uint32_t pba = invalid_pba;
+            uint32_t next = invalid_node;
             uint32_t birth_gen = 0;
             uint32_t death_gen = 0;
             uint64_t compact_lsn = 0;
@@ -208,8 +259,8 @@ struct Store::Impl {
         static_assert(sizeof(Node) == 24);
 
         struct Bucket {
-            uint32_t lba = kEmptyLba;
-            uint32_t head = kInvalidNode;
+            uint32_t lba = empty_lba;
+            uint32_t head = invalid_node;
         };
         static_assert(sizeof(Bucket) == 8);
 
@@ -222,17 +273,17 @@ struct Store::Impl {
             }
             uint32_t mask = static_cast<uint32_t>(buckets_.size() - 1);
             uint32_t idx = hash_lba(lba) & mask;
-            while (buckets_[idx].lba != kEmptyLba && buckets_[idx].lba != lba) {
+            while (buckets_[idx].lba != empty_lba && buckets_[idx].lba != lba) {
                 idx = (idx + 1) & mask;
             }
-            if (buckets_[idx].lba == kEmptyLba) {
+            if (buckets_[idx].lba == empty_lba) {
                 buckets_[idx].lba = lba;
-                buckets_[idx].head = kInvalidNode;
+                buckets_[idx].head = invalid_node;
                 bucket_used_++;
             } else if (dedup) {
                 bool found = false;
                 uint32_t cur = buckets_[idx].head;
-                while (cur != kInvalidNode) {
+                while (cur != invalid_node) {
                     auto& n = nodes_[cur];
                     // COMPACT_HIST carries the actual lifetime. Replay can
                     // infer a different birth after the last snapshot was
@@ -264,19 +315,19 @@ struct Store::Impl {
 
         uint32_t lookup(uint32_t lba, uint64_t snap_gen) const {
             if (bucket_used_ == 0)
-                return kInvalidPba;
+                return invalid_pba;
             uint32_t idx = find_bucket(lba);
-            if (idx == kInvalidNode)
-                return kInvalidPba;
+            if (idx == invalid_node)
+                return invalid_pba;
             uint32_t cur = buckets_[idx].head;
-            while (cur != kInvalidNode) {
+            while (cur != invalid_node) {
                 const auto& n = nodes_[cur];
                 if (n.birth_gen <= snap_gen && snap_gen < n.death_gen) {
                     return n.pba;
                 }
                 cur = n.next;
             }
-            return kInvalidPba;
+            return invalid_pba;
         }
 
         bool find_pba(
@@ -286,10 +337,10 @@ struct Store::Impl {
             if (bucket_used_ == 0)
                 return false;
             uint32_t idx = find_bucket(lba);
-            if (idx == kInvalidNode)
+            if (idx == invalid_node)
                 return false;
             uint32_t cur = buckets_[idx].head;
-            while (cur != kInvalidNode) {
+            while (cur != invalid_node) {
                 const auto& n = nodes_[cur];
                 if (n.pba == pba) {
                     out_birth = n.birth_gen;
@@ -307,10 +358,10 @@ struct Store::Impl {
             if (bucket_used_ == 0)
                 return;
             uint32_t idx = find_bucket(lba);
-            if (idx == kInvalidNode)
+            if (idx == invalid_node)
                 return;
             uint32_t cur = buckets_[idx].head;
-            while (cur != kInvalidNode) {
+            while (cur != invalid_node) {
                 auto& n = nodes_[cur];
                 if (n.pba == pba) {
                     if (lsn > n.compact_lsn)
@@ -328,23 +379,23 @@ struct Store::Impl {
                 return false;
             uint32_t mask = static_cast<uint32_t>(buckets_.size() - 1);
             uint32_t idx = find_bucket(lba);
-            if (idx == kInvalidNode)
+            if (idx == invalid_node)
                 return false;
 
-            uint32_t prev = kInvalidNode;
+            uint32_t prev = invalid_node;
             uint32_t cur = buckets_[idx].head;
-            while (cur != kInvalidNode) {
+            while (cur != invalid_node) {
                 const auto& n = nodes_[cur];
                 if (n.pba == pba && n.birth_gen == birth_gen &&
                     n.death_gen == death_gen) {
-                    if (prev == kInvalidNode) {
+                    if (prev == invalid_node) {
                         buckets_[idx].head = n.next;
                     } else {
                         nodes_[prev].next = n.next;
                     }
                     free_node(cur);
                     entry_count_--;
-                    if (buckets_[idx].head == kInvalidNode) {
+                    if (buckets_[idx].head == invalid_node) {
                         erase_bucket_backward_shift(idx, mask);
                         bucket_used_--;
                     }
@@ -359,10 +410,10 @@ struct Store::Impl {
         template <typename Fn>
         void for_each(Fn&& cb) const {
             for (const auto& b : buckets_) {
-                if (b.lba == kEmptyLba)
+                if (b.lba == empty_lba)
                     continue;
                 uint32_t cur = b.head;
-                while (cur != kInvalidNode) {
+                while (cur != invalid_node) {
                     const auto& n = nodes_[cur];
                     cb(b.lba, n.pba, n.birth_gen, n.death_gen);
                     cur = n.next;
@@ -373,10 +424,10 @@ struct Store::Impl {
         template <typename Fn>
         void for_each_with_lsn(Fn&& cb) const {
             for (const auto& b : buckets_) {
-                if (b.lba == kEmptyLba)
+                if (b.lba == empty_lba)
                     continue;
                 uint32_t cur = b.head;
-                while (cur != kInvalidNode) {
+                while (cur != invalid_node) {
                     const auto& n = nodes_[cur];
                     cb(b.lba, n.pba, n.birth_gen, n.death_gen, n.compact_lsn);
                     cur = n.next;
@@ -399,22 +450,22 @@ struct Store::Impl {
         uint32_t find_bucket(uint32_t lba) const {
             uint32_t mask = static_cast<uint32_t>(buckets_.size() - 1);
             uint32_t idx = hash_lba(lba) & mask;
-            while (buckets_[idx].lba != kEmptyLba) {
+            while (buckets_[idx].lba != empty_lba) {
                 if (buckets_[idx].lba == lba)
                     return idx;
                 idx = (idx + 1) & mask;
             }
-            return kInvalidNode;
+            return invalid_node;
         }
 
         void rehash(size_t new_cap) {
             std::vector<Bucket> nb(new_cap, Bucket{});
             uint32_t mask = static_cast<uint32_t>(new_cap - 1);
             for (const auto& b : buckets_) {
-                if (b.lba == kEmptyLba)
+                if (b.lba == empty_lba)
                     continue;
                 uint32_t idx = hash_lba(b.lba) & mask;
-                while (nb[idx].lba != kEmptyLba)
+                while (nb[idx].lba != empty_lba)
                     idx = (idx + 1) & mask;
                 nb[idx] = b;
             }
@@ -423,7 +474,7 @@ struct Store::Impl {
 
         void erase_bucket_backward_shift(uint32_t hole, uint32_t mask) {
             uint32_t cur = (hole + 1) & mask;
-            while (buckets_[cur].lba != kEmptyLba) {
+            while (buckets_[cur].lba != empty_lba) {
                 uint32_t ideal = hash_lba(buckets_[cur].lba) & mask;
                 // Check if hole lies cyclically between ideal and cur
                 bool move = (hole <= cur) ? (ideal <= hole || ideal > cur)
@@ -438,7 +489,7 @@ struct Store::Impl {
         }
 
         uint32_t alloc_node() {
-            if (free_head_ != kInvalidNode) {
+            if (free_head_ != invalid_node) {
                 uint32_t id = free_head_;
                 free_head_ = nodes_[id].next;
                 return id;
@@ -455,7 +506,7 @@ struct Store::Impl {
 
         std::vector<Bucket> buckets_;
         std::vector<Node> nodes_;
-        uint32_t free_head_ = kInvalidNode;
+        uint32_t free_head_ = invalid_node;
         size_t bucket_used_ = 0;
         uint64_t entry_count_ = 0;
     };
@@ -484,15 +535,15 @@ struct Store::Impl {
                    count <= live.size_aus() - lba;
         }
         bool has_generation(uint64_t gen) const {
-            return gen == kGenInfinity ||
+            return gen == gen_infinity ||
                    std::binary_search(
                        alive_snaps.begin(), alive_snaps.end(), gen
                    );
         }
         uint32_t resolve_pba(uint32_t lba, uint64_t gen) const {
             auto current = live.lookup(lba);
-            if (gen == kGenInfinity ||
-                (current.pba != kInvalidPba && current.birth_gen <= gen))
+            if (gen == gen_infinity ||
+                (current.pba != invalid_pba && current.birth_gen <= gen))
                 return current.pba;
             return history.lookup(lba, gen);
         }
@@ -518,6 +569,7 @@ struct Store::Impl {
             dirty_words; // bit i = 4 KiB slice i within AU is dirty
         uint32_t dirty_count = 0;
         uint64_t generation = 0;
+        uint64_t incarnation = 0;
 
         void init(uint32_t au_size, uint32_t slices_per_au) {
             data.assign(au_size, 0);
@@ -528,9 +580,9 @@ struct Store::Impl {
             return (dirty_words[s >> 6] & (1ULL << (s & 63))) != 0;
         }
         void apply_to(uint8_t* dst) const {
-            for (size_t off = 0; off < data.size(); off += kBlockAlign) {
-                if (test(off / kBlockAlign))
-                    std::memcpy(dst + off, data.data() + off, kBlockAlign);
+            for (size_t off = 0; off < data.size(); off += block_align) {
+                if (test(off / block_align))
+                    std::memcpy(dst + off, data.data() + off, block_align);
             }
         }
         void set(uint32_t s) {
@@ -549,8 +601,8 @@ struct Store::Impl {
 
     // Zero-heap-alloc small vector for allocation runs on the write hot path
     struct SmallRuns {
-        static constexpr size_t kInline = 8;
-        PhysRun inline_buf[kInline];
+        static constexpr size_t inline_capacity = 8;
+        PhysRun inline_buf[inline_capacity];
         size_t count = 0;
         std::vector<PhysRun> overflow;
 
@@ -559,7 +611,7 @@ struct Store::Impl {
             overflow.clear();
         }
         void push_back(PhysRun r) {
-            if (count < kInline) {
+            if (count < inline_capacity) {
                 inline_buf[count++] = r;
             } else {
                 overflow.push_back(r);
@@ -568,7 +620,8 @@ struct Store::Impl {
         }
         size_t size() const { return count; }
         const PhysRun& operator[](size_t i) const {
-            return (i < kInline) ? inline_buf[i] : overflow[i - kInline];
+            return (i < inline_capacity) ? inline_buf[i]
+                                         : overflow[i - inline_capacity];
         }
     };
 
@@ -582,36 +635,37 @@ struct Store::Impl {
         uint8_t staging_idx = 0;
     };
 
-    static constexpr uint32_t kInvalidSeg = 0xFFFFFFFFu;
-    static constexpr uint8_t kNumSlabClasses =
+    static constexpr uint32_t invalid_seg = 0xFFFFFFFFu;
+    static constexpr uint8_t num_slab_classes =
         6; // 0:1AU(4K), 1:2AU(8K), 2:4AU(16K), 3:8AU(32K), 4:16AU(64K),
            // 5:32AU(128K+)
-    static constexpr uint8_t kSlabUntyped = 0x0Fu;
-    static constexpr uint8_t kSlabClassMask = 0x0Fu;
-    static constexpr uint8_t kSegFlagDegraded = 0x40u;
-    static constexpr uint8_t kSegFlagMeta = 0x80u;
-    static constexpr uint32_t kSlabOccBuckets = 4;
-    static constexpr uint32_t kHoleyBucketBase =
-        1u + kNumSlabClasses * kSlabOccBuckets; // 25..30
-    static constexpr uint32_t kFullBucket =
-        kHoleyBucketBase + kNumSlabClasses;                  // 31
-    static constexpr uint32_t kNumBuckets = kFullBucket + 1; // 32
-    static constexpr uint32_t kReservedMetaFreeSegs =
+    static constexpr uint8_t slab_untyped = 0x0Fu;
+    static constexpr uint8_t slab_class_mask = 0x0Fu;
+    static constexpr uint8_t seg_flag_degraded = 0x40u;
+    static constexpr uint8_t seg_flag_meta = 0x80u;
+    static constexpr uint32_t slab_occ_buckets = 4;
+    static constexpr uint32_t holey_bucket_base =
+        1u + num_slab_classes * slab_occ_buckets; // 25..30
+    static constexpr uint32_t full_bucket =
+        holey_bucket_base + num_slab_classes;                // 31
+    static constexpr uint32_t num_buckets = full_bucket + 1; // 32
+    static constexpr uint32_t reserved_meta_free_segs =
         2; // minimum FREE segs reserved so meta-log never starves
 
     uint32_t meta_total_budget_segs() const noexcept {
         // Worst-case live + snapshot history metadata is ~1% of pool capacity
-        // (40 B MetaRecord per 4 KiB AU). Reserve ~2.5% + kReservedMetaFreeSegs
-        // total segments for meta_chain_ plus headroom/compaction scratch so
-        // snapshot CoW workloads on fragmented pools never exhaust FREE segs.
+        // (40 B MetaRecord per 4 KiB AU). Reserve ~2.5% +
+        // reserved_meta_free_segs total segments for meta_chain_ plus
+        // headroom/compaction scratch so snapshot CoW workloads on fragmented
+        // pools never exhaust FREE segs.
         uint32_t pct_segs = total_segments_ / 40u;
-        return kReservedMetaFreeSegs + pct_segs;
+        return reserved_meta_free_segs + pct_segs;
     }
     uint32_t reserved_meta_free_segs_locked() const noexcept {
         uint32_t budget = meta_total_budget_segs();
         uint32_t in_meta = static_cast<uint32_t>(meta_chain_.size());
         uint32_t need = (budget > in_meta) ? (budget - in_meta) : 0u;
-        return std::max<uint32_t>(kReservedMetaFreeSegs, need);
+        return std::max<uint32_t>(reserved_meta_free_segs, need);
     }
     uint32_t reserved_meta_aus_locked() const noexcept {
         uint32_t reserve_segs = reserved_meta_free_segs_locked();
@@ -620,14 +674,15 @@ struct Store::Impl {
                    : (reserve_segs * cfg_.seg_aus);
     }
 
-    // Each dirty overlay needs one future physical AU. A whole-AU write
-    // replacing that same overlay consumes its credit on publication.
-    bool
-    has_data_space_locked(uint16_t count, bool replaces_overlay = false) const {
+    // Each dirty overlay needs one future physical AU. Whole-AU writes
+    // replacing existing overlays consume their credits on publication.
+    bool has_data_space_locked(
+        uint16_t count, uint32_t replaced_overlays = 0
+    ) const {
         const uint64_t needed =
             static_cast<uint64_t>(reserved_meta_aus_locked()) +
             sub_au_active_.load(std::memory_order_relaxed) + count;
-        return needed <= static_cast<uint64_t>(free_aus_) + replaces_overlay;
+        return needed <= static_cast<uint64_t>(free_aus_) + replaced_overlays;
     }
 
     static constexpr uint16_t slab_class_aus(uint8_t cls) noexcept {
@@ -650,41 +705,41 @@ struct Store::Impl {
     struct SegmentInfo {
         uint32_t live_aus = 0; // includes quarantined AUs until drained; ==
                                // seg_aus for META segs
-        uint32_t prev = kInvalidSeg;
-        uint32_t next = kInvalidSeg;
+        uint32_t prev = invalid_seg;
+        uint32_t next = invalid_seg;
         uint8_t bucket = 0;
-        uint8_t slab_info = kSlabUntyped;
+        uint8_t slab_info = slab_untyped;
         uint16_t free_slots = 0; // completely-free aligned slots (for cls >= 1)
 
         bool is_meta() const noexcept {
-            return (slab_info & kSegFlagMeta) != 0;
+            return (slab_info & seg_flag_meta) != 0;
         }
         bool is_degraded() const noexcept {
-            return (slab_info & kSegFlagDegraded) != 0;
+            return (slab_info & seg_flag_degraded) != 0;
         }
         uint8_t slab_class() const noexcept {
-            return slab_info & kSlabClassMask;
+            return slab_info & slab_class_mask;
         }
         void set_meta(bool v) noexcept {
             if (v)
-                slab_info = kSegFlagMeta | kSlabUntyped;
+                slab_info = seg_flag_meta | slab_untyped;
             else
-                slab_info &= ~kSegFlagMeta;
+                slab_info &= ~seg_flag_meta;
         }
         void set_degraded(bool v) noexcept {
             if (v)
-                slab_info |= kSegFlagDegraded;
+                slab_info |= seg_flag_degraded;
             else
-                slab_info &= ~kSegFlagDegraded;
+                slab_info &= ~seg_flag_degraded;
         }
         void set_slab_class(uint8_t cls) noexcept {
             slab_info = static_cast<uint8_t>(
-                (slab_info & ~kSlabClassMask) | (cls & kSlabClassMask)
+                (slab_info & ~slab_class_mask) | (cls & slab_class_mask)
             );
         }
         void reset_free() noexcept {
             live_aus = 0;
-            slab_info = kSlabUntyped;
+            slab_info = slab_untyped;
             free_slots = 0;
         }
     };
@@ -692,12 +747,12 @@ struct Store::Impl {
 
     struct OpenHead {
         uint32_t obj_id = 0;
-        uint8_t slab_class = kSlabUntyped;
-        uint32_t seg = kInvalidSeg;
+        uint8_t slab_class = slab_untyped;
+        uint32_t seg = invalid_seg;
         uint32_t cursor = 0;
         uint64_t last_use = 0;
     };
-    static constexpr size_t kNumOpenHeads = 8;
+    static constexpr size_t num_open_heads = 8;
 
     struct MetaSegEntry {
         uint32_t seg_id = 0;
@@ -705,15 +760,15 @@ struct Store::Impl {
     };
 
     struct StagingBuffer {
-        static constexpr uint32_t kHashSize =
-            4096; // 4x kMaxStagingSlots (load <= 25%)
-        static constexpr uint32_t kHashMask = kHashSize - 1;
-        static constexpr uint32_t kNoMeta = 0xFFFFFFFFu;
+        static constexpr uint32_t hash_size =
+            4096; // 4x max_staging_slots (load <= 25%)
+        static constexpr uint32_t hash_mask = hash_size - 1;
+        static constexpr uint32_t no_meta = 0xFFFFFFFFu;
 
         struct HashEntry {
-            uint32_t pba = kInvalidPba;
+            uint32_t pba = invalid_pba;
             uint32_t slot = 0;
-            uint32_t meta_idx = kNoMeta;
+            uint32_t meta_idx = no_meta;
         };
 
         AlignedBuffer buf;
@@ -738,10 +793,10 @@ struct Store::Impl {
         StagingBuffer() = default;
         void init(uint32_t slots, uint32_t au_size) {
             buf = AlignedBuffer(
-                static_cast<size_t>(slots) * au_size, kBlockAlign
+                static_cast<size_t>(slots) * au_size, block_align
             );
-            slot_to_pba.assign(slots, kInvalidPba);
-            hash_tab.assign(kHashSize, HashEntry{});
+            slot_to_pba.assign(slots, invalid_pba);
+            hash_tab.assign(hash_size, HashEntry{});
             dirty_hash_slots.reserve(slots);
             meta.reserve(slots);
             used = 0;
@@ -751,13 +806,13 @@ struct Store::Impl {
         }
         void clear() {
             for (uint32_t i = 0; i < used; ++i) {
-                slot_to_pba[i] = kInvalidPba;
+                slot_to_pba[i] = invalid_pba;
             }
             used = 0;
             max_seq = 0;
             slot_cursor.store(0, std::memory_order_relaxed);
             for (uint16_t idx : dirty_hash_slots) {
-                hash_tab[idx].pba = kInvalidPba;
+                hash_tab[idx].pba = invalid_pba;
             }
             dirty_hash_slots.clear();
             meta.clear();
@@ -767,15 +822,15 @@ struct Store::Impl {
         }
         static uint32_t hash_pba(uint32_t pba) {
             uint32_t x = pba * 0x9E3779B1u;
-            return (x ^ (x >> 16)) & kHashMask;
+            return (x ^ (x >> 16)) & hash_mask;
         }
         void insert_pba(uint32_t pba, uint32_t slot, uint32_t meta_idx) {
             uint32_t idx = hash_pba(pba);
-            while (hash_tab[idx].pba != kInvalidPba &&
+            while (hash_tab[idx].pba != invalid_pba &&
                    hash_tab[idx].pba != pba) {
-                idx = (idx + 1) & kHashMask;
+                idx = (idx + 1) & hash_mask;
             }
-            if (hash_tab[idx].pba == kInvalidPba) {
+            if (hash_tab[idx].pba == invalid_pba) {
                 dirty_hash_slots.push_back(static_cast<uint16_t>(idx));
             }
             hash_tab[idx] = {pba, slot, meta_idx};
@@ -784,10 +839,10 @@ struct Store::Impl {
             if (used == 0)
                 return nullptr;
             uint32_t idx = hash_pba(pba);
-            while (hash_tab[idx].pba != kInvalidPba) {
+            while (hash_tab[idx].pba != invalid_pba) {
                 if (hash_tab[idx].pba == pba)
                     return &hash_tab[idx];
-                idx = (idx + 1) & kHashMask;
+                idx = (idx + 1) & hash_mask;
             }
             return nullptr;
         }
@@ -898,6 +953,7 @@ struct Store::Impl {
         uint64_t expected_incarnation = 0, uint64_t* out_incarnation = nullptr,
         bool try_lock_rmw = false
     );
+    rawstd::Task<int> wait_quarantine_reclaim(rawio::Queue& q);
     rawstd::Task<int> retry_write_action(rawio::Queue& q, WriteAction action);
     rawstd::Task<WriteResult> write_unaligned_bytes(
         rawio::Queue& q, uint32_t obj_id, uint64_t byte_off, const void* buf,
@@ -915,10 +971,10 @@ struct Store::Impl {
     struct ReadOverlay {
         struct Slice {
             uint32_t offset;
-            uint8_t bytes[kBlockAlign];
+            uint8_t bytes[block_align];
 
             Slice(uint32_t off, const uint8_t* src) : offset(off) {
-                std::memcpy(bytes, src, kBlockAlign);
+                std::memcpy(bytes, src, block_align);
             }
         };
 
@@ -928,7 +984,7 @@ struct Store::Impl {
 
         void apply_to(uint8_t* dst) const {
             for (const auto& slice : slices)
-                std::memcpy(dst + slice.offset, slice.bytes, kBlockAlign);
+                std::memcpy(dst + slice.offset, slice.bytes, block_align);
         }
     };
 
@@ -1029,10 +1085,10 @@ struct Store::Impl {
     // mount)
     std::vector<uint64_t> used_bitmap_;
     std::vector<SegmentInfo> segments_;
-    std::array<uint32_t, kNumBuckets> bucket_head_{};
+    std::array<uint32_t, num_buckets> bucket_head_{};
     uint32_t nonempty_bucket_mask_ = 0;
     uint32_t free_seg_count_ = 0;
-    std::array<OpenHead, kNumOpenHeads> open_heads_{};
+    std::array<OpenHead, num_open_heads> open_heads_{};
     uint64_t open_head_clock_ = 0;
     uint32_t free_aus_ = 0;
     std::deque<QuarantinedRun> quarantine_;
@@ -1045,8 +1101,8 @@ struct Store::Impl {
     uint64_t next_incarnation_ = 1;
 
     // Double-buffered RAM write staging (4 KiB-aligned for O_DIRECT / io_uring)
-    static constexpr uint32_t kMaxStagingSlots = 1024;
-    static constexpr uint32_t kStagingBytes = 8u << 20;
+    static constexpr uint32_t max_staging_slots = 1024;
+    static constexpr uint32_t staging_bytes = 8u << 20;
     const uint32_t staging_slots_;
     StagingBuffer staging_[2];
     uint8_t active_staging_ = 0;
@@ -1058,15 +1114,16 @@ struct Store::Impl {
 
     // Striped per-LBA RMW locks for serializing sub-AU cache flushes with
     // overlapping full-AU writes.
-    static constexpr size_t kNumRmwLocks = 2048;
-    std::array<RmwMutex, kNumRmwLocks> rmw_locks_;
-    std::array<std::atomic<uint64_t>, kNumRmwLocks> rmw_gen_{};
+    static constexpr size_t num_rmw_locks = 2048;
+    std::array<RmwMutex, num_rmw_locks> rmw_locks_;
+    std::array<std::atomic<uint64_t>, num_rmw_locks> rmw_gen_{};
     static size_t rmw_stripe(uint32_t obj_id, uint32_t lba_au) {
-        return (static_cast<size_t>(obj_id) * 31 + lba_au) & (kNumRmwLocks - 1);
+        return (static_cast<size_t>(obj_id) * 31 + lba_au) &
+               (num_rmw_locks - 1);
     }
     void bump_rmw_gen(uint32_t obj_id, uint32_t lba_au, uint32_t count = 1) {
         const uint32_t n =
-            std::min<uint32_t>(count, static_cast<uint32_t>(kNumRmwLocks));
+            std::min<uint32_t>(count, static_cast<uint32_t>(num_rmw_locks));
         for (uint32_t i = 0; i < n; ++i) {
             rmw_gen_[rmw_stripe(obj_id, lba_au + i)].fetch_add(
                 1, std::memory_order_release
@@ -1074,24 +1131,24 @@ struct Store::Impl {
         }
     }
     struct RmwRangeLock {
-        std::array<RmwMutex, kNumRmwLocks>* locks;
+        std::array<RmwMutex, num_rmw_locks>* locks;
         size_t first;
         size_t main_end;
         size_t wrap_end;
         bool owned = true;
 
         RmwRangeLock(
-            std::array<RmwMutex, kNumRmwLocks>& arr, size_t start, size_t count,
-            bool try_only = false
+            std::array<RmwMutex, num_rmw_locks>& arr, size_t start,
+            size_t count, bool try_only = false
         ) :
             locks(&arr),
             first(start),
             main_end(
-                std::min(start + std::min(count, kNumRmwLocks), kNumRmwLocks)
+                std::min(start + std::min(count, num_rmw_locks), num_rmw_locks)
             ),
             wrap_end(
-                start + std::min(count, kNumRmwLocks) > kNumRmwLocks
-                    ? start + std::min(count, kNumRmwLocks) - kNumRmwLocks
+                start + std::min(count, num_rmw_locks) > num_rmw_locks
+                    ? start + std::min(count, num_rmw_locks) - num_rmw_locks
                     : 0
             ) {
             if (!try_only) {
@@ -1140,11 +1197,11 @@ struct Store::Impl {
         );
     }
     struct RmwStripeSetLock {
-        std::array<RmwMutex, kNumRmwLocks>* locks;
+        std::array<RmwMutex, num_rmw_locks>* locks;
         std::vector<size_t> stripes;
 
         RmwStripeSetLock(
-            std::array<RmwMutex, kNumRmwLocks>& arr,
+            std::array<RmwMutex, num_rmw_locks>& arr,
             std::vector<size_t> sorted_unique_stripes
         ) :
             locks(&arr),
@@ -1162,7 +1219,7 @@ struct Store::Impl {
 
     // Deferred sub-AU write-back coalescing cache (for au_size > 4 KiB, e.g. 64
     // KiB HDD)
-    static constexpr size_t kMaxSubAuCacheBytes = 64ULL << 20;
+    static constexpr size_t max_sub_au_cache_bytes = 64ULL << 20;
     mutable std::mutex sub_au_mu_;
     std::unordered_map<uint64_t, SubAuEntry>
         sub_au_cache_; // key = (obj_id << 32) | lba_au
@@ -1279,9 +1336,9 @@ inline bool decode_meta_batch(
     uint64_t expected_lsn, uint64_t seed, DecodedMetaBatch& out
 ) {
     std::memcpy(&out.hdr, seg_data + pos, sizeof(out.hdr));
-    if (out.hdr.magic != kMetaBatchMagic || out.hdr.lsn != expected_lsn ||
-        out.hdr.total_bytes < kBlockAlign ||
-        (out.hdr.total_bytes % kBlockAlign) != 0 ||
+    if (out.hdr.magic != meta_batch_magic || out.hdr.lsn != expected_lsn ||
+        out.hdr.total_bytes < block_align ||
+        (out.hdr.total_bytes % block_align) != 0 ||
         out.hdr.total_bytes > seg_bytes - pos) {
         return false;
     }
@@ -1291,14 +1348,14 @@ inline bool decode_meta_batch(
     const size_t payload_capacity =
         out.hdr.total_bytes - sizeof(MetaBatchHeader);
     size_t payload_bytes = 0;
-    if (out.hdr.flags == kBatchFlagNormal) {
+    if (out.hdr.flags == batch_flag_normal) {
         if (out.hdr.record_count > payload_capacity / sizeof(MetaRecord)) {
             return false;
         }
         payload_bytes =
             static_cast<size_t>(out.hdr.record_count) * sizeof(MetaRecord);
         out.recs = reinterpret_cast<const MetaRecord*>(payload);
-    } else if (out.hdr.flags == kBatchFlagDenseRegion) {
+    } else if (out.hdr.flags == batch_flag_dense_region) {
         if (out.hdr.record_count >
             payload_capacity / sizeof(CompactDenseRegion)) {
             return false;
@@ -1306,7 +1363,7 @@ inline bool decode_meta_batch(
         payload_bytes = static_cast<size_t>(out.hdr.record_count) *
                         sizeof(CompactDenseRegion);
         out.dense = reinterpret_cast<const CompactDenseRegion*>(payload);
-    } else if (out.hdr.flags == kBatchFlagObjMeta) {
+    } else if (out.hdr.flags == batch_flag_obj_meta) {
         if (payload_capacity < sizeof(ObjMetaHeader)) {
             return false;
         }
@@ -1327,7 +1384,7 @@ inline bool decode_meta_batch(
 
 inline uint32_t max_normal_records_per_batch(uint32_t seg_bytes) {
     const uint32_t batch_bytes =
-        std::min<uint32_t>(256 * 1024, seg_bytes - 2 * kBlockAlign);
+        std::min<uint32_t>(256 * 1024, seg_bytes - 2 * block_align);
     return (batch_bytes - static_cast<uint32_t>(sizeof(MetaBatchHeader))) /
            static_cast<uint32_t>(sizeof(MetaRecord));
 }

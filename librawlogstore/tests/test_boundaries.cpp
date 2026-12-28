@@ -5,10 +5,12 @@
 #include <rawlogstore/block_device.hpp>
 #include <rawlogstore/store.hpp>
 
+#include <atomic>
 #include <cassert>
 #include <cstring>
 #include <filesystem>
 #include <stdexcept>
+#include <thread>
 #include <unistd.h>
 
 static void test_store_boundaries();
@@ -17,9 +19,9 @@ using namespace rawlog;
 
 int main() {
     AdaptiveMap map;
-    map.set_range(0, 1, kInvalidPba - 1, 0, {});
+    map.set_range(0, 1, invalid_pba - 1, 0, {});
     try {
-        map.set_range(0, 2, kInvalidPba - 1, 1, [](auto...) { assert(false); });
+        map.set_range(0, 2, invalid_pba - 1, 1, [](auto...) { assert(false); });
         assert(false);
     } catch (const std::out_of_range&) {
     }
@@ -106,7 +108,7 @@ struct StoreFixture {
     std::unique_ptr<Store> store;
 
     explicit StoreFixture(uint32_t au = 4096) :
-        cfg{au, 64, 4 * 64 * au + std::max(8192u, au)},
+        cfg{au, 64, 4ULL * 64 * au + std::max(8192u, au)},
         disk(cfg.total_bytes),
         q(&disk),
         store(sync_run(q, Store::format(q, 0, disk.size(), cfg))) {
@@ -120,7 +122,8 @@ struct StoreFixture {
     uint64_t journal() {
         Superblock sb{};
         assert(disk.pread_exact(0, &sb, sizeof(sb)));
-        return sb.data_offset + sb.meta_tail_seg * cfg.seg_aus * cfg.au_size;
+        return sb.data_offset + static_cast<uint64_t>(sb.meta_tail_seg) *
+                                    cfg.seg_aus * cfg.au_size;
     }
 };
 
@@ -193,11 +196,14 @@ void test_sub_au_space() {
     std::memset(data.ptr, 0x5a, au);
     for (unsigned j = 0; j < 64; ++j)
         assert(sync_run(
-            f.q, s.write_bytes(f.q, 1, j * au, data.ptr, j == 0 ? 4096 : au)
+            f.q, s.write_bytes(
+                     f.q, 1, static_cast<uint64_t>(j) * au, data.ptr,
+                     j == 0 ? 4096 : au
+                 )
         ));
     for (size_t len : {512u, 4096u, au})
         assert(
-            sync_run(f.q, s.write_bytes(f.q, 1, 64 * au, data.ptr, len))
+            sync_run(f.q, s.write_bytes(f.q, 1, 64ULL * au, data.ptr, len))
                 .error == ENOSPC
         );
     assert(sync_run(f.q, s.flush(f.q)));
@@ -257,6 +263,178 @@ void test_deferred_rollover() {
     std::vector<uint32_t> ids;
     assert(f.store->list_objects(ids) && ids.size() == 63);
 }
+
+void test_full_batch_rollover_fence() {
+    StoreFixture f;
+    assert(sync_run(f.q, f.store->create_object(f.q, 1, 1)));
+    assert(sync_run(f.q, f.store->flush(f.q)));
+    f.reopen(); // Write a recovery barrier.
+    f.reopen(); // Last batch is already a barrier; arms rollover fence.
+
+    Superblock sb{};
+    assert(f.disk.pread_exact(0, &sb, sizeof(sb)));
+    const uint64_t seg_bytes =
+        static_cast<uint64_t>(f.cfg.seg_aus) * f.cfg.au_size;
+    // Plant a non-zero stale block in the final link slot of every free
+    // segment, simulating an orphaned rollover target segment.
+    AlignedBuffer stale(block_align);
+    std::memset(stale.ptr, 0xdd, stale.size);
+    for (uint32_t seg = 0; seg < 4; ++seg) {
+        if (seg == sb.meta_tail_seg)
+            continue;
+        assert(f.disk.pwrite_exact(
+            sb.data_offset + seg * seg_bytes + seg_bytes - block_align,
+            stale.ptr, stale.size
+        ));
+    }
+
+    // A max-size metadata blob fills all 63 usable blocks of the target
+    // segment on rollover, leaving no room for a leading epoch barrier.
+    std::vector<uint8_t> big_blob(seg_bytes - 2ULL * block_align, 0x77);
+    assert(
+        f.store->try_create_object_with_meta(
+            2, 1, big_blob.data(), static_cast<uint32_t>(big_blob.size())
+        ) == TryStatus::Ok
+    );
+    assert(sync_run(f.q, f.store->flush(f.q)));
+
+    // Find the rolled-over target segment from the link in the tail segment.
+    uint32_t target_seg = 0;
+    MetaBatchHeader link_hdr{};
+    bool found_link = false;
+    for (uint64_t off = 0; off < seg_bytes; off += block_align) {
+        MetaBatchHeader hdr{};
+        assert(f.disk.pread_exact(f.journal() + off, &hdr, sizeof(hdr)));
+        if (hdr.magic != meta_batch_magic || hdr.record_count != 1 ||
+            hdr.flags != batch_flag_normal)
+            continue;
+        MetaRecord rec{};
+        assert(f.disk.pread_exact(
+            f.journal() + off + sizeof(hdr), &rec, sizeof(rec)
+        ));
+        if (rec.op == static_cast<uint8_t>(MetaOp::LINK_NEXT_SEG)) {
+            target_seg = static_cast<uint32_t>(rec.aux0);
+            link_hdr = hdr;
+            found_link = true;
+            break;
+        }
+    }
+    assert(found_link);
+
+    // The target segment's final link block must have been durably zeroed.
+    AlignedBuffer tail_blk(block_align);
+    assert(f.disk.pread_exact(
+        sb.data_offset + target_seg * seg_bytes + seg_bytes - block_align,
+        tail_blk.ptr, tail_blk.size
+    ));
+    for (size_t i = 0; i < tail_blk.size; ++i)
+        assert(tail_blk.bytes()[i] == 0);
+
+    // The fence must remain armed because the full-size batch could not bump
+    // epoch; the very next rollover must emit an epoch-bumping barrier head.
+    assert(sync_run(f.q, f.store->create_object(f.q, 3, 1)));
+    assert(sync_run(f.q, f.store->flush(f.q)));
+    MetaBatchHeader link2{};
+    const uint64_t link2_off =
+        sb.data_offset + target_seg * seg_bytes + seg_bytes - block_align;
+    assert(f.disk.pread_exact(link2_off, &link2, sizeof(link2)));
+    MetaRecord rec2{};
+    assert(f.disk.pread_exact(link2_off + sizeof(link2), &rec2, sizeof(rec2)));
+    assert(rec2.op == static_cast<uint8_t>(MetaOp::LINK_NEXT_SEG));
+    MetaBatchHeader head2{};
+    assert(f.disk.pread_exact(
+        sb.data_offset + rec2.aux0 * seg_bytes, &head2, sizeof(head2)
+    ));
+    assert(head2.epoch > link_hdr.epoch);
+
+    f.reopen();
+    std::vector<uint8_t> got;
+    assert(f.store->get_object_meta(2, got) && got == big_blob);
+    std::vector<uint32_t> ids;
+    assert(f.store->list_objects(ids) && ids.size() == 3);
+}
+
+void test_sub_au_flush_stale_incarnation() {
+    constexpr uint32_t au = 65536;
+    StoreFixture f(au);
+    auto& s = *f.store;
+    assert(sync_run(f.q, s.create_object(f.q, 1, 1)));
+    AlignedBuffer init_au(au);
+    std::memset(init_au.ptr, 0x11, init_au.size);
+    assert(sync_run(f.q, s.write_bytes(f.q, 1, 0, init_au.ptr, init_au.size)));
+    assert(sync_run(f.q, s.flush(f.q)));
+
+    // Stage a partial overlay on incarnation 1, then suspend flush on its
+    // base-AU read while obj 1 is deleted and recreated (incarnation 2).
+    AlignedBuffer patch(block_align);
+    std::memset(patch.ptr, 0xbb, patch.size);
+    assert(sync_run(f.q, s.write_bytes(f.q, 1, 0, patch.ptr, patch.size)));
+
+    MockQueue flush_q(&f.disk);
+    auto fl = s.flush(flush_q);
+    assert(!fl.done());
+    assert(s.try_delete_object(1) == TryStatus::Ok);
+    assert(s.try_create_object(1, 1) == TryStatus::Ok);
+    assert(sync_run(flush_q, std::move(fl)));
+
+    AlignedBuffer got(au);
+    std::memset(got.ptr, 0xff, got.size);
+    assert(sync_run(f.q, s.read_bytes(f.q, 1, 0, got.ptr, got.size)));
+    for (size_t i = 0; i < got.size; ++i)
+        assert(got.bytes()[i] == 0);
+
+    // Reopen to ensure no stale overlay bytes were committed to the journal.
+    assert(sync_run(f.q, s.flush(f.q)));
+    f.reopen();
+    std::memset(got.ptr, 0xff, got.size);
+    assert(sync_run(f.q, f.store->read_bytes(f.q, 1, 0, got.ptr, got.size)));
+    for (size_t i = 0; i < got.size; ++i)
+        assert(got.bytes()[i] == 0);
+}
+
+void test_concurrent_readers_and_writer() {
+    StoreFixture f;
+    auto& s = *f.store;
+    assert(sync_run(f.q, s.create_object(f.q, 1, 8)));
+    assert(sync_run(f.q, s.create_object(f.q, 2, 8)));
+    AlignedBuffer rdata(8ULL * block_align);
+    std::memset(rdata.ptr, 0x55, rdata.size);
+    assert(sync_run(f.q, s.write_bytes(f.q, 1, 0, rdata.ptr, rdata.size)));
+    assert(sync_run(f.q, s.flush(f.q)));
+
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 4; ++t) {
+        readers.emplace_back([&] {
+            MockQueue rq(&f.disk);
+            AlignedBuffer buf(block_align);
+            while (!stop.load(std::memory_order_relaxed)) {
+                assert(sync_run(rq, s.read_bytes(rq, 1, 0, buf.ptr, buf.size)));
+                assert(buf.bytes()[0] == 0x55);
+            }
+        });
+    }
+
+    AlignedBuffer wbuf(block_align);
+    for (unsigned i = 0; i < 64; ++i) {
+        std::memset(wbuf.ptr, static_cast<int>(i + 1), wbuf.size);
+        assert(sync_run(
+            f.q, s.write_bytes(
+                     f.q, 2, static_cast<uint64_t>(i % 8) * block_align,
+                     wbuf.ptr, wbuf.size
+                 )
+        ));
+        if ((i & 7u) == 7u)
+            assert(sync_run(f.q, s.flush(f.q)));
+    }
+    stop.store(true, std::memory_order_relaxed);
+    for (auto& t : readers)
+        t.join();
+
+    f.reopen();
+    assert(sync_run(f.q, f.store->read_bytes(f.q, 1, 0, wbuf.ptr, wbuf.size)));
+    assert(wbuf.bytes()[0] == 0x55);
+}
 } // namespace
 
 static void test_store_boundaries() {
@@ -265,4 +443,7 @@ static void test_store_boundaries() {
     test_sub_au_space();
     test_torn_create();
     test_deferred_rollover();
+    test_full_batch_rollover_fence();
+    test_sub_au_flush_stale_incarnation();
+    test_concurrent_readers_and_writer();
 }

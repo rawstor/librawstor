@@ -14,6 +14,10 @@
 
 namespace rawlog {
 
+namespace {
+constexpr size_t direct_write_min_bytes = 128 * 1024;
+} // namespace
+
 TryStatus
 Store::Impl::try_discard(uint32_t obj_id, uint32_t lba_au, uint16_t len_aus) {
     if (len_aus == 0)
@@ -21,7 +25,7 @@ Store::Impl::try_discard(uint32_t obj_id, uint32_t lba_au, uint16_t len_aus) {
     if (compact_quiesce_.load(std::memory_order_acquire))
         return TryStatus::Busy;
     auto rlocks = lock_rmw_range(obj_id, lba_au, len_aus);
-    WriteGuard lk(mu_);
+    std::unique_lock lk(mu_);
     if (compact_quiesce_.load(std::memory_order_acquire))
         return TryStatus::Busy;
     if (faulted())
@@ -83,7 +87,7 @@ void Store::Impl::reserve_retry(
     if (++retry.misses < max_misses || retry.generation == generation + 1)
         return;
 
-    WriteGuard lk(mu_);
+    std::unique_lock lk(mu_);
     if (staging_generation_.load(std::memory_order_relaxed) != generation ||
         count > staging_slots_ - next_reserved_slots_)
         return;
@@ -170,7 +174,7 @@ bool Store::Impl::write(
         bool retry_after_flip = false;
         bool ok = false;
         {
-            WriteGuard lk(mu_);
+            std::unique_lock lk(mu_);
             // Direct writes publish under mu_ without taking RMW stripes.
             // Revalidate the sector inside the same critical section.
             if (rmw_generation && rmw_gen_[rmw_stripe(obj_id, lba_au)].load(
@@ -199,11 +203,11 @@ bool Store::Impl::write(
                     // or discard may have broken the mapping in its middle.
                     auto coalesce = [&]() {
                         const auto cur = obj.live.lookup(lba_au);
-                        if (cur.pba == kInvalidPba ||
+                        if (cur.pba == invalid_pba ||
                             cur.birth_gen != obj.cur_gen)
                             return false;
                         const auto* entry = stg.find_pba(cur.pba);
-                        if (!entry || entry->meta_idx == StagingBuffer::kNoMeta)
+                        if (!entry || entry->meta_idx == StagingBuffer::no_meta)
                             return false;
                         const auto midx = entry->meta_idx;
                         auto& rec = stg.meta[midx];
@@ -218,7 +222,7 @@ bool Store::Impl::write(
                         }
                         const auto old_slot = entry->slot;
                         for (uint32_t i = 0; i < len_aus; ++i) {
-                            stg.slot_to_pba[old_slot + i] = kInvalidPba;
+                            stg.slot_to_pba[old_slot + i] = invalid_pba;
                             stg.slot_to_pba[base_slot + i] = cur.pba + i;
                             stg.insert_pba(cur.pba + i, base_slot + i, midx);
                         }
@@ -232,12 +236,23 @@ bool Store::Impl::write(
                     if (!ok) {
                         // mu_ is exclusive here. Overlay insertions also hold
                         // mu_ (shared) and sub_au_mu_.
-                        bool replaces_overlay =
-                            cfg_.au_size > kBlockAlign &&
-                            sub_au_cache_.contains(
-                                (static_cast<uint64_t>(obj_id) << 32) | lba_au
-                            );
-                        if (!has_data_space_locked(len_aus, replaces_overlay)) {
+                        uint32_t replaced_overlays = 0;
+                        if (cfg_.au_size > block_align &&
+                            sub_au_active_.load(std::memory_order_relaxed) !=
+                                0) {
+                            const uint64_t base_key =
+                                static_cast<uint64_t>(obj_id) << 32;
+                            for (uint32_t i = 0; i < len_aus; ++i) {
+                                if (sub_au_cache_.contains(
+                                        base_key | (lba_au + i)
+                                    )) {
+                                    ++replaced_overlays;
+                                }
+                            }
+                        }
+                        if (!has_data_space_locked(
+                                len_aus, replaced_overlays
+                            )) {
                             if (!quarantine_.empty()) {
                                 stats_.quarantine_flushes++;
                                 need_quarantine_flush = true;
@@ -365,14 +380,14 @@ rawstd::Task<bool> Store::Impl::flush_sub_au_cache(
     if (keys.empty())
         co_return true;
 
-    uint32_t slices_per_au = cfg_.au_size / kBlockAlign;
-    AlignedBuffer base_buf(cfg_.au_size, kBlockAlign);
+    uint32_t slices_per_au = cfg_.au_size / block_align;
+    AlignedBuffer base_buf(cfg_.au_size, block_align);
 
     for (uint64_t key : keys) {
         uint32_t obj_id = static_cast<uint32_t>(key >> 32);
         uint32_t lba_au = static_cast<uint32_t>(key & 0xFFFFFFFFu);
         int retry_flushes = 0;
-        constexpr int kMaxRetryFlushes = 4;
+        constexpr int max_retry_flushes = 4;
 
         for (;;) {
             std::unique_lock<RmwMutex> rlk(
@@ -390,16 +405,17 @@ rawstd::Task<bool> Store::Impl::flush_sub_au_cache(
             if (snapshot.dirty_count != slices_per_au) {
                 rlk.unlock();
                 auto r = co_await read_impl(
-                    q, obj_id, lba_au, base_buf.ptr, 1, kGenInfinity, nullptr,
-                    /*expected_incarnation=*/0,
-                    /*include_sub_au=*/false
+                    q, obj_id, lba_au, base_buf.ptr, 1, gen_infinity, nullptr,
+                    snapshot.incarnation, /*include_sub_au=*/false
                 );
                 if (!r) {
                     // If the object was deleted or the cache entry was
                     // superseded while reading, skip it instead of failing
                     // unrelated flushes.
                     std::lock_guard<std::mutex> lk(sub_au_mu_);
-                    if (sub_au_cache_.find(key) == sub_au_cache_.end())
+                    auto it = sub_au_cache_.find(key);
+                    if (it == sub_au_cache_.end() ||
+                        it->second.incarnation != snapshot.incarnation)
                         break;
                     co_return false;
                 }
@@ -407,7 +423,8 @@ rawstd::Task<bool> Store::Impl::flush_sub_au_cache(
                 {
                     std::lock_guard<std::mutex> lk(sub_au_mu_);
                     auto it = sub_au_cache_.find(key);
-                    if (it == sub_au_cache_.end())
+                    if (it == sub_au_cache_.end() ||
+                        it->second.incarnation != snapshot.incarnation)
                         break;
                     if (it->second.generation != snapshot.generation)
                         continue;
@@ -420,14 +437,17 @@ rawstd::Task<bool> Store::Impl::flush_sub_au_cache(
                                    : base_buf.ptr;
             WriteAction action;
             bool ok = write(
-                obj_id, lba_au, data, 1, /*allow_sync_flush=*/false, action
+                obj_id, lba_au, data, 1, /*allow_sync_flush=*/false, action,
+                nullptr, snapshot.incarnation
             );
             if (ok) {
                 break;
             }
             if (action == WriteAction::Error) {
                 std::lock_guard<std::mutex> lk(sub_au_mu_);
-                if (sub_au_cache_.find(key) == sub_au_cache_.end())
+                auto it = sub_au_cache_.find(key);
+                if (it == sub_au_cache_.end() ||
+                    it->second.incarnation != snapshot.incarnation)
                     break;
             }
             if (action == WriteAction::Quiesced) {
@@ -435,7 +455,7 @@ rawstd::Task<bool> Store::Impl::flush_sub_au_cache(
                 co_await wait_writable(q);
                 continue;
             }
-            if (retry_flushes >= kMaxRetryFlushes ||
+            if (retry_flushes >= max_retry_flushes ||
                 (action != WriteAction::Flush && action != WriteAction::Submit))
                 co_return false;
 
@@ -456,9 +476,35 @@ rawstd::Task<bool> Store::Impl::flush_sub_au_cache(
             if (!flushed) {
                 co_return false;
             }
+            if (action == WriteAction::Flush &&
+                co_await wait_quarantine_reclaim(q) != 0) {
+                co_return false;
+            }
         }
     }
     co_return true;
+}
+
+rawstd::Task<int> Store::Impl::wait_quarantine_reclaim(rawio::Queue& q) {
+    // A further fsync cannot release an already durable run. Allow
+    // outstanding reads to complete without blocking either queue.
+    for (unsigned delay = 50;; delay *= 2) {
+        {
+            std::unique_lock lk(mu_);
+            const auto before = quarantine_.size();
+            drain_quarantine();
+            if (quarantine_.size() < before || quarantine_.empty() ||
+                quarantine_.front().free_after_lsn > reusable_lsn_)
+                co_return 0;
+        }
+        if (delay > 6400)
+            co_return EAGAIN;
+        try {
+            co_await q.timeout(delay);
+        } catch (const std::system_error& e) {
+            co_return e.code().value() == ENOTSUP ? EAGAIN : EIO;
+        }
+    }
 }
 
 rawstd::Task<int>
@@ -480,25 +526,7 @@ Store::Impl::retry_write_action(rawio::Queue& q, WriteAction action) {
                 /*reclaim_quarantine=*/true
             ))
             co_return EIO;
-        // A further fsync cannot release an already durable run. Allow
-        // outstanding reads to complete without blocking either queue.
-        for (unsigned delay = 50;; delay *= 2) {
-            {
-                WriteGuard lk(mu_);
-                const auto before = quarantine_.size();
-                drain_quarantine();
-                if (quarantine_.size() < before || quarantine_.empty() ||
-                    quarantine_.front().free_after_lsn > reusable_lsn_)
-                    co_return 0;
-            }
-            if (delay > 6400)
-                co_return EAGAIN;
-            try {
-                co_await q.timeout(delay);
-            } catch (const std::system_error& e) {
-                co_return e.code().value() == ENOTSUP ? EAGAIN : EIO;
-            }
-        }
+        co_return co_await wait_quarantine_reclaim(q);
     }
     co_return EIO;
 }
@@ -507,7 +535,7 @@ bool Store::Impl::valid_byte_range(
     uint32_t obj_id, uint64_t offset, size_t len, uint64_t* out_incarnation,
     uint64_t expected_incarnation
 ) const {
-    ReadGuard lk(mu_);
+    std::shared_lock lk(mu_);
     auto it = objects_.find(obj_id);
     if (it == objects_.end())
         return false;
@@ -537,11 +565,11 @@ bool Store::Impl::write_bytes_impl(
     }
     // A single aligned AU is validated under the write lock in write().
     // Larger requests must validate the entire range before the first batch.
-    const bool single = cfg_.au_size == kBlockAlign && len == kBlockAlign &&
-                        byte_off % kBlockAlign == 0;
+    const bool single = cfg_.au_size == block_align && len == block_align &&
+                        byte_off % block_align == 0;
     uint64_t incarnation = expected_incarnation;
     if (single) {
-        if (byte_off / kBlockAlign >= UINT32_MAX)
+        if (byte_off / block_align >= UINT32_MAX)
             return false;
     } else if (!valid_byte_range(
                    obj_id, byte_off, len, &incarnation, expected_incarnation
@@ -551,7 +579,7 @@ bool Store::Impl::write_bytes_impl(
     if (out_incarnation && incarnation != 0)
         *out_incarnation = incarnation;
 
-    if ((byte_off % kBlockAlign) != 0 || (len % kBlockAlign) != 0) {
+    if ((byte_off % block_align) != 0 || (len % block_align) != 0) {
         return false;
     }
 
@@ -559,14 +587,14 @@ bool Store::Impl::write_bytes_impl(
 
     // Reserve the entire request whenever it fits in one staging buffer.
     // Splitting it earlier can expose a prefix on ENOSPC or submit failure.
-    if (cfg_.au_size == kBlockAlign) {
-        static_assert(kMaxStagingSlots <= UINT16_MAX);
+    if (cfg_.au_size == block_align) {
+        static_assert(max_staging_slots <= UINT16_MAX);
         size_t pos = 0;
         while (pos < len) {
             uint32_t lba =
-                static_cast<uint32_t>((byte_off + pos) / kBlockAlign);
+                static_cast<uint32_t>((byte_off + pos) / block_align);
             auto count = static_cast<uint16_t>(
-                std::min<size_t>(staging_slots_, (len - pos) / kBlockAlign)
+                std::min<size_t>(staging_slots_, (len - pos) / block_align)
             );
             size_t first = rmw_stripe(obj_id, lba);
             for (;;) {
@@ -605,7 +633,7 @@ bool Store::Impl::write_bytes_impl(
             }
             if (reservation)
                 *reservation = {};
-            pos += count * kBlockAlign;
+            pos += count * block_align;
             if (completed_bytes)
                 *completed_bytes = pos;
         }
@@ -614,7 +642,7 @@ bool Store::Impl::write_bytes_impl(
 
     // Sub-AU path (e.g. 4 KiB writes on a 64 KiB+ HDD store): coalesce in RAM
     // overlay!
-    uint32_t slices_per_au = cfg_.au_size / kBlockAlign;
+    uint32_t slices_per_au = cfg_.au_size / block_align;
 
     size_t pos = 0;
     while (pos < len) {
@@ -651,7 +679,7 @@ bool Store::Impl::write_bytes_impl(
                     );
                     std::vector<uint8_t> ready_full_au;
                     {
-                        ReadGuard olk(mu_);
+                        std::shared_lock olk(mu_);
                         auto obj = objects_.find(obj_id);
                         if (faulted() || obj == objects_.end() ||
                             (incarnation != 0 &&
@@ -660,8 +688,8 @@ bool Store::Impl::write_bytes_impl(
                             return false;
                         }
                         std::lock_guard<std::mutex> lk(sub_au_mu_);
-                        uint32_t s_start = in_au / kBlockAlign;
-                        uint32_t s_count = take / kBlockAlign;
+                        uint32_t s_start = in_au / block_align;
+                        uint32_t s_count = take / block_align;
                         auto it = sub_au_cache_.find(key);
                         uint32_t new_dirty = it == sub_au_cache_.end()
                                                  ? s_count
@@ -685,7 +713,7 @@ bool Store::Impl::write_bytes_impl(
                             );
                         } else if (it == sub_au_cache_.end() &&
                                    sub_au_cache_bytes_ + cfg_.au_size >
-                                       kMaxSubAuCacheBytes) {
+                                       max_sub_au_cache_bytes) {
                             // Enforce RAM cap atomically under sub_au_mu_.
                             action = WriteAction::Drain;
                             wrote = false;
@@ -703,6 +731,7 @@ bool Store::Impl::write_bytes_impl(
                                     1, std::memory_order_release
                                 );
                             }
+                            entry.incarnation = obj->second.incarnation;
                             entry.generation = ++next_sub_au_generation_;
                             std::memcpy(
                                 entry.data.data() + in_au, bytes + pos, take
@@ -738,21 +767,20 @@ bool Store::Impl::write_bytes_impl(
 std::optional<WriteResult> Store::Impl::try_write_bytes(
     uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len
 ) {
-    if ((byte_off % kBlockAlign) != 0 || (len % kBlockAlign) != 0) {
+    if ((byte_off % block_align) != 0 || (len % block_align) != 0) {
         return std::nullopt;
     }
-    constexpr size_t kDirectWriteMinBytes = 128 * 1024;
     // Let large aligned writes take the async direct-pwrite path in
     // write_bytes() to bypass the 4 MiB staging memcpy and flush_lane_.
-    if (cfg_.au_size == kBlockAlign && len >= kDirectWriteMinBytes &&
-        (reinterpret_cast<uintptr_t>(buf) % kBlockAlign) == 0 &&
-        (len / kBlockAlign) <= UINT16_MAX) {
+    if (cfg_.au_size == block_align && len >= direct_write_min_bytes &&
+        (reinterpret_cast<uintptr_t>(buf) % block_align) == 0 &&
+        (len / block_align) <= UINT16_MAX) {
         return std::nullopt;
     }
     // Only attempt the non-blocking fast path when the entire request fits in
     // one 4 KiB-AU staging batch and compaction is not quiescing writes.
-    if (cfg_.au_size != kBlockAlign ||
-        len > static_cast<size_t>(staging_slots_) * kBlockAlign ||
+    if (cfg_.au_size != block_align ||
+        len > static_cast<size_t>(staging_slots_) * block_align ||
         compact_quiesce_.load(std::memory_order_acquire)) {
         return std::nullopt;
     }
@@ -777,8 +805,8 @@ rawstd::Task<WriteResult> Store::Impl::write_large_direct_bytes(
 ) {
     if (faulted() || len == 0 || len > UINT64_MAX - byte_off)
         co_return WriteResult{EIO};
-    const uint64_t lba64 = byte_off / kBlockAlign;
-    const uint64_t aus64 = len / kBlockAlign;
+    const uint64_t lba64 = byte_off / block_align;
+    const uint64_t aus64 = len / block_align;
     if (lba64 > UINT32_MAX || aus64 == 0 || aus64 > UINT16_MAX ||
         aus64 > UINT32_MAX - lba64) {
         co_return WriteResult{EIO};
@@ -797,7 +825,7 @@ rawstd::Task<WriteResult> Store::Impl::write_large_direct_bytes(
         bool need_quarantine_flush = false;
         int err = 0;
         {
-            WriteGuard lk(mu_);
+            std::unique_lock lk(mu_);
             if (compact_quiesce_.load(std::memory_order_acquire))
                 continue;
             auto it = objects_.find(obj_id);
@@ -841,7 +869,7 @@ rawstd::Task<WriteResult> Store::Impl::write_large_direct_bytes(
     }
 
     auto release_uncommitted_runs = [&]() {
-        WriteGuard lk(mu_);
+        std::unique_lock lk(mu_);
 #ifdef RAWLOG_TESTING
         std::erase(pending_direct_runs_, &runs);
 #endif
@@ -911,7 +939,7 @@ rawstd::Task<WriteResult> Store::Impl::write_large_direct_bytes(
             co_await wait_writable(q);
             continue;
         }
-        WriteGuard lk(mu_);
+        std::unique_lock lk(mu_);
         if (compact_quiesce_.load(std::memory_order_acquire))
             continue;
 #ifdef RAWLOG_TESTING
@@ -989,7 +1017,7 @@ rawstd::Task<WriteResult> Store::Impl::write_bytes(
     rawio::Queue& q, uint32_t obj_id, uint64_t byte_off, const void* buf,
     size_t len, uint64_t expected_incarnation
 ) {
-    if ((byte_off % kBlockAlign) != 0 || (len % kBlockAlign) != 0) {
+    if ((byte_off % block_align) != 0 || (len % block_align) != 0) {
         uint64_t incarnation = expected_incarnation;
         if (faulted() || len == 0 || len > UINT64_MAX - byte_off ||
             !valid_byte_range(
@@ -1002,10 +1030,9 @@ rawstd::Task<WriteResult> Store::Impl::write_bytes(
         );
     }
 
-    constexpr size_t kDirectWriteMinBytes = 128 * 1024;
-    if (cfg_.au_size == kBlockAlign && len >= kDirectWriteMinBytes &&
-        (reinterpret_cast<uintptr_t>(buf) % kBlockAlign) == 0 &&
-        (len / kBlockAlign) <= UINT16_MAX) {
+    if (cfg_.au_size == block_align && len >= direct_write_min_bytes &&
+        (reinterpret_cast<uintptr_t>(buf) % block_align) == 0 &&
+        (len / block_align) <= UINT16_MAX) {
         co_return co_await write_large_direct_bytes(
             q, obj_id, byte_off, buf, len, expected_incarnation
         );
@@ -1056,13 +1083,13 @@ rawstd::Task<WriteResult> Store::Impl::write_unaligned_bytes(
     size_t pos = 0;
     while (pos < len) {
         uint64_t cur_off = byte_off + pos;
-        uint64_t sector_off = (cur_off / kBlockAlign) * kBlockAlign;
+        uint64_t sector_off = (cur_off / block_align) * block_align;
         uint32_t in_sector = static_cast<uint32_t>(cur_off - sector_off);
         uint32_t take = static_cast<uint32_t>(
-            std::min<size_t>(len - pos, kBlockAlign - in_sector)
+            std::min<size_t>(len - pos, block_align - in_sector)
         );
-        if (in_sector == 0 && take == kBlockAlign) {
-            size_t aligned_len = ((len - pos) / kBlockAlign) * kBlockAlign;
+        if (in_sector == 0 && take == block_align) {
+            size_t aligned_len = ((len - pos) / block_align) * block_align;
             size_t done = 0;
             StagingReservation reservation;
             for (;;) {
@@ -1090,7 +1117,7 @@ rawstd::Task<WriteResult> Store::Impl::write_unaligned_bytes(
         uint32_t lba_au = static_cast<uint32_t>(sector_off / cfg_.au_size);
         size_t stripe = rmw_stripe(obj_id, lba_au);
         uint64_t key = (static_cast<uint64_t>(obj_id) << 32) | lba_au;
-        AlignedBuffer sector(kBlockAlign, kBlockAlign);
+        AlignedBuffer sector(block_align, block_align);
 
         for (;;) {
             if (compact_quiesce_.load(std::memory_order_acquire)) {
@@ -1103,8 +1130,8 @@ rawstd::Task<WriteResult> Store::Impl::write_unaligned_bytes(
                 g0 = rmw_gen_[stripe].load(std::memory_order_acquire);
             }
             if (!co_await read_bytes(
-                    q, obj_id, sector_off, sector.ptr, kBlockAlign,
-                    kGenInfinity, expected_incarnation
+                    q, obj_id, sector_off, sector.ptr, block_align,
+                    gen_infinity, expected_incarnation
                 )) {
                 co_return WriteResult{EIO};
             }
@@ -1119,7 +1146,7 @@ rawstd::Task<WriteResult> Store::Impl::write_unaligned_bytes(
                 std::lock_guard<RmwMutex> rlk(rmw_locks_[stripe]);
                 if (rmw_gen_[stripe].load(std::memory_order_acquire) != g0) {
                     conflict = true;
-                } else if (cfg_.au_size == kBlockAlign) {
+                } else if (cfg_.au_size == block_align) {
 #ifdef RAWLOG_TESTING
                     if (test_hooks::before_rmw_publish)
                         test_hooks::before_rmw_publish();
@@ -1143,7 +1170,7 @@ rawstd::Task<WriteResult> Store::Impl::write_unaligned_bytes(
                     action = WriteAction::Quiesced;
                     need_action = true;
                 } else {
-                    ReadGuard olk(mu_);
+                    std::shared_lock olk(mu_);
                     auto obj = objects_.find(obj_id);
                     if (faulted() || obj == objects_.end() ||
                         (expected_incarnation != 0 &&
@@ -1155,7 +1182,7 @@ rawstd::Task<WriteResult> Store::Impl::write_unaligned_bytes(
                         auto it = sub_au_cache_.find(key);
                         if (it == sub_au_cache_.end() &&
                             sub_au_cache_bytes_ + cfg_.au_size >
-                                kMaxSubAuCacheBytes) {
+                                max_sub_au_cache_bytes) {
                             need_drain = true;
                         } else if (it == sub_au_cache_.end() &&
                                    !has_data_space_locked(1)) {
@@ -1170,22 +1197,23 @@ rawstd::Task<WriteResult> Store::Impl::write_unaligned_bytes(
                                 it = sub_au_cache_.emplace(key, SubAuEntry{})
                                          .first;
                                 it->second.init(
-                                    cfg_.au_size, cfg_.au_size / kBlockAlign
+                                    cfg_.au_size, cfg_.au_size / block_align
                                 );
                                 sub_au_cache_bytes_ += it->second.data.size();
                                 sub_au_active_.fetch_add(
                                     1, std::memory_order_release
                                 );
                             }
+                            it->second.incarnation = obj->second.incarnation;
                             it->second.generation = ++next_sub_au_generation_;
                             std::memcpy(
                                 it->second.data.data() +
                                     (sector_off % cfg_.au_size),
-                                sector.ptr, kBlockAlign
+                                sector.ptr, block_align
                             );
                             it->second.set(
                                 static_cast<uint32_t>(
-                                    (sector_off % cfg_.au_size) / kBlockAlign
+                                    (sector_off % cfg_.au_size) / block_align
                                 )
                             );
                             staged_seq_.fetch_add(1, std::memory_order_acq_rel);
@@ -1231,7 +1259,7 @@ bool Store::Impl::try_read_cached(
         return false;
     const auto key =
         (static_cast<uint64_t>(obj_id) << 32) | (byte_off / cfg_.au_size);
-    ReadGuard olk(mu_);
+    std::shared_lock olk(mu_);
     auto oit = objects_.find(obj_id);
     if (oit == objects_.end() ||
         (expected_incarnation != 0 &&
@@ -1246,8 +1274,8 @@ bool Store::Impl::try_read_cached(
     if (it == sub_au_cache_.end())
         return false;
     const auto& entry = it->second;
-    for (auto off = offset; off < offset + len; off += kBlockAlign) {
-        if (!entry.test(off / kBlockAlign))
+    for (auto off = offset; off < offset + len; off += block_align) {
+        if (!entry.test(off / block_align))
             return false;
     }
     std::memcpy(buf, entry.data.data() + offset, len);
@@ -1268,12 +1296,12 @@ void Store::Impl::capture_overlay_locked(
 
     const auto& entry = it->second;
     const auto end = overlay.offset + overlay.length;
-    for (auto off = overlay.offset; off < end; off += kBlockAlign) {
-        if (!entry.test(off / kBlockAlign))
+    for (auto off = overlay.offset; off < end; off += block_align) {
+        if (!entry.test(off / block_align))
             continue;
         if (overlay.slices.empty())
             overlay.slices.reserve(
-                std::min(entry.dirty_count, overlay.length / kBlockAlign)
+                std::min(entry.dirty_count, overlay.length / block_align)
             );
         overlay.slices.emplace_back(off, entry.data.data() + off);
     }
@@ -1286,7 +1314,7 @@ rawstd::Task<IoResult> Store::Impl::read_bytes(
     if (!faulted() && len != 0 && (byte_off % cfg_.au_size) == 0 &&
         (len % cfg_.au_size) == 0 && byte_off / cfg_.au_size <= UINT32_MAX &&
         len / cfg_.au_size <= UINT16_MAX &&
-        (snap_gen != kGenInfinity ||
+        (snap_gen != gen_infinity ||
          sub_au_active_.load(std::memory_order_acquire) == 0)) {
         return read_impl(
             q, obj_id, static_cast<uint32_t>(byte_off / cfg_.au_size), buf,
@@ -1303,11 +1331,11 @@ rawstd::Task<IoResult> Store::Impl::read_bytes_slow(
     rawio::Queue& q, uint32_t obj_id, uint64_t byte_off, void* buf, size_t len,
     uint64_t snap_gen, uint64_t expected_incarnation
 ) {
-    if (faulted() || len == 0 || (byte_off % kBlockAlign) != 0 ||
-        (len % kBlockAlign) != 0) {
+    if (faulted() || len == 0 || (byte_off % block_align) != 0 ||
+        (len % block_align) != 0) {
         co_return IoResult{EIO};
     }
-    if (snap_gen == kGenInfinity &&
+    if (snap_gen == gen_infinity &&
         try_read_cached(obj_id, byte_off, buf, len, expected_incarnation)) {
         co_return IoResult{0};
     }
@@ -1319,7 +1347,7 @@ rawstd::Task<IoResult> Store::Impl::read_bytes_slow(
 
     auto* out = static_cast<uint8_t*>(buf);
     AlignedBuffer tmp(
-        cfg_.au_size, kBlockAlign, AlignedBuffer::Init::Overwrite
+        cfg_.au_size, block_align, AlignedBuffer::Init::Overwrite
     );
     size_t pos = 0;
     while (pos < len) {
@@ -1334,7 +1362,7 @@ rawstd::Task<IoResult> Store::Impl::read_bytes_slow(
         ReadOverlay overlay{in_au, take, {}};
         auto r = co_await read_impl(
             q, obj_id, lba_au, tmp.ptr, 1, snap_gen,
-            snap_gen == kGenInfinity ? &overlay : nullptr, inc
+            snap_gen == gen_infinity ? &overlay : nullptr, inc
         );
         if (!r)
             co_return IoResult{faulted() ? EIO : r.error};
@@ -1414,13 +1442,13 @@ rawstd::Task<IoResult> Store::Impl::read_impl(
         ~ReaderPin() { release(); }
     } reader_pin;
 
-    const bool aligned = (reinterpret_cast<uintptr_t>(buf) % kBlockAlign) == 0;
+    const bool aligned = (reinterpret_cast<uintptr_t>(buf) % block_align) == 0;
 
     // Zero-allocation fast path for contiguous aligned reads without overlays
     // (covers 4 KiB random reads, 8/16 KiB mixed reads, 128 KiB & 1 MiB seq).
     if (aligned && !overlay &&
-        (len_aus == 1 || (len_aus <= 256 && snap_gen == kGenInfinity)) &&
-        (snap_gen != kGenInfinity ||
+        (len_aus == 1 || (len_aus <= 256 && snap_gen == gen_infinity)) &&
+        (snap_gen != gen_infinity ||
          sub_au_active_.load(std::memory_order_acquire) == 0)) {
         uint64_t disk_off = 0;
         const size_t total_bytes = static_cast<size_t>(len_aus) * cfg_.au_size;
@@ -1428,7 +1456,7 @@ rawstd::Task<IoResult> Store::Impl::read_impl(
         bool fast_handled = false;
         int fast_err = 0;
         {
-            ReadGuard lk(mu_);
+            std::shared_lock lk(mu_);
             auto it = objects_.find(obj_id);
             if (it == objects_.end() ||
                 (expected_incarnation != 0 &&
@@ -1443,7 +1471,7 @@ rawstd::Task<IoResult> Store::Impl::read_impl(
                 fast_handled = true;
                 const auto& obj = it->second;
                 uint32_t pba = obj.resolve_pba(lba_au, snap_gen);
-                if (pba == kInvalidPba) {
+                if (pba == invalid_pba) {
                     std::memset(buf, 0, cfg_.au_size);
                 } else if ((staging_[0].used != 0 || staging_[1].used != 0) &&
                            lookup_staged_slot(
@@ -1462,10 +1490,10 @@ rawstd::Task<IoResult> Store::Impl::read_impl(
                 std::array<uint32_t, 256> pbas;
                 obj.live.lookup_pbas(lba_au, len_aus, pbas.data());
                 const uint32_t pba0 = pbas[0];
-                if (pba0 == kInvalidPba) {
+                if (pba0 == invalid_pba) {
                     bool all_zero = true;
                     for (uint16_t k = 1; k < len_aus; ++k) {
-                        if (pbas[k] != kInvalidPba) {
+                        if (pbas[k] != invalid_pba) {
                             all_zero = false;
                             break;
                         }
@@ -1548,7 +1576,7 @@ rawstd::Task<IoResult> Store::Impl::read_impl(
     int error = 0;
 
     {
-        ReadGuard lk(mu_);
+        std::shared_lock lk(mu_);
         auto it = objects_.find(obj_id);
         if (it == objects_.end() ||
             (expected_incarnation != 0 &&
@@ -1561,7 +1589,7 @@ rawstd::Task<IoResult> Store::Impl::read_impl(
             auto* out = static_cast<uint8_t*>(buf);
             if (overlay) {
                 capture_overlay_locked(obj_id, lba_au, *overlay);
-            } else if (include_sub_au && snap_gen == kGenInfinity &&
+            } else if (include_sub_au && snap_gen == gen_infinity &&
                        sub_au_active_.load(std::memory_order_acquire) != 0) {
                 std::lock_guard<std::mutex> slk(sub_au_mu_);
                 for (uint16_t k = 0; k < len_aus; ++k) {
@@ -1574,8 +1602,8 @@ rawstd::Task<IoResult> Store::Impl::read_impl(
                     const auto& entry = sit->second;
                     ov.slices.reserve(entry.dirty_count);
                     for (uint32_t off = 0; off < cfg_.au_size;
-                         off += kBlockAlign) {
-                        if (entry.test(off / kBlockAlign))
+                         off += block_align) {
+                        if (entry.test(off / block_align))
                             ov.slices.emplace_back(
                                 off, entry.data.data() + off
                             );
@@ -1600,7 +1628,7 @@ rawstd::Task<IoResult> Store::Impl::read_impl(
             // Fast batch PBA lookup for live reads up to 256 AUs.
             std::array<uint32_t, 256> fast_pbas;
             const bool use_fast_pbas =
-                (snap_gen == kGenInfinity && len_aus <= fast_pbas.size());
+                (snap_gen == gen_infinity && len_aus <= fast_pbas.size());
             if (use_fast_pbas) {
                 obj.live.lookup_pbas(lba_au, len_aus, fast_pbas.data());
             }
@@ -1615,7 +1643,7 @@ rawstd::Task<IoResult> Store::Impl::read_impl(
             uint16_t i = 0;
             while (i < len_aus) {
                 uint32_t pba = resolve_pba(i);
-                if (pba == kInvalidPba) {
+                if (pba == invalid_pba) {
                     std::memset(
                         out + static_cast<size_t>(i) * cfg_.au_size, 0,
                         cfg_.au_size
@@ -1633,7 +1661,7 @@ rawstd::Task<IoResult> Store::Impl::read_impl(
                 uint16_t run = 1;
                 while (run < max_run && i + run < len_aus) {
                     uint32_t npba = resolve_pba(static_cast<uint16_t>(i + run));
-                    if (npba != kInvalidPba &&
+                    if (npba != invalid_pba &&
                         static_cast<uint64_t>(npba) ==
                             static_cast<uint64_t>(pba) + run &&
                         !is_in_any_staging(npba)) {
@@ -1653,9 +1681,9 @@ rawstd::Task<IoResult> Store::Impl::read_impl(
             if (pieces.size() == 1) {
                 groups.push_back({0, 1, pieces[0].disk_off, pieces[0].bytes});
             } else if (pieces.size() > 1) {
-                constexpr uint64_t kReadGapLimit = 64 * 1024;
-                constexpr uint64_t kReadMaxMergedSpan = 256 * 1024;
-                constexpr size_t kReadMaxIovecs = 64;
+                constexpr uint64_t read_gap_limit = 64 * 1024;
+                constexpr uint64_t read_max_merged_span = 256 * 1024;
+                constexpr size_t read_max_iovecs = 64;
                 std::sort(
                     pieces.begin(), pieces.end(),
                     [](const DiskPiece& a, const DiskPiece& b) {
@@ -1676,9 +1704,9 @@ rawstd::Task<IoResult> Store::Impl::read_impl(
                             break;
                         uint64_t gap = next_off - g_end;
                         size_t need_iovs = (gap > 0 ? 1 : 0) + 1;
-                        if (gap <= kReadGapLimit &&
-                            (next_end - g_start) <= kReadMaxMergedSpan &&
-                            iov_cnt + need_iovs <= kReadMaxIovecs) {
+                        if (gap <= read_gap_limit &&
+                            (next_end - g_start) <= read_max_merged_span &&
+                            iov_cnt + need_iovs <= read_max_iovecs) {
                             g_end = next_end;
                             iov_cnt += need_iovs;
                             ++idx;
@@ -1724,7 +1752,7 @@ rawstd::Task<IoResult> Store::Impl::read_impl(
 
     // Multi-group or unaligned read: submit all SQEs in parallel, then await
     // every accepted awaitable before releasing buffers.
-    constexpr size_t kGapSinkBytes = 64 * 1024;
+    constexpr size_t gap_sink_bytes = 64 * 1024;
     void* gap_sink_ptr = nullptr;
     std::array<struct iovec, 64> inline_iovs;
     std::vector<struct iovec> overflow_iovs;
@@ -1752,7 +1780,7 @@ rawstd::Task<IoResult> Store::Impl::read_impl(
                     ++total_iovs;
                     if (!gap_sink_ptr) {
                         thread_local AlignedBuffer tls_gap_sink(
-                            kGapSinkBytes, kBlockAlign,
+                            gap_sink_bytes, block_align,
                             AlignedBuffer::Init::Overwrite
                         );
                         gap_sink_ptr = tls_gap_sink.ptr;
@@ -1785,7 +1813,7 @@ rawstd::Task<IoResult> Store::Impl::read_impl(
             if (!aligned) {
                 gp.bounce_idx = bounce.size();
                 bounce.emplace_back(
-                    pieces[g.first_idx].bytes, kBlockAlign,
+                    pieces[g.first_idx].bytes, block_align,
                     AlignedBuffer::Init::Overwrite
                 );
             }
@@ -1806,7 +1834,7 @@ rawstd::Task<IoResult> Store::Impl::read_impl(
         } else {
             gp.bounce_idx = bounce.size();
             bounce.emplace_back(
-                g.total_bytes, kBlockAlign, AlignedBuffer::Init::Overwrite
+                g.total_bytes, block_align, AlignedBuffer::Init::Overwrite
             );
         }
         plans.push_back(gp);

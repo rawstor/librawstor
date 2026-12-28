@@ -33,9 +33,9 @@ void test_adaptive_map_extents_and_dense() {
     for (uint32_t i = 0; i < 64; ++i)
         assert(pbas[i] == 100 + i);
     for (uint32_t i = 64; i < 80; ++i)
-        assert(pbas[i] == kInvalidPba);
+        assert(pbas[i] == invalid_pba);
 
-    // Fragment region 0 past kDenseThreshold (64) to trigger dense promotion.
+    // Fragment region 0 past dense_threshold (64) to trigger dense promotion.
     for (uint32_t i = 0; i < 160; i += 2) {
         map.set_range(i, 1, 1000 + i * 3, 2, noop);
     }
@@ -60,13 +60,13 @@ void test_adaptive_map_extents_and_dense() {
     CompactDenseRegion overflow{};
     overflow.obj_id = 1;
     overflow.reg_idx = 0x00FFFFFFu;
-    std::fill(std::begin(overflow.pba), std::end(overflow.pba), kInvalidPba);
-    overflow.pba[kRegionAus - 1] = 42;
+    std::fill(std::begin(overflow.pba), std::end(overflow.pba), invalid_pba);
+    overflow.pba[region_aus - 1] = 42;
     assert(!restored.import_dense_region(overflow));
 
     // Collapse birth_gen and full-region overwrite demotes back to extent.
     map.collapse_birth_gen(0);
-    map.set_range(0, kRegionAus, 5000, 0, noop);
+    map.set_range(0, region_aus, 5000, 0, noop);
     assert(!map.is_dense_region(0));
     assert(map.lookup(255).pba == 5255);
 

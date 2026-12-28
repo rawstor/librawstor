@@ -12,7 +12,7 @@
 namespace rawlog {
 
 struct MapLookup {
-    uint32_t pba = kInvalidPba;
+    uint32_t pba = invalid_pba;
     uint32_t birth_gen = 0;
 };
 
@@ -26,7 +26,7 @@ struct AdaptiveMapStats {
 // Splits logical space into 256-AU regions (1 MiB at 4 KiB AU). Region
 // descriptors are allocated on demand in 64-region pages. Each region starts as
 // a sorted extent vector and promotes to a flat uint32_t[256] dense leaf once
-// fragmented beyond kDenseThreshold.
+// fragmented beyond dense_threshold.
 // Dense leaves share a base generation and allocate deltas or full
 // generations only when the values differ.
 class AdaptiveMap {
@@ -43,7 +43,7 @@ public:
     lookup_pbas(uint32_t lba_au, uint16_t len_aus, uint32_t* out_pbas) const;
 
     // Callbacks must not mutate this map. Physical ranges must exclude
-    // kInvalidPba. Invalid physical ranges throw std::out_of_range.
+    // invalid_pba. Invalid physical ranges throw std::out_of_range.
     // Overwrites [lba_au, lba_au + len_aus) with contiguous physical [pba_au,
     // pba_au + len_aus). For every previously mapped sub-range overwritten,
     // invokes:
@@ -91,7 +91,7 @@ private:
     };
 
     struct DenseLeaf {
-        uint32_t pba[kRegionAus];
+        uint32_t pba[region_aus];
         uint32_t base_gen = 0;
         std::unique_ptr<uint8_t[]>
             delta_gen; // 256 B when all gens in [base_gen, base_gen + 255]
@@ -118,11 +118,11 @@ private:
         }
     };
 
-    static constexpr uint32_t kRegionsPerPage = 64;
+    static constexpr uint32_t regions_per_page = 64;
     // Direct-indexed page table covers up to 4096 * 64 * 256 AUs (256 GiB at
     // 4 KiB AU) without hashing; sparse offsets above this use overflow_pages_.
-    static constexpr uint32_t kDirectPageLimit = 4096;
-    using RegionPage = std::array<Region, kRegionsPerPage>;
+    static constexpr uint32_t direct_page_limit = 4096;
+    using RegionPage = std::array<Region, regions_per_page>;
 
     uint32_t size_aus_ = 0;
     uint64_t compact_bytes_ = 0;

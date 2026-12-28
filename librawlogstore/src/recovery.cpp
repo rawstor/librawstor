@@ -27,7 +27,7 @@ rawstd::Task<bool> Store::Impl::write_recovery_barrier(rawio::Queue& q) {
     uint64_t barrier_lsn = 0;
     meta_io_buf_in_reqs_ = false;
     if (!enqueue_meta_batch(
-            kBatchFlagNormal, nullptr, 0, 0, owned_bufs, reqs, barrier_lsn,
+            batch_flag_normal, nullptr, 0, 0, owned_bufs, reqs, barrier_lsn,
             /*allow_last_block=*/true, new_epoch
         )) {
         co_return false;
@@ -65,7 +65,7 @@ Store::Impl::verify_batch_data_hashes(
     for (const auto& rec : recs) {
         if (needs_data_hash(rec)) {
             size_t nbytes = static_cast<size_t>(rec.len_aus) * cfg_.au_size;
-            AlignedBuffer tmp(nbytes, kBlockAlign);
+            AlignedBuffer tmp(nbytes, block_align);
             if (!co_await pread_exact(
                     q, fd_, pba_to_disk_offset(rec.pba_au), tmp.ptr, nbytes
                 ))
@@ -124,9 +124,10 @@ bool Store::Impl::apply_replay_record(
             objects_.erase(rec.obj_id);
             state.known_generations.erase(rec.obj_id);
         }
-        if (rec.flags & create_requires_meta)
-            state.awaiting_meta.insert(rec.obj_id);
+        const bool had_deferred_meta = deferred_obj_metas.contains(rec.obj_id);
         auto& obj = ensure_obj(rec.obj_id, static_cast<uint32_t>(rec.aux1));
+        if ((rec.flags & create_requires_meta) && !had_deferred_meta)
+            state.awaiting_meta.insert(rec.obj_id);
         resolve_generation(obj, static_cast<uint32_t>(rec.aux0));
         if (rec.aux0 > obj.cur_gen)
             obj.cur_gen = static_cast<uint32_t>(rec.aux0);
@@ -237,7 +238,7 @@ Store::Impl::replay_meta_log(rawio::Queue& q, const Superblock& sb) {
         uint32_t seg_id;
         uint32_t next_off;
         uint32_t flags;
-        uint32_t linked_next_seg = kInvalidSeg;
+        uint32_t linked_next_seg = invalid_seg;
         bool needs_verification = false;
         std::vector<MetaRecord> recs;
         std::vector<CompactDenseRegion> dense;
@@ -283,7 +284,7 @@ Store::Impl::replay_meta_log(rawio::Queue& q, const Superblock& sb) {
 
     auto apply_front = [&]() {
         auto& b = pending.front();
-        if (b.flags == kBatchFlagNormal) {
+        if (b.flags == batch_flag_normal) {
             for (const auto& rec : b.recs) {
                 if (!retain_record(rec))
                     return false;
@@ -301,10 +302,10 @@ Store::Impl::replay_meta_log(rawio::Queue& q, const Superblock& sb) {
                     latest_pba_lsn[rec.pba_au] = b.lsn;
                 }
             }
-        } else if (b.flags == kBatchFlagDenseRegion) {
+        } else if (b.flags == batch_flag_dense_region) {
             for (const auto& dr : b.dense) {
                 for (uint32_t pba : dr.pba) {
-                    if (pba != kInvalidPba && !retain_range(pba, 1))
+                    if (pba != invalid_pba && !retain_range(pba, 1))
                         return false;
                 }
                 auto it = objects_.find(dr.obj_id);
@@ -322,7 +323,7 @@ Store::Impl::replay_meta_log(rawio::Queue& q, const Superblock& sb) {
                 if (!it->second.live.import_dense_region(dr))
                     return false;
             }
-        } else if (b.flags == kBatchFlagObjMeta) {
+        } else if (b.flags == batch_flag_obj_meta) {
             auto it = objects_.find(b.obj_meta.obj_id);
             if (it != objects_.end()) {
                 state.awaiting_meta.erase(b.obj_meta.obj_id);
@@ -335,7 +336,7 @@ Store::Impl::replay_meta_log(rawio::Queue& q, const Superblock& sb) {
             }
         }
 
-        if (b.linked_next_seg != kInvalidSeg) {
+        if (b.linked_next_seg != invalid_seg) {
             final_seg = b.linked_next_seg;
             final_off = 0;
         } else {
@@ -344,7 +345,7 @@ Store::Impl::replay_meta_log(rawio::Queue& q, const Superblock& sb) {
         }
         final_lsn = b.lsn + 1;
         recovery_barrier_needed_ =
-            !(b.flags == kBatchFlagNormal && b.recs.empty() &&
+            !(b.flags == batch_flag_normal && b.recs.empty() &&
               b.durable_lsn + 1 == b.lsn);
         pending.pop_front();
         return true;
@@ -352,7 +353,7 @@ Store::Impl::replay_meta_log(rawio::Queue& q, const Superblock& sb) {
 
     meta_chain_.clear();
 
-    AlignedBuffer seg_buf(seg_bytes_, kBlockAlign);
+    AlignedBuffer seg_buf(seg_bytes_, block_align);
     uint32_t cur_seg = sb.meta_tail_seg;
     uint64_t expected_lsn = sb.meta_tail_lsn;
     std::unordered_set<uint32_t> visited_segs;
@@ -367,9 +368,9 @@ Store::Impl::replay_meta_log(rawio::Queue& q, const Superblock& sb) {
         }
 
         uint32_t pos = 0;
-        uint32_t next_seg = kInvalidSeg;
+        uint32_t next_seg = invalid_seg;
 
-        while (pos + kBlockAlign <= seg_bytes_) {
+        while (pos + block_align <= seg_bytes_) {
             DecodedMetaBatch batch;
             if (!decode_meta_batch(
                     seg_buf.bytes(), seg_bytes_, pos, expected_lsn,
@@ -386,7 +387,7 @@ Store::Impl::replay_meta_log(rawio::Queue& q, const Superblock& sb) {
                                      // it.
                 }
                 const uint8_t* blk = seg_buf.bytes() + pos;
-                if (std::any_of(blk, blk + kBlockAlign, [](uint8_t b) {
+                if (std::any_of(blk, blk + block_align, [](uint8_t b) {
                         return b != 0;
                     })) {
                     stopped_on_corrupt_block = true;
@@ -400,7 +401,7 @@ Store::Impl::replay_meta_log(rawio::Queue& q, const Superblock& sb) {
             if (batch.hdr.epoch > max_seen_epoch)
                 max_seen_epoch = batch.hdr.epoch;
             const bool is_barrier =
-                batch.hdr.flags == kBatchFlagNormal && !batch.hdr.record_count;
+                batch.hdr.flags == batch_flag_normal && !batch.hdr.record_count;
             if (!have_epoch) {
                 current_epoch = batch.hdr.epoch;
                 have_epoch = true;
@@ -429,7 +430,7 @@ Store::Impl::replay_meta_log(rawio::Queue& q, const Superblock& sb) {
             pb.next_off = pos + batch.hdr.total_bytes;
             pb.flags = batch.hdr.flags;
             if (batch.hdr.record_count > 0) {
-                if (pb.flags == kBatchFlagNormal) {
+                if (pb.flags == batch_flag_normal) {
                     pb.recs.assign(
                         batch.recs, batch.recs + batch.hdr.record_count
                     );
@@ -441,13 +442,13 @@ Store::Impl::replay_meta_log(rawio::Queue& q, const Superblock& sb) {
                         next_seg = static_cast<uint32_t>(pb.recs[0].aux0);
                         pb.linked_next_seg = next_seg;
                     }
-                } else if (pb.flags == kBatchFlagDenseRegion) {
+                } else if (pb.flags == batch_flag_dense_region) {
                     pb.dense.assign(
                         batch.dense, batch.dense + batch.hdr.record_count
                     );
                 }
             }
-            if (pb.flags == kBatchFlagObjMeta) {
+            if (pb.flags == batch_flag_obj_meta) {
                 pb.obj_meta.obj_id = batch.obj_meta.obj_id;
                 pb.obj_meta.blob.assign(
                     batch.obj_meta_blob,
@@ -466,11 +467,11 @@ Store::Impl::replay_meta_log(rawio::Queue& q, const Superblock& sb) {
             }
             pos += batch.hdr.total_bytes;
             expected_lsn++;
-            if (next_seg != kInvalidSeg)
+            if (next_seg != invalid_seg)
                 break;
         }
 
-        if (next_seg == kInvalidSeg)
+        if (next_seg == invalid_seg)
             break;
         cur_seg = next_seg;
     }
@@ -497,13 +498,13 @@ Store::Impl::replay_meta_log(rawio::Queue& q, const Superblock& sb) {
     // 2. Fence surviving headers beyond a torn gap or a missing rollover link.
     // 3. Detect a proven-durable mid-log gap (a valid later batch whose
     //    durable_lsn >= final_lsn proves final_lsn was durable before damage).
-    for (size_t off = final_off; off < seg_bytes_; off += kBlockAlign) {
+    for (size_t off = final_off; off < seg_bytes_; off += block_align) {
         MetaBatchHeader hdr;
         std::memcpy(&hdr, seg_buf.bytes() + off, sizeof(hdr));
-        if (hdr.magic == kMetaBatchMagic) {
+        if (hdr.magic == meta_batch_magic) {
             if (hdr.epoch > max_seen_epoch)
                 max_seen_epoch = hdr.epoch;
-            if (off >= final_off + kBlockAlign && hdr.lsn > final_lsn &&
+            if (off >= final_off + block_align && hdr.lsn > final_lsn &&
                 hdr.epoch >= current_epoch && hdr.durable_lsn >= last_barrier) {
                 recovery_barrier_needed_ = true;
                 truncated_suffix = true;
@@ -681,10 +682,10 @@ void Store::Impl::rebuild_allocator_from_ram() {
         if (segments_[s].is_meta() || segments_[s].live_aus == 0)
             continue;
         uint32_t tz = static_cast<uint32_t>(std::countr_zero(
-            seg_align_or[s] | slab_class_aus(kNumSlabClasses - 1)
+            seg_align_or[s] | slab_class_aus(num_slab_classes - 1)
         ));
         uint8_t cls =
-            static_cast<uint8_t>(std::min<uint32_t>(tz, kNumSlabClasses - 1));
+            static_cast<uint8_t>(std::min<uint32_t>(tz, num_slab_classes - 1));
         segments_[s].set_slab_class(cls);
         segments_[s].free_slots =
             (cls >= 1) ? count_free_aligned_slots(s, cls) : 0;

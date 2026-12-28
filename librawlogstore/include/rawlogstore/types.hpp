@@ -5,16 +5,17 @@
 
 namespace rawlog {
 
-static constexpr uint64_t kSuperblockMagic =
-    0x5241574C4F475331ULL;                                         // "RAWLOGS1"
-static constexpr uint64_t kMetaBatchMagic = 0x524C4D4241544348ULL; // "RLMBATCH"
-static constexpr uint32_t kFormatVersion = 1;
-static constexpr uint32_t kBlockAlign = 4096;
+static constexpr uint64_t superblock_magic =
+    0x5241574C4F475331ULL; // "RAWLOGS1"
+static constexpr uint64_t meta_batch_magic =
+    0x524C4D4241544348ULL; // "RLMBATCH"
+static constexpr uint32_t format_version = 1;
+static constexpr uint32_t block_align = 4096;
 
-static constexpr uint32_t kInvalidPba = 0xFFFFFFFFu;
-static constexpr uint64_t kGenInfinity = 0xFFFFFFFFFFFFFFFFULL;
-static constexpr uint32_t kRegionAus = 256; // 1 MiB at 4 KiB AU
-static constexpr uint32_t kDenseThreshold = 64;
+static constexpr uint32_t invalid_pba = 0xFFFFFFFFu;
+static constexpr uint64_t gen_infinity = 0xFFFFFFFFFFFFFFFFULL;
+static constexpr uint32_t region_aus = 256; // 1 MiB at 4 KiB AU
+static constexpr uint32_t dense_threshold = 64;
 
 struct StoreFormatConfig {
     uint32_t au_size = 4096; // Allocation unit in bytes (power of 2, >= 4096)
@@ -22,7 +23,7 @@ struct StoreFormatConfig {
     uint64_t total_bytes = 64ULL << 20; // Total device size in bytes
 
     bool valid() const {
-        if (au_size < kBlockAlign || au_size > (1u << 20) ||
+        if (au_size < block_align || au_size > (1u << 20) ||
             (au_size & (au_size - 1)) != 0)
             return false;
         if (seg_aus == 0 || seg_aus > 65536 || (seg_aus % 64) != 0)
@@ -34,7 +35,7 @@ struct StoreFormatConfig {
         if (seg_bytes > (1ULL << 30))
             return false;
         const uint64_t data_offset =
-            ((2ULL * kBlockAlign + au_size - 1) / au_size) * au_size;
+            ((2ULL * block_align + au_size - 1) / au_size) * au_size;
         if (total_bytes <= data_offset)
             return false;
 
@@ -63,7 +64,7 @@ struct alignas(8) Superblock {
     uint64_t checksum;       // XXH3_64bits with this field zeroed
     uint64_t journal_seed;   // binds batches to this format
 };
-static_assert(sizeof(Superblock) <= kBlockAlign);
+static_assert(sizeof(Superblock) <= block_align);
 
 enum class MetaOp : uint8_t {
     PUT = 1,           // Committed single-phase write: (obj, lba, pba, len,
@@ -78,7 +79,7 @@ enum class MetaOp : uint8_t {
                        // meta compaction
     LINK_NEXT_SEG = 8, // End of current META segment: aux0 = next_meta_seg_id
     DISCARD = 9,       // Unmap/trim logical range: (obj, lba, len)
-    OBJ_META = 10,     // Per-chunk metadata blob (stored in kBatchFlagObjMeta)
+    OBJ_META = 10, // Per-chunk metadata blob (stored in batch_flag_obj_meta)
 };
 
 // OBJ_CREATE is provisional until the corresponding OBJ_META is replayed.
@@ -86,11 +87,11 @@ inline constexpr uint8_t create_requires_meta =
     1u << 1; // Bit 0 marks compacted creates.
 
 // Batch flags in MetaBatchHeader::flags
-static constexpr uint32_t kBatchFlagNormal =
+static constexpr uint32_t batch_flag_normal =
     0; // payload = record_count * MetaRecord
-static constexpr uint32_t kBatchFlagDenseRegion =
+static constexpr uint32_t batch_flag_dense_region =
     1; // payload = record_count * CompactDenseRegion
-static constexpr uint32_t kBatchFlagObjMeta =
+static constexpr uint32_t batch_flag_obj_meta =
     2; // payload = ObjMetaHeader + raw blob bytes
 
 struct alignas(8) ObjMetaHeader {
@@ -103,14 +104,14 @@ static_assert(sizeof(ObjMetaHeader) == 8);
 // 10 KiB!)
 struct alignas(8) CompactDenseRegion {
     uint32_t obj_id;
-    uint32_t reg_idx;       // region index (lba_base = reg_idx * kRegionAus)
+    uint32_t reg_idx;       // region index (lba_base = reg_idx * region_aus)
     uint32_t has_birth_gen; // 0 = all birth_gen are 0; 1 = birth_gen[256] valid
     uint32_t reserved;
-    uint32_t pba[kRegionAus];
-    uint32_t birth_gen[kRegionAus];
+    uint32_t pba[region_aus];
+    uint32_t birth_gen[region_aus];
 };
 static_assert(
-    sizeof(CompactDenseRegion) == 16 + kRegionAus * 2 * sizeof(uint32_t)
+    sizeof(CompactDenseRegion) == 16 + region_aus * 2 * sizeof(uint32_t)
 );
 
 // Fixed-size compact record (40 bytes) — ~100 records per 4 KiB meta-log block!
@@ -136,7 +137,7 @@ struct alignas(8) MetaBatchHeader {
     uint32_t record_count;
     uint32_t total_bytes; // total 4 KiB-aligned size of this batch (header +
                           // payload + padding)
-    uint32_t flags;       // kBatchFlag* payload type
+    uint32_t flags;       // batch_flag_* payload type
     uint32_t epoch; // monotonic recovery epoch (bumped by recovery barriers)
     uint64_t header_and_body_hash; // XXH3_64bits over header (with this field =
                                    // 0) + payload
