@@ -731,6 +731,10 @@ void Device::_enable_queue(size_t index, bool resume) {
     // see VirtQueue::post_set_kick_fd()'s doc comment.
     vq.post_set_kick_fd(fd);
     vq.post_set_enabled(true);
+    // The driver must not receive a successful setup response while its
+    // worker has already failed applying the ring or kick-fd commands.
+    // Replies follow setup commands in order and propagate worker failures.
+    (void)vq.get_vq_state();
     _vqs_enabled[index] = true;
 }
 
@@ -1088,13 +1092,6 @@ void Device::loop() {
         _config_stale = true;
         _flush_config();
         _start_dataplane(true);
-        // Commands are applied in order on each worker. Waiting for its state
-        // reply acknowledges the queue setup before announcing readiness.
-        for (size_t i = 0; i < _vqs.size(); ++i) {
-            if (_vqs_enabled[i]) {
-                (void)_vqs[i]->get_vq_state();
-            }
-        }
     }
 
     dispatch_loop(_queue, _fd, *this);
