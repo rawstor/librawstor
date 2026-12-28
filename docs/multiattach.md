@@ -207,8 +207,8 @@ succeeded or not. A writer changing the configuration:
    one, if this process holds it for a member of the value's set: the new
    set was not decided. The same holds, while the value read is undecided,
    for one on a set another writer started from the same one: neither
-   was decided. Any other missing or older accepted record becomes
-   excluded. An
+   was decided, and so for one on the set the value's own set starts from.
+   Any other missing or older accepted record becomes excluded. An
    incomplete reconstruction advances the epoch above every member it
    keeps, releases the recovery owner and excludes syncing and healing copies, so
    their resync restarts. The writer applies its change to this configuration. The change
