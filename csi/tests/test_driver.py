@@ -1,3 +1,4 @@
+import os
 import unittest
 
 import grpc
@@ -153,8 +154,6 @@ class TestNodePublish(unittest.TestCase):
         self.addCleanup(patch.stop)
 
     def publish(self, target):
-        import tempfile  # noqa: F401
-
         ctx = unittest.mock.Mock()
         ctx.abort.side_effect = RuntimeError("aborted")
         req = pb.NodePublishVolumeRequest(
@@ -173,6 +172,29 @@ class TestNodePublish(unittest.TestCase):
             self.publish(d + "/t")
             self.assertTrue(self.mounted)
             self.assertTrue(self.ro)
+
+
+class TestNodeUnstage(unittest.TestCase):
+    def test_filesystem_volume_keeps_a_user_file_named_device(self):
+        import tempfile
+        from unittest import mock
+
+        from rawstor_csi import device, node
+
+        with tempfile.TemporaryDirectory() as d:
+            open(d + "/device", "w").close()
+
+            def run(*args):
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            ctx = mock.Mock()
+            ctx.abort.side_effect = RuntimeError("aborted")
+            req = pb.NodeUnstageVolumeRequest(
+                volume_id="v", staging_target_path=d)
+            with mock.patch.object(node, "_run", run), \
+                    mock.patch.object(device, "detach"):
+                node.Node("n").NodeUnstageVolume(req, ctx)
+            self.assertTrue(os.path.exists(d + "/device"))
 
 
 if __name__ == "__main__":

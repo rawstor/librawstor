@@ -59,6 +59,25 @@ def _read_pid(vid):
     return pid if _start_time(pid) == started else None
 
 
+def _serving(vid):
+    """Whether the backend holds the VDUSE device open, which it does once it
+    has created or taken over the device."""
+    pid = _read_pid(vid)
+    if pid is None:
+        return False
+    want = "/dev/vduse/" + object_uuid(vid)
+    try:
+        for fd in os.listdir(f"/proc/{pid}/fd"):
+            try:
+                if os.readlink(f"/proc/{pid}/fd/{fd}") == want:
+                    return True
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return False
+
+
 def _spawn(vid, insecure, extra_args):
     cmd = ["rawstor-vduse"]
     if insecure:
@@ -87,8 +106,10 @@ def attach(vid, *, insecure=False, extra_args=()):
             except DeviceError:
                 # rawstor-vduse has not created its device yet.
                 pass
+        # A device left on the bus by a dead backend is there before the new
+        # one serves it, so it is only handed out once the backend holds it.
         node = _find_block(vid)
-        if node:
+        if node and _serving(vid):
             return node
         time.sleep(0.2)
     detach(vid)

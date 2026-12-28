@@ -100,13 +100,15 @@ class Node(pb_grpc.NodeServicer):
                    staging_target_path=request.staging_target_path)
         stage = request.staging_target_path
         try:
-            bound = os.path.join(stage, BLOCK_FILE)
-            if os.path.exists(bound):
-                if _mounted(bound):
-                    self._check(_run("umount", bound))
-                os.unlink(bound)
             if os.path.exists(stage) and _mounted(stage):
+                # A filesystem volume: what is inside belongs to the user.
                 self._check(_run("umount", stage))
+            else:
+                bound = os.path.join(stage, BLOCK_FILE)
+                if os.path.exists(bound):
+                    if _mounted(bound):
+                        self._check(_run("umount", bound))
+                    os.unlink(bound)
             device.detach(request.volume_id)
         except (device.DeviceError, OSError, RuntimeError) as e:
             context.abort(grpc.StatusCode.INTERNAL, str(e))
