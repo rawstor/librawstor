@@ -362,7 +362,8 @@ Device::Device(
         );
         // Pin the real sysfs class directory before interpreting ENOENT as
         // an absent device: an unavailable sysfs must not erase live state.
-        int class_fd = open("/sys/class/vduse", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        int class_fd =
+            open("/sys/class/vduse", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (class_fd == -1) {
             RAWSTD_THROW_ERRNO();
         }
@@ -377,7 +378,10 @@ Device::Device(
             RAWSTD_THROW_SYSTEM_ERROR(ENODEV);
         }
         struct stat existing;
-        int found = fstatat(class_fd, _name_buf, &existing, 0);
+        // Inspect the class entry itself: its symlink target may be hidden
+        // by the process's mount namespace even while the device is live.
+        int found =
+            fstatat(class_fd, _name_buf, &existing, AT_SYMLINK_NOFOLLOW);
         int error = errno;
         close(class_fd);
         if (found == 0) {
