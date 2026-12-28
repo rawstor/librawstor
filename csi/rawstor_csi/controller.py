@@ -4,7 +4,7 @@ import os
 import grpc
 
 from .proto import pb, pb_grpc
-from .store import ALIGN, DEFAULT_CHUNK_SIZE, round_up, volume_id
+from .store import ALIGN, default_chunk_size, round_up, volume_id
 
 DEFAULT_SIZE = 1 << 30
 SUPPORTED_ACCESS = (
@@ -49,7 +49,7 @@ class Controller(pb_grpc.ControllerServicer):
         return location
 
     def _spec(self, params, context):
-        spec = {"width": 1, "chunk_size": DEFAULT_CHUNK_SIZE}
+        spec = {"width": 1}
         try:
             for key in ("width", "chunk_size", "stripe_width"):
                 if key in params:
@@ -85,6 +85,8 @@ class Controller(pb_grpc.ControllerServicer):
         location = self._location(params, context)
         spec = self._spec(params, context)
         # A volume is a multiple of its chunk size, which is what lets it grow.
+        wanted = request.capacity_range.required_bytes or DEFAULT_SIZE
+        spec.setdefault("chunk_size", default_chunk_size(wanted))
         size = requested_size(request.capacity_range, spec["chunk_size"] or ALIGN)
         if size is None:
             context.abort(

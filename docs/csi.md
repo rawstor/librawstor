@@ -48,11 +48,15 @@ the manifest mounts them from the `rawstor-tls` secret. Without TLS, pass
   different size for the same name is `ALREADY_EXISTS`.
 - Only single node access modes are supported: an object is open for writing
   on one host at a time (see [multiattach](multiattach.md)).
-- Volumes are multiples of their chunk size, 16 MiB unless the storage class sets `chunk_size`, which is what lets them grow; a claim smaller than a chunk gets a whole one, so a quota counts less than is allocated. A request with a snapshot or clone source is refused.
+- Volumes are multiples of their chunk size, sized by the request (1 MiB up to a thousandth of it, at most 64 MiB) unless the storage class sets `chunk_size`, which is what lets them grow; a claim gets at most a chunk more than it asked for. Only `ext2`, `ext3`, `ext4` and `xfs` volumes are accepted, the ones the node can grow. A request with a snapshot or clone source is refused.
 - Expansion is online: the controller resizes the object, the node sends `SIGHUP` to `rawstor-vduse`, waits for the device to show the new size and grows an `ext*` or `xfs` filesystem.
 - `rawstor-vduse` outlives the driver process, and its in-flight log in `/dev/shm` is the host's, so a replaced node pod finds both; the node keeps its PID and start time in `/run/rawstor-csi` and starts a new one for a device whose backend died.
 - Two volumes whose objects have the same UUID at different locations cannot be attached to one node: the second stage and unstage fail until the first is unstaged, even if its backend died. Attach and detach of an object are serialized by a lock in `/run/rawstor-csi`.
 - A raw block volume is staged as the file `device` in the staging directory.
+
+## Known limits
+
+- `rawstor-vduse` has no readiness signal: the node takes a backend as serving once it holds the VDUSE device and has its in-flight log mapped. A backend that reattached after losing its log starts with an empty one, and the node cannot tell.
 
 ## Not implemented
 

@@ -8,6 +8,8 @@ from .controller import check_capabilities
 from .proto import pb, pb_grpc
 
 BLOCK_FILE = "device"
+# The file systems the node can grow when the volume does.
+GROWABLE = ("ext2", "ext3", "ext4", "xfs")
 
 
 def _run(*args):
@@ -79,6 +81,10 @@ class Node(pb_grpc.NodeServicer):
                 os.makedirs(stage, exist_ok=True)
                 if not _mounted(stage):
                     fstype = cap.mount.fs_type or "ext4"
+                    if fstype not in GROWABLE:
+                        context.abort(
+                            grpc.StatusCode.INVALID_ARGUMENT,
+                            f"unsupported file system {fstype}")
                     if not _fstype(node):
                         self._check(_run("mkfs." + fstype, node))
                     opts = list(cap.mount.mount_flags)

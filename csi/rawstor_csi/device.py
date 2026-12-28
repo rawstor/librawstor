@@ -89,29 +89,34 @@ def _locked(vid):
 
 def _serving(vid):
     """Whether the backend holds the VDUSE device open and has its in-flight
-    log mapped. The log is mapped and its descriptor closed at once, so it is
-    the mapping that shows the backend got past it; a log file left by an
-    earlier backend does not count, as only this process's mappings are read."""
+    log mapped. Only the mapping shows the backend got past checking the log;
+    a log file left by an earlier backend does not count, as only this
+    process's own mappings are read. Whether the mapped log is the old one or
+    a new one made because the old one was lost is not told."""
     pid = _read_pid(vid)
     if pid is None:
         return False
     uid = object_uuid(vid)
-    want = {"/dev/vduse/" + uid, f"/dev/shm/rawstor-vduse-{uid}.inflight"}
-    held = set()
+    device = "/dev/vduse/" + uid
+    log = f"/dev/shm/rawstor-vduse-{uid}.inflight"
+    opened = set()
+    mapped = set()
     try:
         for fd in os.listdir(f"/proc/{pid}/fd"):
             try:
-                held.add(os.readlink(f"/proc/{pid}/fd/{fd}"))
+                opened.add(os.readlink(f"/proc/{pid}/fd/{fd}"))
             except OSError:
                 pass
         with open(f"/proc/{pid}/maps") as f:
             for line in f:
                 parts = line.split(maxsplit=5)
                 if len(parts) == 6:
-                    held.add(parts[5].strip().removesuffix(" (deleted)"))
+                    mapped.add(parts[5].strip().removesuffix(" (deleted)"))
     except OSError:
         return False
-    return want <= held
+    # An open log descriptor is not enough: the backend opens the log before
+    # it checks and maps it, and goes on without it if that fails.
+    return device in opened and log in mapped
 
 
 def _spawn(vid, insecure, extra_args):
