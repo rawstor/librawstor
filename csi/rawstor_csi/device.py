@@ -88,9 +88,10 @@ def _locked(vid):
 
 
 def _serving(vid):
-    """Whether the backend holds the VDUSE device and its in-flight log open.
-    A log left by an earlier backend does not count: only the current process
-    holding it shows it got past opening it."""
+    """Whether the backend holds the VDUSE device open and has its in-flight
+    log mapped. The log is mapped and its descriptor closed at once, so it is
+    the mapping that shows the backend got past it; a log file left by an
+    earlier backend does not count, as only this process's mappings are read."""
     pid = _read_pid(vid)
     if pid is None:
         return False
@@ -103,6 +104,11 @@ def _serving(vid):
                 held.add(os.readlink(f"/proc/{pid}/fd/{fd}"))
             except OSError:
                 pass
+        with open(f"/proc/{pid}/maps") as f:
+            for line in f:
+                parts = line.split(maxsplit=5)
+                if len(parts) == 6:
+                    held.add(parts[5].strip().removesuffix(" (deleted)"))
     except OSError:
         return False
     return want <= held
@@ -115,8 +121,14 @@ def _spawn(vid, insecure, extra_args):
     cmd += [*extra_args, vid]
     proc = subprocess.Popen(
         cmd, start_new_session=True, stdin=subprocess.DEVNULL)
-    with open(_pidfile(vid), "w") as f:
+    # Replaced whole: a crash leaves the old record, never an empty one, and
+    # the owner of a device is not forgotten.
+    tmp = _pidfile(vid) + ".new"
+    with open(tmp, "w") as f:
         f.write(f"{proc.pid} {_start_time(proc.pid)} {vid}")
+        f.flush()
+        os.fsync(f.fileno())
+    os.rename(tmp, _pidfile(vid))
 
 
 def attach(vid, *, insecure=False, extra_args=()):
