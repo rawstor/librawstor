@@ -20,6 +20,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <memory>
 #include <shared_mutex>
 #include <stdexcept>
@@ -733,8 +734,8 @@ void Device::_enable_queue(size_t index, bool resume) {
     InflightRegion* region = _inflight_region(index);
     if (region != nullptr) {
         if (!resume) {
-            std::memset(region, 0, inflight_region_size(_queue_size));
-            region->desc_num = static_cast<uint16_t>(_queue_size);
+            region->version = 0;
+            std::atomic_thread_fence(std::memory_order_release);
         }
         vq.post_set_inflight(region);
     }

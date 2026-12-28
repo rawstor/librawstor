@@ -78,6 +78,19 @@ TEST_F(InflightLogTest, fresh_log_and_recovery_preserve_requests) {
     EXPECT_EQ(bytes(), before);
 }
 
+TEST_F(InflightLogTest, interrupted_reset_remains_recoverable) {
+    {
+        InflightLog log(directory, name, 1, 8, false);
+        log.region(0)->version = 1;
+        log.region(0)->desc[3].inflight = 1;
+        log.region(0)->desc[3].counter = 42;
+        log.region(0)->version = 0;
+    }
+    const auto before = bytes();
+    EXPECT_NO_THROW(InflightLog(directory, name, 1, 8, true));
+    EXPECT_EQ(bytes(), before);
+}
+
 TEST_F(InflightLogTest, missing_recovery_log_is_not_created) {
     EXPECT_THROW(InflightLog(directory, name, 2, 8, true), std::system_error);
     EXPECT_FALSE(std::filesystem::exists(path()));
