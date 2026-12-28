@@ -310,23 +310,6 @@ void ost(
         members_changed = [r = registering.get()]() { r->members_changed(); };
     }
 
-    std::vector<std::exception_ptr> errors(workers + 1);
-    std::thread registrar_thread;
-    if (registering) {
-        registrar = registering.get();
-        registrar_thread =
-            std::thread([&errors, workers, r = registering.get()]() {
-                try {
-                    r->loop();
-                } catch (...) {
-                    errors[workers] = std::current_exception();
-                    // The OST would serve on, unknown to the MDS: stop instead.
-                    kill(getpid(), SIGTERM);
-                }
-            });
-    }
-    std::vector<std::thread> threads;
-    threads.reserve(workers);
     std::mutex startup_mutex;
     unsigned int starting = workers;
     bool startup_failed = false;
@@ -343,6 +326,24 @@ void ost(
         std::lock_guard lock(startup_mutex);
         startup_failed = true;
     };
+    std::vector<std::exception_ptr> errors(workers + 1);
+    std::thread registrar_thread;
+    if (registering) {
+        registrar = registering.get();
+        registrar_thread =
+            std::thread([&errors, &failed, workers, r = registering.get()]() {
+                try {
+                    r->loop();
+                } catch (...) {
+                    failed();
+                    errors[workers] = std::current_exception();
+                    // The OST would serve on, unknown to the MDS: stop instead.
+                    kill(getpid(), SIGTERM);
+                }
+            });
+    }
+    std::vector<std::thread> threads;
+    threads.reserve(workers);
     for (unsigned int i = 0; i < workers; i++) {
         // wake_fd is only borrowed here: wake_read_fds stays alive (and
         // owns it) in this function's own scope for as long as any
@@ -358,7 +359,13 @@ void ost(
                     queue_size, fd, location, wake_fd, gate, meta_cache,
                     members_changed
                 );
-                s.loop(ready);
+                try {
+                    s.loop(ready);
+                } catch (...) {
+                    // Suppress readiness before ~Server drains any clients.
+                    failed();
+                    throw;
+                }
             } catch (...) {
                 failed();
                 errors[i] = std::current_exception();
