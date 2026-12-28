@@ -54,6 +54,7 @@ librawstd_la_SOURCES = $(top_srcdir)/librawstd/include/rawstd/caspaxos.hpp \
                        notify.c \
                        pipe.cpp \
                        socket.c \
+                       startup.cpp \
                        stats.cpp \
                        target.c \
                        threading.c \
