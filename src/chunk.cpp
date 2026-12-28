@@ -5438,6 +5438,21 @@ rawstd::DetachedTask Chunk::_lease_watch() {
         RawstorObjectMeta meta =
             (co_await _members[source].slot->meta(_id, _offset, RawstdUUID{}))
                 .front();
+        // A live writer can finish its copy and keep advancing the ballot.
+        // Read the decided register before treating that traffic as renewal
+        // of the resync this idle Chunk still knows about.
+        if (meta.config.epoch > c.epoch()) {
+            co_await _lock();
+            struct TransitionLock {
+                Chunk& chunk;
+                ~TransitionLock() { chunk._unlock(); }
+            } transition{*this};
+            if (!_closing && !c.superseded()) {
+                co_await _adopt();
+            }
+            _lease_member = static_cast<size_t>(-1);
+            co_return;
+        }
         // A heal its writer released has nobody to wait for.
         if (!c.healing(idx) || meta.config.resync_owner != 0) {
             auto now = std::chrono::steady_clock::now();
