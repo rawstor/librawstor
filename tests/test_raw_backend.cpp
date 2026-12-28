@@ -1301,3 +1301,96 @@ TEST(RawBackendTest, AccountQualifiedUriAndClosedBackendAndInvalidQuery) {
     }
     ASSERT_EQ(::chmod(img_path.c_str(), 0600), 0);
 }
+
+TEST(RawBackendTest, CachedStoreRejectsSymlinkAndDetectsReplacedPath) {
+    rawstor::tests::TmpDir dir;
+    std::string img_path = (dir.path() / "orig.img").string();
+    std::string old_path = (dir.path() / "moved.img").string();
+    std::string alt_path = (dir.path() / "alt.img").string();
+    std::string sym_file = (dir.path() / "sym.img").string();
+    std::string sym_dir = (dir.path() / "symdir").string();
+    auto q = rawio::Queue::create(64);
+
+    RawstorObjectSpec sp{};
+    sp.size = 4ULL << 20;
+    sp.width = 1;
+    sp.chunk_size = 4ULL << 20;
+    auto id_a = make_uuid(201);
+    auto id_b = make_uuid(202);
+    auto idem_a = make_uuid(203);
+    auto idem_b = make_uuid(204);
+    auto owner = make_uuid(205);
+
+    // Pre-create a distinct second store with id_b so we can swap it in later.
+    {
+        auto b_alt = run_task(
+            *q, rawstor::Backend::create(
+                    *q, rawstd::URI("raw://" + alt_path + "?size=32M")
+                )
+        );
+        run_task(
+            *q, b_alt->create(idem_b, id_b, 0, sp, RAWSTOR_MEMBER_DATA, owner)
+        );
+        run_task(*q, b_alt->close());
+    }
+
+    auto b1 = run_task(
+        *q, rawstor::Backend::create(
+                *q, rawstd::URI("raw://" + img_path + "?size=32M")
+            )
+    );
+    run_task(*q, b1->create(idem_a, id_a, 0, sp, RAWSTOR_MEMBER_DATA, owner));
+    run_task(*q, b1->set_object(RawstdUUID{}, id_a, 0, 0));
+    std::vector<uint8_t> wbuf(4096, 0x5A);
+    ASSERT_EQ(
+        run_task(*q, b1->pwrite(wbuf.data(), wbuf.size(), 0, true, 0)), 4096u
+    );
+
+    // Symlink to an already-open cached store (leaf or parent) must fail ELOOP.
+    ASSERT_EQ(::symlink(img_path.c_str(), sym_file.c_str()), 0);
+    ASSERT_EQ(::symlink(dir.path().c_str(), sym_dir.c_str()), 0);
+    for (const std::string& p : {sym_file, sym_dir + "/orig.img"}) {
+        try {
+            (void)run_task(
+                *q, rawstor::Backend::create(*q, rawstd::URI("raw://" + p))
+            );
+            FAIL() << "opened cached store through symlink: " << p;
+        } catch (const std::system_error& e) {
+            EXPECT_EQ(e.code().value(), ELOOP);
+        }
+    }
+
+    // Rename the open image away; reopening img_path must create a fresh store
+    // instead of returning the cached handle for moved.img.
+    ASSERT_EQ(::rename(img_path.c_str(), old_path.c_str()), 0);
+    auto b2 = run_task(
+        *q, rawstor::Backend::create(
+                *q, rawstd::URI("raw://" + img_path + "?size=32M")
+            )
+    );
+    std::vector<rawstor::ChunkGroup> page;
+    RawstdUUID token{};
+    run_task(*q, b2->list_chunks(RawstdUUID{}, 10, page, token));
+    EXPECT_TRUE(page.empty());
+
+    // Original handle b1 must still read its data intact.
+    std::vector<uint8_t> rbuf(4096, 0);
+    ASSERT_EQ(run_task(*q, b1->pread(rbuf.data(), rbuf.size(), 0, 0)), 4096u);
+    EXPECT_EQ(rbuf, wbuf);
+
+    // Replace img_path atomically with alt_path while b2 is still open;
+    // opening img_path must open alt_path (containing id_b), not b2.
+    ASSERT_EQ(::rename(alt_path.c_str(), img_path.c_str()), 0);
+    auto b3 = run_task(
+        *q, rawstor::Backend::create(*q, rawstd::URI("raw://" + img_path))
+    );
+    page.clear();
+    token = {};
+    run_task(*q, b3->list_chunks(RawstdUUID{}, 10, page, token));
+    ASSERT_EQ(page.size(), 1u);
+    EXPECT_EQ(rawstd_uuid_cmp(&page.front().id, &id_b), 0);
+
+    run_task(*q, b3->close());
+    run_task(*q, b2->close());
+    run_task(*q, b1->close());
+}
