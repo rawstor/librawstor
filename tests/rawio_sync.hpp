@@ -5,7 +5,14 @@
 
 #include <rawstd/gpp.hpp>
 
+#include <gtest/gtest.h>
+
 #include <sys/types.h>
+
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 
 namespace rawstor {
 namespace tests {
@@ -22,6 +29,8 @@ namespace tests {
 //   ssize_t res = rawstor::tests::sync_run(queue, [&](auto cb, void* data) {
 //       return rawstor_target_create(queue, target.c_str(), &spec, cb, data);
 //   });
+inline constexpr std::chrono::seconds sync_run_budget{120};
+
 template <typename F>
 ssize_t sync_run(RawIOQueue* queue, F&& submit) {
     struct Op {
@@ -42,10 +51,24 @@ ssize_t sync_run(RawIOQueue* queue, F&& submit) {
         return res;
     }
 
+    // The call still points at `op` on this stack, so a call that never
+    // completes cannot be given up on and left behind: stop here, loudly,
+    // rather than hold the whole test binary until the runner's timeout.
+    const auto deadline = std::chrono::steady_clock::now() + sync_run_budget;
     while (!op.done) {
-        int wres = rawio_wait(queue);
-        if (wres < 0) {
+        int wres = rawio_wait_timeout(queue, 1000);
+        if (wres < 0 && wres != -ETIME) {
             RAWSTD_THROW_SYSTEM_ERROR(-wres);
+        }
+        if (!op.done && std::chrono::steady_clock::now() >= deadline) {
+            const ::testing::TestInfo* info =
+                ::testing::UnitTest::GetInstance()->current_test_info();
+            fprintf(
+                stderr, "sync_run: no completion in %lld s in %s.%s\n",
+                static_cast<long long>(sync_run_budget.count()),
+                info ? info->test_suite_name() : "?", info ? info->name() : "?"
+            );
+            std::abort();
         }
     }
 

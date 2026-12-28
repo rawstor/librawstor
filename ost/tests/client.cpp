@@ -8,6 +8,7 @@
 
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 
 #include <unistd.h>
 
@@ -58,6 +59,14 @@ namespace ostserver {
 namespace tests {
 
 Client::Client(int fd) : _fd(fd), _next_cid(0), _account{} {
+    // A response that never comes fails the test instead of blocking the
+    // whole binary: the pump loops that wait for one give up after their
+    // own budget but do not always stop the test.
+    timeval timeout{30, 0};
+    if (::setsockopt(_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ==
+        -1) {
+        RAWSTD_THROW_ERRNO();
+    }
 }
 
 void Client::set_account(const RawstdUUID& account) {
