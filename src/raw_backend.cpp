@@ -23,6 +23,7 @@
 #include <coroutine>
 #include <cstring>
 #include <exception>
+#include <fcntl.h>
 #include <filesystem>
 #include <map>
 #include <mutex>
@@ -362,21 +363,125 @@ struct stat validate_regular_file_security(int fd) {
     return st;
 }
 
+int open_existing_no_symlinks(const std::string& path) {
+#ifdef O_PATH
+    constexpr int parent_flags = O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    constexpr int leaf_flags = O_PATH | O_NOFOLLOW | O_CLOEXEC;
+#else
+    constexpr int parent_flags =
+        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    constexpr int leaf_flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC;
+#endif
+    if (path.empty()) {
+        errno = ENOENT;
+        return -1;
+    }
+
+    std::string component;
+    component.reserve(path.size());
+    int dir_fd = AT_FDCWD;
+    size_t pos = 0;
+    if (path.front() == '/') {
+        dir_fd = ::open("/", parent_flags);
+        if (dir_fd < 0)
+            return -1;
+        pos = 1;
+    }
+
+    for (;;) {
+        while (pos < path.size() && path[pos] == '/')
+            ++pos;
+        if (pos == path.size()) {
+            errno = EISDIR;
+            break;
+        }
+        size_t end = path.find('/', pos);
+        bool last = end == std::string::npos;
+        component.assign(path, pos, end - pos);
+        int fd = ::openat(
+            dir_fd, component.c_str(), last ? leaf_flags : parent_flags
+        );
+        if (fd < 0) {
+            if (!last && errno == ENOTDIR) {
+                struct stat st{};
+                if (::fstatat(
+                        dir_fd, component.c_str(), &st, AT_SYMLINK_NOFOLLOW
+                    ) == 0 &&
+                    S_ISLNK(st.st_mode)) {
+                    errno = ELOOP;
+                }
+            }
+            break;
+        }
+        if (dir_fd != AT_FDCWD)
+            ::close(dir_fd);
+        dir_fd = fd;
+        if (last)
+            return dir_fd;
+        pos = end + 1;
+    }
+
+    int err = errno;
+    if (dir_fd != AT_FDCWD)
+        ::close(dir_fd);
+    errno = err;
+    return -1;
+}
+
+bool same_file_identity(int cached_fd, const struct stat& path_st) {
+    struct stat cached_st{};
+    if (::fstat(cached_fd, &cached_st) != 0)
+        return false;
+    if (cached_st.st_dev != path_st.st_dev ||
+        cached_st.st_ino != path_st.st_ino ||
+        (cached_st.st_mode & S_IFMT) != (path_st.st_mode & S_IFMT)) {
+        return false;
+    }
+    if ((S_ISBLK(path_st.st_mode) || S_ISCHR(path_st.st_mode)) &&
+        cached_st.st_rdev != path_st.st_rdev) {
+        return false;
+    }
+    return true;
+}
+
 rawstd::Task<std::shared_ptr<StoreHandle>> open_or_format_handle(
     rawio::Queue& queue, const std::string& path, const RawOpenOpts& opts
 ) {
-    const std::string reg_key = canonical_registry_key(path);
     for (;;) {
+        struct stat path_st{};
+        bool has_existing = false;
+        int probe_fd = open_existing_no_symlinks(path);
+        if (probe_fd >= 0) {
+            int stat_rc = ::fstat(probe_fd, &path_st);
+            ::close(probe_fd);
+            if (stat_rc == 0) {
+                if (S_ISLNK(path_st.st_mode))
+                    RAWSTD_THROW_SYSTEM_ERROR(ELOOP);
+                has_existing = true;
+            }
+        } else if (errno == ELOOP) {
+            RAWSTD_THROW_SYSTEM_ERROR(ELOOP);
+        }
+
+        const std::string reg_key = canonical_registry_key(path);
         std::shared_ptr<StoreHandle> cached;
         std::shared_ptr<rawthread::Wake> pending_wake;
         std::shared_ptr<rawthread::Wake> my_wake;
         {
+            // The last reference invokes a deleter that locks g_registry_mu.
+            std::shared_ptr<StoreHandle> candidate;
             std::lock_guard<std::mutex> lk(g_registry_mu);
             auto it = g_registry.find(reg_key);
             if (it != g_registry.end()) {
-                cached = it->second.lock();
-                if (!cached)
+                candidate = it->second.lock();
+                if (!candidate) {
                     g_registry.erase(it);
+                } else if (has_existing &&
+                           same_file_identity(candidate->dev->fd(), path_st)) {
+                    cached = std::move(candidate);
+                } else {
+                    g_registry.erase(it);
+                }
             }
             if (!cached) {
                 auto oit = g_opening.find(reg_key);
@@ -389,6 +494,7 @@ rawstd::Task<std::shared_ptr<StoreHandle>> open_or_format_handle(
             }
         }
         if (cached) {
+            validate_regular_file_security(cached->dev->fd());
             cached->require_healthy();
             co_return cached;
         }
