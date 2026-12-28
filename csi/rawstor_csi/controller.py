@@ -7,11 +7,22 @@ from .proto import pb, pb_grpc
 from .store import ALIGN, default_chunk_size, round_up, volume_id
 
 DEFAULT_SIZE = 1 << 30
-SUPPORTED_ACCESS = (
-    pb.VolumeCapability.AccessMode.SINGLE_NODE_WRITER,
-    pb.VolumeCapability.AccessMode.SINGLE_NODE_SINGLE_WRITER,
-    pb.VolumeCapability.AccessMode.SINGLE_NODE_READER_ONLY,
+Mode = pb.VolumeCapability.AccessMode
+SINGLE_NODE = (
+    Mode.SINGLE_NODE_WRITER,
+    Mode.SINGLE_NODE_SINGLE_WRITER,
+    Mode.SINGLE_NODE_MULTI_WRITER,
+    Mode.SINGLE_NODE_READER_ONLY,
 )
+# Several nodes can open one object, and writers on several of them are
+# coordinated by the mirror register (docs/multiattach.md). A file system is
+# not made for that: only readers share one, writers share a block volume.
+MULTI_NODE_READERS = (Mode.MULTI_NODE_READER_ONLY,)
+MULTI_NODE_WRITERS = (
+    Mode.MULTI_NODE_SINGLE_WRITER,
+    Mode.MULTI_NODE_MULTI_WRITER,
+)
+READ_ONLY = (Mode.SINGLE_NODE_READER_ONLY, Mode.MULTI_NODE_READER_ONLY)
 
 
 def check_capabilities(caps):
@@ -19,10 +30,14 @@ def check_capabilities(caps):
     if not caps:
         return "volume capabilities are required"
     for cap in caps:
-        if cap.access_mode.mode not in SUPPORTED_ACCESS:
-            return "only single node access modes are supported"
+        mode = cap.access_mode.mode
+        if mode not in SINGLE_NODE + MULTI_NODE_READERS + MULTI_NODE_WRITERS:
+            return "unsupported access mode"
         if not cap.HasField("block") and not cap.HasField("mount"):
             return "an access type is required"
+        if cap.HasField("mount") and mode in MULTI_NODE_WRITERS:
+            return ("a file system cannot be written from several nodes: "
+                    "use a block volume")
     return None
 
 

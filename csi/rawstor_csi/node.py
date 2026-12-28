@@ -1,15 +1,19 @@
 import os
 import subprocess
+import threading
 
 import grpc
 
 from . import device
-from .controller import check_capabilities
+from .controller import READ_ONLY, check_capabilities
 from .proto import pb, pb_grpc
 
 BLOCK_FILE = "device"
 # The file systems the node can grow when the volume does.
 GROWABLE = ("ext2", "ext3", "ext4", "xfs")
+# The option that keeps a read-only mount from replaying the journal.
+NO_REPLAY = {
+    "ext2": "ro", "ext3": "noload", "ext4": "noload", "xfs": "norecovery"}
 
 
 def _run(*args):
@@ -32,7 +36,16 @@ def _read_only(path):
 
 
 def _fstype(node):
-    return _run("blkid", "-o", "value", "-s", "TYPE", node).stdout.strip()
+    """The file system on the device, "" if there is none. A probe that
+    fails for any other reason is an error: formatting then could destroy
+    a volume's data."""
+    r = _run("blkid", "-o", "value", "-s", "TYPE", node)
+    if r.returncode == 0:
+        return r.stdout.strip()
+    # blkid exits 2 when it finds nothing to identify.
+    if r.returncode == 2:
+        return ""
+    raise RuntimeError(f"cannot probe {node}: {r.stderr.strip()}")
 
 
 class Node(pb_grpc.NodeServicer):
@@ -40,6 +53,21 @@ class Node(pb_grpc.NodeServicer):
         self._node_id = node_id
         self._insecure = insecure
         self._vduse_args = vduse_args
+        self._stop = threading.Event()
+        self._supervisor = None
+
+    def start(self):
+        """Keep the backends of the attached devices running."""
+        self._supervisor = threading.Thread(
+            target=device.supervise,
+            args=(self._stop, self._insecure, self._vduse_args),
+            daemon=True)
+        self._supervisor.start()
+
+    def stop(self):
+        self._stop.set()
+        if self._supervisor is not None:
+            self._supervisor.join()
 
     def NodeGetCapabilities(self, request, context):
         rpc = pb.NodeServiceCapability.RPC
@@ -85,9 +113,16 @@ class Node(pb_grpc.NodeServicer):
                         context.abort(
                             grpc.StatusCode.INVALID_ARGUMENT,
                             f"unsupported file system {fstype}")
+                    reader = cap.access_mode.mode in READ_ONLY
                     if not _fstype(node):
+                        if reader:
+                            raise RuntimeError("the volume has no file system")
                         self._check(_run("mkfs." + fstype, node))
                     opts = list(cap.mount.mount_flags)
+                    if reader:
+                        # No journal replay: a reader must not write.
+                        opts += ["ro", NO_REPLAY[fstype]]
+                        opts = list(dict.fromkeys(opts))
                     cmd = ["mount", "-t", fstype]
                     if opts:
                         cmd += ["-o", ",".join(opts)]
@@ -141,7 +176,9 @@ class Node(pb_grpc.NodeServicer):
                 os.makedirs(target, exist_ok=True)
             if not _mounted(target):
                 self._check(_run("mount", "--bind", source, target))
-            if request.readonly and not _read_only(target):
+            if ((request.readonly
+                 or request.volume_capability.access_mode.mode in READ_ONLY)
+                    and not _read_only(target)):
                 # A retry after a remount that failed finds the bind and
                 # makes it read-only; one that fails again leaves nothing
                 # mounted.

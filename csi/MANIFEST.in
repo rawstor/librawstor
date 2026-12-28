@@ -1,2 +1,4 @@
+include config.py
+include COPYING
 include proto/csi.proto
 recursive-include tests *.py

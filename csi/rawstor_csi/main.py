@@ -10,7 +10,16 @@ from .identity import Identity
 from .node import Node
 from .proto import pb_grpc
 
-VERSION = "0.4.0"
+
+
+def version():
+    """The version of the installed package, which is the one of the build."""
+    from importlib import metadata
+
+    try:
+        return metadata.version("rawstor-csi")
+    except metadata.PackageNotFoundError:
+        return "unknown"
 
 
 def parse(argv=None):
@@ -29,13 +38,13 @@ def parse(argv=None):
     p.add_argument(
         "--insecure", action="store_true",
         help="no TLS towards rawstor; passed to rawstor-vduse")
-    p.add_argument("-v", "--version", action="version", version=VERSION)
+    p.add_argument("-v", "--version", action="version", version=version())
     return p.parse_args(argv)
 
 
-def build_server(args, store=None):
+def build_server(args, store=None, node=None):
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=8))
-    pb_grpc.add_IdentityServicer_to_server(Identity(VERSION), server)
+    pb_grpc.add_IdentityServicer_to_server(Identity(version()), server)
     if args.mode in ("controller", "all"):
         if store is None:
             import rawstor
@@ -49,7 +58,7 @@ def build_server(args, store=None):
             Controller(store, args.location), server)
     if args.mode in ("node", "all"):
         pb_grpc.add_NodeServicer_to_server(
-            Node(args.node_id, insecure=args.insecure), server)
+            node or Node(args.node_id, insecure=args.insecure), server)
     return server
 
 
@@ -63,11 +72,20 @@ def main(argv=None):
     os.makedirs(os.path.dirname(path) or ".", mode=0o700, exist_ok=True)
     if os.path.exists(path):
         os.unlink(path)
-    server = build_server(args)
+    node = None
+    if args.mode in ("node", "all"):
+        node = Node(args.node_id, insecure=args.insecure)
+    server = build_server(args, node=node)
     server.add_insecure_port(args.endpoint)
     os.chmod(path, 0o600)
     server.start()
-    server.wait_for_termination()
+    if node is not None:
+        node.start()
+    try:
+        server.wait_for_termination()
+    finally:
+        if node is not None:
+            node.stop()
 
 
 if __name__ == "__main__":

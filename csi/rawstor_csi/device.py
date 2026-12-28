@@ -211,3 +211,35 @@ def wait_size(node, size, timeout=ATTACH_TIMEOUT):
 
 def block_node(vid):
     return _find_block(vid)
+
+
+def recover(insecure=False, extra_args=()):
+    """Start a new backend for every device whose backend died while it was
+    in use. The kernel gives up on a device whose backend does not come back
+    within its message timeout (docs/vduse.md), so this runs often."""
+    try:
+        names = os.listdir(STATE_DIR)
+    except OSError:
+        return
+    for name in names:
+        if not name.endswith(".pid"):
+            continue
+        try:
+            with open(os.path.join(STATE_DIR, name)) as f:
+                target = f.read().split(maxsplit=2)[2]
+        except (OSError, IndexError):
+            continue
+        try:
+            with _locked(target):
+                rec = _record(target)
+                if (rec is not None and _start_time(rec[0]) != rec[1]
+                        and os.path.isdir(_vdpa_dir(target))):
+                    _spawn(target, insecure, extra_args)
+        except (OSError, DeviceError):
+            continue
+
+
+def supervise(stop, insecure=False, extra_args=(), interval=2.0):
+    """Run recover() every `interval` seconds until the event `stop` is set."""
+    while not stop.wait(interval):
+        recover(insecure, extra_args)

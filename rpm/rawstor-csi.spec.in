@@ -1,0 +1,50 @@
+Name: rawstor-csi
+Version: @PACKAGE_VERSION_SHORT@
+Release: @RPM_RELEASE@
+Summary: Rawstor Container Storage Interface driver
+
+License: LGPL
+URL: https://github.com/rawstor/librawstor
+Source0: librawstor-@PACKAGE_VERSION@.tar.gz
+
+BuildRequires: librawstor-devel >= @PACKAGE_VERSION_MAJOR@.@PACKAGE_VERSION_MINOR@.0
+BuildRequires: librawstor-devel < @PACKAGE_VERSION_MAJOR@.@PACKAGE_VERSION_MINOR_NEXT@.0
+BuildRequires: python3-devel
+BuildRequires: sqlite-devel
+BuildRequires: python3-rpm-macros
+BuildRequires: python3-pip
+BuildRequires: python3-wheel
+BuildRequires: python3-build
+BuildRequires: python3-setuptools
+BuildRequires: python3-grpcio
+BuildRequires: python3-grpcio-tools
+BuildRequires: python3-protobuf
+
+Requires: python(abi) = @PYTHON_VERSION@
+Requires: python@PYTHON_VERSION@-rawstor >= @PACKAGE_VERSION_MAJOR@.@PACKAGE_VERSION_MINOR@.0
+Requires: python@PYTHON_VERSION@-rawstor < @PACKAGE_VERSION_MAJOR@.@PACKAGE_VERSION_MINOR_NEXT@.0
+Requires: rawstor-vduse = %{version}-%{release}
+Requires: python3-grpcio
+Requires: python3-protobuf
+
+%description
+Rawstor Container Storage Interface driver.
+
+
+%prep
+%autosetup -n librawstor-@PACKAGE_VERSION@
+
+%build
+# Only csi/config.py is needed from this -- librawstor itself is already
+# installed via the librawstor-devel BuildRequires above.
+%configure --without-liburing --without-rdma --without-libxxhash --without-csi --disable-tests
+
+%install
+rm -rf %{buildroot}
+cd csi
+@PYTHON@ -m pip install --no-deps --no-build-isolation --root=%{buildroot} --prefix=%{_prefix} .
+
+%files
+%{_bindir}/rawstor-csi
+%{python3_sitelib}/rawstor_csi
+%{python3_sitelib}/rawstor_csi-*.dist-info

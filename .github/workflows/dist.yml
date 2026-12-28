@@ -64,7 +64,7 @@ jobs:
     - name: install dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y libxxhash-dev libssl-dev liburing-dev libibverbs-dev libgtest-dev python3-build
+        sudo apt-get install -y libxxhash-dev libssl-dev liburing-dev libibverbs-dev libgtest-dev python3-build python3-grpcio python3-grpcio-tools python3-protobuf
     - uses: actions/checkout@v7
       with:
         fetch-depth: 0
@@ -114,7 +114,7 @@ jobs:
     - name: install dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y libxxhash-dev libssl-dev libsqlite3-dev libgtest-dev python3-build gcovr liburing-dev
+        sudo apt-get install -y libxxhash-dev libssl-dev libsqlite3-dev libgtest-dev python3-build gcovr liburing-dev python3-grpcio python3-grpcio-tools python3-protobuf
         pip install --user coverage
     - uses: actions/download-artifact@v8
       with:
@@ -685,6 +685,69 @@ jobs:
         path: ~/rpmbuild/RPMS/x86_64/*.rpm
         if-no-files-found: error
 
+  deb-rawstor-csi:
+    needs:
+    - sources
+    - deb-python3-rawstor
+
+    strategy:
+      matrix:
+        os:
+        - ubuntu-24.04
+        - ubuntu-26.04
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+    - name: install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libxxhash-dev libssl-dev liburing-dev libsqlite3-dev python3-build debhelper dh-python python3-all python3-setuptools python3-grpcio python3-grpcio-tools python3-protobuf build-essential pkg-config
+    - uses: actions/download-artifact@v8
+    - name: install librawstor
+      run: |
+        sudo apt install -y ./librawstor.deb/librawstor_*.deb
+        sudo apt install -y ./python3-rawstor-${{ matrix.os }}.deb/python*-rawstor_*.deb
+    - name: env
+      run: |
+        export LIBRAWSTOR_TAR_GZ=$(cd sources && ls librawstor-*.tar.gz)
+        export LIBRAWSTOR_TAR=${LIBRAWSTOR_TAR_GZ%.*}
+        export LIBRAWSTOR=${LIBRAWSTOR_TAR%.*}
+        echo "LIBRAWSTOR_TAR_GZ=${LIBRAWSTOR_TAR_GZ}" >> $GITHUB_ENV
+        echo "LIBRAWSTOR=${LIBRAWSTOR}" >> $GITHUB_ENV
+    - name: make
+      run: |
+        tar -xzf sources/${LIBRAWSTOR_TAR_GZ}
+        cd ${LIBRAWSTOR}
+        ./configure --without-rdma --disable-tests
+        make deb/rawstor-csi/changelog
+    - name: dpkg-buildpackage
+      run: |
+        cd ${LIBRAWSTOR}/csi
+        mkdir debian
+        mkdir debian/source
+        cp ../deb/rawstor-csi/control debian
+        cp ../deb/rawstor-csi/compat debian
+        cp ../deb/rawstor-csi/changelog debian
+        cp ../deb/rawstor-csi/format debian/source
+        cp ../deb/rawstor-csi/rules debian
+        cp COPYING debian/copyright
+        dpkg-buildpackage -us -uc -b
+        mv ../rawstor-csi_*.deb ${GITHUB_WORKSPACE}
+    - name: ls
+      run: |
+        for i in rawstor-csi_*.deb; do \
+          echo "# $i" >> $GITHUB_STEP_SUMMARY; \
+          echo '```' >> $GITHUB_STEP_SUMMARY; \
+          dpkg --contents $i >> $GITHUB_STEP_SUMMARY; \
+          echo '```' >> $GITHUB_STEP_SUMMARY; \
+        done
+    - uses: actions/upload-artifact@v7
+      with:
+        name: rawstor-csi-${{ matrix.os }}.deb
+        path: rawstor-csi_*.deb
+        if-no-files-found: error
+
   rpm-python3-rawstor:
     needs:
     - sources
@@ -749,6 +812,74 @@ jobs:
       with:
         name: python3-rawstor-${{ matrix.os }}.rpm
         path: ~/rpmbuild/RPMS/x86_64/*.rpm
+        if-no-files-found: error
+
+  rpm-rawstor-csi:
+    needs:
+    - sources
+    - rpm-python3-rawstor
+
+    strategy:
+      matrix:
+        os:
+        - almalinux9
+        - almalinux10
+        include:
+        - os: almalinux9
+          image: almalinux:9
+        - os: almalinux10
+          image: almalinux:10
+
+    runs-on: ubuntu-latest
+
+    container: ${{ matrix.image }}
+
+    steps:
+    - name: install dependencies
+      run: |
+        dnf -y install epel-release
+        dnf config-manager --set-enabled crb
+        dnf -y install xxhash-devel openssl-devel liburing-devel sqlite-devel gcc-c++ make pkgconfig python3-devel python3-rpm-macros python3-pip python3-wheel python3-build python3-setuptools python3-grpcio python3-grpcio-tools python3-protobuf rpm-build rpmlint
+    - uses: actions/download-artifact@v8
+    - name: install librawstor
+      run: |
+        dnf -y install ./librawstor.rpm/librawstor-[0-9]*.rpm ./librawstor.rpm/librawstor-devel-*.rpm
+        dnf -y install ./python3-rawstor-${{ matrix.os }}.rpm/python*-rawstor-[0-9]*.rpm
+    - name: env
+      run: |
+        export LIBRAWSTOR_TAR_GZ=$(cd sources && ls librawstor-*.tar.gz)
+        export LIBRAWSTOR_TAR=${LIBRAWSTOR_TAR_GZ%.*}
+        export LIBRAWSTOR=${LIBRAWSTOR_TAR%.*}
+        echo "LIBRAWSTOR_TAR_GZ=${LIBRAWSTOR_TAR_GZ}" >> $GITHUB_ENV
+        echo "LIBRAWSTOR=${LIBRAWSTOR}" >> $GITHUB_ENV
+    - name: configure
+      run: |
+        tar -xzf sources/${LIBRAWSTOR_TAR_GZ}
+        cd ${LIBRAWSTOR}
+        ./configure --without-rdma --disable-tests
+    - name: setuptree
+      run: |
+        mkdir -p ~/rpmbuild/SOURCES
+        mkdir -p ~/rpmbuild/SPECS
+        cp ${LIBRAWSTOR}/rpm/rawstor-csi.spec ~/rpmbuild/SPECS
+        cp sources/${LIBRAWSTOR_TAR_GZ} ~/rpmbuild/SOURCES
+    - name: rpmlint
+      run: rpmlint ~/rpmbuild/SPECS/rawstor-csi.spec
+    - name: rpmbuild
+      run: rpmbuild -bb ~/rpmbuild/SPECS/rawstor-csi.spec
+    - name: ls
+      run: |
+        cd ~/rpmbuild/RPMS/noarch
+        for i in *.rpm; do \
+          echo "# $i" >> $GITHUB_STEP_SUMMARY; \
+          echo '```' >> $GITHUB_STEP_SUMMARY; \
+          rpm -qlp $i >> $GITHUB_STEP_SUMMARY; \
+          echo '```' >> $GITHUB_STEP_SUMMARY; \
+        done
+    - uses: actions/upload-artifact@v7
+      with:
+        name: rawstor-csi-${{ matrix.os }}.rpm
+        path: ~/rpmbuild/RPMS/noarch/*.rpm
         if-no-files-found: error
 
   rpm-install:

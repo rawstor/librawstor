@@ -1,0 +1,24 @@
+Source: rawstor-csi
+Section: python
+Priority: optional
+Maintainer: @MAINTAINER@
+Build-Depends: debhelper (>= 12),
+               dh-python,
+               python3-all,
+               python3-setuptools,
+               python3-grpcio-tools,
+               python3-grpcio,
+               python3-protobuf
+Standards-Version: 4.7.0
+
+Package: rawstor-csi
+Architecture: all
+Depends: ${misc:Depends},
+         ${python3:Depends},
+         python3-rawstor (>= @PACKAGE_VERSION_MAJOR@.@PACKAGE_VERSION_MINOR@.0),
+         python3-rawstor (<< @PACKAGE_VERSION_MAJOR@.@PACKAGE_VERSION_MINOR_NEXT@.0),
+         rawstor-vduse,
+         python3-grpcio,
+         python3-protobuf
+Description: Rawstor Container Storage Interface driver
+Homepage: https://github.com/rawstor/librawstor

@@ -87,13 +87,31 @@ class TestDriver(unittest.TestCase):
             self.create(size=5 * (1 << 20))
         self.assertEqual(e.exception.code(), grpc.StatusCode.ALREADY_EXISTS)
 
-    def test_multi_node_is_refused(self):
+    def test_multi_node_writers_share_a_block_volume(self):
+        mode = pb.VolumeCapability.AccessMode.MULTI_NODE_MULTI_WRITER
+        cap = pb.VolumeCapability(
+            block=pb.VolumeCapability.BlockVolume(),
+            access_mode=pb.VolumeCapability.AccessMode(mode=mode))
+        r = self.ctl.CreateVolume(pb.CreateVolumeRequest(
+            name="x", volume_capabilities=[cap]))
+        self.assertTrue(r.volume.volume_id)
+
+    def test_multi_node_writers_on_a_file_system_are_refused(self):
         cap = mount_cap()
-        cap.access_mode.mode = pb.VolumeCapability.AccessMode.MULTI_NODE_MULTI_WRITER
+        cap.access_mode.mode = (
+            pb.VolumeCapability.AccessMode.MULTI_NODE_MULTI_WRITER)
         with self.assertRaises(grpc.RpcError) as e:
             self.ctl.CreateVolume(pb.CreateVolumeRequest(
                 name="x", volume_capabilities=[cap]))
         self.assertEqual(e.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+
+    def test_multi_node_readers_may_share_a_file_system(self):
+        cap = mount_cap()
+        cap.access_mode.mode = (
+            pb.VolumeCapability.AccessMode.MULTI_NODE_READER_ONLY)
+        r = self.ctl.CreateVolume(pb.CreateVolumeRequest(
+            name="x", volume_capabilities=[cap]))
+        self.assertTrue(r.volume.volume_id)
 
     def test_delete_is_idempotent(self):
         vid = self.create().volume.volume_id
@@ -231,6 +249,61 @@ class TestDevice(unittest.TestCase):
                 device.attach(f"mds://b:1/{uid}")
             with self.assertRaises(device.DeviceError):
                 device.detach(f"mds://b:1/{uid}")
+
+    def test_recover_restarts_a_dead_backend_of_an_attached_device(self):
+        import tempfile
+        from unittest import mock
+
+        from rawstor_csi import device
+
+        uid = "00000000-0000-0000-0000-000000000001"
+        target = f"mds://a:1/{uid}"
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(device, "STATE_DIR", d), \
+                mock.patch.object(device, "_start_time", lambda pid: None), \
+                mock.patch.object(device, "_vdpa_dir", lambda v: d), \
+                mock.patch.object(device, "_spawn") as spawn:
+            with open(f"{d}/{uid}.pid", "w") as f:
+                f.write(f"1 7 {target}")
+            device.recover(True, ("--x",))
+            spawn.assert_called_once_with(target, True, ("--x",))
+
+    def test_recover_leaves_a_device_that_is_not_on_the_bus(self):
+        import tempfile
+        from unittest import mock
+
+        from rawstor_csi import device
+
+        uid = "00000000-0000-0000-0000-000000000001"
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(device, "STATE_DIR", d), \
+                mock.patch.object(device, "_start_time", lambda pid: None), \
+                mock.patch.object(device, "_spawn") as spawn:
+            with open(f"{d}/{uid}.pid", "w") as f:
+                f.write(f"1 7 mds://a:1/{uid}")
+            device.recover()
+            spawn.assert_not_called()
+
+
+class TestFsProbe(unittest.TestCase):
+    def probe(self, code, out=""):
+        from unittest import mock
+
+        from rawstor_csi import node
+
+        r = mock.Mock(returncode=code, stdout=out, stderr="boom")
+        with mock.patch.object(node, "_run", lambda *a: r):
+            return node._fstype("/dev/vda")
+
+    def test_found(self):
+        self.assertEqual(self.probe(0, "ext4\n"), "ext4")
+
+    def test_nothing_on_the_device(self):
+        self.assertEqual(self.probe(2), "")
+
+    def test_a_failed_probe_is_not_an_empty_device(self):
+        with self.assertRaises(RuntimeError):
+            self.probe(4)
 
 
 if __name__ == "__main__":
