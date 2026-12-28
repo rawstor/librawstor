@@ -231,6 +231,7 @@ class FakeHost:
         self.calls = []
         self.state = "inactive"
         self.start_fails = False
+        self.show_fails = False
 
     def __call__(self, *args, check=True):
         from unittest import mock
@@ -240,6 +241,9 @@ class FakeHost:
         self.calls.append(args)
         r = mock.Mock(returncode=0, stdout="", stderr="")
         if args[0] == "systemctl" and args[1] == "show":
+            if self.show_fails:
+                r.returncode = 1
+                r.stderr = "failed to connect to bus"
             r.stdout = self.state if "ActiveState" in args else "0"
         elif args[0] == "systemd-run":
             if self.start_fails:
@@ -368,6 +372,16 @@ class TestDevice(unittest.TestCase):
                 self.device.attach(f"mds://a:1/{UID}")
         self.assertEqual(self.host.state, "inactive")
         self.assertFalse(os.path.exists(f"{self.dir.name}/{UID}.owner"))
+
+    def test_an_unanswered_query_keeps_the_owner(self):
+        self.device.attach(f"mds://a:1/{UID}")
+        self.host.show_fails = True
+        with self.assertRaises(self.device.DeviceError):
+            self.device.detach(f"mds://a:1/{UID}")
+        self.assertEqual(self.owner(), f"mds://a:1/{UID}")
+        with self.assertRaises(self.device.DeviceError):
+            self.device.attach(f"mds://a:1/{UID}")
+        self.assertEqual(len(self.host.ran("systemd-run")), 1)
 
     def test_detach_keeps_the_owner_if_the_unit_does_not_stop(self):
         from unittest import mock

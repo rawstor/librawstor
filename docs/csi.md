@@ -9,6 +9,39 @@ A volume is one `mds://` object. The node side attaches it to the host with
 driver gives it as a `/dev/vdX` block device, then formats and mounts it, or
 binds the device in for a raw block volume.
 
+## Architecture
+
+```mermaid
+flowchart LR
+    kcm["Kubernetes (external-provisioner, csi-resizer)"] -->|"unix socket"| ctl["rawstor-csi-controller"]
+    kubelet["kubelet"] -->|"unix socket"| node["rawstor-csi-node"]
+    ctl --> py1["pyrawstor"] --> mds["rawstor-mds"]
+    mds -. "places chunks" .-> ost["rawstor-ost / file://"]
+    node -->|"systemd-run, vdpa dev add"| sd["systemd on the host"]
+    sd --> vduse["rawstor-vduse-UUID.service"]
+    vduse --> py2["pyrawstor"] --> mds
+    vduse -->|"/dev/vdX"| node
+```
+
+```mermaid
+sequenceDiagram
+    participant K as kubelet
+    participant N as rawstor-csi-node
+    participant S as systemd (host)
+    participant V as rawstor-vduse
+    participant M as rawstor-mds
+
+    K->>N: NodeStageVolume(LOCATION/UUID)
+    N->>S: systemd-run rawstor-vduse-UUID.service
+    S->>V: start
+    V->>V: /dev/vduse/UUID, in-flight log
+    N->>S: vdpa dev add name UUID mgmtdev vduse
+    S-->>N: /dev/vdX
+    N->>N: blkid, mkfs if blank, mount /stage
+    K->>N: NodePublishVolume
+    N->>N: bind mount /stage to /target (ro if read-only)
+```
+
 ## Status
 
 Legend: ✅ implemented · 🟡 partial · ❌ not implemented yet. *Stage* is a

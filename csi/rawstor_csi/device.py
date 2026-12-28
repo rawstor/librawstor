@@ -59,18 +59,23 @@ def _find_block(vid):
 
 
 def _show(vid, prop):
+    """The property of the unit, None if systemd cannot be asked."""
     r = _host("systemctl", "show", "-p", prop, "--value",
               _unit(vid) + ".service", check=False)
+    if r.returncode:
+        return None
     return r.stdout.strip()
 
 
 def _state(vid):
-    return _show(vid, "ActiveState") or "inactive"
+    """The ActiveState of the unit, None if it cannot be asked. A query that
+    failed is not a unit that is not there: the owner is kept on it."""
+    return _show(vid, "ActiveState")
 
 
 def _main_pid(vid):
     try:
-        return int(_show(vid, "MainPID")) or None
+        return int(_show(vid, "MainPID") or 0) or None
     except ValueError:
         return None
 
@@ -184,7 +189,10 @@ def _attach(vid, insecure, extra_args):
     _check_owner(vid)
     _set_owner(vid)
     started = False
-    if _state(vid) not in RUNNING:
+    state = _state(vid)
+    if state is None:
+        raise DeviceError(f"cannot query {_unit(vid)}.service")
+    if state not in RUNNING:
         try:
             _start(vid, insecure, extra_args)
             started = True
@@ -230,7 +238,8 @@ def _detach(vid):
     # A unit that is not there is already stopped; one that stays up keeps the
     # device's owner, so no other target gets a device its backend still serves.
     _host("systemctl", "stop", _unit(vid) + ".service", check=False)
-    if _state(vid) in RUNNING:
+    state = _state(vid)
+    if state is None or state in RUNNING:
         raise DeviceError(f"{_unit(vid)} did not stop")
     _forget(vid)
 
