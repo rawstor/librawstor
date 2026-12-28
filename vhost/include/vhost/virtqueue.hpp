@@ -176,6 +176,9 @@ private:
      * signalled_used_valid, which starts false for the same reason.
      */
     bool _signalled_used_valid;
+    bool _notify_pending;
+    uint16_t _notify_old_idx;
+    std::vector<std::unique_ptr<DescChain>> _chain_pool;
 
     /*
      * This virtqueue's in-flight log (see set_inflight()), or nullptr.
@@ -283,6 +286,8 @@ public:
         _enable_count(0),
         _kick_armed(false),
         _signalled_used_valid(false),
+        _notify_pending(false),
+        _notify_old_idx(0),
         _inflight_log(nullptr),
         _inflight_check_pending(false),
         _inflight_counter(0),
@@ -509,6 +514,8 @@ public:
      * immediately after it.
      */
     void notify(bool event_idx_negotiated);
+    void flush_notify() noexcept;
+    void recycle_chain(std::unique_ptr<DescChain> chain) noexcept;
 
     /**
      * Drain and process every descriptor chain currently available,

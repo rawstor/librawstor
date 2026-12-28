@@ -23,7 +23,9 @@
 #include <rawstor/target.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <bit>
 #include <exception>
 #include <future>
 #include <memory>
@@ -33,6 +35,7 @@
 #include <vector>
 
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 
 #define VIRTIO_BLK_SECTOR_BITS 9
@@ -161,6 +164,12 @@ public:
         rawstd_iovec_discard_back(
             &_in_iov, &_in_niov, sizeof(virtio_blk_inhdr)
         );
+    }
+
+    ~Request() {
+        if (_chain) {
+            _vq.recycle_chain(std::move(_chain));
+        }
     }
 
     inline VirtQueue& vq() noexcept { return _vq; }
@@ -375,6 +384,104 @@ void preadv(std::unique_ptr<Request> req) {
     rawstd::DetachedTask::rethrow_if_pending();
 }
 
+// Lock-free per-worker power-of-two bounce buffer pool for virtio-blk writes.
+// Eliminates per-request mmap/munmap + minor page faults on large (128K/1M) I/O
+// and heap churn on high-IOPS 4K writes.
+class BounceBufferPool {
+private:
+    static constexpr unsigned kMinShift = 12; // 4 KiB
+    static constexpr unsigned kMaxShift = 21; // 2 MiB
+    static constexpr size_t kMinSize = size_t{1} << kMinShift;
+    static constexpr size_t kMaxSize = size_t{1} << kMaxShift;
+    static constexpr size_t kNumClasses = kMaxShift - kMinShift + 1;
+    static constexpr size_t kMaxPoolBytes = size_t{48} << 20;
+
+    std::array<std::vector<uint8_t*>, kNumClasses> _buckets;
+    size_t _cached_bytes = 0;
+
+public:
+    ~BounceBufferPool() {
+        for (auto& bucket : _buckets) {
+            for (uint8_t* p : bucket) {
+                std::free(p);
+            }
+            bucket.clear();
+        }
+    }
+
+    static size_t round_capacity(size_t n) noexcept {
+        if (n == 0)
+            return 0;
+        if (n <= kMinSize)
+            return kMinSize;
+        if (n <= kMaxSize)
+            return std::bit_ceil(n);
+        return n;
+    }
+
+    uint8_t* acquire(size_t cap) noexcept {
+        if (cap == 0)
+            return nullptr;
+        if (cap <= kMaxSize) {
+            const size_t cls =
+                static_cast<size_t>(std::countr_zero(cap)) - kMinShift;
+            auto& bucket = _buckets[cls];
+            if (!bucket.empty()) {
+                uint8_t* p = bucket.back();
+                bucket.pop_back();
+                _cached_bytes -= cap;
+                return p;
+            }
+        }
+        void* raw_ptr = nullptr;
+        if (::posix_memalign(&raw_ptr, 4096, cap) != 0) {
+            return nullptr;
+        }
+        return static_cast<uint8_t*>(raw_ptr);
+    }
+
+    void release(uint8_t* p, size_t cap) noexcept {
+        if (p == nullptr)
+            return;
+        if (cap >= kMinSize && cap <= kMaxSize && std::has_single_bit(cap) &&
+            _cached_bytes + cap <= kMaxPoolBytes) {
+            const size_t cls =
+                static_cast<size_t>(std::countr_zero(cap)) - kMinShift;
+            try {
+                _buckets[cls].push_back(p);
+                _cached_bytes += cap;
+                return;
+            } catch (...) {
+            }
+        }
+        std::free(p);
+    }
+};
+
+struct BounceBuf {
+    uint8_t* ptr = nullptr;
+    size_t cap = 0;
+
+    static BounceBufferPool& pool() {
+        static thread_local BounceBufferPool p;
+        return p;
+    }
+
+    explicit BounceBuf(size_t size) noexcept :
+        cap(BounceBufferPool::round_capacity(size)) {
+        ptr = pool().acquire(cap);
+    }
+
+    ~BounceBuf() {
+        if (ptr) {
+            pool().release(ptr, cap);
+        }
+    }
+
+    BounceBuf(const BounceBuf&) = delete;
+    BounceBuf& operator=(const BounceBuf&) = delete;
+};
+
 rawstd::DetachedTask pwritev_task(std::unique_ptr<Request> req) {
     // Writeback caching (wce) means the guest is expected to issue an
     // explicit FLUSH when it needs durability; without it (write-through),
@@ -385,18 +492,18 @@ rawstd::DetachedTask pwritev_task(std::unique_ptr<Request> req) {
     // guarantee stable pages (e.g. PostgreSQL O_DIRECT WAL or page-cache
     // writeback can mutate guest RAM while I/O is in flight), which otherwise
     // causes wire Hash mismatch / EBADMSG disconnects and replica divergence.
-    std::unique_ptr<uint8_t[]> bounce(new (std::nothrow) uint8_t[size]);
-    if (!bounce) {
+    BounceBuf bounce(size);
+    if (size > 0 && !bounce.ptr) {
         rawstd_error("%s\n", strerror(ENOMEM));
         req->push(VIRTIO_BLK_S_IOERR, 0);
         co_return;
     }
-    rawstd_iovec_to_buf(req->out_iov(), req->out_niov(), 0, bounce.get(), size);
+    rawstd_iovec_to_buf(req->out_iov(), req->out_niov(), 0, bounce.ptr, size);
     size_t result = 0;
     int error = 0;
     try {
         result = co_await co_object_pwrite(
-            req->vq().object(), bounce.get(), size, req->offset(), sync
+            req->vq().object(), bounce.ptr, size, req->offset(), sync
         );
     } catch (const std::system_error& e) {
         error = e.code().value();
@@ -660,6 +767,7 @@ void VirtQueue::_run(
 
     while (!_stop_requested) {
         int res = rawio_wait(_queue);
+        flush_notify();
         // process_queue() is suppressed while a reopen is pending, so
         // _inflight only drains from here. Outside any dispatch of
         // _queue, so close_object()/open_object() may spin it.
@@ -784,7 +892,10 @@ void VirtQueue::complete_request(const DescChain& chain, uint32_t len) {
         log_chain(*log, chain);
     }
     push(head, len, log.get());
-    notify(_device->event_idx_negotiated());
+    if (!_notify_pending) {
+        _notify_old_idx = static_cast<uint16_t>(_used_idx - 1);
+        _notify_pending = true;
+    }
 
     --_inflight;
     _release_drain_waiters();

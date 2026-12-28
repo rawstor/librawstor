@@ -115,28 +115,6 @@ int kick_cb(ssize_t result, void* data) {
     return 0;
 }
 
-struct NotifyCtx {
-    uint64_t value;
-};
-
-int notify_cb(ssize_t result, void* data) {
-    std::unique_ptr<NotifyCtx> ctx(static_cast<NotifyCtx*>(data));
-
-    if (result < 0 && result != -ECANCELED) {
-        rawstd_error("vhost: call_fd write failed: %s\n", strerror(-result));
-        return 0;
-    }
-
-    if (result >= 0 && static_cast<size_t>(result) != sizeof(ctx->value)) {
-        rawstd_error("vhost: unexpected call_fd write size: %zd\n", result);
-        return 0;
-    }
-
-    rawstd_debug("vhost: notify: call_fd write completed\n");
-
-    return 0;
-}
-
 struct WakeCtx {
     VirtQueue* vq;
     char byte;
@@ -557,6 +535,7 @@ void VirtQueue::set_vring_addr(
      * risk should_notify() silently agreeing to skip it forever.
      */
     _signalled_used_valid = false;
+    _notify_pending = false;
 }
 
 void VirtQueue::_set_enabled(bool enabled) {
@@ -660,7 +639,16 @@ VirtQueue::_read_chain(uint16_t head, const AddressTranslator& translate) {
         throw std::runtime_error("vhost: descriptor head out of range");
     }
 
-    std::unique_ptr<DescChain> chain = std::make_unique<DescChain>();
+    std::unique_ptr<DescChain> chain;
+    if (!_chain_pool.empty()) {
+        chain = std::move(_chain_pool.back());
+        _chain_pool.pop_back();
+        chain->readable.clear();
+        chain->writable.clear();
+        chain->writable_gpa.clear();
+    } else {
+        chain = std::make_unique<DescChain>();
+    }
     chain->head = head;
 
     const vring_desc* table = nullptr;
@@ -899,18 +887,57 @@ void VirtQueue::notify(bool event_idx_negotiated) {
 
     rawstd_debug("vhost: notify: writing call_fd %d\n", _call_fd);
 
-    std::unique_ptr<NotifyCtx> ctx = std::make_unique<NotifyCtx>();
-    ctx->value = 1;
+    uint64_t one = 1;
+    ssize_t n = ::write(_call_fd, &one, sizeof(one));
+    if (n < 0 && errno != EAGAIN) {
+        rawstd_error("vhost: failed to notify call_fd: %s\n", strerror(errno));
+    }
+}
 
-    int res = rawio_write(
-        _queue, _call_fd, &ctx->value, sizeof(ctx->value), notify_cb, ctx.get()
-    );
-    if (res) {
-        rawstd_error("vhost: failed to notify call_fd: %s\n", strerror(-res));
+void VirtQueue::flush_notify() noexcept {
+    if (!_notify_pending) {
+        return;
+    }
+    _notify_pending = false;
+
+    if (_call_fd == -1 || _device == nullptr) {
         return;
     }
 
-    ctx.release();
+    const bool event_idx = _device->event_idx_negotiated();
+    __sync_synchronize();
+    bool need = false;
+    if (event_idx) {
+        bool was_valid = _signalled_used_valid;
+        _signalled_used_valid = true;
+        if (!was_valid) {
+            need = true;
+        } else {
+            uint16_t event = RAWSTD_LE16TOH(_ring.used_event());
+            uint16_t new_idx = _used_idx;
+            uint16_t old_idx = _notify_old_idx;
+            need = static_cast<uint16_t>(new_idx - event - 1) <
+                   static_cast<uint16_t>(new_idx - old_idx);
+        }
+    } else {
+        need = !(RAWSTD_LE16TOH(_ring.avail_flags()) &
+                 VRING_AVAIL_F_NO_INTERRUPT);
+    }
+    if (!need) {
+        return;
+    }
+
+    uint64_t one = 1;
+    ssize_t n = ::write(_call_fd, &one, sizeof(one));
+    if (n < 0 && errno != EAGAIN) {
+        rawstd_error("vhost: failed to notify call_fd: %s\n", strerror(errno));
+    }
+}
+
+void VirtQueue::recycle_chain(std::unique_ptr<DescChain> chain) noexcept {
+    if (chain && _chain_pool.size() < 512) {
+        _chain_pool.push_back(std::move(chain));
+    }
 }
 
 } // namespace vhost
