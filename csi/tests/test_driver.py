@@ -9,12 +9,16 @@ from rawstor_csi.proto import pb, pb_grpc
 class FakeStore:
     def __init__(self):
         self.sizes = {}
+        self.specs = {}
 
-    def size(self, vid):
-        return self.sizes.get(vid)
+    def info(self, vid):
+        if vid not in self.sizes:
+            return None
+        return self.sizes[vid], 1 << 20
 
     def create(self, vid, size, **spec):
         self.sizes[vid] = size
+        self.specs[vid] = spec
 
     def resize(self, vid, size):
         self.sizes[vid] = size
@@ -43,7 +47,7 @@ class TestDriver(unittest.TestCase):
         self.addCleanup(self.server.stop, None)
         self.addCleanup(self.channel.close)
 
-    def create(self, name="pvc-1", size=3 << 20, **kw):
+    def create(self, name="pvc-1", size=3 * (64 << 20), **kw):
         return self.ctl.CreateVolume(pb.CreateVolumeRequest(
             name=name, volume_capabilities=[mount_cap()],
             capacity_range=pb.CapacityRange(required_bytes=size), **kw))
@@ -58,15 +62,28 @@ class TestDriver(unittest.TestCase):
         b = self.create().volume
         self.assertEqual(a.volume_id, b.volume_id)
         self.assertTrue(a.volume_id.startswith("mds://mds:7776/"))
-        self.assertEqual(a.capacity_bytes, 3 << 20)
+        self.assertEqual(a.capacity_bytes, 3 * (64 << 20))
 
-    def test_size_is_rounded_up(self):
-        self.assertEqual(self.create(size=1).volume.capacity_bytes, 1 << 20)
+    def test_size_is_rounded_up_to_the_chunk(self):
+        self.assertEqual(self.create(size=1).volume.capacity_bytes, 64 << 20)
+
+    def test_default_volume_has_a_chunk_size(self):
+        vid = self.create().volume.volume_id
+        self.assertEqual(self.store.specs[vid]["chunk_size"], 64 << 20)
+
+    def test_content_source_is_refused(self):
+        with self.assertRaises(grpc.RpcError) as e:
+            self.ctl.CreateVolume(pb.CreateVolumeRequest(
+                name="x", volume_capabilities=[mount_cap()],
+                volume_content_source=pb.VolumeContentSource(
+                    snapshot=pb.VolumeContentSource.SnapshotSource(
+                        snapshot_id="s"))))
+        self.assertEqual(e.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
 
     def test_create_with_another_size_conflicts(self):
         self.create()
         with self.assertRaises(grpc.RpcError) as e:
-            self.create(size=5 << 20)
+            self.create(size=5 * (64 << 20))
         self.assertEqual(e.exception.code(), grpc.StatusCode.ALREADY_EXISTS)
 
     def test_multi_node_is_refused(self):
@@ -87,9 +104,9 @@ class TestDriver(unittest.TestCase):
         vid = self.create().volume.volume_id
         r = self.ctl.ControllerExpandVolume(pb.ControllerExpandVolumeRequest(
             volume_id=vid, capacity_range=pb.CapacityRange(
-                required_bytes=8 << 20)))
-        self.assertEqual(r.capacity_bytes, 8 << 20)
-        self.assertEqual(self.store.sizes[vid], 8 << 20)
+                required_bytes=5 * (64 << 20))))
+        self.assertEqual(r.capacity_bytes, 5 * (64 << 20))
+        self.assertEqual(self.store.sizes[vid], 5 * (64 << 20))
 
     def test_expand_missing(self):
         with self.assertRaises(grpc.RpcError) as e:
@@ -97,6 +114,65 @@ class TestDriver(unittest.TestCase):
                 volume_id="mds://mds:7776/none",
                 capacity_range=pb.CapacityRange(required_bytes=1 << 20)))
         self.assertEqual(e.exception.code(), grpc.StatusCode.NOT_FOUND)
+
+
+class TestNodePublish(unittest.TestCase):
+    """A read-only publish whose remount fails is not left writable."""
+
+    def setUp(self):
+        from unittest import mock
+
+        from rawstor_csi import node
+
+        self.node = node
+        self.calls = []
+        self.mounted = False
+        self.remount_fails = True
+
+        def run(*args):
+            self.calls.append(args)
+            r = mock.Mock(returncode=0, stdout="", stderr="")
+            if args[0] == "mount" and "remount,bind,ro" in args:
+                if self.remount_fails:
+                    r.returncode = 1
+                    r.stderr = "busy"
+                else:
+                    self.ro = True
+            elif args[0] == "mount":
+                self.mounted = True
+            elif args[0] == "umount":
+                self.mounted = False
+            elif args[0] == "mountpoint":
+                r.returncode = 0 if self.mounted else 1
+            elif args[0] == "findmnt":
+                r.stdout = "ro" if getattr(self, "ro", False) else "rw"
+            return r
+
+        patch = mock.patch.object(node, "_run", run)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def publish(self, target):
+        import tempfile  # noqa: F401
+
+        ctx = unittest.mock.Mock()
+        ctx.abort.side_effect = RuntimeError("aborted")
+        req = pb.NodePublishVolumeRequest(
+            volume_id="v", staging_target_path="/stage", target_path=target,
+            readonly=True, volume_capability=mount_cap())
+        return self.node.Node("n").NodePublishVolume(req, ctx)
+
+    def test_failed_remount_unmounts(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(RuntimeError):
+                self.publish(d + "/t")
+            self.assertFalse(self.mounted)
+            self.remount_fails = False
+            self.publish(d + "/t")
+            self.assertTrue(self.mounted)
+            self.assertTrue(self.ro)
 
 
 if __name__ == "__main__":

@@ -15,7 +15,7 @@ binds the device in for a raw block volume.
 
 | Option | Description |
 |--------|-------------|
-| `--endpoint` | gRPC endpoint: `unix:///path` or `host:port`. Default `unix:///csi/csi.sock`. |
+| `--endpoint` | gRPC endpoint, a Unix socket `unix:///path` (mode 0600): the calls act on the host as root and nothing authenticates a caller, so TCP is refused. Default `unix:///csi/csi.sock`. |
 | `--mode` | Services to serve. The controller needs only the MDS; the node needs `rawstor-vduse`, `vdpa` (iproute2) and root. Default `all`. |
 | `--node-id` | Node name reported to the orchestrator. Default: the host name. |
 | `--location` | Location of new volumes (`mds://host:port`), unless the storage class gives one. Default: `RAWSTOR_LOCATION`. |
@@ -39,14 +39,12 @@ The driver name is `csi.rawstor.io`. A ready deployment with the sidecars is in
 - The volume id is the object's target, `LOCATION/UUID`. The UUID is derived
   from the volume name, so a repeated `CreateVolume` finds its object and a
   different size for the same name is `ALREADY_EXISTS`.
-- Sizes are rounded up to 1 MiB.
 - Only single node access modes are supported: an object is open for writing
   on one host at a time (see [multiattach](multiattach.md)).
-- Expansion is online: the controller resizes the object, `rawstor-vduse`
-  needs `SIGHUP` to show the new size to the device, and the node grows an
-  `ext*` or `xfs` filesystem.
-- `rawstor-vduse` outlives the driver process, and the state of the ones the
-  node started is kept in `/run/rawstor-csi`.
+- Volumes are multiples of their chunk size, 64 MiB unless the storage class sets `chunk_size`, which is what lets them grow. A request with a snapshot or clone source is refused.
+- Expansion is online: the controller resizes the object, the node sends `SIGHUP` to `rawstor-vduse`, waits for the device to show the new size and grows an `ext*` or `xfs` filesystem.
+- `rawstor-vduse` outlives the driver process; the node keeps its PID and start time in `/run/rawstor-csi` and starts a new one for a device whose backend died.
+- A raw block volume is staged as the file `device` in the staging directory.
 
 ## Not implemented
 

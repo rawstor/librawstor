@@ -18,7 +18,7 @@ def parse(argv=None):
         prog="rawstor-csi", description="Rawstor CSI driver")
     p.add_argument(
         "--endpoint", default="unix:///csi/csi.sock",
-        help="gRPC endpoint, unix:///path or host:port")
+        help="gRPC endpoint, unix:///path")
     p.add_argument(
         "--mode", choices=("controller", "node", "all"), default="all",
         help="services to serve")
@@ -55,13 +55,17 @@ def build_server(args, store=None):
 
 def main(argv=None):
     args = parse(argv)
-    if args.endpoint.startswith("unix://"):
-        path = args.endpoint[len("unix://"):]
-        if os.path.exists(path):
-            os.unlink(path)
-        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    # The RPCs act on the host as root and nothing authenticates a caller, so
+    # the only transport is a Unix socket only the orchestrator can reach.
+    if not args.endpoint.startswith("unix://"):
+        raise SystemExit("rawstor-csi: the endpoint must be unix:///path")
+    path = args.endpoint[len("unix://"):]
+    os.makedirs(os.path.dirname(path) or ".", mode=0o700, exist_ok=True)
+    if os.path.exists(path):
+        os.unlink(path)
     server = build_server(args)
     server.add_insecure_port(args.endpoint)
+    os.chmod(path, 0o600)
     server.start()
     server.wait_for_termination()
 

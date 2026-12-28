@@ -4,7 +4,7 @@ import os
 import grpc
 
 from .proto import pb, pb_grpc
-from .store import round_up, volume_id
+from .store import ALIGN, DEFAULT_CHUNK_SIZE, round_up, volume_id
 
 DEFAULT_SIZE = 1 << 30
 SUPPORTED_ACCESS = (
@@ -26,11 +26,12 @@ def check_capabilities(caps):
     return None
 
 
-def requested_size(rng):
-    size = rng.required_bytes or DEFAULT_SIZE
-    if rng.limit_bytes and round_up(size) > rng.limit_bytes:
+def requested_size(rng, align=ALIGN):
+    """The size to make the volume, None if the limit leaves no room."""
+    size = round_up(rng.required_bytes or DEFAULT_SIZE, align)
+    if rng.limit_bytes and size > rng.limit_bytes:
         return None
-    return round_up(size)
+    return size
 
 
 class Controller(pb_grpc.ControllerServicer):
@@ -48,7 +49,7 @@ class Controller(pb_grpc.ControllerServicer):
         return location
 
     def _spec(self, params, context):
-        spec = {"width": 1}
+        spec = {"width": 1, "chunk_size": DEFAULT_CHUNK_SIZE}
         try:
             for key in ("width", "chunk_size", "stripe_width"):
                 if key in params:
@@ -76,20 +77,27 @@ class Controller(pb_grpc.ControllerServicer):
         why = check_capabilities(request.volume_capabilities)
         if why:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, why)
-        size = requested_size(request.capacity_range)
-        if size is None:
+        if request.HasField("volume_content_source"):
             context.abort(
-                grpc.StatusCode.OUT_OF_RANGE, "limit_bytes is below the size")
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "snapshots and clones are not supported")
         params = dict(request.parameters)
         location = self._location(params, context)
         spec = self._spec(params, context)
+        # A volume is a multiple of its chunk size, which is what lets it grow.
+        size = requested_size(request.capacity_range, spec["chunk_size"] or ALIGN)
+        if size is None:
+            context.abort(
+                grpc.StatusCode.OUT_OF_RANGE, "limit_bytes is below the size")
         vid = volume_id(location, request.name)
 
         try:
-            have = self._store.size(vid)
-            if have is None:
+            found = self._store.info(vid)
+            if found is None:
                 self._store.create(vid, size, **spec)
                 have = size
+            else:
+                have = found[0]
         except OSError as e:
             context.abort(grpc.StatusCode.INTERNAL, f"create failed: {e}")
         if have != size:
@@ -113,14 +121,16 @@ class Controller(pb_grpc.ControllerServicer):
         if not request.volume_id:
             context.abort(
                 grpc.StatusCode.INVALID_ARGUMENT, "volume_id is required")
-        size = requested_size(request.capacity_range)
-        if size is None:
-            context.abort(
-                grpc.StatusCode.OUT_OF_RANGE, "limit_bytes is below the size")
         try:
-            have = self._store.size(request.volume_id)
-            if have is None:
+            found = self._store.info(request.volume_id)
+            if found is None:
                 context.abort(grpc.StatusCode.NOT_FOUND, "no such volume")
+            have, chunk = found
+            size = requested_size(request.capacity_range, chunk or ALIGN)
+            if size is None:
+                context.abort(
+                    grpc.StatusCode.OUT_OF_RANGE,
+                    "limit_bytes is below the size")
             if size > have:
                 self._store.resize(request.volume_id, size)
                 have = size

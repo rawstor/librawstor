@@ -7,6 +7,8 @@ from . import device
 from .controller import check_capabilities
 from .proto import pb, pb_grpc
 
+BLOCK_FILE = "device"
+
 
 def _run(*args):
     return subprocess.run(args, capture_output=True, text=True)
@@ -20,6 +22,11 @@ def _source(path):
     """The device a mount point is on."""
     r = _run("findmnt", "-n", "-o", "SOURCE", path)
     return r.stdout.strip() or None
+
+
+def _read_only(path):
+    r = _run("findmnt", "-n", "-o", "OPTIONS", path)
+    return "ro" in r.stdout.strip().split(",")
 
 
 def _fstype(node):
@@ -59,13 +66,15 @@ class Node(pb_grpc.NodeServicer):
             node = device.attach(
                 request.volume_id, insecure=self._insecure,
                 extra_args=self._vduse_args)
-            os.makedirs(os.path.dirname(stage), exist_ok=True)
             if cap.HasField("block"):
-                # The staging path is a file the device is bound onto.
-                if not _mounted(stage):
-                    if not os.path.exists(stage):
-                        open(stage, "a").close()
-                    self._check(_run("mount", "--bind", node, stage))
+                # The staging path is a directory; the device is bound onto a
+                # file inside it, which publish binds in turn.
+                os.makedirs(stage, exist_ok=True)
+                bound = os.path.join(stage, BLOCK_FILE)
+                if not _mounted(bound):
+                    if not os.path.exists(bound):
+                        open(bound, "a").close()
+                    self._check(_run("mount", "--bind", node, bound))
             else:
                 os.makedirs(stage, exist_ok=True)
                 if not _mounted(stage):
@@ -91,10 +100,13 @@ class Node(pb_grpc.NodeServicer):
                    staging_target_path=request.staging_target_path)
         stage = request.staging_target_path
         try:
+            bound = os.path.join(stage, BLOCK_FILE)
+            if os.path.exists(bound):
+                if _mounted(bound):
+                    self._check(_run("umount", bound))
+                os.unlink(bound)
             if os.path.exists(stage) and _mounted(stage):
                 self._check(_run("umount", stage))
-            if os.path.isfile(stage):
-                os.unlink(stage)
             device.detach(request.volume_id)
         except (device.DeviceError, OSError, RuntimeError) as e:
             context.abort(grpc.StatusCode.INTERNAL, str(e))
@@ -108,19 +120,27 @@ class Node(pb_grpc.NodeServicer):
         if why:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, why)
         target = request.target_path
+        block = request.volume_capability.HasField("block")
+        source = request.staging_target_path
+        if block:
+            source = os.path.join(source, BLOCK_FILE)
         try:
-            if request.volume_capability.HasField("block"):
+            if block:
                 if not os.path.exists(target):
                     os.makedirs(os.path.dirname(target), exist_ok=True)
                     open(target, "a").close()
             else:
                 os.makedirs(target, exist_ok=True)
             if not _mounted(target):
-                self._check(_run(
-                    "mount", "--bind", request.staging_target_path, target))
-                if request.readonly:
-                    self._check(_run(
-                        "mount", "-o", "remount,bind,ro", target))
+                self._check(_run("mount", "--bind", source, target))
+            if request.readonly and not _read_only(target):
+                # A retry after a remount that failed finds the bind and
+                # makes it read-only; one that fails again leaves nothing
+                # mounted.
+                r = _run("mount", "-o", "remount,bind,ro", target)
+                if r.returncode:
+                    _run("umount", target)
+                    raise RuntimeError(r.stderr.strip())
         except (OSError, RuntimeError) as e:
             context.abort(grpc.StatusCode.INTERNAL, str(e))
         return pb.NodePublishVolumeResponse()
@@ -145,6 +165,9 @@ class Node(pb_grpc.NodeServicer):
                    volume_path=request.volume_path)
         try:
             device.reload(request.volume_id)
+            node = device.block_node(request.volume_id)
+            if node and request.capacity_range.required_bytes:
+                device.wait_size(node, request.capacity_range.required_bytes)
             src = _source(request.volume_path)
             if src and not request.volume_capability.HasField("block"):
                 fstype = _fstype(src)
@@ -152,7 +175,7 @@ class Node(pb_grpc.NodeServicer):
                     self._check(_run("resize2fs", src))
                 elif fstype == "xfs":
                     self._check(_run("xfs_growfs", request.volume_path))
-        except (OSError, RuntimeError) as e:
+        except (device.DeviceError, OSError, RuntimeError) as e:
             context.abort(grpc.StatusCode.INTERNAL, str(e))
         return pb.NodeExpandVolumeResponse(
             capacity_bytes=request.capacity_range.required_bytes)
