@@ -13,10 +13,12 @@
 #include <rawstor/target.h>
 
 #include <fcntl.h>
+#include <linux/magic.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -356,15 +358,32 @@ Device::Device(
         std::memcpy(devcfg->config, &config, config_size);
 
         _inflight_lock = std::make_unique<InflightLock>(
-            "/run/rawstor/vduse", std::string(_name_buf) + ".lock"
+            "/run/rawstor-vduse", std::string(_name_buf) + ".lock"
         );
-        struct stat existing;
-        const std::string sys_path =
-            std::string("/sys/class/vduse/") + _name_buf;
-        if (stat(sys_path.c_str(), &existing) == 0) {
-            _reattached = true;
-        } else if (errno != ENOENT) {
+        // Pin the real sysfs class directory before interpreting ENOENT as
+        // an absent device: an unavailable sysfs must not erase live state.
+        int class_fd = open("/sys/class/vduse", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (class_fd == -1) {
             RAWSTD_THROW_ERRNO();
+        }
+        struct statfs filesystem;
+        if (fstatfs(class_fd, &filesystem)) {
+            int error = errno;
+            close(class_fd);
+            RAWSTD_THROW_SYSTEM_ERROR(error);
+        }
+        if (filesystem.f_type != SYSFS_MAGIC) {
+            close(class_fd);
+            RAWSTD_THROW_SYSTEM_ERROR(ENODEV);
+        }
+        struct stat existing;
+        int found = fstatat(class_fd, _name_buf, &existing, 0);
+        int error = errno;
+        close(class_fd);
+        if (found == 0) {
+            _reattached = true;
+        } else if (error != ENOENT) {
+            RAWSTD_THROW_SYSTEM_ERROR(error);
         }
         // Prepare recoverable state before publishing a fresh kernel device.
         // A crash at any later point leaves a complete log for reattachment.
@@ -767,7 +786,7 @@ void Device::_enable_queue(size_t index, bool resume) {
 
 void Device::_open_inflight() {
     _inflight = std::make_unique<InflightLog>(
-        "/run/rawstor/vduse", std::string(_name_buf) + ".inflight", _vqs.size(),
+        "/run/rawstor-vduse", std::string(_name_buf) + ".inflight", _vqs.size(),
         static_cast<uint16_t>(_queue_size), _reattached
     );
 }

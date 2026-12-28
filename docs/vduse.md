@@ -122,7 +122,7 @@ kernel's VDUSE message timeout (`/sys/class/vduse/UUID/msg_timeout`, 30 s
 by default), after which the kernel marks the device broken. Requests in
 flight during a crash are resubmitted too: every request is logged, in
 the same format as vhost-user's in-flight memory, in
-`/run/rawstor/vduse/UUID.inflight`, a file that outlives the process but
+`/run/rawstor-vduse/UUID.inflight`, a file that outlives the process but
 not a reboot (which takes the VDUSE device with it anyway), and is removed
 along with the device. A reattached device keeps the virtqueue count and
 queue size it was created with, so `--num-queues` and `--queue-size` must
@@ -148,12 +148,12 @@ template unit and a udev rule granting the `rawstor` system user/group
 (shared with `rawstor-ost`/`rawstor-vhost`) access to `/dev/vduse/control`
 and the device nodes it creates under `/dev/vduse/`. The package also
 installs `/usr/lib/tmpfiles.d/rawstor-vduse.conf`: at boot and package
-configuration it creates `/run/rawstor` as `root:root` mode `0755` and
-`/run/rawstor/vduse` as `rawstor:rawstor` mode `0700`. There is no timed
-cleanup or `RuntimeDirectory=` removal: logs survive backend stops and
-restarts while their kernel devices exist.
+configuration it creates `/run/rawstor-vduse` as `rawstor:rawstor` mode
+`0700`. This directory is independent of vhost's `/run/rawstor`. There is
+no timed cleanup or `RuntimeDirectory=` removal: logs survive backend
+stops and restarts while their kernel devices exist.
 
-The in-flight directory is fixed at `/run/rawstor/vduse`; there is no
+The in-flight directory is fixed at `/run/rawstor-vduse`; there is no
 environment override. It must already exist, must not be a symlink, must
 be owned by the backend's effective UID, and must have no group or other
 permission bits; the backend refuses an insecure directory. Standalone
@@ -161,11 +161,10 @@ users must provision it before launching the backend. On a host without
 packaged instances, a root-run backend can use a root-owned directory:
 
 ```sh
-sudo install -d -m 0755 -o root -g root /run/rawstor
-sudo install -d -m 0700 -o root -g root /run/rawstor/vduse
+sudo install -d -m 0700 -o root -g root /run/rawstor-vduse
 ```
 
-For an unprivileged standalone backend, provision the child directory with
+For an unprivileged standalone backend, provision the directory with
 that user's UID and group instead. All instances sharing the directory
 must run as its owner; do not change ownership while devices are live.
 When overriding the packaged service's `User=`/`Group=`, also override

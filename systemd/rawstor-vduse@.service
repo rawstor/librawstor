@@ -29,7 +29,7 @@ NotifyAccess=main
 # manipulation of unit files". Whatever user/group you pick needs access to
 # /dev/vduse/control -- see the udev rule this package installs
 # (udev/60-rawstor-vduse.rules), which grants it to the "rawstor" group.
-# It must also own /run/rawstor/vduse with mode 0700; configure a matching
+# It must also own /run/rawstor-vduse with mode 0700; configure a matching
 # /etc/tmpfiles.d/rawstor-vduse.conf override before creating any devices.
 User=rawstor
 Group=rawstor
@@ -99,7 +99,7 @@ RestartSec=2
 RestartPreventExitStatus=66 77 78
 ProtectSystem=strict
 # tmpfiles.d provisions this private state directory; keep logs across stops.
-ReadWritePaths=/run/rawstor/vduse
+ReadWritePaths=/run/rawstor-vduse
 ProtectHome=true
 PrivateTmp=true
 NoNewPrivileges=true

@@ -12,7 +12,7 @@ namespace vduse {
  * yet completed, laid out exactly as vhost-user's in-flight memory
  * (libvhost-user's VuVirtqInflight, split ring only). VDUSE has no
  * equivalent of its own, so Device keeps these in a file under
- * /run/rawstor/vduse that outlives the process: a restarted rawstor-vduse
+ * /run/rawstor-vduse that outlives the process: a restarted rawstor-vduse
  * reattaching to the same device resubmits whatever its previous instance left
  * in flight -- see VirtQueue::set_inflight().
  */
