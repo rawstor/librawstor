@@ -5860,9 +5860,10 @@ TEST(MirrorOstTest, reads_round_robin_across_in_sync_copies) {
     Queue queue(16);
     rawstor::tests::Server server1(8846, 256);
     rawstor::tests::Server server2(8847, 256);
-    std::string target =
-        "ost://127.0.0.1:8846/00000000-0000-7000-8000-0000000000c4,"
-        "ost://127.0.0.1:8847/00000000-0000-7000-8000-0000000000c4";
+    std::string target = rawstor::tests::loc("ost", 8846) +
+                         "/00000000-0000-7000-8000-0000000000c4," +
+                         rawstor::tests::loc("ost", 8847) +
+                         "/00000000-0000-7000-8000-0000000000c4";
     const RawstorFrameMetaPayload legacy = clean_legacy_meta();
 
     {
