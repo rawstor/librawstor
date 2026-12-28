@@ -5421,10 +5421,16 @@ Chunk::_watch_meta(size_t idx, std::unique_ptr<BackgroundGuard>& guard) {
         try {
             co_await rawstd::any(2, [&](size_t task) -> rawstd::Task<bool> {
                 if (task == 0) {
-                    auto metas =
-                        co_await backend->meta(id, offset, RawstdUUID{});
-                    if (!metas.empty()) {
-                        answer = metas.front();
+                    try {
+                        auto metas =
+                            co_await backend->meta(id, offset, RawstdUUID{});
+                        if (!metas.empty()) {
+                            answer = metas.front();
+                        }
+                    } catch (...) {
+                        // Finish the race even on failure so the watchdog
+                        // is cancelled and the next probe can retry promptly.
+                        error = std::current_exception();
                     }
                     co_return true;
                 }
