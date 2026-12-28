@@ -11,7 +11,9 @@
 #endif
 
 #include <rawstd/exitcode.h>
+#include <rawstd/gpp.hpp>
 #include <rawstd/logging.hpp>
+#include <rawstd/notify.h>
 #include <rawstd/pipe.hpp>
 #include <rawstd/uri.hpp>
 #include <rawstd/uuid.h>
@@ -324,23 +326,34 @@ void ost(
     }
     std::vector<std::thread> threads;
     threads.reserve(workers);
+    std::atomic<unsigned int> starting{workers};
+    auto ready = [&starting]() {
+        if (starting.fetch_sub(1) == 1) {
+            int res = rawstd_notify_ready();
+            if (res < 0) {
+                RAWSTD_THROW_SYSTEM_ERROR(-res);
+            }
+        }
+    };
     for (unsigned int i = 0; i < workers; i++) {
         // wake_fd is only borrowed here: wake_read_fds stays alive (and
         // owns it) in this function's own scope for as long as any
         // thread might still be running, since the loop below joins
         // every one of them before this function returns -- Server never
         // closes it, see its own constructor doc comment.
-        threads.emplace_back([&errors, i, queue_size, fd = listen_fd.get(),
-                              location, gate, meta_cache, members_changed,
+        threads.emplace_back([&errors, &ready, i, queue_size,
+                              fd = listen_fd.get(), location, gate, meta_cache,
+                              members_changed,
                               wake_fd = wake_read_fds[i].get()]() {
             try {
                 rawstor::ostserver::Server s(
                     queue_size, fd, location, wake_fd, gate, meta_cache,
                     members_changed
                 );
-                s.loop();
+                s.loop(ready);
             } catch (...) {
                 errors[i] = std::current_exception();
+                kill(getpid(), SIGTERM);
             }
         });
     }

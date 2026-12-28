@@ -162,7 +162,7 @@ public:
     // arrives on wake_fd, an interrupting signal is observed directly
     // (best-effort fallback for a Server without a wake_fd), or a genuine
     // error occurs.
-    void loop();
+    void loop(const std::function<void()>& ready = {});
 };
 
 } // namespace ostserver

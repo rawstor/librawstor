@@ -4,6 +4,7 @@
 
 #include <rawstd/gpp.hpp>
 #include <rawstd/logging.h>
+#include <rawstd/notify.h>
 #include <rawstd/socket.h>
 
 #include <rawstor/rawstor.h>
@@ -202,6 +203,10 @@ Server::~Server() {
 }
 
 void Server::loop() {
+    int notified = rawstd_notify_ready();
+    if (notified < 0) {
+        RAWSTD_THROW_SYSTEM_ERROR(-notified);
+    }
     rawstd_info("Listening %s\n", _socket_path.c_str());
 
     int fd = ::accept(_fd, NULL, NULL);

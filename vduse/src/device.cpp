@@ -7,6 +7,7 @@
 #include <rawstd/coro.hpp>
 #include <rawstd/gpp.hpp>
 #include <rawstd/logging.h>
+#include <rawstd/notify.h>
 #include <rawstd/socket.h>
 
 #include <rawstor/target.h>
@@ -670,11 +671,7 @@ void Device::_enable_queue(size_t index, bool resume) {
     vduse_vq_info info = {};
     info.index = static_cast<uint32_t>(index);
     if (ioctl(_fd, VDUSE_VQ_GET_INFO, &info)) {
-        rawstd_error(
-            "vduse: failed to get vq[%zu] info: %s\n", index, strerror(errno)
-        );
-        errno = 0;
-        return;
+        RAWSTD_THROW_ERRNO();
     }
 
     if (!info.ready) {
@@ -706,25 +703,16 @@ void Device::_enable_queue(size_t index, bool resume) {
 
     int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (fd == -1) {
-        rawstd_error(
-            "vduse: failed to create kick_fd for vq[%zu]: %s\n", index,
-            strerror(errno)
-        );
-        errno = 0;
-        return;
+        RAWSTD_THROW_ERRNO();
     }
 
     vduse_vq_eventfd ev = {};
     ev.index = static_cast<uint32_t>(index);
     ev.fd = fd;
     if (ioctl(_fd, VDUSE_VQ_SETUP_KICKFD, &ev)) {
-        rawstd_error(
-            "vduse: failed to set up kick_fd for vq[%zu]: %s\n", index,
-            strerror(errno)
-        );
-        errno = 0;
+        int error = errno;
         close(fd);
-        return;
+        RAWSTD_THROW_SYSTEM_ERROR(error);
     }
 
     // Ownership of `fd` passes to the VirtQueue's own thread from here;
@@ -1088,6 +1076,13 @@ void Device::loop() {
         _config_stale = true;
         _flush_config();
         _start_dataplane(true);
+        // Commands are applied in order on each worker. Waiting for its state
+        // reply acknowledges the queue setup before announcing readiness.
+        for (size_t i = 0; i < _vqs.size(); ++i) {
+            if (_vqs_enabled[i]) {
+                (void)_vqs[i]->get_vq_state();
+            }
+        }
     }
 
     dispatch_loop(_queue, _fd, *this);
@@ -1098,6 +1093,10 @@ void Device::loop() {
         _resize_task();
     }
     rawstd::DetachedTask::rethrow_if_pending();
+    int notified = rawstd_notify_ready();
+    if (notified < 0) {
+        RAWSTD_THROW_SYSTEM_ERROR(-notified);
+    }
 
     while (!_stop_requested) {
         int res = rawio_wait(_queue);

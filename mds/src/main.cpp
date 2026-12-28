@@ -12,7 +12,9 @@
 #include <rawtls/ca.hpp>
 
 #include <rawstd/exitcode.h>
+#include <rawstd/gpp.hpp>
 #include <rawstd/logging.hpp>
+#include <rawstd/notify.h>
 #include <rawstd/pipe.hpp>
 #include <rawstd/uri.hpp>
 #include <rawstd/uuid.h>
@@ -599,13 +601,22 @@ void mds(
             }
         });
     }
+    std::atomic<unsigned int> starting{workers};
+    auto ready = [&starting]() {
+        if (starting.fetch_sub(1) == 1) {
+            int res = rawstd_notify_ready();
+            if (res < 0) {
+                RAWSTD_THROW_SYSTEM_ERROR(-res);
+            }
+        }
+    };
     for (unsigned int i = 0; i < workers; i++) {
-        threads.emplace_back([&errors, &store, i, queue_size,
+        threads.emplace_back([&errors, &store, &ready, i, queue_size,
                               fd = listen_fd.get(),
                               wake_fd = wake_pipes[i].read_fd()]() {
             try {
                 rawstor::mdsserver::Server s(queue_size, fd, store, wake_fd);
-                s.loop();
+                s.loop(ready);
             } catch (...) {
                 errors[i] = std::current_exception();
                 // Wakes the sigwait() below: this is the only thread not

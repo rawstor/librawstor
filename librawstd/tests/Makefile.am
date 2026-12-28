@@ -21,6 +21,7 @@ test_all_SOURCES = test_caspaxos.cpp \
                    test_iovec.cpp \
                    test_list.cpp \
                    test_mempool.cpp \
+                   test_notify.cpp \
                    test_pipe.cpp \
                    test_ringbuf.cpp \
                    test_socket.cpp \
