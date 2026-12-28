@@ -26,7 +26,8 @@ typedef struct RawstdHashState RawstdHashState;
 
 RawstdHashState* rawstd_hash_create(void);
 void rawstd_hash_delete(RawstdHashState* state);
-void rawstd_hash_update_iov(
+void rawstd_hash_update(RawstdHashState* state, const void* buf, size_t size);
+void rawstd_hash_updatev(
     RawstdHashState* state, const struct iovec* iov, unsigned int niov
 );
 uint64_t rawstd_hash_digest(const RawstdHashState* state);

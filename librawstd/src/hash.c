@@ -101,14 +101,22 @@ void rawstd_hash_delete(RawstdHashState* state) {
 #endif
 }
 
-void rawstd_hash_update_iov(
+void rawstd_hash_update(RawstdHashState* state, const void* buf, size_t size) {
+#ifdef RAWSTOR_WITH_LIBXXHASH
+    XXH3_64bits_update((XXH3_state_t*)state, buf, size);
+#else
+    (void)state;
+    (void)buf;
+    (void)size;
+#endif
+}
+
+void rawstd_hash_updatev(
     RawstdHashState* state, const struct iovec* iov, unsigned int niov
 ) {
 #ifdef RAWSTOR_WITH_LIBXXHASH
     for (unsigned int i = 0; i < niov; ++i) {
-        XXH3_64bits_update(
-            (XXH3_state_t*)state, iov[i].iov_base, iov[i].iov_len
-        );
+        rawstd_hash_update(state, iov[i].iov_base, iov[i].iov_len);
     }
 #else
     (void)state;

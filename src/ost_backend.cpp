@@ -55,7 +55,7 @@ public:
                 RAWSTD_THROW_SYSTEM_ERROR(ENOMEM);
             }
         }
-        rawstd_hash_update_iov(_state, iov, niov);
+        rawstd_hash_updatev(_state, iov, niov);
     }
 
     uint64_t digest() const noexcept {
