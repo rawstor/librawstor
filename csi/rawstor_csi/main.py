@@ -26,7 +26,7 @@ def version():
         return "unknown"
 
 
-def _common(prog, desc, argv):
+def _common(prog, desc):
     p = argparse.ArgumentParser(prog=prog, description=desc)
     p.add_argument(
         "--endpoint", default="unix:///csi/csi.sock",
@@ -39,8 +39,7 @@ def _common(prog, desc, argv):
 
 
 def parse_controller(argv=None):
-    p = _common(
-        "rawstor-csi-controller", "Rawstor CSI controller", argv)
+    p = _common("rawstor-csi-controller", "Rawstor CSI controller")
     p.add_argument(
         "--location", default=os.environ.get("RAWSTOR_LOCATION"),
         help="default location of new volumes")
@@ -48,7 +47,7 @@ def parse_controller(argv=None):
 
 
 def parse_node(argv=None):
-    p = _common("rawstor-csi-node", "Rawstor CSI node", argv)
+    p = _common("rawstor-csi-node", "Rawstor CSI node")
     p.add_argument("--node-id", default=socket.gethostname())
     return p.parse_args(argv)
 

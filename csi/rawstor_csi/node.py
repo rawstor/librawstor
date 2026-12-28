@@ -4,7 +4,7 @@ import subprocess
 import grpc
 
 from . import device
-from .controller import GROWABLE, MULTI_NODE_READER, READ_ONLY, check_capabilities
+from .controller import MULTI_NODE_READER, READ_ONLY, check_capabilities
 from .proto import pb, pb_grpc
 
 BLOCK_FILE = "device"
@@ -112,10 +112,6 @@ class Node(pb_grpc.NodeServicer):
                 os.makedirs(stage, exist_ok=True)
                 if not _mounted(stage):
                     fstype = cap.mount.fs_type or "ext4"
-                    if fstype not in GROWABLE:
-                        context.abort(
-                            grpc.StatusCode.INVALID_ARGUMENT,
-                            f"unsupported file system {fstype}")
                     mode = cap.access_mode.mode
                     reader = mode in READ_ONLY
                     if not _fstype(node):

@@ -73,13 +73,6 @@ def _state(vid):
     return _show(vid, "ActiveState")
 
 
-def _main_pid(vid):
-    try:
-        return int(_show(vid, "MainPID") or 0) or None
-    except ValueError:
-        return None
-
-
 def _owner(vid):
     """The target the device of the object UUID was attached for, None if
     there is none."""
@@ -124,48 +117,18 @@ def _locked(vid):
         yield
 
 
-def _serving(vid):
-    """Whether the backend holds the VDUSE device open and has its in-flight
-    log mapped. Only the mapping shows the backend got past checking the log;
-    a log file left by an earlier backend does not count, as only this
-    process's own mappings are read. Whether the mapped log is the old one or
-    a new one made because the old one was lost is not told."""
-    pid = _main_pid(vid)
-    if pid is None:
-        return False
-    uid = object_uuid(vid)
-    device = "/dev/vduse/" + uid
-    log = f"/dev/shm/rawstor-vduse-{uid}.inflight"
-    opened = set()
-    mapped = set()
-    try:
-        for fd in os.listdir(f"/proc/{pid}/fd"):
-            try:
-                opened.add(os.readlink(f"/proc/{pid}/fd/{fd}"))
-            except OSError:
-                pass
-        with open(f"/proc/{pid}/maps") as f:
-            for line in f:
-                parts = line.split(maxsplit=5)
-                if len(parts) == 6:
-                    mapped.add(parts[5].strip().removesuffix(" (deleted)"))
-    except OSError:
-        return False
-    # An open log descriptor is not enough: the backend opens the log before
-    # it checks and maps it, and goes on without it if that fails.
-    return device in opened and log in mapped
-
-
 def _start(vid, insecure, extra_args):
     cmd = [
         "systemd-run", "--quiet", "--collect", "--unit", _unit(vid),
         "--description", f"rawstor-vduse for {vid}",
+        "-p", "Type=notify", "-p", "NotifyAccess=main",
+        "-p", f"TimeoutStartSec={int(ATTACH_TIMEOUT)}",
         "-p", "Restart=always", "-p", "RestartSec=2",
         "-p", f"RestartPreventExitStatus={NO_RETRY}",
         "-p", "User=rawstor", "-p", "Group=rawstor",
         "-p", "LimitMEMLOCK=infinity", "-p", "LimitNOFILE=65536",
         "-p", "NoNewPrivileges=yes", "-p", "ProtectSystem=strict",
-        "-p", "ProtectHome=yes",
+        "-p", "ProtectHome=yes", "-p", "ReadWritePaths=/run/rawstor-vduse",
     ]
     # The TLS settings and the tuning knobs of this process are the backend's.
     for key, value in os.environ.items():
@@ -211,11 +174,9 @@ def _attach(vid, insecure, extra_args):
             except DeviceError:
                 # rawstor-vduse has not created its device yet.
                 pass
-        # A device left on the bus by a backend that went away is there before
-        # the new one serves it, so it is only handed out once the backend
-        # holds it.
+        # Type=notify becomes active only after backend recovery and setup.
         node = _find_block(vid)
-        if node and _serving(vid):
+        if node and _state(vid) == "active":
             return node
         time.sleep(0.2)
     if started and not os.path.isdir(_vdpa_dir(vid)):

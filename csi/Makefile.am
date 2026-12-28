@@ -1,6 +1,6 @@
 AM_CFLAGS =
 
-SOURCES = \
+WHEEL_SOURCES = \
     rawstor_csi/__init__.py \
     rawstor_csi/controller.py \
     rawstor_csi/device.py \
@@ -10,24 +10,26 @@ SOURCES = \
     rawstor_csi/proto.py \
     rawstor_csi/store.py \
     proto/csi.proto \
-    deploy/rawstor-csi.yaml \
-    tests/__init__.py \
-    tests/test_driver.py \
-    config.py \
     MANIFEST.in \
     pyproject.toml \
     setup.py
+
+SOURCES = $(WHEEL_SOURCES) \
+    config.py \
+    deploy/rawstor-csi.yaml \
+    tests/__init__.py \
+    tests/test_capacity.py \
+    tests/test_driver.py
 
 
 # The sources are built in the build directory, which is also where the gRPC
 # stubs of proto/csi.proto are generated: the source directory of a distcheck
 # is read-only.
-$(builddir)/sources-stamp:
+$(builddir)/sources-stamp: $(addprefix $(srcdir)/,$(WHEEL_SOURCES))
 	@if [ "$(srcdir)" != "$(builddir)" ]; then \
 	    cp -fR --no-preserve=mode \
 	        $(srcdir)/rawstor_csi \
 	        $(srcdir)/proto \
-	        $(srcdir)/tests \
 	        $(srcdir)/MANIFEST.in \
 	        $(srcdir)/pyproject.toml \
 	        $(srcdir)/setup.py \
@@ -35,7 +37,7 @@ $(builddir)/sources-stamp:
 	fi
 	touch $@
 
-$(builddir)/build-stamp: $(SOURCES) $(builddir)/sources-stamp
+$(builddir)/build-stamp: config.py $(builddir)/sources-stamp
 	$(PYTHON) -m build --wheel --no-isolation \
 	    --outdir $(builddir)/dist $(builddir)
 	touch $@
@@ -61,6 +63,9 @@ all-local: $(builddir)/build-stamp
 endif
 
 test: $(builddir)/build-stamp
+	@if [ "$(srcdir)" != "$(builddir)" ]; then \
+	    cp -fR --no-preserve=mode $(srcdir)/tests .; \
+	fi
 	$(PYTHON) -m unittest discover -s $(builddir)/tests -t $(builddir)
 
 clean-local:

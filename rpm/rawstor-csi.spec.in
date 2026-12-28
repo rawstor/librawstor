@@ -8,8 +8,6 @@ License: LGPL
 URL: https://github.com/rawstor/librawstor
 Source0: librawstor-@PACKAGE_VERSION@.tar.gz
 
-BuildRequires: librawstor-devel >= @PACKAGE_VERSION_MAJOR@.@PACKAGE_VERSION_MINOR@.0
-BuildRequires: librawstor-devel < @PACKAGE_VERSION_MAJOR@.@PACKAGE_VERSION_MINOR_NEXT@.0
 BuildRequires: python3-devel
 BuildRequires: sqlite-devel
 BuildRequires: python3-rpm-macros
@@ -65,8 +63,7 @@ of every volume runs as a systemd unit of the host.
 %autosetup -n librawstor-@PACKAGE_VERSION@
 
 %build
-# Only csi/config.py is needed from this -- librawstor itself is already
-# installed via the librawstor-devel BuildRequires above.
+# Configure generates csi/config.py; building the driver does not need librawstor.
 %configure --without-liburing --without-rdma --without-libxxhash --disable-tests
 
 %install

@@ -20,10 +20,6 @@ def object_uuid(vid):
     return vid.rstrip("/").rsplit("/", 1)[-1]
 
 
-def object_location(vid):
-    return vid.rstrip("/").rsplit("/", 1)[0]
-
-
 def default_chunk_size(size):
     """A chunk size that keeps a volume to about CHUNKS_PER_VOLUME chunks
     but wastes little on a small one: a volume is a multiple of its chunk."""

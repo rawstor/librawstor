@@ -64,8 +64,8 @@ group of features shipped together.
 | Node topology, accessible topology per volume | 2 | ❌ | — |
 | Volume health and metrics | 2 | ❌ | — |
 | Volume statistics in the MDS | 2 | ❌ | — |
-| Backend readiness signal from `rawstor-vduse` | 2 | ❌ | [Known limits](#known-limits) |
-| A backend that reattached with a lost in-flight log | 2 | ❌ | `rawstor-vduse` starts with an empty log, the node cannot tell |
+| Native backend readiness notification | 1 | ✅ | `rawstor-vduse` sends `READY=1`; systemd `Type=notify` exposes readiness as `ActiveState=active` |
+| Strict recovery of an existing VDUSE device | 1 | ✅ | `rawstor-vduse` refuses to start with a missing or invalid in-flight log; see [VDUSE recovery](vduse.md#notes) |
 
 ## Usage
 
@@ -99,6 +99,13 @@ plugin's environment, the TLS settings included, goes to the unit. So the
 backend outlives the plugin and its pod, systemd restarts it and its output is
 in the host's journal.
 
+The backend's readiness interface is systemd notification: `rawstor-vduse`
+sends `READY=1` after initialization and recovery. With `Type=notify` and
+`NotifyAccess=main`, systemd keeps the unit activating until that notification;
+`ActiveState=active` is the readiness signal. The node waits separately for
+the kernel's block device to appear. Backend readiness does not require
+inspecting its process descriptors, memory mappings or recovery files.
+
 In a container the host's `systemctl`, `systemd-run` and `vdpa` are reached
 with `nsenter` into PID 1 when `RAWSTOR_CSI_NSENTER=1`; the pod then has to be
 privileged with `hostPID`. The TLS files the unit reads are the host's own
@@ -108,9 +115,13 @@ The host needs the packages `rawstor-vduse` and `iproute2`, and `systemd`.
 ## TLS
 
 Both the controller and `rawstor-vduse`, which the node starts, need the
-[TLS settings](configuration.md#tls) (`RAWSTOR_TLS_*`) in their environment:
-the manifest mounts them from the `rawstor-tls` secret. Without TLS, pass
-`--insecure` to the driver, which passes it on.
+[TLS settings](configuration.md#tls) (`RAWSTOR_TLS_*`) in their environment.
+The manifest mounts the `rawstor-tls` secret into the controller pod only.
+The node forwards backend TLS settings to the host unit; their paths refer to
+files provisioned on each host in `/etc/rawstor/tls`, readable by `rawstor`,
+not to files in the node pod. Provision and rotate those host files separately
+from the controller's secret. Without TLS, pass `--insecure` to both driver
+programs; the node passes it on to the backend.
 
 ## Storage class parameters
 
@@ -118,7 +129,7 @@ the manifest mounts them from the `rawstor-tls` secret. Without TLS, pass
 |-----------|---------|
 | `location` | Location of the volume, overriding `--location`. |
 | `width` | Copies of every chunk. Default `1`. |
-| `chunk_size` | Chunk size in bytes; `0` is one chunk. |
+| `chunk_size` | Positive chunk size in bytes; `0` is rejected because CSI volumes must support expansion. |
 | `stripe_width` | Stripe width of the placement. |
 | `failure_domain` | `dc`, `row`, `rack`, `server` or `ost`. |
 
@@ -150,9 +161,14 @@ the manifest mounts them from the `rawstor-tls` secret. Without TLS, pass
 - Expansion is online: the controller resizes the object, the node sends
   `SIGHUP` to `rawstor-vduse`, waits for the device to show the new size and
   grows an `ext*` or `xfs` filesystem.
-- The backend outlives the plugin and its pod, and its in-flight log in
-  `/dev/shm` is the host's, so a replaced node pod finds both. The node keeps
-  which target each device was made for in `/run/rawstor-csi`.
+- The backend outlives the plugin and its pod. Its in-flight log is
+  `/run/rawstor-vduse/UUID.inflight`, in a private host directory provisioned
+  by the backend package's tmpfiles configuration as `rawstor:rawstor` mode
+  `0700`. The host service owns recovery; the node pod does not mount this
+  directory. Reattaching an existing device requires its valid log: a missing
+  or invalid log aborts startup without reporting readiness, rather than
+  replacing recovery state. Never delete or replace a live device's log.
+  The node keeps which target each device was made for in `/run/rawstor-csi`.
 - Two volumes whose objects have the same UUID at different locations cannot
   be attached to one node: the second stage and unstage fail until the first
   is unstaged, even if its backend died. Attach and detach of an object are
@@ -161,13 +177,9 @@ the manifest mounts them from the `rawstor-tls` secret. Without TLS, pass
 
 ## Known limits
 
-- `rawstor-vduse` has no readiness signal: the node takes a backend as
-  serving once it holds the VDUSE device and has its in-flight log mapped. A
-  backend that reattached after losing its log starts with an empty one, and
-  the node cannot tell. The log is in `/dev/shm`, where another local user
-  could plant a file under its name before the backend maps it.
-- A claim gets at least one MiB and up to a whole chunk more than its
-  requested size, which a PVC quota does not count.
+- Positive capacity requests below one MiB are rejected rather than silently
+  inflated. Larger requests are rounded up to a whole chunk, subject to the
+  requested limit; that alignment overhead is not counted by PVC quota.
 
 ## Not implemented
 

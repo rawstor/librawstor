@@ -46,11 +46,23 @@ def check_capabilities(caps):
     return None
 
 
-def requested_size(rng, align=ALIGN):
-    """The size to make the volume, None if the limit leaves no room."""
-    size = round_up(rng.required_bytes or DEFAULT_SIZE, align)
-    if rng.limit_bytes and size > rng.limit_bytes:
-        return None
+def requested_size(rng, context, align=ALIGN, default=DEFAULT_SIZE):
+    """Choose an aligned size in the range without inflating tiny claims."""
+    required, limit = rng.required_bytes, rng.limit_bytes
+    if required < 0 or limit < 0:
+        context.abort(grpc.StatusCode.INVALID_ARGUMENT,
+                      "capacity bytes must not be negative")
+    if 0 < required < ALIGN:
+        context.abort(grpc.StatusCode.INVALID_ARGUMENT,
+                      f"required_bytes must be at least {ALIGN}")
+    wanted = required or min(default, limit or default)
+    size = round_up(wanted, align)
+    if limit and size > limit:
+        # With no lower bound, choose a smaller aligned size below the limit.
+        size = limit // align * align if not required else 0
+    if size < ALIGN:
+        context.abort(grpc.StatusCode.OUT_OF_RANGE,
+                      "capacity range leaves no room for an aligned volume")
     return size
 
 
@@ -104,28 +116,31 @@ class Controller(pb_grpc.ControllerServicer):
         params = dict(request.parameters)
         location = self._location(params, context)
         spec = self._spec(params, context)
+        size = requested_size(request.capacity_range, context)
         # A volume is a multiple of its chunk size, which is what lets it grow.
-        wanted = request.capacity_range.required_bytes or DEFAULT_SIZE
-        spec.setdefault("chunk_size", default_chunk_size(wanted))
-        size = requested_size(request.capacity_range, spec["chunk_size"] or ALIGN)
-        if size is None:
-            context.abort(
-                grpc.StatusCode.OUT_OF_RANGE, "limit_bytes is below the size")
+        spec.setdefault("chunk_size", default_chunk_size(size))
+        if spec["chunk_size"] <= 0:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT,
+                          "chunk_size must be positive")
         vid = volume_id(location, request.name)
 
         try:
             found = self._store.info(vid)
             if found is None:
+                size = requested_size(request.capacity_range, context,
+                                      spec["chunk_size"])
                 self._store.create(vid, size, **spec)
                 have = size
             else:
                 have = found[0]
+                rng = request.capacity_range
+                if (have < rng.required_bytes or
+                        (rng.limit_bytes and have > rng.limit_bytes)):
+                    context.abort(
+                        grpc.StatusCode.ALREADY_EXISTS,
+                        f"volume exists outside the capacity range: {have}")
         except OSError as e:
             context.abort(grpc.StatusCode.INTERNAL, f"create failed: {e}")
-        if have != size:
-            context.abort(
-                grpc.StatusCode.ALREADY_EXISTS,
-                f"volume exists with another size: {have}")
         return pb.CreateVolumeResponse(volume=pb.Volume(
             volume_id=vid, capacity_bytes=have))
 
@@ -148,11 +163,12 @@ class Controller(pb_grpc.ControllerServicer):
             if found is None:
                 context.abort(grpc.StatusCode.NOT_FOUND, "no such volume")
             have, chunk = found
-            size = requested_size(request.capacity_range, chunk or ALIGN)
-            if size is None:
-                context.abort(
-                    grpc.StatusCode.OUT_OF_RANGE,
-                    "limit_bytes is below the size")
+            size = requested_size(request.capacity_range, context,
+                                  chunk or ALIGN, default=have)
+            if (request.capacity_range.limit_bytes and
+                    have > request.capacity_range.limit_bytes):
+                context.abort(grpc.StatusCode.OUT_OF_RANGE,
+                              "existing size exceeds limit_bytes")
             if size > have:
                 self._store.resize(request.volume_id, size)
                 have = size

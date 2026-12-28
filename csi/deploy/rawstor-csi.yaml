@@ -142,6 +142,8 @@ spec:
             # rawstor-vduse and vdpa are the host's: the driver reaches them
             # through PID 1's namespaces.
             - {name: RAWSTOR_CSI_NSENTER, value: "1"}
+            # TLS paths forwarded to the backend refer to host-owned files,
+            # provisioned separately from the controller's rawstor-tls secret.
             - {name: RAWSTOR_TLS_TRUST_DOMAIN, value: "cluster.example"}
             - {name: RAWSTOR_TLS_CERT, value: /etc/rawstor/tls/tls.crt}
             - {name: RAWSTOR_TLS_KEY, value: /etc/rawstor/tls/tls.key}
@@ -151,9 +153,6 @@ spec:
             - {name: socket, mountPath: /csi}
             - {name: kubelet, mountPath: /var/lib/kubelet, mountPropagation: Bidirectional}
             - {name: dev, mountPath: /dev}
-            # rawstor-vduse keeps the log of its requests in flight here; it
-            # runs on the host and outlives the pod, as the device does.
-            - {name: shm, mountPath: /dev/shm}
             - {name: sys, mountPath: /sys}
             - {name: run, mountPath: /run/rawstor-csi}
         - name: registrar
@@ -168,6 +167,5 @@ spec:
         - {name: kubelet, hostPath: {path: /var/lib/kubelet, type: Directory}}
         - {name: registration, hostPath: {path: /var/lib/kubelet/plugins_registry, type: Directory}}
         - {name: dev, hostPath: {path: /dev}}
-        - {name: shm, hostPath: {path: /dev/shm}}
         - {name: sys, hostPath: {path: /sys}}
         - {name: run, hostPath: {path: /run/rawstor-csi, type: DirectoryOrCreate}}

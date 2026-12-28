@@ -66,7 +66,8 @@ class TestDriver(unittest.TestCase):
         self.assertEqual(a.capacity_bytes, 3 * (1 << 20))
 
     def test_size_is_rounded_up_to_the_chunk(self):
-        self.assertEqual(self.create(size=1).volume.capacity_bytes, 1 << 20)
+        self.assertEqual(self.create(size=(1 << 20) + 1).volume.capacity_bytes,
+                         2 << 20)
 
     def test_default_volume_has_a_chunk_size(self):
         vid = self.create().volume.volume_id
@@ -276,7 +277,6 @@ class TestDevice(unittest.TestCase):
                 mock.patch.object(device, "_host", self.host),
                 mock.patch.object(device, "_vdpa_dir", lambda v: self.dir.name),
                 mock.patch.object(device, "_find_block", lambda v: "/dev/vda"),
-                mock.patch.object(device, "_serving", lambda v: True),
                 mock.patch.object(device, "ATTACH_TIMEOUT", 1.0)):
             patch.start()
             self.addCleanup(patch.stop)
@@ -291,12 +291,18 @@ class TestDevice(unittest.TestCase):
         run = self.host.ran("systemd-run")[0]
         self.assertIn(f"rawstor-vduse-{UID}", run)
         self.assertIn("Restart=always", run)
+        self.assertIn("Type=notify", run)
+        self.assertIn("NotifyAccess=main", run)
+        self.assertIn("ReadWritePaths=/run/rawstor-vduse", run)
         self.assertEqual(run[-2:], ("--insecure", f"mds://a:1/{UID}"))
         self.assertEqual(self.owner(), f"mds://a:1/{UID}")
 
     def test_attach_does_not_start_a_unit_that_runs(self):
+        from unittest import mock
+
         self.host.state = "activating"
-        self.device.attach(f"mds://a:1/{UID}")
+        with mock.patch.object(self.device, "_state", side_effect=["activating", "active"]):
+            self.device.attach(f"mds://a:1/{UID}")
         self.assertEqual(self.host.ran("systemd-run"), [])
 
     def test_unit_gets_the_rawstor_settings_but_not_the_drivers(self):
@@ -354,10 +360,11 @@ class TestDevice(unittest.TestCase):
     def test_attach_timeout_leaves_an_existing_device_alone(self):
         from unittest import mock
 
-        with mock.patch.object(self.device, "_serving", lambda v: False):
+        self.host.state = "activating"
+        with mock.patch.object(self.device, "_state", lambda v: "activating"):
             with self.assertRaises(self.device.DeviceError):
                 self.device.attach(f"mds://a:1/{UID}")
-        self.assertEqual(self.host.state, "active")
+        self.assertEqual(self.host.state, "activating")
         self.assertEqual(self.host.ran("vdpa"), [])
         self.assertEqual(self.owner(), f"mds://a:1/{UID}")
 
@@ -366,7 +373,7 @@ class TestDevice(unittest.TestCase):
         from unittest import mock
 
         gone = f"{self.dir.name}/gone"
-        with mock.patch.object(self.device, "_serving", lambda v: False), \
+        with mock.patch.object(self.device, "_find_block", lambda v: None), \
                 mock.patch.object(self.device, "_vdpa_dir", lambda v: gone):
             with self.assertRaises(self.device.DeviceError):
                 self.device.attach(f"mds://a:1/{UID}")
