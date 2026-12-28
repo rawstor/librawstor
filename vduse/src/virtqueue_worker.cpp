@@ -266,33 +266,68 @@ void flush_barrier_finish_one(
     }
 
     VirtQueue* requester = barrier->requester;
-    requester->post_run([barrier]() {
-        int error = barrier->error.load(std::memory_order_relaxed);
-        if (error != 0) {
-            rawstd_error("%s\n", strerror(error));
-            barrier->req->push(VIRTIO_BLK_S_IOERR, 0);
-            return;
-        }
-        rawstd_debug("vduse: flush completed\n");
-        barrier->req->push(VIRTIO_BLK_S_OK, 0);
-    });
+    try {
+        requester->post_run([barrier]() {
+            int error = barrier->error.load(std::memory_order_relaxed);
+            if (error != 0) {
+                rawstd_error("%s\n", strerror(error));
+                barrier->req->push(VIRTIO_BLK_S_IOERR, 0);
+                return;
+            }
+            rawstd_debug("vduse: flush completed\n");
+            barrier->req->push(VIRTIO_BLK_S_OK, 0);
+        });
+    } catch (const std::exception& e) {
+        // A failed requester cannot publish a completion. Its device is
+        // already stopping; keep the failure local to that device.
+        rawstd_warning("vduse: flush requester failed: %s\n", e.what());
+    }
 }
+
+// A foreign flush reports in even when its queued command is discarded before
+// execution. The queued callback and, once started, its coroutine share this
+// token. Only the last owner can abandon it.
+struct FlushPart {
+    std::shared_ptr<FlushBarrier> barrier;
+    bool finished = false;
+
+    explicit FlushPart(std::shared_ptr<FlushBarrier> value) :
+        barrier(std::move(value)) {}
+
+    void finish(int error) {
+        if (!finished) {
+            finished = true;
+            flush_barrier_finish_one(barrier, error);
+        }
+    }
+
+    ~FlushPart() {
+        if (!finished) {
+            try {
+                finish(ECANCELED);
+            } catch (const std::exception& e) {
+                rawstd_warning(
+                    "vduse: flush cancellation failed: %s\n", e.what()
+                );
+            }
+        }
+    }
+};
 
 // A foreign queue's own share of the fan-out: flush *its* object, then
 // report in. A DetachedTask since rawstor_object_flush() is async and
 // this runs from inside a RunTask -- like every VirtQueue::_apply()
 // overload, that must return promptly so drain_commands() can move on
 // to the next queued command.
-rawstd::DetachedTask flush_object_task(
-    std::shared_ptr<FlushBarrier> barrier, RawstorObject* object
-) {
+rawstd::DetachedTask
+flush_object_task(std::shared_ptr<FlushPart> part, RawstorObject* object) {
     int error = 0;
     try {
         co_await co_object_flush(object);
     } catch (const std::system_error& e) {
         error = e.code().value();
     }
-    flush_barrier_finish_one(std::move(barrier), error);
+    part->finish(error);
 }
 
 // process_queue() (the only caller of process_request(), a few frames
@@ -396,9 +431,15 @@ rawstd::DetachedTask flush_task(std::unique_ptr<Request> req) {
     // never posts to `requester` itself (see post_run()'s own doc
     // comment for why that would deadlock this very call).
     for (VirtQueue* vq : others) {
-        vq->post_run([vq, barrier]() {
-            flush_object_task(barrier, vq->object());
-        });
+        auto part = std::make_shared<FlushPart>(barrier);
+        try {
+            vq->post_run([vq, part]() {
+                flush_object_task(part, vq->object());
+            });
+        } catch (const std::exception&) {
+            // The token reports cancellation when posting to a dead worker
+            // fails, just as when a queued command is later discarded.
+        }
     }
 
     int error = 0;

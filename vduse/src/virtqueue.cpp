@@ -319,12 +319,16 @@ void VirtQueue::_fail(std::exception_ptr error) {
     if (_device != nullptr) {
         _device->worker_failed(error);
     }
-    std::lock_guard lock(_cmd_mutex);
-    _worker_error = error;
-    _stop_requested = true;
-    // Destroy reply slots so callers already waiting on this worker wake up.
-    // New commands see the stored error instead of waiting for a dead worker.
-    _cmds.clear();
+    std::deque<Command> discarded;
+    {
+        std::lock_guard lock(_cmd_mutex);
+        _worker_error = error;
+        _stop_requested = true;
+        discarded.swap(_cmds);
+    }
+    // Destroy callbacks outside the command lock: cancellation may post a
+    // completion to another queue (or discover that this queue also failed).
+    discarded.clear();
     _pending_pauses.clear();
 }
 
