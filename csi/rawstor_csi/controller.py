@@ -1,0 +1,142 @@
+import errno
+import os
+
+import grpc
+
+from .proto import pb, pb_grpc
+from .store import round_up, volume_id
+
+DEFAULT_SIZE = 1 << 30
+SUPPORTED_ACCESS = (
+    pb.VolumeCapability.AccessMode.SINGLE_NODE_WRITER,
+    pb.VolumeCapability.AccessMode.SINGLE_NODE_SINGLE_WRITER,
+    pb.VolumeCapability.AccessMode.SINGLE_NODE_READER_ONLY,
+)
+
+
+def check_capabilities(caps):
+    """None if every capability can be served, else why not."""
+    if not caps:
+        return "volume capabilities are required"
+    for cap in caps:
+        if cap.access_mode.mode not in SUPPORTED_ACCESS:
+            return "only single node access modes are supported"
+        if not cap.HasField("block") and not cap.HasField("mount"):
+            return "an access type is required"
+    return None
+
+
+def requested_size(rng):
+    size = rng.required_bytes or DEFAULT_SIZE
+    if rng.limit_bytes and round_up(size) > rng.limit_bytes:
+        return None
+    return round_up(size)
+
+
+class Controller(pb_grpc.ControllerServicer):
+    def __init__(self, store, default_location=None):
+        self._store = store
+        self._default_location = default_location or os.environ.get(
+            "RAWSTOR_LOCATION")
+
+    def _location(self, params, context):
+        location = params.get("location") or self._default_location
+        if not location:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "no location: set the location parameter or RAWSTOR_LOCATION")
+        return location
+
+    def _spec(self, params, context):
+        spec = {"width": 1}
+        try:
+            for key in ("width", "chunk_size", "stripe_width"):
+                if key in params:
+                    spec[key] = int(params[key])
+            if "failure_domain" in params:
+                spec["failure_domain"] = params["failure_domain"]
+        except ValueError:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT, "invalid storage class parameter")
+        return spec
+
+    def ControllerGetCapabilities(self, request, context):
+        types = (
+            pb.ControllerServiceCapability.RPC.CREATE_DELETE_VOLUME,
+            pb.ControllerServiceCapability.RPC.EXPAND_VOLUME,
+        )
+        return pb.ControllerGetCapabilitiesResponse(capabilities=[
+            pb.ControllerServiceCapability(
+                rpc=pb.ControllerServiceCapability.RPC(type=t))
+            for t in types])
+
+    def CreateVolume(self, request, context):
+        if not request.name:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "name is required")
+        why = check_capabilities(request.volume_capabilities)
+        if why:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, why)
+        size = requested_size(request.capacity_range)
+        if size is None:
+            context.abort(
+                grpc.StatusCode.OUT_OF_RANGE, "limit_bytes is below the size")
+        params = dict(request.parameters)
+        location = self._location(params, context)
+        spec = self._spec(params, context)
+        vid = volume_id(location, request.name)
+
+        try:
+            have = self._store.size(vid)
+            if have is None:
+                self._store.create(vid, size, **spec)
+                have = size
+        except OSError as e:
+            context.abort(grpc.StatusCode.INTERNAL, f"create failed: {e}")
+        if have != size:
+            context.abort(
+                grpc.StatusCode.ALREADY_EXISTS,
+                f"volume exists with another size: {have}")
+        return pb.CreateVolumeResponse(volume=pb.Volume(
+            volume_id=vid, capacity_bytes=have))
+
+    def DeleteVolume(self, request, context):
+        if not request.volume_id:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT, "volume_id is required")
+        try:
+            self._store.remove(request.volume_id)
+        except OSError as e:
+            context.abort(grpc.StatusCode.INTERNAL, f"remove failed: {e}")
+        return pb.DeleteVolumeResponse()
+
+    def ControllerExpandVolume(self, request, context):
+        if not request.volume_id:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT, "volume_id is required")
+        size = requested_size(request.capacity_range)
+        if size is None:
+            context.abort(
+                grpc.StatusCode.OUT_OF_RANGE, "limit_bytes is below the size")
+        try:
+            have = self._store.size(request.volume_id)
+            if have is None:
+                context.abort(grpc.StatusCode.NOT_FOUND, "no such volume")
+            if size > have:
+                self._store.resize(request.volume_id, size)
+                have = size
+        except OSError as e:
+            code = (grpc.StatusCode.INVALID_ARGUMENT if e.errno == errno.EINVAL
+                    else grpc.StatusCode.INTERNAL)
+            context.abort(code, f"resize failed: {e}")
+        # The node has the filesystem to grow; a block volume needs nothing.
+        return pb.ControllerExpandVolumeResponse(
+            capacity_bytes=have, node_expansion_required=True)
+
+    def ValidateVolumeCapabilities(self, request, context):
+        if check_capabilities(request.volume_capabilities):
+            return pb.ValidateVolumeCapabilitiesResponse()
+        return pb.ValidateVolumeCapabilitiesResponse(
+            confirmed=pb.ValidateVolumeCapabilitiesResponse.Confirmed(
+                volume_context=request.volume_context,
+                volume_capabilities=request.volume_capabilities,
+                parameters=request.parameters))

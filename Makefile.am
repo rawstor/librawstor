@@ -56,7 +56,8 @@ deb/python3-rawstor/changelog: $(srcdir)/ChangeLog.md $(srcdir)/.github/tools/de
 	MAINTAINER="$(MAINTAINER)" $(srcdir)/.github/tools/deb-changelog.sh rawstor $(PACKAGE_VERSION_SHORT) $(PACKAGE_VERSION) $(srcdir)/ChangeLog.md $(srcdir)/changelog-authors.tsv > $@
 
 
-EXTRA_DIST = deb/librawstor/compat \
+EXTRA_DIST = csi \
+             deb/librawstor/compat \
              deb/librawstor/format \
              deb/librawstor/librawstor.install \
              deb/librawstor/librawstor-dev.install \
