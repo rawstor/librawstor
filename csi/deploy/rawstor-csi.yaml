@@ -141,6 +141,9 @@ spec:
             - {name: socket, mountPath: /csi}
             - {name: kubelet, mountPath: /var/lib/kubelet, mountPropagation: Bidirectional}
             - {name: dev, mountPath: /dev}
+            # rawstor-vduse keeps the log of its requests in flight here; it
+            # has to outlive the pod, as the device it serves does.
+            - {name: shm, mountPath: /dev/shm}
             - {name: sys, mountPath: /sys}
             - {name: run, mountPath: /run/rawstor-csi}
             - {name: tls, mountPath: /etc/rawstor/tls, readOnly: true}
@@ -156,6 +159,7 @@ spec:
         - {name: kubelet, hostPath: {path: /var/lib/kubelet, type: Directory}}
         - {name: registration, hostPath: {path: /var/lib/kubelet/plugins_registry, type: Directory}}
         - {name: dev, hostPath: {path: /dev}}
+        - {name: shm, hostPath: {path: /dev/shm}}
         - {name: sys, hostPath: {path: /sys}}
         - {name: run, hostPath: {path: /run/rawstor-csi, type: DirectoryOrCreate}}
         - {name: tls, secret: {secretName: rawstor-tls}}

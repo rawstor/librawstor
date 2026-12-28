@@ -214,6 +214,24 @@ class TestDevice(unittest.TestCase):
             with self.assertRaises(device.DeviceError):
                 device._read_pid(f"mds://b:1/{uid}")
 
+    def test_dead_backend_keeps_its_owner(self):
+        import tempfile
+        from unittest import mock
+
+        from rawstor_csi import device
+
+        uid = "00000000-0000-0000-0000-000000000001"
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(device, "STATE_DIR", d), \
+                mock.patch.object(device, "_start_time", lambda pid: None):
+            with open(f"{d}/{uid}.pid", "w") as f:
+                f.write(f"1 7 mds://a:1/{uid}")
+            self.assertIsNone(device._read_pid(f"mds://a:1/{uid}"))
+            with self.assertRaises(device.DeviceError):
+                device.attach(f"mds://b:1/{uid}")
+            with self.assertRaises(device.DeviceError):
+                device.detach(f"mds://b:1/{uid}")
+
 
 if __name__ == "__main__":
     unittest.main()

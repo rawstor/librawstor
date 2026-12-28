@@ -2,6 +2,8 @@
 `rawstor-vduse` process serves it, `vdpa dev add` puts it on the vDPA bus and
 the kernel's virtio-vdpa driver turns it into a `/dev/vdX` node."""
 
+import contextlib
+import fcntl
 import glob
 import os
 import signal
@@ -47,45 +49,63 @@ def _start_time(pid):
         return None
 
 
-def _read_pid(vid):
-    """The PID of the rawstor-vduse this driver started, None if it is gone
-    or the PID now belongs to another process."""
+def _record(vid):
+    """(pid, start time, target) of the backend this driver started for the
+    object's UUID, None if it started none."""
     try:
         with open(_pidfile(vid)) as f:
             pid, started, target = f.read().split(maxsplit=2)
-        pid = int(pid)
+        return int(pid), started, target
     except (OSError, ValueError):
         return None
-    if _start_time(pid) != started:
+
+
+def _check_owner(vid):
+    """The device is named by the object UUID alone, so a target other than
+    the one it was made for cannot use it, dead backend or not, until it is
+    detached."""
+    rec = _record(vid)
+    if rec is not None and rec[2] != vid:
+        raise DeviceError(f"{object_uuid(vid)} is attached from {rec[2]}")
+
+
+def _read_pid(vid):
+    """The PID of the live rawstor-vduse this driver started for the object,
+    None if it is gone or the PID now belongs to another process."""
+    _check_owner(vid)
+    rec = _record(vid)
+    if rec is None or _start_time(rec[0]) != rec[1]:
         return None
-    if target != vid:
-        # The device is named by the object UUID alone, so another target
-        # with the same UUID cannot be attached beside it.
-        raise DeviceError(f"{object_uuid(vid)} is attached from {target}")
-    return pid
+    return rec[0]
+
+
+@contextlib.contextmanager
+def _locked(vid):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(os.path.join(STATE_DIR, object_uuid(vid) + ".lock"), "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
 
 
 def _serving(vid):
-    """Whether the backend holds the VDUSE device open, which it does once it
-    has created or taken over the device."""
+    """Whether the backend holds the VDUSE device and its in-flight log open.
+    A log left by an earlier backend does not count: only the current process
+    holding it shows it got past opening it."""
     pid = _read_pid(vid)
     if pid is None:
         return False
-    # The in-flight log is made once the device is set up.
-    if not os.path.exists(
-            f"/dev/shm/rawstor-vduse-{object_uuid(vid)}.inflight"):
-        return False
-    want = "/dev/vduse/" + object_uuid(vid)
+    uid = object_uuid(vid)
+    want = {"/dev/vduse/" + uid, f"/dev/shm/rawstor-vduse-{uid}.inflight"}
+    held = set()
     try:
         for fd in os.listdir(f"/proc/{pid}/fd"):
             try:
-                if os.readlink(f"/proc/{pid}/fd/{fd}") == want:
-                    return True
+                held.add(os.readlink(f"/proc/{pid}/fd/{fd}"))
             except OSError:
                 pass
     except OSError:
-        pass
-    return False
+        return False
+    return want <= held
 
 
 def _spawn(vid, insecure, extra_args):
@@ -102,7 +122,11 @@ def _spawn(vid, insecure, extra_args):
 def attach(vid, *, insecure=False, extra_args=()):
     """The block device node of the object. A device left on the bus by a
     backend that died is served again by a new one."""
-    os.makedirs(STATE_DIR, exist_ok=True)
+    with _locked(vid):
+        return _attach(vid, insecure, extra_args)
+
+
+def _attach(vid, insecure, extra_args):
     if _read_pid(vid) is None:
         _spawn(vid, insecure, extra_args)
     deadline = time.monotonic() + ATTACH_TIMEOUT
@@ -122,11 +146,17 @@ def attach(vid, *, insecure=False, extra_args=()):
         if node and _serving(vid):
             return node
         time.sleep(0.2)
-    detach(vid)
+    _detach(vid)
     raise DeviceError("the block device did not appear")
 
 
 def detach(vid):
+    with _locked(vid):
+        _detach(vid)
+
+
+def _detach(vid):
+    _check_owner(vid)
     if os.path.isdir(_vdpa_dir(vid)):
         _run("vdpa", "dev", "del", object_uuid(vid))
     pid = _read_pid(vid)
@@ -140,9 +170,10 @@ def detach(vid):
 
 def reload(vid):
     """Make rawstor-vduse read the size of the object again."""
-    pid = _read_pid(vid)
-    if pid is not None:
-        os.kill(pid, signal.SIGHUP)
+    with _locked(vid):
+        pid = _read_pid(vid)
+        if pid is not None:
+            os.kill(pid, signal.SIGHUP)
 
 
 def wait_size(node, size, timeout=ATTACH_TIMEOUT):
