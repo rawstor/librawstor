@@ -4,9 +4,35 @@
 
 #include <rawstor/rawstor.h>
 
+#include <sys/resource.h>
+
+#include <algorithm>
 #include <cstdlib>
 
+namespace {
+
+// The in-process servers and clients of one test keep hundreds of sockets
+// open at once; macOS starts a process with a soft limit of 256 descriptors.
+void raise_nofile_limit() {
+    struct rlimit lim;
+    if (getrlimit(RLIMIT_NOFILE, &lim) != 0) {
+        return;
+    }
+    rlim_t wanted = 4096;
+    if (lim.rlim_max != RLIM_INFINITY) {
+        wanted = std::min(wanted, lim.rlim_max);
+    }
+    if (lim.rlim_cur != RLIM_INFINITY && lim.rlim_cur < wanted) {
+        lim.rlim_cur = wanted;
+        setrlimit(RLIMIT_NOFILE, &lim);
+    }
+}
+
+} // namespace
+
 int main(int argc, char** argv) {
+    raise_nofile_limit();
+
     // Several regression tests here (e.g. OstIOTest.write_disconnect_
     // concurrent) script an in-process fake OST server around the exact,
     // deterministic sequence and timing of reconnect attempts
