@@ -597,6 +597,7 @@ TEST(ChunkTest, all_zero_aligned_pwrite_and_pwritev_use_write_zeroes) {
         .accepted = {},
         .stripe_width = 0,
         .failure_domain = 0,
+        .version_size = 0,
     };
 
     rawstor::tests::Session s(server);
