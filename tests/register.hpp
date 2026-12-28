@@ -44,22 +44,29 @@ inline RawstorObjectBallot above(const RawstorObjectMeta& meta) {
     return RawstorObjectBallot{counter + 1, 1};
 }
 
+// A concurrent writer can win the ballot between reading the record and
+// accepting, so the accept is retried with a fresh read.
+inline constexpr unsigned int FORCE_CONFIG_ATTEMPTS = 100;
+
 inline rawstd::Task<void> force_config(
     Slot& slot, const RawstdUUID& id, uint64_t offset, uint8_t member,
     rawstor::tests::Configuration config
 ) {
-    RawstorObjectMeta meta = (co_await slot.meta(id, offset)).front();
-    if (config.roles.empty()) {
-        config.roles.resize(member + 1);
-        config.roles[member] = meta.config.role;
+    for (unsigned int attempt = 0; attempt < FORCE_CONFIG_ATTEMPTS; ++attempt) {
+        RawstorObjectMeta meta = (co_await slot.meta(id, offset)).front();
+        if (config.roles.empty()) {
+            config.roles.resize(member + 1);
+            config.roles[member] = meta.config.role;
+        }
+        config.config.role = config.roles[member];
+        if (co_await slot.sync_accept(
+                id, offset, member, above(meta), RawstorObjectBallot{},
+                config.config, meta
+            )) {
+            co_return;
+        }
     }
-    config.config.role = config.roles[member];
-    if (!co_await slot.sync_accept(
-            id, offset, member, above(meta), RawstorObjectBallot{},
-            config.config, meta
-        )) {
-        RAWSTD_THROW_SYSTEM_ERROR(EAGAIN);
-    }
+    RAWSTD_THROW_SYSTEM_ERROR(EAGAIN);
 }
 
 // `target` addresses one chunk; `member` is a position in its meta().
@@ -67,18 +74,21 @@ inline rawstd::Task<void> force_config(
     rawio::Queue& queue, const Target& target, size_t member,
     rawstor::tests::Configuration config
 ) {
-    RawstorObjectMeta meta = (co_await target.meta(queue)).at(member);
-    if (config.roles.empty()) {
-        config.roles.resize(member + 1);
-        config.roles[member] = meta.config.role;
+    for (unsigned int attempt = 0; attempt < FORCE_CONFIG_ATTEMPTS; ++attempt) {
+        RawstorObjectMeta meta = (co_await target.meta(queue)).at(member);
+        if (config.roles.empty()) {
+            config.roles.resize(member + 1);
+            config.roles[member] = meta.config.role;
+        }
+        config.config.role = config.roles[member];
+        if (co_await target.sync_accept(
+                queue, member, above(meta), RawstorObjectBallot{},
+                config.config, meta
+            )) {
+            co_return;
+        }
     }
-    config.config.role = config.roles[member];
-    if (!co_await target.sync_accept(
-            queue, member, above(meta), RawstorObjectBallot{}, config.config,
-            meta
-        )) {
-        RAWSTD_THROW_SYSTEM_ERROR(EAGAIN);
-    }
+    RAWSTD_THROW_SYSTEM_ERROR(EAGAIN);
 }
 
 /*
