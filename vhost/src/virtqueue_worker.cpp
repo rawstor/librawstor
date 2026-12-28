@@ -753,14 +753,15 @@ void VirtQueue::_run(
         polled_ns = 0;
 
         if (poll_ns > 0 && !_stop_requested && !_paused && _object != nullptr &&
-            _pending_reopens.empty() && _enable_count > 0 && _ring.mapped()) {
+            _pending_reopens.empty() && _pending_vring_bases.empty() &&
+            _enable_count > 0 && _ring.mapped()) {
             _polling = true;
             set_kick_suppressed(true);
             uint64_t last_active = monotonic_ns();
             bool fatal = false;
             while (!_stop_requested && !_paused && _object != nullptr &&
-                   _pending_reopens.empty() && _enable_count > 0 &&
-                   _ring.mapped()) {
+                   _pending_reopens.empty() && _pending_vring_bases.empty() &&
+                   _enable_count > 0 && _ring.mapped()) {
                 bool active = false;
                 if (has_avail()) {
                     try {
@@ -798,7 +799,8 @@ void VirtQueue::_run(
             _polling = false;
             set_kick_suppressed(false);
             if (!fatal && !_stop_requested && !_paused && _object != nullptr &&
-                _pending_reopens.empty() && _enable_count > 0 && has_avail()) {
+                _pending_reopens.empty() && _pending_vring_bases.empty() &&
+                _enable_count > 0 && has_avail()) {
                 try {
                     process_queue();
                 } catch (const std::exception& e) {
@@ -808,6 +810,7 @@ void VirtQueue::_run(
                 }
             }
             flush_notify();
+            _release_drain_waiters();
             if (!fatal && !_stop_requested) {
                 handle_reopens();
             }

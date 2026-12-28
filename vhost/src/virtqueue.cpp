@@ -383,18 +383,20 @@ void VirtQueue::_apply(GetVringBase&& cmd) {
     // or restarts it with the index we report; a request still running
     // here would neither be resubmitted there nor stay out of the way of
     // the writes it makes, so the answer waits for every one of them to
-    // complete and publish.
-    if (_inflight == 0) {
-        cmd.reply.promise.set_value(_last_avail_idx);
-    } else {
-        _pending_vring_bases.push_back(std::move(cmd.reply));
-    }
+    // complete and publish, and for polling and deferred notifications to
+    // finish touching the ring.
+    _pending_vring_bases.push_back(std::move(cmd.reply));
+    _release_drain_waiters();
 }
 
 void VirtQueue::_release_drain_waiters() {
-    if (_inflight != 0) {
+    if (_inflight != 0 || _polling) {
         return;
     }
+    if (_pending_pauses.empty() && _pending_vring_bases.empty()) {
+        return;
+    }
+    flush_notify();
     for (Reply<void>& reply : _pending_pauses) {
         reply.promise.set_value();
     }
@@ -407,11 +409,8 @@ void VirtQueue::_release_drain_waiters() {
 
 void VirtQueue::_apply(Pause&& cmd) {
     _paused = true;
-    if (_inflight == 0) {
-        cmd.reply.promise.set_value();
-    } else {
-        _pending_pauses.push_back(std::move(cmd.reply));
-    }
+    _pending_pauses.push_back(std::move(cmd.reply));
+    _release_drain_waiters();
 }
 
 void VirtQueue::_apply(Resume&& /*cmd*/) {
@@ -888,7 +887,9 @@ void VirtQueue::notify(bool event_idx_negotiated) {
 void VirtQueue::flush_notify() {
     if (_notify_pending) {
         _notify_pending = false;
-        notify(_device->event_idx_negotiated());
+        if (_ring.mapped()) {
+            notify(_device->event_idx_negotiated());
+        }
     }
 }
 

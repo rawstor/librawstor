@@ -539,7 +539,9 @@ Queue::Queue(unsigned int depth) :
     _dispatch_generation(0),
     _dispatching(0) {
     int res = io_uring_queue_init(
-        depth, &_ring, IORING_SETUP_SUBMIT_ALL | IORING_SETUP_COOP_TASKRUN
+        depth, &_ring,
+        IORING_SETUP_SUBMIT_ALL | IORING_SETUP_COOP_TASKRUN |
+            IORING_SETUP_TASKRUN_FLAG
     );
     if (res < 0) {
         RAWSTD_THROW_SYSTEM_ERROR(-res);
