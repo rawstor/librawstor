@@ -5438,10 +5438,28 @@ rawstd::DetachedTask Chunk::_lease_watch() {
         RawstorObjectMeta meta =
             (co_await _members[source].slot->meta(_id, _offset, RawstdUUID{}))
                 .front();
-        // A live writer can finish its copy and keep advancing the ballot.
-        // Read the decided register before treating that traffic as renewal
-        // of the resync this idle Chunk still knows about.
-        if (meta.config.epoch > c.epoch()) {
+        // Completion can reach a quorum without reaching the lease source.
+        // Any reachable member with a newer epoch is a reason to read the
+        // decided register, not proof of a decision by itself.
+        bool newer = meta.config.epoch > c.epoch();
+        for (size_t i = 0; !newer && i < _members.size(); ++i) {
+            if (i == source || !_members[i].slot || !_members[i].reachable) {
+                continue;
+            }
+            try {
+                const RawstorObjectMeta other =
+                    (co_await _members[i].slot->meta(
+                         _id, _offset, RawstdUUID{}
+                     ))
+                        .front();
+                newer = other.config.epoch > c.epoch();
+            } catch (const std::system_error& e) {
+                rawstd_warning(
+                    "Mirror resync: checking a member failed: %s\n", e.what()
+                );
+            }
+        }
+        if (newer) {
             co_await _lock();
             struct TransitionLock {
                 Chunk& chunk;

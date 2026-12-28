@@ -2716,46 +2716,52 @@ TEST(MirrorResyncTest, silent_foreign_resync_is_released_after_the_lease) {
 }
 
 TEST(MirrorResyncTest, an_idle_writer_observes_a_completed_foreign_resync) {
-    ScopedLease lease(10, 30000);
-    ForeignResync f("00000000-0000-7000-8000-00000000010a");
-    f.start();
-    auto queue = rawio::Queue::create(16);
-    auto finish = [&]<typename T>(rawstd::Task<T> task) -> T {
-        while (!task.done()) {
-            queue->wait();
+    for (bool stale_source : {false, true}) {
+        SCOPED_TRACE(stale_source);
+        ScopedLease lease(10, 30000);
+        ForeignResync f("00000000-0000-7000-8000-00000000010a");
+        f.start();
+        auto queue = rawio::Queue::create(16);
+        auto finish = [&]<typename T>(rawstd::Task<T> task) -> T {
+            while (!task.done()) {
+                queue->wait();
+            }
+            return task.get();
+        };
+        auto locations = rawstd::URI::uriv(f.members.target_all().c_str());
+        for (auto& location : locations) {
+            const std::string target = location.str();
+            location = rawstd::URI(target.substr(0, target.rfind('/')));
         }
-        return task.get();
-    };
-    auto locations = rawstd::URI::uriv(f.members.target_all().c_str());
-    for (auto& location : locations) {
-        const std::string target = location.str();
-        location = rawstd::URI(target.substr(0, target.rfind('/')));
-    }
-    RawstdUUID id{};
-    ASSERT_EQ(
-        rawstd_uuid_from_string(&id, "00000000-0000-7000-8000-00000000010a"), 0
-    );
-    auto observer =
-        finish(rawstor::Chunk::create(*queue, locations, id, 0, 0, {}));
-    EXPECT_FALSE(observer->member_in_sync(locations[2]));
-
-    ++f.decided.config.epoch;
-    f.decided.config.resync_owner = 0;
-    f.decided.roles[2] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
-    for (size_t i : {0, 1, 2}) {
+        RawstdUUID id{};
         ASSERT_EQ(
-            target_set_config(f.queue, f.members.target(i), f.decided, i), 0
+            rawstd_uuid_from_string(
+                &id, "00000000-0000-7000-8000-00000000010a"
+            ),
+            0
         );
+        auto observer =
+            finish(rawstor::Chunk::create(*queue, locations, id, 0, 0, {}));
+        EXPECT_FALSE(observer->member_in_sync(locations[2]));
+
+        ++f.decided.config.epoch;
+        f.decided.config.resync_owner = 0;
+        f.decided.roles[2] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+        for (size_t i = stale_source ? 1 : 0; i < 3; ++i) {
+            ASSERT_EQ(
+                target_set_config(f.queue, f.members.target(i), f.decided, i), 0
+            );
+        }
+        const auto until =
+            std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!observer->member_in_sync(locations[2]) &&
+               std::chrono::steady_clock::now() < until) {
+            queue->wait_timeout(20);
+        }
+        EXPECT_TRUE(observer->member_in_sync(locations[2]));
+        finish(observer->close());
+        object_close_clean(f.queue, f.object);
     }
-    const auto until =
-        std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (!observer->member_in_sync(locations[2]) &&
-           std::chrono::steady_clock::now() < until) {
-        queue->wait_timeout(20);
-    }
-    EXPECT_TRUE(observer->member_in_sync(locations[2]));
-    finish(observer->close());
-    object_close_clean(f.queue, f.object);
 }
 
 // A resync that renews itself within the lease is left alone.
