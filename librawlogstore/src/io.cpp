@@ -1,6 +1,9 @@
 #include <rawlogstore/store.hpp>
 
 #include "store_internal.hpp"
+#ifdef RAWLOG_TESTING
+#include "test_hooks.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -95,7 +98,8 @@ void Store::Impl::reserve_retry(
 bool Store::Impl::write(
     uint32_t obj_id, uint32_t lba_au, const void* buf, uint16_t len_aus, bool,
     WriteAction& action, StagingReservation* reservation,
-    uint64_t expected_incarnation, uint64_t* out_incarnation
+    uint64_t expected_incarnation, uint64_t* out_incarnation,
+    std::optional<uint64_t> rmw_generation
 ) {
     action = WriteAction::Error;
     if (faulted() || len_aus == 0 || len_aus > staging_slots_ ||
@@ -167,6 +171,14 @@ bool Store::Impl::write(
         bool ok = false;
         {
             WriteGuard lk(mu_);
+            // Direct writes publish under mu_ without taking RMW stripes.
+            // Revalidate the sector inside the same critical section.
+            if (rmw_generation && rmw_gen_[rmw_stripe(obj_id, lba_au)].load(
+                                      std::memory_order_relaxed
+                                  ) != *rmw_generation) {
+                action = WriteAction::Conflict;
+                return false;
+            }
             if (staging_generation_.load(std::memory_order_acquire) !=
                 generation) {
                 // Buffer flipped after we pinned it; retry in the new buffer so
@@ -218,8 +230,14 @@ bool Store::Impl::write(
                     ok = coalesce();
 
                     if (!ok) {
-                        uint32_t reserved_aus = reserved_meta_aus_locked();
-                        if (free_aus_ < reserved_aus + len_aus) {
+                        // mu_ is exclusive here. Overlay insertions also hold
+                        // mu_ (shared) and sub_au_mu_.
+                        bool replaces_overlay =
+                            cfg_.au_size > kBlockAlign &&
+                            sub_au_cache_.contains(
+                                (static_cast<uint64_t>(obj_id) << 32) | lba_au
+                            );
+                        if (!has_data_space_locked(len_aus, replaces_overlay)) {
                             if (!quarantine_.empty()) {
                                 stats_.quarantine_flushes++;
                                 need_quarantine_flush = true;
@@ -373,7 +391,7 @@ rawstd::Task<bool> Store::Impl::flush_sub_au_cache(
                 rlk.unlock();
                 auto r = co_await read_impl(
                     q, obj_id, lba_au, base_buf.ptr, 1, kGenInfinity, nullptr,
-                    /*track_async_reader=*/true, /*expected_incarnation=*/0,
+                    /*expected_incarnation=*/0,
                     /*include_sub_au=*/false
                 );
                 if (!r) {
@@ -438,30 +456,22 @@ rawstd::Task<bool> Store::Impl::flush_sub_au_cache(
             if (!flushed) {
                 co_return false;
             }
-            if (holds_flush_lane && action == WriteAction::Flush) {
-                WriteGuard lk(mu_);
-                drain_quarantine(/*wait_for_readers=*/true);
-            }
         }
     }
     co_return true;
 }
 
-rawstd::Task<bool>
+rawstd::Task<int>
 Store::Impl::retry_write_action(rawio::Queue& q, WriteAction action) {
     if (action == WriteAction::Quiesced) {
         co_await wait_writable(q);
-        co_return !faulted();
+        co_return faulted() ? EIO : 0;
     }
-    if (action == WriteAction::Submit) {
-        co_return co_await submit_flush(
-            q, /*do_fsync=*/false, /*drain_sub_au=*/false, 0
+    if (action == WriteAction::Submit || action == WriteAction::Drain) {
+        bool ok = co_await submit_flush(
+            q, /*do_fsync=*/false, action == WriteAction::Drain, 0
         );
-    }
-    if (action == WriteAction::Drain) {
-        co_return co_await submit_flush(
-            q, /*do_fsync=*/false, /*drain_sub_au=*/true, 0
-        );
+        co_return ok ? 0 : EIO;
     }
     if (action == WriteAction::Flush) {
         if (!co_await submit_flush(
@@ -469,12 +479,28 @@ Store::Impl::retry_write_action(rawio::Queue& q, WriteAction action) {
                 staged_seq_.load(std::memory_order_acquire),
                 /*reclaim_quarantine=*/true
             ))
-            co_return false;
-        WriteGuard lk2(mu_);
-        drain_quarantine(/*wait_for_readers=*/true);
-        co_return disk_reader_count() == 0;
+            co_return EIO;
+        // A further fsync cannot release an already durable run. Allow
+        // outstanding reads to complete without blocking either queue.
+        for (unsigned delay = 50;; delay *= 2) {
+            {
+                WriteGuard lk(mu_);
+                const auto before = quarantine_.size();
+                drain_quarantine();
+                if (quarantine_.size() < before || quarantine_.empty() ||
+                    quarantine_.front().free_after_lsn > reusable_lsn_)
+                    co_return 0;
+            }
+            if (delay > 6400)
+                co_return EAGAIN;
+            try {
+                co_await q.timeout(delay);
+            } catch (const std::system_error& e) {
+                co_return e.code().value() == ENOTSUP ? EAGAIN : EIO;
+            }
+        }
     }
-    co_return false;
+    co_return EIO;
 }
 
 bool Store::Impl::valid_byte_range(
@@ -663,6 +689,11 @@ bool Store::Impl::write_bytes_impl(
                             // Enforce RAM cap atomically under sub_au_mu_.
                             action = WriteAction::Drain;
                             wrote = false;
+                        } else if (it == sub_au_cache_.end() &&
+                                   !has_data_space_locked(1)) {
+                            action = quarantine_.empty() ? WriteAction::NoSpace
+                                                         : WriteAction::Flush;
+                            wrote = false;
                         } else {
                             auto& entry = sub_au_cache_[key];
                             if (entry.data.empty()) {
@@ -708,7 +739,7 @@ std::optional<WriteResult> Store::Impl::try_write_bytes(
     uint32_t obj_id, uint64_t byte_off, const void* buf, size_t len
 ) {
     if ((byte_off % kBlockAlign) != 0 || (len % kBlockAlign) != 0) {
-        return WriteResult{EINVAL};
+        return std::nullopt;
     }
     constexpr size_t kDirectWriteMinBytes = 128 * 1024;
     // Let large aligned writes take the async direct-pwrite path in
@@ -791,18 +822,19 @@ rawstd::Task<WriteResult> Store::Impl::write_large_direct_bytes(
                     if (!alloc_aus_locked(obj_id, len_aus, runs)) {
                         err = ENOSPC;
                     }
+#ifdef RAWLOG_TESTING
+                    else {
+                        pending_direct_runs_.push_back(&runs);
+                    }
+#endif
                 }
             }
         }
         if (err != 0)
             co_return WriteResult{err};
         if (need_quarantine_flush) {
-            if (!co_await submit_flush(
-                    q, /*do_fsync=*/true, /*drain_sub_au=*/false,
-                    /*want_seq=*/0, /*reclaim_quarantine=*/true
-                )) {
-                co_return WriteResult{EIO};
-            }
+            if (int error = co_await retry_write_action(q, WriteAction::Flush))
+                co_return WriteResult{error};
             continue;
         }
         break;
@@ -810,6 +842,9 @@ rawstd::Task<WriteResult> Store::Impl::write_large_direct_bytes(
 
     auto release_uncommitted_runs = [&]() {
         WriteGuard lk(mu_);
+#ifdef RAWLOG_TESTING
+        std::erase(pending_direct_runs_, &runs);
+#endif
         for (size_t ri = 0; ri < runs.size(); ++ri) {
             clear_used_bits(runs[ri].pba, runs[ri].len);
         }
@@ -820,13 +855,12 @@ rawstd::Task<WriteResult> Store::Impl::write_large_direct_bytes(
     std::array<uint64_t, 8> inline_hashes;
     std::vector<uint64_t> overflow_hashes;
     uint64_t* run_hashes = inline_hashes.data();
-    if (runs.size() > inline_hashes.size()) {
-        overflow_hashes.resize(runs.size());
-        run_hashes = overflow_hashes.data();
-    }
-
     bool io_ok = false;
     try {
+        if (runs.size() > inline_hashes.size()) {
+            overflow_hashes.resize(runs.size());
+            run_hashes = overflow_hashes.data();
+        }
         if (runs.size() == 1) {
             const auto& r = runs[0];
             const size_t run_bytes = static_cast<size_t>(r.len) * cfg_.au_size;
@@ -880,6 +914,9 @@ rawstd::Task<WriteResult> Store::Impl::write_large_direct_bytes(
         WriteGuard lk(mu_);
         if (compact_quiesce_.load(std::memory_order_acquire))
             continue;
+#ifdef RAWLOG_TESTING
+        std::erase(pending_direct_runs_, &runs);
+#endif
         auto it = objects_.find(obj_id);
         if (faulted() || it == objects_.end() ||
             it->second.incarnation != incarnation ||
@@ -994,8 +1031,8 @@ rawstd::Task<WriteResult> Store::Impl::write_bytes(
     const auto* bytes = static_cast<const uint8_t*>(buf);
     StagingReservation reservation;
     for (;;) {
-        if (!co_await retry_write_action(q, action))
-            co_return WriteResult{EIO};
+        if (int err = co_await retry_write_action(q, action))
+            co_return WriteResult{err};
         size_t completed = 0;
         if (write_bytes_impl(
                 obj_id, byte_off + pos, bytes + pos, len - pos, false, action,
@@ -1043,8 +1080,8 @@ rawstd::Task<WriteResult> Store::Impl::write_unaligned_bytes(
                     co_return WriteResult{ENOSPC};
                 if (action == WriteAction::Error)
                     co_return WriteResult{EIO};
-                if (!co_await retry_write_action(q, action))
-                    co_return WriteResult{EIO};
+                if (int err = co_await retry_write_action(q, action))
+                    co_return WriteResult{err};
             }
             pos += aligned_len;
             continue;
@@ -1083,13 +1120,19 @@ rawstd::Task<WriteResult> Store::Impl::write_unaligned_bytes(
                 if (rmw_gen_[stripe].load(std::memory_order_acquire) != g0) {
                     conflict = true;
                 } else if (cfg_.au_size == kBlockAlign) {
+#ifdef RAWLOG_TESTING
+                    if (test_hooks::before_rmw_publish)
+                        test_hooks::before_rmw_publish();
+#endif
                     if (!write(
                             obj_id, lba_au, sector.ptr, 1, false, action,
-                            nullptr, expected_incarnation
+                            nullptr, expected_incarnation, nullptr, g0
                         )) {
-                        if (action == WriteAction::Submit ||
-                            action == WriteAction::Flush ||
-                            action == WriteAction::Quiesced) {
+                        if (action == WriteAction::Conflict) {
+                            conflict = true;
+                        } else if (action == WriteAction::Submit ||
+                                   action == WriteAction::Flush ||
+                                   action == WriteAction::Quiesced) {
                             need_action = true;
                         } else {
                             fail_err =
@@ -1114,6 +1157,14 @@ rawstd::Task<WriteResult> Store::Impl::write_unaligned_bytes(
                             sub_au_cache_bytes_ + cfg_.au_size >
                                 kMaxSubAuCacheBytes) {
                             need_drain = true;
+                        } else if (it == sub_au_cache_.end() &&
+                                   !has_data_space_locked(1)) {
+                            if (quarantine_.empty()) {
+                                fail_err = ENOSPC;
+                            } else {
+                                action = WriteAction::Flush;
+                                need_action = true;
+                            }
                         } else {
                             if (it == sub_au_cache_.end()) {
                                 it = sub_au_cache_.emplace(key, SubAuEntry{})
@@ -1148,8 +1199,8 @@ rawstd::Task<WriteResult> Store::Impl::write_unaligned_bytes(
             if (conflict)
                 continue;
             if (need_action) {
-                if (!co_await retry_write_action(q, action))
-                    co_return WriteResult{EIO};
+                if (int err = co_await retry_write_action(q, action))
+                    co_return WriteResult{err};
                 continue;
             }
             if (need_drain) {
@@ -1240,7 +1291,7 @@ rawstd::Task<IoResult> Store::Impl::read_bytes(
         return read_impl(
             q, obj_id, static_cast<uint32_t>(byte_off / cfg_.au_size), buf,
             static_cast<uint16_t>(len / cfg_.au_size), snap_gen, nullptr,
-            /*track_async_reader=*/true, expected_incarnation
+            expected_incarnation
         );
     }
     return read_bytes_slow(
@@ -1283,8 +1334,7 @@ rawstd::Task<IoResult> Store::Impl::read_bytes_slow(
         ReadOverlay overlay{in_au, take, {}};
         auto r = co_await read_impl(
             q, obj_id, lba_au, tmp.ptr, 1, snap_gen,
-            snap_gen == kGenInfinity ? &overlay : nullptr,
-            /*track_async_reader=*/true, inc
+            snap_gen == kGenInfinity ? &overlay : nullptr, inc
         );
         if (!r)
             co_return IoResult{faulted() ? EIO : r.error};
@@ -1316,16 +1366,13 @@ rawstd::Task<IoResult> Store::Impl::read(
     rawio::Queue& q, uint32_t obj_id, uint32_t lba_au, void* buf,
     uint16_t len_aus, uint64_t snap_gen
 ) {
-    return read_impl(
-        q, obj_id, lba_au, buf, len_aus, snap_gen, nullptr,
-        /*track_async_reader=*/true
-    );
+    return read_impl(q, obj_id, lba_au, buf, len_aus, snap_gen, nullptr);
 }
 
 rawstd::Task<IoResult> Store::Impl::read_impl(
     rawio::Queue& q, uint32_t obj_id, uint32_t lba_au, void* buf,
     uint16_t len_aus, uint64_t snap_gen, ReadOverlay* overlay,
-    bool track_async_reader, uint64_t expected_incarnation, bool include_sub_au
+    uint64_t expected_incarnation, bool include_sub_au
 ) {
     if (faulted() || len_aus == 0)
         co_return IoResult{EIO};
@@ -1347,18 +1394,20 @@ rawstd::Task<IoResult> Store::Impl::read_impl(
     };
     struct ReaderPin {
         const Store::Impl* store = nullptr;
-        bool async_reader = true;
+        unsigned bank = 0;
         ReaderPin() = default;
         ReaderPin(const ReaderPin&) = delete;
         ReaderPin& operator=(const ReaderPin&) = delete;
-        void pin(const Store::Impl* s, bool async_r) noexcept {
-            s->pin_reader(async_r);
+        void pin(const Store::Impl* s) noexcept {
+            bank = s->reader_bank_;
+            s->reader_pins_[bank].fetch_add(1, std::memory_order_relaxed);
             store = s;
-            async_reader = async_r;
         }
         void release() noexcept {
             if (store) {
-                store->unpin_reader(async_reader);
+                store->reader_pins_[bank].fetch_sub(
+                    1, std::memory_order_release
+                );
                 store = nullptr;
             }
         }
@@ -1404,7 +1453,7 @@ rawstd::Task<IoResult> Store::Impl::read_impl(
                 } else {
                     disk_off = pba_to_disk_offset(pba);
                     need_disk = true;
-                    reader_pin.pin(this, track_async_reader);
+                    reader_pin.pin(this);
                 }
             } else {
                 const auto& obj = it->second;
@@ -1447,7 +1496,7 @@ rawstd::Task<IoResult> Store::Impl::read_impl(
                         disk_off = pba_to_disk_offset(pba0);
                         need_disk = true;
                         fast_handled = true;
-                        reader_pin.pin(this, track_async_reader);
+                        reader_pin.pin(this);
                     }
                 }
             }
@@ -1645,7 +1694,7 @@ rawstd::Task<IoResult> Store::Impl::read_impl(
             }
 
             if (!groups.empty()) {
-                reader_pin.pin(this, track_async_reader);
+                reader_pin.pin(this);
             }
         }
     }

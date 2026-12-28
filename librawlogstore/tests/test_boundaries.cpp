@@ -1,13 +1,17 @@
 #undef NDEBUG
 #include "test_devices.hpp"
+#include "test_hooks.hpp"
 #include <rawlogstore/adaptive_map.hpp>
 #include <rawlogstore/block_device.hpp>
+#include <rawlogstore/store.hpp>
 
 #include <cassert>
 #include <cstring>
 #include <filesystem>
 #include <stdexcept>
 #include <unistd.h>
+
+static void test_store_boundaries();
 
 using namespace rawlog;
 
@@ -91,4 +95,174 @@ int main() {
         assert(std::memcmp(r1.ptr, w1.ptr, 4096) == 0);
         assert(std::memcmp(r2.ptr, w2.ptr, 4096) == 0);
     }
+    test_store_boundaries();
+}
+
+namespace {
+struct StoreFixture {
+    StoreFormatConfig cfg;
+    MemBlockDevice disk;
+    MockQueue q;
+    std::unique_ptr<Store> store;
+
+    explicit StoreFixture(uint32_t au = 4096) :
+        cfg{au, 64, 4 * 64 * au + std::max(8192u, au)},
+        disk(cfg.total_bytes),
+        q(&disk),
+        store(sync_run(q, Store::format(q, 0, disk.size(), cfg))) {
+        assert(store);
+    }
+    void reopen() {
+        store.reset();
+        store = sync_run(q, Store::open(q, 0, disk.size()));
+        assert(store);
+    }
+    uint64_t journal() {
+        Superblock sb{};
+        assert(disk.pread_exact(0, &sb, sizeof(sb)));
+        return sb.data_offset + sb.meta_tail_seg * cfg.seg_aus * cfg.au_size;
+    }
+};
+
+void test_direct_rmw() {
+    StoreFixture f;
+    auto& s = *f.store;
+    assert(sync_run(f.q, s.create_object(f.q, 1, 64)));
+    MockQueue direct(&f.disk);
+    AlignedBuffer data(128 * 1024), sector(4096);
+    std::memset(data.ptr, 0xaa, data.size);
+    auto pending = s.write_bytes(direct, 1, 0, data.ptr, data.size);
+    assert(!pending.done());
+    s.stats();
+    unsigned attempts = 0;
+    test_hooks::before_rmw_publish = [&] {
+        if (++attempts == 1)
+            assert(sync_run(direct, std::move(pending)));
+    };
+    assert(!s.try_write_bytes(1, 0, sector.ptr, 512));
+    assert(sync_run(f.q, s.write_bytes(f.q, 1, 0, sector.ptr, 512)));
+    test_hooks::before_rmw_publish = {};
+    assert(attempts == 2);
+    assert(sync_run(f.q, s.flush(f.q)));
+    f.reopen();
+    assert(
+        sync_run(f.q, f.store->read_bytes(f.q, 1, 0, sector.ptr, sector.size))
+    );
+    for (size_t i = 0; i < sector.size; ++i)
+        assert(sector.bytes()[i] == (i < 512 ? 0 : 0xaa));
+}
+
+void test_pinned_reclaim() {
+    StoreFixture f;
+    auto& s = *f.store;
+    assert(sync_run(f.q, s.create_object(f.q, 1, 64)));
+    AlignedBuffer data(64 * 4096), read(4096);
+    assert(sync_run(f.q, s.write_bytes(f.q, 1, 0, data.ptr, data.size)));
+    assert(sync_run(f.q, s.flush(f.q)));
+    MockQueue reader(&f.disk);
+    auto pending = s.read_bytes(reader, 1, 0, read.ptr, read.size);
+    assert(!pending.done());
+    assert(sync_run(f.q, s.discard(f.q, 1, 0, 32)));
+    for (size_t len : {4096u, 128u * 1024}) {
+        auto r = sync_run(f.q, s.write_bytes(f.q, 1, 0, data.ptr, len));
+        assert(r.error == EAGAIN);
+    }
+    // A later pin on another range must not prolong this retirement.
+    MockQueue later(&f.disk);
+    AlignedBuffer other(4096);
+    auto next = s.read_bytes(later, 1, 32 * 4096, other.ptr, other.size);
+    assert(!next.done());
+    assert(sync_run(reader, std::move(pending)));
+    std::memset(data.ptr, 0x43, data.size);
+    assert(sync_run(f.q, s.write_bytes(f.q, 1, 0, data.ptr, 32 * 4096)));
+    assert(!next.done());
+    assert(sync_run(later, std::move(next)));
+    assert(s.stats().quarantined_aus == 0);
+    assert(sync_run(f.q, s.flush(f.q)));
+    f.reopen();
+    assert(sync_run(f.q, f.store->read_bytes(f.q, 1, 0, read.ptr, read.size)));
+    assert(read.bytes()[0] == 0x43);
+}
+
+void test_sub_au_space() {
+    constexpr uint32_t au = 65536;
+    StoreFixture f(au);
+    auto& s = *f.store;
+    assert(sync_run(f.q, s.create_object(f.q, 1, 65)));
+    AlignedBuffer data(au);
+    std::memset(data.ptr, 0x5a, au);
+    for (unsigned j = 0; j < 64; ++j)
+        assert(sync_run(
+            f.q, s.write_bytes(f.q, 1, j * au, data.ptr, j == 0 ? 4096 : au)
+        ));
+    for (size_t len : {512u, 4096u, au})
+        assert(
+            sync_run(f.q, s.write_bytes(f.q, 1, 64 * au, data.ptr, len))
+                .error == ENOSPC
+        );
+    assert(sync_run(f.q, s.flush(f.q)));
+    f.reopen();
+    std::memset(data.ptr, 0, au);
+    assert(sync_run(f.q, f.store->read_bytes(f.q, 1, 0, data.ptr, au)));
+    assert(data.bytes()[0] == 0x5a && data.bytes()[4096] == 0);
+}
+
+void test_torn_create() {
+    StoreFixture f;
+    assert(
+        f.store->try_create_object_with_meta(1, 64, "a", 1) == TryStatus::Ok
+    );
+    assert(sync_run(f.q, f.store->flush(f.q)));
+    // Keep CREATE but lose its metadata batch.
+    AlignedBuffer zero(4096);
+    assert(f.disk.pwrite_exact(f.journal() + 4096, zero.ptr, zero.size));
+    f.reopen();
+    std::vector<uint32_t> ids;
+    assert(f.store->list_objects(ids) && ids.empty());
+    assert(f.store->try_create_object_with_meta(1, 2, "b", 1) == TryStatus::Ok);
+    assert(sync_run(f.q, f.store->flush(f.q)));
+    f.reopen();
+    std::vector<uint8_t> blob;
+    assert(
+        f.store->get_object_meta(1, blob) && blob == std::vector<uint8_t>{'b'}
+    );
+    assert(
+        !sync_run(f.q, f.store->read_bytes(f.q, 1, 8192, zero.ptr, zero.size))
+    );
+}
+
+void test_deferred_rollover() {
+    StoreFixture f;
+    for (unsigned j = 1; j <= 60; ++j) {
+        assert(sync_run(f.q, f.store->create_object(f.q, j, 1)));
+        assert(sync_run(f.q, f.store->flush(f.q)));
+    }
+    f.reopen(); // Write a recovery barrier.
+    f.reopen(); // Last batch is already a barrier.
+    for (unsigned j = 61; j <= 63; ++j) {
+        assert(sync_run(f.q, f.store->create_object(f.q, j, 1)));
+        assert(sync_run(f.q, f.store->flush(f.q)));
+    }
+    MetaBatchHeader link{}, head{};
+    const auto offset = f.journal() + 63 * 4096;
+    assert(f.disk.pread_exact(offset, &link, sizeof(link)));
+    MetaRecord rec{};
+    assert(f.disk.pread_exact(offset + sizeof(link), &rec, sizeof(rec)));
+    assert(rec.op == static_cast<uint8_t>(MetaOp::LINK_NEXT_SEG));
+    assert(
+        f.disk.pread_exact(8192 + rec.aux0 * 64 * 4096, &head, sizeof(head))
+    );
+    assert(head.epoch > link.epoch);
+    f.reopen();
+    std::vector<uint32_t> ids;
+    assert(f.store->list_objects(ids) && ids.size() == 63);
+}
+} // namespace
+
+static void test_store_boundaries() {
+    test_direct_rmw();
+    test_pinned_reclaim();
+    test_sub_au_space();
+    test_torn_create();
+    test_deferred_rollover();
 }

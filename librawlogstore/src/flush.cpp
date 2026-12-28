@@ -484,7 +484,8 @@ rawstd::Task<bool> Store::Impl::flush_wave(
                     stats_.flushes_total++;
                     if (wrote_meta_batch) {
                         reusable_lsn_ = std::max(reusable_lsn_, durable_lsn_);
-                        post_open_rollover_fence_ = false;
+                        if (!link_req_indices.empty())
+                            post_open_rollover_fence_ = false;
                     }
                     durable_lsn_ = batch_lsn;
                     uint64_t prev_flushed =
@@ -571,14 +572,14 @@ bool Store::Impl::enqueue_meta_batch(
             WriteGuard lk(mu_);
             new_seg = alloc_meta_seg_locked();
             if (new_seg == kInvalidSeg) {
-                drain_quarantine(/*wait_for_readers=*/true);
+                drain_quarantine();
                 new_seg = alloc_meta_seg_locked();
             }
             if (new_seg == kInvalidSeg)
                 return false;
             if (!allow_last_block && batch_bytes == usable &&
                 free_seg_count_ == 0) {
-                drain_quarantine(/*wait_for_readers=*/true);
+                drain_quarantine();
                 if (free_seg_count_ == 0) {
                     free_meta_seg_locked(new_seg);
                     return false;
@@ -680,7 +681,7 @@ bool Store::Impl::enqueue_meta_batch(
         // in this segment or a free segment for rollover).
         WriteGuard lk(mu_);
         if (free_seg_count_ == 0) {
-            drain_quarantine(/*wait_for_readers=*/true);
+            drain_quarantine();
             if (free_seg_count_ == 0)
                 return false;
         }

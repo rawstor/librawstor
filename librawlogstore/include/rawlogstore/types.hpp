@@ -66,20 +66,24 @@ struct alignas(8) Superblock {
 static_assert(sizeof(Superblock) <= kBlockAlign);
 
 enum class MetaOp : uint8_t {
-    PUT = 1,          // Committed single-phase write: (obj, lba, pba, len,
-                      // aux0=birth_gen, data_hash)
-    SNAP_CREATE = 2,  // Create RO snapshot (obj, aux0=snap_gen)
-    SNAP_DELETE = 3,  // Delete RO snapshot (obj, aux0=snap_gen)
-    OBJ_CREATE = 4,   // Create object/chunk (obj, aux0=cur_gen, aux1=size_aus)
-    OBJ_DELETE = 5,   // Delete object/chunk (obj)
-    COMPACT_LIVE = 6, // Re-emitted live mapping during incremental meta
-                      // compaction
-    COMPACT_HIST = 7, // Re-emitted snapshot history version during incremental
-                      // meta compaction
+    PUT = 1,           // Committed single-phase write: (obj, lba, pba, len,
+                       // aux0=birth_gen, data_hash)
+    SNAP_CREATE = 2,   // Create RO snapshot (obj, aux0=snap_gen)
+    SNAP_DELETE = 3,   // Delete RO snapshot (obj, aux0=snap_gen)
+    OBJ_CREATE = 4,    // Create object/chunk (obj, aux0=cur_gen, aux1=size_aus)
+    OBJ_DELETE = 5,    // Delete object/chunk (obj)
+    COMPACT_LIVE = 6,  // Re-emitted live mapping during incremental meta
+                       // compaction
+    COMPACT_HIST = 7,  // Re-emitted snapshot history version during incremental
+                       // meta compaction
     LINK_NEXT_SEG = 8, // End of current META segment: aux0 = next_meta_seg_id
     DISCARD = 9,       // Unmap/trim logical range: (obj, lba, len)
     OBJ_META = 10,     // Per-chunk metadata blob (stored in kBatchFlagObjMeta)
 };
+
+// OBJ_CREATE is provisional until the corresponding OBJ_META is replayed.
+inline constexpr uint8_t create_requires_meta =
+    1u << 1; // Bit 0 marks compacted creates.
 
 // Batch flags in MetaBatchHeader::flags
 static constexpr uint32_t kBatchFlagNormal =

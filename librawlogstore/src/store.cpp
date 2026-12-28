@@ -471,24 +471,18 @@ void Store::Impl::assign_quarantine_lsn(
     }
 }
 
-void Store::Impl::drain_quarantine(bool wait_for_readers) {
-    if (quarantine_.empty() ||
-        quarantine_.front().free_after_lsn > reusable_lsn_)
-        return;
-
-    uint64_t readers = active_readers_.load(std::memory_order_acquire);
-    if ((readers & 0xFFFFFFFFULL) > 0) {
-        if (!wait_for_readers || tls_pinned_readers() > 0) {
-            return;
-        }
-        while ((readers = active_readers_.load(std::memory_order_acquire)) !=
-               0) {
-            std::this_thread::yield();
-        }
-    }
-
+void Store::Impl::drain_quarantine() {
     while (!quarantine_.empty() &&
            quarantine_.front().free_after_lsn <= reusable_lsn_) {
+        if (!retired_prefix_) {
+            // New readers cannot resolve any of these retired mappings.
+            // Never wait under mu_: the reader may need this event loop.
+            retired_prefix_ = quarantine_.size();
+            reader_bank_ ^= 1;
+        }
+        if (reader_pins_[reader_bank_ ^ 1].load(std::memory_order_acquire))
+            return;
+        --retired_prefix_;
         const auto& q = quarantine_.front();
         clear_used_bits(q.pba, q.len);
         quarantined_aus_ -= q.len;
@@ -837,6 +831,7 @@ TryStatus Store::Impl::try_create_object_with_meta(
     rec.op = static_cast<uint8_t>(MetaOp::OBJ_CREATE);
     rec.obj_id = obj_id;
     rec.aux1 = size_aus;
+    rec.flags = create_requires_meta;
     auto& stg = staging_[active_staging_];
     stg.meta.push_back(rec);
     stg.obj_metas[obj_id].blob = it->second.meta.blob;
@@ -891,9 +886,8 @@ Store::Impl::try_delete_object(uint32_t obj_id, bool require_pristine) {
         auto& obj = it->second;
         // A catalog create cannot have accepted data before publication.
         // Fail closed on unexpected state during exclusive recovery.
-        if (require_pristine &&
-            (!obj.meta.blob.empty() || obj.cur_gen || obj.compact_bytes() ||
-             sub_au_active_.load()))
+        if (require_pristine && (!obj.meta.blob.empty() || obj.cur_gen ||
+                                 obj.compact_bytes() || sub_au_active_.load()))
             return TryStatus::Error;
         obj.live.for_each_live([&](uint32_t, uint32_t pba, uint16_t len,
                                    uint32_t) {

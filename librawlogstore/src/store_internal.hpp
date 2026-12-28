@@ -17,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <pthread.h>
+#include <shared_mutex>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -53,6 +54,7 @@ private:
 
 // Writer-preferring RWLock (prevents reader floods from starving writers on
 // Linux/glibc)
+#if defined(__GLIBC__)
 class WriterPrefRwLock {
 public:
     WriterPrefRwLock() {
@@ -77,6 +79,10 @@ public:
 private:
     pthread_rwlock_t rw_{};
 };
+
+#else
+using WriterPrefRwLock = std::shared_mutex;
+#endif
 
 struct ReadGuard {
     WriterPrefRwLock& lk;
@@ -566,6 +572,9 @@ struct Store::Impl {
         }
     };
 
+#ifdef RAWLOG_TESTING
+    std::vector<const SmallRuns*> pending_direct_runs_;
+#endif
     struct QuarantinedRun {
         uint32_t pba = 0;
         uint16_t len = 0;
@@ -609,6 +618,16 @@ struct Store::Impl {
         return (free_seg_count_ <= reserve_segs)
                    ? (free_seg_count_ * cfg_.seg_aus)
                    : (reserve_segs * cfg_.seg_aus);
+    }
+
+    // Each dirty overlay needs one future physical AU. A whole-AU write
+    // replacing that same overlay consumes its credit on publication.
+    bool
+    has_data_space_locked(uint16_t count, bool replaces_overlay = false) const {
+        const uint64_t needed =
+            static_cast<uint64_t>(reserved_meta_aus_locked()) +
+            sub_au_active_.load(std::memory_order_relaxed) + count;
+        return needed <= static_cast<uint64_t>(free_aus_) + replaces_overlay;
     }
 
     static constexpr uint16_t slab_class_aus(uint8_t cls) noexcept {
@@ -800,7 +819,7 @@ struct Store::Impl {
     void free_meta_seg_locked(uint32_t seg_id);
     void quarantine_run(uint32_t pba_au, uint16_t len_aus, uint8_t staging_idx);
     void assign_quarantine_lsn(uint8_t staging_idx, uint64_t batch_lsn);
-    void drain_quarantine(bool wait_for_readers = false);
+    void drain_quarantine();
 
     void apply_live_overwrite(
         ObjectState& obj, uint32_t lba_au, uint16_t len_aus, uint32_t pba_au,
@@ -851,12 +870,21 @@ struct Store::Impl {
     // coordinates replacement of any dirty slices for this AU.
     bool
     write(uint32_t obj_id, uint32_t lba_au, const void* buf, uint16_t len_aus);
-    enum class WriteAction { Error, NoSpace, Submit, Flush, Drain, Quiesced };
+    enum class WriteAction {
+        Conflict,
+        Error,
+        NoSpace,
+        Submit,
+        Flush,
+        Drain,
+        Quiesced
+    };
     bool write(
         uint32_t obj_id, uint32_t lba_au, const void* buf, uint16_t len_aus,
         bool allow_sync_flush, WriteAction& action,
         StagingReservation* reservation = nullptr,
-        uint64_t expected_incarnation = 0, uint64_t* out_incarnation = nullptr
+        uint64_t expected_incarnation = 0, uint64_t* out_incarnation = nullptr,
+        std::optional<uint64_t> rmw_generation = std::nullopt
     );
     bool valid_byte_range(
         uint32_t obj_id, uint64_t offset, size_t len,
@@ -870,7 +898,7 @@ struct Store::Impl {
         uint64_t expected_incarnation = 0, uint64_t* out_incarnation = nullptr,
         bool try_lock_rmw = false
     );
-    rawstd::Task<bool> retry_write_action(rawio::Queue& q, WriteAction action);
+    rawstd::Task<int> retry_write_action(rawio::Queue& q, WriteAction action);
     rawstd::Task<WriteResult> write_unaligned_bytes(
         rawio::Queue& q, uint32_t obj_id, uint64_t byte_off, const void* buf,
         size_t len, uint64_t expected_incarnation = 0
@@ -910,8 +938,7 @@ struct Store::Impl {
     rawstd::Task<IoResult> read_impl(
         rawio::Queue& q, uint32_t obj_id, uint32_t lba_au, void* buf,
         uint16_t len_aus, uint64_t snap_gen, ReadOverlay* overlay,
-        bool track_async_reader = true, uint64_t expected_incarnation = 0,
-        bool include_sub_au = true
+        uint64_t expected_incarnation = 0, bool include_sub_au = true
     );
     rawstd::Task<bool> flush_sub_au_cache(
         rawio::Queue& q, bool holds_flush_lane = true,
@@ -971,34 +998,11 @@ struct Store::Impl {
     // Lock ordering: ALWAYS flush lane ownership BEFORE mu_!
     mutable WriterPrefRwLock mu_;
     std::atomic<bool> faulted_{false};
-    // Low 32 bits: active disk readers. High 32 bits: active async readers.
-    static constexpr uint64_t kDiskReaderBit = 1ULL;
-    static constexpr uint64_t kAsyncReaderBit = 1ULL << 32;
-    mutable std::atomic<uint64_t> active_readers_{0};
-
-    static uint32_t& tls_pinned_readers() noexcept {
-        thread_local uint32_t count = 0;
-        return count;
-    }
-    void pin_reader(bool async_reader) const noexcept {
-        ++tls_pinned_readers();
-        active_readers_.fetch_add(
-            async_reader ? (kAsyncReaderBit | kDiskReaderBit) : kDiskReaderBit,
-            std::memory_order_acq_rel
-        );
-    }
-    void unpin_reader(bool async_reader) const noexcept {
-        --tls_pinned_readers();
-        active_readers_.fetch_sub(
-            async_reader ? (kAsyncReaderBit | kDiskReaderBit) : kDiskReaderBit,
-            std::memory_order_acq_rel
-        );
-    }
-    uint32_t disk_reader_count() const noexcept {
-        return static_cast<uint32_t>(
-            active_readers_.load(std::memory_order_acquire)
-        );
-    }
+    // Pin under shared mu_ when resolving a mapping. A drain can then
+    // switch banks under exclusive mu_ and wait only for earlier reads.
+    mutable std::array<std::atomic<uint32_t>, 2> reader_pins_{};
+    unsigned reader_bank_ = 0;
+    size_t retired_prefix_ = 0;
 
     // Group-commit sequence counters for flush piggybacking
     std::atomic<uint64_t> staged_seq_{0};

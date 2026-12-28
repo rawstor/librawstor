@@ -60,6 +60,9 @@ void Store::Impl::check_allocator() const {
             claim(pba, 1);
         });
     }
+    for (const auto* runs : pending_direct_runs_)
+        for (size_t i = 0; i < runs->size(); ++i)
+            claim((*runs)[i].pba, (*runs)[i].len);
     uint64_t quarantined = 0;
     for (const auto& run : quarantine_) {
         claim(run.pba, run.len);
