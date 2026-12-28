@@ -352,7 +352,10 @@ not held to any and takes every decision over as before.
 What a process holds is the object's, shared by all of its chunks and writable
 handles: once a chunk it set the value on shows another one -- a read of the
 value through the first chunk, say -- the writes to every chunk are refused. A
-chunk it has not set it on, one a resize added say, takes nothing from it.
+chunk it has not set it on, one a resize added say, has no epoch of its to
+compare with, but a value another writer has set there is one it lost: the
+writes are refused then too. Until one is set there, the chunk takes nothing
+from it.
 
 While a swap of the process is under way, a chunk it holds may already show the
 value the swap is setting: put there by the swap itself, or by another writer

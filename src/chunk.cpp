@@ -923,10 +923,18 @@ public:
                 )
             );
         }
-        // A record no newer than the value set here tells nothing.
+        // A record no newer than the value set here tells nothing. A chunk the
+        // value was not set on -- one a resize added -- shows no epoch to
+        // compare, but a value of another writer there is one the process
+        // lost: it holds nothing on that chunk, and its writes go there only
+        // while no one else has set a value on it.
         auto chunk = _chunks.find(offset);
-        if (_held && chunk != _chunks.end() && epoch > chunk->second &&
-            !_is(*_held, data) && _pending.count(_value(data)) == 0) {
+        if (_held && !_is(*_held, data) && _pending.count(_value(data)) == 0 &&
+            (chunk == _chunks.end() ? !std::all_of(
+                                          data, data + _held->size(),
+                                          [](uint8_t b) { return b == 0; }
+                                      )
+                                    : epoch > chunk->second)) {
             _fenced.store(true, std::memory_order_release);
         }
         _review();

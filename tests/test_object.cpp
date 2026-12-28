@@ -2036,6 +2036,38 @@ TEST(ObjectTest, mds_user_data_holder_writes_a_chunk_added_by_a_resize) {
     run(*o.queue, grown->close());
 }
 
+// A holder is refused on a chunk a resize added once another writer has set a
+// value there, though it never set its own on that chunk.
+TEST(ObjectTest, mds_user_data_replaced_holder_is_refused_on_an_added_chunk) {
+    UserDataObject o(8890, 8891);
+    uint8_t current[RAWSTOR_OBJECT_USER_DATA_SIZE];
+    uint64_t epoch = 0;
+    ASSERT_TRUE(
+        run(*o.queue, o.object->user_data_cas(o.zero, o.first, current, &epoch))
+    );
+    const uint64_t added = UserDataObject::chunks * UserDataObject::chunk_size;
+    ASSERT_EQ(
+        object_resize(
+            *o.queue, o.target_string, added + UserDataObject::chunk_size
+        ),
+        0
+    );
+    // Another writer sets a value on the added chunk, which the holder has not
+    // set its value on: it shows nothing to compare an epoch with.
+    o.decide(UserDataObject::chunks, o.foreign);
+
+    auto grown = run(*o.queue, o.target->open(*o.queue, 0));
+
+    const std::string data(16, 'x');
+    try {
+        run(*o.queue, grown->pwrite(data.data(), data.size(), added, false));
+        ADD_FAILURE() << "the write was not refused";
+    } catch (const std::system_error& e) {
+        EXPECT_EQ(e.code().value(), ESTALE);
+    }
+    run(*o.queue, grown->close());
+}
+
 // A holder's own writes go on while it changes the value it holds.
 TEST(ObjectTest, mds_user_data_holder_writes_while_it_changes_the_value) {
     UserDataObject o(8826, 8827);
