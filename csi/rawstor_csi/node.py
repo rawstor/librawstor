@@ -4,12 +4,10 @@ import subprocess
 import grpc
 
 from . import device
-from .controller import READ_ONLY, check_capabilities
+from .controller import GROWABLE, MULTI_NODE_READER, READ_ONLY, check_capabilities
 from .proto import pb, pb_grpc
 
 BLOCK_FILE = "device"
-# The file systems the node can grow when the volume does.
-GROWABLE = ("ext2", "ext3", "ext4", "xfs")
 # The option that keeps a read-only mount from replaying the journal.
 NO_REPLAY = {
     "ext2": "ro", "ext3": "noload", "ext4": "noload", "xfs": "norecovery"}
@@ -118,10 +116,15 @@ class Node(pb_grpc.NodeServicer):
                         context.abort(
                             grpc.StatusCode.INVALID_ARGUMENT,
                             f"unsupported file system {fstype}")
-                    reader = cap.access_mode.mode in READ_ONLY
+                    mode = cap.access_mode.mode
+                    reader = mode in READ_ONLY
                     if not _fstype(node):
-                        # A new volume is formatted here even for a reader: a
-                        # file system to mount read-only has to exist first.
+                        if mode == MULTI_NODE_READER:
+                            # Several nodes can stage a blank volume at once
+                            # and nothing orders their formats.
+                            raise RuntimeError(
+                                "the volume has no file system; make one "
+                                "from a single node first")
                         self._check(_run("mkfs." + fstype, node))
                     opts = list(cap.mount.mount_flags)
                     if reader:

@@ -240,32 +240,17 @@ AS_IF([test "x$with_python3" = "xyes"], [
 ])
 
 
-AC_ARG_WITH([csi], [AS_HELP_STRING([--without-csi],
-    [do not build the CSI driver, which needs python3 with grpcio and grpcio-tools])],
-    [with_csi=$withval],
-    [with_csi="auto"])
-AS_IF([test "x$with_csi" != "xno"], [
-    AS_IF([test "x$with_python3" != "xyes"], [
-        AS_IF([test "x$with_csi" = "xyes"], [
-            AC_MSG_ERROR([--with-csi needs python3 support])
-        ])
-        with_csi="no"
+# The CSI driver is built with the python3 bindings, and needs grpc and the
+# protobuf compiler that comes with grpcio-tools.
+AM_CONDITIONAL([WITH_CSI], [test "x$with_python3" = "xyes"])
+AS_IF([test "x$with_python3" = "xyes"], [
+    AC_MSG_CHECKING([for python3 grpc and grpc_tools])
+    AS_IF([$PYTHON -c "import grpc, grpc_tools.protoc, google.protobuf" >/dev/null 2>&1], [
+        AC_MSG_RESULT([yes])
     ], [
-        AC_MSG_CHECKING([for python3 grpc and grpc_tools])
-        AS_IF([$PYTHON -c "import grpc, grpc_tools.protoc" >/dev/null 2>&1], [
-            AC_MSG_RESULT([yes])
-            with_csi="yes"
-        ], [
-            AC_MSG_RESULT([no])
-            AS_IF([test "x$with_csi" = "xyes"], [
-                AC_MSG_ERROR([python3 modules grpc and grpc_tools not found])
-            ])
-            with_csi="no"
-        ])
+        AC_MSG_ERROR([python3 modules grpc, protobuf and grpc_tools not found])
     ])
 ])
-AM_CONDITIONAL([WITH_CSI], [test "x$with_csi" = "xyes"])
-AC_SUBST([WITH_CSI], [$with_csi])
 
 
 AC_CONFIG_FILES(

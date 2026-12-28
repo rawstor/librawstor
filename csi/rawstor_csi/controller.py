@@ -17,12 +17,15 @@ SINGLE_NODE = (
 # Several nodes can open one object, and writers on several of them are
 # coordinated by the mirror register (docs/multiattach.md). A file system is
 # not made for that: only readers share one, writers share a block volume.
-MULTI_NODE_READERS = (Mode.MULTI_NODE_READER_ONLY,)
+MULTI_NODE_READER = Mode.MULTI_NODE_READER_ONLY
+MULTI_NODE_READERS = (MULTI_NODE_READER,)
 MULTI_NODE_WRITERS = (
     Mode.MULTI_NODE_SINGLE_WRITER,
     Mode.MULTI_NODE_MULTI_WRITER,
 )
 READ_ONLY = (Mode.SINGLE_NODE_READER_ONLY, Mode.MULTI_NODE_READER_ONLY)
+# The file systems the node can make, mount and grow when the volume does.
+GROWABLE = ("ext2", "ext3", "ext4", "xfs")
 
 
 def check_capabilities(caps):
@@ -35,6 +38,8 @@ def check_capabilities(caps):
             return "unsupported access mode"
         if not cap.HasField("block") and not cap.HasField("mount"):
             return "an access type is required"
+        if cap.HasField("mount") and (cap.mount.fs_type or "ext4") not in GROWABLE:
+            return f"unsupported file system {cap.mount.fs_type}"
         if cap.HasField("mount") and mode in MULTI_NODE_WRITERS:
             return ("a file system cannot be written from several nodes: "
                     "use a block volume")

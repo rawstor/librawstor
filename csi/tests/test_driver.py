@@ -105,6 +105,14 @@ class TestDriver(unittest.TestCase):
                 name="x", volume_capabilities=[cap]))
         self.assertEqual(e.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
 
+    def test_a_file_system_the_node_cannot_make_is_refused(self):
+        cap = mount_cap()
+        cap.mount.fs_type = "btrfs"
+        with self.assertRaises(grpc.RpcError) as e:
+            self.ctl.CreateVolume(pb.CreateVolumeRequest(
+                name="x", volume_capabilities=[cap]))
+        self.assertEqual(e.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+
     def test_multi_node_readers_may_share_a_file_system(self):
         cap = mount_cap()
         cap.access_mode.mode = (
@@ -339,14 +347,69 @@ class TestDevice(unittest.TestCase):
         self.assertIn("--signal=SIGHUP", kill)
         self.assertIn(f"rawstor-vduse-{UID}.service", kill)
 
-    def test_attach_gives_up_and_detaches(self):
+    def test_attach_timeout_leaves_an_existing_device_alone(self):
         from unittest import mock
 
         with mock.patch.object(self.device, "_serving", lambda v: False):
             with self.assertRaises(self.device.DeviceError):
                 self.device.attach(f"mds://a:1/{UID}")
-        self.assertEqual(self.host.state, "inactive")
+        self.assertEqual(self.host.state, "active")
+        self.assertEqual(self.host.ran("vdpa"), [])
+        self.assertEqual(self.owner(), f"mds://a:1/{UID}")
 
+    def test_attach_timeout_removes_a_device_it_started(self):
+        import os
+        from unittest import mock
+
+        gone = f"{self.dir.name}/gone"
+        with mock.patch.object(self.device, "_serving", lambda v: False), \
+                mock.patch.object(self.device, "_vdpa_dir", lambda v: gone):
+            with self.assertRaises(self.device.DeviceError):
+                self.device.attach(f"mds://a:1/{UID}")
+        self.assertEqual(self.host.state, "inactive")
+        self.assertFalse(os.path.exists(f"{self.dir.name}/{UID}.owner"))
+
+    def test_detach_keeps_the_owner_if_the_unit_does_not_stop(self):
+        from unittest import mock
+
+        self.device.attach(f"mds://a:1/{UID}")
+        with mock.patch.object(self.device, "_state", lambda v: "active"):
+            with self.assertRaises(self.device.DeviceError):
+                self.device.detach(f"mds://a:1/{UID}")
+        self.assertEqual(self.owner(), f"mds://a:1/{UID}")
+
+
+
+class TestStage(unittest.TestCase):
+    def test_a_blank_multi_node_reader_volume_is_not_formatted(self):
+        import tempfile
+        from unittest import mock
+
+        from rawstor_csi import device, node
+
+        calls = []
+
+        def run(*args):
+            calls.append(args)
+            r = mock.Mock(returncode=0, stdout="", stderr="")
+            if args[0] == "mountpoint":
+                r.returncode = 1
+            return r
+
+        cap = mount_cap()
+        cap.access_mode.mode = pb.VolumeCapability.AccessMode.MULTI_NODE_READER_ONLY
+        ctx = mock.Mock()
+        ctx.abort.side_effect = RuntimeError("aborted")
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(node, "_run", run), \
+                mock.patch.object(node, "_fstype", lambda n: ""), \
+                mock.patch.object(device, "attach", lambda *a, **k: "/dev/vda"):
+            req = pb.NodeStageVolumeRequest(
+                volume_id="v", staging_target_path=d,
+                volume_capability=cap)
+            with self.assertRaises(RuntimeError):
+                node.Node("n").NodeStageVolume(req, ctx)
+        self.assertEqual([c for c in calls if c[0].startswith("mkfs")], [])
 
 
 class TestFsProbe(unittest.TestCase):

@@ -67,7 +67,7 @@ of every volume runs as a systemd unit of the host.
 %build
 # Only csi/config.py is needed from this -- librawstor itself is already
 # installed via the librawstor-devel BuildRequires above.
-%configure --without-liburing --without-rdma --without-libxxhash --without-csi --disable-tests
+%configure --without-liburing --without-rdma --without-libxxhash --disable-tests
 
 %install
 rm -rf %{buildroot}

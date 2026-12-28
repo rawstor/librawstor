@@ -183,9 +183,11 @@ def attach(vid, *, insecure=False, extra_args=()):
 def _attach(vid, insecure, extra_args):
     _check_owner(vid)
     _set_owner(vid)
+    started = False
     if _state(vid) not in RUNNING:
         try:
             _start(vid, insecure, extra_args)
+            started = True
         except DeviceError:
             if not os.path.isdir(_vdpa_dir(vid)):
                 _forget(vid)
@@ -208,7 +210,11 @@ def _attach(vid, insecure, extra_args):
         if node and _serving(vid):
             return node
         time.sleep(0.2)
-    _detach(vid)
+    if started and not os.path.isdir(_vdpa_dir(vid)):
+        # Nothing was attached before this call, so nothing is lost.
+        _detach(vid)
+    # A device that was there is not taken away: a retry finds it again, and
+    # a mount on it may still be in use.
     raise DeviceError("the block device did not appear")
 
 
@@ -221,8 +227,11 @@ def _detach(vid):
     _check_owner(vid)
     if os.path.isdir(_vdpa_dir(vid)):
         _host("vdpa", "dev", "del", object_uuid(vid))
-    # A unit that is not there is already stopped.
+    # A unit that is not there is already stopped; one that stays up keeps the
+    # device's owner, so no other target gets a device its backend still serves.
     _host("systemctl", "stop", _unit(vid) + ".service", check=False)
+    if _state(vid) in RUNNING:
+        raise DeviceError(f"{_unit(vid)} did not stop")
     _forget(vid)
 
 
