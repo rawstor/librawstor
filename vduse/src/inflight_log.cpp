@@ -16,6 +16,55 @@
 namespace rawstor {
 namespace vduse {
 
+InflightLock::InflightLock(
+    const std::string& directory, const std::string& name
+) {
+    if (name.empty() || name == "." || name == ".." ||
+        name.find('/') != std::string::npos) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    int dir = open(
+        directory.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+    );
+    if (dir < 0) {
+        RAWSTD_THROW_ERRNO();
+    }
+    try {
+        struct stat st;
+        if (fstat(dir, &st)) {
+            RAWSTD_THROW_ERRNO();
+        }
+        if (st.st_uid != geteuid() || (st.st_mode & 077) != 0) {
+            RAWSTD_THROW_SYSTEM_ERROR(EACCES);
+        }
+        _fd = openat(
+            dir, name.c_str(),
+            O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600
+        );
+        if (_fd < 0 || fstat(_fd, &st)) {
+            RAWSTD_THROW_ERRNO();
+        }
+        if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+            (st.st_mode & 077) != 0 || st.st_nlink != 1) {
+            RAWSTD_THROW_SYSTEM_ERROR(EACCES);
+        }
+        if (flock(_fd, LOCK_EX | LOCK_NB)) {
+            RAWSTD_THROW_ERRNO();
+        }
+    } catch (...) {
+        close(dir);
+        if (_fd >= 0) {
+            close(_fd);
+        }
+        throw;
+    }
+    close(dir);
+}
+
+InflightLock::~InflightLock() {
+    close(_fd);
+}
+
 InflightLog::InflightLog(
     const std::string& directory, const std::string& name, unsigned int queues,
     uint16_t queue_size, bool recover

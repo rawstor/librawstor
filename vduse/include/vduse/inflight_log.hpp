@@ -8,6 +8,18 @@
 namespace rawstor {
 namespace vduse {
 
+// Stable per-device lifecycle lock, acquired before checking kernel device
+// existence and held through teardown. Its file is never unlinked.
+class InflightLock final {
+    int _fd = -1;
+
+public:
+    InflightLock(const std::string& directory, const std::string& name);
+    ~InflightLock();
+    InflightLock(const InflightLock&) = delete;
+    InflightLock& operator=(const InflightLock&) = delete;
+};
+
 // A locked, shared mapping in a private runtime directory. Existing devices
 // may only recover an existing compatible log; a fresh device initializes it.
 // Destruction unmaps and unlocks, but only remove() deletes persistent state.

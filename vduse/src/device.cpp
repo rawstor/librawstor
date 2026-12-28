@@ -238,6 +238,7 @@ Device::Device(
         RAWSTD_THROW_SYSTEM_ERROR(-ires);
     }
 
+    bool created = false;
     try {
         // The VDUSE device name is the object's own UUID: it already
         // uniquely and stably identifies what this process exports, so
@@ -353,29 +354,36 @@ Device::Device(
         devcfg->config_size = static_cast<uint32_t>(config_size);
         std::memcpy(devcfg->config, &config, config_size);
 
-        // Tolerate EEXIST: a previous instance of this process may have
-        // crashed, or stopped while the device was still bound to a vDPA
-        // bus driver (which makes VDUSE_DESTROY_DEV fail), leaving the
-        // kernel-side device around; reattach to it instead of failing.
-        if (ioctl(_ctrl_fd, VDUSE_CREATE_DEV, devcfg)) {
-            if (errno != EEXIST) {
+        _inflight_lock = std::make_unique<InflightLock>(
+            "/run/rawstor/vduse", std::string(_name_buf) + ".lock"
+        );
+        struct stat existing;
+        const std::string sys_path =
+            std::string("/sys/class/vduse/") + _name_buf;
+        if (stat(sys_path.c_str(), &existing) == 0) {
+            _reattached = true;
+        } else if (errno != ENOENT) {
+            RAWSTD_THROW_ERRNO();
+        }
+        // Prepare recoverable state before publishing a fresh kernel device.
+        // A crash at any later point leaves a complete log for reattachment.
+        _open_inflight();
+        if (!_reattached) {
+            if (ioctl(_ctrl_fd, VDUSE_CREATE_DEV, devcfg)) {
                 RAWSTD_THROW_ERRNO();
             }
-            _reattached = true;
+            created = true;
+        } else {
             rawstd_info(
                 "vduse: reattaching to existing VDUSE device %s\n", _name_buf
             );
         }
-        errno = 0;
 
         std::string dev_path = std::string("/dev/vduse/") + _name_buf;
         _fd = open(dev_path.c_str(), O_RDWR | O_CLOEXEC);
         if (_fd == -1) {
             RAWSTD_THROW_ERRNO();
         }
-
-        // Validate recovery state before changing existing queue setup.
-        _open_inflight();
 
         for (size_t i = 0; i < _vqs.size(); ++i) {
             vduse_vq_config vqcfg = {};
@@ -393,7 +401,7 @@ Device::Device(
         }
         if (_ctrl_fd != -1) {
             // Failed recovery must leave the existing device and log intact.
-            if (!_reattached) {
+            if (created) {
                 ioctl(_ctrl_fd, VDUSE_DESTROY_DEV, _name_buf);
             }
             close(_ctrl_fd);

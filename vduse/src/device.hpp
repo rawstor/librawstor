@@ -106,6 +106,7 @@ private:
     /* VDUSE_CREATE_DEV found the device already there, left behind by a
      * previous instance of this process -- see loop(). */
     bool _reattached;
+    std::unique_ptr<InflightLock> _inflight_lock;
     std::unique_ptr<InflightLog> _inflight;
 
     // Open and map the private log. Recovery requires compatible existing

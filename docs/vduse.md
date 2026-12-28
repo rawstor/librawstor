@@ -128,6 +128,11 @@ along with the device. A reattached device keeps the virtqueue count and
 queue size it was created with, so `--num-queues` and `--queue-size` must
 not change across restarts.
 
+A stable `UUID.lock` file serializes startup and teardown for each device;
+its lock is held until log cleanup completes and the lock file is never
+removed. A fresh log is initialized before creating the kernel device, so
+interrupted startup does not leave a device without its recovery state.
+
 Reattaching an existing VDUSE device requires its existing in-flight log:
 the file must have exactly the expected size, and every queue's logged
 `desc_num` must match the device's queue size, including queues the driver

@@ -39,6 +39,27 @@ protected:
     }
 };
 
+TEST_F(InflightLogTest, lifecycle_lock_survives_log_removal) {
+    using rawstor::vduse::InflightLock;
+    {
+        InflightLock owner(directory, "volume.lock");
+        {
+            InflightLog log(directory, name, 1, 8, false);
+            log.remove();
+        }
+        EXPECT_THROW(InflightLock(directory, "volume.lock"), std::system_error);
+    }
+    EXPECT_TRUE(std::filesystem::exists(directory + "/volume.lock"));
+    EXPECT_NO_THROW(InflightLock(directory, "volume.lock"));
+}
+
+TEST_F(InflightLogTest, prepared_log_is_recoverable_before_device_creation) {
+    {
+        InflightLog log(directory, name, 2, 8, false);
+    }
+    EXPECT_NO_THROW(InflightLog(directory, name, 2, 8, true));
+}
+
 TEST_F(InflightLogTest, fresh_log_and_recovery_preserve_requests) {
     {
         InflightLog log(directory, name, 2, 8, false);
