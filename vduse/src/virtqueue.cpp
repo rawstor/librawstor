@@ -316,6 +316,9 @@ void VirtQueue::drain_commands() {
 }
 
 void VirtQueue::_fail(std::exception_ptr error) {
+    if (_device != nullptr) {
+        _device->worker_failed(error);
+    }
     std::lock_guard lock(_cmd_mutex);
     _worker_error = error;
     _stop_requested = true;

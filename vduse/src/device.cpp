@@ -207,6 +207,16 @@ Device::Device(
     _name_buf{},
     _queue(nullptr),
     _target(target),
+    _startup(
+        1,
+        [] {
+            int res = rawstd_notify_ready();
+            if (res < 0) {
+                RAWSTD_THROW_SYSTEM_ERROR(-res);
+            }
+        }
+    ),
+    _failure_pipe(rawstd::Pipe::Mode::NonBlocking),
     _queue_size(queue_size),
     _readonly(readonly),
     _force(force),
@@ -505,6 +515,13 @@ Device::~Device() {
                 "Failed to cancel pending wake fd ops: %s\n", strerror(-cres)
             );
         }
+    }
+
+    int failure_res = rawio_cancel_all(_queue, _failure_pipe.read_fd());
+    if (failure_res && failure_res != -ENOENT) {
+        rawstd_error(
+            "Failed to cancel worker failure pipe: %s\n", strerror(-failure_res)
+        );
     }
 
     int rdres = rawio_cancel_all(_queue, _reopen_pipe.read_fd());
@@ -1078,6 +1095,37 @@ void Device::_inject_config_irq() {
     _config_irq_pending = false;
 }
 
+void Device::worker_failed(std::exception_ptr error) {
+    _startup.fail();
+    {
+        std::lock_guard lock(_worker_failure_mutex);
+        if (!_worker_failure) {
+            _worker_failure = error;
+        }
+    }
+    char byte = 1;
+    ssize_t res = write(_failure_pipe.write_fd(), &byte, 1);
+    (void)res;
+}
+
+rawstd::DetachedTask Device::_failure_task() {
+    char byte;
+    rawstd::CallbackAwaitable<void> awaiter;
+    int res = rawio_read(
+        _queue, _failure_pipe.read_fd(), &byte, sizeof(byte),
+        wake_read_trampoline, &awaiter
+    );
+    if (res < 0) {
+        RAWSTD_THROW_SYSTEM_ERROR(-res);
+    }
+    co_await awaiter;
+    {
+        std::lock_guard lock(_worker_failure_mutex);
+        _fatal_error = _worker_failure;
+    }
+    _stop_requested = true;
+}
+
 void Device::loop() {
     // A reattached device may already be in use: the driver has seen
     // DRIVER_OK from it once and won't send VDUSE_SET_STATUS again, so
@@ -1101,11 +1149,9 @@ void Device::loop() {
     if (_resize_fd != -1) {
         _resize_task();
     }
+    _failure_task();
     rawstd::DetachedTask::rethrow_if_pending();
-    int notified = rawstd_notify_ready();
-    if (notified < 0) {
-        RAWSTD_THROW_SYSTEM_ERROR(-notified);
-    }
+    _startup.ready();
 
     while (!_stop_requested) {
         int res = rawio_wait(_queue);
