@@ -448,6 +448,8 @@ private:
     // another Chunk starts, and follows one that ends.
     rawstd::DetachedTask _lease_watch();
     rawstd::DetachedTask _completion_watch(size_t idx);
+    rawstd::Task<std::optional<RawstorObjectMeta>>
+    _watch_meta(size_t idx, std::unique_ptr<BackgroundGuard>& guard);
     // Finds a copy another writer's vanishing left LOST while this one goes
     // on, and has it resynced like a failed one, one at a time.
     rawstd::DetachedTask _lost_watch();

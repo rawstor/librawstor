@@ -5400,23 +5400,80 @@ rawstd::DetachedTask Chunk::_resync_lease(uint64_t generation) {
     }
 }
 
+// Observers own their connection: closing it cannot interrupt client writes.
+// Connecting follows the reconnect probe's weak lifetime contract; in
+// particular, no Chunk-owned reference is borrowed across Backend::create().
+rawstd::Task<std::optional<RawstorObjectMeta>>
+Chunk::_watch_meta(size_t idx, std::unique_ptr<BackgroundGuard>& guard) {
+    std::weak_ptr<void> alive = _alive;
+    rawio::Queue& queue = _queue;
+    const rawstd::URI location = _members[idx].location;
+    const RawstdUUID id = _id;
+    const uint64_t offset = _offset;
+    auto backend = co_await Backend::create(queue, location, false);
+    std::optional<RawstorObjectMeta> answer;
+    std::exception_ptr error;
+    if (!alive.expired() && !_closing) {
+        guard = std::make_unique<BackgroundGuard>(*this);
+        const auto deadline =
+            std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(rawstor_opts_mirror_resync_lease());
+        try {
+            co_await rawstd::any(2, [&](size_t task) -> rawstd::Task<bool> {
+                if (task == 0) {
+                    auto metas =
+                        co_await backend->meta(id, offset, RawstdUUID{});
+                    if (!metas.empty()) {
+                        answer = metas.front();
+                    }
+                    co_return true;
+                }
+                while (!alive.expired() && !_closing &&
+                       std::chrono::steady_clock::now() < deadline) {
+                    co_await queue.timeout(10000);
+                }
+                // META response and serialized send awaiters are not
+                // cancellable. Close first, then any() can drain the loser.
+                co_await backend->close();
+                co_return false;
+            });
+        } catch (...) {
+            error = std::current_exception();
+        }
+    }
+    co_await backend->close();
+    if (error) {
+        std::rethrow_exception(error);
+    }
+    co_return answer;
+}
+
 // At most one completion read per member is outstanding. It does not hold
 // the lease watcher pending while waiting for a slow member's response.
 rawstd::DetachedTask Chunk::_completion_watch(size_t idx) {
-    BackgroundGuard guard(*this);
+    std::weak_ptr<void> alive = _alive;
     if (_closing || _members[idx].completion_pending) {
         co_return;
     }
     _members[idx].completion_pending = true;
+    std::unique_ptr<BackgroundGuard> guard;
     struct Pending {
         bool& flag;
-        ~Pending() { flag = false; }
-    } pending{_members[idx].completion_pending};
+        Chunk& chunk;
+        ~Pending() {
+            if (!alive.expired() && !chunk._closing) {
+                flag = false;
+            }
+        }
+        std::weak_ptr<void> alive;
+    } pending{_members[idx].completion_pending, *this, alive};
     try {
-        const auto meta =
-            (co_await _members[idx].slot->meta(_id, _offset, RawstdUUID{}))
-                .front();
-        if (_closing || meta.config.epoch <= _control->epoch()) {
+        const auto answer = co_await _watch_meta(idx, guard);
+        if (alive.expired() || _closing || !answer) {
+            co_return;
+        }
+        const auto& meta = *answer;
+        if (meta.config.epoch <= _control->epoch()) {
             co_return;
         }
         co_await _lock();
@@ -5443,9 +5500,10 @@ rawstd::DetachedTask Chunk::_completion_watch(size_t idx) {
  * next probe may start the resync anew.
  */
 rawstd::DetachedTask Chunk::_lease_watch() {
-    BackgroundGuard guard(*this);
+    std::weak_ptr<void> alive = _alive;
+    std::unique_ptr<BackgroundGuard> guard;
     MirrorControl& c = *_control;
-    if (_closing || _lease_pending || _resync_attached != 0) {
+    if (_closing || _resync_attached != 0) {
         co_return;
     }
     size_t idx = _members.size();
@@ -5464,23 +5522,32 @@ rawstd::DetachedTask Chunk::_lease_watch() {
         _lease_member = static_cast<size_t>(-1);
         co_return;
     }
+    // Launch completion reads before awaiting the source: its response is
+    // not required for discovering a decision published on other members.
+    for (size_t i = 0; i < _members.size(); ++i) {
+        if (i != source && _members[i].slot && _members[i].reachable) {
+            _completion_watch(i);
+        }
+    }
+    if (_lease_pending) {
+        co_return;
+    }
     _lease_pending = true;
     struct Pending {
         bool& flag;
-        ~Pending() { flag = false; }
-    } pending{_lease_pending};
-    try {
-        RawstorObjectMeta meta =
-            (co_await _members[source].slot->meta(_id, _offset, RawstdUUID{}))
-                .front();
-        // Completion may reach a quorum without reaching the lease source.
-        // Each extra read runs independently so a slow member cannot delay
-        // lease evaluation or discovery on another member.
-        for (size_t i = 0; i < _members.size(); ++i) {
-            if (i != source && _members[i].slot && _members[i].reachable) {
-                _completion_watch(i);
+        std::weak_ptr<void> alive;
+        ~Pending() {
+            if (!alive.expired()) {
+                flag = false;
             }
         }
+    } pending{_lease_pending, alive};
+    try {
+        const auto answer = co_await _watch_meta(source, guard);
+        if (alive.expired() || _closing || !answer) {
+            co_return;
+        }
+        const RawstorObjectMeta& meta = *answer;
         if (meta.config.epoch > c.epoch()) {
             co_await _lock();
             struct TransitionLock {
