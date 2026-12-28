@@ -1,5 +1,6 @@
 #include "chunk.hpp"
 #include "opts.h"
+#include "ports.hpp"
 #include "server.hpp"
 #include "session.hpp"
 #include "target.hpp"
@@ -210,7 +211,7 @@ void expect_flush_write_order(bool later_first) {
 
     RawstdUUID id;
     ASSERT_EQ(rawstd_uuid7_init(&id), 0);
-    rawstd::URI location("ost://127.0.0.1:8753");
+    rawstd::URI location((rawstor::tests::loc("ost", 8753)));
 
     RawstorFrameMetaPayload clean_meta = {
         .account_id = {},
@@ -398,7 +399,7 @@ TEST(ChunkTest, flush_flushes_the_write_it_waited_for) {
 
     RawstdUUID id;
     ASSERT_EQ(rawstd_uuid7_init(&id), 0);
-    rawstd::URI location("ost://127.0.0.1:8753");
+    rawstd::URI location((rawstor::tests::loc("ost", 8753)));
 
     RawstorFrameMetaPayload clean_meta = {
         .account_id = {},
@@ -569,7 +570,7 @@ TEST(ChunkTest, all_zero_aligned_pwrite_and_pwritev_use_write_zeroes) {
 
     RawstdUUID id;
     ASSERT_EQ(rawstd_uuid7_init(&id), 0);
-    rawstd::URI location("ost://127.0.0.1:8754");
+    rawstd::URI location(rawstor::tests::loc("ost", 8754));
 
     RawstorFrameMetaPayload clean_meta = {
         .account_id = {},

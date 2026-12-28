@@ -1,6 +1,7 @@
 #include "object.hpp"
 #include "object_env.hpp"
 #include "opts.h"
+#include "ports.hpp"
 #include "target.hpp"
 
 #include <rawio/queue.hpp>
@@ -84,7 +85,7 @@ TEST(WriteBarrierTest, a_held_write_waits_out_the_socket_timeouts) {
     auto queue = rawio::Queue::create(64);
     const RawstdUUID id = new_id();
     const RawstdUUID token = new_id();
-    const std::string member = "ost://127.0.0.1:8861";
+    const std::string member = (rawstor::tests::loc("ost", 8861));
 
     rawstor::Target direct({rawstd::URI(rawstd::URI(member), id_string(id))});
     // The same member, bound to the version being taken.

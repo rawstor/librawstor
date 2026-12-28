@@ -7,6 +7,7 @@
 #include "object.hpp"
 #include "object_env.hpp"
 #include "opts.h"
+#include "ports.hpp"
 #include "rawio_sync.hpp"
 #include "slot.hpp"
 #include "target.hpp"
@@ -96,7 +97,7 @@ public:
         }
         sockaddr_in address{};
         address.sin_family = AF_INET;
-        address.sin_port = htons(port);
+        address.sin_port = htons(rawstor::tests::port(port));
         address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         if (connect(
                 _fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)
@@ -576,7 +577,7 @@ protected:
     RawstorObjectSpec _spec{};
     RawstdUUID _id{};
     // The copy the object was created with, and the one it moves to.
-    rawstd::URI _old = rawstd::URI("ost://127.0.0.1:8997");
+    rawstd::URI _old = rawstd::URI((rawstor::tests::loc("ost", 8997)));
     rawstd::URI _new;
     rawstor::mds::Plan _plan{};
     // What the plan was made under.
@@ -1155,7 +1156,7 @@ TEST_F(DrainTest, a_location_with_an_account_leaves_the_objects_of_others) {
 // Two entries of the topology at one address: the OST's, and another id there.
 class SharedAddressDrainTest : public DrainTest {
 protected:
-    SharedAddressDrainTest() : DrainTest("ost://127.0.0.1:8997") {}
+    SharedAddressDrainTest() : DrainTest((rawstor::tests::loc("ost", 8997))) {}
 
     void SetUp() override {
         _start_operation = false;
@@ -2323,7 +2324,9 @@ TEST_F(MoveTest, a_running_writer_follows_a_move) {
 // that nothing it learns of the copies is shared with the writer here.
 class MissedMoveTest : public MoveTest {
 protected:
-    const rawstd::URI _elsewhere{"ost://localhost:8997"};
+    const rawstd::URI _elsewhere{
+        "ost://localhost:" + std::to_string(rawstor::tests::port(8997))
+    };
     std::unique_ptr<rawstor::Target> _target;
     std::unique_ptr<rawstor::Object> _writer;
 
@@ -3108,7 +3111,7 @@ public:
     RegisteredOst(
         const char* id, const std::string& location, const char* domain,
         const std::string& store,
-        const std::string& mds = "mds://127.0.0.1:8996"
+        const std::string& mds = rawstor::tests::loc("mds", 8996)
     ) :
         _registrar(
             config(id, location, domain, mds), rawstd::URI(store), nullptr
@@ -3137,7 +3140,11 @@ public:
     std::string store() const { return _second_store.uri(); }
 
     explicit SecondOst(unsigned int port = 8988) :
-        _listen_fd(rawstor::ostserver::Server::bind_listen("127.0.0.1", port)) {
+        _listen_fd(
+            rawstor::ostserver::Server::bind_listen(
+                "127.0.0.1", rawstor::tests::port(port)
+            )
+        ) {
         rawstd::Pipe wake(rawstd::Pipe::Mode::NonBlocking);
         _wake_write_fd = wake.release_write();
         _thread = std::thread([this, wake_fd = wake.release_read(),
@@ -3182,7 +3189,7 @@ protected:
     std::unique_ptr<RegisteredOst> _new_ost;
 
 protected:
-    PlanEnderTest() : MoveTest("ost://127.0.0.1:8988", 200) {}
+    PlanEnderTest() : MoveTest(rawstor::tests::loc("ost", 8988), 200) {}
 
     // The OSTs heartbeat from the start: the MDS places nothing on one it has
     // not heard from for a few intervals.
@@ -3405,7 +3412,7 @@ private:
                           rawstor::mdsserver::Role role) {
             rawstor::mdsserver::TopologyOST ret{};
             EXPECT_EQ(rawstd_uuid_from_string(&ret.id, id), 0);
-            ret.location = "ost://127.0.0.1:" + std::to_string(port);
+            ret.location = rawstor::tests::loc("ost", port);
             ret.roles = {role};
             ret.weight = 100;
             ret.path[0] = "dc1";
@@ -3446,7 +3453,7 @@ protected:
     }
 
     static std::string location_of(unsigned int port) {
-        return "ost://127.0.0.1:" + std::to_string(port);
+        return rawstor::tests::loc("ost", port);
     }
 
     void start_ost(unsigned int port) {
@@ -3463,7 +3470,7 @@ protected:
                                                  : _third.store();
         _osts[port] = std::make_unique<RegisteredOst>(
             ids.at(port).first, location_of(port), ids.at(port).second, store,
-            "mds://127.0.0.1:8960"
+            rawstor::tests::loc("mds", 8960)
         );
     }
 

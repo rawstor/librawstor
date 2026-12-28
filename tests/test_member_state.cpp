@@ -3,6 +3,7 @@
 #include "object_env.hpp"
 #include "opts.h"
 #include "owner.hpp"
+#include "ports.hpp"
 #include "register.hpp"
 #include "revision.hpp"
 #include "slot.hpp"
@@ -618,7 +619,7 @@ TEST(MemberStateTest, threads_share_copy_state_and_metadata_transitions) {
 
 TEST(MemberStateTest, ost_threads_share_copy_state_and_metadata_transitions) {
     rawstor::tests::ObjectEnv env(8788, 8789);
-    MemberObject f(rawstd::URI("ost://127.0.0.1:8789"));
+    MemberObject f(rawstd::URI((rawstor::tests::loc("ost", 8789))));
     expect_thread_shared_copy_state(f);
 }
 
@@ -804,7 +805,7 @@ TEST(MemberStateTest, shared_copy_fences_and_preserves_client_sectors) {
 
 TEST(MemberStateTest, ost_forwards_copy_write_requests_to_slot) {
     rawstor::tests::ObjectEnv env(8796, 8797);
-    expect_copy_write_requests(rawstd::URI("ost://127.0.0.1:8797"));
+    expect_copy_write_requests(rawstd::URI((rawstor::tests::loc("ost", 8797))));
 }
 
 TEST(MemberStateTest, healing_preserves_concurrent_client_writes) {
@@ -817,7 +818,8 @@ TEST(MemberStateTest, healing_preserves_concurrent_client_writes) {
 TEST(MemberStateTest, ost_healing_preserves_concurrent_client_writes) {
     rawstor::tests::ObjectEnv env(8796, 8797);
     expect_copy_write_requests(
-        rawstd::URI("ost://127.0.0.1:8797"), RAWSTOR_OBJECT_MEMBER_HEALING
+        rawstd::URI((rawstor::tests::loc("ost", 8797))),
+        RAWSTOR_OBJECT_MEMBER_HEALING
     );
 }
 
@@ -828,7 +830,7 @@ TEST(MemberStateTest, clear_lost_keeps_an_open_writer_dirty) {
 
 TEST(MemberStateTest, ost_clear_lost_keeps_an_open_writer_dirty) {
     rawstor::tests::ObjectEnv env(8786, 8787);
-    MemberObject f(rawstd::URI("ost://127.0.0.1:8787"));
+    MemberObject f(rawstd::URI((rawstor::tests::loc("ost", 8787))));
     expect_clear_lost_with_writer(f);
 }
 

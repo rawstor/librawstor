@@ -4,6 +4,7 @@
 #include "object_env.hpp"
 #include "opts.h"
 #include "owner.hpp"
+#include "ports.hpp"
 #include "revision.hpp"
 #include "slot.hpp"
 #include "target.hpp"
@@ -843,7 +844,9 @@ TEST(BackendChunksTest, file_reports_every_offset_of_id) {
 // existing LIST command, no chunks-specific wire command needed.
 TEST(BackendChunksTest, ost_reports_every_offset_of_id) {
     rawstor::tests::ObjectEnv env(8792, 8793);
-    expect_chunks_of_multichunk_object(rawstd::URI("ost://127.0.0.1:8793"));
+    expect_chunks_of_multichunk_object(
+        rawstd::URI((rawstor::tests::loc("ost", 8793)))
+    );
 }
 
 // F10 (docs/mirroring.md) across the wire: a real rawstor-ost missing
@@ -864,7 +867,7 @@ TEST(ChunkF10Test, missing_copy_recreated_over_ost) {
 
     rawstd::URI file_location(dir.uri());
     rawstd::URI file_location2(dir2.uri());
-    rawstd::URI ost_location("ost://127.0.0.1:8795");
+    rawstd::URI ost_location((rawstor::tests::loc("ost", 8795)));
     rawstd::URI ost_uri(ost_location, uuid_string);
 
     RawstorObjectSpec spec{

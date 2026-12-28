@@ -1,6 +1,7 @@
 // An OST keeps itself in the topology of the MDS of its cluster (docs/mds.md,
 // "OST registration"): a real ostserver::Registrar serving a file:// store,
 // against a real mdsserver::Server.
+#include "ports.hpp"
 #include "rawio_sync.hpp"
 #include "tmp_dir.hpp"
 
@@ -56,8 +57,12 @@ public:
                 "sqlite://" + (_dir.path() / "mds.db").string(), opts
             )
         ),
-        _listen_fd(rawstor::mdsserver::Server::bind_listen("127.0.0.1", port)),
-        _port(port) {
+        _listen_fd(
+            rawstor::mdsserver::Server::bind_listen(
+                "127.0.0.1", rawstor::tests::port(port)
+            )
+        ),
+        _port(rawstor::tests::port(port)) {
         rawstd::Pipe wake(rawstd::Pipe::Mode::NonBlocking);
         _wake_write_fd = wake.release_write();
         _thread = std::thread([this, wake_fd = wake.release_read()]() {
@@ -244,9 +249,10 @@ TEST(RegistrationTest, a_membership_is_resolved_by_its_revision) {
         }
         return task.get();
     };
-    auto backend = run(
-        rawstor::Backend::create(*queue, rawstd::URI("mds://127.0.0.1:8952"))
-    );
+    auto backend =
+        run(rawstor::Backend::create(
+            *queue, rawstd::URI((rawstor::tests::loc("mds", 8952)))
+        ));
     auto mds_backend =
         std::dynamic_pointer_cast<rawstor::mds::Backend>(backend);
     ASSERT_NE(mds_backend, nullptr);

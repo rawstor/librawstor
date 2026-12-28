@@ -1,4 +1,5 @@
 #include "opts.h"
+#include "ports.hpp"
 #include "rawio_sync.hpp"
 #include "register.hpp"
 #include "revision.hpp"
@@ -1914,10 +1915,10 @@ TEST(MirrorResyncTest, write_failing_on_rejoining_member_degrades_it) {
         RAWSTOR_CMD_SYNC_ACCEPT, RAWSTOR_MAGIC, 6, 0, true, syncing
     );
 
-    std::string target =
-        members.target(0) +
-        ",ost://127.0.0.1:8812/00000000-0000-7000-8000-0000000000ab," +
-        members.target(2);
+    std::string target = members.target(0) +
+                         ("," + rawstor::tests::loc("ost", 8812) +
+                          "/00000000-0000-7000-8000-0000000000ab,") +
+                         members.target(2);
     RawstorObject* object = nullptr;
     ASSERT_EQ(target_open(queue, target, &object), 0);
     for (int i = 0; i < 1000 && !syncing_sent; ++i) {
@@ -2086,10 +2087,10 @@ TEST(MirrorResyncTest, member_refusing_its_rejoin_is_excluded_again) {
         );
     }
 
-    std::string target =
-        members.target(0) +
-        ",ost://127.0.0.1:8813/00000000-0000-7000-8000-0000000000ac," +
-        members.target(2);
+    std::string target = members.target(0) +
+                         ("," + rawstor::tests::loc("ost", 8813) +
+                          "/00000000-0000-7000-8000-0000000000ac,") +
+                         members.target(2);
     RawstorObject* object = nullptr;
     ASSERT_EQ(target_open(queue, target, &object), 0);
 
@@ -2473,9 +2474,9 @@ TEST(MirrorQuorumTest, pending_exclusion_survives_another_writers_decision) {
         s.cmd_write_response(RAWSTOR_MAGIC, 8, -EINVAL);
     }
 
-    std::string target =
-        members.target(0) + "," + members.target(1) +
-        ",ost://127.0.0.1:8760/00000000-0000-7000-8000-0000000000d7";
+    std::string target = members.target(0) + "," + members.target(1) +
+                         ("," + rawstor::tests::loc("ost", 8760) +
+                          "/00000000-0000-7000-8000-0000000000d7");
     RawstorObject* object = nullptr;
     ASSERT_EQ(target_open(queue, target, &object), 0);
     object_write(queue, object, first.data(), first.size(), 0, 0);
@@ -2860,10 +2861,10 @@ TEST(MirrorResyncTest, resync_renews_the_register_while_a_write_is_pending) {
         );
     }
 
-    std::string target =
-        members.target(0) +
-        ",ost://127.0.0.1:8814/00000000-0000-7000-8000-0000000000d8," +
-        members.target(2);
+    std::string target = members.target(0) +
+                         ("," + rawstor::tests::loc("ost", 8814) +
+                          "/00000000-0000-7000-8000-0000000000d8,") +
+                         members.target(2);
     RawstorObject* object = nullptr;
     ASSERT_EQ(target_open(queue, target, &object), 0);
 
@@ -2966,10 +2967,11 @@ TEST(MirrorResyncTest, resync_ends_when_its_lease_cannot_be_renewed) {
         s.cmd_write_zeroes_response(RAWSTOR_MAGIC, 7, spec.size);
     }
 
-    std::string target =
-        members.target(0) +
-        ",ost://127.0.0.1:8815/00000000-0000-7000-8000-0000000000d9," +
-        "ost://127.0.0.1:8816/00000000-0000-7000-8000-0000000000d9";
+    std::string target = members.target(0) +
+                         ("," + rawstor::tests::loc("ost", 8815) +
+                          "/00000000-0000-7000-8000-0000000000d9,") +
+                         (rawstor::tests::loc("ost", 8816) +
+                          "/00000000-0000-7000-8000-0000000000d9");
     rawstor::tests::ScopedStderrCapture capture;
     RawstorObject* object = nullptr;
     ASSERT_EQ(target_open(queue, target, &object), 0);
@@ -4272,9 +4274,9 @@ TEST(MirrorResyncTest, closing_during_the_rejoin_keeps_the_member) {
         );
     }
 
-    std::string target =
-        members.target(0) + "," + members.target(1) +
-        ",ost://127.0.0.1:8817/00000000-0000-7000-8000-0000000000e7";
+    std::string target = members.target(0) + "," + members.target(1) +
+                         ("," + rawstor::tests::loc("ost", 8817) +
+                          "/00000000-0000-7000-8000-0000000000e7");
     RawstorObject* object = nullptr;
     ASSERT_EQ(target_open(queue, target, &object), 0);
     for (int i = 0; i < 500 && !rejoining; ++i) {
@@ -4963,9 +4965,10 @@ TEST(MirrorOstTest, read_failover_and_repair) {
     Queue queue(16);
     rawstor::tests::Server server1(8753, 256);
     rawstor::tests::Server server2(8754, 256);
-    std::string target =
-        "ost://127.0.0.1:8753/00000000-0000-7000-8000-0000000000b0,"
-        "ost://127.0.0.1:8754/00000000-0000-7000-8000-0000000000b0";
+    std::string target = (rawstor::tests::loc("ost", 8753) +
+                          "/00000000-0000-7000-8000-0000000000b0,") +
+                         (rawstor::tests::loc("ost", 8754) +
+                          "/00000000-0000-7000-8000-0000000000b0");
 
     RawstorFrameMetaPayload legacy = {
         .account_id = {},
@@ -5058,9 +5061,10 @@ TEST(MirrorOstTest, two_members_freeze_below_majority) {
     Queue queue(16);
     rawstor::tests::Server server1(8753, 256);
     rawstor::tests::Server server2(8754, 256);
-    std::string target =
-        "ost://127.0.0.1:8753/00000000-0000-7000-8000-0000000000b1,"
-        "ost://127.0.0.1:8754/00000000-0000-7000-8000-0000000000b1";
+    std::string target = (rawstor::tests::loc("ost", 8753) +
+                          "/00000000-0000-7000-8000-0000000000b1,") +
+                         (rawstor::tests::loc("ost", 8754) +
+                          "/00000000-0000-7000-8000-0000000000b1");
 
     RawstorFrameMetaPayload legacy = {
         .account_id = {},
@@ -5178,9 +5182,10 @@ TEST(MirrorOstTest, close_after_every_member_failed_does_not_retry_them) {
     Queue queue(16);
     rawstor::tests::Server server1(8759, 256);
     rawstor::tests::Server server2(8760, 256);
-    std::string target =
-        "ost://127.0.0.1:8759/00000000-0000-7000-8000-0000000000b4,"
-        "ost://127.0.0.1:8760/00000000-0000-7000-8000-0000000000b4";
+    std::string target = (rawstor::tests::loc("ost", 8759) +
+                          "/00000000-0000-7000-8000-0000000000b4,") +
+                         (rawstor::tests::loc("ost", 8760) +
+                          "/00000000-0000-7000-8000-0000000000b4");
 
     const RawstorFrameMetaPayload legacy = clean_legacy_meta();
 
@@ -5225,9 +5230,10 @@ TEST(MirrorOstTest, refusal_by_every_member_does_not_freeze_the_chunk) {
     Queue queue(16);
     rawstor::tests::Server server1(8761, 256);
     rawstor::tests::Server server2(8762, 256);
-    std::string target =
-        "ost://127.0.0.1:8761/00000000-0000-7000-8000-0000000000b5,"
-        "ost://127.0.0.1:8762/00000000-0000-7000-8000-0000000000b5";
+    std::string target = (rawstor::tests::loc("ost", 8761) +
+                          "/00000000-0000-7000-8000-0000000000b5,") +
+                         (rawstor::tests::loc("ost", 8762) +
+                          "/00000000-0000-7000-8000-0000000000b5");
 
     const RawstorFrameMetaPayload legacy = clean_legacy_meta();
 
@@ -5280,9 +5286,10 @@ TEST(MirrorOstTest, all_mirrors_stale_write_reports_eio) {
     Queue queue(16);
     rawstor::tests::Server server1(8755, 256);
     rawstor::tests::Server server2(8756, 256);
-    std::string target =
-        "ost://127.0.0.1:8755/00000000-0000-7000-8000-0000000000b2,"
-        "ost://127.0.0.1:8756/00000000-0000-7000-8000-0000000000b2";
+    std::string target = (rawstor::tests::loc("ost", 8755) +
+                          "/00000000-0000-7000-8000-0000000000b2,") +
+                         (rawstor::tests::loc("ost", 8756) +
+                          "/00000000-0000-7000-8000-0000000000b2");
 
     RawstorFrameMetaPayload legacy = {
         .account_id = {},
@@ -5363,9 +5370,10 @@ TEST(MirrorOstTest, session_loss_while_dirty_excludes_member) {
     Queue queue(16);
     rawstor::tests::Server server1(8757, 256);
     rawstor::tests::Server server2(8758, 256);
-    std::string target =
-        "ost://127.0.0.1:8757/00000000-0000-7000-8000-0000000000b3,"
-        "ost://127.0.0.1:8758/00000000-0000-7000-8000-0000000000b3";
+    std::string target = (rawstor::tests::loc("ost", 8757) +
+                          "/00000000-0000-7000-8000-0000000000b3,") +
+                         (rawstor::tests::loc("ost", 8758) +
+                          "/00000000-0000-7000-8000-0000000000b3");
 
     RawstorFrameMetaPayload legacy = {
         .account_id = {},
@@ -5498,10 +5506,11 @@ TEST(MirrorOstTest, read_below_quorum_freezes_writes_without_new_budgets) {
         }
     }
 
-    std::string target =
-        "ost://127.0.0.1:8870/00000000-0000-7000-8000-0000000000e1,"
-        "ost://127.0.0.1:8871/00000000-0000-7000-8000-0000000000e1," +
-        members.target(2);
+    std::string target = (rawstor::tests::loc("ost", 8870) +
+                          "/00000000-0000-7000-8000-0000000000e1,") +
+                         (rawstor::tests::loc("ost", 8871) +
+                          "/00000000-0000-7000-8000-0000000000e1,") +
+                         members.target(2);
     RawstorObject* object = nullptr;
     ASSERT_EQ(target_open(queue, target, &object), 0);
 
@@ -5563,10 +5572,10 @@ TEST(MirrorOstTest, failed_leave_on_a_data_member_leaves_the_others_clean) {
         s.cmd_leave(RAWSTOR_MAGIC, 9, -EIO);
     }
 
-    std::string target =
-        members.target(0) +
-        ",ost://127.0.0.1:8759/00000000-0000-7000-8000-0000000000b4," +
-        members.target(2);
+    std::string target = members.target(0) +
+                         ("," + rawstor::tests::loc("ost", 8759) +
+                          "/00000000-0000-7000-8000-0000000000b4,") +
+                         members.target(2);
     RawstorObject* object = nullptr;
     ASSERT_EQ(target_open(queue, target, &object), 0);
     std::string ping = "ping";
@@ -5591,9 +5600,10 @@ TEST(MirrorOstTest, a_dirty_member_that_fails_once_is_replaced) {
     Queue queue(16);
     rawstor::tests::Server server1(8840, 256);
     rawstor::tests::Server server2(8841, 256);
-    std::string target =
-        "ost://127.0.0.1:8840/00000000-0000-7000-8000-0000000000c1,"
-        "ost://127.0.0.1:8841/00000000-0000-7000-8000-0000000000c1";
+    std::string target = (rawstor::tests::loc("ost", 8840) +
+                          "/00000000-0000-7000-8000-0000000000c1,") +
+                         (rawstor::tests::loc("ost", 8841) +
+                          "/00000000-0000-7000-8000-0000000000c1");
     const RawstorFrameMetaPayload legacy = clean_legacy_meta();
 
     {
@@ -5646,9 +5656,10 @@ TEST(MirrorOstTest, a_reconnected_member_found_lost_is_not_read_first) {
     Queue queue(16);
     rawstor::tests::Server server1(8842, 256);
     rawstor::tests::Server server2(8843, 256);
-    std::string target =
-        "ost://127.0.0.1:8842/00000000-0000-7000-8000-0000000000c2,"
-        "ost://127.0.0.1:8843/00000000-0000-7000-8000-0000000000c2";
+    std::string target = (rawstor::tests::loc("ost", 8842) +
+                          "/00000000-0000-7000-8000-0000000000c2,") +
+                         (rawstor::tests::loc("ost", 8843) +
+                          "/00000000-0000-7000-8000-0000000000c2");
     const RawstorFrameMetaPayload legacy = clean_legacy_meta();
     RawstorFrameMetaPayload lost = legacy;
     lost.state = RAWSTOR_OBJECT_SYNC_STATE_LOST;
@@ -5707,9 +5718,10 @@ TEST(
     Queue queue(16);
     rawstor::tests::Server server1(8844, 256);
     rawstor::tests::Server server2(8845, 256);
-    std::string target =
-        "ost://127.0.0.1:8844/00000000-0000-7000-8000-0000000000c3,"
-        "ost://127.0.0.1:8845/00000000-0000-7000-8000-0000000000c3";
+    std::string target = (rawstor::tests::loc("ost", 8844) +
+                          "/00000000-0000-7000-8000-0000000000c3,") +
+                         (rawstor::tests::loc("ost", 8845) +
+                          "/00000000-0000-7000-8000-0000000000c3");
     const RawstorFrameMetaPayload legacy = clean_legacy_meta();
     RawstorFrameMetaPayload lost = legacy;
     lost.state = RAWSTOR_OBJECT_SYNC_STATE_LOST;

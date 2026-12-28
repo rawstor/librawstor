@@ -28,6 +28,7 @@ test_all_SOURCES = main.cpp \
                    ost_server.hpp \
                    tls_process.hpp \
                    owner.hpp \
+                   ports.hpp \
                    rawio_sync.hpp \
                    register.hpp \
                    revision.hpp \

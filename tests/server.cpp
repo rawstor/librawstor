@@ -1,4 +1,5 @@
 #include "server.hpp"
+#include "ports.hpp"
 
 #include <rawio/awaitable.hpp>
 
@@ -167,7 +168,8 @@ Server::Server(int port, unsigned int depth) :
 
     sockaddr_in addr = {};
     addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
+    addr.sin_port =
+        htons(rawstor::tests::port(static_cast<unsigned int>(port)));
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
 
     try {

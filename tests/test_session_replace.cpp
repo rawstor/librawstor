@@ -2,6 +2,7 @@
 #include "object_env.hpp"
 #include "opts.h"
 #include "owner.hpp"
+#include "ports.hpp"
 #include "slot.hpp"
 #include "target.hpp"
 #include "tmp_dir.hpp"
@@ -106,7 +107,7 @@ private:
         int upstream = ::socket(AF_INET, SOCK_STREAM, 0);
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
-        addr.sin_port = htons(_upstream_port);
+        addr.sin_port = htons(rawstor::tests::port(_upstream_port));
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         if (client >= 0 &&
             ::connect(
@@ -205,7 +206,7 @@ public:
         ::setsockopt(_listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
-        addr.sin_port = htons(port);
+        addr.sin_port = htons(rawstor::tests::port(port));
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         if (::bind(
                 _listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)
@@ -260,12 +261,12 @@ TEST(SessionReplaceTest, ost_session_replaced_after_server_drop_stays_dirty) {
     SeveringProxy proxy(8852, 8851);
     auto queue = rawio::Queue::create(64);
     const RawstdUUID id = new_id();
-    rawstor::Target via_proxy(
-        {rawstd::URI(rawstd::URI("ost://127.0.0.1:8852"), id_string(id))}
-    );
-    rawstor::Target direct(
-        {rawstd::URI(rawstd::URI("ost://127.0.0.1:8851"), id_string(id))}
-    );
+    rawstor::Target via_proxy({rawstd::URI(
+        rawstd::URI((rawstor::tests::loc("ost", 8852))), id_string(id)
+    )});
+    rawstor::Target direct({rawstd::URI(
+        rawstd::URI((rawstor::tests::loc("ost", 8851))), id_string(id)
+    )});
     RawstorObjectSpec spec{
         .size = 1u << 20,
         .width = 1,
@@ -299,12 +300,12 @@ TEST(SessionReplaceTest, ost_replacement_dropped_in_turn_stays_dirty) {
     SeveringProxy proxy(8858, 8857);
     auto queue = rawio::Queue::create(64);
     const RawstdUUID id = new_id();
-    rawstor::Target via_proxy(
-        {rawstd::URI(rawstd::URI("ost://127.0.0.1:8858"), id_string(id))}
-    );
-    rawstor::Target direct(
-        {rawstd::URI(rawstd::URI("ost://127.0.0.1:8857"), id_string(id))}
-    );
+    rawstor::Target via_proxy({rawstd::URI(
+        rawstd::URI((rawstor::tests::loc("ost", 8858))), id_string(id)
+    )});
+    rawstor::Target direct({rawstd::URI(
+        rawstd::URI((rawstor::tests::loc("ost", 8857))), id_string(id)
+    )});
     RawstorObjectSpec spec{
         .size = 1u << 20,
         .width = 1,
@@ -431,12 +432,12 @@ TEST(SessionReplaceTest, ost_session_not_replaced_after_server_drop_is_lost) {
     SeveringProxy proxy(8855, 8854);
     auto queue = rawio::Queue::create(64);
     const RawstdUUID id = new_id();
-    rawstor::Target via_proxy(
-        {rawstd::URI(rawstd::URI("ost://127.0.0.1:8855"), id_string(id))}
-    );
-    rawstor::Target direct(
-        {rawstd::URI(rawstd::URI("ost://127.0.0.1:8854"), id_string(id))}
-    );
+    rawstor::Target via_proxy({rawstd::URI(
+        rawstd::URI((rawstor::tests::loc("ost", 8855))), id_string(id)
+    )});
+    rawstor::Target direct({rawstd::URI(
+        rawstd::URI((rawstor::tests::loc("ost", 8854))), id_string(id)
+    )});
     RawstorObjectSpec spec{
         .size = 1u << 20,
         .width = 1,

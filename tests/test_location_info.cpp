@@ -2,6 +2,7 @@
 #include "server.hpp"
 #include "session.hpp"
 
+#include "ports.hpp"
 #include "rawio_sync.hpp"
 
 #include <rawio/awaitable.hpp>
@@ -178,7 +179,7 @@ TEST(FileLocationInfoTest, multi_location_aggregation) {
 TEST(OstLocationInfoTest, location_info) {
     rawstor::tests::Server server(8754, 256);
 
-    rawstd::URI location_uri("ost://127.0.0.1:8754");
+    rawstd::URI location_uri((rawstor::tests::loc("ost", 8754)));
     std::string location = location_uri.str();
 
     RawstorLocationInfo sent_info{
@@ -206,7 +207,7 @@ TEST(OstLocationInfoTest, location_info) {
 TEST(OstLocationInfoTest, reconnects_without_object) {
     rawstor::tests::Server server(8755, 256);
 
-    rawstd::URI location_uri("ost://127.0.0.1:8755");
+    rawstd::URI location_uri((rawstor::tests::loc("ost", 8755)));
     std::string location = location_uri.str();
 
     RawstorLocationInfo sent_info{
@@ -347,7 +348,9 @@ TEST(MdsLocationInfoTest, location_info) {
     }
     auto queue = rawio::Queue::create(8);
     RawstorLocationInfo info{};
-    EXPECT_EQ(location_info(*queue, "mds://127.0.0.1:8760", &info), 0);
+    EXPECT_EQ(
+        location_info(*queue, (rawstor::tests::loc("mds", 8760)), &info), 0
+    );
     EXPECT_EQ(info.used, sent_info.used);
     EXPECT_EQ(info.total, sent_info.total);
 }
@@ -372,7 +375,10 @@ TEST(MdsLocationInfoTest, oversized_reply_is_rejected_before_allocation) {
     }
     auto queue = rawio::Queue::create(8);
     RawstorLocationInfo info{123, 456};
-    EXPECT_EQ(location_info(*queue, "mds://127.0.0.1:8761", &info), -EPROTO);
+    EXPECT_EQ(
+        location_info(*queue, (rawstor::tests::loc("mds", 8761)), &info),
+        -EPROTO
+    );
     EXPECT_EQ(info.used, 123u);
     EXPECT_EQ(info.total, 456u);
 }

@@ -7,6 +7,9 @@
 #include <sys/resource.h>
 
 #include <algorithm>
+#include <filesystem>
+#include <string>
+
 #include <cstdlib>
 
 namespace {
@@ -32,6 +35,17 @@ void raise_nofile_limit() {
 
 int main(int argc, char** argv) {
     raise_nofile_limit();
+
+    // Some tests keep files under fixed names in the temporary directory
+    // (test_mirror_arm0 and the like), so two runs at once would wipe each
+    // other's files. Give every run a temporary directory of its own.
+    std::string tmpdir =
+        (std::filesystem::temp_directory_path() / "rawstor-run-XXXXXX")
+            .string();
+    if (mkdtemp(tmpdir.data()) == nullptr) {
+        return EXIT_FAILURE;
+    }
+    setenv("TMPDIR", tmpdir.c_str(), 1);
 
     // Several regression tests here (e.g. OstIOTest.write_disconnect_
     // concurrent) script an in-process fake OST server around the exact,
@@ -71,6 +85,9 @@ int main(int argc, char** argv) {
     res = RUN_ALL_TESTS();
 
     rawstor_terminate();
+
+    std::error_code ec;
+    std::filesystem::remove_all(tmpdir, ec);
 
     return res;
 }

@@ -13,6 +13,7 @@
 #include "object.hpp"
 #include "object_env.hpp"
 #include "owner.hpp"
+#include "ports.hpp"
 #include "rawio_sync.hpp"
 #include "register.hpp"
 #include "slot.hpp"
@@ -468,7 +469,7 @@ TEST(ObjectListTest, lists_the_locations_of_an_mds) {
     };
 
     const std::vector<std::string> expected = {
-        "ost://127.0.0.1:8941",
+        (rawstor::tests::loc("ost", 8941)),
         "ost://127.0.0.1:9002",
         "ost://127.0.0.1:9003",
         "ost://127.0.0.1:9004",
@@ -559,7 +560,7 @@ TEST(ObjectListTest, lists_mds_objects_held_by_a_location) {
         run(*queue,
             rawstor::Backend::create(*queue, rawstd::URI(env.location())));
 
-    const std::string held_by = "ost://127.0.0.1:8941";
+    const std::string held_by = (rawstor::tests::loc("ost", 8941));
     std::vector<rawstor::ChunkGroup> groups;
     RawstdUUID token{};
     run(*queue, backend->list_chunks({}, 0, groups, token, {}, {}, held_by));
@@ -1159,10 +1160,11 @@ TEST(ObjectResizeTest, an_existing_copy_takes_the_owner_the_mds_has) {
     RawstdUUID object;
     ASSERT_EQ(rawstd_uuid_from_string(&object, id), 0);
     {
-        auto slot = run(
-            *queue,
-            rawstor::Slot::create(*queue, rawstd::URI("ost://127.0.0.1:8933"))
-        );
+        auto slot =
+            run(*queue,
+                rawstor::Slot::create(
+                    *queue, rawstd::URI((rawstor::tests::loc("ost", 8933)))
+                ));
         run(*queue, slot->create(
                         object, chunk_size, spec, RAWSTOR_MEMBER_DATA, former
                     ));
@@ -1505,10 +1507,11 @@ TEST(ObjectResizeTest, an_interrupted_resize_is_finished_by_a_repeat) {
     EXPECT_EQ(read_spec.size, spec.size);
 
     {
-        auto slot = run(
-            *queue,
-            rawstor::Slot::create(*queue, rawstd::URI("ost://127.0.0.1:8801"))
-        );
+        auto slot =
+            run(*queue,
+                rawstor::Slot::create(
+                    *queue, rawstd::URI((rawstor::tests::loc("ost", 8801)))
+                ));
         RawstorObjectSpec copy = spec;
         copy.size = spec.chunk_size;
         run(*queue, slot->create(
@@ -1916,11 +1919,11 @@ automatic_witness_backends(unsigned mds_port, unsigned other_ost_port) {
     return {
         automatic_witness_backend(
             "018f4e2a-0000-7000-8000-000000000002",
-            "ost://127.0.0.1:" + std::to_string(other_ost_port), "host2"
+            rawstor::tests::loc("ost", other_ost_port), "host2"
         ),
         automatic_witness_backend(
             "018f4e2a-0000-7000-8000-000000000003",
-            "ost://127.0.0.1:" + std::to_string(mds_port), "host3",
+            rawstor::tests::loc("ost", mds_port), "host3",
             {rawstor::mdsserver::Role::Witness}
         )
     };
@@ -1944,7 +1947,9 @@ TEST(AutomaticWitnessTest, mds_witness_is_created_grown_listed_and_deleted) {
     auto slots = run(*queue, target.slots(*queue));
     ASSERT_EQ(slots.size(), 3u);
     EXPECT_TRUE(
-        slots[2].uris().front().str().starts_with("ost://127.0.0.1:8820/")
+        slots[2].uris().front().str().starts_with(
+            (rawstor::tests::loc("ost", 8820) + "/")
+        )
     );
     auto metadata = run(*queue, target.meta(*queue));
     ASSERT_EQ(metadata.size(), 3u);
@@ -1959,7 +1964,7 @@ TEST(AutomaticWitnessTest, mds_witness_is_created_grown_listed_and_deleted) {
     run(*queue, logical.list(*queue, 0, listed, token));
     ASSERT_EQ(listed.size(), 1u);
     EXPECT_EQ(listed.front().uris().front().str(), uri);
-    rawstor::Location native({rawstd::URI("ost://127.0.0.1:8820")});
+    rawstor::Location native({rawstd::URI((rawstor::tests::loc("ost", 8820)))});
     run(*queue, native.list(*queue, 0, listed, token));
     ASSERT_EQ(listed.size(), 1u);
     EXPECT_EQ(
@@ -2029,7 +2034,7 @@ TEST(AutomaticWitnessTest, ost_can_host_the_automatic_witness) {
     rawstor::tests::ObjectEnv second(8830, 8831);
     rawstor::tests::ObjectEnv third(8832, 8833);
     auto extras = automatic_witness_backends(8828, 8831);
-    extras[1].location = "ost://127.0.0.1:8833";
+    extras[1].location = (rawstor::tests::loc("ost", 8833));
     rawstor::tests::ObjectEnv env(8828, 8829, extras);
     const std::string uri =
         object_target(env, "018f4e2a-3000-7000-8000-000000000091");
@@ -2043,9 +2048,9 @@ TEST(AutomaticWitnessTest, ost_can_host_the_automatic_witness) {
     ASSERT_EQ(metadata.size(), 3u);
     EXPECT_EQ(metadata.back().member_role, RAWSTOR_MEMBER_WITNESS);
     auto slots = run(*queue, target.slots(*queue));
-    EXPECT_FALSE(
-        slots.back().uris().front().str().starts_with("ost://127.0.0.1:8828/")
-    );
+    EXPECT_FALSE(slots.back().uris().front().str().starts_with(
+        (rawstor::tests::loc("ost", 8828) + "/")
+    ));
     EXPECT_EQ(target_remove(*queue, uri), 0);
 }
 
@@ -2062,7 +2067,7 @@ private:
 
 public:
     ZeroWeightEnv(unsigned int base, uint64_t host2_weight) :
-        _host2("ost://127.0.0.1:" + std::to_string(base + 3)),
+        _host2(rawstor::tests::loc("ost", base + 3)),
         _host2_env(base + 2, base + 3),
         _host3_env(base + 4, base + 5),
         _env(base, base + 1, backends(base, host2_weight)) {}
@@ -2078,12 +2083,12 @@ private:
     backends(unsigned int base, uint64_t host2_weight) {
         auto host2 = automatic_witness_backend(
             "018f4e2a-0000-7000-8000-000000000002",
-            "ost://127.0.0.1:" + std::to_string(base + 3), "host2"
+            rawstor::tests::loc("ost", base + 3), "host2"
         );
         host2.weight = host2_weight;
         auto host3 = automatic_witness_backend(
             "018f4e2a-0000-7000-8000-000000000003",
-            "ost://127.0.0.1:" + std::to_string(base + 5), "host3"
+            rawstor::tests::loc("ost", base + 5), "host3"
         );
         return {host2, host3};
     }

@@ -4,6 +4,7 @@
 #include "object_env.hpp"
 #include "opts.h"
 #include "owner.hpp"
+#include "ports.hpp"
 #include "register.hpp"
 #include "server.hpp"
 #include "session.hpp"
@@ -170,7 +171,7 @@ TEST_F(WitnessTest, a_bounded_release_takes_the_copy_of_its_plan_only) {
     const RawstdUUID plan = new_id();
     const RawstdUUID other = new_id();
     for (const std::string& location :
-         {a.uri(), std::string("ost://127.0.0.1:29606")}) {
+         {a.uri(), std::string((rawstor::tests::loc("ost", 29606)))}) {
         SCOPED_TRACE(location);
         id = new_id();
         auto slot =
@@ -323,7 +324,7 @@ TEST_F(WitnessTest, clean_witness_allows_one_data_member_down) {
 
 TEST_F(WitnessTest, witness_never_takes_a_sync_set_no_data_member_took) {
     auto server_b = std::make_unique<rawstor::tests::ObjectEnv>(29621, 29622);
-    create("", "ost://127.0.0.1:29622");
+    create("", (rawstor::tests::loc("ost", 29622)));
     auto object = run(*queue, target->open(*queue, 0));
     write(*object);
     const auto before = metas();
@@ -642,7 +643,7 @@ TEST_F(WitnessTest, witness_alone_cannot_serve_data) {
 
 TEST_F(WitnessTest, ost_forwards_witness_creation_and_state) {
     rawstor::tests::ObjectEnv servers(29601, 29602);
-    create("ost://127.0.0.1:29602");
+    create((rawstor::tests::loc("ost", 29602)));
     seed();
     EXPECT_EQ(metas()[2].spec.size, spec.size);
     HiddenLocation offline(b);
@@ -682,7 +683,7 @@ TEST_F(
     WitnessTest, runtime_degrade_updates_witness_and_allows_survivor_restart
 ) {
     auto servers = std::make_unique<rawstor::tests::ObjectEnv>(29605, 29606);
-    create("", "ost://127.0.0.1:29606");
+    create("", (rawstor::tests::loc("ost", 29606)));
     auto object = run(*queue, target->open(*queue, 0));
     write(*object);
     servers.reset();
@@ -835,7 +836,7 @@ TEST_F(
     WitnessTest, failed_first_write_preserves_matching_member_configuration
 ) {
     auto servers = std::make_unique<rawstor::tests::ObjectEnv>(29607, 29608);
-    create("", "ost://127.0.0.1:29608");
+    create("", (rawstor::tests::loc("ost", 29608)));
     auto object = run(*queue, target->open(*queue, 0));
     servers.reset();
     {
@@ -993,7 +994,9 @@ TEST_F(WitnessTest, half_of_four_requires_durable_witness_before_write) {
 TEST_F(WitnessTest, four_runtime_degrade_persists_witness_before_ack) {
     auto server_c = std::make_unique<rawstor::tests::ObjectEnv>(29613, 29614);
     auto server_d = std::make_unique<rawstor::tests::ObjectEnv>(29615, 29616);
-    create_four("ost://127.0.0.1:29614", "ost://127.0.0.1:29616");
+    create_four(
+        (rawstor::tests::loc("ost", 29614)), (rawstor::tests::loc("ost", 29616))
+    );
     auto object = run(*queue, target->open(*queue, 0));
     write(*object);
     server_c.reset();
@@ -1019,7 +1022,9 @@ TEST_F(WitnessTest, four_runtime_degrade_persists_witness_before_ack) {
 TEST_F(WitnessTest, four_runtime_degrade_freezes_without_witness) {
     auto server_c = std::make_unique<rawstor::tests::ObjectEnv>(29617, 29618);
     auto server_d = std::make_unique<rawstor::tests::ObjectEnv>(29619, 29620);
-    create_four("ost://127.0.0.1:29618", "ost://127.0.0.1:29620");
+    create_four(
+        (rawstor::tests::loc("ost", 29618)), (rawstor::tests::loc("ost", 29620))
+    );
     auto object = run(*queue, target->open(*queue, 0));
     write(*object);
     server_c.reset();
@@ -1497,7 +1502,7 @@ TEST_F(WitnessTest, snapshot_operations_preserve_mds_witness) {
 
 TEST_F(WitnessTest, snapshot_operations_preserve_ost_witness) {
     rawstor::tests::ObjectEnv servers(29631, 29632);
-    create("ost://127.0.0.1:29632");
+    create((rawstor::tests::loc("ost", 29632)));
     auto version = new_id();
     rawstor::Target snapshot({rawstd::URI(
         witness + "/" + id_string(id) + "/0/" + id_string(version)
@@ -1599,8 +1604,8 @@ TEST_F(WitnessTest, snapshot_skips_unreachable_trailing_witness) {
     }
     std::string suffix = "/" + id_string(id) + "/0/" + id_string(new_id());
     rawstor::Target snapshot(
-        {rawstd::URI("ost://127.0.0.1:29633" + suffix),
-         rawstd::URI("ost://127.0.0.1:29634" + suffix),
+        {rawstd::URI((rawstor::tests::loc("ost", 29633)) + suffix),
+         rawstd::URI((rawstor::tests::loc("ost", 29634)) + suffix),
          rawstd::URI(witness + suffix)}
     );
     EXPECT_NO_THROW(run(*queue, snapshot.create_version(*queue)));
@@ -1714,7 +1719,7 @@ TEST_F(WitnessTest, close_does_not_send_leave_to_the_witness) {
     rawstor::Target mirrored(
         {rawstd::URI(a.uri() + "/" + id_string(id)),
          rawstd::URI(b.uri() + "/" + id_string(id)),
-         rawstd::URI("ost://127.0.0.1:29641/" + id_string(id))}
+         rawstd::URI((rawstor::tests::loc("ost", 29641) + "/") + id_string(id))}
     );
     auto object = run(*queue, mirrored.open(*queue, 0));
     write(*object);
@@ -2010,7 +2015,7 @@ TEST_F(WitnessTest, resync_commit_rechecks_the_returned_spec) {
     rawstor::Target mirrored(
         {rawstd::URI(a.uri() + "/" + id_string(id)),
          rawstd::URI(b.uri() + "/" + id_string(id)),
-         rawstd::URI("ost://127.0.0.1:29642/" + id_string(id))}
+         rawstd::URI((rawstor::tests::loc("ost", 29642) + "/") + id_string(id))}
     );
     rawstor::Target data({rawstd::URI(a.uri() + "/" + id_string(id))});
     auto object = run(*queue, mirrored.open(*queue, 0));

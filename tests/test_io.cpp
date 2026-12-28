@@ -1,6 +1,7 @@
 #include "backend.hpp"
 #include "opts.h"
 #include "ost_server.hpp"
+#include "ports.hpp"
 #include "rawio_sync.hpp"
 #include "server.hpp"
 #include "session.hpp"
@@ -405,7 +406,8 @@ TEST(OstIOTest, basics) {
     Queue queue(16);
     rawstor::tests::Server server(8753, 256);
     std::string target =
-        "ost://127.0.0.1:8753/00000000-0000-7000-8000-000000000000";
+        (rawstor::tests::loc("ost", 8753) +
+         "/00000000-0000-7000-8000-000000000000");
 
     {
         rawstor::tests::Session s(server);
@@ -452,7 +454,8 @@ TEST(OstIOTest, discard_and_write_zeroes) {
     Queue queue(16);
     rawstor::tests::Server server(8753, 256);
     std::string target =
-        "ost://127.0.0.1:8753/00000000-0000-7000-8000-000000000000";
+        (rawstor::tests::loc("ost", 8753) +
+         "/00000000-0000-7000-8000-000000000000");
 
     {
         rawstor::tests::Session s(server);
@@ -492,7 +495,8 @@ TEST(OstIOTest, flush) {
     Queue queue(16);
     rawstor::tests::Server server(8753, 256);
     std::string target =
-        "ost://127.0.0.1:8753/00000000-0000-7000-8000-000000000000";
+        (rawstor::tests::loc("ost", 8753) +
+         "/00000000-0000-7000-8000-000000000000");
 
     {
         rawstor::tests::Session s(server);
@@ -529,7 +533,8 @@ TEST(OstIOTest, set_object_fail) {
     Queue queue(16);
     rawstor::tests::Server server(8753, 256);
     std::string target =
-        "ost://127.0.0.1:8753/00000000-0000-7000-8000-000000000000";
+        (rawstor::tests::loc("ost", 8753) +
+         "/00000000-0000-7000-8000-000000000000");
 
     {
         rawstor::tests::Session s(server);
@@ -565,7 +570,8 @@ TEST(OstIOTest, set_object_error) {
     Queue queue(16);
     rawstor::tests::Server server(8753, 256);
     std::string target =
-        "ost://127.0.0.1:8753/00000000-0000-7000-8000-000000000000";
+        (rawstor::tests::loc("ost", 8753) +
+         "/00000000-0000-7000-8000-000000000000");
 
     {
         rawstor::tests::Session s(server);
@@ -600,7 +606,8 @@ TEST(OstIOTest, set_object_disconnect) {
     Queue queue(16);
     rawstor::tests::Server server(8753, 256);
     std::string target =
-        "ost://127.0.0.1:8753/00000000-0000-7000-8000-000000000000";
+        (rawstor::tests::loc("ost", 8753) +
+         "/00000000-0000-7000-8000-000000000000");
 
     {
         rawstor::tests::Session s(server);
@@ -634,7 +641,8 @@ TEST(OstIOTest, write_fail) {
     Queue queue(16);
     rawstor::tests::Server server(8753, 256);
     std::string target =
-        "ost://127.0.0.1:8753/00000000-0000-7000-8000-000000000000";
+        (rawstor::tests::loc("ost", 8753) +
+         "/00000000-0000-7000-8000-000000000000");
 
     {
         rawstor::tests::Session s(server);
@@ -681,7 +689,8 @@ TEST(OstIOTest, write_error) {
     Queue queue(16);
     rawstor::tests::Server server(8753, 256);
     std::string target =
-        "ost://127.0.0.1:8753/00000000-0000-7000-8000-000000000000";
+        (rawstor::tests::loc("ost", 8753) +
+         "/00000000-0000-7000-8000-000000000000");
 
     {
         rawstor::tests::Session s(server);
@@ -724,7 +733,8 @@ static void expect_write_refused_without_retry(int error) {
     Queue queue(16);
     rawstor::tests::Server server(8753, 256);
     std::string target =
-        "ost://127.0.0.1:8753/00000000-0000-7000-8000-000000000000";
+        (rawstor::tests::loc("ost", 8753) +
+         "/00000000-0000-7000-8000-000000000000");
 
     {
         rawstor::tests::Session s(server);
@@ -798,7 +808,9 @@ TEST(OstIOTest, abandoned_retries_fail_at_once) {
     }
 
     std::unique_ptr<rawstor::Slot> slot =
-        run(rawstor::Slot::create(*queue, rawstd::URI("ost://127.0.0.1:8753")));
+        run(rawstor::Slot::create(
+            *queue, rawstd::URI((rawstor::tests::loc("ost", 8753)))
+        ));
 
     slot->abandon_retries(true);
     try {
@@ -843,8 +855,9 @@ TEST(OstIOTest, abandoned_retries_end_the_backoff_wait) {
         rawstor::tests::Session s(server);
     }
 
-    rawstd::Task<std::unique_ptr<rawstor::Slot>> create =
-        rawstor::Slot::create(*queue, rawstd::URI("ost://127.0.0.1:8753"));
+    rawstd::Task<std::unique_ptr<rawstor::Slot>> create = rawstor::Slot::create(
+        *queue, rawstd::URI((rawstor::tests::loc("ost", 8753)))
+    );
     while (!create.done()) {
         queue->wait_timeout(rawstor_opts_tcp_user_timeout());
     }
@@ -915,8 +928,9 @@ TEST(OstIOTest, reconnect_after_an_outage_ends_the_backoff_waits) {
     server.accept("refused");
     server.close("refused");
 
-    rawstd::Task<std::unique_ptr<rawstor::Slot>> create =
-        rawstor::Slot::create(*queue, rawstd::URI("ost://127.0.0.1:8754"));
+    rawstd::Task<std::unique_ptr<rawstor::Slot>> create = rawstor::Slot::create(
+        *queue, rawstd::URI((rawstor::tests::loc("ost", 8754)))
+    );
     while (!create.done()) {
         queue->wait_timeout(rawstor_opts_tcp_user_timeout());
     }
@@ -1008,8 +1022,9 @@ void check_rejected_reconnect(bool at_meta) {
         }
     }
 
-    rawstd::Task<std::unique_ptr<rawstor::Slot>> create =
-        rawstor::Slot::create(*queue, rawstd::URI("ost://127.0.0.1:8755"));
+    rawstd::Task<std::unique_ptr<rawstor::Slot>> create = rawstor::Slot::create(
+        *queue, rawstd::URI((rawstor::tests::loc("ost", 8755)))
+    );
     while (!create.done()) {
         queue->wait_timeout(rawstor_opts_tcp_user_timeout());
     }
@@ -1199,7 +1214,8 @@ TEST(OstIOTest, write_busy_retries_without_reconnect) {
     Queue queue(16);
     rawstor::tests::Server server(8753, 256);
     std::string target =
-        "ost://127.0.0.1:8753/00000000-0000-7000-8000-000000000000";
+        (rawstor::tests::loc("ost", 8753) +
+         "/00000000-0000-7000-8000-000000000000");
 
     {
         rawstor::tests::Session s(server);
@@ -1255,7 +1271,8 @@ TEST(OstIOTest, write_backend_error_retries_with_reconnect) {
     Queue queue(16);
     rawstor::tests::Server server(8753, 256);
     std::string target =
-        "ost://127.0.0.1:8753/00000000-0000-7000-8000-000000000000";
+        (rawstor::tests::loc("ost", 8753) +
+         "/00000000-0000-7000-8000-000000000000");
 
     {
         rawstor::tests::Session s(server);
@@ -1313,7 +1330,8 @@ TEST(OstIOTest, write_hash_mismatch_reconnects) {
     Queue queue(16);
     rawstor::tests::Server server(8753, 256);
     std::string target =
-        "ost://127.0.0.1:8753/00000000-0000-7000-8000-000000000000";
+        (rawstor::tests::loc("ost", 8753) +
+         "/00000000-0000-7000-8000-000000000000");
 
     {
         rawstor::tests::Session s(server);
@@ -1363,7 +1381,8 @@ TEST(OstIOTest, write_disconnect) {
     Queue queue(16);
     rawstor::tests::Server server(8753, 256);
     std::string target =
-        "ost://127.0.0.1:8753/00000000-0000-7000-8000-000000000000";
+        (rawstor::tests::loc("ost", 8753) +
+         "/00000000-0000-7000-8000-000000000000");
 
     {
         rawstor::tests::Session s(server);
@@ -1410,7 +1429,8 @@ TEST(OstIOTest, write_disconnect_concurrent) {
     Queue queue(16);
     rawstor::tests::Server server(8753, 256);
     std::string target =
-        "ost://127.0.0.1:8753/00000000-0000-7000-8000-000000000000";
+        (rawstor::tests::loc("ost", 8753) +
+         "/00000000-0000-7000-8000-000000000000");
 
     {
         rawstor::tests::Session s(server);
@@ -1645,7 +1665,8 @@ TEST(OstIOTest, write_orphaned_by_sibling_error_response) {
     Queue queue(16);
     rawstor::tests::Server server(8753, 256);
     std::string target =
-        "ost://127.0.0.1:8753/00000000-0000-7000-8000-000000000000";
+        (rawstor::tests::loc("ost", 8753) +
+         "/00000000-0000-7000-8000-000000000000");
 
     {
         rawstor::tests::Session s(server);
@@ -1897,7 +1918,8 @@ TEST(OstIOTest, write_many_concurrent_wire_errors_with_backoff) {
     Queue queue(16);
     rawstor::tests::Server server(8753, 256);
     std::string target =
-        "ost://127.0.0.1:8753/00000000-0000-7000-8000-000000000000";
+        (rawstor::tests::loc("ost", 8753) +
+         "/00000000-0000-7000-8000-000000000000");
 
     {
         rawstor::tests::Session s(server);
@@ -2120,7 +2142,9 @@ TEST(OstIOTest, read_issued_from_a_cancelled_read_fails) {
 
     std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(16);
     rawstd::Task<std::shared_ptr<rawstor::Backend>> create =
-        rawstor::Backend::create(*queue, rawstd::URI("ost://127.0.0.1:8820"));
+        rawstor::Backend::create(
+            *queue, rawstd::URI((rawstor::tests::loc("ost", 8820)))
+        );
     while (!create.done()) {
         queue->wait_timeout(100);
     }
@@ -2260,7 +2284,9 @@ TEST(OstIOTest, meta_oversize_response_rejected) {
 
     std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(16);
     rawstd::Task<std::shared_ptr<rawstor::Backend>> create =
-        rawstor::Backend::create(*queue, rawstd::URI("ost://127.0.0.1:8822"));
+        rawstor::Backend::create(
+            *queue, rawstd::URI(rawstor::tests::loc("ost", 8822))
+        );
     while (!create.done()) {
         queue->wait_timeout(100);
     }
@@ -2327,7 +2353,9 @@ TEST(OstIOTest, fragmented_list_response_exceeding_ring) {
 
     std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(16);
     rawstd::Task<std::shared_ptr<rawstor::Backend>> create =
-        rawstor::Backend::create(*queue, rawstd::URI("ost://127.0.0.1:8823"));
+        rawstor::Backend::create(
+            *queue, rawstd::URI(rawstor::tests::loc("ost", 8823))
+        );
     while (!create.done()) {
         queue->wait_timeout(100);
     }

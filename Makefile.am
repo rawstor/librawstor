@@ -123,6 +123,9 @@ TEST_ENV += RAWSTOR_OPTS_RDMA_PLUGIN=$(abs_top_builddir)/librawrdma/src/.libs/li
 endif
 
 test: all
+	@tmp=$$(mktemp -d) && tmp=$$(cd "$$tmp" && pwd) && TMPDIR="$$tmp" $(MAKE) TMPDIR="$$tmp" test-run; res=$$?; rm -rf -- "$$tmp"; exit $$res
+
+test-run:
 	$(TEST_ENV) make -C librawstd test
 	$(TEST_ENV) make -C librawio test
 	@if [ "x$(ENABLE_LOGSTORE)" = "xyes" ]; then \
@@ -144,7 +147,7 @@ test: all
 	  $(TEST_ENV) make -C pyrawstor test; \
 	fi
 
-.PHONY: test
+.PHONY: test test-run
 endif
 EXTRA_DIST += \
 	.github/tools/check-logstore-tla.sh \
