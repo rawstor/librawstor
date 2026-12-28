@@ -108,14 +108,7 @@ jobs:
 
     runs-on: ubuntu-latest
 
-    strategy:
-      matrix:
-        rawio:
-        - uring
-        - libc
-
     env:
-      RAWSTOR_OPTS_RAWIO: ${{ matrix.rawio }}
       ASAN_OPTIONS: detect_odr_violation=0
     steps:
     - name: install dependencies
@@ -147,20 +140,31 @@ jobs:
     - name: use the io_uring module
       run: |
         echo "RAWSTOR_OPTS_RAWIO_URING_PLUGIN=${GITHUB_WORKSPACE}/${LIBRAWSTOR}/librawio/src/.libs/librawio-uring.so" >> $GITHUB_ENV
-    - name: make test
+    # Both backends use the same binaries. Run separately because the
+    # location tests compare available space across successive queries.
+    - name: make test (uring)
+      env:
+        RAWSTOR_OPTS_RAWIO: uring
       run: |
         cd ${LIBRAWSTOR}
         make test
-    # One matrix leg is enough to report coverage from.
+    - name: make test (libc)
+      env:
+        RAWSTOR_OPTS_RAWIO: libc
+        # Keep the coverage report limited to uring.
+        GCOV_PREFIX: ${{ runner.temp }}/libc
+      run: |
+        cd ${LIBRAWSTOR}
+        make test
     - name: coverage report (C/C++)
-      if: matrix.rawio == 'uring'
       run: |
         cd ${LIBRAWSTOR}
         gcovr --root . --cobertura ${GITHUB_WORKSPACE}/coverage-cpp.xml \
             --exclude '(.*/)?tests/.*' --exclude '(.*/)?3rdparty/.*' \
             --gcov-ignore-parse-errors=negative_hits.warn_once_per_file
     - name: coverage report (Python)
-      if: matrix.rawio == 'uring'
+      env:
+        RAWSTOR_OPTS_RAWIO: uring
       run: |
         cd ${LIBRAWSTOR}/pyrawstor
         export LD_PRELOAD="$(gcc -print-file-name=libasan.so):$(gcc -print-file-name=libstdc++.so)"
@@ -168,14 +172,12 @@ jobs:
         LD_LIBRARY_PATH=../src/.libs python3 -m coverage run --source=rawstor --omit='rawstor/librawstor/*,rawstor/libpki/*' -m unittest discover -s ./tests -t .
         python3 -m coverage xml -o ${GITHUB_WORKSPACE}/coverage-python.xml
     - name: upload coverage artifact (C/C++)
-      if: matrix.rawio == 'uring'
       uses: actions/upload-artifact@v7
       with:
         name: coverage-report-c++
         path: coverage-cpp.xml
         if-no-files-found: error
     - name: upload coverage artifact (Python)
-      if: matrix.rawio == 'uring'
       uses: actions/upload-artifact@v7
       with:
         name: coverage-report-python
