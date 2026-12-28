@@ -72,13 +72,36 @@ jobs:
       run: ./autogen.sh
     - name: configure
       run: ./configure
-    - name: make distcheck
-      run: make -j$(nproc) distcheck
+    - name: make dist
+      run: make -j$(nproc) dist
     - uses: actions/upload-artifact@v7
       with:
         name: sources
         path: librawstor-*.tar.gz
         if-no-files-found: error
+
+  distcheck:
+    needs: sources
+
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libxxhash-dev libssl-dev libsqlite3-dev liburing-dev libibverbs-dev libgtest-dev python3-build
+    - uses: actions/download-artifact@v8
+      with:
+        name: sources
+    - name: make distcheck
+      # Check the exact archive used by the other jobs. Skip only the
+      # initial dist prerequisite, keeping distcheck's own rebuild.
+      run: |
+        tar -xzf librawstor-*.tar.gz
+        cd librawstor-*/
+        ./configure
+        mv ../librawstor-*.tar.gz .
+        make -j$(nproc) --old-file=dist distcheck
 
   sources-unittest:
     needs: sources
@@ -986,6 +1009,7 @@ jobs:
     - linter
     - docs
     - sources
+    - distcheck
     - sources-unittest
     - sources-testio
     - sources-without-liburing
@@ -1017,6 +1041,7 @@ jobs:
     - linter
     - docs
     - sources
+    - distcheck
     - sources-unittest
     - sources-testio
     - sources-without-liburing
