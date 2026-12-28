@@ -755,7 +755,9 @@ TEST(OstIOTest, exhausted_eio_preserves_live_session) {
     }
 
     auto slot =
-        run(rawstor::Slot::create(*queue, rawstd::URI("ost://127.0.0.1:8753")));
+        run(rawstor::Slot::create(
+            *queue, rawstd::URI(rawstor::tests::loc("ost", 8753))
+        ));
     for (int i = 0; i < 2; ++i) {
         try {
             run(slot->meta(id, 0));
