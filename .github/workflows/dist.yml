@@ -733,10 +733,10 @@ jobs:
         cp ../deb/rawstor-csi/rules debian
         cp COPYING debian/copyright
         dpkg-buildpackage -us -uc -b
-        mv ../rawstor-csi_*.deb ${GITHUB_WORKSPACE}
+        mv ../python*-rawstor-csi_*.deb ../rawstor-csi-controller_*.deb ../rawstor-csi-node_*.deb ${GITHUB_WORKSPACE}
     - name: ls
       run: |
-        for i in rawstor-csi_*.deb; do \
+        for i in python*-rawstor-csi_*.deb rawstor-csi-controller_*.deb rawstor-csi-node_*.deb; do \
           echo "# $i" >> $GITHUB_STEP_SUMMARY; \
           echo '```' >> $GITHUB_STEP_SUMMARY; \
           dpkg --contents $i >> $GITHUB_STEP_SUMMARY; \
@@ -745,7 +745,10 @@ jobs:
     - uses: actions/upload-artifact@v7
       with:
         name: rawstor-csi-${{ matrix.os }}.deb
-        path: rawstor-csi_*.deb
+        path: |
+          python*-rawstor-csi_*.deb
+          rawstor-csi-controller_*.deb
+          rawstor-csi-node_*.deb
         if-no-files-found: error
 
   rpm-python3-rawstor:

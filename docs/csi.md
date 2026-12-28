@@ -23,9 +23,9 @@ group of features shipped together.
 | Raw block volumes | 1 | ✅ | staged as the file `device` in the staging directory |
 | Access modes: single node, several readers, several block writers | 1 | ✅ | [Multi-attach](multiattach.md); `check_capabilities()` |
 | TLS to the MDS and the OSTs | 1 | ✅ | `RAWSTOR_TLS_*` or `--insecure`, see [TLS](#tls) |
-| A backend that dies while the device is in use is started again | 1 | ✅ | `device.supervise()`, every 2 s |
+| The backend of a volume is a systemd unit of the host, restarted by systemd | 1 | ✅ | `rawstor-vduse-UUID.service`, `systemd-run`, `rawstor_csi/device.py` |
 | Kubernetes manifest with RBAC and the sidecars | 1 | ✅ | `csi/deploy/rawstor-csi.yaml` |
-| Packaging: deb and rpm, `make` and `make test` | 1 | ✅ | `csi/Makefile.am`, `deb/rawstor-csi/`, `rpm/rawstor-csi.spec.in` |
+| Packaging: `python3-rawstor-csi`, `rawstor-csi-controller`, `rawstor-csi-node`; `make` and `make test` | 1 | ✅ | `csi/Makefile.am`, `deb/rawstor-csi/`, `rpm/rawstor-csi.spec.in` |
 | Snapshots | 2 | ❌ | — |
 | Cloning and restoring from a snapshot | 2 | ❌ | — |
 | Node topology, accessible topology per volume | 2 | ❌ | — |
@@ -36,12 +36,17 @@ group of features shipped together.
 
 ## Usage
 
-`rawstor-csi [--endpoint ENDPOINT] [--mode controller|node|all] [--node-id ID] [--location LOCATION] [--insecure] [-v]`
+The driver is two programs, as their hosts need different things: the
+controller runs on the control plane and only reaches the MDS, the node runs
+on every host with `rawstor-vduse`, `vdpa` (iproute2) and root.
+
+`rawstor-csi-controller [--endpoint ENDPOINT] [--location LOCATION] [--insecure] [-v]`
+
+`rawstor-csi-node [--endpoint ENDPOINT] [--node-id ID] [--insecure] [-v]`
 
 | Option | Description |
 |--------|-------------|
 | `--endpoint` | gRPC endpoint, a Unix socket `unix:///path` (mode 0600): the calls act on the host as root and nothing authenticates a caller, so TCP is refused. Default `unix:///csi/csi.sock`. |
-| `--mode` | Services to serve. The controller needs only the MDS; the node needs `rawstor-vduse`, `vdpa` (iproute2) and root. Default `all`. |
 | `--node-id` | Node name reported to the orchestrator. Default: the host name. |
 | `--location` | Location of new volumes (`mds://host:port`), unless the storage class gives one. Default: `RAWSTOR_LOCATION`. |
 | `--insecure` | No TLS, as for the other rawstor programs. Otherwise the [TLS settings](configuration.md#tls) are needed. |
@@ -49,6 +54,23 @@ group of features shipped together.
 
 The driver name is `csi.rawstor.io`. A ready deployment with the sidecars is in
 `csi/deploy/rawstor-csi.yaml`.
+
+## The backend of a volume
+
+`rawstor-vduse` is not a child of the node plugin. The plugin starts it with
+`systemd-run` as the unit `rawstor-vduse-UUID.service` of the host, with
+`Restart=always`, `RestartPreventExitStatus=66 77 78` (the codes of
+[rawstor-vduse](vduse.md) for which retrying cannot help), the user `rawstor`
+and the limits of `rawstor-vduse@.service`. Everything `RAWSTOR_*` in the
+plugin's environment, the TLS settings included, goes to the unit. So the
+backend outlives the plugin and its pod, systemd restarts it and its output is
+in the host's journal.
+
+In a container the host's `systemctl`, `systemd-run` and `vdpa` are reached
+with `nsenter` into PID 1 when `RAWSTOR_CSI_NSENTER=1`; the pod then has to be
+privileged with `hostPID`. The TLS files the unit reads are the host's own
+(`/etc/rawstor/tls`, readable by the user `rawstor`), not a mount of the pod.
+The host needs the packages `rawstor-vduse` and `iproute2`, and `systemd`.
 
 ## TLS
 
@@ -92,10 +114,9 @@ the manifest mounts them from the `rawstor-tls` secret. Without TLS, pass
 - Expansion is online: the controller resizes the object, the node sends
   `SIGHUP` to `rawstor-vduse`, waits for the device to show the new size and
   grows an `ext*` or `xfs` filesystem.
-- `rawstor-vduse` outlives the driver process, and its in-flight log in
-  `/dev/shm` is the host's, so a replaced node pod finds both; the node keeps
-  its PID and start time in `/run/rawstor-csi` and starts a new one for a
-  device whose backend died, every 2 s while the node serves.
+- The backend outlives the plugin and its pod, and its in-flight log in
+  `/dev/shm` is the host's, so a replaced node pod finds both. The node keeps
+  which target each device was made for in `/run/rawstor-csi`.
 - Two volumes whose objects have the same UUID at different locations cannot
   be attached to one node: the second stage and unstage fail until the first
   is unstaged, even if its backend died. Attach and detach of an object are
@@ -118,9 +139,11 @@ Snapshots, cloning, node topology and volume health.
 
 ## Packaging
 
-The deb package is `rawstor-csi`, the rpm one `rawstor-csi`, both depend on
-`python3-rawstor` and `rawstor-vduse` and on the python `grpcio` and
-`protobuf` packages. The node package needs `grpcio` from the distribution.
+Three deb and rpm packages come from `csi/`: `python3-rawstor-csi` with the
+modules (it needs the `python3-rawstor` bindings (`python3.X-rawstor`), `grpcio` and `protobuf` from the
+distribution), `rawstor-csi-controller` and `rawstor-csi-node`, which each hold
+one program and need the modules. The node package also needs `rawstor-vduse`,
+`systemd`, `iproute2` and the tools that make and mount the file systems.
 
 ## Tests
 

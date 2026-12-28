@@ -1,8 +1,15 @@
 # Rawstor CSI driver: a controller Deployment and a node DaemonSet. Set
 # RAWSTOR_LOCATION (or a `location` parameter in the StorageClass) to the mds://
-# address of the cluster. The node image needs rawstor-vduse and the `vdpa` tool
-# (iproute2), the secret rawstor-tls (tls.crt, tls.key, ca.crt; or run both
-# with --insecure and drop the RAWSTOR_TLS_* variables), and the hosts the `vduse` and `vdpa` kernel modules.
+# address of the cluster.
+#
+# The controller reads its TLS files from the secret rawstor-tls (tls.crt,
+# tls.key, ca.crt). The backend of every volume, rawstor-vduse, is a systemd
+# unit of the node's host, started from the node pod with nsenter into the
+# host's PID 1, so the hosts need the package rawstor-vduse, `vdpa` (iproute2),
+# the `vduse` and `vdpa` kernel modules, and the TLS files at
+# /etc/rawstor/tls (tls.crt, tls.key, ca.crt), readable by the user rawstor.
+# To run without TLS, pass --insecure to both and drop the RAWSTOR_TLS_*
+# variables.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -85,7 +92,7 @@ spec:
       containers:
         - name: driver
           image: rawstor/csi:0.4.0
-          args: ["--mode=controller", "--endpoint=unix:///csi/csi.sock"]
+          args: ["--endpoint=unix:///csi/csi.sock"]
           env:
             - {name: RAWSTOR_LOCATION, value: "mds://mds.example:7776"}
             - {name: RAWSTOR_TLS_TRUST_DOMAIN, value: "cluster.example"}
@@ -127,11 +134,14 @@ spec:
       containers:
         - name: driver
           image: rawstor/csi:0.4.0
-          args: ["--mode=node", "--endpoint=unix:///csi/csi.sock",
+          args: ["--endpoint=unix:///csi/csi.sock",
                  "--node-id=$(NODE_NAME)"]
           env:
             - name: NODE_NAME
               valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+            # rawstor-vduse and vdpa are the host's: the driver reaches them
+            # through PID 1's namespaces.
+            - {name: RAWSTOR_CSI_NSENTER, value: "1"}
             - {name: RAWSTOR_TLS_TRUST_DOMAIN, value: "cluster.example"}
             - {name: RAWSTOR_TLS_CERT, value: /etc/rawstor/tls/tls.crt}
             - {name: RAWSTOR_TLS_KEY, value: /etc/rawstor/tls/tls.key}
@@ -142,11 +152,10 @@ spec:
             - {name: kubelet, mountPath: /var/lib/kubelet, mountPropagation: Bidirectional}
             - {name: dev, mountPath: /dev}
             # rawstor-vduse keeps the log of its requests in flight here; it
-            # has to outlive the pod, as the device it serves does.
+            # runs on the host and outlives the pod, as the device does.
             - {name: shm, mountPath: /dev/shm}
             - {name: sys, mountPath: /sys}
             - {name: run, mountPath: /run/rawstor-csi}
-            - {name: tls, mountPath: /etc/rawstor/tls, readOnly: true}
         - name: registrar
           image: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.12.0
           args: ["--csi-address=/csi/csi.sock",
@@ -162,4 +171,3 @@ spec:
         - {name: shm, hostPath: {path: /dev/shm}}
         - {name: sys, hostPath: {path: /sys}}
         - {name: run, hostPath: {path: /run/rawstor-csi, type: DirectoryOrCreate}}
-        - {name: tls, secret: {secretName: rawstor-tls}}

@@ -54,7 +54,8 @@ uninstall-local:
 	-rm -r $(DESTDIR)$(prefix)/lib/python$(PYTHON_VERSION)/dist-packages/rawstor_csi*
 	-rm -r $(DESTDIR)$(prefix)/local/lib/python$(PYTHON_VERSION)/site-packages/rawstor_csi*
 	-rm -r $(DESTDIR)$(prefix)/local/lib/python$(PYTHON_VERSION)/dist-packages/rawstor_csi*
-	-rm -f $(DESTDIR)$(prefix)/bin/rawstor-csi
+	-rm -f $(DESTDIR)$(prefix)/bin/rawstor-csi-controller
+	-rm -f $(DESTDIR)$(prefix)/bin/rawstor-csi-node
 
 all-local: $(builddir)/build-stamp
 endif

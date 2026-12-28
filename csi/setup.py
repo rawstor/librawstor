@@ -44,6 +44,9 @@ if __name__ == "__main__":
         packages=["rawstor_csi"],
         install_requires=["grpcio", "protobuf"],
         entry_points={
-            "console_scripts": ["rawstor-csi = rawstor_csi.main:main"]},
+            "console_scripts": [
+                "rawstor-csi-controller = rawstor_csi.main:controller_main",
+                "rawstor-csi-node = rawstor_csi.main:node_main",
+            ]},
         cmdclass={"build_py": BuildPy},
     )

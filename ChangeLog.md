@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - The OST, MDS, vhost and VDUSE systemd services report readiness before dependent units start.
-- `rawstor-csi` is a CSI driver that provisions `mds://` objects as volumes and attaches them over `rawstor-vduse`.
+- `rawstor-csi-controller` and `rawstor-csi-node` are a CSI driver that provisions `mds://` objects as volumes and attaches them over `rawstor-vduse` units of the host.
 - OST clients and servers can use RDMA for reads and writes on a trusted storage network.
 - The `RAWSTOR_OPTS_RAWIO` environment variable chooses between the `uring` and `libc` I/O engines.
 - An mds:// object opened for writing replaces the members `rawstor-mds` has no address for by itself.

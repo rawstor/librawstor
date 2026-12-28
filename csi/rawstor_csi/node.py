@@ -1,6 +1,5 @@
 import os
 import subprocess
-import threading
 
 import grpc
 
@@ -74,21 +73,6 @@ class Node(pb_grpc.NodeServicer):
         self._node_id = node_id
         self._insecure = insecure
         self._vduse_args = vduse_args
-        self._stop = threading.Event()
-        self._supervisor = None
-
-    def start(self):
-        """Keep the backends of the attached devices running."""
-        self._supervisor = threading.Thread(
-            target=device.supervise,
-            args=(self._stop, self._insecure, self._vduse_args),
-            daemon=True)
-        self._supervisor.start()
-
-    def stop(self):
-        self._stop.set()
-        if self._supervisor is not None:
-            self._supervisor.join()
 
     def NodeGetCapabilities(self, request, context):
         rpc = pb.NodeServiceCapability.RPC

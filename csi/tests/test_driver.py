@@ -38,9 +38,9 @@ def mount_cap():
 class TestDriver(unittest.TestCase):
     def setUp(self):
         self.store = FakeStore()
-        args = main.parse(["--endpoint", "localhost:0",
-                           "--location", "mds://mds:7776"])
-        self.server = main.build_server(args, self.store)
+        args = main.parse_controller([
+            "--endpoint", "localhost:0", "--location", "mds://mds:7776"])
+        self.server = main.controller_server(args, self.store)
         port = self.server.add_insecure_port("localhost:0")
         self.server.start()
         self.channel = grpc.insecure_channel(f"localhost:{port}")
@@ -215,74 +215,138 @@ class TestNodeUnstage(unittest.TestCase):
             self.assertTrue(os.path.exists(d + "/device"))
 
 
+class FakeHost:
+    """The host's systemctl, systemd-run and vdpa, as far as attach and detach
+    use them."""
+
+    def __init__(self):
+        self.calls = []
+        self.state = "inactive"
+        self.start_fails = False
+
+    def __call__(self, *args, check=True):
+        from unittest import mock
+
+        from rawstor_csi import device
+
+        self.calls.append(args)
+        r = mock.Mock(returncode=0, stdout="", stderr="")
+        if args[0] == "systemctl" and args[1] == "show":
+            r.stdout = self.state if "ActiveState" in args else "0"
+        elif args[0] == "systemd-run":
+            if self.start_fails:
+                raise device.DeviceError("systemd-run failed: boom")
+            self.state = "active"
+        elif args[:2] == ("systemctl", "stop"):
+            self.state = "inactive"
+        return r
+
+    def ran(self, name):
+        return [c for c in self.calls if c[0] == name]
+
+
+UID = "00000000-0000-0000-0000-000000000001"
+
+
 class TestDevice(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        from unittest import mock
+
+        from rawstor_csi import device
+
+        self.device = device
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.host = FakeHost()
+        for patch in (
+                mock.patch.object(device, "STATE_DIR", self.dir.name),
+                mock.patch.object(device, "_host", self.host),
+                mock.patch.object(device, "_vdpa_dir", lambda v: self.dir.name),
+                mock.patch.object(device, "_find_block", lambda v: "/dev/vda"),
+                mock.patch.object(device, "_serving", lambda v: True),
+                mock.patch.object(device, "ATTACH_TIMEOUT", 1.0)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def owner(self):
+        with open(f"{self.dir.name}/{UID}.owner") as f:
+            return f.read()
+
+    def test_attach_starts_a_unit_that_is_not_running(self):
+        node = self.device.attach(f"mds://a:1/{UID}", insecure=True)
+        self.assertEqual(node, "/dev/vda")
+        run = self.host.ran("systemd-run")[0]
+        self.assertIn(f"rawstor-vduse-{UID}", run)
+        self.assertIn("Restart=always", run)
+        self.assertEqual(run[-2:], ("--insecure", f"mds://a:1/{UID}"))
+        self.assertEqual(self.owner(), f"mds://a:1/{UID}")
+
+    def test_attach_does_not_start_a_unit_that_runs(self):
+        self.host.state = "activating"
+        self.device.attach(f"mds://a:1/{UID}")
+        self.assertEqual(self.host.ran("systemd-run"), [])
+
+    def test_unit_gets_the_rawstor_settings_but_not_the_drivers(self):
+        import os
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, {
+                "RAWSTOR_TLS_CA": "/ca.pem", "RAWSTOR_CSI_STATE": "/x"}):
+            self.device.attach(f"mds://a:1/{UID}")
+        run = " ".join(self.host.ran("systemd-run")[0])
+        self.assertIn("RAWSTOR_TLS_CA=/ca.pem", run)
+        self.assertNotIn("RAWSTOR_CSI_STATE", run)
+
     def test_other_target_with_the_same_uuid_is_refused(self):
-        import tempfile
+        self.device.attach(f"mds://a:1/{UID}")
+        with self.assertRaises(self.device.DeviceError):
+            self.device.attach(f"mds://b:1/{UID}")
+        with self.assertRaises(self.device.DeviceError):
+            self.device.detach(f"mds://b:1/{UID}")
+        self.assertEqual(self.owner(), f"mds://a:1/{UID}")
+
+    def test_owner_is_kept_while_the_backend_is_down(self):
+        self.device.attach(f"mds://a:1/{UID}")
+        self.host.state = "failed"
+        with self.assertRaises(self.device.DeviceError):
+            self.device.attach(f"mds://b:1/{UID}")
+
+    def test_failed_start_forgets_the_owner(self):
+        import os
         from unittest import mock
 
-        from rawstor_csi import device
+        self.host.start_fails = True
+        with mock.patch.object(
+                self.device, "_vdpa_dir", lambda v: "/nonexistent"):
+            with self.assertRaises(self.device.DeviceError):
+                self.device.attach(f"mds://a:1/{UID}")
+        self.assertFalse(os.path.exists(f"{self.dir.name}/{UID}.owner"))
 
-        uid = "00000000-0000-0000-0000-000000000001"
-        with tempfile.TemporaryDirectory() as d, \
-                mock.patch.object(device, "STATE_DIR", d), \
-                mock.patch.object(device, "_start_time", lambda pid: "7"):
-            with open(f"{d}/{uid}.pid", "w") as f:
-                f.write(f"1 7 mds://a:1/{uid}")
-            self.assertEqual(device._read_pid(f"mds://a:1/{uid}"), 1)
-            with self.assertRaises(device.DeviceError):
-                device._read_pid(f"mds://b:1/{uid}")
+    def test_detach_stops_the_unit_and_forgets_the_owner(self):
+        import os
 
-    def test_dead_backend_keeps_its_owner(self):
-        import tempfile
+        self.device.attach(f"mds://a:1/{UID}")
+        self.device.detach(f"mds://a:1/{UID}")
+        self.assertEqual(self.host.state, "inactive")
+        self.assertIn(("vdpa", "dev", "del", UID), self.host.calls)
+        self.assertFalse(os.path.exists(f"{self.dir.name}/{UID}.owner"))
+
+    def test_reload_signals_the_main_process(self):
+        self.device.attach(f"mds://a:1/{UID}")
+        self.device.reload(f"mds://a:1/{UID}")
+        kill = self.host.ran("systemctl")[-1]
+        self.assertIn("--signal=SIGHUP", kill)
+        self.assertIn(f"rawstor-vduse-{UID}.service", kill)
+
+    def test_attach_gives_up_and_detaches(self):
         from unittest import mock
 
-        from rawstor_csi import device
+        with mock.patch.object(self.device, "_serving", lambda v: False):
+            with self.assertRaises(self.device.DeviceError):
+                self.device.attach(f"mds://a:1/{UID}")
+        self.assertEqual(self.host.state, "inactive")
 
-        uid = "00000000-0000-0000-0000-000000000001"
-        with tempfile.TemporaryDirectory() as d, \
-                mock.patch.object(device, "STATE_DIR", d), \
-                mock.patch.object(device, "_start_time", lambda pid: None):
-            with open(f"{d}/{uid}.pid", "w") as f:
-                f.write(f"1 7 mds://a:1/{uid}")
-            self.assertIsNone(device._read_pid(f"mds://a:1/{uid}"))
-            with self.assertRaises(device.DeviceError):
-                device.attach(f"mds://b:1/{uid}")
-            with self.assertRaises(device.DeviceError):
-                device.detach(f"mds://b:1/{uid}")
-
-    def test_recover_restarts_a_dead_backend_of_an_attached_device(self):
-        import tempfile
-        from unittest import mock
-
-        from rawstor_csi import device
-
-        uid = "00000000-0000-0000-0000-000000000001"
-        target = f"mds://a:1/{uid}"
-        with tempfile.TemporaryDirectory() as d, \
-                mock.patch.object(device, "STATE_DIR", d), \
-                mock.patch.object(device, "_start_time", lambda pid: None), \
-                mock.patch.object(device, "_vdpa_dir", lambda v: d), \
-                mock.patch.object(device, "_spawn") as spawn:
-            with open(f"{d}/{uid}.pid", "w") as f:
-                f.write(f"1 7 {target}")
-            device.recover(True, ("--x",))
-            spawn.assert_called_once_with(target, True, ("--x",))
-
-    def test_recover_leaves_a_device_that_is_not_on_the_bus(self):
-        import tempfile
-        from unittest import mock
-
-        from rawstor_csi import device
-
-        uid = "00000000-0000-0000-0000-000000000001"
-        with tempfile.TemporaryDirectory() as d, \
-                mock.patch.object(device, "STATE_DIR", d), \
-                mock.patch.object(device, "_start_time", lambda pid: None), \
-                mock.patch.object(device, "_spawn") as spawn:
-            with open(f"{d}/{uid}.pid", "w") as f:
-                f.write(f"1 7 mds://a:1/{uid}")
-            device.recover()
-            spawn.assert_not_called()
 
 
 class TestFsProbe(unittest.TestCase):

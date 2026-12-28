@@ -11,14 +11,36 @@ Build-Depends: debhelper (>= 12),
                python3-protobuf
 Standards-Version: 4.7.0
 
-Package: rawstor-csi
+Package: python3-rawstor-csi
 Architecture: all
 Depends: ${misc:Depends},
          ${python3:Depends},
-         python3-rawstor (>= @PACKAGE_VERSION_MAJOR@.@PACKAGE_VERSION_MINOR@.0),
-         python3-rawstor (<< @PACKAGE_VERSION_MAJOR@.@PACKAGE_VERSION_MINOR_NEXT@.0),
-         rawstor-vduse,
+         python@PYTHON_VERSION@-rawstor (>= @PACKAGE_VERSION_MAJOR@.@PACKAGE_VERSION_MINOR@.0),
+         python@PYTHON_VERSION@-rawstor (<< @PACKAGE_VERSION_MAJOR@.@PACKAGE_VERSION_MINOR_NEXT@.0),
          python3-grpcio,
          python3-protobuf
-Description: Rawstor Container Storage Interface driver
+Description: Rawstor Container Storage Interface driver, python modules
+ The code shared by rawstor-csi-controller and rawstor-csi-node.
+
+Package: rawstor-csi-controller
+Architecture: all
+Depends: ${misc:Depends},
+         python3-rawstor-csi (= ${source:Version})
+Description: Rawstor CSI controller
+ Creates, expands and removes the Rawstor objects behind persistent volumes.
+ It only reaches the MDS.
+
+Package: rawstor-csi-node
+Architecture: all
+Depends: ${misc:Depends},
+         python3-rawstor-csi (= ${source:Version}),
+         rawstor-vduse,
+         systemd,
+         iproute2,
+         util-linux,
+         e2fsprogs
+Recommends: xfsprogs
+Description: Rawstor CSI node plugin
+ Attaches Rawstor objects to the host over VDUSE and mounts them. The backend
+ of every volume runs as a systemd unit of the host.
 Homepage: https://github.com/rawstor/librawstor

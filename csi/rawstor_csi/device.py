@@ -1,12 +1,19 @@
-"""Attaching an object to the host as a block device over VDUSE: the
-`rawstor-vduse` process serves it, `vdpa dev add` puts it on the vDPA bus and
-the kernel's virtio-vdpa driver turns it into a `/dev/vdX` node."""
+"""Attaching an object to the host as a block device over VDUSE.
+
+The `rawstor-vduse` backend runs as a transient systemd unit of the host,
+`rawstor-vduse-UUID.service`, started with `systemd-run`. It is not a child of
+the driver: it outlives the driver and its pod, systemd restarts it, and its
+journal is the host's. `vdpa dev add` puts the device on the vDPA bus and the
+kernel's virtio-vdpa driver turns it into a `/dev/vdX` node.
+
+In a container the host's tools are reached with nsenter into PID 1
+(RAWSTOR_CSI_NSENTER=1), which needs the pod to be privileged with the host's
+PID namespace."""
 
 import contextlib
 import fcntl
 import glob
 import os
-import signal
 import subprocess
 import time
 
@@ -14,14 +21,32 @@ from .store import object_uuid
 
 STATE_DIR = os.environ.get("RAWSTOR_CSI_STATE", "/run/rawstor-csi")
 ATTACH_TIMEOUT = 30.0
+# Exit codes rawstor-vduse ends with when retrying cannot help (docs/vduse.md).
+NO_RETRY = "66 77 78"
+RUNNING = ("active", "activating", "reloading")
 
 
 class DeviceError(Exception):
     pass
 
 
-def _pidfile(vid):
-    return os.path.join(STATE_DIR, object_uuid(vid) + ".pid")
+def _host(*args, check=True):
+    """Run a command on the host."""
+    prefix = []
+    if os.environ.get("RAWSTOR_CSI_NSENTER") == "1":
+        prefix = ["nsenter", "-t", "1", "-m", "-u", "-i", "-n", "-p", "--"]
+    r = subprocess.run([*prefix, *args], capture_output=True, text=True)
+    if check and r.returncode:
+        raise DeviceError(f"{args[0]} failed: {r.stderr.strip()}")
+    return r
+
+
+def _unit(vid):
+    return f"rawstor-vduse-{object_uuid(vid)}"
+
+
+def _owner_file(vid):
+    return os.path.join(STATE_DIR, object_uuid(vid) + ".owner")
 
 
 def _vdpa_dir(vid):
@@ -33,54 +58,57 @@ def _find_block(vid):
     return "/dev/" + os.path.basename(nodes[0]) if nodes else None
 
 
-def _run(*args):
-    r = subprocess.run(args, capture_output=True, text=True)
-    if r.returncode:
-        raise DeviceError(f"{args[0]} failed: {r.stderr.strip()}")
+def _show(vid, prop):
+    r = _host("systemctl", "show", "-p", prop, "--value",
+              _unit(vid) + ".service", check=False)
+    return r.stdout.strip()
 
 
-def _start_time(pid):
-    """The start time of a running process, which tells a process from a
-    later one that reuses its PID. A zombie is not running, though it has a
-    start time until it is reaped."""
+def _state(vid):
+    return _show(vid, "ActiveState") or "inactive"
+
+
+def _main_pid(vid):
     try:
-        with open(f"/proc/{pid}/stat") as f:
-            fields = f.read().rsplit(")", 1)[1].split()
-        if fields[0] == "Z":
-            return None
-        return fields[19]
-    except (OSError, IndexError):
+        return int(_show(vid, "MainPID")) or None
+    except ValueError:
         return None
 
 
-def _record(vid):
-    """(pid, start time, target) of the backend this driver started for the
-    object's UUID, None if it started none."""
+def _owner(vid):
+    """The target the device of the object UUID was attached for, None if
+    there is none."""
     try:
-        with open(_pidfile(vid)) as f:
-            pid, started, target = f.read().split(maxsplit=2)
-        return int(pid), started, target
-    except (OSError, ValueError):
+        with open(_owner_file(vid)) as f:
+            return f.read().strip() or None
+    except OSError:
         return None
 
 
 def _check_owner(vid):
     """The device is named by the object UUID alone, so a target other than
-    the one it was made for cannot use it, dead backend or not, until it is
-    detached."""
-    rec = _record(vid)
-    if rec is not None and rec[2] != vid:
-        raise DeviceError(f"{object_uuid(vid)} is attached from {rec[2]}")
+    the one it was made for cannot use it until it is detached."""
+    owner = _owner(vid)
+    if owner is not None and owner != vid:
+        raise DeviceError(f"{object_uuid(vid)} is attached from {owner}")
 
 
-def _read_pid(vid):
-    """The PID of the live rawstor-vduse this driver started for the object,
-    None if it is gone or the PID now belongs to another process."""
-    _check_owner(vid)
-    rec = _record(vid)
-    if rec is None or _start_time(rec[0]) != rec[1]:
-        return None
-    return rec[0]
+def _set_owner(vid):
+    # Replaced whole: a crash leaves the old record, never an empty one.
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = _owner_file(vid) + ".new"
+    with open(tmp, "w") as f:
+        f.write(vid)
+        f.flush()
+        os.fsync(f.fileno())
+    os.rename(tmp, _owner_file(vid))
+
+
+def _forget(vid):
+    try:
+        os.unlink(_owner_file(vid))
+    except FileNotFoundError:
+        pass
 
 
 @contextlib.contextmanager
@@ -97,7 +125,7 @@ def _serving(vid):
     a log file left by an earlier backend does not count, as only this
     process's own mappings are read. Whether the mapped log is the old one or
     a new one made because the old one was lost is not told."""
-    pid = _read_pid(vid)
+    pid = _main_pid(vid)
     if pid is None:
         return False
     uid = object_uuid(vid)
@@ -123,46 +151,59 @@ def _serving(vid):
     return device in opened and log in mapped
 
 
-def _spawn(vid, insecure, extra_args):
-    cmd = ["rawstor-vduse"]
+def _start(vid, insecure, extra_args):
+    cmd = [
+        "systemd-run", "--quiet", "--collect", "--unit", _unit(vid),
+        "--description", f"rawstor-vduse for {vid}",
+        "-p", "Restart=always", "-p", "RestartSec=2",
+        "-p", f"RestartPreventExitStatus={NO_RETRY}",
+        "-p", "User=rawstor", "-p", "Group=rawstor",
+        "-p", "LimitMEMLOCK=infinity", "-p", "LimitNOFILE=65536",
+        "-p", "NoNewPrivileges=yes", "-p", "ProtectSystem=strict",
+        "-p", "ProtectHome=yes",
+    ]
+    # The TLS settings and the tuning knobs of this process are the backend's.
+    for key, value in os.environ.items():
+        if key.startswith("RAWSTOR_") and not key.startswith("RAWSTOR_CSI_"):
+            cmd += ["--setenv", f"{key}={value}"]
+    cmd.append("/usr/bin/rawstor-vduse")
     if insecure:
         cmd.append("--insecure")
     cmd += [*extra_args, vid]
-    proc = subprocess.Popen(
-        cmd, start_new_session=True, stdin=subprocess.DEVNULL)
-    # Replaced whole: a crash leaves the old record, never an empty one, and
-    # the owner of a device is not forgotten.
-    tmp = _pidfile(vid) + ".new"
-    with open(tmp, "w") as f:
-        f.write(f"{proc.pid} {_start_time(proc.pid)} {vid}")
-        f.flush()
-        os.fsync(f.fileno())
-    os.rename(tmp, _pidfile(vid))
+    _host(*cmd)
 
 
 def attach(vid, *, insecure=False, extra_args=()):
-    """The block device node of the object. A device left on the bus by a
-    backend that died is served again by a new one."""
+    """The block device node of the object. A backend that is not running is
+    started as a unit; one that is, even if it is being restarted, is not."""
     with _locked(vid):
         return _attach(vid, insecure, extra_args)
 
 
 def _attach(vid, insecure, extra_args):
-    if _read_pid(vid) is None:
-        _spawn(vid, insecure, extra_args)
+    _check_owner(vid)
+    _set_owner(vid)
+    if _state(vid) not in RUNNING:
+        try:
+            _start(vid, insecure, extra_args)
+        except DeviceError:
+            if not os.path.isdir(_vdpa_dir(vid)):
+                _forget(vid)
+            raise
     deadline = time.monotonic() + ATTACH_TIMEOUT
     added = os.path.isdir(_vdpa_dir(vid))
     while time.monotonic() < deadline:
         if not added:
             try:
-                _run("vdpa", "dev", "add", "name", object_uuid(vid),
-                     "mgmtdev", "vduse")
+                _host("vdpa", "dev", "add", "name", object_uuid(vid),
+                      "mgmtdev", "vduse")
                 added = True
             except DeviceError:
                 # rawstor-vduse has not created its device yet.
                 pass
-        # A device left on the bus by a dead backend is there before the new
-        # one serves it, so it is only handed out once the backend holds it.
+        # A device left on the bus by a backend that went away is there before
+        # the new one serves it, so it is only handed out once the backend
+        # holds it.
         node = _find_block(vid)
         if node and _serving(vid):
             return node
@@ -179,22 +220,18 @@ def detach(vid):
 def _detach(vid):
     _check_owner(vid)
     if os.path.isdir(_vdpa_dir(vid)):
-        _run("vdpa", "dev", "del", object_uuid(vid))
-    pid = _read_pid(vid)
-    if pid is not None:
-        os.kill(pid, signal.SIGTERM)
-    try:
-        os.unlink(_pidfile(vid))
-    except FileNotFoundError:
-        pass
+        _host("vdpa", "dev", "del", object_uuid(vid))
+    # A unit that is not there is already stopped.
+    _host("systemctl", "stop", _unit(vid) + ".service", check=False)
+    _forget(vid)
 
 
 def reload(vid):
     """Make rawstor-vduse read the size of the object again."""
     with _locked(vid):
-        pid = _read_pid(vid)
-        if pid is not None:
-            os.kill(pid, signal.SIGHUP)
+        _check_owner(vid)
+        _host("systemctl", "kill", "--signal=SIGHUP", "--kill-whom=main",
+              _unit(vid) + ".service", check=False)
 
 
 def wait_size(node, size, timeout=ATTACH_TIMEOUT):
@@ -215,35 +252,3 @@ def wait_size(node, size, timeout=ATTACH_TIMEOUT):
 
 def block_node(vid):
     return _find_block(vid)
-
-
-def recover(insecure=False, extra_args=()):
-    """Start a new backend for every device whose backend died while it was
-    in use. The kernel gives up on a device whose backend does not come back
-    within its message timeout (docs/vduse.md), so this runs often."""
-    try:
-        names = os.listdir(STATE_DIR)
-    except OSError:
-        return
-    for name in names:
-        if not name.endswith(".pid"):
-            continue
-        try:
-            with open(os.path.join(STATE_DIR, name)) as f:
-                target = f.read().split(maxsplit=2)[2]
-        except (OSError, IndexError):
-            continue
-        try:
-            with _locked(target):
-                rec = _record(target)
-                if (rec is not None and _start_time(rec[0]) != rec[1]
-                        and os.path.isdir(_vdpa_dir(target))):
-                    _spawn(target, insecure, extra_args)
-        except (OSError, DeviceError):
-            continue
-
-
-def supervise(stop, insecure=False, extra_args=(), interval=2.0):
-    """Run recover() every `interval` seconds until the event `stop` is set."""
-    while not stop.wait(interval):
-        recover(insecure, extra_args)
