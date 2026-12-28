@@ -3708,6 +3708,55 @@ TEST(MirrorResyncTest, a_copy_on_a_sibling_sync_set_is_kept) {
     EXPECT_EQ(object_close(queue, object), 0);
 }
 
+// A writer started a new sync set and only one copy took it. The other copies
+// are in the set it starts from, which is the last one decided, and hold every
+// acknowledged write: they stay.
+TEST(
+    MirrorResyncTest, copies_on_the_set_an_undecided_one_starts_from_are_kept
+) {
+    ScopedLease lease(30000, 30000);
+    Queue queue(16);
+    Members members(3, "00000000-0000-7000-8000-0000000000fa");
+    RawstorObjectSpec spec{
+        .size = 1ull << 20,
+        .width = 2,
+        .chunk_size = 0,
+        .stripe_width = 0,
+        .failure_domain = 0,
+    };
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+    RawstorObject* object = nullptr;
+    ASSERT_EQ(target_open(queue, members.target_all(), &object), 0);
+    std::string data = "data";
+    object_write(queue, object, data.data(), data.size(), 0, 0);
+
+    RawstorObjectMeta before{};
+    ASSERT_EQ(target_meta(queue, members.target(0), &before), 0);
+    rawstor::tests::Configuration next = before.config;
+    next.roles.assign(3, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    next.config.epoch += 2;
+    memmove(
+        &next.config.sync_history[1], &next.config.sync_history[0],
+        (RAWSTOR_OBJECT_SYNC_HISTORY - 1) * sizeof(uint64_t)
+    );
+    next.config.sync_history[0] = 0x5151515151515151ull;
+    // Member 0 alone takes the start of the next set, under the highest
+    // ballot, so the register reads it as its latest value.
+    for (int i = 0; i < 4; ++i) {
+        ASSERT_EQ(target_set_config(queue, members.target(0), next, 0), 0);
+    }
+
+    object_write(queue, object, data.data(), data.size(), 16, 0);
+    for (size_t i : {1, 2}) {
+        RawstorObjectMeta meta{};
+        ASSERT_EQ(target_meta(queue, members.target(i), &meta), 0);
+        EXPECT_EQ(meta.config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    }
+    // The third location is the witness: it holds no data.
+    EXPECT_EQ(read_file(members.dat(1)).substr(16, data.size()), data);
+    EXPECT_EQ(object_close(queue, object), 0);
+}
+
 // A copy that missed a whole configuration may have been left out of it, and
 // is not taken back.
 TEST(MirrorResyncTest, a_copy_two_epochs_behind_is_not_taken_back) {

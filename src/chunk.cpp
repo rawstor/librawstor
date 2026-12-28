@@ -325,6 +325,22 @@ bool member_on_sibling_set(
            member.config.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC;
 }
 
+// A member whose own record names it in-sync on the set `config` starts from,
+// when the value read is undecided: the set of `config` was started and no
+// more copies took it. The caller asks whether this process holds the copy
+// for that set.
+bool member_on_previous_set(
+    const RawstorObjectMeta& member, const RawstorObjectConfig& config
+) noexcept {
+    return config.sync_history[1] != 0 &&
+           member.config.sync_history[0] == config.sync_history[1] &&
+           memcmp(
+               &member.config.sync_history[1], &config.sync_history[2],
+               (RAWSTOR_OBJECT_SYNC_HISTORY - 2) * sizeof(uint64_t)
+           ) == 0 &&
+           member.config.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+}
+
 // A copy that took `config` or the configuration just before it, in sync or
 // healing on the same sync set. One that was left out earlier records an older
 // epoch, though its sync id may still be the same.
@@ -2633,7 +2649,10 @@ struct Chunk::RegisterTransport {
                           chunk._control
                               ->in_set(i, latest.config.sync_history[0])) ||
                          (undecided &&
-                          member_on_sibling_set(member.meta, latest.config) &&
+                          (member_on_sibling_set(member.meta, latest.config) ||
+                           member_on_previous_set(
+                               member.meta, latest.config
+                           )) &&
                           chunk._control
                               ->in_set(i, latest.config.sync_history[1]))))) {
                 result.roles[i] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
