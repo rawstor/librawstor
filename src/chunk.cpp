@@ -2818,7 +2818,8 @@ private:
  * the transition lock held. `accepting` names the members that take part;
  * the ones among them that did not accept are returned in `failed`. A
  * decision needs a majority of all the members, so a chunk below it
- * freezes like any other lost quorum.
+ * freezes like any other lost quorum. A newer configuration taken over is
+ * returned in `value` with ESTALE, so the caller can rebuild its change on it.
  */
 rawstd::Task<void> Chunk::_decide(
     MirrorConfig& value, const std::vector<bool>& accepting,
@@ -2892,6 +2893,7 @@ rawstd::Task<void> Chunk::_decide(
             std::lock_guard<std::mutex> guard(c.mutex());
             _adopt_locked(*foreign);
         }
+        value = *foreign;
         RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
     }
     for (size_t i = 0; i < _members.size(); ++i) {
@@ -4467,21 +4469,61 @@ rawstd::DetachedTask Chunk::_resync_maybe_start(bool heal) {
         bool decided = false;
         std::vector<size_t> failed;
         try {
-            std::vector<bool> accepting(_members.size(), false);
-            {
-                std::lock_guard<std::mutex> lock(c.mutex());
-                MirrorResync* r = c.resync_locked();
-                if (r == nullptr || r->generation() != generation) {
-                    co_return;
+            for (;;) {
+                std::vector<bool> accepting(_members.size(), false);
+                {
+                    std::lock_guard<std::mutex> lock(c.mutex());
+                    MirrorResync* r = c.resync_locked();
+                    if (r == nullptr || r->generation() != generation) {
+                        co_return;
+                    }
+                    for (size_t i = 0; i < _members.size(); ++i) {
+                        accepting[i] = _state(i) == MemberState::IN_SYNC ||
+                                       c.leaving_locked(i);
+                    }
+                    accepting[idx] = true;
                 }
-                for (size_t i = 0; i < _members.size(); ++i) {
-                    accepting[i] = _state(i) == MemberState::IN_SYNC ||
-                                   c.leaving_locked(i);
+                std::vector<size_t> attempt_failed;
+                try {
+                    co_await _decide(m, accepting, attempt_failed);
+                } catch (const std::system_error& e) {
+                    if (e.code().value() != ESTALE) {
+                        throw;
+                    }
+                    // Another writer decided meanwhile and _decide took its
+                    // configuration over. The mark is made on top of it,
+                    // unless that decision leaves nothing to start: another
+                    // resync owns the chunk, or the member is no longer one
+                    // this copy is to bring back.
+                    std::lock_guard<std::mutex> lock(c.mutex());
+                    MirrorResync* r = c.resync_locked();
+                    if (r == nullptr || r->generation() != generation) {
+                        co_return;
+                    }
+                    const uint64_t owner = m.config.resync_owner;
+                    c.discard_unannounced_resync_locked();
+                    if (_closing || c.superseded() || owner != 0) {
+                        co_return;
+                    }
+                    idx = candidate();
+                    if (idx == _members.size()) {
+                        co_return;
+                    }
+                    if (c.epoch_locked() == UINT64_MAX) {
+                        RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
+                    }
+                    m = heal ? c.start_heal_locked(this, idx)
+                             : c.start_resync_locked(
+                                   this, idx,
+                                   _members[idx].witness ? 0 : _spec.size
+                               );
+                    generation = c.resync_locked()->generation();
+                    continue;
                 }
-                accepting[idx] = true;
+                failed = std::move(attempt_failed);
+                decided = true;
+                break;
             }
-            co_await _decide(m, accepting, failed);
-            decided = true;
         } catch (const std::system_error& e) {
             error = e.code().value();
         }

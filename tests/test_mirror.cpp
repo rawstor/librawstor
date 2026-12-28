@@ -3863,8 +3863,8 @@ TEST(MirrorResyncTest, a_copy_left_out_by_a_recovery_gets_behind_in_sync_id) {
     object_close(queue, object);
 }
 
-// A resync whose SYNCING mark met another writer's decision is started again,
-// by a chunk that has no I/O of its own to make it.
+// A resync whose SYNCING mark met another writer's decision retries without
+// waiting for a probe or a client write to start another attempt.
 TEST(MirrorResyncTest, a_resync_refused_as_stale_is_started_again) {
     ScopedLease lease(30000, 30000);
     Queue queue(16);
@@ -3887,7 +3887,8 @@ TEST(MirrorResyncTest, a_resync_refused_as_stale_is_started_again) {
     ASSERT_EQ(target_set_config(queue, members.target(0), fresh), 0);
     ASSERT_EQ(target_set_config(queue, members.target(1), fresh), 0);
     RawstorOpts opts{};
-    opts.mirror_probe_interval = 10;
+    // No background probe can rescue a discarded start within the deadline.
+    opts.mirror_probe_interval = 60000;
     ASSERT_EQ(rawstor_opts_initialize(&opts), 0);
     struct Restore {
         ~Restore() { rawstor_opts_initialize(nullptr); }
