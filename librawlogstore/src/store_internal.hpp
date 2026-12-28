@@ -1064,6 +1064,8 @@ struct Store::Impl {
     std::atomic<uint64_t> staged_seq_{0};
     uint64_t written_seq_ = 0;
     std::atomic<uint64_t> flushed_seq_{0};
+    uint64_t unsynced_write_gen_ = 0;
+    uint64_t synced_write_gen_ = 0;
 
     // Superblock & dynamic linked META-segment chain (owned by the flush lane)
     uint64_t sb_seqno_ = 0;

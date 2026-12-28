@@ -968,6 +968,7 @@ rawstd::Task<WriteResult> Store::Impl::write_large_direct_bytes(
             co_return WriteResult{EIO};
         }
         auto& obj = it->second;
+        ++unsynced_write_gen_;
         const uint8_t sidx = active_staging_;
         auto& stg = staging_[sidx];
         uint32_t cur_lba = lba_au;

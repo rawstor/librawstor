@@ -234,9 +234,13 @@ rawstd::Task<bool> Store::Impl::flush_wave(
         bool nothing_to_write = false;
         uint64_t prev_lsn_if_empty = 0;
         bool needs_quarantine_barrier = false;
+        uint64_t wave_unsynced_gen = 0;
+        bool has_prior_unsynced = false;
 
         {
             std::unique_lock lk(mu_);
+            wave_unsynced_gen = unsynced_write_gen_;
+            has_prior_unsynced = unsynced_write_gen_ != synced_write_gen_;
             if (retry_flushing_idx_ >= 0) {
                 flushing_idx = static_cast<uint8_t>(retry_flushing_idx_);
                 was_retry = true;
@@ -309,18 +313,34 @@ rawstd::Task<bool> Store::Impl::flush_wave(
                                     co_return false;
                                 }
                             }
+                            has_prior_unsynced = false;
                             reqs = {link_req};
                         }
+                        const bool use_dsync =
+                            reqs.size() == 1 && !has_prior_unsynced;
                         if (faulted())
                             co_return false;
-                        WriteAttempt attempt(faulted_);
-                        if (!attempt.finish(
-                                co_await submit_batch(
-                                    q, fd_, reqs, /*sync=*/true
-                                )
-                            )) {
-                            rollback_meta_log_checkpoint(cp);
-                            co_return false;
+                        {
+                            WriteAttempt attempt(faulted_);
+                            if (!attempt.finish(
+                                    co_await submit_batch(
+                                        q, fd_, reqs, use_dsync
+                                    )
+                                )) {
+                                rollback_meta_log_checkpoint(cp);
+                                co_return false;
+                            }
+                        }
+                        if (!use_dsync) {
+                            if (faulted())
+                                co_return false;
+                            WriteAttempt attempt(faulted_);
+                            if (!attempt.finish(
+                                    co_await fsync_device(q, fd_)
+                                )) {
+                                rollback_meta_log_checkpoint(cp);
+                                co_return false;
+                            }
                         }
                     } else {
                         if (faulted())
@@ -337,6 +357,8 @@ rawstd::Task<bool> Store::Impl::flush_wave(
                 }
                 std::unique_lock lk(mu_);
                 stats_.flushes_total++;
+                synced_write_gen_ =
+                    std::max(synced_write_gen_, wave_unsynced_gen);
                 if (needs_quarantine_barrier) {
                     reusable_lsn_ = std::max(reusable_lsn_, durable_lsn_);
                     if (journal_epoch_ > cp.journal_epoch)
@@ -516,10 +538,12 @@ rawstd::Task<bool> Store::Impl::flush_wave(
                     if (!attempt.finish(co_await fsync_device(q, fd_)))
                         co_return fail_and_retain();
                 }
+                has_prior_unsynced = false;
                 reqs = std::move(link_reqs);
             }
 
-            const bool use_dsync = do_fsync && reqs.size() == 1;
+            const bool use_dsync =
+                do_fsync && reqs.size() == 1 && !has_prior_unsynced;
             {
                 if (faulted())
                     co_return false;
@@ -538,6 +562,9 @@ rawstd::Task<bool> Store::Impl::flush_wave(
             }
             {
                 std::unique_lock lk(mu_);
+                if (!do_fsync && !reqs.empty()) {
+                    ++unsynced_write_gen_;
+                }
                 written_seq_ = std::max(written_seq_, flushing.max_seq);
                 // Publish LSNs only after successful submission. A retry
                 // may assign different positions after a rollback.
@@ -551,6 +578,8 @@ rawstd::Task<bool> Store::Impl::flush_wave(
                 stats_.meta_batches++;
                 if (do_fsync) {
                     stats_.flushes_total++;
+                    synced_write_gen_ =
+                        std::max(synced_write_gen_, wave_unsynced_gen);
                     if (wrote_meta_batch) {
                         reusable_lsn_ = std::max(reusable_lsn_, durable_lsn_);
                         if (journal_epoch_ > cp.journal_epoch)

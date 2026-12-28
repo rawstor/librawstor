@@ -659,16 +659,27 @@ void test_proactive_two_barrier_reclaim_crash_safety() {
         // Verify every 128K slot has a valid coherent pattern (all 4K blocks
         // inside a 128K slot either zero or matching a single write pattern).
         std::vector<uint8_t> got(128 * 1024);
-        assert(rec->read_bytes(1, 0, got.data(), got.size()));
+        for (uint32_t slot = 0; slot < 32; ++slot) {
+            uint64_t slot_off = static_cast<uint64_t>(slot) * got.size();
+            assert(rec->read_bytes(1, slot_off, got.data(), got.size()));
+            uint8_t expected = got[0];
+            assert(std::all_of(got.begin(), got.end(), [expected](uint8_t b) {
+                return b == expected;
+            }));
+        }
         ++checked_crashes;
     };
 
     // Overwrite 128 KiB chunks repeatedly (> 24 MiB total > 16 MiB pool) to
     // force proactive two-barrier quarantine reclaim multiple times.
+    std::array<uint8_t, 32> expected_slot{};
     for (uint32_t wave = 0; wave < 200; ++wave) {
-        std::memset(buf.ptr, static_cast<int>((wave % 250) + 1), buf.size);
-        uint64_t off = static_cast<uint64_t>(wave % 32) * (128ULL * 1024);
+        uint8_t val = static_cast<uint8_t>((wave % 250) + 1);
+        std::memset(buf.ptr, val, buf.size);
+        uint32_t slot = wave % 32;
+        uint64_t off = static_cast<uint64_t>(slot) * (128ULL * 1024);
         assert(store->write_bytes(1, off, buf.ptr, buf.size));
+        expected_slot[slot] = val;
     }
     dev.before_flush = nullptr;
     assert(store->flush());
@@ -677,6 +688,19 @@ void test_proactive_two_barrier_reclaim_crash_safety() {
 
     auto rec = TestStore::open(&dev);
     assert(rec);
+    std::vector<uint8_t> final_got(128 * 1024);
+    for (uint32_t slot = 0; slot < 32; ++slot) {
+        uint64_t slot_off = static_cast<uint64_t>(slot) * final_got.size();
+        assert(
+            rec->read_bytes(1, slot_off, final_got.data(), final_got.size())
+        );
+        assert(
+            std::all_of(
+                final_got.begin(), final_got.end(),
+                [exp = expected_slot[slot]](uint8_t b) { return b == exp; }
+            )
+        );
+    }
     std::cout << "[PASS] test_proactive_two_barrier_reclaim_crash_safety "
                  "(crashes="
               << checked_crashes << ")\n";
