@@ -6937,9 +6937,7 @@ Chunk::pwrite(const void* buf, size_t size, uint64_t offset, bool sync) {
             [this, buf, size, offset, sync,
              zero](Slot& slot, uint64_t epoch) -> rawstd::Task<size_t> {
                 if (zero) {
-                    return slot.write_zeroes(
-                        size, offset, true, sync, epoch
-                    );
+                    return slot.write_zeroes(size, offset, true, sync, epoch);
                 }
                 return slot.pwrite(buf, size, offset, sync, epoch);
             }
@@ -6986,9 +6984,7 @@ rawstd::Task<size_t> Chunk::pwritev(
             [this, iov, niov, size, offset, sync,
              zero](Slot& slot, uint64_t epoch) -> rawstd::Task<size_t> {
                 if (zero) {
-                    return slot.write_zeroes(
-                        size, offset, true, sync, epoch
-                    );
+                    return slot.write_zeroes(size, offset, true, sync, epoch);
                 }
                 return slot.pwritev(iov, niov, size, offset, sync, epoch);
             }

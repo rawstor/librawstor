@@ -594,6 +594,7 @@ TEST(ChunkTest, all_zero_aligned_pwrite_and_pwritev_use_write_zeroes) {
                 .plan_gen = 0,
                 .source = {},
                 .target = {},
+                .user_data = {},
             },
         .promised = {},
         .accepted = {},
