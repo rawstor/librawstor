@@ -2747,9 +2747,12 @@ TEST(MirrorResyncTest, an_idle_writer_observes_a_completed_foreign_resync) {
         ++f.decided.config.epoch;
         f.decided.config.resync_owner = 0;
         f.decided.roles[2] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+        // Publishing must not drive either open writer's background work.
+        Queue publisher(16);
         for (size_t i = stale_source ? 1 : 0; i < 3; ++i) {
             ASSERT_EQ(
-                target_set_config(f.queue, f.members.target(i), f.decided, i), 0
+                target_set_config(publisher, f.members.target(i), f.decided, i),
+                0
             );
         }
         const auto until =
