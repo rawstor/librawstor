@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <exception>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -22,6 +23,7 @@
 
 #include <cerrno>
 #include <cstddef>
+#include <cstring>
 
 namespace rawstor {
 
@@ -143,7 +145,8 @@ rawstd::Task<void> Object::_reopen(ChunkRef& ref) {
     ref.reopening.begin();
     bool replaced = false;
     try {
-        ref.chunk = co_await stale->reopen();
+        std::shared_ptr<Chunk> fresh = co_await stale->reopen();
+        ref.chunk = std::move(fresh);
         replaced = true;
         // What was written through the stale Chunk is flushed by this one.
         ref.chunk->owe_flush();
@@ -282,6 +285,12 @@ rawstd::Task<void> Object::_close(OpenChunks open_chunks, bool clean) {
             };
             try {
                 co_await _run(*ref, IO::Flush, op);
+            } catch (const std::system_error& e) {
+                // A writer fenced by another one's user data has nothing to
+                // flush, and closing is no write of it.
+                if (e.code().value() != ESTALE) {
+                    error = std::current_exception();
+                }
             } catch (...) {
                 error = std::current_exception();
             }
@@ -372,6 +381,29 @@ rawstd::Task<size_t> SingleChunkObject::write_zeroes(
 
 rawstd::Task<void> SingleChunkObject::flush() {
     return _flush([this] { return std::array{&_chunk}; });
+}
+
+rawstd::Task<void>
+SingleChunkObject::user_data(uint8_t* value, uint64_t* epoch) {
+    Operation operation(_operations);
+    auto op = [=](Chunk& chunk) -> rawstd::Task<size_t> {
+        co_await chunk.user_data(value, epoch);
+        co_return 0;
+    };
+    co_await _run(_chunk, IO::Write, op);
+}
+
+rawstd::Task<bool> SingleChunkObject::user_data_cas(
+    const uint8_t* expected, const uint8_t* desired, uint8_t* current,
+    uint64_t* epoch
+) {
+    Operation operation(_operations);
+    auto op = [=](Chunk& chunk) -> rawstd::Task<size_t> {
+        co_return co_await chunk.user_data_cas(
+            expected, desired, current, epoch
+        );
+    };
+    co_return co_await _run(_chunk, IO::Write, op) != 0;
 }
 
 rawstd::Task<void> SingleChunkObject::close(bool clean) {
@@ -740,6 +772,224 @@ rawstd::Task<void> MultiChunkObject::flush() {
     return _flush([this] { return _open_chunks(); });
 }
 
+rawstd::Task<void>
+MultiChunkObject::user_data(uint8_t* value, uint64_t* epoch) {
+    Operation operation(_operations);
+    ChunkRef* ref = co_await _chunk(0);
+    auto op = [=](Chunk& chunk) -> rawstd::Task<size_t> {
+        co_await chunk.user_data(value, epoch);
+        co_return 0;
+    };
+    co_await _run(*ref, IO::Write, op);
+}
+
+rawstd::Task<bool> MultiChunkObject::user_data_cas(
+    const uint8_t* expected, const uint8_t* desired, uint8_t* current,
+    uint64_t* epoch
+) {
+    // Confirming a value this process holds on every chunk changes nothing,
+    // so only the first chunk is asked. A process that does not hold it
+    // there -- it never set it, or lost it on a chunk -- is not held to it
+    // on the other chunks, and a confirmation is the swap that makes it so.
+    if (memcmp(expected, desired, RAWSTOR_OBJECT_USER_DATA_SIZE) == 0) {
+        Operation operation(_operations);
+        std::vector<ChunkRef*> refs(_chunks.size());
+        co_await rawstd::gather(
+            refs.size(), [&](size_t i) -> rawstd::Task<void> {
+                refs[i] = co_await _chunk(static_cast<uint32_t>(i));
+            }
+        );
+        std::vector<uint64_t> offsets;
+        for (ChunkRef* ref : refs) {
+            offsets.push_back(ref->chunk->offset());
+        }
+        if (refs[0]->chunk->user_data_held(desired, offsets)) {
+            auto op = [=](Chunk& chunk) -> rawstd::Task<size_t> {
+                co_return co_await chunk.user_data_cas(
+                    expected, desired, current, epoch
+                );
+            };
+            const bool confirmed = co_await _run(*refs[0], IO::Write, op) != 0;
+            // A change through one chunk alone may have run meanwhile.
+            if (!confirmed ||
+                refs[0]->chunk->user_data_held(desired, offsets)) {
+                co_return confirmed;
+            }
+        }
+    }
+    co_return co_await _user_data_swap(expected, desired, current, epoch);
+}
+
+/*
+ * One decision over the registers of every chunk. A writer that held the
+ * previous value is refused on a chunk once that chunk's register has moved to
+ * the new one, so the new value is set on all of them before the caller goes
+ * on -- and set by one decision, not chunk after chunk: two proposers racing
+ * each other would otherwise leave each chunk with whichever wrote last.
+ *
+ * With the transition lock of every chunk taken, in ascending order, so that
+ * two swaps never wait for each other, the first phase prepares every
+ * register, which also makes them refuse a lower ballot. The first chunk's
+ * value decides: `expected`, or `desired` already, and the value goes on. The
+ * second phase accepts `desired` under the ballots it prepared: on the first
+ * chunk, and once that one has taken it, on the others. A swap another one has
+ * overtaken is refused there, before it sets its value anywhere else. A
+ * register that refuses has promised a higher ballot meanwhile:
+ * another proposer is at work, and the swap starts over from what it left. So
+ * it does over chunks opened anew when a membership changed under it.
+ */
+rawstd::Task<bool> MultiChunkObject::_user_data_swap(
+    const uint8_t* expected, const uint8_t* desired, uint8_t* current,
+    uint64_t* epoch
+) {
+    constexpr size_t size = RAWSTOR_OBJECT_USER_DATA_SIZE;
+    const size_t n = _chunks.size();
+    Operation operation(_operations);
+    std::vector<ChunkRef*> refs(n);
+    co_await rawstd::gather(n, [&](size_t i) -> rawstd::Task<void> {
+        refs[i] = co_await _chunk(static_cast<uint32_t>(i));
+    });
+
+    using Value = std::array<uint8_t, size>;
+
+    // `current` may be the caller's `expected` or `desired` buffer, and is
+    // written before the swap ends.
+    Value expected_value;
+    Value desired_value;
+    memcpy(expected_value.data(), expected, size);
+    memcpy(desired_value.data(), desired, size);
+    expected = expected_value.data();
+    desired = desired_value.data();
+
+    // A swap that ends without its value on every chunk leaves a holder of
+    // another value without it, once any register may have taken it.
+    struct End {
+        ChunkRef* ref;
+        const uint8_t* desired;
+        bool begun = false;
+        bool replaced = false;
+        ~End() {
+            if (begun) {
+                ref->chunk->user_data_end(desired, replaced);
+            }
+        }
+    } end{refs[0], desired};
+
+    unsigned int pause_us = reopen_pause_min_us;
+    for (size_t attempt = 0; attempt < 16; ++attempt) {
+        co_await rawstd::gather(n, [&](size_t i) -> rawstd::Task<void> {
+            if (refs[i]->chunk->superseded()) {
+                co_await _reopen(*refs[i]);
+            }
+        });
+        std::vector<std::shared_ptr<Chunk>> chunks(n);
+        for (size_t i = 0; i < n; ++i) {
+            chunks[i] = refs[i]->chunk;
+        }
+        size_t locked = 0;
+        std::exception_ptr error;
+        bool finished = false;
+        bool swapped = false;
+        try {
+            for (; locked < n; ++locked) {
+                co_await chunks[locked]->user_data_lock();
+            }
+            std::vector<Value> held(n);
+            co_await rawstd::gather(n, [&](size_t i) {
+                return chunks[i]->user_data_prepare(held[i].data());
+            });
+            Value decided{};
+            uint64_t decided_epoch = 0;
+            if (memcmp(held[0].data(), desired, size) != 0 &&
+                memcmp(held[0].data(), expected, size) != 0) {
+                // The answer is the first chunk's value, decided as it is.
+                finished = co_await chunks[0]->user_data_accept(
+                    nullptr, decided.data(), &decided_epoch
+                );
+            } else {
+                std::vector<Value> values(n);
+                std::vector<uint64_t> epochs(n);
+                if (!end.begun) {
+                    chunks[0]->user_data_begin(desired);
+                    end.begun = true;
+                }
+                // The first chunk alone, before any other: a swap it refuses
+                // has set nothing anywhere else.
+                bool first = false;
+                try {
+                    first = co_await chunks[0]->user_data_accept(
+                        desired, values[0].data(), &epochs[0]
+                    );
+                } catch (...) {
+                    end.replaced = true;
+                    throw;
+                }
+                end.replaced = end.replaced || first;
+                std::vector<bool> accepted;
+                if (first) {
+                    accepted = co_await rawstd::gather(n - 1, [&](size_t i) {
+                        return chunks[i + 1]->user_data_accept(
+                            desired, values[i + 1].data(), &epochs[i + 1]
+                        );
+                    });
+                }
+                if (first &&
+                    std::all_of(accepted.begin(), accepted.end(), [](bool ok) {
+                        return ok;
+                    })) {
+                    std::vector<std::pair<uint64_t, uint64_t>> at;
+                    for (size_t i = 0; i < n; ++i) {
+                        at.emplace_back(chunks[i]->offset(), epochs[i]);
+                    }
+                    chunks[0]->user_data_commit(at, desired);
+                    end.replaced = false;
+                    decided = values[0];
+                    decided_epoch = epochs[0];
+                    swapped = true;
+                    finished = true;
+                }
+            }
+            if (finished) {
+                memcpy(current, decided.data(), size);
+                if (epoch != nullptr) {
+                    *epoch = decided_epoch;
+                }
+            }
+        } catch (...) {
+            error = std::current_exception();
+        }
+        for (size_t i = locked; i-- > 0;) {
+            try {
+                co_await chunks[i]->user_data_unlock();
+            } catch (...) {
+                if (!error) {
+                    error = std::current_exception();
+                }
+            }
+        }
+        bool superseded = false;
+        for (size_t i = 0; i < n; ++i) {
+            superseded = superseded || chunks[i]->superseded();
+            if (chunks[i] != refs[i]->chunk && chunks[i].use_count() == 1) {
+                co_await close_superseded(*chunks[i]);
+            }
+            chunks[i].reset();
+        }
+        if (finished && !error) {
+            co_return swapped;
+        }
+        if (error) {
+            if (!superseded || !_mds) {
+                std::rethrow_exception(error);
+            }
+            // The change the chunk is to follow may still be under way.
+            co_await _queue.timeout(pause_us);
+            pause_us = std::min(pause_us * 2, reopen_pause_max_us);
+        }
+    }
+    RAWSTD_THROW_SYSTEM_ERROR(EAGAIN);
+}
+
 rawstd::Task<void> MultiChunkObject::close(bool clean) {
     return _close([this] { return _open_chunks(); }, clean);
 }
@@ -822,6 +1072,39 @@ void launch_flush_op(
     rawstd::Task<void> t, int (*cb)(ssize_t result, void* data), void* data
 ) {
     launch_flush_op_coro(std::move(t), cb, data);
+    rawstd::DetachedTask::rethrow_if_pending();
+}
+
+// C ABI adapter for rawstor_object_user_data_cas(): same launch pattern as
+// launch_flush_op_coro(), reporting whether the value was swapped as 1 or 0
+// instead of a plain zero.
+rawstd::DetachedTask launch_swap_op_coro(
+    rawstd::Task<bool> t, int (*cb)(ssize_t result, void* data), void* data
+) {
+    ssize_t result = 0;
+    try {
+        result = co_await t ? 1 : 0;
+    } catch (const std::system_error& e) {
+        result = -e.code().value();
+    } catch (const std::bad_alloc&) {
+        result = -ENOMEM;
+    } catch (const std::exception& e) {
+        rawstd_error("%s\n", e.what());
+        result = -EINVAL;
+    } catch (...) {
+        rawstd_error("Unexpected error\n");
+        result = -EINVAL;
+    }
+    int res = cb(result, data);
+    if (res < 0) {
+        RAWSTD_THROW_SYSTEM_ERROR(-res);
+    }
+}
+
+void launch_swap_op(
+    rawstd::Task<bool> t, int (*cb)(ssize_t result, void* data), void* data
+) {
+    launch_swap_op_coro(std::move(t), cb, data);
     rawstd::DetachedTask::rethrow_if_pending();
 }
 
@@ -1040,6 +1323,61 @@ int rawstor_object_write_zeroes(
         launch_io_op(
             static_cast<rawstor::Object*>(object)->write_zeroes(
                 size, offset, unmap, sync
+            ),
+            cb, data
+        );
+        return 0;
+    } catch (const std::system_error& e) {
+        return -e.code().value();
+    } catch (const std::bad_alloc& e) {
+        return -ENOMEM;
+    } catch (const std::exception& e) {
+        rawstd_error("%s\n", e.what());
+        return -EINVAL;
+    } catch (...) {
+        rawstd_error("Unexpected error\n");
+        return -EINVAL;
+    }
+}
+
+int rawstor_object_user_data(
+    RawstorObject* object, uint8_t* value, uint64_t* epoch,
+    int (*cb)(ssize_t result, void* data), void* data
+) noexcept {
+    if (value == nullptr) {
+        return -EINVAL;
+    }
+    try {
+        launch_flush_op(
+            static_cast<rawstor::Object*>(object)->user_data(value, epoch), cb,
+            data
+        );
+        return 0;
+    } catch (const std::system_error& e) {
+        return -e.code().value();
+    } catch (const std::bad_alloc& e) {
+        return -ENOMEM;
+    } catch (const std::exception& e) {
+        rawstd_error("%s\n", e.what());
+        return -EINVAL;
+    } catch (...) {
+        rawstd_error("Unexpected error\n");
+        return -EINVAL;
+    }
+}
+
+int rawstor_object_user_data_cas(
+    RawstorObject* object, const uint8_t* expected, const uint8_t* desired,
+    uint8_t* current, uint64_t* epoch, int (*cb)(ssize_t result, void* data),
+    void* data
+) noexcept {
+    if (expected == nullptr || desired == nullptr || current == nullptr) {
+        return -EINVAL;
+    }
+    try {
+        launch_swap_op(
+            static_cast<rawstor::Object*>(object)->user_data_cas(
+                expected, desired, current, epoch
             ),
             cb, data
         );

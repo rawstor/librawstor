@@ -2659,10 +2659,14 @@ rawstd::Task<bool> Slot::_sync_accept(
             !state.within_jump(ballot_from(next))) {
             RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
         }
-        // A new role or membership takes a higher epoch.
+        // A new role, membership or user data takes a higher epoch.
         const bool same =
             config.role == meta.config.role &&
-            rawstor_object_same_membership(&config, &meta.config, 1);
+            rawstor_object_same_membership(&config, &meta.config, 1) &&
+            memcmp(
+                config.user_data, meta.config.user_data,
+                sizeof(config.user_data)
+            ) == 0;
         ok = config.epoch >= meta.config.epoch &&
              (same || config.epoch > meta.config.epoch) &&
              state.accept(ballot_from(ballot), config, ballot_from(next));

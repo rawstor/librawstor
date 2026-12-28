@@ -18,6 +18,7 @@ __all__ = [
     "OBJECT_MEMBER_SYNCING",
     "OBJECT_MEMBER_EXCLUDED",
     "OBJECT_MEMBER_HEALING",
+    "OBJECT_USER_DATA_SIZE",
     "READONLY",
     "FORCE",
     "MEMBER_DATA",
@@ -48,6 +49,10 @@ OBJECT_MEMBER_IN_SYNC = 1
 OBJECT_MEMBER_SYNCING = 2
 OBJECT_MEMBER_EXCLUDED = 3
 OBJECT_MEMBER_HEALING = 4
+
+# Size of ObjectConfig.user_data and ObjectMeta.user_data:
+# RAWSTOR_OBJECT_USER_DATA_SIZE (<rawstor/object.h>).
+OBJECT_USER_DATA_SIZE = 256
 
 # rawstor_target_open() flags: RAWSTOR_READONLY/RAWSTOR_FORCE
 # (<rawstor/target.h>). READONLY still needs the mirror quorum; only

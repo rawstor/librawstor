@@ -231,8 +231,8 @@ struct RawstorObjectVoterSet {
  * The membership fields (`revision` through `target`) name the MDS
  * membership record of the chunk and summarize its voter sets
  * (docs/migration.md). A plain target has none: all zero, a settled value
- * with a nil revision. A copy accepts a value that changes them, or its own
- * role, only with a strictly higher epoch.
+ * with a nil revision. A copy accepts a value that changes them, its own
+ * role or the user data only with a strictly higher epoch.
  *
  * @see RawstorObjectMeta
  */
@@ -257,6 +257,12 @@ struct RawstorObjectConfig {
     uint64_t plan_gen;
     struct RawstorObjectVoterSet source;
     struct RawstorObjectVoterSet target;
+    /**
+     * Opaque bytes the application keeps in the register: decided together
+     * with the rest of the configuration, so a change of them moves the
+     * `epoch` (rawstor_object_user_data_cas()). Zero until first set.
+     */
+    uint8_t user_data[RAWSTOR_OBJECT_USER_DATA_SIZE];
 };
 
 /**

@@ -664,6 +664,7 @@ struct RawstorFrameConfig {
     uint64_t plan_gen;
     struct RawstorFrameVoterSet source;
     struct RawstorFrameVoterSet target;
+    uint8_t user_data[256];
 } RAWSTOR_PACKED;
 
 /*
@@ -1160,6 +1161,7 @@ static inline int rawstor_frame_config_encode(
     out->plan_gen = in->plan_gen;
     rawstor_frame_voter_set_encode(&out->source, &in->source);
     rawstor_frame_voter_set_encode(&out->target, &in->target);
+    memcpy(out->user_data, in->user_data, sizeof(out->user_data));
     return 0;
 }
 
@@ -1184,6 +1186,7 @@ static inline int rawstor_frame_config_decode(
     if (!rawstor_object_membership_valid(out)) {
         return EINVAL;
     }
+    memcpy(out->user_data, in->user_data, sizeof(out->user_data));
     return 0;
 }
 
@@ -1312,17 +1315,17 @@ RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameIOPayload, 29);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameRdmaConnectPayload, 40);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorObjectBallot, 16);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameVoterSet, 24);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameConfig, 152);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameSyncProposePayload, 208);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameConfig, 408);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameSyncProposePayload, 464);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameAllocatePayload, 60);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameResponseBody, 12);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameMetaPayload, 233);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameSyncReplyPayload, 234);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameMetaPayload, 489);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameSyncReplyPayload, 490);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameOstBallotsPayload, 16);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameOstBallots, 24);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameOstBallotEntry, 240);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameOstVotePayload, 266);
-RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameOstVote, 274);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameOstBallotEntry, 496);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameOstVotePayload, 522);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameOstVote, 530);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjPolicy, 11);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjCreatePayload, 68);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameObjOpPayload, 56);

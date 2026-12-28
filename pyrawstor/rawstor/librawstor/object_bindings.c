@@ -304,6 +304,7 @@ typedef struct {
     PyObject_HEAD unsigned long long epoch;
     unsigned long long sync_history[RAWSTOR_OBJECT_SYNC_HISTORY];
     unsigned char role;
+    unsigned char user_data[RAWSTOR_OBJECT_USER_DATA_SIZE];
 } PyObjectConfig;
 
 static void PyObjectConfig_dealloc(PyObjectConfig* self) {
@@ -324,8 +325,32 @@ static PyObject* PyObjectConfig_new(
             self->sync_history[i] = 0;
         }
         self->role = RAWSTOR_OBJECT_MEMBER_UNKNOWN;
+        memset(self->user_data, 0, sizeof(self->user_data));
     }
     return (PyObject*)self;
+}
+
+// Shared by _init and the user_data setter: `value` must be a bytes object
+// of exactly RAWSTOR_OBJECT_USER_DATA_SIZE bytes.
+static int parse_user_data(PyObject* value, unsigned char* out) {
+    char* buffer = NULL;
+    Py_ssize_t size = 0;
+    if (!PyBytes_Check(value)) {
+        PyErr_SetString(PyExc_TypeError, "user_data must be bytes");
+        return -1;
+    }
+    if (PyBytes_AsStringAndSize(value, &buffer, &size) < 0) {
+        return -1;
+    }
+    if (size != RAWSTOR_OBJECT_USER_DATA_SIZE) {
+        PyErr_Format(
+            PyExc_ValueError, "user_data must be exactly %d bytes",
+            RAWSTOR_OBJECT_USER_DATA_SIZE
+        );
+        return -1;
+    }
+    memcpy(out, buffer, RAWSTOR_OBJECT_USER_DATA_SIZE);
+    return 0;
 }
 
 // Shared by _init and the sync_history setter: `value` must be a
@@ -379,11 +404,22 @@ PyObjectConfig_init(PyObjectConfig* self, PyObject* args, PyObject* kwargs) {
     unsigned long long epoch = 0;
     PyObject* sync_history_obj = NULL;
     PyObject* role_obj = NULL;
-    static char* kwlist[] = {"epoch", "sync_history", "role", NULL};
+    PyObject* user_data_obj = NULL;
+    static char* kwlist[] = {
+        "epoch", "sync_history", "role", "user_data", NULL
+    };
     if (!PyArg_ParseTupleAndKeywords(
-            args, kwargs, "|KOO", kwlist, &epoch, &sync_history_obj, &role_obj
+            args, kwargs, "|KOOO", kwlist, &epoch, &sync_history_obj, &role_obj,
+            &user_data_obj
         )) {
         return -1;
+    }
+
+    unsigned char user_data[RAWSTOR_OBJECT_USER_DATA_SIZE] = {0};
+    if (user_data_obj != NULL) {
+        if (parse_user_data(user_data_obj, user_data) < 0) {
+            return -1;
+        }
     }
 
     unsigned char role = RAWSTOR_OBJECT_MEMBER_UNKNOWN;
@@ -403,6 +439,7 @@ PyObjectConfig_init(PyObjectConfig* self, PyObject* args, PyObject* kwargs) {
         self->sync_history[i] = history[i];
     }
     self->role = role;
+    memcpy(self->user_data, user_data, sizeof(self->user_data));
     return 0;
 }
 
@@ -485,6 +522,28 @@ static int PyObjectConfig_set_role(
     return parse_role(value, &self->role);
 }
 
+static PyObject*
+PyObjectConfig_get_user_data(PyObjectConfig* self, void* Py_UNUSED(closure)) {
+    return PyBytes_FromStringAndSize(
+        (const char*)self->user_data, RAWSTOR_OBJECT_USER_DATA_SIZE
+    );
+}
+
+static int PyObjectConfig_set_user_data(
+    PyObjectConfig* self, PyObject* value, void* Py_UNUSED(closure)
+) {
+    if (value == NULL) {
+        PyErr_SetString(PyExc_TypeError, "Cannot delete user_data attribute");
+        return -1;
+    }
+    unsigned char user_data[RAWSTOR_OBJECT_USER_DATA_SIZE];
+    if (parse_user_data(value, user_data) < 0) {
+        return -1;
+    }
+    memcpy(self->user_data, user_data, sizeof(self->user_data));
+    return 0;
+}
+
 static PyGetSetDef PyObjectConfig_getset[] = {
     {"epoch", (getter)PyObjectConfig_get_epoch,
      (setter)PyObjectConfig_set_epoch, NULL, NULL},
@@ -492,6 +551,8 @@ static PyGetSetDef PyObjectConfig_getset[] = {
      (setter)PyObjectConfig_set_sync_history, NULL, NULL},
     {"role", (getter)PyObjectConfig_get_role, (setter)PyObjectConfig_set_role,
      NULL, NULL},
+    {"user_data", (getter)PyObjectConfig_get_user_data,
+     (setter)PyObjectConfig_set_user_data, NULL, NULL},
     {NULL, NULL, NULL, NULL, NULL}
 };
 
@@ -534,6 +595,7 @@ typedef struct {
     unsigned long long sync_history[RAWSTOR_OBJECT_SYNC_HISTORY];
     /* The owner as a UUID string, empty for none. */
     char account[37];
+    unsigned char user_data[RAWSTOR_OBJECT_USER_DATA_SIZE];
 } PyObjectMeta;
 
 static void PyObjectMeta_dealloc(PyObjectMeta* self) {
@@ -631,6 +693,13 @@ PyObjectMeta_get_sync_history(PyObjectMeta* self, void* Py_UNUSED(closure)) {
     return tuple;
 }
 
+static PyObject*
+PyObjectMeta_get_user_data(PyObjectMeta* self, void* Py_UNUSED(closure)) {
+    return PyBytes_FromStringAndSize(
+        (const char*)self->user_data, RAWSTOR_OBJECT_USER_DATA_SIZE
+    );
+}
+
 static PyGetSetDef PyObjectMeta_getset[] = {
     {"account", (getter)PyObjectMeta_get_account, NULL, NULL, NULL},
     {"size", (getter)PyObjectMeta_get_size, NULL, NULL, NULL},
@@ -645,6 +714,7 @@ static PyGetSetDef PyObjectMeta_getset[] = {
     {"writers", (getter)PyObjectMeta_get_writers, NULL, NULL, NULL},
     {"epoch", (getter)PyObjectMeta_get_epoch, NULL, NULL, NULL},
     {"sync_history", (getter)PyObjectMeta_get_sync_history, NULL, NULL, NULL},
+    {"user_data", (getter)PyObjectMeta_get_user_data, NULL, NULL, NULL},
     {NULL, NULL, NULL, NULL, NULL}
 };
 
@@ -1088,6 +1158,9 @@ static PyObject* build_mirror_meta(const struct RawstorObjectMeta* meta) {
     for (int i = 0; i < RAWSTOR_OBJECT_SYNC_HISTORY; i++) {
         py_meta->sync_history[i] = meta->config.sync_history[i];
     }
+    memcpy(
+        py_meta->user_data, meta->config.user_data, sizeof(py_meta->user_data)
+    );
     return (PyObject*)py_meta;
 }
 
@@ -1192,6 +1265,7 @@ py_rawstor_object_sync_accept(PyObject* Py_UNUSED(self), PyObject* args) {
         config.sync_history[i] = py_config->sync_history[i];
     }
     config.role = (enum RawstorObjectMemberRole)py_config->role;
+    memcpy(config.user_data, py_config->user_data, sizeof(config.user_data));
 
     struct RawstorObjectBallot ballot = {counter, proposer};
     struct RawstorObjectBallot next = {next_counter, next_proposer};

@@ -125,6 +125,10 @@ private:
     bool _version;
 
     struct RegisterTransport;
+    // A change of the user data in two steps, between user_data_prepare()
+    // and user_data_accept(), with the transition lock held.
+    struct UserDataTxn;
+    std::shared_ptr<UserDataTxn> _user_data_txn;
     void _adopt_locked(const MirrorConfig& v);
     // With the transition lock held: records that the member this Chunk
     // brought back, if its resync ended without the rejoin, is excluded; the
@@ -165,6 +169,10 @@ private:
     // holds), else the member's own, null when it is not reachable.
     const RawstorObjectConfig*
     _voter_config(size_t index, const RawstorObjectConfig& config) const;
+    rawstd::Task<bool> _user_data_change(
+        const uint8_t* expected, const uint8_t* desired, uint8_t* current,
+        uint64_t* epoch
+    );
     rawstd::Task<void> _decide(
         MirrorConfig& value, const std::vector<bool>& accepting,
         std::vector<size_t>& failed
@@ -383,24 +391,24 @@ private:
     struct FanOutWriteState;
     rawstd::Task<size_t> _fan_out_write(
         uint64_t offset, size_t size,
-        std::function<rawstd::Task<size_t>(Slot&)> issue
+        std::function<rawstd::Task<size_t>(Slot&, uint64_t)> issue
     );
     rawstd::Task<size_t> _fan_out_write_once(
         uint64_t offset, size_t size,
-        std::function<rawstd::Task<size_t>(Slot&)> issue, bool& stale
+        std::function<rawstd::Task<size_t>(Slot&, uint64_t)> issue, bool& stale
     );
     rawstd::Task<void> _fan_out_write_follower_one(
         size_t idx, size_t expected_size,
-        std::function<rawstd::Task<size_t>(Slot&)> issue,
+        std::function<rawstd::Task<size_t>(Slot&, uint64_t)> issue,
         std::shared_ptr<FanOutWriteState> st
     );
     rawstd::Task<void> _fan_out_write_one(
-        size_t idx, std::function<rawstd::Task<size_t>(Slot&)> issue,
+        size_t idx, std::function<rawstd::Task<size_t>(Slot&, uint64_t)> issue,
         std::shared_ptr<FanOutWriteState> st
     );
     rawstd::Task<void> _fan_out_write_syncing_one(
         size_t idx, size_t expected_size,
-        std::function<rawstd::Task<size_t>(Slot&)> issue,
+        std::function<rawstd::Task<size_t>(Slot&, uint64_t)> issue,
         std::shared_ptr<FanOutWriteState> st
     );
 
@@ -528,7 +536,7 @@ private:
         std::function<void(std::vector<char>&, size_t)> copy_to
     );
     rawstd::DetachedTask _read_repair(
-        size_t idx, uint64_t offset, std::vector<char> data,
+        size_t idx, uint64_t offset, std::vector<char> data, uint64_t epoch,
         std::weak_ptr<void> alive
     );
     rawstd::DetachedTask
@@ -538,7 +546,8 @@ private:
     // Task<size_t> issue signature -- a named coroutine, not a lambda one:
     // an immediately-invoked lambda coroutine would dangle its own
     // closure, which must outlive every suspension of its coroutine.
-    rawstd::Task<size_t> _flush_one(Slot& slot);
+    rawstd::Task<void> _await_hold();
+    rawstd::Task<size_t> _flush_one(Slot& slot, uint64_t epoch);
 
     // Chunk is final -- unlike Backend::Private (which every backend
     // subclass's own constructor also needs to name), only create()
@@ -673,6 +682,62 @@ public:
     // member -- without the wait, a flush() racing an in-flight write
     // could report success before that write's data is actually durable.
     rawstd::Task<void> flush();
+
+    // The application's bytes in the chunk's configuration register
+    // (RawstorObjectConfig::user_data, RAWSTOR_OBJECT_USER_DATA_SIZE long)
+    // and the epoch they were decided at. Both go through the register: the
+    // answer is the value a majority of the members decided, so another
+    // writer's latest change is seen. EROFS for a read-only open.
+    //
+    // user_data_cas() sets `desired` if the register holds `expected` and
+    // returns true -- also when it holds `desired` already; otherwise nothing
+    // changes and it returns false. Either way `current` receives the value
+    // the register holds after the call. Setting a value other than the one
+    // held moves the epoch. A true return makes this process the holder of
+    // `desired`: once the register holds another value, every write of this
+    // process fails with ESTALE until it holds one again.
+    rawstd::Task<void> user_data(uint8_t* data, uint64_t* epoch);
+    rawstd::Task<bool> user_data_cas(
+        const uint8_t* expected, const uint8_t* desired, uint8_t* current,
+        uint64_t* epoch
+    );
+
+    // The same change in steps, for one decided over the chunks of an object:
+    // the caller takes the lock of every chunk (user_data_lock(), the chunks
+    // in ascending order), prepares them all, derives the value to set from
+    // what the first chunk holds, accepts it on all of them, and releases the
+    // locks (user_data_unlock(), always, once per user_data_lock()). The
+    // accept goes under the ballots of the prepare, so a proposer that
+    // prepares the register in between makes it refuse (false) and nothing is
+    // decided on it: the caller starts over from user_data_prepare().
+    // user_data_prepare() answers with the value the register held, which is
+    // decided only once user_data_accept() returns true: with `desired` null
+    // that value is confirmed as it is, and otherwise `desired` is set and
+    // this process holds it, as after user_data_cas().
+    rawstd::Task<void> user_data_lock();
+    rawstd::Task<void> user_data_prepare(uint8_t* current);
+    rawstd::Task<bool>
+    user_data_accept(const uint8_t* desired, uint8_t* current, uint64_t* epoch);
+    rawstd::Task<void> user_data_unlock();
+
+    // Whether this process set `value` on the chunks of this object at all of
+    // `offsets` and has not found it replaced since: what a confirmation of
+    // `value` relies on.
+    bool user_data_held(
+        const uint8_t* value, const std::vector<uint64_t>& offsets
+    ) const;
+    // A swap over all chunks of an object is about to set `desired`
+    // (user_data_begin()), has set it on all of them (user_data_commit(), with
+    // the offset of each and the epoch it took it at), and is over
+    // (user_data_end(), once for each begin). All three are the object's, asked
+    // of any one of its chunks; `replaced` tells that it gave up having
+    // possibly set the value on some.
+    void user_data_begin(const uint8_t* desired);
+    void user_data_commit(
+        const std::vector<std::pair<uint64_t, uint64_t>>& at,
+        const uint8_t* desired
+    );
+    void user_data_end(const uint8_t* desired, bool replaced);
 
     // flush()es (see above); for a mirrored object that is DIRTY, also
     // durably marks the in-sync members CLEAN with the current epoch/sync_id

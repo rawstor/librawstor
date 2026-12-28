@@ -281,6 +281,10 @@ static int resolve_chunk(
     new_config.sync_history[0] = random_sync_id();
     memcpy(&new_config.sync_history[1], history, sizeof(history));
     new_config.role = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+    memcpy(
+        new_config.user_data, metas[winners[0]].config.user_data,
+        sizeof(new_config.user_data)
+    );
 
     /* The operator is the register's only proposer for this one decision:
      * its ballot is above every one any mirror reported. Every reachable

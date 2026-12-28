@@ -2386,6 +2386,8 @@ TEST_F(
     config.resync_owner = 456;
     config.sync_history[1] = 42;
     config.role = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
+    config.user_data[0] = 0xa5;
+    config.user_data[RAWSTOR_OBJECT_USER_DATA_SIZE - 1] = 0x5a;
     {
         ObjectStore& store = make_store();
         store.create_witness(RawstdUUID{}, id, chunk_size, spec);
@@ -2410,6 +2412,12 @@ TEST_F(
     EXPECT_EQ(meta.config.sync_history[1], 42u);
 
     EXPECT_EQ(meta.config.role, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    EXPECT_EQ(
+        memcmp(
+            meta.config.user_data, config.user_data, sizeof(config.user_data)
+        ),
+        0
+    );
     // The record names no plan.
     EXPECT_EQ(
         errno_of([&] { store.remove_witness(id, chunk_size, make_id()); }),

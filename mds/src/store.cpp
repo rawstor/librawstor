@@ -783,9 +783,13 @@ RawstorObjectMeta ObjectStore::sync_accept(
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
     const auto role = config.role;
-    // A new role or membership takes a higher epoch.
-    const bool same = role == meta.config.role &&
-                      rawstor_object_same_membership(&config, &meta.config, 1);
+    // A new role, membership or user data takes a higher epoch.
+    const bool same =
+        role == meta.config.role &&
+        rawstor_object_same_membership(&config, &meta.config, 1) &&
+        memcmp(
+            config.user_data, meta.config.user_data, sizeof(config.user_data)
+        ) == 0;
     ok = config.epoch >= meta.config.epoch &&
          (same || config.epoch > meta.config.epoch) &&
          state.accept(

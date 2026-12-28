@@ -27,6 +27,7 @@
 #include <rawthread/lock.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -214,6 +215,10 @@ bool member_has_config(
            memcmp(
                member.config.sync_history, config.sync_history,
                sizeof(config.sync_history)
+           ) == 0 &&
+           memcmp(
+               member.config.user_data, config.user_data,
+               sizeof(config.user_data)
            ) == 0 &&
            rawstor_object_same_membership(&member.config, &config, 0);
 }
@@ -840,6 +845,183 @@ constexpr auto member_transitions =
 
 namespace rawstor {
 
+// What this process holds of the user data of an object, shared by all of its
+// chunks and writable handles: the value it set (a successful user_data_cas())
+// and the chunks, by offset, it set it on. Once one of those is found holding
+// another value, this process has lost what it set, and its writes are refused
+// on every chunk until it sets a value again.
+class UserDataHold {
+private:
+    using Value = std::array<uint8_t, RAWSTOR_OBJECT_USER_DATA_SIZE>;
+    mutable std::mutex _mutex;
+    std::optional<Value> _held;
+    // The chunks the value held was set on, each with the epoch it was.
+    std::map<uint64_t, uint64_t> _chunks;
+    // The two values each chunk has been seen with at the newest epochs, each
+    // with that epoch: a later one does not make an earlier one unseen, and
+    // of two, one is the newest that is not the value held, whichever it is.
+    std::map<uint64_t, std::map<Value, uint64_t>> _seen;
+    // A swap ended with its value on some chunks only.
+    bool _lost = false;
+    // The values the swaps of this process are putting on the chunks, one for
+    // each between its begin() and end().
+    std::multiset<Value> _pending;
+    std::atomic<bool> _fenced{false};
+    // A held chunk shows the value of a swap still under way: this process's
+    // own, or another writer's who set the same one first. Which of the two is
+    // known when the swap ends, and writes wait until then.
+    std::atomic<bool> _undecided{false};
+    rawthread::Condition _decided;
+
+    // With _mutex held, after what it depends on has changed.
+    void _review() noexcept {
+        _undecided.store(
+            !_pending.empty() && _held && _replaced(), std::memory_order_release
+        );
+        _decided.notify_all();
+    }
+
+    static bool _is(const Value& value, const uint8_t* data) noexcept {
+        return memcmp(value.data(), data, value.size()) == 0;
+    }
+    // With _mutex held: whether a chunk the value is held on has been seen
+    // with another one since it was set there.
+    bool _replaced() const noexcept {
+        return std::any_of(
+            _chunks.begin(), _chunks.end(), [&](const auto& chunk) {
+                auto seen = _seen.find(chunk.first);
+                return seen != _seen.end() &&
+                       std::any_of(
+                           seen->second.begin(), seen->second.end(),
+                           [&](const auto& value) {
+                               return value.second > chunk.second &&
+                                      value.first != *_held;
+                           }
+                       );
+            }
+        );
+    }
+    static Value _value(const uint8_t* data) noexcept {
+        Value value;
+        memcpy(value.data(), data, value.size());
+        return value;
+    }
+
+public:
+    // The register of the chunk at `offset` holds `data` at `epoch`.
+    void check(uint64_t offset, uint64_t epoch, const uint8_t* data) {
+        std::lock_guard<std::mutex> guard(_mutex);
+        std::map<Value, uint64_t>& seen = _seen[offset];
+        uint64_t& newest = seen[_value(data)];
+        newest = std::max(newest, epoch);
+        if (seen.size() > 2) {
+            seen.erase(
+                std::min_element(
+                    seen.begin(), seen.end(), [](const auto& a, const auto& b) {
+                        return a.second < b.second;
+                    }
+                )
+            );
+        }
+        // A record no newer than the value set here tells nothing. A chunk the
+        // value was not set on -- one a resize added -- shows no epoch to
+        // compare, but a value of another writer there is one the process
+        // lost: it holds nothing on that chunk, and its writes go there only
+        // while no one else has set a value on it.
+        auto chunk = _chunks.find(offset);
+        if (_held && !_is(*_held, data) && _pending.count(_value(data)) == 0 &&
+            (chunk == _chunks.end() ? !std::all_of(
+                                          data, data + _held->size(),
+                                          [](uint8_t b) { return b == 0; }
+                                      )
+                                    : epoch > chunk->second)) {
+            _fenced.store(true, std::memory_order_release);
+        }
+        _review();
+    }
+    void begin(const uint8_t* desired) {
+        std::lock_guard<std::mutex> guard(_mutex);
+        _pending.insert(_value(desired));
+        _review();
+    }
+    // This process set `value` on the chunks `at`, each an offset and the
+    // epoch it was set at: it holds it. A value other than the one held, or one
+    // held again after a swap that lost it, is held on those chunks alone until
+    // set on the others. The fence is lifted unless a chunk the value is held
+    // on has been seen with another one since it was set there -- decided over
+    // all of them at once, so that it is never lifted in between.
+    void hold(
+        const std::vector<std::pair<uint64_t, uint64_t>>& at,
+        const uint8_t* value
+    ) {
+        std::lock_guard<std::mutex> guard(_mutex);
+        if (!_held || !_is(*_held, value) || _lost) {
+            _chunks.clear();
+        }
+        _held = _value(value);
+        for (const auto& [offset, epoch] : at) {
+            _chunks[offset] = epoch;
+            // What was seen before the value was set here tells nothing now.
+            std::erase_if(_seen[offset], [epoch](const auto& value) {
+                return value.second <= epoch;
+            });
+        }
+        _lost = false;
+        const bool replaced = _replaced();
+        _fenced.store(replaced, std::memory_order_release);
+        _review();
+    }
+    // The swap that began with `desired` is over. With `replaced`, it ends
+    // without its value on every chunk, while some register may hold it in
+    // place of the value held.
+    void end(const uint8_t* desired, bool replaced) noexcept {
+        std::lock_guard<std::mutex> guard(_mutex);
+        if (replaced && _held && !_is(*_held, desired)) {
+            _lost = true;
+            _fenced.store(true, std::memory_order_release);
+        }
+        auto it = _pending.find(_value(desired));
+        if (it != _pending.end()) {
+            _pending.erase(it);
+        }
+        // What was let pass as the value of this swap counts now.
+        if (_held && _replaced()) {
+            _fenced.store(true, std::memory_order_release);
+        }
+        _review();
+    }
+    bool fenced() const noexcept {
+        return _fenced.load(std::memory_order_acquire);
+    }
+    bool undecided() const noexcept {
+        return _undecided.load(std::memory_order_acquire);
+    }
+    // Suspends on `queue` while a swap leaves it open whether this process has
+    // lost what it holds; `give_up()` ends the wait too.
+    rawstd::Task<void>
+    decided(rawio::Queue& queue, std::function<bool()> give_up) {
+        co_await _decided.wait(queue, _mutex, [this, &give_up]() {
+            return !undecided() || give_up();
+        });
+    }
+    // Makes the waiters of decided() ask their give_up() again.
+    void wake() noexcept {
+        std::lock_guard<std::mutex> guard(_mutex);
+        _decided.notify_all();
+    }
+    // Whether this process set `value` on the chunks at all of `offsets` and
+    // has not found it replaced since.
+    bool holds(
+        const std::vector<uint64_t>& offsets, const uint8_t* value
+    ) const noexcept {
+        std::lock_guard<std::mutex> guard(_mutex);
+        return _held && !fenced() && _is(*_held, value) &&
+               std::all_of(offsets.begin(), offsets.end(), [&](uint64_t o) {
+                   return _chunks.count(o) != 0;
+               });
+    }
+};
+
 // Shared configuration and resync lifecycle. Atomic queries serve the I/O
 // path; operations ending in _locked require mutex() to be held. Metadata
 // transitions additionally hold the asynchronous transition lock.
@@ -884,6 +1066,13 @@ private:
     // mutex by the write path.
     mutable std::mutex _voters_mutex;
     std::shared_ptr<const Voters> _voters;
+    // What this process holds of the object's user data: its own, unless it
+    // shares the object's (join_hold()).
+    std::shared_ptr<UserDataHold> _hold = std::make_shared<UserDataHold>();
+    bool _hold_joined = false;
+    // The offset of the chunk this controls.
+    uint64_t _offset = 0;
+
     void _fill_roles(MirrorConfig& configuration) const {
         configuration.roles.resize(_states.size());
         for (size_t i = 0; i < _states.size(); ++i) {
@@ -1044,6 +1233,7 @@ public:
     // anew, with a control of its own.
     void set_superseded() noexcept {
         _superseded.store(true, std::memory_order_release);
+        _hold->wake();
     }
     bool superseded() const noexcept {
         return _superseded.load(std::memory_order_acquire);
@@ -1076,6 +1266,7 @@ public:
         std::lock_guard<std::mutex> lock(_mutex);
         _states[0]->reset(MemberState::IN_SYNC);
         _size = meta.spec.size;
+        _hold->check(_offset, meta.config.epoch, meta.config.user_data);
         _configuration.config = meta.config;
         _configuration.roles = {RAWSTOR_OBJECT_MEMBER_IN_SYNC};
         _valid = true;
@@ -1091,6 +1282,9 @@ public:
             _states[i]->reset(states[i]);
         }
         _size = size;
+        _hold->check(
+            _offset, configuration.config.epoch, configuration.config.user_data
+        );
         _configuration = configuration;
         _unrecorded_stale = unrecorded_stale;
         _valid = true;
@@ -1182,6 +1376,10 @@ public:
             sizeof(configuration.config.sync_history)
         );
         copy_membership(configuration.config, _configuration.config);
+        memcpy(
+            configuration.config.user_data, _configuration.config.user_data,
+            sizeof(configuration.config.user_data)
+        );
         if (bump) {
             ++configuration.config.epoch;
             begin_sync_set(configuration.config);
@@ -1363,7 +1561,30 @@ public:
         }
         return excluded;
     }
+    // Before the chunk is written through: take the object's `hold`, as its
+    // chunk at `offset`.
+    void
+    join_hold(std::shared_ptr<UserDataHold> hold, uint64_t offset) noexcept {
+        std::lock_guard<std::mutex> guard(_mutex);
+        if (!_hold_joined) {
+            _hold = std::move(hold);
+            _offset = offset;
+            _hold_joined = true;
+        }
+    }
+    void hold_value(uint64_t epoch, const uint8_t* value) {
+        _hold->hold({{_offset, epoch}}, value);
+    }
+    UserDataHold& hold() const noexcept { return *_hold; }
+    bool fenced() const noexcept { return _hold->fenced(); }
+    // Whether nothing of this process may be sent now.
+    bool write_barred() const noexcept {
+        return _hold->fenced() || _hold->undecided();
+    }
     void adopt_locked(const MirrorConfig& configuration) {
+        _hold->check(
+            _offset, configuration.config.epoch, configuration.config.user_data
+        );
         _configuration = configuration;
     }
     void announce_resync_locked(const MirrorConfig& configuration) {
@@ -1465,6 +1686,27 @@ std::shared_ptr<rawstor::MirrorControl> shared_control(
         ret = std::make_shared<rawstor::MirrorControl>(locations);
     }
     slot = ret;
+    return ret;
+}
+
+// The hold of an object's user data, one for all of its writable chunks and
+// handles in this process while any of them is open.
+std::shared_ptr<rawstor::UserDataHold> shared_hold(const RawstdUUID& id) {
+    static std::mutex registry_mu;
+    static std::map<std::string, std::weak_ptr<rawstor::UserDataHold>> registry;
+
+    std::lock_guard<std::mutex> guard(registry_mu);
+    for (auto it = registry.begin(); it != registry.end();) {
+        it = it->second.expired() ? registry.erase(it) : std::next(it);
+    }
+    std::weak_ptr<rawstor::UserDataHold>& slot = registry[std::string(
+        reinterpret_cast<const char*>(id.bytes), sizeof(id.bytes)
+    )];
+    std::shared_ptr<rawstor::UserDataHold> ret = slot.lock();
+    if (!ret) {
+        ret = std::make_shared<rawstor::UserDataHold>();
+        slot = ret;
+    }
     return ret;
 }
 
@@ -2039,6 +2281,11 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     }
     if (!control) {
         control = std::make_shared<MirrorControl>(locations);
+    }
+    // Every writable live open shares what this process holds of the object's
+    // user data, with a control of its own too.
+    if (rawstd_uuid_is_nil(&version_id) && (flags & RAWSTOR_READONLY) == 0) {
+        control->join_hold(shared_hold(id), offset);
     }
     co_await control->lock_transition(queue);
     control->retain();
@@ -2993,6 +3240,274 @@ rawstd::Task<void> Chunk::_lose_quorum() {
 }
 
 /*
+ * Reads the user data of the chunk's register, changes it when it holds
+ * `expected`, or sets it, with the register's own consistency: the answer is a
+ * value a majority of the members decided. The change is a function of the
+ * value the register holds, so that another writer's decision is neither
+ * undone nor repeated:
+ * - a read (`desired` null) changes nothing;
+ * - a swap (`expected` and `desired`) is made only if the register holds
+ *   `expected`, and counts as made when it already holds `desired`;
+ * A value other than the one held moves the epoch; the sync set and the roles
+ * stay the ones decided. A swap that holds `desired` afterwards makes
+ * this process the holder of it: once it finds the register holding another
+ * value, every write of it is refused with `-ESTALE` until it holds one again.
+ * Returns whether the register holds `desired` (true for a read).
+ */
+rawstd::Task<bool> Chunk::_user_data_change(
+    const uint8_t* expected, const uint8_t* desired, uint8_t* current,
+    uint64_t* epoch
+) {
+    if (_readonly) {
+        RAWSTD_THROW_SYSTEM_ERROR(EROFS);
+    }
+    MirrorControl& c = *_control;
+    co_await _lock();
+    bool matched = false;
+    std::vector<size_t> failed;
+    try {
+        std::vector<bool> accepting;
+        {
+            std::lock_guard<std::mutex> guard(c.mutex());
+            accepting = _in_sync_members();
+            for (size_t i = 0; i < _members.size(); ++i) {
+                accepting[i] = accepting[i] || c.leaving_locked(i);
+            }
+            if (_below_write_quorum(accepting)) {
+                c.freeze_locked();
+                RAWSTD_THROW_SYSTEM_ERROR(EIO);
+            }
+        }
+        RegisterTransport transport{
+            *this, accepting, std::vector<bool>(_members.size(), false)
+        };
+        transport.data_first = true;
+        MirrorConfig decided;
+        try {
+            decided = co_await c.proposer().change(
+                transport,
+                [&](const MirrorConfig& value) -> std::optional<MirrorConfig> {
+                    if (value.config.epoch > c.epoch()) {
+                        _expect_membership(value);
+                    }
+                    const uint8_t* held = value.config.user_data;
+                    const bool is_desired =
+                        desired != nullptr &&
+                        memcmp(held, desired, RAWSTOR_OBJECT_USER_DATA_SIZE) ==
+                            0;
+                    matched =
+                        expected == nullptr || is_desired ||
+                        memcmp(held, expected, RAWSTOR_OBJECT_USER_DATA_SIZE) ==
+                            0;
+                    if (!matched || desired == nullptr || is_desired) {
+                        return std::nullopt;
+                    }
+                    MirrorConfig next = value;
+                    if (next.config.epoch == UINT64_MAX) {
+                        RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
+                    }
+                    ++next.config.epoch;
+                    memcpy(
+                        next.config.user_data, desired,
+                        RAWSTOR_OBJECT_USER_DATA_SIZE
+                    );
+                    return next;
+                }
+            );
+        } catch (const std::system_error& e) {
+            if (e.code().value() != EHOSTUNREACH) {
+                throw;
+            }
+            std::lock_guard<std::mutex> guard(c.mutex());
+            c.freeze_locked();
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        }
+        {
+            std::lock_guard<std::mutex> guard(c.mutex());
+            // Holding the value first: taking over the decision that set it
+            // must not find it replaced.
+            if (matched && desired != nullptr) {
+                c.hold_value(decided.config.epoch, desired);
+            }
+            if (decided.config.epoch > c.epoch_locked()) {
+                _adopt_locked(decided);
+            }
+        }
+        for (size_t i = 0; i < _members.size(); ++i) {
+            if (transport.failed[i] && !c.leaving(i)) {
+                failed.push_back(i);
+            }
+        }
+        memcpy(
+            current, decided.config.user_data, RAWSTOR_OBJECT_USER_DATA_SIZE
+        );
+        if (epoch != nullptr) {
+            *epoch = decided.config.epoch;
+        }
+    } catch (...) {
+        _unlock();
+        throw;
+    }
+    _unlock();
+    // A member that did not take the decision is out of the set, like one
+    // that fails a write.
+    if (!failed.empty()) {
+        co_await _degrade(failed);
+    }
+    co_return matched;
+}
+
+rawstd::Task<void> Chunk::user_data(uint8_t* data, uint64_t* epoch) {
+    co_await _user_data_change(nullptr, nullptr, data, epoch);
+}
+
+rawstd::Task<bool> Chunk::user_data_cas(
+    const uint8_t* expected, const uint8_t* desired, uint8_t* current,
+    uint64_t* epoch
+) {
+    co_return co_await _user_data_change(expected, desired, current, epoch);
+}
+
+struct Chunk::UserDataTxn {
+    RegisterTransport transport;
+    std::optional<rawstd::caspaxos::Prepared<MirrorConfig>> prepared;
+};
+
+rawstd::Task<void> Chunk::user_data_lock() {
+    if (_readonly) {
+        RAWSTD_THROW_SYSTEM_ERROR(EROFS);
+    }
+    co_await _lock();
+}
+
+rawstd::Task<void> Chunk::user_data_prepare(uint8_t* current) {
+    MirrorControl& c = *_control;
+    std::vector<bool> accepting;
+    {
+        std::lock_guard<std::mutex> guard(c.mutex());
+        accepting = _in_sync_members();
+        for (size_t i = 0; i < _members.size(); ++i) {
+            accepting[i] = accepting[i] || c.leaving_locked(i);
+        }
+        if (_below_write_quorum(accepting)) {
+            c.freeze_locked();
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        }
+    }
+    std::shared_ptr<UserDataTxn> txn(new UserDataTxn{
+        RegisterTransport{
+            *this, accepting, std::vector<bool>(_members.size(), false)
+        },
+        std::nullopt
+    });
+    txn->transport.data_first = true;
+    try {
+        txn->prepared = co_await c.proposer().prepare(txn->transport);
+    } catch (const std::system_error& e) {
+        if (e.code().value() != EHOSTUNREACH) {
+            throw;
+        }
+        std::lock_guard<std::mutex> guard(c.mutex());
+        c.freeze_locked();
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
+    const MirrorConfig& value = txn->prepared->value;
+    if (value.config.epoch > c.epoch()) {
+        _expect_membership(value);
+    }
+    memcpy(current, value.config.user_data, RAWSTOR_OBJECT_USER_DATA_SIZE);
+    _user_data_txn = std::move(txn);
+}
+
+rawstd::Task<bool> Chunk::user_data_accept(
+    const uint8_t* desired, uint8_t* current, uint64_t* epoch
+) {
+    if (!_user_data_txn || !_user_data_txn->prepared) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    MirrorControl& c = *_control;
+    UserDataTxn& txn = *_user_data_txn;
+    MirrorConfig next = txn.prepared->value;
+    if (desired != nullptr &&
+        memcmp(next.config.user_data, desired, RAWSTOR_OBJECT_USER_DATA_SIZE) !=
+            0) {
+        if (next.config.epoch == UINT64_MAX) {
+            RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
+        }
+        ++next.config.epoch;
+        memcpy(next.config.user_data, desired, RAWSTOR_OBJECT_USER_DATA_SIZE);
+    }
+    bool decided = false;
+    try {
+        decided =
+            co_await c.proposer().accept(txn.transport, *txn.prepared, next);
+    } catch (const std::system_error& e) {
+        if (e.code().value() != EHOSTUNREACH) {
+            throw;
+        }
+        std::lock_guard<std::mutex> guard(c.mutex());
+        c.freeze_locked();
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
+    if (!decided) {
+        co_return false;
+    }
+    {
+        std::lock_guard<std::mutex> guard(c.mutex());
+        if (next.config.epoch > c.epoch_locked()) {
+            _adopt_locked(next);
+        }
+    }
+    memcpy(current, next.config.user_data, RAWSTOR_OBJECT_USER_DATA_SIZE);
+    if (epoch != nullptr) {
+        *epoch = next.config.epoch;
+    }
+    co_return true;
+}
+
+bool Chunk::user_data_held(
+    const uint8_t* value, const std::vector<uint64_t>& offsets
+) const {
+    std::lock_guard<std::mutex> guard(_control->mutex());
+    return _control->hold().holds(offsets, value);
+}
+
+void Chunk::user_data_begin(const uint8_t* desired) {
+    std::lock_guard<std::mutex> guard(_control->mutex());
+    _control->hold().begin(desired);
+}
+
+void Chunk::user_data_commit(
+    const std::vector<std::pair<uint64_t, uint64_t>>& at, const uint8_t* desired
+) {
+    std::lock_guard<std::mutex> guard(_control->mutex());
+    _control->hold().hold(at, desired);
+}
+
+void Chunk::user_data_end(const uint8_t* desired, bool replaced) {
+    std::lock_guard<std::mutex> guard(_control->mutex());
+    _control->hold().end(desired, replaced);
+}
+
+rawstd::Task<void> Chunk::user_data_unlock() {
+    // A member that did not take the decision is out of the set, like one
+    // that fails a write.
+    std::vector<size_t> failed;
+    if (_user_data_txn) {
+        for (size_t i = 0; i < _members.size(); ++i) {
+            if (_user_data_txn->transport.failed[i] && !_control->leaving(i)) {
+                failed.push_back(i);
+            }
+        }
+        _user_data_txn.reset();
+    }
+    _unlock();
+    if (!failed.empty()) {
+        co_await _degrade(failed);
+    }
+}
+
+/*
  * The members of a Chunk stay the ones it was opened on. A register that names
  * another membership -- other members, or other voters among them -- is not
  * taken over: the chunk is superseded and the transition refused (EIO), and
@@ -3498,6 +4013,10 @@ void Chunk::_reconcile_sync_set() {
     configuration.config.resync_owner = current ? current->resync_owner : 0;
     if (current) {
         copy_membership(configuration.config, *current);
+        memcpy(
+            configuration.config.user_data, current->user_data,
+            sizeof(current->user_data)
+        );
     }
     if (!_record_configs.empty() &&
         rawstor_object_uuid_nil(configuration.config.revision)) {
@@ -3929,13 +4448,19 @@ struct Chunk::FanOutWriteState {
 };
 
 rawstd::Task<void> Chunk::_fan_out_write_one(
-    size_t idx, std::function<rawstd::Task<size_t>(Slot&)> issue,
+    size_t idx, std::function<rawstd::Task<size_t>(Slot&, uint64_t)> issue,
     std::shared_ptr<FanOutWriteState> st
 ) {
     for (;;) {
+        // Read before the fence is: an epoch another writer decided is taken
+        // over only once the hold has seen its value.
         uint64_t epoch = _epoch();
+        if (_control->write_barred()) {
+            st->stale = true;
+            co_return;
+        }
         try {
-            size_t result = co_await issue(*_members[idx].slot);
+            size_t result = co_await issue(*_members[idx].slot, epoch);
             st->any_success = true;
             st->result = std::min(st->result, result);
             co_return;
@@ -3969,11 +4494,16 @@ rawstd::Task<void> Chunk::_fan_out_write_one(
 // every member (this one included) has settled.
 rawstd::Task<void> Chunk::_fan_out_write_syncing_one(
     size_t idx, size_t expected_size,
-    std::function<rawstd::Task<size_t>(Slot&)> issue,
+    std::function<rawstd::Task<size_t>(Slot&, uint64_t)> issue,
     std::shared_ptr<FanOutWriteState> st
 ) {
+    const uint64_t epoch = _epoch();
+    if (_control->write_barred()) {
+        st->stale = true;
+        co_return;
+    }
     try {
-        size_t result = co_await issue(*_members[idx].slot);
+        size_t result = co_await issue(*_members[idx].slot, epoch);
         st->syncing_ok = result == expected_size;
     } catch (const std::system_error& e) {
         rawstd_error("%s\n", strerror(e.code().value()));
@@ -3986,11 +4516,16 @@ rawstd::Task<void> Chunk::_fan_out_write_syncing_one(
 // like any other failed write, and the resync it belongs to ends with that.
 rawstd::Task<void> Chunk::_fan_out_write_follower_one(
     size_t idx, size_t expected_size,
-    std::function<rawstd::Task<size_t>(Slot&)> issue,
+    std::function<rawstd::Task<size_t>(Slot&, uint64_t)> issue,
     std::shared_ptr<FanOutWriteState> st
 ) {
+    const uint64_t epoch = _epoch();
+    if (_control->write_barred()) {
+        st->stale = true;
+        co_return;
+    }
     try {
-        size_t result = co_await issue(*_members[idx].slot);
+        size_t result = co_await issue(*_members[idx].slot, epoch);
         if (result != expected_size) {
             st->failed.push_back(idx);
         }
@@ -4014,7 +4549,7 @@ rawstd::Task<void> Chunk::_fan_out_write_follower_one(
  */
 rawstd::Task<size_t> Chunk::_fan_out_write_once(
     uint64_t offset, size_t size,
-    std::function<rawstd::Task<size_t>(Slot&)> issue, bool& stale
+    std::function<rawstd::Task<size_t>(Slot&, uint64_t)> issue, bool& stale
 ) {
     // Marks the write failed on every way out but its two co_returns.
     struct Outcome {
@@ -4203,9 +4738,16 @@ rawstd::Task<size_t> Chunk::_fan_out_write_once(
 // attempt wrote is written again, to the same place.
 rawstd::Task<size_t> Chunk::_fan_out_write(
     uint64_t offset, size_t size,
-    std::function<rawstd::Task<size_t>(Slot&)> issue
+    std::function<rawstd::Task<size_t>(Slot&, uint64_t)> issue
 ) {
     for (size_t attempt = 0; attempt < 16; ++attempt) {
+        // Nothing is held yet that a swap could wait for.
+        co_await _await_hold();
+        // The user data this process set has been replaced: another writer
+        // holds the chunk now, and nothing of this process is written.
+        if (_control->fenced()) {
+            RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+        }
         bool stale = false;
         size_t result =
             co_await _fan_out_write_once(offset, size, issue, stale);
@@ -4224,8 +4766,22 @@ rawstd::Task<size_t> Chunk::_fan_out_write(
     RAWSTD_THROW_SYSTEM_ERROR(EIO);
 }
 
-rawstd::Task<size_t> Chunk::_flush_one(Slot& slot) {
-    co_await slot.flush(_epoch());
+// Waits out a swap that leaves it open whether this process still holds its
+// user data. A Chunk superseded meanwhile fails instead: the write is repeated
+// on the one opened anew.
+rawstd::Task<void> Chunk::_await_hold() {
+    MirrorControl& c = *_control;
+    if (!c.hold().undecided()) {
+        co_return;
+    }
+    co_await c.hold().decided(_queue, [&c]() { return c.superseded(); });
+    if (c.hold().undecided()) {
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
+}
+
+rawstd::Task<size_t> Chunk::_flush_one(Slot& slot, uint64_t epoch) {
+    co_await slot.flush(epoch);
     co_return 0;
 }
 
@@ -6036,6 +6592,9 @@ rawstd::Task<size_t> Chunk::_read(
 ) {
     // Keep the epoch captured by issue before replica selection, even if
     // the configuration changes while checking candidates.
+    // What is read is no newer than this epoch: a repair of it is sent with
+    // it.
+    const uint64_t read_epoch = _epoch();
     co_await _connect_missing();
     std::vector<size_t> order;
     order.reserve(_members.size());
@@ -6103,7 +6662,9 @@ rawstd::Task<size_t> Chunk::_read(
                     } else if (ferror == EPROTO) {
                         std::vector<char> data(result);
                         copy_to(data, result);
-                        _read_repair(fidx, offset, std::move(data), _alive);
+                        _read_repair(
+                            fidx, offset, std::move(data), read_epoch, _alive
+                        );
                     } else if (_control->dirty()) {
                         /*
                          * While DIRTY a lost session may hide a restarted
@@ -6162,7 +6723,7 @@ rawstd::Task<size_t> Chunk::_read(
  * from the read that triggered it.
  */
 rawstd::DetachedTask Chunk::_read_repair(
-    size_t idx, uint64_t offset, std::vector<char> data,
+    size_t idx, uint64_t offset, std::vector<char> data, uint64_t epoch,
     std::weak_ptr<void> alive
 ) {
     BackgroundGuard guard(*this);
@@ -6182,7 +6743,10 @@ rawstd::DetachedTask Chunk::_read_repair(
         co_return;
     }
 
-    if (_state(idx) != MemberState::IN_SYNC) {
+    // Past a change of the configuration, and for a fenced writer, the data
+    // may be older than what the copy holds: a later read repairs it.
+    if (_state(idx) != MemberState::IN_SYNC || _epoch() != epoch ||
+        _control->write_barred()) {
         co_return;
     }
 
@@ -6190,13 +6754,22 @@ rawstd::DetachedTask Chunk::_read_repair(
 
     try {
         size_t result = co_await _members[idx].slot->pwrite(
-            data.data(), data.size(), offset, false, _epoch()
+            data.data(), data.size(), offset, false, epoch
         );
         if (alive.expired()) {
             co_return;
         }
         if (result != data.size()) {
             rawstd_error("Read repair failed: short write\n");
+            _degrade_detached({idx}, alive);
+        }
+    } catch (const std::system_error& e) {
+        if (alive.expired()) {
+            co_return;
+        }
+        rawstd_error("Read repair failed: %s\n", e.what());
+        // Refused for another writer's epoch: the copy is not at fault.
+        if (e.code().value() != ESTALE) {
             _degrade_detached({idx}, alive);
         }
     } catch (const std::exception& e) {
@@ -6362,13 +6935,11 @@ Chunk::pwrite(const void* buf, size_t size, uint64_t offset, bool sync) {
         size_t result = co_await _fan_out_write(
             offset, size,
             [this, buf, size, offset, sync,
-             zero](Slot& slot) -> rawstd::Task<size_t> {
+             zero](Slot& slot, uint64_t epoch) -> rawstd::Task<size_t> {
                 if (zero) {
-                    return slot.write_zeroes(
-                        size, offset, true, sync, _epoch()
-                    );
+                    return slot.write_zeroes(size, offset, true, sync, epoch);
                 }
-                return slot.pwrite(buf, size, offset, sync, _epoch());
+                return slot.pwrite(buf, size, offset, sync, epoch);
             }
         );
         _unflushed = true;
@@ -6411,13 +6982,11 @@ rawstd::Task<size_t> Chunk::pwritev(
         size_t result = co_await _fan_out_write(
             offset, size,
             [this, iov, niov, size, offset, sync,
-             zero](Slot& slot) -> rawstd::Task<size_t> {
+             zero](Slot& slot, uint64_t epoch) -> rawstd::Task<size_t> {
                 if (zero) {
-                    return slot.write_zeroes(
-                        size, offset, true, sync, _epoch()
-                    );
+                    return slot.write_zeroes(size, offset, true, sync, epoch);
                 }
-                return slot.pwritev(iov, niov, size, offset, sync, _epoch());
+                return slot.pwritev(iov, niov, size, offset, sync, epoch);
             }
         );
         _unflushed = true;
@@ -6461,8 +7030,10 @@ rawstd::Task<size_t> Chunk::discard(size_t size, uint64_t offset) {
     // other in-sync member, purely for its own space-accounting consistency.
     try {
         size_t result = co_await _fan_out_write(
-            0, 0, [this, size, offset](Slot& slot) -> rawstd::Task<size_t> {
-                return slot.discard(size, offset, _epoch());
+            0, 0,
+            [this, size,
+             offset](Slot& slot, uint64_t epoch) -> rawstd::Task<size_t> {
+                return slot.discard(size, offset, epoch);
             }
         );
         RAWSTD_TRACE_EVENT_MESSAGE(
@@ -6501,8 +7072,8 @@ Chunk::write_zeroes(size_t size, uint64_t offset, bool unmap, bool sync) {
         size_t result = co_await _fan_out_write(
             offset, size,
             [this, size, offset, unmap,
-             sync](Slot& slot) -> rawstd::Task<size_t> {
-                return slot.write_zeroes(size, offset, unmap, sync, _epoch());
+             sync](Slot& slot, uint64_t epoch) -> rawstd::Task<size_t> {
+                return slot.write_zeroes(size, offset, unmap, sync, epoch);
             }
         );
         _unflushed = true;
@@ -6538,6 +7109,15 @@ rawstd::Task<void> Chunk::flush() {
     // dispatching it at all. Not cleared on failure below: a failed flush
     // leaves whatever was dirty still not durable.
     if (!_unflushed) {
+        // A fenced writer is refused with nothing to flush as well. close()
+        // is no write of the process: it leaves the copies as they are.
+        if (!_closing && _control) {
+            co_await _await_hold();
+        }
+        if (!_closing && _control && _control->fenced()) {
+            RAWSTD_TRACE_EVENT_MESSAGE(trace_event, "error = %d\n", ESTALE);
+            RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+        }
         RAWSTD_TRACE_EVENT_MESSAGE(trace_event, "error = 0 (nothing dirty)\n");
         co_return;
     }
@@ -6549,16 +7129,18 @@ rawstd::Task<void> Chunk::flush() {
     }
     try {
         co_await _fan_out_write(
-            0, 0, [this](Slot& slot) -> rawstd::Task<size_t> {
-                return _flush_one(slot);
+            0, 0, [this](Slot& slot, uint64_t epoch) -> rawstd::Task<size_t> {
+                return _flush_one(slot, epoch);
             }
         );
         _unflushed = false;
         RAWSTD_TRACE_EVENT_MESSAGE(trace_event, "error = 0\n");
     } catch (const std::system_error& e) {
         rawstd_error("%s\n", strerror(e.code().value()));
-        RAWSTD_TRACE_EVENT_MESSAGE(trace_event, "error = %d\n", EIO);
-        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        // A fenced writer is told so, as by its writes.
+        const int error = _control->fenced() ? ESTALE : EIO;
+        RAWSTD_TRACE_EVENT_MESSAGE(trace_event, "error = %d\n", error);
+        RAWSTD_THROW_SYSTEM_ERROR(error);
     }
 }
 

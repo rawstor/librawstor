@@ -411,7 +411,7 @@ client sends back the one the previous page returned and does not read it.
      +-------------------------------------------+
 ```
 
-### Config — 152 bytes
+### Config — 408 bytes
 
 The configuration carries the sync set, the current recovery owner,
 this copy's role and the membership the value refers to. The role is
@@ -434,6 +434,10 @@ and `source` are set, and
 value that changes the membership, its own `member` bits included, or its
 role only with a strictly higher `epoch`. A malformed membership is
 refused with `-EINVAL`.
+
+`user_data` is 256 opaque bytes of the application, decided with the rest of
+the configuration (zero until first set;
+[multi-attach](multiattach.md#user-data)).
 
 `reserved` is zero on send and ignored on receive.
 
@@ -490,7 +494,10 @@ is internal client state. META returns the same per-copy configuration.
 144  |                                                                                       |
      |                                                                                       |
      +---------------------------------------------------------------------------------------+
-152
+152  |                                  uint8_t user_data[256]                               |
+     |                                          ...                                          |
+     +---------------------------------------------------------------------------------------+
+408
 ```
 
 ### VoterSet — 24 bytes
@@ -551,7 +558,7 @@ OST shutdown stops socket reception, including incomplete requests, then
 drains admitted requests and slot departures before destroying the I/O queue,
 allowing the final consistency state to reach storage.
 
-### SyncPropose — 208 bytes
+### SyncPropose — 464 bytes
 
 SYNC_PREPARE uses the object ID, chunk offset and ballot. SYNC_ACCEPT also
 sends `next` and the receiving member's configuration. The role is carried
@@ -578,46 +585,10 @@ in `config.role`.
  48  |                                                                                       |
      |                                                                                       |
      +---------------------------------------------------------------------------------------+
- 56  |                               Config config (152 bytes)                               |
-     |                                                                                       |
- 64  |                                                                                       |
-     |                                                                                       |
- 72  |                                                                                       |
-     |                                                                                       |
- 80  |                                                                                       |
-     |                                                                                       |
- 88  |                                                                                       |
-     |                                                                                       |
- 96  |                                                                                       |
-     |                                                                                       |
-104  |                                                                                       |
-     |                                                                                       |
-112  |                                                                                       |
-     |                                                                                       |
-120  |                                                                                       |
-     |                                                                                       |
-128  |                                                                                       |
-     |                                                                                       |
-136  |                                                                                       |
-     |                                                                                       |
-144  |                                                                                       |
-     |                                                                                       |
-152  |                                                                                       |
-     |                                                                                       |
-160  |                                                                                       |
-     |                                                                                       |
-168  |                                                                                       |
-     |                                                                                       |
-176  |                                                                                       |
-     |                                                                                       |
-184  |                                                                                       |
-     |                                                                                       |
-192  |                                                                                       |
-     |                                                                                       |
-200  |                                                                                       |
-     |                                                                                       |
+ 56  |                               Config config (408 bytes)                               |
+     |                                          ...                                          |
      +---------------------------------------------------------------------------------------+
-208
+464
 ```
 
 
@@ -734,7 +705,7 @@ null-terminated. An OST answers `-ENOSYS`.
      +---------------------+
 ```
 
-### Meta — 233 bytes
+### Meta — 489 bytes
 
 The response describes one copy. `config.role` is its own
 `RawstorObjectMemberRole` at `config.epoch`. Clients reconstruct membership from the
@@ -754,64 +725,28 @@ local roles reported by the members.
  24  |  state   |  chunk_  |  width   | member_  |              uint32_t writers             |
      |          |  shift   |          |   role   |                                           |
      +----------+----------+----------+----------+-------------------------------------------+
- 32  |                               Config config (152 bytes)                               |
+ 32  |                               Config config (408 bytes)                               |
+     |                                          ...                                          |
+     +---------------------------------------------------------------------------------------+
+440  |                               Ballot promised (16 bytes)                              |
      |                                                                                       |
- 40  |                                                                                       |
-     |                                                                                       |
- 48  |                                                                                       |
-     |                                                                                       |
- 56  |                                                                                       |
-     |                                                                                       |
- 64  |                                                                                       |
-     |                                                                                       |
- 72  |                                                                                       |
-     |                                                                                       |
- 80  |                                                                                       |
-     |                                                                                       |
- 88  |                                                                                       |
-     |                                                                                       |
- 96  |                                                                                       |
-     |                                                                                       |
-104  |                                                                                       |
-     |                                                                                       |
-112  |                                                                                       |
-     |                                                                                       |
-120  |                                                                                       |
-     |                                                                                       |
-128  |                                                                                       |
-     |                                                                                       |
-136  |                                                                                       |
-     |                                                                                       |
-144  |                                                                                       |
-     |                                                                                       |
-152  |                                                                                       |
-     |                                                                                       |
-160  |                                                                                       |
-     |                                                                                       |
-168  |                                                                                       |
-     |                                                                                       |
-176  |                                                                                       |
+448  |                                                                                       |
      |                                                                                       |
      +---------------------------------------------------------------------------------------+
-184  |                               Ballot promised (16 bytes)                              |
+456  |                               Ballot accepted (16 bytes)                              |
      |                                                                                       |
-192  |                                                                                       |
-     |                                                                                       |
-     +---------------------------------------------------------------------------------------+
-200  |                               Ballot accepted (16 bytes)                              |
-     |                                                                                       |
-208  |                                                                                       |
+464  |                                                                                       |
      |                                                                                       |
      +---------------------------------------------------------------------------------------+
-216  |                                 uint64_t stripe_width                                 |
+472  |                                 uint64_t stripe_width                                 |
      |                                                                                       |
      +----------+----------------------------------------------------------------------------+
-224  | failure_ |                           uint64_t version_size                            |
+480  | failure_ |                           uint64_t version_size                            |
      |  domain  |                                                                            |
      +----------+----------------------------------------------------------------------------+
-232  |          |
+488  |          |
      +----------+
-233
+489
 ```
 
 `stripe_width` and `failure_domain` are the placement policy the copy was
@@ -824,10 +759,10 @@ of the object the version is of
 answers `-ENOENT` if the location has no such version, and succeeds on a
 committed one.
 
-### SyncReply — 234 bytes
+### SyncReply — 490 bytes
 
 `SYNC_PREPARE` and `SYNC_ACCEPT` return an `ok` byte followed by
-[Meta](#meta--233-bytes) at offset 1. Both acceptance and refusal return the
+[Meta](#meta--489-bytes) at offset 1. Both acceptance and refusal return the
 copy's actual record. The C callback returns 1 for acceptance, 0 for
 refusal, or negative errno for failure.
 

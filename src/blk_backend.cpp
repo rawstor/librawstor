@@ -52,6 +52,65 @@ bool uuid_parse(const char* text, uint8_t bytes[16]) {
     return true;
 }
 
+// The record carries the user data as a trailing field, only when it is set:
+// a record without it holds none.
+const char* const user_data_field = ":user_data=";
+
+bool user_data_is_zero(const RawstorObjectConfig& config) noexcept {
+    for (uint8_t byte : config.user_data) {
+        if (byte != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Base64 (RFC 4648), whose alphabet and padding an LVM tag and a ZFS property
+// both take; hex would not fit META_MAX_SIZE.
+const char base64_digits[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+std::string base64_encode(const uint8_t* data, size_t size) {
+    std::string ret;
+    ret.reserve((size + 2) / 3 * 4);
+    for (size_t i = 0; i < size; i += 3) {
+        const size_t n = std::min<size_t>(size - i, 3);
+        uint32_t group = 0;
+        for (size_t j = 0; j < 3; ++j) {
+            group = group << 8 | (j < n ? data[i + j] : 0);
+        }
+        for (size_t j = 0; j < 4; ++j) {
+            ret += j <= n ? base64_digits[group >> (18 - 6 * j) & 0x3f] : '=';
+        }
+    }
+    return ret;
+}
+
+// Fills `data` with the `size` bytes `text` encodes; false unless `text` is
+// exactly their encoding.
+bool base64_decode(const std::string& text, uint8_t* data, size_t size) {
+    if (text.size() != (size + 2) / 3 * 4) {
+        return false;
+    }
+    uint32_t bits = 0;
+    unsigned int count = 0;
+    size_t filled = 0;
+    for (char c : text) {
+        const char* digit = c == '\0' ? nullptr : strchr(base64_digits, c);
+        if (digit == nullptr) {
+            break;
+        }
+        bits = bits << 6 | static_cast<uint32_t>(digit - base64_digits);
+        count += 6;
+        if (count >= 8 && filled < size) {
+            count -= 8;
+            data[filled++] = static_cast<uint8_t>(bits >> count);
+        }
+    }
+    // Rejects what the loop let through: padding and stray low bits.
+    return filled == size && base64_encode(data, size) == text;
+}
+
 #if defined(RAWSTD_ON_LINUX)
 // Either errno a fallocate() mode can fail with when the underlying
 // filesystem/backing store just doesn't implement it -- distinct from a
@@ -385,9 +444,13 @@ std::string Backend::meta_encode(
             identity.version_size
         );
         ret += field;
-        if (ret.size() >= META_MAX_SIZE) {
-            RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
-        }
+    }
+    if (!user_data_is_zero(c)) {
+        ret += user_data_field;
+        ret += base64_encode(c.user_data, sizeof(c.user_data));
+    }
+    if (ret.size() >= META_MAX_SIZE) {
+        RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
     }
     return ret;
 }
@@ -474,14 +537,26 @@ void Backend::meta_decode(
             rest += tail;
         }
     }
-    if (m != 12 || static_cast<size_t>(consumed + rest) != v.size() ||
-        phase > RAWSTOR_OBJECT_PHASE_JOINT ||
+    if (m != 12 || phase > RAWSTOR_OBJECT_PHASE_JOINT ||
         !uuid_parse(revision_text, c.revision) ||
         !uuid_parse(plan_text, c.plan_id) ||
         !uuid_parse(source_text, c.source.revision) ||
         !uuid_parse(target_text, c.target.revision)) {
         RAWSTD_THROW_SYSTEM_ERROR(EILSEQ);
     }
+    // What follows is nothing, or the user data: written only when set (after
+    // a version_size, if there is one).
+    if (static_cast<size_t>(consumed + rest) != v.size()) {
+        const std::string tail = v.substr(consumed + rest);
+        const size_t prefix = strlen(user_data_field);
+        if (tail.compare(0, prefix, user_data_field) != 0 ||
+            !base64_decode(
+                tail.substr(prefix), c.user_data, sizeof(c.user_data)
+            )) {
+            RAWSTD_THROW_SYSTEM_ERROR(EILSEQ);
+        }
+    }
+
     for (unsigned int field :
          {source[0], source[1], source[2], target[0], target[1], target[2]}) {
         if (field > UINT8_MAX) {

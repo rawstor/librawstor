@@ -14,7 +14,7 @@ separately.
 | A copy's record carries the register: `promised`, `accepted`, and `resync_owner` in the configuration | 1 | ✅ | `src/blk_backend.cpp` (`meta_encode()`) |
 | `SYNC_PREPARE` / `SYNC_ACCEPT` on every member, reply carries the actual record | 1 | ✅ | `src/slot.cpp`, `ost/src/client.cpp` (`_sync`), `rawstor_target_sync_prepare()` / `_accept()` |
 | Each member persists only its own role; prepare reconstructs the role vector | 2 | ✅ | `role`, `Chunk::RegisterTransport::recover()` |
-| Role changes require a higher epoch | 2 | ✅ | `Slot::_sync_accept()`, `ObjectStore::sync_accept()`, `Chunk::_decide()` |
+| Role and user data changes require a higher epoch | 2 | ✅ | `Slot::_sync_accept()`, `ObjectStore::sync_accept()`, `Chunk::_decide()` |
 | Local `HEALING` role preserves the quorum during repair and clears only its own `LOST` on completion | 2 | ✅ | `RawstorObjectConfig.role`, `src/slot.cpp` (`clears_lost()`) |
 | One record lock and one writer count per copy in a process (`Slot::CopyState`) | 1 | ✅ | `src/slot.cpp` |
 | Copies keep their own `DIRTY` / `CLEAN`; `LOST`; `LEAVE`; `rawstor_object_abandon()` | 1 | ✅ | [Mirroring](mirroring.md#dirty-clean-and-lost) |
@@ -31,6 +31,7 @@ separately.
 | Resync across processes (`resync_owner`, sweep with `RESYNC`, lease of a silent owner) | 2 | ✅ | `src/chunk.cpp` (`_resync_run()`, `_resync_renew()`, `_lease_watch()`, `_resync_release()`) |
 | `LOST` cleared by a rule on the accepted value | 2 | ✅ | [Clearing `LOST`](#clearing-lost), `src/slot.cpp` (`clears_lost()`) |
 | `SET_CONFIG` and `rawstor_target_set_member_config()` removed; `rawstor object resolve` decides through the register | 2 | ✅ | `cli/resolve.c` |
+| Application user data in the register's value: `rawstor_object_user_data()` / `_cas()` | 2 | ✅ | [User data](#user-data), `src/chunk.cpp` (`Chunk::_user_data_change()`) |
 | The client keeps the register value once per chunk, not per member | 2 | ✅ | `MirrorControl` (the decided configuration and the `Proposer`), [The register](#the-register-caspaxos) |
 | OST serves one backend Slot; mirroring is coordinated by the client | 1 | ✅ | [Mirroring](mirroring.md#one-copy-per-server) |
 | Witness participation in the configuration register for N = 2 | Before 2 | ✅ | `SYNC_PREPARE` / `SYNC_ACCEPT` on OST, file, LVM, ZFS and MDS (SQLite) witnesses; [MDS design](mds.md#witness) |
@@ -163,7 +164,7 @@ Every copy's record keeps, next to its own `state`:
 |---|---|
 | `promised` | Highest ballot this member promised |
 | `accepted` | Ballot under which the value below was accepted |
-| value: `epoch` | Configuration epoch; a role change requires a higher epoch |
+| value: `epoch` | Configuration epoch; a role or user data change requires a higher epoch |
 | value: `sync_history[5]` | Sync-set identity and lineage; membership changes advance both the sync ID and epoch |
 | `role` | This member's role at its recorded epoch, persisted independently of other members' roles |
 | value: `resync_owner` | The resync or heal owner, 0 when none: the proposer running it (high 48 bits) and the number of the run (low 16 bits), which is new with every recovery run |
@@ -191,7 +192,7 @@ Two requests, each persisted with fsync before the reply:
   not below `promised` and above `accepted`, setting
   `promised = max(ballot, next)`, `accepted = ballot`. The proposed epoch
   must be at least the recorded epoch, and a change of the receiver's role
-  requires a strictly higher epoch.
+  or of the user data requires a strictly higher epoch.
 
 **Every reply carries the member's actual record** -- `promised`,
 `accepted`, the value, the live writer count -- whether the request
@@ -306,6 +307,123 @@ the members hold.
 
 The value carries no `state` of the copy itself: `DIRTY`, `CLEAN` and
 `LOST` stay the copy's own ([Mirroring](mirroring.md#states-and-roles)).
+
+### User data
+
+The value also carries `user_data`: `RAWSTOR_OBJECT_USER_DATA_SIZE` (256) opaque
+bytes of the application, zero until first set. They are part of the decided
+value, so they are replicated on every member of the chunk with the roles and
+the sync set, and are read and changed under the register's rules. An object
+has one set of them: the object-level calls take no offset, and the first
+chunk's register decides them, as `rawstor_target_meta()` and the register's
+requests of a whole-object target address the first chunk too. The other
+chunks carry a copy (see *Holding the value*).
+
+- `rawstor_object_user_data()` reads them through the register, so the
+  answer is what a majority of the members decided, not what this process saw
+  last. It answers with the `epoch` the value was decided at.
+- `rawstor_object_user_data_cas()` sets `desired` if the register holds
+  `expected`, as one change of the register (`Chunk::_user_data_change()`): the
+  change is a function of the value the register has decided, so a value
+  another writer decided is answered, not overwritten, and the answer is the
+  value held after the call. A register that holds `desired` already counts
+  as set, so the call can be repeated. Both need a writable open.
+- A change moves the `epoch`; the sync set and the roles stay. Setting the
+  value held moves nothing, but still goes through the register.
+- The other transitions keep the bytes: they are copied from the decided value
+  into every configuration a transition builds, and `rawstor object resolve` keeps
+  those of the first winner.
+- A member that does not take the decision is excluded like one that fails a
+  write.
+
+#### Holding the value
+
+A write refused for another writer's `epoch` does not stop a writer by itself:
+the Chunk takes that writer's decision over and repeats the write
+([Epoch on writes](#epoch-on-writes)). What stops a writer is the value it
+holds. A process that set the user data -- a `cas` that left the register
+holding `desired` -- holds `desired`. When it takes a decision over and finds
+the register holding another value, it has lost what it set: every write of
+the process (`WRITE`, `WRITE_ZEROES`, `DISCARD` and `FLUSH`) fails with
+`-ESTALE`, and goes on failing until the process holds a value again, by a
+`cas` expecting the one it found. A process that never set the user data is
+not held to any and takes every decision over as before.
+
+What a process holds is the object's, shared by all of its chunks and writable
+handles: once a chunk it set the value on shows another one -- a read of the
+value through the first chunk, say -- the writes to every chunk are refused. A
+chunk it has not set it on, one a resize added say, has no epoch of its to
+compare with, but a value another writer has set there is one it lost: the
+writes are refused then too. Until one is set there, the chunk takes nothing
+from it.
+
+While a swap of the process is under way, a chunk it holds may already show the
+value the swap is setting: put there by the swap itself, or by another writer
+that set the same value first. Writes wait until the swap ends, which tells the
+two apart.
+
+The epoch is a chunk's own, so a writer learns of a new value from a chunk once
+that chunk's register has moved to it, and not before. For an object of several
+chunks, `rawstor_object_user_data_cas()` therefore decides the value on the
+register of every chunk, and returns when they all have. The writer that
+decided the value starts writing after that, so a writer that held the
+previous value is refused on every chunk from then on; a write of it that
+reached a chunk before, preceded the new holder's.
+
+It is one decision over all the registers, not one chunk after another: a
+swap that set chunk after chunk would let two proposers racing each other
+leave each chunk with whichever wrote last, and a writer that stalled between
+two chunks would overwrite the new holder's value on the rest when it woke up.
+The swap (`MultiChunkObject::_user_data_swap()`) takes the transition lock of
+every chunk, in ascending order so that two swaps never wait for each other,
+and goes in two phases:
+
+1. *Prepare* on every register (`Proposer::prepare()`): each member promises a
+   ballot, and the replies hold the value each register has decided. The first
+   chunk's value decides: the swap goes on if it is `expected`, or `desired`
+   already (the swap is being repeated); otherwise it ends there, answering
+   with that value, and nothing is set.
+2. *Accept* `desired` under the ballots it prepared (`Proposer::accept()`),
+   without preparing again: on the first chunk, and once that one has taken it,
+   on the others. A swap another one has overtaken is refused by the first
+   chunk before it sets anything elsewhere. A register that refuses has
+   promised a higher ballot meanwhile: another proposer is at work, nothing
+   is decided on it, and the swap starts over from the values that proposer
+   left.
+
+A proposer that stalls between the phases cannot overwrite anything when it
+wakes up. Every ballot it holds was prepared before its accept on the first
+chunk, so a swap decided after that accept has promised higher ballots on the
+others, or is refused there and prepares again. A proposer that stops in the
+middle of the second phase leaves the first chunk, and maybe others, with the
+value; whoever swaps next sees it in the replies of the first phase and
+finishes the job, and the call can be repeated with the same arguments. A
+holder of the previous value whose swap ends like that no longer holds it.
+
+Confirming a value (`expected` equal to `desired`) is a swap like another unless
+this process holds the value on every chunk already -- it set it there, and
+has not found it replaced since. Then nothing is to be decided on the other
+chunks, and only the first chunk's register is asked, which is what keeps a
+renewal cheap; and if it holds another value by now, the answer says so and
+the process is refused from there on. A process that confirms a value it never
+set, a holder of an earlier incarnation's say, is made the holder on every
+chunk by that swap: held on the first chunk alone, it would not be stopped on
+the others when the value is replaced. A value names its holder: two processes
+that set the same value are not told apart by the register, and neither
+fences the other.
+
+The swap costs two phases of the register on every chunk when the value changes
+or this process does not hold it yet, the chunks going in parallel in each
+phase but for the first chunk's accept, and one decision on the first chunk
+when a holder confirms it. An object of a single chunk has one register to
+decide on.
+
+There are two ways to read the bytes, with different guarantees. The call
+above is the register's own read, made through an object opened for writing.
+`rawstor_target_meta()` returns each member's own record -- its replica, with
+the ballots, per member and without opening the object -- which can lag
+behind the decided value on a member that missed a decision. It is how a
+reader that cannot open the object for writing sees the bytes.
 
 ## Epoch on I/O
 
@@ -548,19 +666,21 @@ record or frames, so both change in place. Details in
     `-ESTALE` from a copy past it; flag `RESYNC` on
     `WRITE`/`WRITE_ZEROES`.
 - `include/rawstor/target.h`: `RawstorObjectConfig` carries
-  `resync_owner` and the local `role`. `RawstorObjectMeta` carries the configuration
-  and the ballots (`RawstorObjectBallot`).
+  `resync_owner`, the local `role` and `user_data`. `RawstorObjectMeta` carries
+  the configuration and the ballots (`RawstorObjectBallot`).
   `rawstor_target_sync_prepare()` and `rawstor_target_sync_accept()` apply
   the requests to one member of a target, with `member_index` as its
   position.
+- `include/rawstor/object.h`: `rawstor_object_user_data()` and
+  `rawstor_object_user_data_cas()` ([User data](#user-data)).
 - The epoch and the `RESYNC` flag need no C API: `rawstor-ost` checks them
   in the server's `Slot`.
 - `src/blk_backend.cpp`: the record's encoding carries the ballots and
-  `resync_owner` and `role` as colon-separated fields,
-  valid in an LVM tag and a ZFS
-  property. `META_MAX_SIZE` is 1024: a width-255 record with every field
-  at its largest fits (`tests/test_blk_backend.cpp`), well within a ZFS
-  user property's 8192 bytes.
+  `resync_owner` and `role` as colon-separated fields, valid in an LVM tag
+  and a ZFS property, and, only when it is not all zero, the user data as a
+  trailing `user_data` field in base64. `META_MAX_SIZE` is 1024, the most an
+  LVM tag holds: a width-255 record with every field at its largest, the user
+  data included, fits (`tests/test_blk_backend.cpp`).
 
 ## Implementation stages
 
