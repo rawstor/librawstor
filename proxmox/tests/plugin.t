@@ -39,8 +39,10 @@ is($PVE::Tools::requests[-1]->{size}, 2147483648, 'resize forwards bytes');
 is_deeply($PVE::Storage::Plugin::locks[-1], ['store', 1], 'resize locks inventory');
 $plugin->activate_volume('store', $config, 'vm-123-disk-0');
 is($PVE::Tools::requests[-1]->{operation}, 'activate', 'activate helper');
+is_deeply($PVE::Storage::Plugin::locks[-1], ['store', 1], 'activate locks inventory');
 $plugin->deactivate_volume('store', $config, 'vm-123-disk-0');
 is($PVE::Tools::requests[-1]->{operation}, 'deactivate', 'deactivate helper');
+is_deeply($PVE::Storage::Plugin::locks[-1], ['store', 1], 'deactivate locks inventory');
 $PVE::Tools::result = [
     { volid => 'store:vm-123-disk-0', vmid => 123, size => 1024, used => 1024 },
     { volid => 'store:vm-124-disk-0', vmid => 124, size => 1024, used => 1024 },

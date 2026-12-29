@@ -125,7 +125,9 @@ sub activate_volume {
     my ($class, $storeid, $scfg, $volname, $snapname, $cache, $hints) = @_;
     no_snapshot($snapname);
     $class->parse_volname($volname);
-    helper($storeid, $scfg, 'activate', name => $volname);
+    $class->cluster_lock_storage($storeid, 1, undef, sub {
+        helper($storeid, $scfg, 'activate', name => $volname);
+    });
     return 1;
 }
 
@@ -133,7 +135,9 @@ sub deactivate_volume {
     my ($class, $storeid, $scfg, $volname, $snapname, $cache) = @_;
     no_snapshot($snapname);
     $class->parse_volname($volname);
-    helper($storeid, $scfg, 'deactivate', name => $volname);
+    $class->cluster_lock_storage($storeid, 1, undef, sub {
+        helper($storeid, $scfg, 'deactivate', name => $volname);
+    });
     return 1;
 }
 
