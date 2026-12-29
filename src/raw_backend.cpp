@@ -1629,10 +1629,46 @@ rawstd::Task<size_t> Backend::pwritev(
     h->require_healthy();
     if (offset > _bound_size || size > _bound_size - offset)
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    if (size == 0)
+        co_return 0;
+
+    // Preserve multi-block write atomicity when a block-aligned scatter-gather
+    // request fits within the store's atomic write limit.
+    constexpr size_t block = rawlog::block_align;
+    if ((offset % block) == 0 && (size % block) == 0 &&
+        size <= h->store->atomic_write_max_bytes()) {
+        const void* single_base = nullptr;
+        size_t non_empty = 0;
+        size_t seen = 0;
+        for (unsigned int i = 0; i < niov && seen < size; ++i) {
+            size_t take = std::min(iov[i].iov_len, size - seen);
+            if (take == 0)
+                continue;
+            single_base = iov[i].iov_base;
+            ++non_empty;
+            seen += take;
+        }
+        if (non_empty == 1 && seen == size) {
+            co_return co_await pwrite(single_base, size, offset, sync, epoch);
+        }
+        if (seen == size) {
+            rawlog::AlignedBuffer gathered(
+                size, block, rawlog::AlignedBuffer::Init::Overwrite
+            );
+            size_t dst_off = 0;
+            for (unsigned int i = 0; i < niov && dst_off < size; ++i) {
+                size_t take = std::min(iov[i].iov_len, size - dst_off);
+                if (take == 0)
+                    continue;
+                std::memcpy(gathered.bytes() + dst_off, iov[i].iov_base, take);
+                dst_off += take;
+            }
+            co_return co_await pwrite(gathered.ptr, size, offset, sync, epoch);
+        }
+    }
 
     // Keep every logical block in a single write even if an iovec ends
     // inside it. Only copy blocks that cross vector boundaries.
-    constexpr size_t block = rawlog::block_align;
     std::vector<uint8_t> split;
     size_t done = 0;
     for (unsigned int i = 0; i < niov && done < size; ++i) {

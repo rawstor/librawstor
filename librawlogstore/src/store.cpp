@@ -799,7 +799,7 @@ TryStatus Store::Impl::try_create_object(uint32_t obj_id, uint32_t size_aus) {
     rec.obj_id = obj_id;
     rec.aux1 = size_aus;
     auto& stg = staging_[active_staging_];
-    stg.meta.push_back(rec);
+    stg.push_meta(rec);
     record_staged_seq_locked(stg);
     return TryStatus::Ok;
 }
@@ -836,7 +836,7 @@ TryStatus Store::Impl::try_create_object_with_meta(
     rec.aux1 = size_aus;
     rec.flags = create_requires_meta;
     auto& stg = staging_[active_staging_];
-    stg.meta.push_back(rec);
+    stg.push_meta(rec);
     stg.obj_metas[obj_id].blob = it->second.meta.blob;
     record_staged_seq_locked(stg);
     if (sequence)
@@ -921,7 +921,7 @@ Store::Impl::try_delete_object(uint32_t obj_id, bool require_pristine) {
         // Drop any pending OBJ_META for this deleted object in the same staging
         // batch so replay cannot emit stale metadata after OBJ_DELETE.
         stg.obj_metas.erase(obj_id);
-        stg.meta.push_back(rec);
+        stg.push_meta(rec);
         record_staged_seq_locked(stg);
         {
             std::lock_guard<std::mutex> slk(sub_au_mu_);
@@ -1042,6 +1042,17 @@ rawstd::Task<bool> Store::Impl::write_superblock(rawio::Queue& q) {
     std::memcpy(blk.ptr, &sb, sizeof(sb));
     uint64_t slot_off = (sb.sb_seqno & 1) ? block_align : 0;
     co_return co_await pwrite_exact(q, fd_, slot_off, blk.ptr, block_align);
+}
+
+uint64_t Store::Impl::atomic_write_max_bytes() const noexcept {
+    const uint64_t staging_cap =
+        static_cast<uint64_t>(staging_slots_) * cfg_.au_size;
+    const uint64_t batch_cap =
+        static_cast<uint64_t>(
+            detail::max_normal_records_per_batch(seg_bytes_)
+        ) *
+        cfg_.au_size;
+    return std::bit_floor(std::min(staging_cap, batch_cap));
 }
 
 StoreStats Store::Impl::stats() const {
@@ -1190,6 +1201,9 @@ rawstd::Task<bool> Store::flush(rawio::Queue& q) {
 }
 const StoreFormatConfig& Store::config() const {
     return impl_->config();
+}
+uint64_t Store::atomic_write_max_bytes() const {
+    return impl_->atomic_write_max_bytes();
 }
 StoreStats Store::stats() const {
     return impl_->stats();

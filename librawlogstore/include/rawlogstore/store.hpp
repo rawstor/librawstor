@@ -167,6 +167,9 @@ public:
     rawstd::Task<bool> compact_meta_log(rawio::Queue& q);
 
     const StoreFormatConfig& config() const;
+    // Maximum naturally-aligned power-of-2 write size guaranteed atomic across
+    // crash recovery and concurrent reads for this store's geometry.
+    uint64_t atomic_write_max_bytes() const;
     StoreStats stats() const;
 
     struct Impl;

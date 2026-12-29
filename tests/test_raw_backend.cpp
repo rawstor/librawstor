@@ -1496,3 +1496,124 @@ TEST(RawBackendTest, InfoReflectsUsableCapacitySubAuAndEnospc) {
         run_task(*q, b->close());
     }
 }
+
+TEST(RawBackendTest, PwritevPreservesMultiBlockAtomicity) {
+    rawstor::tests::TmpDir dir;
+    std::string img = (dir.path() / "pwritev_atomic.img").string();
+    rawstd::URI uri("raw://" + img + "?size=32M");
+    auto q = rawio::Queue::create(64);
+    RawstdUUID id = make_uuid(221);
+    RawstdUUID owner = make_uuid(222);
+    RawstdUUID sess_id = make_uuid(223);
+    RawstdUUID idem = make_uuid(224);
+
+    RawstorObjectSpec spec{};
+    spec.size = 1ULL << 20;
+    spec.width = 1;
+    spec.chunk_size = spec.size;
+
+    std::vector<uint8_t> page8k_a(4096, 0x11);
+    std::vector<uint8_t> page8k_b(4096, 0x22);
+    std::vector<uint8_t> big128k_a(65536, 0x33);
+    std::vector<uint8_t> big128k_b(65536, 0x44);
+
+    {
+        auto b = run_task(*q, rawstor::Backend::create(*q, uri));
+        run_task(*q, b->create(idem, id, 0, spec, RAWSTOR_MEMBER_DATA, owner));
+        run_task(*q, b->set_object(sess_id, id, 0, 0));
+
+        // Two 4 KiB scatter-gather buffers forming an 8 KiB PG page must be
+        // staged as a single 2-AU PUT record rather than two separate 4 KiB
+        // writes.
+        iovec vec8k[] = {
+            {page8k_a.data(), page8k_a.size()},
+            {page8k_b.data(), page8k_b.size()}
+        };
+        EXPECT_EQ(run_task(*q, b->pwritev(vec8k, 2, 8192, 0, true, 0)), 8192u);
+
+        // Two 64 KiB scatter-gather buffers forming a 128 KiB aligned write.
+        iovec vec128k[] = {
+            {big128k_a.data(), big128k_a.size()},
+            {big128k_b.data(), big128k_b.size()}
+        };
+        EXPECT_EQ(
+            run_task(*q, b->pwritev(vec128k, 2, 131072, 131072, true, 0)),
+            131072u
+        );
+        run_task(*q, b->close());
+    }
+
+    // Inspect the on-disk META segment directly to verify the 8 KiB pwritev
+    // emitted one single 2-AU PUT (lba=0, len=2), not two 1-AU PUTs.
+    {
+        rawlog::RawDevice dev(img, 0, /*direct_io=*/false);
+        rawlog::Superblock sb{};
+        ASSERT_TRUE(
+            run_task(*q, rawlog::pread_exact(*q, dev.fd(), 0, &sb, sizeof(sb)))
+        );
+        ASSERT_EQ(sb.magic, rawlog::superblock_magic);
+        const uint64_t seg_bytes =
+            static_cast<uint64_t>(sb.seg_aus) * sb.au_size;
+        std::vector<uint8_t> seg(seg_bytes);
+        ASSERT_TRUE(run_task(
+            *q, rawlog::pread_exact(
+                    *q, dev.fd(),
+                    sb.data_offset +
+                        static_cast<uint64_t>(sb.meta_tail_seg) * seg_bytes,
+                    seg.data(), seg.size()
+                )
+        ));
+        bool saw_8k_put = false;
+        bool saw_128k_put = false;
+        for (uint32_t pos = 0; pos + rawlog::block_align <= seg_bytes;) {
+            rawlog::MetaBatchHeader hdr{};
+            std::memcpy(&hdr, seg.data() + pos, sizeof(hdr));
+            if (hdr.magic != rawlog::meta_batch_magic || hdr.total_bytes == 0)
+                break;
+            if (hdr.flags == rawlog::batch_flag_normal) {
+                for (uint32_t i = 0; i < hdr.record_count; ++i) {
+                    rawlog::MetaRecord rec{};
+                    std::memcpy(
+                        &rec,
+                        seg.data() + pos + sizeof(hdr) +
+                            static_cast<size_t>(i) * sizeof(rawlog::MetaRecord),
+                        sizeof(rec)
+                    );
+                    if (static_cast<rawlog::MetaOp>(rec.op) ==
+                        rawlog::MetaOp::PUT) {
+                        if (rec.lba_au == 0 && rec.len_aus == 2)
+                            saw_8k_put = true;
+                        if (rec.lba_au == 32 && rec.len_aus == 32)
+                            saw_128k_put = true;
+                    }
+                }
+            }
+            pos += hdr.total_bytes;
+        }
+        EXPECT_TRUE(saw_8k_put);
+        EXPECT_TRUE(saw_128k_put);
+    }
+
+    // Reopen through raw::Backend and verify data matches byte-for-byte.
+    {
+        auto b = run_task(*q, rawstor::Backend::create(*q, uri));
+        run_task(*q, b->set_object(sess_id, id, 0, 0));
+        std::vector<uint8_t> got8k(8192);
+        EXPECT_EQ(
+            run_task(*q, b->pread(got8k.data(), got8k.size(), 0, 0)), 8192u
+        );
+        EXPECT_EQ(std::memcmp(got8k.data(), page8k_a.data(), 4096), 0);
+        EXPECT_EQ(std::memcmp(got8k.data() + 4096, page8k_b.data(), 4096), 0);
+
+        std::vector<uint8_t> got128k(131072);
+        EXPECT_EQ(
+            run_task(*q, b->pread(got128k.data(), got128k.size(), 131072, 0)),
+            131072u
+        );
+        EXPECT_EQ(std::memcmp(got128k.data(), big128k_a.data(), 65536), 0);
+        EXPECT_EQ(
+            std::memcmp(got128k.data() + 65536, big128k_b.data(), 65536), 0
+        );
+        run_task(*q, b->close());
+    }
+}

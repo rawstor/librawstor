@@ -237,6 +237,7 @@ struct Store::Impl {
     rawstd::Task<bool> compact_meta_log(rawio::Queue& q);
 
     const StoreFormatConfig& config() const { return cfg_; }
+    uint64_t atomic_write_max_bytes() const noexcept;
     StoreStats stats() const;
 
 #ifdef RAWLOG_TESTING
@@ -783,11 +784,20 @@ struct Store::Impl {
         std::vector<HashEntry> hash_tab;
         std::vector<uint16_t> dirty_hash_slots;
         std::vector<MetaRecord> meta;
+        // Nonzero at index i iff meta[i] continues the same atomic multi-run
+        // PUT request as meta[i - 1], so flush_wave() never splits it across
+        // two MetaBatchHeaders.
+        std::vector<uint8_t> meta_cont;
         std::unordered_map<uint32_t, ObjMetaValue> obj_metas;
         uint64_t max_seq = 0;
 
         bool is_empty() const {
             return meta.empty() && used == 0 && obj_metas.empty();
+        }
+
+        void push_meta(const MetaRecord& rec, bool cont = false) {
+            meta.push_back(rec);
+            meta_cont.push_back(cont ? 1u : 0u);
         }
 
         StagingBuffer() = default;
@@ -799,6 +809,7 @@ struct Store::Impl {
             hash_tab.assign(hash_size, HashEntry{});
             dirty_hash_slots.reserve(slots);
             meta.reserve(slots);
+            meta_cont.reserve(slots);
             used = 0;
             max_seq = 0;
             slot_cursor.store(0, std::memory_order_relaxed);
@@ -816,6 +827,7 @@ struct Store::Impl {
             }
             dirty_hash_slots.clear();
             meta.clear();
+            meta_cont.clear();
             // Clearing an empty hash table still zeroes all retained buckets.
             if (!obj_metas.empty())
                 obj_metas.clear();

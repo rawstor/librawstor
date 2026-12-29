@@ -47,7 +47,7 @@ Store::Impl::try_discard(uint32_t obj_id, uint32_t lba_au, uint16_t len_aus) {
     rec.obj_id = obj_id;
     rec.lba_au = lba_au;
     auto& stg = staging_[active_staging_];
-    stg.meta.push_back(rec);
+    stg.push_meta(rec);
     record_staged_seq_locked(stg);
     {
         std::lock_guard<std::mutex> slk(sub_au_mu_);
@@ -316,7 +316,7 @@ bool Store::Impl::write(
                                     rec.pba_au = r.pba;
                                     rec.aux0 = obj.cur_gen;
                                     rec.data_hash = dhash;
-                                    stg.meta.push_back(rec);
+                                    stg.push_meta(rec, /*cont=*/ri > 0);
 
                                     cur_lba += r.len;
                                     cur_slot += r.len;
@@ -666,22 +666,42 @@ bool Store::Impl::write_bytes_impl(
             std::min<size_t>(len - pos, cfg_.au_size - in_au)
         );
 
-        if (in_au == 0 && take == cfg_.au_size) {
+        if (in_au == 0 && len - pos >= cfg_.au_size) {
+            auto count = static_cast<uint16_t>(
+                std::min<size_t>(staging_slots_, (len - pos) / cfg_.au_size)
+            );
             for (;;) {
                 bool wrote = false;
-                {
+                if (count == 1) {
                     std::lock_guard<RmwMutex> rlk(
                         rmw_locks_[rmw_stripe(obj_id, lba_au)]
                     );
                     wrote = write(
-                        obj_id, lba_au, bytes + pos, 1, false, action, nullptr,
-                        incarnation
+                        obj_id, lba_au, bytes + pos, 1, false, action,
+                        reservation, incarnation, out_incarnation
+                    );
+                } else {
+                    auto locks =
+                        lock_rmw_range(obj_id, lba_au, count, try_lock_rmw);
+                    if (!locks.owns_lock()) {
+                        action = WriteAction::Submit;
+                        return false;
+                    }
+                    wrote = write(
+                        obj_id, lba_au, bytes + pos, count, false, action,
+                        reservation, incarnation, out_incarnation
                     );
                 }
                 if (wrote)
                     break;
                 return false;
             }
+            if (reservation)
+                *reservation = {};
+            pos += static_cast<size_t>(count) * cfg_.au_size;
+            if (completed_bytes)
+                *completed_bytes = pos;
+            continue;
         } else {
             uint64_t key = (static_cast<uint64_t>(obj_id) << 32) | lba_au;
             for (;;) {
@@ -985,7 +1005,7 @@ rawstd::Task<WriteResult> Store::Impl::write_large_direct_bytes(
             rec.pba_au = r.pba;
             rec.aux0 = obj.cur_gen;
             rec.data_hash = run_hashes[ri];
-            stg.meta.push_back(rec);
+            stg.push_meta(rec, /*cont=*/ri > 0);
             cur_lba += r.len;
         }
         record_staged_seq_locked(stg);

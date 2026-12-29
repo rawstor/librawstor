@@ -130,7 +130,7 @@ rawstd::Task<bool> Store::Impl::create_snapshot(
         rec.obj_id = obj_id;
         rec.aux0 = sg;
         auto& stg = staging_[active_staging_];
-        stg.meta.push_back(rec);
+        stg.push_meta(rec);
         record_staged_seq_locked(stg);
         co_return true;
     }
@@ -184,7 +184,7 @@ TryStatus Store::Impl::try_delete_snapshot(uint32_t obj_id, uint64_t snap_gen) {
     rec.obj_id = obj_id;
     rec.aux0 = sg;
     auto& stg = staging_[active_staging_];
-    stg.meta.push_back(rec);
+    stg.push_meta(rec);
     record_staged_seq_locked(stg);
     return TryStatus::Ok;
 }
