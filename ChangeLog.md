@@ -65,6 +65,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A mirror resync retries source reads fenced by another writer's configuration.
 - A change of mirrors no longer hangs when another writer finishes resyncing the added copy while the command is waiting.
 - A mirror resync retries its start on another writer's configuration instead of leaving the added copy waiting for the next probe.
 - A write no longer fails with `EIO` when another writer's new configuration reaches the register a moment after a copy refused the write for it: the writer waits for the decision instead of using up its attempts at once.

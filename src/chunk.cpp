@@ -4765,6 +4765,7 @@ rawstd::DetachedTask Chunk::_resync_run(uint64_t generation) {
         std::vector<char> buf(RESYNC_CHUNK);
         const std::shared_ptr<rawstor::RatePacer> pacer =
             rawstor::shared_copy_pacer();
+        unsigned stale_reads = 0;
 
         for (;;) {
             // The pause comes before the region is claimed: a claimed region
@@ -4898,10 +4899,33 @@ rawstd::DetachedTask Chunk::_resync_run(uint64_t generation) {
                 }
             }
 
+            if (error == ESTALE && ++stale_reads < 16) {
+                // A source can be fenced before the target observes the
+                // decision. Adopt it before selecting a source for this
+                // region again; the decision may also end this resync.
+                co_await _lock();
+                try {
+                    if (_epoch() == read_epoch) {
+                        co_await _adopt();
+                    }
+                } catch (...) {
+                    _unlock();
+                    throw;
+                }
+                _unlock();
+                std::lock_guard<std::mutex> lock(c.mutex());
+                if (gone_locked()) {
+                    co_return;
+                }
+                c.resync_locked()->cancel_copy();
+                c.wake_resync();
+                continue;
+            }
             if (error || result != len) {
                 _resync_abort(generation, "source read failed");
                 co_return;
             }
+            stale_reads = 0;
 
             // An all-zero block (typically never written) goes out as
             // write_zeroes(): no payload on the wire, and the target stays
