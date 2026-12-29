@@ -1,3 +1,5 @@
+#include "config.h"
+
 #include "tmp_dir.hpp"
 #include <rawstor/pki.h>
 
@@ -5,6 +7,10 @@
 #include <mds/store.hpp>
 #include <mds/topology.hpp>
 
+#include "../src/database.hpp"
+#ifdef RAWSTOR_WITH_LIBPQ
+#include "../src/postgres_database.hpp"
+#endif
 #include "ost_registration.hpp"
 
 #include <rawstor/protocol.h>
@@ -185,6 +191,7 @@ protected:
 
     // A store with make_topology()'s three OSTs registered.
     ObjectStore& make_store() {
+        _store.reset();
         _store = std::make_unique<ObjectStore>(dir.db_uri());
         register_all(*_store, make_topology());
         return *_store;
@@ -200,6 +207,15 @@ TEST_F(ObjectStoreTest, an_sqlite_connection_string_opens_the_file) {
 }
 
 TEST_F(ObjectStoreTest, rejects_unsupported_schema_version) {
+    if (dir.is_postgres()) {
+        dir.exec_sql(
+            "CREATE TABLE mds_meta (key TEXT PRIMARY KEY, value BIGINT NOT "
+            "NULL);"
+            "INSERT INTO mds_meta (key, value) VALUES ('schema_version', 2);"
+        );
+        EXPECT_EQ(errno_of([&] { ObjectStore store(dir.db_uri()); }), EPROTO);
+        return;
+    }
     std::string path = (dir.path() / "mds.db").string();
     sqlite3* db = nullptr;
     int rc = sqlite3_open(path.c_str(), &db);
@@ -218,7 +234,7 @@ TEST_F(ObjectStoreTest, a_connection_string_it_does_not_take_is_refused) {
     std::string path = (dir.path() / "mds.db").string();
     const std::vector<std::string> uris = {
         path,                                    // no scheme
-        "postgresql://localhost/mds",            // not supported
+        "mysql://localhost/mds",                 // not supported
         "sqlite://localhost" + path,             // an authority
         "sqlite://" + dir.path().string() + "/", // no file
         "sqlite://" + path + "?mode=ro",         // a query
@@ -343,6 +359,10 @@ TEST_F(ObjectStoreTest, registering_adds_an_ost) {
 }
 
 TEST_F(ObjectStoreTest, topology_reads_commits_from_another_connection) {
+    if (dir.is_postgres()) {
+        GTEST_SKIP()
+            << "PostgreSQL ObjectStore enforces exclusive session ownership";
+    }
     ObjectStore reader(dir.db_uri());
     ObjectStore writer(dir.db_uri());
     auto original = reader.topology();
@@ -369,6 +389,9 @@ TEST_F(ObjectStoreTest, unchanged_heartbeats_succeed_during_a_database_write) {
     auto registration = registration_of(ost, &info);
     store.register_ost(registration);
 
+    if (dir.is_postgres()) {
+        GTEST_SKIP() << "SQLite-specific BEGIN IMMEDIATE lock contention test";
+    }
     sqlite3* db = nullptr;
     const std::string path = (dir.path() / "mds.db").string();
     int rc = sqlite3_open_v2(path.c_str(), &db, SQLITE_OPEN_READWRITE, nullptr);
@@ -642,7 +665,7 @@ TEST(MemberDigestTest, the_order_of_the_members_does_not_matter) {
 // so for a lease, and once only; agreeing again clears it.
 TEST_F(ObjectStoreTest, a_lasting_disagreement_is_reported_once) {
     rawstor::mdsserver::Opts opts;
-    opts.heartbeat_interval = 1;
+    opts.heartbeat_interval = 20;
     ObjectStore store(dir.db_uri(), opts);
     std::vector<RawstdUUID> reported;
     store.set_disagreement_listener([&](const TopologyOST& ost) {
@@ -653,24 +676,22 @@ TEST_F(ObjectStoreTest, a_lasting_disagreement_is_reported_once) {
     rawstor::OstRegistration registration = registration_of(ost, &info);
     store.register_ost(registration);
     RawstdUUID id = make_id();
-    ObjectStore writer(dir.db_uri());
-    writer.register_ost(registration_of(ost));
-    writer.create(RawstdUUID{}, {}, id, chunk_size, chunk_size, make_policy(1));
+    store.create(RawstdUUID{}, {}, id, chunk_size, chunk_size, make_policy(1));
 
     // The client has not created the chunk yet: not a disagreement to report.
     store.register_ost(registration);
     EXPECT_TRUE(reported.empty());
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
     store.register_ost(registration);
     ASSERT_EQ(reported.size(), 1u);
     EXPECT_EQ(rawstd_uuid_cmp(&reported[0], &ost.id), 0);
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
     store.register_ost(registration);
     EXPECT_EQ(reported.size(), 1u);
 
     registration.members.add(id, 0);
     store.register_ost(registration);
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
     store.register_ost(registration);
     EXPECT_EQ(reported.size(), 1u);
 }
@@ -3683,18 +3704,7 @@ protected:
         return ret;
     }
 
-    void execute(const char* sql) {
-        const std::string path = (dir.path() / "mds.db").string();
-        sqlite3* db = nullptr;
-        ASSERT_EQ(
-            sqlite3_open_v2(path.c_str(), &db, SQLITE_OPEN_READWRITE, nullptr),
-            SQLITE_OK
-        );
-        std::unique_ptr<sqlite3, decltype(&sqlite3_close)> writer(
-            db, sqlite3_close
-        );
-        ASSERT_EQ(sqlite3_exec(db, sql, nullptr, nullptr, nullptr), SQLITE_OK);
-    }
+    void execute(const char* sql) { dir.exec_sql(sql); }
 
     void age_ended_plans() {
         execute(
@@ -5338,4 +5348,253 @@ TEST_F(PlanTest, the_mds_releases_the_copies_left_on_its_own_witness) {
     EXPECT_EQ(errno_of([&] { store.witness_meta(id, 0); }), ENOENT);
     // The copy of the member that left is its OST's to release.
     EXPECT_EQ(releases_of(store, plan).size(), 1u);
+}
+
+TEST_F(ObjectStoreTest, postgres_advisory_lock_alive_checks_pg_locks) {
+#ifndef RAWSTOR_WITH_LIBPQ
+    GTEST_SKIP() << "PostgreSQL backend not compiled";
+#else
+    const char* pg_uri = getenv("RAWSTOR_MDS_TEST_PG_URI");
+    if (pg_uri == nullptr || pg_uri[0] == '\0') {
+        GTEST_SKIP() << "PostgreSQL backend not configured";
+    }
+    const RawstdUUID run_uuid = make_id();
+    int64_t test_key = 0;
+    memcpy(&test_key, run_uuid.bytes, sizeof(test_key));
+    auto db1 = rawstor::mdsserver::db::Database::open(pg_uri);
+    auto db2 = rawstor::mdsserver::db::Database::open(pg_uri);
+    ASSERT_TRUE(db1->try_advisory_lock(test_key));
+    EXPECT_TRUE(db1->alive());
+    EXPECT_FALSE(db2->try_advisory_lock(test_key));
+
+    // Explicitly releasing the advisory lock must cause alive() to return false
+    // even while the TCP connection stays open.
+    auto unlock = db1->prepare("SELECT pg_advisory_unlock(?);");
+    unlock->bind_int64(1, static_cast<uint64_t>(test_key));
+    ASSERT_TRUE(unlock->step());
+    EXPECT_FALSE(db1->alive());
+    EXPECT_TRUE(db2->try_advisory_lock(test_key));
+    EXPECT_TRUE(db2->alive());
+#endif
+}
+
+TEST_F(ObjectStoreTest, postgres_commit_rejects_aborted_transaction) {
+#ifndef RAWSTOR_WITH_LIBPQ
+    GTEST_SKIP() << "PostgreSQL backend not compiled";
+#else
+    if (!dir.is_postgres()) {
+        GTEST_SKIP() << "PostgreSQL backend not configured";
+    }
+    auto db = rawstor::mdsserver::db::Database::open(dir.db_uri());
+    db->init_schema();
+    db->begin(rawstor::mdsserver::db::TransactionMode::write);
+    try {
+        db->exec("SELECT * FROM nonexistent_table_for_abort_test;");
+        FAIL() << "expected EIO";
+    } catch (const std::system_error&) {
+    }
+    try {
+        db->commit();
+        FAIL() << "expected commit() to fail on aborted transaction";
+    } catch (const std::system_error& e) {
+        EXPECT_EQ(e.code().value(), EIO);
+    }
+#endif
+}
+
+TEST_F(ObjectStoreTest, list_locations_unlimited_works_on_all_backends) {
+    ObjectStore& store = make_store();
+    const Topology hosts = make_hosts(3);
+    for (const TopologyOST& ost : hosts.osts()) {
+        store.register_ost(registration_of(ost));
+    }
+    RawstdUUID token{};
+    const std::vector<TopologyOST> all = store.list_locations(token, 0);
+    EXPECT_EQ(all.size(), 3u);
+    EXPECT_TRUE(rawstd_uuid_is_nil(&token));
+}
+
+TEST_F(ObjectStoreTest, database_validate_rejects_malformed_postgres_uri) {
+#ifdef RAWSTOR_WITH_LIBPQ
+    try {
+        rawstor::mdsserver::db::Database::validate(
+            "postgres://host:notaport/db"
+        );
+        FAIL() << "expected EINVAL";
+    } catch (const std::system_error& e) {
+        EXPECT_EQ(e.code().value(), EINVAL);
+    }
+#else
+    GTEST_SKIP() << "PostgreSQL backend not compiled";
+#endif
+}
+
+TEST_F(ObjectStoreTest, database_validate_rejects_password_in_postgres_uri) {
+#ifdef RAWSTOR_WITH_LIBPQ
+    const std::vector<std::string> bad_uris = {
+        "postgres://user:secret@localhost/mds",
+        "postgresql://user:secret@localhost:5432/mds",
+        "postgres://user@localhost/mds?password=secret",
+        "postgres://user@localhost/mds?sslpassword=keypass",
+    };
+    for (const std::string& uri : bad_uris) {
+        EXPECT_EQ(
+            errno_of([&] { rawstor::mdsserver::db::Database::validate(uri); }),
+            EINVAL
+        );
+        EXPECT_EQ(
+            errno_of([&] { rawstor::mdsserver::db::Database::open(uri); }),
+            EINVAL
+        );
+    }
+#else
+    GTEST_SKIP() << "PostgreSQL backend not compiled";
+#endif
+}
+
+TEST_F(ObjectStoreTest, postgres_tls_policy_enforces_verified_tls_for_remote) {
+#ifdef RAWSTOR_WITH_LIBPQ
+    using rawstor::mdsserver::db::Database;
+    using rawstor::mdsserver::db::PostgresDatabase;
+
+    struct ScopedEnvClear {
+        const char* names[4] = {
+            "PGHOST", "PGHOSTADDR", "PGSERVICE", "PGSSLMODE"
+        };
+        std::optional<std::string> saved[4];
+        ScopedEnvClear() {
+            for (size_t i = 0; i < 4; ++i) {
+                if (const char* v = std::getenv(names[i]); v != nullptr) {
+                    saved[i] = v;
+                }
+                unsetenv(names[i]);
+            }
+        }
+        ~ScopedEnvClear() {
+            for (size_t i = 0; i < 4; ++i) {
+                if (saved[i].has_value()) {
+                    setenv(names[i], saved[i]->c_str(), 1);
+                } else {
+                    unsetenv(names[i]);
+                }
+            }
+        }
+    } env_guard;
+
+    // Remote hosts without explicit sslmode default to sslmode=verify-full.
+    EXPECT_NO_THROW(Database::validate("postgres://db.example.com/mds"));
+    const std::string remote_ci =
+        PostgresDatabase::prepare_conninfo("postgres://db.example.com/mds");
+    EXPECT_NE(remote_ci.find("sslmode=verify-full"), std::string::npos);
+
+    // Explicit verify-full is accepted on remote hosts.
+    EXPECT_NO_THROW(
+        Database::validate("postgres://db.example.com/mds?sslmode=verify-full")
+    );
+
+    // Downgrading remote TLS (including via hostaddr or multi-host) is
+    // rejected.
+    const std::vector<std::string> rejected_uris = {
+        "postgres://db.example.com/mds?sslmode=disable",
+        "postgres://db.example.com/mds?sslmode=allow",
+        "postgres://db.example.com/mds?sslmode=prefer",
+        "postgres://db.example.com/mds?sslmode=require",
+        "postgres://db.example.com/mds?sslmode=verify-ca",
+        "postgres://localhost/mds?hostaddr=10.0.0.5&sslmode=disable",
+        "postgres://localhost,db.example.com/mds?sslmode=disable",
+        "postgres://localhost/mds?sslmode=prefer",
+        "postgres://localhost/mds?sslmode=require",
+    };
+    for (const std::string& uri : rejected_uris) {
+        EXPECT_EQ(errno_of([&] { Database::validate(uri); }), EINVAL) << uri;
+        EXPECT_EQ(errno_of([&] { Database::open(uri); }), EINVAL) << uri;
+    }
+
+    // Trusted local deployments: Unix sockets work without sslmode, and
+    // loopback TCP defaults to verify-full unless explicitly opted into
+    // sslmode=disable.
+    const std::string sock_ci = PostgresDatabase::prepare_conninfo(
+        "postgresql://postgres@/postgres?host=/tmp/pgsock"
+    );
+    EXPECT_EQ(sock_ci.find("sslmode="), std::string::npos);
+
+    const std::string local_default_ci =
+        PostgresDatabase::prepare_conninfo("postgres://localhost/mds");
+    EXPECT_NE(local_default_ci.find("sslmode=verify-full"), std::string::npos);
+
+    EXPECT_NO_THROW(
+        Database::validate("postgres://127.0.0.1:5432/mds?sslmode=disable")
+    );
+    const std::string local_opt_in_ci = PostgresDatabase::prepare_conninfo(
+        "postgres://127.0.0.1:5432/mds?sslmode=disable"
+    );
+    EXPECT_NE(local_opt_in_ci.find("sslmode=disable"), std::string::npos);
+    EXPECT_EQ(local_opt_in_ci.find("sslmode=verify-full"), std::string::npos);
+
+    // PGSSLMODE=verify-full + ?service= must still emit explicit
+    // sslmode=verify-full in conninfo so pg_service.conf cannot override it.
+    setenv("PGSSLMODE", "verify-full", 1);
+    const std::string svc_ci =
+        PostgresDatabase::prepare_conninfo("postgres:///mds?service=mds");
+    EXPECT_NE(svc_ci.find("sslmode=verify-full"), std::string::npos);
+
+    // PGSSLMODE=disable must be rejected for remote hosts.
+    setenv("PGSSLMODE", "disable", 1);
+    EXPECT_EQ(
+        errno_of([&] { Database::validate("postgres://db.example.com/mds"); }),
+        EINVAL
+    );
+#else
+    GTEST_SKIP() << "PostgreSQL backend not compiled";
+#endif
+}
+
+TEST_F(ObjectStoreTest, postgres_store_enforces_exclusive_ownership) {
+#ifndef RAWSTOR_WITH_LIBPQ
+    GTEST_SKIP() << "PostgreSQL backend not compiled";
+#else
+    if (!dir.is_postgres()) {
+        GTEST_SKIP() << "PostgreSQL backend not configured";
+    }
+    {
+        ObjectStore primary(dir.db_uri());
+        EXPECT_EQ(errno_of([&] { ObjectStore second(dir.db_uri()); }), EBUSY);
+    }
+    // Once the first store closes its session, a new store can take ownership.
+    ObjectStore replacement(dir.db_uri());
+    EXPECT_TRUE(replacement.topology()->osts().empty());
+#endif
+}
+
+TEST_F(ObjectStoreTest, postgres_lock_timeout_maps_to_eagain_and_retryable) {
+#ifndef RAWSTOR_WITH_LIBPQ
+    GTEST_SKIP() << "PostgreSQL backend not compiled";
+#else
+    if (!dir.is_postgres()) {
+        GTEST_SKIP() << "PostgreSQL backend not configured";
+    }
+    auto db1 = rawstor::mdsserver::db::Database::open(dir.db_uri());
+    auto db2 = rawstor::mdsserver::db::Database::open(dir.db_uri());
+    db1->init_schema();
+    db1->exec(
+        "INSERT INTO mds_meta (key, value) VALUES ('lock_test', 1)"
+        " ON CONFLICT (key) DO UPDATE SET value = 1;"
+    );
+    db1->begin(rawstor::mdsserver::db::TransactionMode::write);
+    auto hold = db1->prepare(
+        "SELECT value FROM mds_meta WHERE key = 'lock_test' FOR UPDATE;"
+    );
+    ASSERT_TRUE(hold->step());
+
+    db2->exec("SET lock_timeout = '50ms';");
+    db2->begin(rawstor::mdsserver::db::TransactionMode::write);
+    rawstor::mdsserver::db::Database::clear_retryable_error();
+    auto contend = db2->prepare(
+        "SELECT value FROM mds_meta WHERE key = 'lock_test' FOR UPDATE;"
+    );
+    EXPECT_EQ(errno_of([&] { contend->step(); }), EAGAIN);
+    EXPECT_TRUE(rawstor::mdsserver::db::Database::consume_retryable_error());
+    db2->rollback();
+    db1->rollback();
+#endif
 }

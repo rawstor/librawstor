@@ -1,5 +1,10 @@
 #include "database.hpp"
 
+#include "config.h"
+
+#ifdef RAWSTOR_WITH_LIBPQ
+#include "postgres_database.hpp"
+#endif
 #include "sqlite_database.hpp"
 
 #include <rawstd/gpp.hpp>
@@ -14,6 +19,12 @@
 #include <cstring>
 
 namespace {
+
+thread_local bool tl_retryable_db_error = false;
+
+bool is_postgres_scheme(const std::string& scheme) {
+    return scheme == "postgres" || scheme == "postgresql";
+}
 
 // The SQLite file a `sqlite:///path` connection string names; EINVAL for any
 // other form of it. A query or a fragment is refused rather than taken as
@@ -33,18 +44,19 @@ std::string sqlite_path(const rawstd::URI& uri) {
 }
 
 void check_scheme(const rawstd::URI& uri) {
-    if (uri.scheme() == "sqlite") {
+    if (uri.scheme() == "sqlite" || is_postgres_scheme(uri.scheme())) {
         return;
     }
     if (uri.scheme().empty()) {
         rawstd_error(
             "Invalid database connection string %s: no scheme, expected "
-            "sqlite:///path/to/file\n",
+            "sqlite:///path/to/file or postgres://...\n",
             uri.str().c_str()
         );
     } else {
         rawstd_error(
-            "Unsupported database %s: expected sqlite:///path/to/file\n",
+            "Unsupported database %s: expected sqlite:///path/to/file or "
+            "postgres://...\n",
             uri.str().c_str()
         );
     }
@@ -68,29 +80,98 @@ void Statement::column_uuid(int pos, RawstdUUID* out) {
 void Database::validate(const std::string& uri) {
     rawstd::URI parsed(uri);
     check_scheme(parsed);
-    sqlite_path(parsed);
+    if (parsed.scheme() == "sqlite") {
+        sqlite_path(parsed);
+        return;
+    }
+#ifdef RAWSTOR_WITH_LIBPQ
+    PostgresDatabase::validate_uri(uri);
+#else
+    rawstd_error("PostgreSQL backend is not enabled in this build\n");
+    RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
+#endif
 }
 
 std::unique_ptr<Database> Database::open(const std::string& uri) {
     rawstd::URI parsed(uri);
     check_scheme(parsed);
-    return std::make_unique<SqliteDatabase>(sqlite_path(parsed));
+    if (parsed.scheme() == "sqlite") {
+        return std::make_unique<SqliteDatabase>(sqlite_path(parsed));
+    }
+#ifdef RAWSTOR_WITH_LIBPQ
+    PostgresDatabase::validate_uri(uri);
+    return std::make_unique<PostgresDatabase>(uri);
+#else
+    rawstd_error("PostgreSQL backend is not enabled in this build\n");
+    RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
+#endif
+}
+
+void Database::begin_auth_tx() {
+    if (_in_auth_tx) {
+        return;
+    }
+    begin(TransactionMode::write);
+    _in_auth_tx = true;
+    _auth_tx_owned = false;
+}
+
+void Database::rollback_auth_tx() noexcept {
+    if (_in_auth_tx) {
+        _in_auth_tx = false;
+        _auth_tx_owned = false;
+        rollback();
+    }
+}
+
+void Database::mark_retryable_error() noexcept {
+    tl_retryable_db_error = true;
+}
+
+void Database::clear_retryable_error() noexcept {
+    tl_retryable_db_error = false;
+}
+
+bool Database::consume_retryable_error() noexcept {
+    bool was = tl_retryable_db_error;
+    tl_retryable_db_error = false;
+    return was;
 }
 
 Transaction::Transaction(Database& db, TransactionMode mode) :
     _db(db),
-    _committed(false) {
-    _db.begin(mode);
+    _committed(false),
+    _nested(false),
+    _owns_auth_tx(false) {
+    if (_db.in_auth_tx()) {
+        if (mode == TransactionMode::write && !_db.auth_tx_owned()) {
+            _db.adopt_auth_tx();
+            _owns_auth_tx = true;
+        } else {
+            _nested = true;
+            _committed = true;
+        }
+    } else {
+        _db.begin(mode);
+    }
 }
 
 Transaction::~Transaction() {
-    if (!_committed) {
+    if (!_committed && !_nested) {
+        if (_owns_auth_tx) {
+            _db.finish_auth_tx();
+        }
         _db.rollback();
     }
 }
 
 void Transaction::commit() {
-    _db.commit();
+    if (!_nested) {
+        if (_owns_auth_tx) {
+            _db.finish_auth_tx();
+        }
+        _db.commit();
+    }
     _committed = true;
 }
 

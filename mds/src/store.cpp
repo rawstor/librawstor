@@ -34,162 +34,6 @@ using rawstor::mdsserver::db::Transaction;
 
 constexpr uint64_t SCHEMA_VERSION = 0;
 
-/*
- * An object has one account, its owner, recorded when it is created
- * (docs/accounts.md); the nil UUID is an account like any other.
- */
-constexpr const char* SCHEMA =
-    "CREATE TABLE IF NOT EXISTS witnesses ("
-    " object_id BLOB NOT NULL, chunk_offset INTEGER NOT NULL,"
-    " record BLOB NOT NULL, account_id BLOB NOT NULL,"
-    " PRIMARY KEY(object_id, chunk_offset)"
-    ") WITHOUT ROWID;"
-    /*
-     * The topology: every OST that has registered (docs/mds.md, "OST
-     * registration") and the MDS's own witness. `roles` is a bitmask of
-     * role_data and role_witness, `domain` the failure domain path
-     * ("[[[dc/]row/]rack/]server"), and `used`, `total`, `members` and
-     * `members_hash` its latest sample (all 0 for none).
-     */
-    "CREATE TABLE IF NOT EXISTS osts ("
-    " id BLOB PRIMARY KEY, location TEXT NOT NULL,"
-    " weight INTEGER NOT NULL DEFAULT 0, roles INTEGER NOT NULL DEFAULT 3,"
-    " domain TEXT NOT NULL DEFAULT '',"
-    " used INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0,"
-    " members INTEGER NOT NULL DEFAULT 0,"
-    " members_hash INTEGER NOT NULL DEFAULT 0"
-    ") WITHOUT ROWID;"
-    "CREATE TABLE IF NOT EXISTS objects ("
-    "  id BLOB PRIMARY KEY,"
-    "  origin_id BLOB REFERENCES objects(id) ON DELETE RESTRICT,"
-    "  account_id BLOB NOT NULL,"
-    "  logical_size INTEGER NOT NULL,"
-    "  chunk_size INTEGER NOT NULL,"
-    "  width INTEGER NOT NULL,"
-    "  failure_domain INTEGER NOT NULL,"
-    "  stripe_width INTEGER NOT NULL,"
-    "  revision INTEGER NOT NULL,"
-    /*
-     * A version id that names no version: one a creation reserved, or a
-     * removed one. The row only keeps the id from being used again.
-     * `creation_key` is the idempotency_key of the creation that may register
-     * it. NULL for a removed version, nil for an id that no creation holds
-     * but a reconstruct has not seen removed either.
-     */
-    "  deleted INTEGER NOT NULL DEFAULT 0,"
-    "  creation_key BLOB"
-    ");"
-    /*
-     * The immutable membership records of the live chunks (docs/migration.md,
-     * "Immutable membership records in MDS"): a revision is a UUID, and one
-     * record per chunk is published. A record's slots are the rows of
-     * `slots` with its revision. `plan_id` is nil for none.
-     */
-    "CREATE TABLE IF NOT EXISTS chunks ("
-    "  object_id BLOB NOT NULL"
-    "    REFERENCES objects(id) ON DELETE CASCADE,"
-    "  offset INTEGER NOT NULL,"
-    "  revision BLOB NOT NULL,"
-    "  phase INTEGER NOT NULL,"
-    "  plan_id BLOB NOT NULL,"
-    "  published INTEGER NOT NULL,"
-    "  PRIMARY KEY (object_id, offset, revision)"
-    ") WITHOUT ROWID;"
-    "CREATE UNIQUE INDEX IF NOT EXISTS chunks_published"
-    " ON chunks(object_id, offset) WHERE published;"
-    /*
-     * The slots of a chunk's membership records, and of a version's layout
-     * (a nil revision, no votes). `member_role` is a RawstorMemberRole.
-     */
-    "CREATE TABLE IF NOT EXISTS slots ("
-    "  object_id BLOB NOT NULL"
-    "    REFERENCES objects(id) ON DELETE CASCADE,"
-    "  offset INTEGER NOT NULL,"
-    "  revision BLOB NOT NULL DEFAULT (zeroblob(16)),"
-    "  slot_index INTEGER NOT NULL,"
-    "  ost_id BLOB NOT NULL,"
-    "  member_role INTEGER NOT NULL DEFAULT 1,"
-    "  voter INTEGER NOT NULL DEFAULT 0,"
-    "  prev_voter INTEGER NOT NULL DEFAULT 0,"
-    "  PRIMARY KEY (object_id, offset, revision, slot_index)"
-    ") WITHOUT ROWID;"
-    "CREATE INDEX IF NOT EXISTS objects_by_origin ON objects(origin_id, id);"
-    "CREATE INDEX IF NOT EXISTS slots_by_ost ON slots(ost_id, object_id);"
-    /* Applied mutations by idempotency_key, for replaying a retried request. */
-    "CREATE TABLE IF NOT EXISTS applied_mutations ("
-    "  idempotency_key BLOB PRIMARY KEY,"
-    "  type INTEGER NOT NULL,"
-    "  id BLOB NOT NULL,"
-    "  result BLOB NOT NULL,"
-    "  created_at INTEGER NOT NULL"
-    ") WITHOUT ROWID;"
-    /*
-     * The operation of an object (docs/migration.md, "MDS side"), at most
-     * one: `type`, `from_ost`, `to_ost` and `width` are what it asks for,
-     * `state` an OperationState and `lease_until` the time the lease of the
-     * run its id names ends, in milliseconds since the epoch; 0 for one held
-     * by nobody.
-     */
-    "CREATE TABLE IF NOT EXISTS operations ("
-    "  object_id BLOB PRIMARY KEY"
-    "    REFERENCES objects(id) ON DELETE CASCADE,"
-    "  operation_id BLOB NOT NULL,"
-    "  type INTEGER NOT NULL,"
-    "  from_ost BLOB NOT NULL,"
-    "  to_ost BLOB NOT NULL,"
-    "  width INTEGER NOT NULL,"
-    "  size INTEGER NOT NULL,"
-    "  state INTEGER NOT NULL,"
-    "  lease_until INTEGER NOT NULL DEFAULT 0"
-    ") WITHOUT ROWID;"
-    /*
-     * The plan that changes the members of one chunk (docs/migration.md,
-     * "MDS side"). `state` is a PlanState and `lease_until` the
-     * time its owner's lease ends, in milliseconds since the epoch. The
-     * membership records of the plan are rows of `chunks` and `slots` that
-     * are not published, under the revisions named here. The in-flight plans
-     * are at most one per chunk. A plan outlives its object: what it left
-     * behind still has to be released.
-     */
-    "CREATE TABLE IF NOT EXISTS plans ("
-    "  plan_id BLOB PRIMARY KEY,"
-    "  object_id BLOB NOT NULL,"
-    "  offset INTEGER NOT NULL,"
-    "  operation_id BLOB NOT NULL,"
-    "  owner BLOB NOT NULL,"
-    "  generation INTEGER NOT NULL,"
-    "  lease_until INTEGER NOT NULL,"
-    "  state INTEGER NOT NULL,"
-    "  source_revision BLOB NOT NULL,"
-    "  add_revision BLOB NOT NULL,"
-    "  joint_revision BLOB NOT NULL,"
-    "  settled_revision BLOB NOT NULL,"
-    "  abort_revision BLOB NOT NULL,"
-    /* When the plan was closed or aborted, in seconds; 0 while in flight. */
-    "  ended_at INTEGER NOT NULL DEFAULT 0"
-    ") WITHOUT ROWID;"
-    "CREATE UNIQUE INDEX IF NOT EXISTS plans_in_flight"
-    " ON plans(object_id, offset) WHERE state IN (1, 2);"
-    "CREATE INDEX IF NOT EXISTS plans_by_chunk"
-    " ON plans(object_id, offset, state);"
-    /*
-     * The members a plan takes away from the chunk (`added` = 0) and the ones
-     * it puts in (`added` = 1): what its end releases, `released` once done.
-     */
-    "CREATE TABLE IF NOT EXISTS plan_changes ("
-    "  plan_id BLOB NOT NULL"
-    "    REFERENCES plans(plan_id) ON DELETE CASCADE,"
-    "  ost_id BLOB NOT NULL,"
-    "  added INTEGER NOT NULL,"
-    "  released INTEGER NOT NULL DEFAULT 0,"
-    "  PRIMARY KEY (plan_id, ost_id)"
-    ") WITHOUT ROWID;"
-    "CREATE TABLE IF NOT EXISTS removed_owners ("
-    " idempotency_key BLOB PRIMARY KEY REFERENCES "
-    "applied_mutations(idempotency_key) ON DELETE CASCADE,"
-    " id BLOB NOT NULL, account_id BLOB NOT NULL"
-    ") WITHOUT ROWID;";
-
 // The releases of its own witness the MDS does in one clean_up().
 constexpr unsigned int clean_up_batch = 256;
 
@@ -413,9 +257,12 @@ void record_mutation(
             .step();
     }
     auto insert = db.prepare(
-        "INSERT OR REPLACE INTO applied_mutations (idempotency_key, type, "
+        "INSERT INTO applied_mutations (idempotency_key, type, "
         "id, result, created_at)"
-        " VALUES (?, ?, ?, ?, ?);"
+        " VALUES (?, ?, ?, ?, ?)"
+        " ON CONFLICT (idempotency_key) DO UPDATE SET"
+        " type = excluded.type, id = excluded.id,"
+        " result = excluded.result, created_at = excluded.created_at;"
     );
     insert->bind_blob(1, idempotency_key.bytes, sizeof(idempotency_key.bytes))
         .bind_int64(2, static_cast<uint64_t>(type))
@@ -529,7 +376,7 @@ bool plan_in_flight(Database& db, const RawstdUUID& object) {
         "SELECT 1 FROM plans WHERE object_id = ?"
         " AND state IN (1, 2) UNION ALL"
         " SELECT 1 FROM chunks WHERE object_id = ?"
-        " AND published AND phase != ? LIMIT 1;"
+        " AND published != 0 AND phase != ? LIMIT 1;"
     );
     select->bind_blob(1, object.bytes, sizeof(object.bytes))
         .bind_blob(2, object.bytes, sizeof(object.bytes))
@@ -545,7 +392,7 @@ bool plan_in_flight(Database& db, const RawstdUUID& object) {
 #define SQL_IN_LAYOUT                                                          \
     "(s.revision = zeroblob(16) OR EXISTS (SELECT 1 FROM chunks c"             \
     " WHERE c.object_id = s.object_id AND c.offset = s.offset"                 \
-    " AND c.revision = s.revision AND c.published))"
+    " AND c.revision = s.revision AND c.published != 0))"
 
 std::unique_ptr<Statement>
 select_members_on(Database& db, const RawstdUUID& ost) {
@@ -619,16 +466,26 @@ ObjectStore::ObjectStore(const std::string& uri, const Opts& opts) :
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
     _db = Database::open(uri);
+    if (_db->supports_concurrency() && !_db->acquire_store_lock()) {
+        rawstd_error(
+            "MDS store is already owned by another active PostgreSQL session\n"
+        );
+        RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
+    }
     Transaction tx(*_db);
     uint64_t version = _db->schema_version();
     if (version == 0) {
-        _db->exec(SCHEMA);
+        _db->init_schema();
         _db->set_schema_version(SCHEMA_VERSION);
     } else if (version != SCHEMA_VERSION) {
         rawstd_error("MDS store has an unsupported layout\n");
         RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
     }
     tx.commit();
+    if (_db->supports_concurrency()) {
+        uint64_t epoch = _db->advance_leader_epoch();
+        _db->set_leader_epoch(epoch);
+    }
 }
 
 ObjectStore::~ObjectStore() = default;
@@ -640,8 +497,8 @@ ObjectStore::_descriptor(const RawstdUUID& id, const RawstdUUID& version_id) {
     auto select = _db->prepare(
         "SELECT logical_size, chunk_size, width, failure_domain,"
         " stripe_width, revision"
-        " FROM objects WHERE id = ? AND NOT deleted"
-        " AND CASE WHEN ? THEN origin_id IS NULL ELSE origin_id = ? END;"
+        " FROM objects WHERE id = ? AND deleted = 0"
+        " AND CASE WHEN ? != 0 THEN origin_id IS NULL ELSE origin_id = ? END;"
     );
     select->bind_blob(1, row_id.bytes, sizeof(row_id.bytes))
         .bind_int64(2, live)
@@ -695,11 +552,15 @@ void ObjectStore::create_witness(
         .step();
 }
 
-RawstorObjectMeta
-ObjectStore::_load_witness(const RawstdUUID& id, uint64_t offset) {
-    auto stmt = _db->prepare(
-        "SELECT record FROM witnesses WHERE object_id=? AND chunk_offset=?"
-    );
+RawstorObjectMeta ObjectStore::_load_witness(
+    const RawstdUUID& id, uint64_t offset, bool for_update
+) {
+    const char* sql = (for_update && _db->supports_concurrency())
+                          ? "SELECT record FROM witnesses"
+                            " WHERE object_id=? AND chunk_offset=? FOR UPDATE"
+                          : "SELECT record FROM witnesses"
+                            " WHERE object_id=? AND chunk_offset=?";
+    auto stmt = _db->prepare(sql);
     stmt->bind_blob(1, id.bytes, sizeof(id.bytes)).bind_int64(2, offset);
     if (!stmt->step()) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
@@ -745,7 +606,7 @@ RawstorObjectMeta ObjectStore::sync_prepare(
 ) {
     std::lock_guard<std::recursive_mutex> guard(_mutex);
     Transaction tx(*_db);
-    RawstorObjectMeta meta = _load_witness(id, offset);
+    RawstorObjectMeta meta = _load_witness(id, offset, true);
     rawstd::caspaxos::Acceptor<RawstorObjectConfig> state{
         {meta.promised.counter, meta.promised.proposer},
         {meta.accepted.counter, meta.accepted.proposer},
@@ -772,7 +633,7 @@ RawstorObjectMeta ObjectStore::sync_accept(
     }
     std::lock_guard<std::recursive_mutex> guard(_mutex);
     Transaction tx(*_db);
-    RawstorObjectMeta meta = _load_witness(id, offset);
+    RawstorObjectMeta meta = _load_witness(id, offset, true);
     rawstd::caspaxos::Acceptor<RawstorObjectConfig> state{
         {meta.promised.counter, meta.promised.proposer},
         {meta.accepted.counter, meta.accepted.proposer},
@@ -808,8 +669,10 @@ void ObjectStore::remove_witness(
     const std::optional<RawstdUUID>& plan_id
 ) {
     std::lock_guard<std::recursive_mutex> guard(_mutex);
+    Transaction tx(*_db);
     if (plan_id) {
-        const RawstorObjectConfig config = witness_meta(id, offset).config;
+        const RawstorObjectConfig config =
+            _load_witness(id, offset, true).config;
         if (config.epoch != 0 &&
             memcmp(config.plan_id, plan_id->bytes, sizeof(plan_id->bytes)) !=
                 0) {
@@ -823,6 +686,7 @@ void ObjectStore::remove_witness(
     if (_db->changes() == 0) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
     }
+    tx.commit();
 }
 
 /* The owner of the object, none if there is no such object. */
@@ -1198,7 +1062,7 @@ void renew_operation(
 // Whether every published chunk of the object has `width` DATA copies.
 bool has_width(Database& db, const RawstdUUID& object, unsigned width) {
     auto other = db.prepare(
-        "SELECT 1 FROM chunks c WHERE c.object_id = ? AND c.published"
+        "SELECT 1 FROM chunks c WHERE c.object_id = ? AND c.published != 0"
         " AND (SELECT COUNT(*) FROM slots s"
         " WHERE s.object_id = c.object_id AND s.offset = c.offset"
         " AND s.revision = c.revision AND s.member_role = ?) != ?"
@@ -1416,10 +1280,16 @@ Operation ObjectStore::operation_start(
         }
         ret.account = existing_owner(*_db, ask.object);
         auto insert = _db->prepare(
-            "INSERT OR REPLACE INTO operations"
+            "INSERT INTO operations"
             " (object_id, operation_id, type, from_ost, to_ost, width, state,"
             " size)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?);"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+            " ON CONFLICT (object_id) DO UPDATE SET"
+            " operation_id = excluded.operation_id,"
+            " type = excluded.type, from_ost = excluded.from_ost,"
+            " to_ost = excluded.to_ost, width = excluded.width,"
+            " state = excluded.state, size = excluded.size,"
+            " lease_until = 0;"
         );
         insert->bind_blob(1, ask.object.bytes, sizeof(ask.object.bytes))
             .bind_blob(2, ask.id.bytes, sizeof(ask.id.bytes))
@@ -1526,7 +1396,7 @@ namespace {
  * plan, the ones an aborted one added.
  */
 #define SQL_RELEASE_PENDING                                                    \
-    "NOT c.released AND ((r.state = 3 AND c.added = 0)"                        \
+    "c.released = 0 AND ((r.state = 3 AND c.added = 0)"                        \
     " OR (r.state = 4 AND c.added = 1))"
 
 std::vector<RawstdUUID>
@@ -1557,7 +1427,7 @@ bool version_left_without_copy(
 ) {
     auto select = db.prepare(
         "SELECT o.id, s.ost_id FROM slots s JOIN objects o"
-        " ON o.id = s.object_id WHERE o.origin_id = ? AND NOT o.deleted"
+        " ON o.id = s.object_id WHERE o.origin_id = ? AND o.deleted = 0"
         " AND s.offset = ?;"
     );
     select->bind_blob(1, object.bytes, sizeof(object.bytes))
@@ -1591,7 +1461,7 @@ void drop_version_copies(
     auto select = db.prepare(
         "SELECT s.object_id, s.slot_index, s.ost_id FROM slots s"
         " JOIN objects o ON o.id = s.object_id"
-        " WHERE o.origin_id = ? AND NOT o.deleted AND s.offset = ?"
+        " WHERE o.origin_id = ? AND o.deleted = 0 AND s.offset = ?"
         " ORDER BY s.object_id, s.slot_index;"
     );
     select->bind_blob(1, object.bytes, sizeof(object.bytes))
@@ -1669,7 +1539,7 @@ plan_osts(Database& db, const RawstdUUID& plan_id, bool added) {
 std::vector<RawstdUUID> added_data(Database& db, const Plan& plan) {
     auto select = db.prepare(
         "SELECT s.ost_id FROM slots s JOIN plan_changes c"
-        " ON c.ost_id = s.ost_id WHERE c.plan_id = ? AND c.added"
+        " ON c.ost_id = s.ost_id WHERE c.plan_id = ? AND c.added != 0"
         " AND s.object_id = ? AND s.offset = ? AND s.revision = ?"
         " AND s.member_role = ?;"
     );
@@ -1695,7 +1565,7 @@ void add_version_copies(
     auto select = db.prepare(
         "SELECT s.object_id, s.ost_id, s.slot_index FROM slots s"
         " JOIN objects o ON o.id = s.object_id"
-        " WHERE o.origin_id = ? AND NOT o.deleted AND s.offset = ?;"
+        " WHERE o.origin_id = ? AND o.deleted = 0 AND s.offset = ?;"
     );
     select->bind_blob(1, object.bytes, sizeof(object.bytes))
         .bind_int64(2, offset);
@@ -1875,7 +1745,7 @@ RawstdUUID
 published_revision(Database& db, const RawstdUUID& object, uint64_t offset) {
     auto select = db.prepare(
         "SELECT revision FROM chunks"
-        " WHERE object_id = ? AND offset = ? AND published;"
+        " WHERE object_id = ? AND offset = ? AND published != 0;"
     );
     select->bind_blob(1, object.bytes, sizeof(object.bytes))
         .bind_int64(2, offset);
@@ -1894,7 +1764,7 @@ void retire(
 ) {
     auto drop_record = db.prepare(
         "DELETE FROM chunks WHERE object_id = ? AND offset = ?"
-        " AND revision = ? AND NOT published;"
+        " AND revision = ? AND published = 0;"
     );
     auto drop_slots = db.prepare(
         "DELETE FROM slots WHERE object_id = ? AND offset = ?"
@@ -2578,7 +2448,7 @@ std::vector<PendingRelease>
 ObjectStore::pending_releases(const RawstdUUID& object) {
     std::lock_guard<std::recursive_mutex> guard(_mutex);
     auto select = _db->prepare(
-        "SELECT r.plan_id, r.offset, c.ost_id, IFNULL(o.location, '')"
+        "SELECT r.plan_id, r.offset, c.ost_id, COALESCE(o.location, '')"
         " FROM plan_changes c JOIN plans r ON r.plan_id = c.plan_id"
         " LEFT JOIN osts o ON o.id = c.ost_id"
         " WHERE r.object_id = ? AND " SQL_RELEASE_PENDING
@@ -2860,7 +2730,7 @@ void ObjectStore::set_witness_owner(
 ) {
     std::lock_guard<std::recursive_mutex> guard(_mutex);
     Transaction tx(*_db);
-    RawstorObjectMeta meta = _load_witness(id, offset);
+    RawstorObjectMeta meta = _load_witness(id, offset, true);
     memcpy(meta.account_id, account.bytes, sizeof(meta.account_id));
     _store_witness(id, offset, meta);
     auto update = _db->prepare(
@@ -2909,7 +2779,8 @@ std::vector<ChunkEntry> ObjectStore::list_chunks(
     for (size_t i = 1; i < holders.size(); ++i) {
         in += ",?";
     }
-    const std::string sql =
+    const bool bound_in_sql = _db->supports_concurrency();
+    const std::string entries_cte =
         "WITH entries AS ("
         "SELECT object_id AS id,chunk_offset,1 AS type,account_id "
         "FROM witnesses WHERE ?=0 "
@@ -2917,11 +2788,27 @@ std::vector<ChunkEntry> ObjectStore::list_chunks(
         "WHERE origin_id IS NULL AND (?=0 OR id IN ("
         "SELECT COALESCE(o.origin_id,o.id) FROM slots s "
         "JOIN objects o ON o.id = s.object_id WHERE s.ost_id IN (" +
-        in +
-        ") AND " SQL_IN_LAYOUT "))) "
-        "SELECT id,chunk_offset,type,account_id FROM entries WHERE id>? AND "
-        "(?=1 OR account_id=?) "
-        "ORDER BY id,type DESC,chunk_offset";
+        in + ") AND " SQL_IN_LAYOUT "))) ";
+    // SQLite streams rows lazily via sqlite3_step() and stops once `limit`
+    // groups are read, so keep the single-pass indexed query on SQLite while
+    // bounding the result set in SQL on PostgreSQL.
+    const std::string sql =
+        bound_in_sql ? (entries_cte +
+                        "SELECT f.id,f.chunk_offset,f.type,f.account_id "
+                        "FROM ("
+                        "SELECT id,chunk_offset,type,account_id FROM entries "
+                        "WHERE id>? AND (?=1 OR account_id=?)"
+                        ") f "
+                        "JOIN ("
+                        "SELECT DISTINCT id FROM entries "
+                        "WHERE id>? AND (?=1 OR account_id=?) "
+                        "ORDER BY id LIMIT CASE WHEN ?=0 THEN -1 ELSE ? END"
+                        ") p ON p.id = f.id "
+                        "ORDER BY f.id,f.type DESC,f.chunk_offset")
+                     : (entries_cte +
+                        "SELECT id,chunk_offset,type,account_id FROM entries "
+                        "WHERE id>? AND (?=1 OR account_id=?) "
+                        "ORDER BY id,type DESC,chunk_offset");
     auto stmt = _db->prepare(sql.c_str());
     int position = 1;
     stmt->bind_int64(position++, held ? 1 : 0);
@@ -2934,6 +2821,13 @@ std::vector<ChunkEntry> ObjectStore::list_chunks(
     stmt->bind_int64(position++, all ? 1 : 0);
     const RawstdUUID owner = account.value_or(RawstdUUID{});
     stmt->bind_blob(position++, owner.bytes, sizeof(owner.bytes));
+    if (bound_in_sql) {
+        stmt->bind_blob(position++, after.bytes, sizeof(after.bytes));
+        stmt->bind_int64(position++, all ? 1 : 0);
+        stmt->bind_blob(position++, owner.bytes, sizeof(owner.bytes));
+        stmt->bind_int64(position++, limit);
+        stmt->bind_int64(position++, uint64_t{limit} + 1);
+    }
     std::vector<ChunkEntry> entries;
     RawstdUUID last{};
     unsigned int groups = 0;
@@ -2999,8 +2893,9 @@ std::shared_ptr<const Topology> ObjectStore::topology() {
 }
 
 Topology ObjectStore::_load_topology() {
-    auto select =
-        _db->prepare("SELECT id, location, weight, roles, domain FROM osts;");
+    auto select = _db->prepare(
+        "SELECT id, location, weight, roles, domain FROM osts ORDER BY id;"
+    );
     Topology topology;
     while (select->step()) {
         topology.add(read_ost(*select));
@@ -3389,7 +3284,8 @@ RawstorLocationInfo ObjectStore::info() {
     std::lock_guard<std::recursive_mutex> lock(_mutex);
     RawstorLocationInfo result{};
     // A witness holds no data: the MDS's own counts no storage.
-    auto select = _db->prepare("SELECT used, total FROM osts WHERE roles & ?;");
+    auto select =
+        _db->prepare("SELECT used, total FROM osts WHERE (roles & ?) != 0;");
     select->bind_int64(1, role_data);
     while (select->step()) {
         uint64_t used = select->column_int64(0);
@@ -3528,7 +3424,7 @@ ObjectLayout ObjectStore::_open_layout(
                " FROM slots s JOIN chunks m"
                " ON m.object_id = s.object_id AND m.offset = s.offset"
                " AND m.revision = s.revision"
-               " WHERE s.object_id = ? AND m.published AND s.offset < ?"
+               " WHERE s.object_id = ? AND m.published != 0 AND s.offset < ?"
                " ORDER BY s.offset, s.slot_index;"
              : "SELECT offset, slot_index, ost_id, member_role, voter,"
                " prev_voter, zeroblob(16), 0, zeroblob(16) FROM slots"
@@ -4618,7 +4514,7 @@ ObjectStore::remove(const RawstdUUID& idempotency_key, const RawstdUUID& id) {
     {
         /* An object with versions must not silently disappear. */
         auto busy = _db->prepare(
-            "SELECT 1 FROM objects WHERE origin_id = ? AND NOT deleted LIMIT 1;"
+            "SELECT 1 FROM objects WHERE origin_id = ? AND deleted = 0 LIMIT 1;"
         );
         busy->bind_blob(1, id.bytes, sizeof(id.bytes));
         if (busy->step()) {
@@ -4697,7 +4593,7 @@ std::vector<RawstdUUID> ObjectStore::list_versions(const RawstdUUID& id) {
     _descriptor(id);
 
     auto select = _db->prepare(
-        "SELECT id FROM objects WHERE origin_id = ? AND NOT deleted"
+        "SELECT id FROM objects WHERE origin_id = ? AND deleted = 0"
         " ORDER BY id;"
     );
     select->bind_blob(1, id.bytes, sizeof(id.bytes));
@@ -4898,7 +4794,8 @@ bool ObjectStore::_holds_version(
     }
     auto select = _db->prepare(
         "SELECT 1 FROM objects"
-        " WHERE id = ? AND origin_id = ? AND deleted AND creation_key = ?;"
+        " WHERE id = ? AND origin_id = ? AND deleted != 0"
+        " AND creation_key = ?;"
     );
     select->bind_blob(1, version_id.bytes, sizeof(version_id.bytes))
         .bind_blob(2, id.bytes, sizeof(id.bytes))
@@ -4926,7 +4823,7 @@ uint64_t ObjectStore::commit_version(
     /* Only the creation that holds the id registers it. */
     if (!_holds_version(idempotency_key, id, version_id)) {
         auto registered =
-            _db->prepare("SELECT 1 FROM objects WHERE id = ? AND NOT deleted;");
+            _db->prepare("SELECT 1 FROM objects WHERE id = ? AND deleted = 0;");
         registered->bind_blob(1, version_id.bytes, sizeof(version_id.bytes));
         if (registered->step()) {
             RAWSTD_THROW_SYSTEM_ERROR(EEXIST);
@@ -4989,11 +4886,10 @@ uint64_t ObjectStore::commit_version(
         // The size and the policy are the object's as they are now.
         auto update = _db->prepare(
             "UPDATE objects SET (account_id, logical_size, chunk_size, width,"
-            " failure_domain, stripe_width, revision, deleted,"
-            " creation_key) = (SELECT account_id, logical_size, chunk_size, "
-            "width,"
-            " failure_domain, stripe_width, ?2, 0, NULL"
-            " FROM objects WHERE id = ?3) WHERE id = ?1;"
+            " failure_domain, stripe_width, revision, deleted)"
+            " = (SELECT account_id, logical_size, chunk_size, width,"
+            " failure_domain, stripe_width, ?2, 0"
+            " FROM objects WHERE id = ?3), creation_key = NULL WHERE id = ?1;"
         );
         update->bind_blob(1, version_id.bytes, sizeof(version_id.bytes))
             .bind_int64(2, revision)

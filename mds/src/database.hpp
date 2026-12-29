@@ -3,6 +3,7 @@
 
 #include <rawstd/uuid.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -84,6 +85,73 @@ public:
     // rows.
     virtual void exec(const char* sql) = 0;
 
+    // Creates the MDS tables and indexes if they do not exist yet.
+    virtual void init_schema() = 0;
+
+    // Session-level advisory lock for Active-Passive MDS leader election.
+    // Returns true if acquired (always true for single-process SQLite).
+    virtual bool try_advisory_lock(int64_t key) {
+        (void)key;
+        return true;
+    }
+
+    // Acquires an exclusive session-level advisory lock scoped to this store's
+    // database and schema so only one active MDS owns it at a time.
+    virtual bool acquire_store_lock() { return true; }
+
+    // Whether the database connection is still alive (for standby/leader
+    // health).
+    virtual bool alive() const noexcept { return true; }
+
+    // Deadline-bounded, interruptible liveness check for HA leader watchdogs.
+    virtual bool
+    alive(int timeout_ms, const std::atomic<bool>* stop) const noexcept {
+        (void)timeout_ms;
+        (void)stop;
+        return alive();
+    }
+
+    // Atomically advances and returns the monotonic leader epoch in storage
+    // (0 on single-process backends without HA leader fencing).
+    virtual uint64_t advance_leader_epoch() { return 0; }
+
+    // Configures the expected leader epoch fenced on every write transaction.
+    virtual void set_leader_epoch(uint64_t epoch) noexcept { (void)epoch; }
+
+    // Fast local check (no network RTT) that connection is healthy & idle
+    // before returning it to a connection pool.
+    virtual bool ok() const noexcept { return true; }
+
+    // True when the underlying transport/connection is broken (needs
+    // reconnect), distinct from transient query/transaction errors.
+    virtual bool connection_broken() const noexcept { return false; }
+
+    // True when multiple independent connections may execute concurrently
+    // against this database (PostgreSQL / PolarDB). False for single-file
+    // SQLite.
+    virtual bool supports_concurrency() const noexcept { return false; }
+
+    // Auth-scoped write transaction helpers: authorize() opens a write
+    // transaction and locks the target row (SELECT ... FOR UPDATE); the
+    // subsequent store mutation's Transaction adopts and commits it, or
+    // ~Access() rolls it back if an error occurs before the mutation runs.
+    void begin_auth_tx();
+    bool in_auth_tx() const noexcept { return _in_auth_tx; }
+    bool auth_tx_owned() const noexcept { return _auth_tx_owned; }
+    void adopt_auth_tx() noexcept { _auth_tx_owned = true; }
+    void finish_auth_tx() noexcept {
+        _in_auth_tx = false;
+        _auth_tx_owned = false;
+    }
+    void rollback_auth_tx() noexcept;
+
+    // Thread-local flag distinguishing transient DB contention errors (PG
+    // 40001/40P01) from non-retryable EAGAIN (e.g., reconstructing or
+    // queue-full backpressure).
+    static void mark_retryable_error() noexcept;
+    static void clear_retryable_error() noexcept;
+    static bool consume_retryable_error() noexcept;
+
     virtual std::unique_ptr<Statement> prepare(const char* sql) = 0;
 
     // A write transaction reserves the write lock before reading state.
@@ -97,6 +165,10 @@ public:
     // The layout version the store recorded; 0 for none.
     virtual uint64_t schema_version() = 0;
     virtual void set_schema_version(uint64_t version) = 0;
+
+private:
+    bool _in_auth_tx = false;
+    bool _auth_tx_owned = false;
 };
 
 /* Scoped transaction: rolls back unless committed. */
@@ -104,6 +176,8 @@ class Transaction final {
 private:
     Database& _db;
     bool _committed;
+    bool _nested;
+    bool _owns_auth_tx;
 
 public:
     explicit Transaction(

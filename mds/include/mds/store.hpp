@@ -297,7 +297,9 @@ private:
     MembershipRecord
     _record(const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision);
     // The caller holds _mutex, and a transaction when it stores.
-    RawstorObjectMeta _load_witness(const RawstdUUID& id, uint64_t offset);
+    RawstorObjectMeta _load_witness(
+        const RawstdUUID& id, uint64_t offset, bool for_update = false
+    );
     void _store_witness(
         const RawstdUUID& id, uint64_t offset, const RawstorObjectMeta& meta
     );
