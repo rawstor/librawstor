@@ -1,230 +1,342 @@
-# rawstor-csi – Container Storage Interface driver
+# Kubernetes persistent volumes
 
-`rawstor-csi` provisions Rawstor objects as persistent volumes for Kubernetes
-(and any other orchestrator that speaks [CSI](https://github.com/container-storage-interface/spec)).
-It is a Python gRPC service over [pyrawstor](../pyrawstor/), in `csi/`.
+The Rawstor CSI driver makes Rawstor storage available to Kubernetes pods as
+persistent volumes. Each volume is an object in an existing Rawstor cluster,
+addressed through its MDS. Use a filesystem volume for application files, or a
+raw block volume when the application manages the disk itself.
 
-A volume is one `mds://` object. The node side attaches it to the host with
-[`rawstor-vduse`](vduse.md) and `vdpa dev add`, so the kernel's `virtio-vdpa`
-driver gives it as a `/dev/vdX` block device, then formats and mounts it, or
-binds the device in for a raw block volume.
+For a first PVC and pod, see [Quick start: Kubernetes](quickstart.md#kubernetes).
+This page covers installation, configuration and operation of the driver.
 
-## Architecture
+## Availability
 
-```mermaid
-flowchart TB
-    kcm["Kubernetes (external-provisioner, csi-resizer)"] -->|"unix socket"| ctl["rawstor-csi-controller"]
-    kubelet["kubelet"] -->|"unix socket"| node["rawstor-csi-node"]
-    ctl --> py1["pyrawstor"] --> mds["rawstor-mds"]
-    mds -. "places chunks" .-> ost["rawstor-ost / file://"]
-    node -->|"systemd-run, vdpa dev add"| sd["systemd on the host"]
-    sd --> vduse["rawstor-vduse-UUID.service"]
-    vduse --> py2["pyrawstor"] --> mds
-    vduse -->|"/dev/vdX"| node
+CSI support is part of the **unreleased 0.4.0** version. Do not use the older
+package version shown in the VM quick start for a CSI deployment.
+
+There are two deb/rpm packages, `rawstor-csi-controller` and
+`rawstor-csi-node`. They install separate programs and their private Python
+runtime modules; either can be installed independently. The controller package
+requires the matching Python Rawstor bindings. The node package requires
+`rawstor-vduse`, systemd, the vDPA tools and filesystem utilities.
+
+A Kubernetes installation additionally needs a container image and a deployment
+manifest. There is currently no published CSI image or release installation
+bundle documented here, and the CSI packages do not install a Kubernetes
+manifest. Before proceeding, obtain a tested image and a matching, ready-to-apply
+`rawstor-csi.yaml` from whoever supplies your prerelease deployment. An image
+name in an example is not evidence that the image has been published. Installing
+the deb/rpm packages alone does not deploy the Kubernetes driver.
+
+The instructions below assume that you have this manifest locally and that its
+image references point to images your cluster can pull. No source build is
+required on the Kubernetes nodes.
+
+## What runs where
+
+| Component | Runs on | Purpose |
+|---|---|---|
+| Controller | One Kubernetes Deployment | Creates, deletes and expands objects through the MDS. Runs with the CSI external-provisioner and external-resizer sidecars. |
+| Node plugin | A DaemonSet on every storage-consuming node | Attaches a volume, prepares its filesystem and mounts it for kubelet. Runs with the CSI node-driver-registrar sidecar. |
+| Volume backend | The node's host, outside Kubernetes | One `rawstor-vduse-UUID.service` systemd unit per attached object; handles storage I/O. |
+
+The driver name is `csi.rawstor.io`. Kubernetes does not need an external
+attacher: the node plugin handles attachment itself. The controller needs
+network access to the MDS; every storage-consuming host needs access to the MDS
+and to the OST addresses it advertises. See [Concepts](concepts.md) for locations
+and placement.
+
+The host backend creates a VDUSE device. The node plugin attaches it to the
+vDPA bus, where the kernel's `virtio-vdpa` driver exposes it as a `/dev/vdX`
+block device. The plugin then mounts a filesystem or publishes the raw device.
+The backend is not a child of the node pod: restarting the plugin does not stop
+an attached volume's backend.
+
+## Requirements
+
+- An operational MDS and enough registered OSTs for the requested replica count
+  and failure domains. The driver does not install the storage cluster; follow
+  the [storage and metadata setup](quickstart.md#storage-hosts) first.
+- Linux Kubernetes nodes with systemd as the host's PID 1, a kernel supporting
+  VDUSE, vDPA and `virtio-vdpa`, and the `rawstor-vduse` package installed.
+- Permission to deploy cluster-scoped CSI and RBAC resources, and privileged
+  node pods using the host PID and network namespaces and host-path mounts.
+  Admission policies must allow this deployment.
+- TLS credentials accepted by the Rawstor cluster, for both the controller and
+  the host backends.
+- A node image containing `nsenter`, mount and block-device utilities, and the
+  formatting/growth tools for the filesystems you intend to use (`e2fsprogs`
+  for ext filesystems, `xfsprogs` for XFS). These tools are also needed for a
+  native node-plugin installation.
+
+### Prepare every storage-consuming host
+
+Install matching `librawstor` and `rawstor-vduse` packages for your distribution
+and architecture. Run these commands in a directory containing only the selected
+versions of those packages, not a mixture of releases:
+
+```sh
+# Debian/Ubuntu
+sudo apt install ./librawstor_*.deb ./rawstor-vduse_*.deb iproute2
+
+# RHEL/AlmaLinux
+sudo dnf install ./librawstor-*.rpm ./rawstor-vduse-*.rpm iproute
 ```
 
-```mermaid
-sequenceDiagram
-    participant K as kubelet
-    participant N as rawstor-csi-node
-    participant S as systemd (host)
-    participant V as rawstor-vduse
-    participant M as rawstor-mds
+Then load the kernel modules and verify that VDUSE is available:
 
-    K->>N: NodeStageVolume(LOCATION/UUID)
-    N->>S: systemd-run rawstor-vduse-UUID.service
-    S->>V: start
-    V->>V: /dev/vduse/UUID, in-flight log
-    N->>S: vdpa dev add name UUID mgmtdev vduse
-    S-->>N: /dev/vdX
-    N->>N: blkid, mkfs if blank, mount /stage
-    K->>N: NodePublishVolume
-    N->>N: bind mount /stage to /target (ro if read-only)
+```sh
+sudo modprobe vduse
+sudo modprobe virtio_vdpa
+ls -l /dev/vduse/control
+sudo vdpa mgmtdev show
 ```
 
-## Status
+The management-device list must include `vduse`. Arrange for these modules to
+load after reboot, for example with your distribution's modules-load
+configuration. A container image cannot supply missing host kernel support.
 
-Legend: ✅ implemented · 🟡 partial · ❌ not implemented yet. *Stage* is a
-group of features shipped together.
+The backend package provisions the `rawstor` service user, device permissions
+and the private `/run/rawstor-vduse` recovery directory. Do not run the backend
+as root or loosen device permissions to work around a host installation error.
+See [VDUSE packaging and access](vduse.md#packaging-and-access).
 
-| Feature | Stage | Status | Where |
-|---|---|---|---|
-| Create and delete volumes | 1 | ✅ | `Controller.CreateVolume` / `DeleteVolume`, `rawstor_csi/controller.py` |
-| Test that the driver is up and its plugins | 1 | ✅ | `Identity`, `rawstor_csi/identity.py` |
-| Online expansion: resize the object, grow `ext2`/`ext3`/`ext4`/`xfs` | 1 | ✅ | `Controller.ControllerExpandVolume`, `Node.NodeExpandVolume` |
-| File system volumes | 1 | ✅ | `Node.NodeStageVolume`, `Node.NodePublishVolume` |
-| Raw block volumes | 1 | ✅ | staged as the file `device` in the staging directory |
-| Access modes: single node, several readers, several block writers | 1 | ✅ | [Multi-attach](multiattach.md); `check_capabilities()` |
-| TLS to the MDS and the OSTs | 1 | ✅ | `RAWSTOR_TLS_*` or `--insecure`, see [TLS](#tls) |
-| The backend of a volume is a systemd unit of the host, restarted by systemd | 1 | ✅ | `rawstor-vduse-UUID.service`, `systemd-run`, `rawstor_csi/device.py` |
-| Kubernetes manifest with RBAC and the sidecars | 1 | ✅ | `csi/deploy/rawstor-csi.yaml` |
-| Packaging: `rawstor-csi-controller`, `rawstor-csi-node`; `make` and `make test` | 1 | ✅ | `csi/Makefile.am`, `deb/rawstor-csi/`, `rpm/rawstor-csi.spec.in` |
-| Snapshots | 2 | ❌ | — |
-| Cloning and restoring from a snapshot | 2 | ❌ | — |
-| Node topology, accessible topology per volume | 2 | ❌ | — |
-| Volume health and metrics | 2 | ❌ | — |
-| Volume statistics in the MDS | 2 | ❌ | — |
-| Native backend readiness notification | 1 | ✅ | `rawstor-vduse` sends `READY=1`; systemd `Type=notify` exposes readiness as `ActiveState=active` |
-| Strict recovery of an existing VDUSE device | 1 | ✅ | `rawstor-vduse` refuses to start with a missing or invalid in-flight log; see [VDUSE recovery](vduse.md#notes) |
+## TLS credentials
 
-## Usage
+Use the [certificate setup](quickstart.md#certificates) and
+[TLS configuration reference](configuration.md#tls) to issue client credentials
+with permission to create and access the cluster's volumes. Do not distribute
+the CA private key to Kubernetes or to the nodes.
 
-The driver is two programs, as their hosts need different things: the
-controller runs on the control plane and only reaches the MDS, the node runs
-on every host with `rawstor-vduse`, `vdpa` (iproute2) and root.
+The controller reads its certificate from a Kubernetes Secret. With the
+controller's certificate, private key and CA certificate available locally:
 
-`rawstor-csi-controller [--endpoint ENDPOINT] [--location LOCATION] [--insecure] [-v]`
+```sh
+kubectl -n kube-system create secret generic rawstor-tls \
+  --from-file=tls.crt=controller.crt \
+  --from-file=tls.key=controller.key \
+  --from-file=ca.crt=ca.crt
+```
 
-`rawstor-csi-node [--endpoint ENDPOINT] [--node-id ID] [--insecure] [-v]`
+Each node host needs its own client certificate and key installed separately.
+With that node's files copied to the host:
 
-| Option | Description |
-|--------|-------------|
-| `--endpoint` | gRPC endpoint, a Unix socket `unix:///path` (mode 0600): the calls act on the host as root and nothing authenticates a caller, so TCP is refused. Default `unix:///csi/csi.sock`. |
-| `--node-id` | Node name reported to the orchestrator. Default: the host name. |
-| `--location` | Location of new volumes (`mds://host:port`), unless the storage class gives one. Default: `RAWSTOR_LOCATION`. |
-| `--insecure` | No TLS, as for the other rawstor programs. Otherwise the [TLS settings](configuration.md#tls) are needed. |
-| `-v, --version` | Print the version of the installed package and exit. |
+```sh
+sudo install -d -m 0755 /etc/rawstor/tls
+sudo install -o rawstor -g rawstor -m 0644 ca.crt /etc/rawstor/tls/ca.crt
+sudo install -o rawstor -g rawstor -m 0644 node.crt /etc/rawstor/tls/tls.crt
+sudo install -o rawstor -g rawstor -m 0600 node.key /etc/rawstor/tls/tls.key
+```
 
-The driver name is `csi.rawstor.io`. A ready deployment with the sidecars is in
-`csi/deploy/rawstor-csi.yaml`, generated by `configure` from
-`csi/deploy/rawstor-csi.yaml.in` with the project's `PACKAGE_VERSION` as the
-Rawstor image tag. Build and publish that image tag before applying the
-manifest; configuring the project does not publish a container image.
+Configure these environment variables in both driver workloads, substituting
+your actual trust domain:
 
-## The backend of a volume
+```yaml
+env:
+  - {name: RAWSTOR_TLS_TRUST_DOMAIN, value: "cluster.example"}
+  - {name: RAWSTOR_TLS_CERT, value: /etc/rawstor/tls/tls.crt}
+  - {name: RAWSTOR_TLS_KEY, value: /etc/rawstor/tls/tls.key}
+  - {name: RAWSTOR_TLS_CA, value: /etc/rawstor/tls/ca.crt}
+```
 
-`rawstor-vduse` is not a child of the node plugin. The plugin starts it with
-`systemd-run` as the unit `rawstor-vduse-UUID.service` of the host, with
-`Restart=always`, `RestartPreventExitStatus=66 77 78` (the codes of
-[rawstor-vduse](vduse.md) for which retrying cannot help), the user `rawstor`
-and the limits of `rawstor-vduse@.service`. Everything `RAWSTOR_*` in the
-plugin's environment, the TLS settings included, goes to the unit. So the
-backend outlives the plugin and its pod, systemd restarts it and its output is
-in the host's journal.
+In the controller pod these paths refer to the mounted `rawstor-tls` Secret.
+In the node plugin they are forwarded to the host's backend service, so they
+refer to **host files**, not a Secret mounted in the pod. Rotate the controller
+Secret and the host credentials separately, before they expire.
 
-The backend's readiness interface is systemd notification: `rawstor-vduse`
-sends `READY=1` after initialization and recovery. With `Type=notify` and
-`NotifyAccess=main`, systemd keeps the unit activating until that notification;
-`ActiveState=active` is the readiness signal. The node waits separately for
-the kernel's block device to appear. Backend readiness does not require
-inspecting its process descriptors, memory mappings or recovery files.
+`--insecure` disables TLS and peer authentication. It is only appropriate for an
+isolated lab, not production. For such a lab, both driver programs must receive
+`--insecure`; the node passes it to its backends. Remove the TLS environment
+variables and the controller's Secret mount and volume from that lab manifest.
 
-In a container the host's `systemctl`, `systemd-run` and `vdpa` are reached
-with `nsenter` into PID 1 when `RAWSTOR_CSI_NSENTER=1`; the pod then has to be
-privileged with `hostPID`. The TLS files the unit reads are the host's own
-(`/etc/rawstor/tls`, readable by the user `rawstor`), not a mount of the pod.
-The host needs the packages `rawstor-vduse` and `iproute2`, and `systemd`.
+## Install the Kubernetes driver
 
-## TLS
+Review your supplied `rawstor-csi.yaml` before applying it:
 
-Both the controller and `rawstor-vduse`, which the node starts, need the
-[TLS settings](configuration.md#tls) (`RAWSTOR_TLS_*`) in their environment.
-The manifest mounts the `rawstor-tls` secret into the controller pod only.
-The node forwards backend TLS settings to the host unit; their paths refer to
-files provisioned on each host in `/etc/rawstor/tls`, readable by `rawstor`,
-not to files in the node pod. Provision and rotate those host files separately
-from the controller's secret. Without TLS, pass `--insecure` to both driver
-programs; the node passes it on to the backend.
+1. Set the controller's `RAWSTOR_LOCATION` to your MDS address, for example
+   `mds://192.168.0.13:7776`. A StorageClass can override this location.
+2. Set the TLS trust domain and paths as above; mount `rawstor-tls` in the
+   controller only. Keep the host credentials on every node.
+3. Check the Rawstor driver image references and registry credentials. Use the
+   same tested driver version for controller and node.
+4. Check that the node DaemonSet uses `hostPID: true`, `hostNetwork: true`, a
+   privileged driver container and `RAWSTOR_CSI_NSENTER=1`. This lets the node
+   plugin use the host's `systemd-run`, `systemctl` and `vdpa` through `nsenter`.
+5. Check the kubelet paths. The standard root is `/var/lib/kubelet`; a cluster
+   configured with another root must use it consistently for the plugin socket,
+   registration directory, kubelet host mount and registrar's
+   `--kubelet-registration-path`. The kubelet mount needs bidirectional mount
+   propagation. The node also needs the host's `/dev`, `/sys` and
+   `/run/rawstor-csi` mounts. Do not mount or manage `/run/rawstor-vduse` from
+   the pod.
+6. Schedule the DaemonSet only on prepared hosts, with any required selectors
+   and tolerations. Place application pods on those hosts too: the driver does
+   not provide topology-aware scheduling.
+7. Review the included StorageClass. Set its replica count to match your storage
+   cluster; the two-OST quick start uses `width: "2"`, not three copies.
+8. Check the sidecar RBAC. In particular, the resizer needs `get`, `list` and
+   `watch` on pods as well as nodes; missing pod permissions can block expansion.
 
-## Storage class parameters
+For a manifest using the workload names and namespace below:
+
+```sh
+kubectl apply -f rawstor-csi.yaml
+kubectl -n kube-system rollout status deployment/rawstor-csi-controller
+kubectl -n kube-system rollout status daemonset/rawstor-csi-node
+kubectl get csidriver csi.rawstor.io
+kubectl get csinodes
+```
+
+Check that the driver is registered on every node that will run workloads using
+Rawstor. A successful rollout alone does not verify host TLS or storage access;
+create and mount the [example PVC](quickstart.md#kubernetes) to check those too.
+
+## StorageClass and volume sizes
+
+This example uses the two-OST mirrored cluster from the quick start. Save it as
+`rawstor-storageclass.yaml` and apply it with
+`kubectl apply -f rawstor-storageclass.yaml`. The distinct class name avoids
+changing any class already supplied with the driver:
+
+```yaml
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: rawstor-mirrored
+provisioner: csi.rawstor.io
+allowVolumeExpansion: true
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+parameters:
+  location: "mds://192.168.0.13:7776"
+  width: "2"
+  failure_domain: server
+  csi.storage.k8s.io/fstype: ext4
+```
+
+`reclaimPolicy: Delete` means deleting a PVC also deletes its backing Rawstor
+object after Kubernetes releases it. Use `Retain` instead when volumes must be
+recovered manually, and keep backups independently of either policy.
 
 | Parameter | Meaning |
-|-----------|---------|
-| `location` | Location of the volume, overriding `--location`. |
-| `width` | Copies of every chunk. Default `1`. |
-| `chunk_size` | Fixed at `1073741824` bytes (1 GiB); any other explicit value is rejected. Not customizable by the storage class. |
-| `stripe_width` | Stripe width of the placement. |
-| `failure_domain` | `dc`, `row`, `rack`, `server` or `ost`. |
+|---|---|
+| `location` | MDS location; overrides the controller's default. |
+| `width` | Number of data copies per chunk; default `1`. |
+| `stripe_width` | Placement stripe width. |
+| `failure_domain` | Placement separation: `dc`, `row`, `rack`, `server` or `ost`. |
+| `chunk_size` | Fixed at `1073741824` bytes (1 GiB). Omit it; other values are rejected. |
+| `csi.storage.k8s.io/fstype` | Filesystem for filesystem volumes: `ext2`, `ext3`, `ext4` or `xfs`; default `ext4`. |
 
-## Behavior
+The minimum volume size is **1 GiB**. Creation and expansion requests must use
+whole GiB: `1Gi`, `10Gi` and `20Gi` are valid; `1G` and `1500Mi` are not. The
+driver rejects unaligned sizes rather than rounding them up. Every volume uses
+fixed 1 GiB chunks, independent of its capacity, without extra chunk-alignment
+capacity overhead.
 
-- The volume id is the object's target, `LOCATION/UUID`. The UUID is derived
-  from the volume name, so a repeated `CreateVolume` finds its object and a
-  different size for the same name is `ALREADY_EXISTS`.
-- Access modes: single node (all four), several readers
-  (`MULTI_NODE_READER_ONLY`) and several block writers
-  (`MULTI_NODE_MULTI_WRITER`). Several nodes open the same object and writers
-  on them are coordinated by the mirror register
-  ([multi-attach](multiattach.md)). A file system is not made for several
-  writers, so shared writers require a block volume. Mixed single-writer and
-  reader publication (`MULTI_NODE_SINGLE_WRITER`) is rejected: it needs
-  independent per-publish device access modes, not one shared attachment.
-  A read-only capability starts the backend with `--readonly`
-  and requires the kernel block device to report read-only. File systems are
-  mounted with `ro` and without journal replay (`noload` for ext3/ext4,
-  `norecovery` for xfs). Reader volumes must already contain a file system;
-  prepare it through a writable attachment first. Creating a new volume with
-  a read-only filesystem capability is rejected before allocation; existing
-  prepared volumes remain available for read-only staging and validation.
-  Read-only raw block publish
-  requires an already read-only device, even when requested with a writer
-  capability; an existing writable attachment is rejected, not switched to
-  read-only underneath other writers. A device is formatted only when `blkid`
-  finds no file system and every byte of the device reads as zero, so a
-  failed or incomplete probe or
-  unknown data on it is refused. Only `ext2`, `ext3`, `ext4` and `xfs` are
-  accepted, by the controller and by the node.
-- Every CSI volume uses fixed 1 GiB chunks (`1 << 30` bytes), independent of
-  its capacity. Positive `required_bytes` values for creation and expansion
-  must be exact multiples of 1 GiB; unaligned requests are rejected, never
-  rounded or silently enlarged. Use whole `Gi` quantities in PVC requests
-  (for example, `1Gi` or `10Gi`, not `1G` or `1500Mi`). With no lower bound,
-  creation selects 1 GiB and expansion keeps the existing capacity, provided
-  the result fits the upper bound. An upper bound need not be GiB-aligned.
-  Only `ext2`, `ext3`, `ext4` and `xfs` volumes are accepted, the ones the
-  node can grow. A request with a snapshot or clone source is refused.
-- Expansion is online: the controller resizes the object, the node sends
-  `SIGHUP` to `rawstor-vduse`, waits for the device to show the new size and
-  grows an `ext*` or `xfs` filesystem.
-- The backend outlives the plugin and its pod. Its in-flight log is
-  `/run/rawstor-vduse/UUID.inflight`, in a private host directory provisioned
-  by the backend package's tmpfiles configuration as `rawstor:rawstor` mode
-  `0700`. The host service owns recovery; the node pod does not mount this
-  directory. Reattaching an existing device requires its valid log: a missing
-  or invalid log aborts startup without reporting readiness, rather than
-  replacing recovery state. Never delete or replace a live device's log.
-  The node keeps which target each device was made for in `/run/rawstor-csi`.
-- Two volumes whose objects have the same UUID at different locations cannot
-  be attached to one node: the second stage and unstage fail until the first
-  is unstaged, even if its backend died. Attach and detach of an object are
-  serialized by a lock in `/run/rawstor-csi`.
-- A raw block volume is staged as the file `device` in the staging directory.
+## Using volumes
 
-## Known limits
+The [Kubernetes quick start](quickstart.md#kubernetes) shows a writable ext4 PVC
+and pod. For a raw block volume, set `volumeMode: Block` on the PVC and use a
+pod's `volumeDevices` with a `devicePath` instead of `volumeMounts`. Do not
+format a raw device unless that is what your application requires.
 
-- The minimum capacity is 1 GiB and all requested capacities must be whole
-  GiB, for raw block and filesystem volumes alike. There is no hidden
-  chunk-alignment overhead beyond the requested capacity.
-- XFS requires at least 300 MiB; every valid CSI capacity already meets this
-  minimum. The controller also checks existing volumes before accepting an
-  XFS creation retry.
+The driver supports single-node access, multiple read-only readers, and multiple
+writers **only for raw block volumes**. Multiple block writers require an
+application that coordinates concurrent access; ordinary ext4 and XFS are not
+shared-write filesystems. See [Multi-attach](multiattach.md). Mixed single-writer
+and multi-node reader publication is not supported.
 
-## Not implemented
+Read-only filesystem attachments must already contain a supported filesystem.
+Prepare the volume through a writable attachment first; provisioning a new,
+blank filesystem volume with a read-only capability is rejected. Read-only
+attachments use a read-only block device and mount without journal replay.
+A writable attachment is not silently switched to read-only to satisfy another
+publish request; read-only raw block publication also requires an already
+read-only device.
 
-Snapshots, cloning, node topology and volume health.
+Only a device confirmed to contain no filesystem and to be entirely zero-filled
+is formatted automatically. Unknown data or a failed probe causes staging to
+fail rather than risking an overwrite.
 
-## Packaging
+### Expand a volume
 
-Two deb and rpm packages come from the common sources in `csi/`:
-`rawstor-csi-controller` and `rawstor-csi-node`. Each owns its launcher in
-`/usr/bin` and its complete private modules: deb packages use
-`/usr/lib/rawstor-csi-controller` or `/usr/lib/rawstor-csi-node`, while rpm
-packages use `/usr/share/rawstor-csi-controller` or `/usr/share/rawstor-csi-node`.
-They can be installed together or independently;
-there is no shared CSI Python runtime package or CSI module in site-packages.
-Both need the distribution's `grpcio` and `protobuf`. Only the controller needs
-the `python3-rawstor` bindings (`python3.X-rawstor`). The node instead needs
-`rawstor-vduse`, `systemd`, `iproute2` and the tools that make and mount the file
-systems.
+With `allowVolumeExpansion: true` on the StorageClass, increase the PVC request:
 
-`make install` uses the private `lib` layout under the configured prefix, and
-`make uninstall` removes both programs and their private modules. The wheel
-built by `make` remains available for development; it is not a runtime dependency
-of either system package. Both installation methods embed the configure-driven
-version without requiring installed wheel metadata.
-
-## Tests
-
+```sh
+kubectl patch pvc rawstor-demo --type=merge \
+  -p '{"spec":{"resources":{"requests":{"storage":"20Gi"}}}}'
+kubectl get pvc rawstor-demo
+kubectl describe pvc rawstor-demo
 ```
-cd csi && python3 -m unittest discover -s tests -t .
+
+Expansion is online: the controller grows the object, the node updates the
+backend and block device, then grows the mounted ext or XFS filesystem. Wait for
+Kubernetes to report the new capacity and any filesystem resize to complete.
+For a raw block volume, the application must make use of the newly available
+space itself. Shrinking is not supported.
+
+## Operations and troubleshooting
+
+```sh
+kubectl -n kube-system logs deployment/rawstor-csi-controller -c driver
+kubectl -n kube-system logs deployment/rawstor-csi-controller -c provisioner
+kubectl -n kube-system logs deployment/rawstor-csi-controller -c resizer
+kubectl -n kube-system get pods -l app=rawstor-csi-node -o wide
+kubectl describe pvc rawstor-demo
+kubectl describe pod rawstor-demo
 ```
+
+For node errors, use `kubectl -n kube-system logs POD_NAME -c driver` on the
+node-plugin pod for the affected host. On that host, inspect an attached
+volume's backend using its object UUID:
+
+```sh
+sudo systemctl status rawstor-vduse-UUID.service
+sudo journalctl -u rawstor-vduse-UUID.service
+sudo vdpa dev show
+lsblk
+```
+
+- **PVC stays Pending:** check the provisioner and controller logs, MDS address,
+  controller TLS credentials, placement capacity and whole-GiB size request.
+- **Pod cannot mount:** check node-plugin registration, node host preparation,
+  host TLS files and permissions, OST reachability, kubelet paths and mount
+  propagation. A controller Secret does not provide credentials to host services.
+- **Expansion stalls:** check both resizer and node-plugin logs, including
+  Kubernetes RBAC errors, and confirm the requested size is whole GiB.
+- **Backend fails to recover:** preserve its recovery state. The private
+  `/run/rawstor-vduse/UUID.inflight` log must survive backend and pod restarts;
+  never delete, truncate or replace a live device's log. Missing or invalid
+  recovery state prevents startup. See [VDUSE recovery](vduse.md#notes).
+
+Systemd supervises the backend and restarts recoverable failures. The plugin
+waits for backend readiness and for the kernel block device before mounting.
+Its attachment ownership and locks live on the host in `/run/rawstor-csi`.
+Do not remove these files while devices are attached. Objects with the same
+UUID at different locations cannot be attached to the same node simultaneously.
+
+## Current limits
+
+- Snapshots, cloning and restoration from snapshots are not implemented.
+- Topology-aware placement/scheduling, CSI volume health and volume statistics
+  are not implemented.
+- Filesystem volumes support only ext2, ext3, ext4 and XFS.
+- VDUSE requires prepared Linux hosts; this is not a rootless or host-independent
+  container storage driver.
+
+## Driver command reference
+
+Normally Kubernetes starts both programs. For an installation managed by another
+CSI orchestrator, the installed commands are:
+
+```text
+rawstor-csi-controller [--endpoint ENDPOINT] [--location LOCATION] [--insecure] [-v]
+rawstor-csi-node [--endpoint ENDPOINT] [--node-id ID] [--insecure] [-v]
+```
+
+| Option | Meaning |
+|---|---|
+| `--endpoint` | Unix socket, default `unix:///csi/csi.sock`, mode `0600`. TCP is refused: CSI calls are privileged and callers are not authenticated by the driver. Protect access to the socket. |
+| `--location` | Controller's default MDS location, otherwise `RAWSTOR_LOCATION`. |
+| `--node-id` | Node identity reported to the orchestrator; defaults to the hostname. In Kubernetes use the Kubernetes node name. |
+| `--insecure` | Disable storage TLS; isolated labs only. |
+| `-v`, `--version` | Print the installed driver version and exit; not a verbosity option. |

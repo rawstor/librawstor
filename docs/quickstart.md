@@ -199,3 +199,101 @@ mirror degrades and recovers is in [Mirroring](mirroring.md).
 
 To build from a checkout and run everything by hand on one machine,
 see [Building from source](building.md).
+
+## Kubernetes
+
+Instead of a VM disk, the same storage and metadata hosts can supply persistent
+volumes to Kubernetes pods. You do not need the hypervisor, QEMU or
+`rawstor-vhost` for this setup. Each Kubernetes node that uses a volume instead
+needs the host's `rawstor-vduse` backend and the Rawstor CSI node plugin.
+
+**CSI is part of unreleased 0.4.0**, not the older package version used in the VM
+example above. A CSI container image and a matching ready-to-apply deployment
+manifest must be supplied for your prerelease installation; this guide does not
+assume that a public image or release installation bundle exists. First follow
+[CSI installation](csi.md#availability) to prepare the Linux/systemd nodes,
+install the driver, configure both controller and host TLS credentials, and
+create the `rawstor-mirrored` StorageClass. That class uses this guide's MDS at
+`mds://192.168.0.13:7776`, two data copies and ext4.
+
+Once the controller and node plugins are running, save the following as
+`rawstor-demo.yaml`. The PVC requests 10 GiB of storage, and the pod mounts it at
+`/data`:
+
+```yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: rawstor-demo
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: rawstor-mirrored
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: rawstor-demo
+spec:
+  containers:
+    - name: app
+      image: busybox:1.37.0
+      command: ["sh", "-c", "sleep 86400"]
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: rawstor-demo
+```
+
+Run these commands in your application namespace. The pod must be scheduled on a
+node prepared for Rawstor; if only some nodes are prepared, add an appropriate
+node selector to the pod before applying it.
+
+```sh
+kubectl apply -f rawstor-demo.yaml
+kubectl get pvc rawstor-demo
+kubectl wait --for=condition=Ready pod/rawstor-demo --timeout=180s
+kubectl exec rawstor-demo -- sh -c 'echo "Hello from Rawstor" > /data/hello'
+kubectl exec rawstor-demo -- cat /data/hello
+```
+
+The claim should become `Bound`. To check persistence across pod recreation,
+delete only the pod, apply the file again, wait for readiness and read the file:
+
+```sh
+kubectl delete pod rawstor-demo
+kubectl apply -f rawstor-demo.yaml
+kubectl wait --for=condition=Ready pod/rawstor-demo --timeout=180s
+kubectl exec rawstor-demo -- cat /data/hello
+```
+
+Grow the claim online to 20 GiB:
+
+```sh
+kubectl patch pvc rawstor-demo --type=merge \
+  -p '{"spec":{"resources":{"requests":{"storage":"20Gi"}}}}'
+kubectl describe pvc rawstor-demo
+kubectl exec rawstor-demo -- df -h /data
+```
+
+Wait for the PVC and filesystem to show the new capacity. CSI volume creation
+and expansion require whole GiB: use `10Gi` or `20Gi`, not `10G` or `1500Mi`.
+Chunks are always 1 GiB; there is no StorageClass chunk-size tuning.
+
+When finished, remove the example:
+
+```sh
+kubectl delete pod rawstor-demo
+kubectl delete pvc rawstor-demo
+```
+
+The example StorageClass uses `reclaimPolicy: Delete`: deleting the claim also
+deletes its backing Rawstor object. Do not delete a claim whose data you need to
+keep. For raw block devices, read-only volumes, other access modes and
+troubleshooting, see [Kubernetes persistent volumes](csi.md).
