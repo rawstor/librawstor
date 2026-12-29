@@ -19,10 +19,9 @@ SINGLE_NODE = (
 # not made for that: only readers share one, writers share a block volume.
 MULTI_NODE_READER = Mode.MULTI_NODE_READER_ONLY
 MULTI_NODE_READERS = (MULTI_NODE_READER,)
-MULTI_NODE_WRITERS = (
-    Mode.MULTI_NODE_SINGLE_WRITER,
-    Mode.MULTI_NODE_MULTI_WRITER,
-)
+# Mixed reader/writer publication needs independent per-publish devices;
+# the shared node attachment cannot implement MULTI_NODE_SINGLE_WRITER.
+MULTI_NODE_WRITERS = (Mode.MULTI_NODE_MULTI_WRITER,)
 READ_ONLY = (Mode.SINGLE_NODE_READER_ONLY, Mode.MULTI_NODE_READER_ONLY)
 # The file systems the node can make, mount and grow when the volume does.
 GROWABLE = ("ext2", "ext3", "ext4", "xfs")

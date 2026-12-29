@@ -222,6 +222,14 @@ class TestValidation(unittest.TestCase):
         caps[1].mount.fs_type = ""
         self.assertIsNone(check_capabilities(caps))
 
+    def test_mixed_single_writer_mode_is_not_advertised_as_supported(self):
+        from rawstor_csi.controller import check_capabilities
+        cap = block_cap()
+        cap.access_mode.mode = pb.VolumeCapability.AccessMode.MULTI_NODE_SINGLE_WRITER
+        self.assertIsNotNone(check_capabilities([cap]))
+        volume = self.create()
+        self.assertFalse(self.validate(volume.volume_id, [cap]).HasField("confirmed"))
+
     def test_validate_requires_volume_id_without_lookup(self):
         self.assert_aborts(grpc.StatusCode.INVALID_ARGUMENT, self.validate, "")
         self.assertEqual(self.backend.lookups, [])

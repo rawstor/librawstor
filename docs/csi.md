@@ -140,11 +140,13 @@ programs; the node passes it on to the backend.
   different size for the same name is `ALREADY_EXISTS`.
 - Access modes: single node (all four), several readers
   (`MULTI_NODE_READER_ONLY`) and several block writers
-  (`MULTI_NODE_SINGLE_WRITER`, `MULTI_NODE_MULTI_WRITER`). Several nodes open
-  the same object and writers on them are coordinated by the mirror register
+  (`MULTI_NODE_MULTI_WRITER`). Several nodes open the same object and writers
+  on them are coordinated by the mirror register
   ([multi-attach](multiattach.md)). A file system is not made for several
-  writers, so a mounted volume is refused for those two modes; a block volume
-  is accepted. A read-only capability starts the backend with `--readonly`
+  writers, so shared writers require a block volume. Mixed single-writer and
+  reader publication (`MULTI_NODE_SINGLE_WRITER`) is rejected: it needs
+  independent per-publish device access modes, not one shared attachment.
+  A read-only capability starts the backend with `--readonly`
   and requires the kernel block device to report read-only. File systems are
   mounted with `ro` and without journal replay (`noload` for ext3/ext4,
   `norecovery` for xfs). Reader volumes must already contain a file system;
