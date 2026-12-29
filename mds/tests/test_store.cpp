@@ -1,3 +1,5 @@
+#include "config.h"
+
 #include "tmp_dir.hpp"
 #include <rawstor/pki.h>
 
@@ -5,6 +7,7 @@
 #include <mds/store.hpp>
 #include <mds/topology.hpp>
 
+#include "../src/database.hpp"
 #include "ost_registration.hpp"
 
 #include <rawstor/protocol.h>
@@ -200,6 +203,15 @@ TEST_F(ObjectStoreTest, an_sqlite_connection_string_opens_the_file) {
 }
 
 TEST_F(ObjectStoreTest, rejects_unsupported_schema_version) {
+    if (dir.is_postgres()) {
+        dir.exec_sql(
+            "CREATE TABLE mds_meta (key TEXT PRIMARY KEY, value BIGINT NOT "
+            "NULL);"
+            "INSERT INTO mds_meta (key, value) VALUES ('schema_version', 2);"
+        );
+        EXPECT_EQ(errno_of([&] { ObjectStore store(dir.db_uri()); }), EPROTO);
+        return;
+    }
     std::string path = (dir.path() / "mds.db").string();
     sqlite3* db = nullptr;
     int rc = sqlite3_open(path.c_str(), &db);
@@ -218,7 +230,7 @@ TEST_F(ObjectStoreTest, a_connection_string_it_does_not_take_is_refused) {
     std::string path = (dir.path() / "mds.db").string();
     const std::vector<std::string> uris = {
         path,                                    // no scheme
-        "postgresql://localhost/mds",            // not supported
+        "mysql://localhost/mds",                 // not supported
         "sqlite://localhost" + path,             // an authority
         "sqlite://" + dir.path().string() + "/", // no file
         "sqlite://" + path + "?mode=ro",         // a query
@@ -369,6 +381,9 @@ TEST_F(ObjectStoreTest, unchanged_heartbeats_succeed_during_a_database_write) {
     auto registration = registration_of(ost, &info);
     store.register_ost(registration);
 
+    if (dir.is_postgres()) {
+        GTEST_SKIP() << "SQLite-specific BEGIN IMMEDIATE lock contention test";
+    }
     sqlite3* db = nullptr;
     const std::string path = (dir.path() / "mds.db").string();
     int rc = sqlite3_open_v2(path.c_str(), &db, SQLITE_OPEN_READWRITE, nullptr);
@@ -3683,18 +3698,7 @@ protected:
         return ret;
     }
 
-    void execute(const char* sql) {
-        const std::string path = (dir.path() / "mds.db").string();
-        sqlite3* db = nullptr;
-        ASSERT_EQ(
-            sqlite3_open_v2(path.c_str(), &db, SQLITE_OPEN_READWRITE, nullptr),
-            SQLITE_OK
-        );
-        std::unique_ptr<sqlite3, decltype(&sqlite3_close)> writer(
-            db, sqlite3_close
-        );
-        ASSERT_EQ(sqlite3_exec(db, sql, nullptr, nullptr, nullptr), SQLITE_OK);
-    }
+    void execute(const char* sql) { dir.exec_sql(sql); }
 
     void age_ended_plans() {
         execute(
@@ -5338,4 +5342,83 @@ TEST_F(PlanTest, the_mds_releases_the_copies_left_on_its_own_witness) {
     EXPECT_EQ(errno_of([&] { store.witness_meta(id, 0); }), ENOENT);
     // The copy of the member that left is its OST's to release.
     EXPECT_EQ(releases_of(store, plan).size(), 1u);
+}
+
+TEST_F(ObjectStoreTest, postgres_advisory_lock_alive_checks_pg_locks) {
+#ifndef RAWSTOR_WITH_LIBPQ
+    GTEST_SKIP() << "PostgreSQL backend not compiled";
+#else
+    const char* pg_uri = getenv("RAWSTOR_MDS_TEST_PG_URI");
+    if (pg_uri == nullptr || pg_uri[0] == '\0') {
+        GTEST_SKIP() << "PostgreSQL backend not configured";
+    }
+    const RawstdUUID run_uuid = make_id();
+    int64_t test_key = 0;
+    memcpy(&test_key, run_uuid.bytes, sizeof(test_key));
+    auto db1 = rawstor::mdsserver::db::Database::open(pg_uri);
+    auto db2 = rawstor::mdsserver::db::Database::open(pg_uri);
+    ASSERT_TRUE(db1->try_advisory_lock(test_key));
+    EXPECT_TRUE(db1->alive());
+    EXPECT_FALSE(db2->try_advisory_lock(test_key));
+
+    // Explicitly releasing the advisory lock must cause alive() to return false
+    // even while the TCP connection stays open.
+    auto unlock = db1->prepare("SELECT pg_advisory_unlock(?);");
+    unlock->bind_int64(1, static_cast<uint64_t>(test_key));
+    ASSERT_TRUE(unlock->step());
+    EXPECT_FALSE(db1->alive());
+    EXPECT_TRUE(db2->try_advisory_lock(test_key));
+    EXPECT_TRUE(db2->alive());
+#endif
+}
+
+TEST_F(ObjectStoreTest, postgres_commit_rejects_aborted_transaction) {
+#ifndef RAWSTOR_WITH_LIBPQ
+    GTEST_SKIP() << "PostgreSQL backend not compiled";
+#else
+    if (!dir.is_postgres()) {
+        GTEST_SKIP() << "PostgreSQL backend not configured";
+    }
+    auto db = rawstor::mdsserver::db::Database::open(dir.db_uri());
+    db->init_schema();
+    db->begin(rawstor::mdsserver::db::TransactionMode::write);
+    try {
+        db->exec("SELECT * FROM nonexistent_table_for_abort_test;");
+        FAIL() << "expected EIO";
+    } catch (const std::system_error&) {
+    }
+    try {
+        db->commit();
+        FAIL() << "expected commit() to fail on aborted transaction";
+    } catch (const std::system_error& e) {
+        EXPECT_EQ(e.code().value(), EIO);
+    }
+#endif
+}
+
+TEST_F(ObjectStoreTest, list_locations_unlimited_works_on_all_backends) {
+    ObjectStore& store = make_store();
+    const Topology hosts = make_hosts(3);
+    for (const TopologyOST& ost : hosts.osts()) {
+        store.register_ost(registration_of(ost));
+    }
+    RawstdUUID token{};
+    const std::vector<TopologyOST> all = store.list_locations(token, 0);
+    EXPECT_EQ(all.size(), 3u);
+    EXPECT_TRUE(rawstd_uuid_is_nil(&token));
+}
+
+TEST_F(ObjectStoreTest, database_validate_rejects_malformed_postgres_uri) {
+#ifdef RAWSTOR_WITH_LIBPQ
+    try {
+        rawstor::mdsserver::db::Database::validate(
+            "postgres://host:notaport/db"
+        );
+        FAIL() << "expected EINVAL";
+    } catch (const std::system_error& e) {
+        EXPECT_EQ(e.code().value(), EINVAL);
+    }
+#else
+    GTEST_SKIP() << "PostgreSQL backend not compiled";
+#endif
 }
