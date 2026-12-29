@@ -253,7 +253,7 @@ class TestValidation(unittest.TestCase):
         volume = self.create()
         response = self.validate(volume.volume_id)
         self.assertTrue(response.HasField("confirmed"))
-        self.assertEqual(response.confirmed.volume_capabilities, [block_cap()])
+        self.assertEqual(list(response.confirmed.volume_capabilities), [block_cap()])
         self.assertEqual(response.confirmed.volume_context, {"context": "value"})
         self.assertEqual(response.confirmed.parameters, {"width": "1"})
 
