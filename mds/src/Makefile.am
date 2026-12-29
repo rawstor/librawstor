@@ -45,6 +45,7 @@ libmdsstore_la_LIBADD = $(SQLITE3_LIBS) $(LIBPQ_LIBS)
 # Object::create_version()/version_remove()'s actual MDS wire path would be
 # untestable outside of spawning the rawstor-mds binary itself.
 libmds_la_SOURCES = opts.cpp \
+                    $(top_srcdir)/mds/include/mds/db_pool.hpp \
                     $(top_srcdir)/mds/include/mds/plan_ender.hpp \
                     plan_ender.cpp \
                     $(top_srcdir)/mds/include/mds/reconciler.hpp \

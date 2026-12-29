@@ -391,7 +391,10 @@ rawstd::Task<void> Client::_dispatch(
         co_await recv_all(stream, &payload, sizeof(payload));
         int result = 0;
         try {
-            auto access = store.authorize(client->_transport->peer(), head.cmd);
+            co_await client->_server.run_db([&] {
+                auto access =
+                    store.authorize(client->_transport->peer(), head.cmd);
+            });
         } catch (const std::system_error& e) {
             result = -e.code().value();
         }
@@ -422,9 +425,12 @@ rawstd::Task<void> Client::_dispatch(
         RawstorLocationInfo info{};
         int32_t res = 0;
         try {
-            auto access =
-                store.authorize(client->_transport->peer(), head.cmd, {}, {});
-            info = store.info();
+            co_await client->_server.run_db([&] {
+                auto access = store.authorize(
+                    client->_transport->peer(), head.cmd, {}, {}
+                );
+                info = store.info();
+            });
         } catch (const std::system_error& e) {
             res = -e.code().value();
         }
@@ -463,7 +469,9 @@ rawstd::Task<void> Client::_dispatch(
             registration.info = {payload.used, payload.total};
             registration.members = {payload.members, payload.members_hash};
             registration.leaving = payload.flags & RAWSTOR_OST_LEAVING;
-            store.register_ost(registration);
+            co_await client->_server.run_db_high([&] {
+                store.register_ost(registration);
+            });
             const rawstor::mdsserver::Opts& opts = store.opts();
             out.heartbeat_interval = opts.heartbeat_interval;
             out.info_interval = opts.info_interval;
@@ -483,24 +491,27 @@ rawstd::Task<void> Client::_dispatch(
         co_await recv_all(stream, &payload, sizeof(payload));
         int32_t res = 0;
         try {
-            auto access = store.authorize_witness(
-                client->_transport->peer(), head.cmd,
-                uuid_of(payload.object_id), payload.chunk_offset,
-                uuid_of(payload.account_id)
-            );
-            RawstorObjectSpec spec{};
-            RawstorMemberRole role{};
-            if (int error =
-                    rawstor_frame_allocate_decode(&payload, &spec, &role)) {
-                RAWSTD_THROW_SYSTEM_ERROR(error);
-            }
-            const RawstdUUID owner = uuid_of(payload.account_id);
-            if (role != RAWSTOR_MEMBER_WITNESS) {
-                RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
-            }
-            store.create_witness(
-                owner, uuid_of(payload.object_id), payload.chunk_offset, spec
-            );
+            co_await client->_server.run_db([&] {
+                auto access = store.authorize_witness(
+                    client->_transport->peer(), head.cmd,
+                    uuid_of(payload.object_id), payload.chunk_offset,
+                    uuid_of(payload.account_id)
+                );
+                RawstorObjectSpec spec{};
+                RawstorMemberRole role{};
+                if (int error =
+                        rawstor_frame_allocate_decode(&payload, &spec, &role)) {
+                    RAWSTD_THROW_SYSTEM_ERROR(error);
+                }
+                const RawstdUUID owner = uuid_of(payload.account_id);
+                if (role != RAWSTOR_MEMBER_WITNESS) {
+                    RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+                }
+                store.create_witness(
+                    owner, uuid_of(payload.object_id), payload.chunk_offset,
+                    spec
+                );
+            });
         } catch (const std::system_error& e) {
             res = -e.code().value();
         }
@@ -514,29 +525,33 @@ rawstd::Task<void> Client::_dispatch(
         int32_t res = 0;
         RawstorFrameMetaPayload out{};
         try {
-            auto access = store.authorize_witness(
-                client->_transport->peer(), head.cmd,
-                uuid_of(payload.object_id), payload.offset, {}
-            );
-            const bool bounded = head.cmd == RAWSTOR_CMD_RELEASE && payload.val;
-            RawstdUUID version = uuid_of(payload.version_id);
-            if (!bounded && !rawstd_uuid_is_nil(&version)) {
-                RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
-            }
-            if (head.cmd == RAWSTOR_CMD_META) {
-                const auto meta = store.witness_meta(
-                    uuid_of(payload.object_id), payload.offset
+            co_await client->_server.run_db([&] {
+                auto access = store.authorize_witness(
+                    client->_transport->peer(), head.cmd,
+                    uuid_of(payload.object_id), payload.offset, {}
                 );
-                if (int error = rawstor_frame_meta_encode(&out, &meta)) {
-                    RAWSTD_THROW_SYSTEM_ERROR(error);
+                const bool bounded =
+                    head.cmd == RAWSTOR_CMD_RELEASE && payload.val;
+                RawstdUUID version = uuid_of(payload.version_id);
+                if (!bounded && !rawstd_uuid_is_nil(&version)) {
+                    RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
                 }
-                res = sizeof(out);
-            } else {
-                store.remove_witness(
-                    uuid_of(payload.object_id), payload.offset,
-                    bounded ? std::optional<RawstdUUID>(version) : std::nullopt
-                );
-            }
+                if (head.cmd == RAWSTOR_CMD_META) {
+                    const auto meta = store.witness_meta(
+                        uuid_of(payload.object_id), payload.offset
+                    );
+                    if (int error = rawstor_frame_meta_encode(&out, &meta)) {
+                        RAWSTD_THROW_SYSTEM_ERROR(error);
+                    }
+                    res = sizeof(out);
+                } else {
+                    store.remove_witness(
+                        uuid_of(payload.object_id), payload.offset,
+                        bounded ? std::optional<RawstdUUID>(version)
+                                : std::nullopt
+                    );
+                }
+            });
         } catch (const std::system_error& e) {
             res = -e.code().value();
         }
@@ -551,12 +566,15 @@ rawstd::Task<void> Client::_dispatch(
         co_await recv_all(stream, &payload, sizeof(payload));
         int32_t res = 0;
         try {
-            auto access =
-                store.authorize(client->_transport->peer(), head.cmd, {}, {});
-            store.set_witness_owner(
-                uuid_of(payload.object_id), payload.offset,
-                uuid_of(payload.version_id)
-            );
+            co_await client->_server.run_db([&] {
+                auto access = store.authorize(
+                    client->_transport->peer(), head.cmd, {}, {}
+                );
+                store.set_witness_owner(
+                    uuid_of(payload.object_id), payload.offset,
+                    uuid_of(payload.version_id)
+                );
+            });
         } catch (const std::system_error& e) {
             res = -e.code().value();
         }
@@ -569,14 +587,18 @@ rawstd::Task<void> Client::_dispatch(
         int32_t res = 0;
         RawstorFrameObjTransferredPayload out{};
         try {
-            auto access =
-                store.authorize(client->_transport->peer(), head.cmd, {}, {});
-            RawstdUUID owner = store.transfer(
-                uuid_of(payload.idempotency_key), uuid_of(payload.id),
-                uuid_of(payload.version_id)
-            );
-            memcpy(out.account_id, owner.bytes, sizeof(out.account_id));
-            res = sizeof(out);
+            co_await client->_server.run_db([&] {
+                auto access = store.authorize(
+                    client->_transport->peer(), head.cmd, uuid_of(payload.id),
+                    {}
+                );
+                RawstdUUID owner = store.transfer(
+                    uuid_of(payload.idempotency_key), uuid_of(payload.id),
+                    uuid_of(payload.version_id)
+                );
+                memcpy(out.account_id, owner.bytes, sizeof(out.account_id));
+                res = sizeof(out);
+            });
         } catch (const std::system_error& e) {
             res = -e.code().value();
         }
@@ -593,33 +615,36 @@ rawstd::Task<void> Client::_dispatch(
         int32_t res = 0;
         RawstorFrameSyncReplyPayload out{};
         try {
-            auto access = store.authorize_witness(
-                client->_transport->peer(), head.cmd,
-                uuid_of(payload.object_id), payload.chunk_offset, {}
-            );
-            RawstdUUID id = uuid_of(payload.object_id);
-            bool ok = false;
-            RawstorObjectMeta meta{};
-            if (head.cmd == RAWSTOR_CMD_SYNC_PREPARE) {
-                meta = store.sync_prepare(
-                    id, payload.chunk_offset, payload.ballot, ok
+            co_await client->_server.run_db([&] {
+                auto access = store.authorize_witness(
+                    client->_transport->peer(), head.cmd,
+                    uuid_of(payload.object_id), payload.chunk_offset, {}
                 );
-            } else {
-                RawstorObjectConfig config{};
-                if (int error =
-                        rawstor_frame_config_decode(&payload.config, &config)) {
+                RawstdUUID id = uuid_of(payload.object_id);
+                bool ok = false;
+                RawstorObjectMeta meta{};
+                if (head.cmd == RAWSTOR_CMD_SYNC_PREPARE) {
+                    meta = store.sync_prepare(
+                        id, payload.chunk_offset, payload.ballot, ok
+                    );
+                } else {
+                    RawstorObjectConfig config{};
+                    if (int error = rawstor_frame_config_decode(
+                            &payload.config, &config
+                        )) {
+                        RAWSTD_THROW_SYSTEM_ERROR(error);
+                    }
+                    meta = store.sync_accept(
+                        id, payload.chunk_offset, payload.ballot, payload.next,
+                        config, ok
+                    );
+                }
+                out.ok = ok;
+                if (int error = rawstor_frame_meta_encode(&out.meta, &meta)) {
                     RAWSTD_THROW_SYSTEM_ERROR(error);
                 }
-                meta = store.sync_accept(
-                    id, payload.chunk_offset, payload.ballot, payload.next,
-                    config, ok
-                );
-            }
-            out.ok = ok;
-            if (int error = rawstor_frame_meta_encode(&out.meta, &meta)) {
-                RAWSTD_THROW_SYSTEM_ERROR(error);
-            }
-            res = sizeof(out);
+                res = sizeof(out);
+            });
         } catch (const std::system_error& e) {
             res = -e.code().value();
         }
@@ -635,31 +660,33 @@ rawstd::Task<void> Client::_dispatch(
         int32_t res = 0;
         RawstorFrameObjCreatedPayload out{};
         try {
-            auto access = store.authorize(
-                client->_transport->peer(), head.cmd, uuid_of(payload.id),
-                uuid_of(payload.account_id)
-            );
-            // 1ull << chunk_shift is undefined from 64 on.
-            if (payload.chunk_shift >= 64) {
-                RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
-            }
-            RawstdUUID object = uuid_of(payload.id);
-            if (rawstd_uuid_is_nil(&object)) {
-                RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
-            }
-            const RawstdUUID owner = uuid_of(payload.account_id);
-            PlacementPolicy policy{
-                .width = payload.policy.width,
-                .failure_domain = level_of(payload.policy.failure_domain),
-                .stripe_width = payload.policy.stripe_width,
-            };
-            ObjectDescriptor descriptor = store.create(
-                owner, uuid_of(payload.idempotency_key), uuid_of(payload.id),
-                payload.logical_size,
-                payload.chunk_shift == 0 ? 0 : 1ull << payload.chunk_shift,
-                policy
-            );
-            out.revision = descriptor.revision;
+            co_await client->_server.run_db([&] {
+                auto access = store.authorize(
+                    client->_transport->peer(), head.cmd, uuid_of(payload.id),
+                    uuid_of(payload.account_id)
+                );
+                // 1ull << chunk_shift is undefined from 64 on.
+                if (payload.chunk_shift >= 64) {
+                    RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+                }
+                RawstdUUID object = uuid_of(payload.id);
+                if (rawstd_uuid_is_nil(&object)) {
+                    RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+                }
+                const RawstdUUID owner = uuid_of(payload.account_id);
+                PlacementPolicy policy{
+                    .width = payload.policy.width,
+                    .failure_domain = level_of(payload.policy.failure_domain),
+                    .stripe_width = payload.policy.stripe_width,
+                };
+                ObjectDescriptor descriptor = store.create(
+                    owner, uuid_of(payload.idempotency_key),
+                    uuid_of(payload.id), payload.logical_size,
+                    payload.chunk_shift == 0 ? 0 : 1ull << payload.chunk_shift,
+                    policy
+                );
+                out.revision = descriptor.revision;
+            });
         } catch (const std::system_error& e) {
             res = -e.code().value();
         }
@@ -678,14 +705,24 @@ rawstd::Task<void> Client::_dispatch(
         int32_t res = 0;
         std::vector<unsigned char> data;
         try {
-            RawstdUUID id = uuid_of(payload.id);
-            auto access =
-                store.authorize(client->_transport->peer(), head.cmd, id, {});
-            rawstor::mdsserver::MembershipRecord record =
-                store.membership(id, payload.offset, uuid_of(payload.revision));
-            encode_chunk(
-                *store.topology(), record.slots, record.membership, data
-            );
+            co_await client->_server.run_db([&] {
+                data.clear();
+                RawstdUUID id = uuid_of(payload.id);
+                auto access = store.authorize(
+                    client->_transport->peer(), head.cmd, id, {}
+                );
+                rawstor::mdsserver::MembershipRecord record = store.membership(
+                    id, payload.offset, uuid_of(payload.revision)
+                );
+                auto topo = store.cached_topology();
+                for (const auto& slot : record.slots) {
+                    if (ost_location(*topo, slot.ost_id).empty()) {
+                        topo = store.topology();
+                        break;
+                    }
+                }
+                encode_chunk(*topo, record.slots, record.membership, data);
+            });
         } catch (const std::system_error& e) {
             res = -e.code().value();
         }
@@ -705,15 +742,33 @@ rawstd::Task<void> Client::_dispatch(
         int32_t res = 0;
         std::vector<unsigned char> data;
         try {
-            auto access = store.authorize(
-                client->_transport->peer(), head.cmd,
-                uuid_of(payload.object_id), {}
-            );
-            ObjectLayout layout = store.open(
-                uuid_of(payload.object_id), uuid_of(payload.version_id),
-                payload.val != 0
-            );
-            data = encode_object_layout(*store.topology(), layout);
+            co_await client->_server.run_db([&] {
+                auto access = store.authorize(
+                    client->_transport->peer(), head.cmd,
+                    uuid_of(payload.object_id), {}
+                );
+                ObjectLayout layout = store.open(
+                    uuid_of(payload.object_id), uuid_of(payload.version_id),
+                    payload.val != 0
+                );
+                auto topo = store.cached_topology();
+                bool complete = true;
+                for (const auto& chunk : layout.chunks) {
+                    for (const auto& slot : chunk) {
+                        if (ost_location(*topo, slot.ost_id).empty()) {
+                            complete = false;
+                            break;
+                        }
+                    }
+                    if (!complete) {
+                        break;
+                    }
+                }
+                if (!complete) {
+                    topo = store.topology();
+                }
+                data = encode_object_layout(*topo, layout);
+            });
         } catch (const std::system_error& e) {
             res = -e.code().value();
         }
@@ -750,77 +805,83 @@ rawstd::Task<void> Client::_dispatch(
             if (scoped) {
                 requested = uuid_of(payload.account_id);
             }
-            // Refuses an account's client another account, the nil one
-            // included.
-            auto access = store.authorize(
-                client->_transport->peer(), head.cmd, {}, requested
-            );
-            // An account's client lists its own account whatever it asked
-            // for; anyone else lists the scope it asked for.
-            std::optional<RawstdUUID> account;
-            if (access.account) {
-                account = access.account;
-            } else if (scoped) {
-                account = uuid_of(payload.account_id);
-            }
-            // Cap LIST responses at 64 MiB (matching the client wire limit) on
-            // ID boundaries so large pages paginate cleanly via the resume
-            // cursor.
-            constexpr size_t max_list_entries =
-                (1ULL << 26) / sizeof(RawstorFrameListEntry) - 1;
-            auto records = store.list_chunks(account, token, limit, held_by);
-            RawstdUUID last_id{};
-            bool have_last = false;
-            for (size_t i = 0; i < records.size();) {
-                size_t j = i + 1;
-                while (j < records.size() &&
-                       rawstd_uuid_cmp(&records[j].id, &records[i].id) == 0) {
-                    ++j;
+            co_await client->_server.run_db([&] {
+                entries.clear();
+                RawstdUUID page_token = token;
+                // Refuses an account's client another account, the nil one
+                // included.
+                auto access = store.authorize(
+                    client->_transport->peer(), head.cmd, {}, requested
+                );
+                // An account's client lists its own account whatever it asked
+                // for; anyone else lists the scope it asked for.
+                std::optional<RawstdUUID> account;
+                if (access.account) {
+                    account = access.account;
+                } else if (scoped) {
+                    account = uuid_of(payload.account_id);
                 }
-                const RawstdUUID& group_id = records[i].id;
-                if (client->_transport->peer() &&
-                    client->_transport->peer()->type() ==
-                        rawtls::Type::account &&
-                    !(client->_transport->peer()->permissions().mask(
-                          group_id.bytes
-                      ) &
-                      RAWSTOR_PERM_READ)) {
+                // Cap LIST responses at 64 MiB (matching the client wire limit)
+                // on ID boundaries so large pages paginate cleanly via the
+                // resume cursor.
+                constexpr size_t max_list_entries =
+                    (1ULL << 26) / sizeof(RawstorFrameListEntry) - 1;
+                auto records =
+                    store.list_chunks(account, page_token, limit, held_by);
+                RawstdUUID last_id{};
+                bool have_last = false;
+                for (size_t i = 0; i < records.size();) {
+                    size_t j = i + 1;
+                    while (j < records.size() &&
+                           rawstd_uuid_cmp(&records[j].id, &records[i].id) ==
+                               0) {
+                        ++j;
+                    }
+                    const RawstdUUID& group_id = records[i].id;
+                    if (client->_transport->peer() &&
+                        client->_transport->peer()->type() ==
+                            rawtls::Type::account &&
+                        !(client->_transport->peer()->permissions().mask(
+                              group_id.bytes
+                          ) &
+                          RAWSTOR_PERM_READ)) {
+                        last_id = group_id;
+                        have_last = true;
+                        i = j;
+                        continue;
+                    }
+                    size_t group_rows = j - i;
+                    if (group_rows > max_list_entries) {
+                        RAWSTD_THROW_SYSTEM_ERROR(EMSGSIZE);
+                    }
+                    if (entries.size() + group_rows > max_list_entries) {
+                        if (!have_last) {
+                            RAWSTD_THROW_SYSTEM_ERROR(EMSGSIZE);
+                        }
+                        page_token = last_id;
+                        break;
+                    }
+                    for (size_t k = i; k < j; ++k) {
+                        const auto& record = records[k];
+                        RawstorFrameListEntry entry{};
+                        memcpy(entry.id, record.id.bytes, sizeof(entry.id));
+                        memcpy(
+                            entry.account_id, record.account.bytes,
+                            sizeof(entry.account_id)
+                        );
+                        entry.chunk_offset = record.offset;
+                        entry.type = record.type;
+                        entries.push_back(entry);
+                    }
                     last_id = group_id;
                     have_last = true;
                     i = j;
-                    continue;
                 }
-                size_t group_rows = j - i;
-                if (group_rows > max_list_entries) {
-                    RAWSTD_THROW_SYSTEM_ERROR(EMSGSIZE);
-                }
-                if (entries.size() + group_rows > max_list_entries) {
-                    if (!have_last) {
-                        RAWSTD_THROW_SYSTEM_ERROR(EMSGSIZE);
-                    }
-                    token = last_id;
-                    break;
-                }
-                for (size_t k = i; k < j; ++k) {
-                    const auto& record = records[k];
-                    RawstorFrameListEntry entry{};
-                    memcpy(entry.id, record.id.bytes, sizeof(entry.id));
-                    memcpy(
-                        entry.account_id, record.account.bytes,
-                        sizeof(entry.account_id)
-                    );
-                    entry.chunk_offset = record.offset;
-                    entry.type = record.type;
-                    entries.push_back(entry);
-                }
-                last_id = group_id;
-                have_last = true;
-                i = j;
-            }
-            RawstorFrameListEntry cursor{};
-            memcpy(cursor.id, token.bytes, sizeof(cursor.id));
-            entries.push_back(cursor);
-            res = entries.size() * sizeof(RawstorFrameListEntry);
+                RawstorFrameListEntry cursor{};
+                memcpy(cursor.id, page_token.bytes, sizeof(cursor.id));
+                entries.push_back(cursor);
+                res = entries.size() * sizeof(RawstorFrameListEntry);
+            });
         } catch (const std::system_error& e) {
             res = -e.code().value();
         }
@@ -841,33 +902,40 @@ rawstd::Task<void> Client::_dispatch(
         int32_t res = 0;
         std::vector<unsigned char> data;
         try {
-            auto access =
-                store.authorize(client->_transport->peer(), head.cmd, {}, {});
-            auto page = store.list_locations(token, limit);
-            RawstorFrameLocationPage header{};
-            memcpy(header.token, token.bytes, sizeof(header.token));
-            data.resize(sizeof(header));
-            memcpy(data.data(), &header, sizeof(header));
-            for (const rawstor::mdsserver::TopologyOST& ost : page) {
-                // As a URI prints, without the password its user information
-                // may carry: a list of locations is not a way to a secret.
-                const std::string location = rawstd::URI(ost.location).str();
-                if (location.size() > UINT16_MAX) {
+            co_await client->_server.run_db([&] {
+                data.clear();
+                RawstdUUID page_token = token;
+                auto access = store.authorize(
+                    client->_transport->peer(), head.cmd, {}, {}
+                );
+                auto page = store.list_locations(page_token, limit);
+                RawstorFrameLocationPage header{};
+                memcpy(header.token, page_token.bytes, sizeof(header.token));
+                data.resize(sizeof(header));
+                memcpy(data.data(), &header, sizeof(header));
+                for (const rawstor::mdsserver::TopologyOST& ost : page) {
+                    // As a URI prints, without the password its user
+                    // information may carry: a list of locations is not a way
+                    // to a secret.
+                    const std::string location =
+                        rawstd::URI(ost.location).str();
+                    if (location.size() > UINT16_MAX) {
+                        RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
+                    }
+                    RawstorFrameLocationEntry entry{};
+                    entry.location_len = static_cast<uint16_t>(location.size());
+                    const size_t at = data.size();
+                    data.resize(at + sizeof(entry) + location.size());
+                    memcpy(data.data() + at, &entry, sizeof(entry));
+                    memcpy(
+                        data.data() + at + sizeof(entry), location.data(),
+                        location.size()
+                    );
+                }
+                if (data.size() > INT32_MAX) {
                     RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
                 }
-                RawstorFrameLocationEntry entry{};
-                entry.location_len = static_cast<uint16_t>(location.size());
-                const size_t at = data.size();
-                data.resize(at + sizeof(entry) + location.size());
-                memcpy(data.data() + at, &entry, sizeof(entry));
-                memcpy(
-                    data.data() + at + sizeof(entry), location.data(),
-                    location.size()
-                );
-            }
-            if (data.size() > INT32_MAX) {
-                RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
-            }
+            });
         } catch (const std::system_error& e) {
             res = -e.code().value();
         }
@@ -887,25 +955,30 @@ rawstd::Task<void> Client::_dispatch(
         int32_t res = 0;
         std::vector<unsigned char> data;
         try {
-            auto access = store.authorize(
-                client->_transport->peer(), head.cmd,
-                uuid_of(payload.object_id), {}
-            );
-            std::vector<RawstdUUID> ids =
-                store.list_versions(uuid_of(payload.object_id));
-            constexpr size_t max_list_versions_bytes = 1ULL << 26;
-            if (ids.size() >
-                max_list_versions_bytes / sizeof(RawstorFrameVersionEntry)) {
-                RAWSTD_THROW_SYSTEM_ERROR(EMSGSIZE);
-            }
-            data.resize(ids.size() * sizeof(RawstorFrameVersionEntry));
-            for (size_t i = 0; i < ids.size(); ++i) {
-                RawstorFrameVersionEntry entry{};
-                memcpy(
-                    entry.version_id, ids[i].bytes, sizeof(entry.version_id)
+            co_await client->_server.run_db([&] {
+                data.clear();
+                auto access = store.authorize(
+                    client->_transport->peer(), head.cmd,
+                    uuid_of(payload.object_id), {}
                 );
-                memcpy(data.data() + i * sizeof(entry), &entry, sizeof(entry));
-            }
+                std::vector<RawstdUUID> ids =
+                    store.list_versions(uuid_of(payload.object_id));
+                constexpr size_t max_list_versions_bytes = 1ULL << 26;
+                if (ids.size() > max_list_versions_bytes /
+                                     sizeof(RawstorFrameVersionEntry)) {
+                    RAWSTD_THROW_SYSTEM_ERROR(EMSGSIZE);
+                }
+                data.resize(ids.size() * sizeof(RawstorFrameVersionEntry));
+                for (size_t i = 0; i < ids.size(); ++i) {
+                    RawstorFrameVersionEntry entry{};
+                    memcpy(
+                        entry.version_id, ids[i].bytes, sizeof(entry.version_id)
+                    );
+                    memcpy(
+                        data.data() + i * sizeof(entry), &entry, sizeof(entry)
+                    );
+                }
+            });
         } catch (const std::system_error& e) {
             res = -e.code().value();
         }
@@ -925,14 +998,32 @@ rawstd::Task<void> Client::_dispatch(
         int32_t res = 0;
         std::vector<unsigned char> data;
         try {
-            auto access = store.authorize(
-                client->_transport->peer(), head.cmd, uuid_of(payload.id), {},
-                uuid_of(payload.idempotency_key)
-            );
-            ObjectLayout layout = store.remove(
-                uuid_of(payload.idempotency_key), uuid_of(payload.id)
-            );
-            data = encode_object_layout(*store.topology(), layout);
+            co_await client->_server.run_db([&] {
+                auto access = store.authorize(
+                    client->_transport->peer(), head.cmd, uuid_of(payload.id),
+                    {}, uuid_of(payload.idempotency_key)
+                );
+                ObjectLayout layout = store.remove(
+                    uuid_of(payload.idempotency_key), uuid_of(payload.id)
+                );
+                auto topo = store.cached_topology();
+                bool complete = true;
+                for (const auto& chunk : layout.chunks) {
+                    for (const auto& slot : chunk) {
+                        if (ost_location(*topo, slot.ost_id).empty()) {
+                            complete = false;
+                            break;
+                        }
+                    }
+                    if (!complete) {
+                        break;
+                    }
+                }
+                if (!complete) {
+                    topo = store.topology();
+                }
+                data = encode_object_layout(*topo, layout);
+            });
         } catch (const std::system_error& e) {
             res = -e.code().value();
         }
@@ -951,13 +1042,16 @@ rawstd::Task<void> Client::_dispatch(
         co_await recv_all(stream, &payload, sizeof(payload));
         int32_t res = 0;
         try {
-            auto access = store.authorize(
-                client->_transport->peer(), head.cmd, uuid_of(payload.id), {}
-            );
-            store.begin_version(
-                uuid_of(payload.idempotency_key), uuid_of(payload.id),
-                uuid_of(payload.version_id)
-            );
+            co_await client->_server.run_db([&] {
+                auto access = store.authorize(
+                    client->_transport->peer(), head.cmd, uuid_of(payload.id),
+                    {}
+                );
+                store.begin_version(
+                    uuid_of(payload.idempotency_key), uuid_of(payload.id),
+                    uuid_of(payload.version_id)
+                );
+            });
         } catch (const std::system_error& e) {
             res = -e.code().value();
         }
@@ -969,9 +1063,12 @@ rawstd::Task<void> Client::_dispatch(
         co_await recv_all(stream, &payload, sizeof(payload));
         int authorization_error = 0;
         try {
-            auto access = store.authorize(
-                client->_transport->peer(), head.cmd, uuid_of(payload.id)
-            );
+            co_await client->_server.run_db([&] {
+                auto access = store.authorize(
+                    client->_transport->peer(), head.cmd, uuid_of(payload.id),
+                    std::nullopt, {}, std::nullopt, /*lock_row=*/false
+                );
+            });
         } catch (const std::system_error& e) {
             authorization_error = e.code().value();
         }
@@ -997,9 +1094,6 @@ rawstd::Task<void> Client::_dispatch(
         int32_t res = 0;
         RawstorFrameObjVersionCommittedPayload out{};
         try {
-            auto access = store.authorize(
-                client->_transport->peer(), head.cmd, uuid_of(payload.id), {}
-            );
             std::vector<VersionMember> members;
             members.reserve(wire_members.size());
             for (const RawstorFrameObjVersionMemberPayload& m : wire_members) {
@@ -1011,10 +1105,16 @@ rawstd::Task<void> Client::_dispatch(
                     }
                 );
             }
-            out.revision = store.commit_version(
-                uuid_of(payload.idempotency_key), uuid_of(payload.id),
-                uuid_of(payload.version_id), members
-            );
+            co_await client->_server.run_db([&] {
+                auto access = store.authorize(
+                    client->_transport->peer(), head.cmd, uuid_of(payload.id),
+                    {}
+                );
+                out.revision = store.commit_version(
+                    uuid_of(payload.idempotency_key), uuid_of(payload.id),
+                    uuid_of(payload.version_id), members
+                );
+            });
         } catch (const std::system_error& e) {
             res = -e.code().value();
         }
@@ -1033,30 +1133,34 @@ rawstd::Task<void> Client::_dispatch(
         int32_t res = 0;
         std::vector<unsigned char> data;
         try {
-            auto access = store.authorize(
-                client->_transport->peer(), head.cmd, uuid_of(payload.id), {}
-            );
-            if (payload.val) {
-                RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
-            }
-            std::vector<VersionMember> members = store.remove_version(
-                uuid_of(payload.idempotency_key), uuid_of(payload.id),
-                uuid_of(payload.version_id)
-            );
-            data.resize(
-                members.size() * sizeof(RawstorFrameObjVersionMemberPayload)
-            );
-            RawstorFrameObjVersionMemberPayload* out =
-                reinterpret_cast<RawstorFrameObjVersionMemberPayload*>(
-                    data.data()
+            co_await client->_server.run_db([&] {
+                data.clear();
+                auto access = store.authorize(
+                    client->_transport->peer(), head.cmd, uuid_of(payload.id),
+                    {}
                 );
-            for (size_t i = 0; i < members.size(); ++i) {
-                out[i].logical_index = members[i].logical_index;
-                memcpy(
-                    out[i].ost_id, members[i].ost_id.bytes,
-                    sizeof(out[i].ost_id)
+                if (payload.val) {
+                    RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+                }
+                std::vector<VersionMember> members = store.remove_version(
+                    uuid_of(payload.idempotency_key), uuid_of(payload.id),
+                    uuid_of(payload.version_id)
                 );
-            }
+                data.resize(
+                    members.size() * sizeof(RawstorFrameObjVersionMemberPayload)
+                );
+                RawstorFrameObjVersionMemberPayload* out =
+                    reinterpret_cast<RawstorFrameObjVersionMemberPayload*>(
+                        data.data()
+                    );
+                for (size_t i = 0; i < members.size(); ++i) {
+                    out[i].logical_index = members[i].logical_index;
+                    memcpy(
+                        out[i].ost_id, members[i].ost_id.bytes,
+                        sizeof(out[i].ost_id)
+                    );
+                }
+            });
         } catch (const std::system_error& e) {
             res = -e.code().value();
         }
@@ -1084,40 +1188,42 @@ rawstd::Task<void> Client::_dispatch(
         int32_t res = 0;
         std::vector<unsigned char> data;
         try {
-            auto access = store.authorize(
-                client->_transport->peer(), head.cmd, uuid_of(payload.id), {},
-                {}, static_cast<OperationType>(payload.type)
-            );
-            Operation ask;
-            ask.object = uuid_of(payload.id);
-            ask.id = uuid_of(payload.operation_id);
-            ask.from = uuid_of(payload.from_ost);
-            ask.to = uuid_of(payload.to_ost);
-            // Before a location is looked for: the answer of an operation
-            // that names none must not tell which exist.
-            if ((!from.empty() || !to.empty()) &&
-                payload.type != RAWSTOR_OBJ_OPERATION_MIGRATE &&
-                payload.type != RAWSTOR_OBJ_OPERATION_DRAIN) {
-                RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
-            }
-            if (!from.empty()) {
-                if (!rawstd_uuid_is_nil(&ask.from)) {
+            co_await client->_server.run_db([&] {
+                auto access = store.authorize(
+                    client->_transport->peer(), head.cmd, uuid_of(payload.id),
+                    {}, {}, static_cast<OperationType>(payload.type)
+                );
+                Operation ask;
+                ask.object = uuid_of(payload.id);
+                ask.id = uuid_of(payload.operation_id);
+                ask.from = uuid_of(payload.from_ost);
+                ask.to = uuid_of(payload.to_ost);
+                // Before a location is looked for: the answer of an operation
+                // that names none must not tell which exist.
+                if ((!from.empty() || !to.empty()) &&
+                    payload.type != RAWSTOR_OBJ_OPERATION_MIGRATE &&
+                    payload.type != RAWSTOR_OBJ_OPERATION_DRAIN) {
                     RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
                 }
-                ask.from = store.entry_at(from, ask.object, true);
-            }
-            if (!to.empty()) {
-                if (!rawstd_uuid_is_nil(&ask.to)) {
-                    RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+                if (!from.empty()) {
+                    if (!rawstd_uuid_is_nil(&ask.from)) {
+                        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+                    }
+                    ask.from = store.entry_at(from, ask.object, true);
                 }
-                ask.to = store.entry_at(to, ask.object, false);
-            }
-            ask.type = static_cast<OperationType>(payload.type);
-            ask.width = payload.width;
-            ask.size = payload.size;
-            data = encode_operation(
-                store.operation_start(uuid_of(payload.idempotency_key), ask)
-            );
+                if (!to.empty()) {
+                    if (!rawstd_uuid_is_nil(&ask.to)) {
+                        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+                    }
+                    ask.to = store.entry_at(to, ask.object, false);
+                }
+                ask.type = static_cast<OperationType>(payload.type);
+                ask.width = payload.width;
+                ask.size = payload.size;
+                data = encode_operation(
+                    store.operation_start(uuid_of(payload.idempotency_key), ask)
+                );
+            });
         } catch (const std::system_error& e) {
             res = -e.code().value();
         }
@@ -1137,14 +1243,17 @@ rawstd::Task<void> Client::_dispatch(
         int32_t res = 0;
         std::vector<unsigned char> data;
         try {
-            auto access = store.authorize(
-                client->_transport->peer(), head.cmd, uuid_of(payload.id), {}
-            );
-            data = encode_plan(store.plan_create(
-                uuid_of(payload.idempotency_key), uuid_of(payload.id),
-                payload.offset, uuid_of(payload.operation_id),
-                uuid_of(payload.owner)
-            ));
+            co_await client->_server.run_db([&] {
+                auto access = store.authorize(
+                    client->_transport->peer(), head.cmd, uuid_of(payload.id),
+                    {}
+                );
+                data = encode_plan(store.plan_create(
+                    uuid_of(payload.idempotency_key), uuid_of(payload.id),
+                    payload.offset, uuid_of(payload.operation_id),
+                    uuid_of(payload.owner)
+                ));
+            });
         } catch (const std::system_error& e) {
             res = -e.code().value();
         }
@@ -1171,22 +1280,28 @@ rawstd::Task<void> Client::_dispatch(
                 client->_transport->peer(), ost
             );
             const RawstdUUID plan_id = uuid_of(payload.plan_id);
-            if (head.cmd == RAWSTOR_CMD_OST_RELEASED) {
-                store.plan_released(plan_id, ost);
-            } else {
-                for (const rawstor::OstRelease& release : store.ost_releases(
-                         ost, plan_id, payload.flags & RAWSTOR_OST_RELEASE_ONE,
-                         RAWSTOR_OST_RELEASE_PAGE
-                     )) {
-                    RawstorFrameOstReleaseEntry out{};
-                    memcpy(
-                        out.plan_id, release.plan_id.bytes, sizeof(out.plan_id)
-                    );
-                    memcpy(out.id, release.id.bytes, sizeof(out.id));
-                    out.offset = release.offset;
-                    append(data, &out, sizeof(out));
+            co_await client->_server.run_db_high([&] {
+                data.clear();
+                if (head.cmd == RAWSTOR_CMD_OST_RELEASED) {
+                    store.plan_released(plan_id, ost);
+                } else {
+                    for (const rawstor::OstRelease& release :
+                         store.ost_releases(
+                             ost, plan_id,
+                             payload.flags & RAWSTOR_OST_RELEASE_ONE,
+                             RAWSTOR_OST_RELEASE_PAGE
+                         )) {
+                        RawstorFrameOstReleaseEntry out{};
+                        memcpy(
+                            out.plan_id, release.plan_id.bytes,
+                            sizeof(out.plan_id)
+                        );
+                        memcpy(out.id, release.id.bytes, sizeof(out.id));
+                        out.offset = release.offset;
+                        append(data, &out, sizeof(out));
+                    }
                 }
-            }
+            });
         } catch (const std::system_error& e) {
             res = -e.code().value();
         }
@@ -1285,17 +1400,19 @@ rawstd::Task<void> Client::_dispatch(
         int32_t res = 0;
         std::vector<unsigned char> data;
         try {
-            // A plan's requests are allowed to whoever may manage its object;
-            // an unknown plan has none.
-            RawstdUUID object = uuid_of(payload.id);
-            if (names_plan(head.cmd)) {
-                const std::optional<Plan> plan = store.find_plan(object);
-                object = plan ? plan->object : RawstdUUID{};
-            }
-            auto access = store.authorize(
-                client->_transport->peer(), head.cmd, object, {}
-            );
-            data = serve_change(store, head.cmd, payload);
+            co_await client->_server.run_db([&] {
+                // A plan's requests are allowed to whoever may manage its
+                // object; an unknown plan has none.
+                RawstdUUID object = uuid_of(payload.id);
+                if (names_plan(head.cmd)) {
+                    const std::optional<Plan> plan = store.find_plan(object);
+                    object = plan ? plan->object : RawstdUUID{};
+                }
+                auto access = store.authorize(
+                    client->_transport->peer(), head.cmd, object, {}
+                );
+                data = serve_change(store, head.cmd, payload);
+            });
         } catch (const std::system_error& e) {
             res = -e.code().value();
         }
