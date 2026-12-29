@@ -16,13 +16,16 @@
 #include <rawstor/protocol.h>
 #include <rawstor/target.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace rawstor {
@@ -200,6 +203,15 @@ struct VersionMember {
     RawstdUUID revision{};
 };
 
+/* A self-hosted system object (e.g. PolarDB-MDS meta_obj / data_obj) stored
+ * on shared cluster OSTs and protected from client mutations. */
+struct SystemObjectSpec {
+    RawstdUUID id{};
+    uint64_t logical_size = 0;
+    std::vector<RawstdUUID> ost_ids;
+    std::vector<std::string> ost_locations;
+};
+
 // What reconstruct() knows of a version id (store.cpp).
 struct SavedVersion;
 struct ScannedVersion;
@@ -242,10 +254,30 @@ private:
         bool reported_disagreement = false;
     };
 
-    // Serializes every public call: one database connection shared by every
-    // worker thread and the local registration state.
+    // Serializes every public call on single-connection backends (SQLite).
+    // Concurrent backends (PostgreSQL / PolarDB) use the connection pool below
+    // and only take `_state_mutex` around in-memory maps.
     std::recursive_mutex _mutex;
+    std::string _uri;
+    bool _concurrent_db = false;
     std::unique_ptr<db::Database> _db;
+    std::mutex _pool_mu;
+    std::vector<std::unique_ptr<db::Database>> _pool;
+    std::shared_mutex _sweep_mu;
+    mutable std::shared_mutex _state_mutex;
+    std::atomic<uint64_t> _leader_epoch{0};
+    std::atomic<bool> _fenced{false};
+
+    class DbLease;
+    db::Database& _conn();
+    std::unique_ptr<db::Database> _borrow_conn();
+    void _return_conn(std::unique_ptr<db::Database> conn) noexcept;
+    void _lock_object(const RawstdUUID& id);
+    void _lock_plan_object(const RawstdUUID& plan_id);
+    void _apply_system_objects_in_tx(
+        const std::vector<SystemObjectSpec>& objects, bool replace_existing
+    );
+
     Opts _opts;
     // How long a registration keeps an OST available: three heartbeats.
     Clock::duration _lease;
@@ -256,10 +288,17 @@ private:
     std::unordered_map<std::string, Seen> _seen;
     // The witness this MDS hosts itself, nil for none: always available.
     RawstdUUID _local_witness{};
-    bool _reconstructing = false;
+    std::atomic<bool> _reconstructing{false};
     BallotBox _ballots;
     std::unordered_map<std::string, Digests> _digests;
     std::function<void(const TopologyOST&)> _on_disagreement;
+    std::unordered_set<std::string> _system_objects;
+    std::vector<SystemObjectSpec> _system_object_specs;
+    mutable std::shared_ptr<const Topology> _topology_cache;
+    uint64_t _topology_gen = 0;
+
+    bool _is_system_object(const RawstdUUID& id) const;
+    void _invalidate_topology_cache() noexcept;
 
     // The caller holds _mutex.
     void _insert_version_hold(
@@ -297,14 +336,16 @@ private:
     MembershipRecord
     _record(const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision);
     // The caller holds _mutex, and a transaction when it stores.
-    RawstorObjectMeta _load_witness(const RawstdUUID& id, uint64_t offset);
+    RawstorObjectMeta _load_witness(
+        const RawstdUUID& id, uint64_t offset, bool for_update = false
+    );
     void _store_witness(
         const RawstdUUID& id, uint64_t offset, const RawstorObjectMeta& meta
     );
 
 public:
     struct Access {
-        std::unique_lock<std::recursive_mutex> lock;
+        std::shared_ptr<DbLease> lease;
         uint32_t permissions;
         // The account an account's client is, none for any other peer.
         std::optional<RawstdUUID> account;
@@ -318,7 +359,8 @@ public:
         const RawstdUUID& object = {},
         const std::optional<RawstdUUID>& account = std::nullopt,
         const RawstdUUID& mutation = {},
-        const std::optional<OperationType>& operation_type = std::nullopt
+        const std::optional<OperationType>& operation_type = std::nullopt,
+        bool lock_row = true
     );
 
     Access authorize_witness(
@@ -415,6 +457,7 @@ public:
 
     /* A snapshot of the database topology at the time of this call. */
     std::shared_ptr<const Topology> topology();
+    std::shared_ptr<const Topology> cached_topology();
 
     const Opts& opts() const noexcept { return _opts; }
 
@@ -483,6 +526,24 @@ public:
      * idempotency_key was recorded for a different call). A nil idempotency_key
      * opts out. Records are dropped after a day.
      */
+
+    // Thread-local retryable DB contention state (PG 40001/40P01/55P03).
+    static void clear_retryable_db_error() noexcept;
+    static bool consume_retryable_db_error() noexcept;
+
+    // Configures database-level leader epoch fencing on every write transaction
+    // (0 disables epoch checks for standalone / SQLite deployments).
+    void set_leader_epoch(uint64_t epoch);
+
+    // Immediately fences this store instance on HA demotion, failing new DB
+    // leases with ESTALE and dropping idle pooled connections.
+    void fence();
+
+    /*
+     * Registers and mutation-guards self-hosted system objects (such as
+     * PolarDB-MDS meta_obj/data_obj) residing on shared cluster OSTs.
+     */
+    void register_system_objects(const std::vector<SystemObjectSpec>& objects);
 
     /*
      * Places every chunk up front; the backends stay sparse. The object's
@@ -743,6 +804,7 @@ public:
 
     BallotBox& ballots() noexcept { return _ballots; }
     bool local_witness(const RawstdUUID& ost) const noexcept {
+        std::shared_lock<std::shared_mutex> sl(_state_mutex);
         return rawstd_uuid_cmp(&ost, &_local_witness) == 0;
     }
 

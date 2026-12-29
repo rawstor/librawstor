@@ -123,21 +123,159 @@ void publish_settled(
     }
 }
 
+const std::string& chunks_batch_sql(size_t batch) {
+    static const std::unordered_map<size_t, std::string> cache = [] {
+        std::unordered_map<size_t, std::string> m;
+        for (size_t b : {1u, 2u, 3u, 4u, 6u, 8u, 12u, 16u, 32u}) {
+            std::string s =
+                "INSERT INTO chunks"
+                " (object_id, offset, revision, phase, plan_id, published)"
+                " VALUES ";
+            for (size_t i = 0; i < b; ++i) {
+                if (i > 0) {
+                    s += ',';
+                }
+                s += "(?, ?, ?, ?, ?, 1)";
+            }
+            s += ';';
+            m.emplace(b, std::move(s));
+        }
+        return m;
+    }();
+    return cache.at(batch);
+}
+
+const std::string& slots_batch_sql(size_t batch) {
+    static const std::unordered_map<size_t, std::string> cache = [] {
+        std::unordered_map<size_t, std::string> m;
+        for (size_t b : {1u, 2u, 3u, 4u, 6u, 8u, 12u, 16u, 32u}) {
+            std::string s = "INSERT INTO slots"
+                            " (object_id, offset, revision, slot_index, ost_id,"
+                            " member_role, voter, prev_voter)"
+                            " VALUES ";
+            for (size_t i = 0; i < b; ++i) {
+                if (i > 0) {
+                    s += ',';
+                }
+                s += "(?, ?, ?, ?, ?, ?, 1, 0)";
+            }
+            s += ';';
+            m.emplace(b, std::move(s));
+        }
+        return m;
+    }();
+    return cache.at(batch);
+}
+
+size_t pick_batch_size(size_t remaining) noexcept {
+    static constexpr size_t sizes[] = {32, 16, 12, 8, 6, 4, 3, 2, 1};
+    for (size_t s : sizes) {
+        if (remaining >= s) {
+            return s;
+        }
+    }
+    return 1;
+}
+
 void insert_chunks(
     Database& db, const rawstor::mdsserver::Topology& topology,
     const rawstor::mdsserver::ObjectDescriptor& descriptor,
     uint64_t first_index, uint64_t end_index,
     const RawstdUUID& plan_id = RawstdUUID{}
 ) {
-    for (uint64_t index = first_index; index < end_index; ++index) {
-        std::vector<rawstor::mdsserver::PlacementSlot> slots =
-            rawstor::mdsserver::place_chunk(
-                topology, descriptor.id, index, descriptor.policy
-            );
-        publish_settled(
-            db, descriptor.id, index * descriptor.chunk_size, slots,
-            descriptor.policy.width, plan_id
-        );
+    if (first_index >= end_index) {
+        return;
+    }
+    struct ChunkRow {
+        uint64_t offset;
+        RawstdUUID revision;
+    };
+    struct SlotRow {
+        size_t chunk_pos;
+        uint8_t slot_index;
+        RawstdUUID ost_id;
+        uint64_t member_role;
+    };
+
+    // Process in bounded windows so large objects with small chunk sizes do
+    // not materialize the entire layout in memory at once.
+    constexpr uint64_t kChunkWindow = 512;
+    std::vector<ChunkRow> chunks;
+    std::vector<SlotRow> slots;
+
+    for (uint64_t win_start = first_index; win_start < end_index;
+         win_start += kChunkWindow) {
+        const uint64_t win_end = std::min(end_index, win_start + kChunkWindow);
+        const size_t nchunks = static_cast<size_t>(win_end - win_start);
+        chunks.clear();
+        chunks.reserve(nchunks);
+        slots.clear();
+        slots.reserve(nchunks * (descriptor.policy.width + 1));
+
+        for (uint64_t index = win_start; index < win_end; ++index) {
+            RawstdUUID revision{};
+            if (rawstd_uuid7_init(&revision) != 0) {
+                RAWSTD_THROW_SYSTEM_ERROR(EIO);
+            }
+            std::vector<rawstor::mdsserver::PlacementSlot> placed =
+                rawstor::mdsserver::place_chunk(
+                    topology, descriptor.id, index, descriptor.policy
+                );
+            const size_t pos = chunks.size();
+            chunks.push_back(ChunkRow{index * descriptor.chunk_size, revision});
+            for (const rawstor::mdsserver::PlacementSlot& slot : placed) {
+                slots.push_back(
+                    SlotRow{
+                        pos,
+                        slot.slot_index,
+                        slot.ost_id,
+                        static_cast<uint64_t>(
+                            slot.slot_index < descriptor.policy.width
+                                ? RAWSTOR_MEMBER_DATA
+                                : RAWSTOR_MEMBER_WITNESS
+                        ),
+                    }
+                );
+            }
+        }
+
+        for (size_t off = 0; off < chunks.size();) {
+            const size_t batch = pick_batch_size(chunks.size() - off);
+            auto stmt = db.prepare(chunks_batch_sql(batch).c_str());
+            int p = 1;
+            for (size_t i = 0; i < batch; ++i) {
+                const ChunkRow& c = chunks[off + i];
+                stmt->bind_blob(
+                        p++, descriptor.id.bytes, sizeof(descriptor.id.bytes)
+                )
+                    .bind_int64(p++, c.offset)
+                    .bind_blob(p++, c.revision.bytes, sizeof(c.revision.bytes))
+                    .bind_int64(p++, RAWSTOR_OBJECT_PHASE_SETTLED)
+                    .bind_blob(p++, plan_id.bytes, sizeof(plan_id.bytes));
+            }
+            stmt->step();
+            off += batch;
+        }
+
+        for (size_t off = 0; off < slots.size();) {
+            const size_t batch = pick_batch_size(slots.size() - off);
+            auto stmt = db.prepare(slots_batch_sql(batch).c_str());
+            int p = 1;
+            for (size_t i = 0; i < batch; ++i) {
+                const SlotRow& s = slots[off + i];
+                const ChunkRow& c = chunks[s.chunk_pos];
+                stmt->bind_blob(
+                        p++, descriptor.id.bytes, sizeof(descriptor.id.bytes)
+                )
+                    .bind_int64(p++, c.offset)
+                    .bind_blob(p++, c.revision.bytes, sizeof(c.revision.bytes))
+                    .bind_int64(p++, s.slot_index)
+                    .bind_blob(p++, s.ost_id.bytes, sizeof(s.ost_id.bytes))
+                    .bind_int64(p++, s.member_role);
+            }
+            stmt->step();
+            off += batch;
+        }
     }
 }
 
@@ -257,9 +395,12 @@ void record_mutation(
             .step();
     }
     auto insert = db.prepare(
-        "INSERT OR REPLACE INTO applied_mutations (idempotency_key, type, "
+        "INSERT INTO applied_mutations (idempotency_key, type, "
         "id, result, created_at)"
-        " VALUES (?, ?, ?, ?, ?);"
+        " VALUES (?, ?, ?, ?, ?)"
+        " ON CONFLICT(idempotency_key) DO UPDATE SET"
+        " type = EXCLUDED.type, id = EXCLUDED.id,"
+        " result = EXCLUDED.result, created_at = EXCLUDED.created_at;"
     );
     insert->bind_blob(1, idempotency_key.bytes, sizeof(idempotency_key.bytes))
         .bind_int64(2, static_cast<uint64_t>(type))
@@ -373,7 +514,7 @@ bool plan_in_flight(Database& db, const RawstdUUID& object) {
         "SELECT 1 FROM plans WHERE object_id = ?"
         " AND state IN (1, 2) UNION ALL"
         " SELECT 1 FROM chunks WHERE object_id = ?"
-        " AND published AND phase != ? LIMIT 1;"
+        " AND published <> 0 AND phase != ? LIMIT 1;"
     );
     select->bind_blob(1, object.bytes, sizeof(object.bytes))
         .bind_blob(2, object.bytes, sizeof(object.bytes))
@@ -389,7 +530,7 @@ bool plan_in_flight(Database& db, const RawstdUUID& object) {
 #define SQL_IN_LAYOUT                                                          \
     "(s.revision = zeroblob(16) OR EXISTS (SELECT 1 FROM chunks c"             \
     " WHERE c.object_id = s.object_id AND c.offset = s.offset"                 \
-    " AND c.revision = s.revision AND c.published))"
+    " AND c.revision = s.revision AND c.published <> 0))"
 
 std::unique_ptr<Statement>
 select_members_on(Database& db, const RawstdUUID& ost) {
@@ -452,8 +593,216 @@ std::string key_of(const RawstdUUID& id) {
 namespace rawstor {
 namespace mdsserver {
 
+namespace {
+
+thread_local db::Database* tl_active_db = nullptr;
+
+bool is_mutating_object_command(RawstorCommandType cmd) noexcept {
+    switch (cmd) {
+    case RAWSTOR_CMD_OBJ_REMOVE:
+    case RAWSTOR_CMD_OBJ_TRANSFER:
+    case RAWSTOR_CMD_OBJ_BEGIN_VERSION:
+    case RAWSTOR_CMD_OBJ_COMMIT_VERSION:
+    case RAWSTOR_CMD_OBJ_REMOVE_VERSION:
+    case RAWSTOR_CMD_OBJ_OPERATION_START:
+    case RAWSTOR_CMD_OBJ_OPERATION_ABORT:
+    case RAWSTOR_CMD_OBJ_OPERATION_FINISH:
+    case RAWSTOR_CMD_OBJ_PLAN_CREATE:
+    case RAWSTOR_CMD_OBJ_PLAN_RENEW:
+    case RAWSTOR_CMD_OBJ_PLAN_PUBLISH:
+    case RAWSTOR_CMD_OBJ_PLAN_CLOSE:
+    case RAWSTOR_CMD_OBJ_PLAN_ABORT:
+    case RAWSTOR_CMD_OBJ_PLAN_RELEASED:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool is_read_object_command(RawstorCommandType cmd) noexcept {
+    switch (cmd) {
+    case RAWSTOR_CMD_RESOLVE_OBJECT:
+    case RAWSTOR_CMD_RESOLVE_MEMBERSHIP:
+    case RAWSTOR_CMD_LIST_VERSIONS:
+    case RAWSTOR_CMD_OBJ_PLAN_RELEASES:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool is_mutating_witness_command(RawstorCommandType cmd) noexcept {
+    switch (cmd) {
+    case RAWSTOR_CMD_RELEASE:
+    case RAWSTOR_CMD_SET_OWNER:
+    case RAWSTOR_CMD_SYNC_PREPARE:
+    case RAWSTOR_CMD_SYNC_ACCEPT:
+        return true;
+    default:
+        return false;
+    }
+}
+
+} // namespace
+
+class ObjectStore::DbLease final {
+private:
+    static thread_local DbLease* tl_active_lease;
+
+    ObjectStore& _store;
+    std::unique_lock<std::recursive_mutex> _lock;
+    std::unique_ptr<db::Database> _owned;
+    db::Database* _prev_db = nullptr;
+    DbLease* _prev_lease = nullptr;
+    bool _owns_slot = false;
+
+public:
+    explicit DbLease(ObjectStore& store) : _store(store) {
+        if (!_store._concurrent_db) {
+            _lock = std::unique_lock<std::recursive_mutex>(_store._mutex);
+            return;
+        }
+        if (tl_active_lease == nullptr || &tl_active_lease->_store != &_store) {
+            _prev_db = tl_active_db;
+            _prev_lease = tl_active_lease;
+            _owned = _store._borrow_conn();
+            tl_active_db = _owned.get();
+            tl_active_lease = this;
+            _owns_slot = true;
+        }
+    }
+
+    DbLease(const DbLease&) = delete;
+    DbLease& operator=(const DbLease&) = delete;
+
+    static bool replace_if_broken() {
+        DbLease* lease = tl_active_lease;
+        if (lease == nullptr || !lease->_owned ||
+            !lease->_owned->connection_broken()) {
+            return false;
+        }
+        if (lease->_store._fenced.load(std::memory_order_acquire)) {
+            RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+        }
+        lease->_owned.reset();
+        tl_active_db = nullptr;
+        lease->_owned = Database::open(lease->_store._uri);
+        lease->_owned->set_leader_epoch(
+            lease->_store._leader_epoch.load(std::memory_order_acquire)
+        );
+        tl_active_db = lease->_owned.get();
+        return true;
+    }
+
+    ~DbLease() {
+        if (_owns_slot) {
+            if (_owned) {
+                _owned->rollback_auth_tx();
+            }
+            if (tl_active_lease == this) {
+                tl_active_db = _prev_db;
+                tl_active_lease = _prev_lease;
+            }
+            if (_owned) {
+                _store._return_conn(std::move(_owned));
+            }
+        }
+    }
+};
+
+thread_local ObjectStore::DbLease* ObjectStore::DbLease::tl_active_lease =
+    nullptr;
+
+std::unique_ptr<db::Database> ObjectStore::_borrow_conn() {
+    if (_fenced.load(std::memory_order_acquire)) {
+        RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+    }
+    const uint64_t epoch = _leader_epoch.load(std::memory_order_acquire);
+    {
+        std::lock_guard<std::mutex> lg(_pool_mu);
+        while (!_pool.empty()) {
+            auto conn = std::move(_pool.back());
+            _pool.pop_back();
+            if (conn && conn->ok()) {
+                conn->set_leader_epoch(epoch);
+                return conn;
+            }
+        }
+    }
+    auto conn = Database::open(_uri);
+    conn->set_leader_epoch(epoch);
+    return conn;
+}
+
+void ObjectStore::_return_conn(std::unique_ptr<db::Database> conn) noexcept {
+    if (!conn || !conn->ok() || _fenced.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::lock_guard<std::mutex> lg(_pool_mu);
+    if (_pool.size() < 128) {
+        _pool.push_back(std::move(conn));
+    }
+}
+
+void ObjectStore::set_leader_epoch(uint64_t epoch) {
+    _leader_epoch.store(epoch, std::memory_order_release);
+    if (_concurrent_db) {
+        std::lock_guard<std::mutex> lg(_pool_mu);
+        for (auto& conn : _pool) {
+            if (conn) {
+                conn->set_leader_epoch(epoch);
+            }
+        }
+    } else if (_db) {
+        std::lock_guard<std::recursive_mutex> lg(_mutex);
+        _db->set_leader_epoch(epoch);
+    }
+}
+
+void ObjectStore::fence() {
+    _fenced.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> lg(_pool_mu);
+    _pool.clear();
+}
+
+void ObjectStore::_lock_object(const RawstdUUID& id) {
+    if (!_concurrent_db || rawstd_uuid_is_nil(&id)) {
+        return;
+    }
+    auto lock =
+        _conn().prepare("SELECT 1 FROM objects WHERE id = ? FOR UPDATE;");
+    lock->bind_blob(1, id.bytes, sizeof(id.bytes));
+    (void)lock->step();
+}
+
+void ObjectStore::_lock_plan_object(const RawstdUUID& plan_id) {
+    if (!_concurrent_db || rawstd_uuid_is_nil(&plan_id)) {
+        return;
+    }
+    auto sel =
+        _conn().prepare("SELECT object_id FROM plans WHERE plan_id = ?;");
+    sel->bind_blob(1, plan_id.bytes, sizeof(plan_id.bytes));
+    if (sel->step()) {
+        RawstdUUID object_id{};
+        sel->column_uuid(0, &object_id);
+        _lock_object(object_id);
+    }
+}
+
+db::Database& ObjectStore::_conn() {
+    if (_concurrent_db) {
+        if (tl_active_db == nullptr) {
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        }
+        return *tl_active_db;
+    }
+    return *_db;
+}
+
 ObjectStore::ObjectStore(const std::string& uri, const Opts& opts) :
     _mutex(),
+    _uri(uri),
+    _concurrent_db(false),
     _db(),
     _opts(opts),
     _lease(std::chrono::milliseconds(uint64_t{opts.heartbeat_interval} * 3)),
@@ -463,16 +812,22 @@ ObjectStore::ObjectStore(const std::string& uri, const Opts& opts) :
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
     _db = Database::open(uri);
-    Transaction tx(*_db);
-    uint64_t version = _db->schema_version();
-    if (version == 0) {
-        _db->init_schema();
-        _db->set_schema_version(SCHEMA_VERSION);
-    } else if (version != SCHEMA_VERSION) {
-        rawstd_error("MDS store has an unsupported layout\n");
-        RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+    {
+        Transaction tx(*_db);
+        uint64_t version = _db->schema_version();
+        if (version == 0) {
+            _db->init_schema();
+            _db->set_schema_version(SCHEMA_VERSION);
+        } else if (version != SCHEMA_VERSION) {
+            rawstd_error("MDS store has an unsupported layout\n");
+            RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
+        }
+        tx.commit();
     }
-    tx.commit();
+    if (_db->supports_concurrency()) {
+        _concurrent_db = true;
+        _pool.push_back(std::move(_db));
+    }
 }
 
 ObjectStore::~ObjectStore() = default;
@@ -481,11 +836,11 @@ ObjectDescriptor
 ObjectStore::_descriptor(const RawstdUUID& id, const RawstdUUID& version_id) {
     bool live = rawstd_uuid_is_nil(&version_id);
     const RawstdUUID& row_id = live ? id : version_id;
-    auto select = _db->prepare(
+    auto select = _conn().prepare(
         "SELECT logical_size, chunk_size, width, failure_domain,"
         " stripe_width, revision"
-        " FROM objects WHERE id = ? AND NOT deleted"
-        " AND CASE WHEN ? THEN origin_id IS NULL ELSE origin_id = ? END;"
+        " FROM objects WHERE id = ? AND deleted = 0"
+        " AND CASE WHEN ? <> 0 THEN origin_id IS NULL ELSE origin_id = ? END;"
     );
     select->bind_blob(1, row_id.bytes, sizeof(row_id.bytes))
         .bind_int64(2, live)
@@ -527,8 +882,8 @@ void ObjectStore::create_witness(
     if (int error = rawstor_frame_meta_encode(&record, &meta)) {
         RAWSTD_THROW_SYSTEM_ERROR(error);
     }
-    std::lock_guard<std::recursive_mutex> guard(_mutex);
-    auto stmt = _db->prepare(
+    DbLease db_lease(*this);
+    auto stmt = _conn().prepare(
         "INSERT INTO witnesses(object_id,chunk_offset,record,account_id) "
         "VALUES(?,?,?,?)"
     );
@@ -539,10 +894,15 @@ void ObjectStore::create_witness(
         .step();
 }
 
-RawstorObjectMeta
-ObjectStore::_load_witness(const RawstdUUID& id, uint64_t offset) {
-    auto stmt = _db->prepare(
-        "SELECT record FROM witnesses WHERE object_id=? AND chunk_offset=?"
+RawstorObjectMeta ObjectStore::_load_witness(
+    const RawstdUUID& id, uint64_t offset, bool for_update
+) {
+    auto stmt = _conn().prepare(
+        for_update && _concurrent_db
+            ? "SELECT record FROM witnesses WHERE object_id=? AND "
+              "chunk_offset=? FOR UPDATE"
+            : "SELECT record FROM witnesses WHERE object_id=? AND "
+              "chunk_offset=?"
     );
     stmt->bind_blob(1, id.bytes, sizeof(id.bytes)).bind_int64(2, offset);
     if (!stmt->step()) {
@@ -568,7 +928,7 @@ void ObjectStore::_store_witness(
     if (int error = rawstor_frame_meta_encode(&record, &meta)) {
         RAWSTD_THROW_SYSTEM_ERROR(error);
     }
-    auto update = _db->prepare(
+    auto update = _conn().prepare(
         "UPDATE witnesses SET record=? WHERE object_id=? AND chunk_offset=?"
     );
     update->bind_blob(1, &record, sizeof(record))
@@ -579,17 +939,20 @@ void ObjectStore::_store_witness(
 
 RawstorObjectMeta
 ObjectStore::witness_meta(const RawstdUUID& id, uint64_t offset) {
-    std::lock_guard<std::recursive_mutex> guard(_mutex);
-    return _load_witness(id, offset);
+    DbLease db_lease(*this);
+    Transaction tx(_conn(), db::TransactionMode::read);
+    RawstorObjectMeta meta = _load_witness(id, offset);
+    tx.commit();
+    return meta;
 }
 
 RawstorObjectMeta ObjectStore::sync_prepare(
     const RawstdUUID& id, uint64_t offset, const RawstorObjectBallot& ballot,
     bool& ok
 ) {
-    std::lock_guard<std::recursive_mutex> guard(_mutex);
-    Transaction tx(*_db);
-    RawstorObjectMeta meta = _load_witness(id, offset);
+    DbLease db_lease(*this);
+    Transaction tx(_conn());
+    RawstorObjectMeta meta = _load_witness(id, offset, true);
     rawstd::caspaxos::Acceptor<RawstorObjectConfig> state{
         {meta.promised.counter, meta.promised.proposer},
         {meta.accepted.counter, meta.accepted.proposer},
@@ -614,9 +977,9 @@ RawstorObjectMeta ObjectStore::sync_accept(
     if ((unsigned int)config.role > RAWSTOR_OBJECT_MEMBER_HEALING) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
-    std::lock_guard<std::recursive_mutex> guard(_mutex);
-    Transaction tx(*_db);
-    RawstorObjectMeta meta = _load_witness(id, offset);
+    DbLease db_lease(*this);
+    Transaction tx(_conn());
+    RawstorObjectMeta meta = _load_witness(id, offset, true);
     rawstd::caspaxos::Acceptor<RawstorObjectConfig> state{
         {meta.promised.counter, meta.promised.proposer},
         {meta.accepted.counter, meta.accepted.proposer},
@@ -651,30 +1014,45 @@ void ObjectStore::remove_witness(
     const RawstdUUID& id, uint64_t offset,
     const std::optional<RawstdUUID>& plan_id
 ) {
-    std::lock_guard<std::recursive_mutex> guard(_mutex);
+    DbLease db_lease(*this);
+    if (_is_system_object(id)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EPERM);
+    }
+    Transaction tx(_conn());
     if (plan_id) {
-        const RawstorObjectConfig config = witness_meta(id, offset).config;
+        const RawstorObjectConfig config =
+            _load_witness(id, offset, true).config;
         if (config.epoch != 0 &&
             memcmp(config.plan_id, plan_id->bytes, sizeof(plan_id->bytes)) !=
                 0) {
             RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
         }
     }
-    auto stmt = _db->prepare(
+    auto stmt = _conn().prepare(
         "DELETE FROM witnesses WHERE object_id=? AND chunk_offset=?"
     );
     stmt->bind_blob(1, id.bytes, sizeof(id.bytes)).bind_int64(2, offset).step();
-    if (_db->changes() == 0) {
+    if (_conn().changes() == 0) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
     }
+    tx.commit();
 }
+
+enum class RowLock { none, share, update };
 
 /* The owner of the object, none if there is no such object. */
 static std::optional<RawstdUUID>
-object_owner(Database& db, const RawstdUUID& id) {
-    auto select = db.prepare(
-        "SELECT account_id FROM objects WHERE id = ? AND origin_id IS NULL;"
-    );
+object_owner(Database& db, const RawstdUUID& id, RowLock lock = RowLock::none) {
+    const char* sql =
+        "SELECT account_id FROM objects WHERE id = ? AND origin_id IS NULL;";
+    if (lock == RowLock::update) {
+        sql = "SELECT account_id FROM objects WHERE id = ? AND origin_id IS "
+              "NULL FOR UPDATE;";
+    } else if (lock == RowLock::share) {
+        sql = "SELECT account_id FROM objects WHERE id = ? AND origin_id IS "
+              "NULL FOR SHARE;";
+    }
+    auto select = db.prepare(sql);
     select->bind_blob(1, id.bytes, sizeof(id.bytes));
     if (!select->step()) {
         return std::nullopt;
@@ -693,19 +1071,50 @@ static RawstdUUID existing_owner(Database& db, const RawstdUUID& id) {
     return *owner;
 }
 
+void ObjectStore::clear_retryable_db_error() noexcept {
+    db::Database::clear_retryable_error();
+}
+
+bool ObjectStore::consume_retryable_db_error() noexcept {
+    return db::Database::consume_retryable_error();
+}
+
 ObjectStore::Access ObjectStore::authorize(
     const rawtls::SpiffeId* peer, RawstorCommandType command,
     const RawstdUUID& object, const std::optional<RawstdUUID>& account,
     const RawstdUUID& mutation,
-    const std::optional<OperationType>& operation_type
+    const std::optional<OperationType>& operation_type, bool lock_row
 ) {
-    Access result{
-        std::unique_lock<std::recursive_mutex>(_mutex), RAWSTOR_PERM_ALL, {}
-    };
+    Access result{std::make_shared<DbLease>(*this), RAWSTOR_PERM_ALL, {}};
     // The layout is being replaced: answered later. A control connection is
     // still acknowledged, so that an OST can connect to register.
-    if (_reconstructing && command != RAWSTOR_CMD_SET_OBJECT) {
+    if (_reconstructing.load(std::memory_order_acquire) &&
+        command != RAWSTOR_CMD_SET_OBJECT) {
         RAWSTD_THROW_SYSTEM_ERROR(EAGAIN);
+    }
+    // For concurrent PostgreSQL / PolarDB backends with authenticated peers,
+    // open an auth-scoped transaction and lock the target object row
+    // (`FOR UPDATE` for mutations, `FOR SHARE` for reads) so ownership checks
+    // and the subsequent operation execute atomically in one transaction.
+    RowLock auth_lock = RowLock::none;
+    if (lock_row && peer != nullptr && _concurrent_db &&
+        !rawstd_uuid_is_nil(&object)) {
+        if (is_mutating_object_command(command)) {
+            auth_lock = RowLock::update;
+        } else if (is_read_object_command(command)) {
+            auth_lock = RowLock::share;
+        }
+    }
+    if (auth_lock != RowLock::none) {
+        try {
+            _conn().begin_auth_tx();
+        } catch (const std::system_error& e) {
+            if (e.code().value() == EIO && DbLease::replace_if_broken()) {
+                _conn().begin_auth_tx();
+            } else {
+                throw;
+            }
+        }
     }
     if (!peer) {
         return result;
@@ -739,6 +1148,9 @@ ObjectStore::Access ObjectStore::authorize(
         case RAWSTOR_CMD_ALLOCATE:
         case RAWSTOR_CMD_RELEASE:
         case RAWSTOR_CMD_META:
+            if (auth_lock != RowLock::none) {
+                (void)object_owner(_conn(), object, auth_lock);
+            }
             return result;
         default:
             RAWSTD_THROW_SYSTEM_ERROR(EACCES);
@@ -794,16 +1206,27 @@ ObjectStore::Access ObjectStore::authorize(
         }
     }
     if (!rawstd_uuid_is_nil(&object)) {
-        std::optional<RawstdUUID> owner = object_owner(*_db, object);
+        std::optional<RawstdUUID> owner;
+        try {
+            owner = object_owner(_conn(), object, auth_lock);
+        } catch (const std::system_error& e) {
+            if (auth_lock == RowLock::none && _concurrent_db &&
+                e.code().value() == EIO && DbLease::replace_if_broken()) {
+                owner = object_owner(_conn(), object, RowLock::none);
+            } else {
+                throw;
+            }
+        }
         bool new_object = false;
         if (command == RAWSTOR_CMD_OBJ_CREATE && !owner) {
-            auto existing = _db->prepare("SELECT 1 FROM objects WHERE id=?;");
+            auto existing =
+                _conn().prepare("SELECT 1 FROM objects WHERE id=?;");
             existing->bind_blob(1, object.bytes, sizeof(object.bytes));
             new_object = !existing->step();
         }
         if (!owner && command == RAWSTOR_CMD_OBJ_REMOVE &&
             !rawstd_uuid_is_nil(&mutation)) {
-            auto removed = _db->prepare(
+            auto removed = _conn().prepare(
                 "SELECT account_id FROM removed_owners WHERE "
                 "idempotency_key=? AND id=?;"
             );
@@ -874,9 +1297,39 @@ ObjectStore::Access ObjectStore::authorize_witness(
     const rawtls::SpiffeId* peer, RawstorCommandType command,
     const RawstdUUID& object, uint64_t offset, const RawstdUUID& account
 ) {
-    Access result{
-        std::unique_lock<std::recursive_mutex>(_mutex), RAWSTOR_PERM_ALL, {}
-    };
+    Access result{std::make_shared<DbLease>(*this), RAWSTOR_PERM_ALL, {}};
+    RowLock witness_lock = RowLock::none;
+    if (peer != nullptr && _concurrent_db) {
+        if (is_mutating_witness_command(command)) {
+            witness_lock = RowLock::update;
+        } else if (command == RAWSTOR_CMD_META) {
+            witness_lock = RowLock::share;
+        }
+    }
+    if (witness_lock != RowLock::none) {
+        const char* lock_sql =
+            witness_lock == RowLock::update
+                ? "SELECT 1 FROM witnesses WHERE object_id = ? AND "
+                  "chunk_offset = ? FOR UPDATE;"
+                : "SELECT 1 FROM witnesses WHERE object_id = ? AND "
+                  "chunk_offset = ? FOR SHARE;";
+        auto lock_witness = [&] {
+            _conn().begin_auth_tx();
+            auto lock_stmt = _conn().prepare(lock_sql);
+            lock_stmt->bind_blob(1, object.bytes, sizeof(object.bytes))
+                .bind_int64(2, offset);
+            (void)lock_stmt->step();
+        };
+        try {
+            lock_witness();
+        } catch (const std::system_error& e) {
+            if (e.code().value() == EIO && DbLease::replace_if_broken()) {
+                lock_witness();
+            } else {
+                throw;
+            }
+        }
+    }
     if (!peer) {
         return result;
     }
@@ -1042,7 +1495,7 @@ void renew_operation(
 // Whether every published chunk of the object has `width` DATA copies.
 bool has_width(Database& db, const RawstdUUID& object, unsigned width) {
     auto other = db.prepare(
-        "SELECT 1 FROM chunks c WHERE c.object_id = ? AND c.published"
+        "SELECT 1 FROM chunks c WHERE c.object_id = ? AND c.published <> 0"
         " AND (SELECT COUNT(*) FROM slots s"
         " WHERE s.object_id = c.object_id AND s.offset = c.offset"
         " AND s.revision = c.revision AND s.member_role = ?) != ?"
@@ -1135,8 +1588,8 @@ void finish_abandoned(Database& db, Operation& current) {
 RawstdUUID ObjectStore::entry_at(
     const std::string& location, const RawstdUUID& object, bool from
 ) {
-    std::lock_guard<std::recursive_mutex> guard(_mutex);
-    Transaction tx(*_db, db::TransactionMode::read);
+    DbLease db_lease(*this);
+    Transaction tx(_conn(), db::TransactionMode::read);
     std::string wanted;
     try {
         wanted = rawstd::URI(location).canonical();
@@ -1144,7 +1597,7 @@ RawstdUUID ObjectStore::entry_at(
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
     RawstdUUID own{};
-    if (std::optional<Operation> current = load_operation(*_db, object);
+    if (std::optional<Operation> current = load_operation(_conn(), object);
         current && current->state != OperationState::done) {
         own = from ? current->from : current->to;
     }
@@ -1174,14 +1627,18 @@ RawstdUUID ObjectStore::entry_at(
 Operation ObjectStore::operation_start(
     const RawstdUUID& idempotency_key, const Operation& ask
 ) {
-    std::lock_guard<std::recursive_mutex> guard(_mutex);
-    Transaction tx(*_db);
+    DbLease db_lease(*this);
+    if (_is_system_object(ask.object)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
+    }
+    Transaction tx(_conn());
+    _lock_object(ask.object);
     if (std::optional<std::vector<unsigned char>> recorded = replay_mutation(
-            *_db, idempotency_key, MutationType::operation_start, ask.object
+            _conn(), idempotency_key, MutationType::operation_start, ask.object
         )) {
         // Not applied again: the operation the key was answered with, as it
         // is now.
-        std::optional<Operation> current = load_operation(*_db, ask.object);
+        std::optional<Operation> current = load_operation(_conn(), ask.object);
         if (!current) {
             RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
         }
@@ -1213,11 +1670,11 @@ Operation ObjectStore::operation_start(
     if (ask.type == OperationType::resize &&
         ask.size == descriptor.logical_size) {
         ret.state = OperationState::done;
-        ret.account = existing_owner(*_db, ask.object);
+        ret.account = existing_owner(_conn(), ask.object);
         return ret;
     }
     ret.state = OperationState::running;
-    if (std::optional<Operation> current = load_operation(*_db, ask.object);
+    if (std::optional<Operation> current = load_operation(_conn(), ask.object);
         current && current->state != OperationState::done) {
         if (!same_ask(*current, asked)) {
             rawstd_error("The object has another operation\n");
@@ -1229,18 +1686,18 @@ Operation ObjectStore::operation_start(
         // that renews a lease, and is shared by whoever asks for it.
         if (ask.type != OperationType::resize &&
             rawstd_uuid_cmp(&current->id, &ask.id) != 0) {
-            if (operation_held(*_db, ask.object)) {
+            if (operation_held(_conn(), ask.object)) {
                 RAWSTD_THROW_SYSTEM_ERROR(EAGAIN);
             }
             ret.id = ask.id;
-            pass_operation(*_db, ask.object, ask.id);
+            pass_operation(_conn(), ask.object, ask.id);
         }
     } else {
-        if (plan_in_flight(*_db, ask.object)) {
+        if (plan_in_flight(_conn(), ask.object)) {
             RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
         }
         for (const RawstdUUID* ost : {&ask.from, &ask.to}) {
-            if (!rawstd_uuid_is_nil(ost) && !in_topology(*_db, *ost)) {
+            if (!rawstd_uuid_is_nil(ost) && !in_topology(_conn(), *ost)) {
                 RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
             }
         }
@@ -1253,17 +1710,22 @@ Operation ObjectStore::operation_start(
             }
             // The chunks are placed now and published by the finish.
             insert_chunks(
-                *_db, _available_topology(), descriptor,
+                _conn(), _available_topology(), descriptor,
                 nchunks_of(descriptor.logical_size, descriptor.chunk_size),
                 nchunks_of(ask.size, descriptor.chunk_size), ask.id
             );
         }
-        ret.account = existing_owner(*_db, ask.object);
-        auto insert = _db->prepare(
-            "INSERT OR REPLACE INTO operations"
+        ret.account = existing_owner(_conn(), ask.object);
+        auto insert = _conn().prepare(
+            "INSERT INTO operations"
             " (object_id, operation_id, type, from_ost, to_ost, width, state,"
             " size)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?);"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+            " ON CONFLICT(object_id) DO UPDATE SET"
+            " operation_id = EXCLUDED.operation_id, type = EXCLUDED.type,"
+            " from_ost = EXCLUDED.from_ost, to_ost = EXCLUDED.to_ost,"
+            " width = EXCLUDED.width, state = EXCLUDED.state,"
+            " size = EXCLUDED.size, lease_until = 0;"
         );
         insert->bind_blob(1, ask.object.bytes, sizeof(ask.object.bytes))
             .bind_blob(2, ask.id.bytes, sizeof(ask.id.bytes))
@@ -1276,10 +1738,10 @@ Operation ObjectStore::operation_start(
             .step();
     }
     if (ret.type != OperationType::resize) {
-        hold_operation(*_db, ask.object, _opts.plan_lease);
+        hold_operation(_conn(), ask.object, _opts.plan_lease);
     }
     record_mutation(
-        *_db, idempotency_key, MutationType::operation_start, ask.object,
+        _conn(), idempotency_key, MutationType::operation_start, ask.object,
         ResultWriter().put(ret.id).data()
     );
     tx.commit();
@@ -1290,9 +1752,10 @@ Operation ObjectStore::operation_abort(
     const RawstdUUID& idempotency_key, const RawstdUUID& object,
     const RawstdUUID& operation_id
 ) {
-    std::lock_guard<std::recursive_mutex> guard(_mutex);
-    Transaction tx(*_db);
-    std::optional<Operation> current = load_operation(*_db, object);
+    DbLease db_lease(*this);
+    Transaction tx(_conn());
+    _lock_object(object);
+    std::optional<Operation> current = load_operation(_conn(), object);
     if (!current) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
     }
@@ -1300,13 +1763,13 @@ Operation ObjectStore::operation_abort(
         RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
     }
     if (replay_mutation(
-            *_db, idempotency_key, MutationType::operation_abort, object
+            _conn(), idempotency_key, MutationType::operation_abort, object
         )) {
         return *current;
     }
     if (current->state == OperationState::running) {
         current->state = OperationState::aborting;
-        auto update = _db->prepare(
+        auto update = _conn().prepare(
             "UPDATE operations SET state = ? WHERE object_id = ?;"
         );
         update->bind_int64(1, static_cast<uint64_t>(current->state))
@@ -1314,7 +1777,7 @@ Operation ObjectStore::operation_abort(
             .step();
     }
     record_mutation(
-        *_db, idempotency_key, MutationType::operation_abort, object, {}
+        _conn(), idempotency_key, MutationType::operation_abort, object, {}
     );
     tx.commit();
     return *current;
@@ -1324,9 +1787,10 @@ Operation ObjectStore::operation_finish(
     const RawstdUUID& idempotency_key, const RawstdUUID& object,
     const RawstdUUID& operation_id
 ) {
-    std::lock_guard<std::recursive_mutex> guard(_mutex);
-    Transaction tx(*_db);
-    std::optional<Operation> current = load_operation(*_db, object);
+    DbLease db_lease(*this);
+    Transaction tx(_conn());
+    _lock_object(object);
+    std::optional<Operation> current = load_operation(_conn(), object);
     if (!current) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
     }
@@ -1334,30 +1798,30 @@ Operation ObjectStore::operation_finish(
         RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
     }
     if (replay_mutation(
-            *_db, idempotency_key, MutationType::operation_finish, object
+            _conn(), idempotency_key, MutationType::operation_finish, object
         )) {
         return *current;
     }
-    if (plan_in_flight(*_db, object)) {
+    if (plan_in_flight(_conn(), object)) {
         RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
     }
     if (current->state == OperationState::running &&
         current->type == OperationType::mirrors &&
-        !has_width(*_db, object, current->width)) {
+        !has_width(_conn(), object, current->width)) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
-    finish_operation(*_db, *current);
+    finish_operation(_conn(), *current);
     record_mutation(
-        *_db, idempotency_key, MutationType::operation_finish, object, {}
+        _conn(), idempotency_key, MutationType::operation_finish, object, {}
     );
     tx.commit();
     return *current;
 }
 
 std::optional<Operation> ObjectStore::operation(const RawstdUUID& object) {
-    std::lock_guard<std::recursive_mutex> guard(_mutex);
-    Transaction tx(*_db, db::TransactionMode::read);
-    std::optional<Operation> ret = load_operation(*_db, object);
+    DbLease db_lease(*this);
+    Transaction tx(_conn(), db::TransactionMode::read);
+    std::optional<Operation> ret = load_operation(_conn(), object);
     tx.commit();
     return ret;
 }
@@ -1370,7 +1834,7 @@ namespace {
  * plan, the ones an aborted one added.
  */
 #define SQL_RELEASE_PENDING                                                    \
-    "NOT c.released AND ((r.state = 3 AND c.added = 0)"                        \
+    "c.released = 0 AND ((r.state = 3 AND c.added = 0)"                        \
     " OR (r.state = 4 AND c.added = 1))"
 
 std::vector<RawstdUUID>
@@ -1401,7 +1865,7 @@ bool version_left_without_copy(
 ) {
     auto select = db.prepare(
         "SELECT o.id, s.ost_id FROM slots s JOIN objects o"
-        " ON o.id = s.object_id WHERE o.origin_id = ? AND NOT o.deleted"
+        " ON o.id = s.object_id WHERE o.origin_id = ? AND o.deleted = 0"
         " AND s.offset = ?;"
     );
     select->bind_blob(1, object.bytes, sizeof(object.bytes))
@@ -1435,7 +1899,7 @@ void drop_version_copies(
     auto select = db.prepare(
         "SELECT s.object_id, s.slot_index, s.ost_id FROM slots s"
         " JOIN objects o ON o.id = s.object_id"
-        " WHERE o.origin_id = ? AND NOT o.deleted AND s.offset = ?"
+        " WHERE o.origin_id = ? AND o.deleted = 0 AND s.offset = ?"
         " ORDER BY s.object_id, s.slot_index;"
     );
     select->bind_blob(1, object.bytes, sizeof(object.bytes))
@@ -1513,7 +1977,7 @@ plan_osts(Database& db, const RawstdUUID& plan_id, bool added) {
 std::vector<RawstdUUID> added_data(Database& db, const Plan& plan) {
     auto select = db.prepare(
         "SELECT s.ost_id FROM slots s JOIN plan_changes c"
-        " ON c.ost_id = s.ost_id WHERE c.plan_id = ? AND c.added"
+        " ON c.ost_id = s.ost_id WHERE c.plan_id = ? AND c.added <> 0"
         " AND s.object_id = ? AND s.offset = ? AND s.revision = ?"
         " AND s.member_role = ?;"
     );
@@ -1539,7 +2003,7 @@ void add_version_copies(
     auto select = db.prepare(
         "SELECT s.object_id, s.ost_id, s.slot_index FROM slots s"
         " JOIN objects o ON o.id = s.object_id"
-        " WHERE o.origin_id = ? AND NOT o.deleted AND s.offset = ?;"
+        " WHERE o.origin_id = ? AND o.deleted = 0 AND s.offset = ?;"
     );
     select->bind_blob(1, object.bytes, sizeof(object.bytes))
         .bind_int64(2, offset);
@@ -1719,7 +2183,7 @@ RawstdUUID
 published_revision(Database& db, const RawstdUUID& object, uint64_t offset) {
     auto select = db.prepare(
         "SELECT revision FROM chunks"
-        " WHERE object_id = ? AND offset = ? AND published;"
+        " WHERE object_id = ? AND offset = ? AND published <> 0;"
     );
     select->bind_blob(1, object.bytes, sizeof(object.bytes))
         .bind_int64(2, offset);
@@ -1738,7 +2202,7 @@ void retire(
 ) {
     auto drop_record = db.prepare(
         "DELETE FROM chunks WHERE object_id = ? AND offset = ?"
-        " AND revision = ? AND NOT published;"
+        " AND revision = ? AND published = 0;"
     );
     auto drop_slots = db.prepare(
         "DELETE FROM slots WHERE object_id = ? AND offset = ?"
@@ -1820,28 +2284,45 @@ Plan ObjectStore::plan_create(
     const RawstdUUID& idempotency_key, const RawstdUUID& object,
     uint64_t offset, const RawstdUUID& operation_id, const RawstdUUID& owner
 ) {
-    std::lock_guard<std::recursive_mutex> guard(_mutex);
+    DbLease db_lease(*this);
     {
         // On its own: the run is alive whatever the chunk answers it, a
-        // refusal included.
-        Transaction renewal(*_db);
-        renew_operation(*_db, object, operation_id, _opts.plan_lease);
-        renewal.commit();
+        // refusal included. When an auth_tx is already holding FOR UPDATE on
+        // `objects`, run the independent renewal on a separate pooled
+        // connection so auth_tx is not committed early.
+        if (_concurrent_db && _conn().in_auth_tx()) {
+            auto aux = _borrow_conn();
+            try {
+                Transaction renewal(*aux);
+                renew_operation(*aux, object, operation_id, _opts.plan_lease);
+                renewal.commit();
+            } catch (...) {
+                _return_conn(std::move(aux));
+                throw;
+            }
+            _return_conn(std::move(aux));
+        } else {
+            Transaction renewal(_conn());
+            renew_operation(_conn(), object, operation_id, _opts.plan_lease);
+            renewal.commit();
+        }
     }
-    Transaction tx(*_db);
+    Transaction tx(_conn());
+    _lock_object(object);
     if (std::optional<std::vector<unsigned char>> recorded = replay_mutation(
-            *_db, idempotency_key, MutationType::plan_create, object
+            _conn(), idempotency_key, MutationType::plan_create, object
         )) {
         // The plan this key was answered with, whatever became of it, unless
         // the object has another operation or the plan another generation by
         // now: the reply carries the generation its caller may act under.
-        const std::optional<Operation> current = load_operation(*_db, object);
+        const std::optional<Operation> current =
+            load_operation(_conn(), object);
         if (current && rawstd_uuid_cmp(&current->id, &operation_id) != 0) {
             RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
         }
         ResultReader result(*recorded);
         const std::optional<Plan> plan =
-            load_plan(*_db, result.get<RawstdUUID>());
+            load_plan(_conn(), result.get<RawstdUUID>());
         if (!plan) {
             RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
         }
@@ -1855,14 +2336,14 @@ Plan ObjectStore::plan_create(
     }
 
     // Here, where the plans grow in number.
-    drop_old_plans(*_db);
+    drop_old_plans(_conn());
 
     const ObjectDescriptor descriptor = _descriptor(object);
     if (!chunk_boundary(offset, descriptor.chunk_size) ||
         offset >= descriptor.logical_size) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
     }
-    const std::optional<Operation> operation = load_operation(*_db, object);
+    const std::optional<Operation> operation = load_operation(_conn(), object);
     if (!operation) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
     }
@@ -1871,20 +2352,21 @@ Plan ObjectStore::plan_create(
     }
     // Answered in an aborting operation too: the plan is there to be aborted,
     // and this is how an executor that did not make it learns of it.
-    if (std::optional<Plan> current = load_chunk_plan(*_db, object, offset)) {
+    if (std::optional<Plan> current =
+            load_chunk_plan(_conn(), object, offset)) {
         // One owner at a time: the plan of another run is not shared while its
         // lease holds, and a run that finds the lease lapsed owns it from
         // here on, under the next generation.
         if (rawstd_uuid_cmp(&current->owner, &owner) != 0) {
             uint64_t lease_until = 0;
-            load_plan(*_db, current->plan_id, &lease_until);
+            load_plan(_conn(), current->plan_id, &lease_until);
             const uint64_t now = now_ms();
             if (lease_until > now) {
                 RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
             }
             current->owner = owner;
             ++current->generation;
-            auto update = _db->prepare(
+            auto update = _conn().prepare(
                 "UPDATE plans SET owner = ?, generation = ?,"
                 " lease_until = ? WHERE plan_id = ?;"
             );
@@ -1900,7 +2382,7 @@ Plan ObjectStore::plan_create(
                 .step();
         }
         record_mutation(
-            *_db, idempotency_key, MutationType::plan_create, object,
+            _conn(), idempotency_key, MutationType::plan_create, object,
             ResultWriter()
                 .put(current->plan_id)
                 .put(static_cast<uint64_t>(current->generation))
@@ -1917,7 +2399,7 @@ Plan ObjectStore::plan_create(
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
 
-    const RawstdUUID published = published_revision(*_db, object, offset);
+    const RawstdUUID published = published_revision(_conn(), object, offset);
     const MembershipRecord source = _record(object, offset, published);
     if (source.membership.phase != RAWSTOR_OBJECT_PHASE_SETTLED) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
@@ -1955,8 +2437,9 @@ Plan ObjectStore::plan_create(
             const Topology topology = _load_topology();
             std::map<std::string, std::pair<bool, double>> rank;
             for (size_t i : order) {
-                auto select =
-                    _db->prepare("SELECT used, total FROM osts WHERE id = ?;");
+                auto select = _conn().prepare(
+                    "SELECT used, total FROM osts WHERE id = ?;"
+                );
                 select->bind_blob(
                     1, members[i].ost.bytes, sizeof(members[i].ost.bytes)
                 );
@@ -2040,7 +2523,7 @@ Plan ObjectStore::plan_create(
     const Topology loaded = _load_topology();
     const Clock::time_point now = Clock::now();
     const std::vector<RawstdUUID> pending =
-        releases_of_chunk(*_db, object, offset);
+        releases_of_chunk(_conn(), object, offset);
     std::set<std::string> member_locations;
     for (const TopologyOST& ost : loaded.osts()) {
         for (const Entry& member : members) {
@@ -2137,7 +2620,7 @@ Plan ObjectStore::plan_create(
                 gone.push_back(members[i].ost);
             }
         }
-        if (version_left_without_copy(*_db, object, offset, gone)) {
+        if (version_left_without_copy(_conn(), object, offset, gone)) {
             rawstd_error("A version would be left without a copy\n");
             RAWSTD_THROW_SYSTEM_ERROR(ETXTBSY);
         }
@@ -2203,24 +2686,24 @@ Plan ObjectStore::plan_create(
     auto always = [](const Entry&) { return true; };
     auto never = [](const Entry&) { return false; };
     insert_record(
-        *_db, object, offset, plan.add, RAWSTOR_OBJECT_PHASE_ADD, plan.plan_id,
-        all, source_voter, never
+        _conn(), object, offset, plan.add, RAWSTOR_OBJECT_PHASE_ADD,
+        plan.plan_id, all, source_voter, never
     );
     insert_record(
-        *_db, object, offset, plan.joint, RAWSTOR_OBJECT_PHASE_JOINT,
+        _conn(), object, offset, plan.joint, RAWSTOR_OBJECT_PHASE_JOINT,
         plan.plan_id, all, target_voter, source_voter
     );
     insert_record(
-        *_db, object, offset, plan.settled, RAWSTOR_OBJECT_PHASE_SETTLED,
+        _conn(), object, offset, plan.settled, RAWSTOR_OBJECT_PHASE_SETTLED,
         plan.plan_id, final_members, always, never
     );
     insert_record(
-        *_db, object, offset, plan.abort, RAWSTOR_OBJECT_PHASE_SETTLED,
+        _conn(), object, offset, plan.abort, RAWSTOR_OBJECT_PHASE_SETTLED,
         plan.plan_id, before, always, never
     );
 
     {
-        auto insert = _db->prepare(
+        auto insert = _conn().prepare(
             "INSERT INTO plans (plan_id, object_id, offset,"
             " operation_id, owner, generation, lease_until, state,"
             " source_revision, add_revision, joint_revision,"
@@ -2243,7 +2726,7 @@ Plan ObjectStore::plan_create(
             .step();
     }
     {
-        auto insert = _db->prepare(
+        auto insert = _conn().prepare(
             "INSERT INTO plan_changes (plan_id, ost_id, added)"
             " VALUES (?, ?, ?);"
         );
@@ -2261,7 +2744,7 @@ Plan ObjectStore::plan_create(
     }
 
     record_mutation(
-        *_db, idempotency_key, MutationType::plan_create, object,
+        _conn(), idempotency_key, MutationType::plan_create, object,
         ResultWriter()
             .put(plan.plan_id)
             .put(static_cast<uint64_t>(plan.generation))
@@ -2273,9 +2756,10 @@ Plan ObjectStore::plan_create(
 
 OperationState
 ObjectStore::plan_renew(const RawstdUUID& plan_id, uint64_t generation) {
-    std::lock_guard<std::recursive_mutex> guard(_mutex);
-    Transaction tx(*_db);
-    std::optional<Plan> plan = load_plan(*_db, plan_id);
+    DbLease db_lease(*this);
+    Transaction tx(_conn());
+    _lock_plan_object(plan_id);
+    std::optional<Plan> plan = load_plan(_conn(), plan_id);
     if (!plan) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
     }
@@ -2283,12 +2767,12 @@ ObjectStore::plan_renew(const RawstdUUID& plan_id, uint64_t generation) {
         RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
     }
     auto update =
-        _db->prepare("UPDATE plans SET lease_until = ? WHERE plan_id = ?;");
+        _conn().prepare("UPDATE plans SET lease_until = ? WHERE plan_id = ?;");
     update->bind_int64(1, now_ms() + _opts.plan_lease)
         .bind_blob(2, plan_id.bytes, sizeof(plan_id.bytes))
         .step();
-    renew_operation(*_db, plan->object, plan->operation, _opts.plan_lease);
-    std::optional<Operation> operation = load_operation(*_db, plan->object);
+    renew_operation(_conn(), plan->object, plan->operation, _opts.plan_lease);
+    std::optional<Operation> operation = load_operation(_conn(), plan->object);
     tx.commit();
     return operation ? operation->state : OperationState::done;
 }
@@ -2297,18 +2781,19 @@ Plan ObjectStore::plan_publish(
     const RawstdUUID& idempotency_key, const RawstdUUID& plan_id,
     uint64_t generation
 ) {
-    std::lock_guard<std::recursive_mutex> guard(_mutex);
-    Transaction tx(*_db);
-    std::optional<Plan> plan = load_plan(*_db, plan_id);
+    DbLease db_lease(*this);
+    Transaction tx(_conn());
+    _lock_plan_object(plan_id);
+    std::optional<Plan> plan = load_plan(_conn(), plan_id);
     if (!plan) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
     }
     if (plan->generation != generation) {
         RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
     }
-    renew_operation(*_db, plan->object, plan->operation, _opts.plan_lease);
+    renew_operation(_conn(), plan->object, plan->operation, _opts.plan_lease);
     if (replay_mutation(
-            *_db, idempotency_key, MutationType::plan_publish, plan_id
+            _conn(), idempotency_key, MutationType::plan_publish, plan_id
         )) {
         return *plan;
     }
@@ -2318,24 +2803,26 @@ Plan ObjectStore::plan_publish(
     if (plan->state == PlanState::created) {
         // The members that leave go from the versions' layouts with the
         // chunk's: their copies are released with them.
-        const std::vector<RawstdUUID> gone = plan_osts(*_db, plan_id, false);
+        const std::vector<RawstdUUID> gone = plan_osts(_conn(), plan_id, false);
         // Every data member added has been given every version of the chunk:
         // none is created or removed while the plan is in flight.
-        for (const RawstdUUID& ost : added_data(*_db, *plan)) {
-            add_version_copies(*_db, plan->object, plan->offset, ost);
+        for (const RawstdUUID& ost : added_data(_conn(), *plan)) {
+            add_version_copies(_conn(), plan->object, plan->offset, ost);
         }
-        if (version_left_without_copy(*_db, plan->object, plan->offset, gone)) {
+        if (version_left_without_copy(
+                _conn(), plan->object, plan->offset, gone
+            )) {
             RAWSTD_THROW_SYSTEM_ERROR(ETXTBSY);
         }
         for (const RawstdUUID& ost : gone) {
-            drop_version_copies(*_db, plan->object, plan->offset, ost);
+            drop_version_copies(_conn(), plan->object, plan->offset, ost);
         }
-        publish(*_db, plan->object, plan->offset, plan->settled);
-        set_plan_state(*_db, plan_id, PlanState::published);
+        publish(_conn(), plan->object, plan->offset, plan->settled);
+        set_plan_state(_conn(), plan_id, PlanState::published);
         plan->state = PlanState::published;
     }
     record_mutation(
-        *_db, idempotency_key, MutationType::plan_publish, plan_id, {}
+        _conn(), idempotency_key, MutationType::plan_publish, plan_id, {}
     );
     tx.commit();
     return *plan;
@@ -2345,18 +2832,19 @@ Plan ObjectStore::plan_close(
     const RawstdUUID& idempotency_key, const RawstdUUID& plan_id,
     uint64_t generation
 ) {
-    std::lock_guard<std::recursive_mutex> guard(_mutex);
-    Transaction tx(*_db);
-    std::optional<Plan> plan = load_plan(*_db, plan_id);
+    DbLease db_lease(*this);
+    Transaction tx(_conn());
+    _lock_plan_object(plan_id);
+    std::optional<Plan> plan = load_plan(_conn(), plan_id);
     if (!plan) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
     }
     if (plan->generation != generation) {
         RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
     }
-    renew_operation(*_db, plan->object, plan->operation, _opts.plan_lease);
+    renew_operation(_conn(), plan->object, plan->operation, _opts.plan_lease);
     if (replay_mutation(
-            *_db, idempotency_key, MutationType::plan_close, plan_id
+            _conn(), idempotency_key, MutationType::plan_close, plan_id
         )) {
         return *plan;
     }
@@ -2366,14 +2854,14 @@ Plan ObjectStore::plan_close(
     }
     if (plan->state == PlanState::published) {
         retire(
-            *_db, plan->object, plan->offset,
+            _conn(), plan->object, plan->offset,
             {plan->source, plan->add, plan->joint, plan->abort}
         );
-        set_plan_state(*_db, plan_id, PlanState::closed);
+        set_plan_state(_conn(), plan_id, PlanState::closed);
         plan->state = PlanState::closed;
     }
     record_mutation(
-        *_db, idempotency_key, MutationType::plan_close, plan_id, {}
+        _conn(), idempotency_key, MutationType::plan_close, plan_id, {}
     );
     tx.commit();
     return *plan;
@@ -2383,18 +2871,19 @@ Plan ObjectStore::plan_abort(
     const RawstdUUID& idempotency_key, const RawstdUUID& plan_id,
     uint64_t generation
 ) {
-    std::lock_guard<std::recursive_mutex> guard(_mutex);
-    Transaction tx(*_db);
-    std::optional<Plan> plan = load_plan(*_db, plan_id);
+    DbLease db_lease(*this);
+    Transaction tx(_conn());
+    _lock_plan_object(plan_id);
+    std::optional<Plan> plan = load_plan(_conn(), plan_id);
     if (!plan) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
     }
     if (plan->generation != generation) {
         RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
     }
-    renew_operation(*_db, plan->object, plan->operation, _opts.plan_lease);
+    renew_operation(_conn(), plan->object, plan->operation, _opts.plan_lease);
     if (replay_mutation(
-            *_db, idempotency_key, MutationType::plan_abort, plan_id
+            _conn(), idempotency_key, MutationType::plan_abort, plan_id
         )) {
         return *plan;
     }
@@ -2403,16 +2892,16 @@ Plan ObjectStore::plan_abort(
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
     if (plan->state == PlanState::created) {
-        publish(*_db, plan->object, plan->offset, plan->abort);
+        publish(_conn(), plan->object, plan->offset, plan->abort);
         retire(
-            *_db, plan->object, plan->offset,
+            _conn(), plan->object, plan->offset,
             {plan->source, plan->add, plan->joint, plan->settled}
         );
-        set_plan_state(*_db, plan_id, PlanState::aborted);
+        set_plan_state(_conn(), plan_id, PlanState::aborted);
         plan->state = PlanState::aborted;
     }
     record_mutation(
-        *_db, idempotency_key, MutationType::plan_abort, plan_id, {}
+        _conn(), idempotency_key, MutationType::plan_abort, plan_id, {}
     );
     tx.commit();
     return *plan;
@@ -2420,9 +2909,10 @@ Plan ObjectStore::plan_abort(
 
 std::vector<PendingRelease>
 ObjectStore::pending_releases(const RawstdUUID& object) {
-    std::lock_guard<std::recursive_mutex> guard(_mutex);
-    auto select = _db->prepare(
-        "SELECT r.plan_id, r.offset, c.ost_id, IFNULL(o.location, '')"
+    DbLease db_lease(*this);
+    Transaction tx(_conn(), db::TransactionMode::read);
+    auto select = _conn().prepare(
+        "SELECT r.plan_id, r.offset, c.ost_id, COALESCE(o.location, '')"
         " FROM plan_changes c JOIN plans r ON r.plan_id = c.plan_id"
         " LEFT JOIN osts o ON o.id = c.ost_id"
         " WHERE r.object_id = ? AND " SQL_RELEASE_PENDING
@@ -2438,15 +2928,17 @@ ObjectStore::pending_releases(const RawstdUUID& object) {
         release.location = select->column_text(3);
         ret.push_back(release);
     }
+    tx.commit();
     return ret;
 }
 
 void ObjectStore::plan_released(
     const RawstdUUID& plan_id, const RawstdUUID& ost
 ) {
-    std::lock_guard<std::recursive_mutex> guard(_mutex);
-    Transaction tx(*_db);
-    const std::optional<Plan> plan = load_plan(*_db, plan_id);
+    DbLease db_lease(*this);
+    Transaction tx(_conn());
+    _lock_plan_object(plan_id);
+    const std::optional<Plan> plan = load_plan(_conn(), plan_id);
     if (!plan) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
     }
@@ -2454,7 +2946,7 @@ void ObjectStore::plan_released(
     if (in_flight(*plan)) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
-    auto update = _db->prepare(
+    auto update = _conn().prepare(
         "UPDATE plan_changes SET released = 1"
         " WHERE plan_id = ? AND ost_id = ? AND added = ?;"
     );
@@ -2469,12 +2961,12 @@ std::vector<OstRelease> ObjectStore::ost_releases(
     const RawstdUUID& ost, const RawstdUUID& plan_id, bool one,
     unsigned int limit
 ) {
-    std::lock_guard<std::recursive_mutex> guard(_mutex);
+    DbLease db_lease(*this);
     // Not of the database that is being replaced.
     if (_reconstructing) {
         return {};
     }
-    auto select = _db->prepare(
+    auto select = _conn().prepare(
         one ? "SELECT r.plan_id, r.object_id, r.offset FROM plan_changes c"
               " JOIN plans r ON r.plan_id = c.plan_id"
               " WHERE c.ost_id = ? AND r.plan_id = ? AND " SQL_RELEASE_PENDING
@@ -2499,28 +2991,33 @@ std::vector<OstRelease> ObjectStore::ost_releases(
 }
 
 void ObjectStore::clean_up() {
-    std::lock_guard<std::recursive_mutex> guard(_mutex);
-    if (_reconstructing) {
+    DbLease db_lease(*this);
+    if (_reconstructing.load(std::memory_order_acquire)) {
         return;
     }
 
     // The MDS's own witness is its OST, and nobody else releases for it. No
     // copy of the chunk is placed here while its release is pending.
+    RawstdUUID local_witness{};
+    {
+        std::shared_lock<std::shared_mutex> sl(_state_mutex);
+        local_witness = _local_witness;
+    }
     std::vector<OstRelease> own;
-    if (!rawstd_uuid_is_nil(&_local_witness)) {
-        own = ost_releases(_local_witness, RawstdUUID{}, false, clean_up_batch);
+    if (!rawstd_uuid_is_nil(&local_witness)) {
+        own = ost_releases(local_witness, RawstdUUID{}, false, clean_up_batch);
     }
     if (!own.empty()) {
-        Transaction tx(*_db);
+        Transaction tx(_conn());
         for (const OstRelease& release : own) {
-            auto remove = _db->prepare(
+            auto remove = _conn().prepare(
                 "DELETE FROM witnesses WHERE object_id = ?"
                 " AND chunk_offset = ?;"
             );
             remove->bind_blob(1, release.id.bytes, sizeof(release.id.bytes))
                 .bind_int64(2, release.offset)
                 .step();
-            auto released = _db->prepare(
+            auto released = _conn().prepare(
                 "UPDATE plan_changes SET released = 1"
                 " WHERE plan_id = ? AND ost_id = ?;"
             );
@@ -2528,9 +3025,7 @@ void ObjectStore::clean_up() {
                 ->bind_blob(
                     1, release.plan_id.bytes, sizeof(release.plan_id.bytes)
                 )
-                .bind_blob(
-                    2, _local_witness.bytes, sizeof(_local_witness.bytes)
-                )
+                .bind_blob(2, local_witness.bytes, sizeof(local_witness.bytes))
                 .step();
         }
         tx.commit();
@@ -2545,8 +3040,8 @@ void ObjectStore::clean_up() {
     // A resize has no run that holds a lease, so none that can be told dead.
     std::vector<RawstdUUID> lapsed;
     {
-        Transaction tx(*_db, db::TransactionMode::read);
-        auto select = _db->prepare(
+        Transaction tx(_conn(), db::TransactionMode::read);
+        auto select = _conn().prepare(
             "SELECT object_id FROM operations WHERE state != ? AND type != ?"
             " AND lease_until + ? <= ?;"
         );
@@ -2557,7 +3052,7 @@ void ObjectStore::clean_up() {
         while (select->step()) {
             RawstdUUID object;
             select->column_uuid(0, &object);
-            if (!plan_in_flight(*_db, object)) {
+            if (!plan_in_flight(_conn(), object)) {
                 lapsed.push_back(object);
             }
         }
@@ -2566,28 +3061,31 @@ void ObjectStore::clean_up() {
     if (lapsed.empty()) {
         return;
     }
-    Transaction tx(*_db);
+    Transaction tx(_conn());
     for (const RawstdUUID& object : lapsed) {
-        std::optional<Operation> current = load_operation(*_db, object);
+        _lock_object(object);
+        std::optional<Operation> current = load_operation(_conn(), object);
         if (!current || current->state == OperationState::done ||
-            plan_in_flight(*_db, object)) {
+            current->type == OperationType::resize ||
+            operation_held(_conn(), object) ||
+            plan_in_flight(_conn(), object)) {
             continue;
         }
-        finish_abandoned(*_db, *current);
+        finish_abandoned(_conn(), *current);
     }
     tx.commit();
 }
 
 std::vector<Plan> ObjectStore::abandoned_plans(const RawstdUUID& ender) {
-    std::lock_guard<std::recursive_mutex> guard(_mutex);
+    DbLease db_lease(*this);
     const std::chrono::milliseconds lease(_opts.plan_lease);
     if (_reconstructing || Clock::now() - _started < lease) {
         return {};
     }
-    Transaction tx(*_db, db::TransactionMode::read);
+    Transaction tx(_conn(), db::TransactionMode::read);
     std::vector<RawstdUUID> ids;
     {
-        auto select = _db->prepare(
+        auto select = _conn().prepare(
             "SELECT p.plan_id FROM plans p JOIN operations o"
             " ON o.object_id = p.object_id"
             " WHERE p.state IN (1, 2) AND o.state != ?"
@@ -2603,7 +3101,7 @@ std::vector<Plan> ObjectStore::abandoned_plans(const RawstdUUID& ender) {
     }
     std::vector<Plan> ret;
     for (const RawstdUUID& id : ids) {
-        if (std::optional<Plan> plan = load_plan(*_db, id)) {
+        if (std::optional<Plan> plan = load_plan(_conn(), id)) {
             ret.push_back(*plan);
         }
     }
@@ -2613,19 +3111,20 @@ std::vector<Plan> ObjectStore::abandoned_plans(const RawstdUUID& ender) {
 
 std::optional<Plan>
 ObjectStore::take_plan(const RawstdUUID& plan_id, const RawstdUUID& ender) {
-    std::lock_guard<std::recursive_mutex> guard(_mutex);
-    Transaction tx(*_db);
-    std::optional<Plan> plan = load_plan(*_db, plan_id);
+    DbLease db_lease(*this);
+    Transaction tx(_conn());
+    _lock_plan_object(plan_id);
+    std::optional<Plan> plan = load_plan(_conn(), plan_id);
     if (!plan || !in_flight(*plan)) {
         return std::nullopt;
     }
     const std::optional<Operation> operation =
-        load_operation(*_db, plan->object);
+        load_operation(_conn(), plan->object);
     if (!operation || operation->state == OperationState::done) {
         return std::nullopt;
     }
     if (rawstd_uuid_cmp(&operation->id, &ender) != 0) {
-        auto select = _db->prepare(
+        auto select = _conn().prepare(
             "SELECT 1 FROM operations WHERE object_id = ?"
             " AND lease_until + ? <= ?;"
         );
@@ -2635,10 +3134,10 @@ ObjectStore::take_plan(const RawstdUUID& plan_id, const RawstdUUID& ender) {
         if (!select->step()) {
             return std::nullopt;
         }
-        pass_operation(*_db, plan->object, ender);
+        pass_operation(_conn(), plan->object, ender);
     }
     {
-        auto update = _db->prepare(
+        auto update = _conn().prepare(
             "UPDATE plans SET owner = ?, lease_until = ? WHERE plan_id = ?;"
         );
         update->bind_blob(1, ender.bytes, sizeof(ender.bytes))
@@ -2646,17 +3145,18 @@ ObjectStore::take_plan(const RawstdUUID& plan_id, const RawstdUUID& ender) {
             .bind_blob(3, plan_id.bytes, sizeof(plan_id.bytes))
             .step();
     }
-    hold_operation(*_db, plan->object, _opts.plan_lease);
-    plan = load_plan(*_db, plan_id);
+    hold_operation(_conn(), plan->object, _opts.plan_lease);
+    plan = load_plan(_conn(), plan_id);
     tx.commit();
     return plan;
 }
 
 void ObjectStore::leave_plan(const Plan& plan, const RawstdUUID& ender) {
-    std::lock_guard<std::recursive_mutex> guard(_mutex);
-    Transaction tx(*_db);
+    DbLease db_lease(*this);
+    Transaction tx(_conn());
+    _lock_object(plan.object);
     {
-        auto update = _db->prepare(
+        auto update = _conn().prepare(
             "UPDATE plans SET lease_until = 0"
             " WHERE plan_id = ? AND generation = ?;"
         );
@@ -2664,37 +3164,38 @@ void ObjectStore::leave_plan(const Plan& plan, const RawstdUUID& ender) {
             .bind_int64(2, plan.generation)
             .step();
     }
-    let_go_of_operation(*_db, plan.object, ender);
+    let_go_of_operation(_conn(), plan.object, ender);
     tx.commit();
 }
 
 void ObjectStore::finish_taken(
     const RawstdUUID& object, const RawstdUUID& ender
 ) {
-    std::lock_guard<std::recursive_mutex> guard(_mutex);
-    Transaction tx(*_db);
-    std::optional<Operation> current = load_operation(*_db, object);
+    DbLease db_lease(*this);
+    Transaction tx(_conn());
+    _lock_object(object);
+    std::optional<Operation> current = load_operation(_conn(), object);
     if (current && current->state != OperationState::done &&
         rawstd_uuid_cmp(&current->id, &ender) == 0) {
-        if (plan_in_flight(*_db, object)) {
-            let_go_of_operation(*_db, object, ender);
+        if (plan_in_flight(_conn(), object)) {
+            let_go_of_operation(_conn(), object, ender);
         } else {
-            finish_abandoned(*_db, *current);
+            finish_abandoned(_conn(), *current);
         }
     }
     tx.commit();
 }
 
 std::optional<Plan> ObjectStore::find_plan(const RawstdUUID& plan_id) {
-    std::lock_guard<std::recursive_mutex> guard(_mutex);
-    return load_plan(*_db, plan_id);
+    DbLease db_lease(*this);
+    return load_plan(_conn(), plan_id);
 }
 
 std::optional<Plan>
 ObjectStore::chunk_plan(const RawstdUUID& object, uint64_t offset) {
-    std::lock_guard<std::recursive_mutex> guard(_mutex);
-    Transaction tx(*_db, db::TransactionMode::read);
-    std::optional<Plan> ret = load_chunk_plan(*_db, object, offset);
+    DbLease db_lease(*this);
+    Transaction tx(_conn(), db::TransactionMode::read);
+    std::optional<Plan> ret = load_chunk_plan(_conn(), object, offset);
     tx.commit();
     return ret;
 }
@@ -2702,12 +3203,15 @@ ObjectStore::chunk_plan(const RawstdUUID& object, uint64_t offset) {
 void ObjectStore::set_witness_owner(
     const RawstdUUID& id, uint64_t offset, const RawstdUUID& account
 ) {
-    std::lock_guard<std::recursive_mutex> guard(_mutex);
-    Transaction tx(*_db);
-    RawstorObjectMeta meta = _load_witness(id, offset);
+    DbLease db_lease(*this);
+    if (_is_system_object(id)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EPERM);
+    }
+    Transaction tx(_conn());
+    RawstorObjectMeta meta = _load_witness(id, offset, true);
     memcpy(meta.account_id, account.bytes, sizeof(meta.account_id));
     _store_witness(id, offset, meta);
-    auto update = _db->prepare(
+    auto update = _conn().prepare(
         "UPDATE witnesses SET account_id=? WHERE object_id=? AND chunk_offset=?"
     );
     update->bind_blob(1, account.bytes, sizeof(account.bytes))
@@ -2721,8 +3225,8 @@ std::vector<ChunkEntry> ObjectStore::list_chunks(
     const std::optional<RawstdUUID>& account, RawstdUUID& token,
     unsigned int limit, const std::string& held_by
 ) {
-    std::lock_guard<std::recursive_mutex> guard(_mutex);
-    Transaction tx(*_db, db::TransactionMode::read);
+    DbLease db_lease(*this);
+    Transaction tx(_conn(), db::TransactionMode::read);
     /* The objects an account owns, the nil UUID being one; none lists all. */
     const bool all = !account;
     /* The entries of the topology at the location, normally one. */
@@ -2766,7 +3270,7 @@ std::vector<ChunkEntry> ObjectStore::list_chunks(
         "SELECT id,chunk_offset,type,account_id FROM entries WHERE id>? AND "
         "(?=1 OR account_id=?) "
         "ORDER BY id,type DESC,chunk_offset";
-    auto stmt = _db->prepare(sql.c_str());
+    auto stmt = _conn().prepare(sql.c_str());
     int position = 1;
     stmt->bind_int64(position++, held ? 1 : 0);
     stmt->bind_int64(position++, held ? 1 : 0);
@@ -2817,14 +3321,17 @@ std::vector<ChunkEntry> ObjectStore::list_chunks(
 
 std::vector<TopologyOST>
 ObjectStore::list_locations(RawstdUUID& token, unsigned int limit) {
-    std::lock_guard<std::recursive_mutex> guard(_mutex);
-    auto select = _db->prepare(
-        "SELECT id, location, weight, roles, domain FROM osts"
-        " WHERE id > ? ORDER BY id LIMIT CASE WHEN ? = 0 THEN -1 ELSE ? END;"
+    DbLease db_lease(*this);
+    auto select = _conn().prepare(
+        limit == 0 ? "SELECT id, location, weight, roles, domain FROM osts"
+                     " WHERE id > ? ORDER BY id;"
+                   : "SELECT id, location, weight, roles, domain FROM osts"
+                     " WHERE id > ? ORDER BY id LIMIT ?;"
     );
-    select->bind_blob(1, token.bytes, sizeof(token.bytes))
-        .bind_int64(2, limit)
-        .bind_int64(3, uint64_t{limit} + 1);
+    select->bind_blob(1, token.bytes, sizeof(token.bytes));
+    if (limit != 0) {
+        select->bind_int64(2, uint64_t{limit} + 1);
+    }
     std::vector<TopologyOST> page;
     while (select->step()) {
         if (limit != 0 && page.size() == limit) {
@@ -2837,14 +3344,53 @@ ObjectStore::list_locations(RawstdUUID& token, unsigned int limit) {
     return page;
 }
 
+void ObjectStore::_invalidate_topology_cache() noexcept {
+    std::unique_lock<std::shared_mutex> ul(_state_mutex);
+    ++_topology_gen;
+    _topology_cache.reset();
+}
+
 std::shared_ptr<const Topology> ObjectStore::topology() {
-    std::lock_guard<std::recursive_mutex> lock(_mutex);
-    return std::make_shared<const Topology>(_load_topology());
+    uint64_t gen = 0;
+    {
+        std::shared_lock<std::shared_mutex> sl(_state_mutex);
+        gen = _topology_gen;
+    }
+    DbLease db_lease(*this);
+    auto loaded = std::make_shared<const Topology>(_load_topology());
+    {
+        std::unique_lock<std::shared_mutex> ul(_state_mutex);
+        if (_topology_gen == gen) {
+            _topology_cache = loaded;
+        }
+    }
+    return loaded;
+}
+
+std::shared_ptr<const Topology> ObjectStore::cached_topology() {
+    uint64_t gen = 0;
+    {
+        std::shared_lock<std::shared_mutex> sl(_state_mutex);
+        if (_topology_cache) {
+            return _topology_cache;
+        }
+        gen = _topology_gen;
+    }
+    DbLease db_lease(*this);
+    auto loaded = std::make_shared<const Topology>(_load_topology());
+    {
+        std::unique_lock<std::shared_mutex> ul(_state_mutex);
+        if (_topology_gen == gen) {
+            _topology_cache = loaded;
+        }
+    }
+    return loaded;
 }
 
 Topology ObjectStore::_load_topology() {
-    auto select =
-        _db->prepare("SELECT id, location, weight, roles, domain FROM osts;");
+    auto select = _conn().prepare(
+        "SELECT id, location, weight, roles, domain FROM osts ORDER BY id;"
+    );
     Topology topology;
     while (select->step()) {
         topology.add(read_ost(*select));
@@ -2853,6 +3399,7 @@ Topology ObjectStore::_load_topology() {
 }
 
 bool ObjectStore::_alive(const RawstdUUID& id, Clock::time_point now) const {
+    std::shared_lock<std::shared_mutex> sl(_state_mutex);
     if (!rawstd_uuid_is_nil(&_local_witness) &&
         rawstd_uuid_cmp(&id, &_local_witness) == 0) {
         return true;
@@ -2885,8 +3432,8 @@ void ObjectStore::authorize_registration(
 
 void ObjectStore::set_local_witness(const TopologyOST& witness) {
     check_location(witness.location);
-    std::lock_guard<std::recursive_mutex> lock(_mutex);
-    auto upsert = _db->prepare(
+    DbLease db_lease(*this);
+    auto upsert = _conn().prepare(
         "INSERT INTO osts (id, location, weight, roles, domain)"
         " VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET"
         " location = excluded.location, weight = excluded.weight,"
@@ -2898,7 +3445,12 @@ void ObjectStore::set_local_witness(const TopologyOST& witness) {
         .bind_int64(4, role_witness)
         .bind_text(5, domain_of(witness))
         .step();
-    _local_witness = witness.id;
+    {
+        std::unique_lock<std::shared_mutex> ul(_state_mutex);
+        _local_witness = witness.id;
+        ++_topology_gen;
+        _topology_cache.reset();
+    }
 }
 
 void ObjectStore::register_ost(const OstRegistration& registration) {
@@ -2913,10 +3465,13 @@ void ObjectStore::register_ost(const OstRegistration& registration) {
     split_domain(registration.domain, ost.path);
     const std::string domain = domain_of(ost);
 
-    std::lock_guard<std::recursive_mutex> lock(_mutex);
-    if (!rawstd_uuid_is_nil(&_local_witness) &&
-        rawstd_uuid_cmp(&ost.id, &_local_witness) == 0) {
-        RAWSTD_THROW_SYSTEM_ERROR(EEXIST);
+    DbLease db_lease(*this);
+    {
+        std::shared_lock<std::shared_mutex> sl(_state_mutex);
+        if (!rawstd_uuid_is_nil(&_local_witness) &&
+            rawstd_uuid_cmp(&ost.id, &_local_witness) == 0) {
+            RAWSTD_THROW_SYSTEM_ERROR(EEXIST);
+        }
     }
     const Clock::time_point now = Clock::now();
     RawstdUUIDString name;
@@ -2932,7 +3487,7 @@ void ObjectStore::register_ost(const OstRegistration& registration) {
         MemberDigest members;
     };
     auto read_entry = [&]() -> std::optional<Entry> {
-        auto select = _db->prepare(
+        auto select = _conn().prepare(
             "SELECT location, weight, roles, domain, used, total, members,"
             " members_hash FROM osts WHERE id = ?;"
         );
@@ -2963,98 +3518,115 @@ void ObjectStore::register_ost(const OstRegistration& registration) {
                 entry->members != registration.members);
     };
 
-    auto entry = read_entry();
-    if (topology_changed(entry) || sample_changed(entry)) {
-        Transaction tx(*_db);
+    std::optional<Entry> entry;
+    Clock::time_point seen_at{};
+    bool was_alive = false;
+    {
+        // Hold shared _sweep_mu across OST read/upsert and _seen update so
+        // _sweep()'s exclusive delete phase can never drop an OST that just
+        // heartbeated.
+        std::shared_lock<std::shared_mutex> sweep_sl(_sweep_mu);
         entry = read_entry();
-        // One id, one OST: another process with the same identity is refused
-        // for as long as the first one keeps registering.
-        if (entry && entry->location != ost.location && _alive(ost.id, now)) {
-            rawstd_error(
-                "OST %s registered at %s while it is registered at %s\n", name,
-                printable_location(ost.location).c_str(),
-                printable_location(entry->location).c_str()
-            );
-            RAWSTD_THROW_SYSTEM_ERROR(EEXIST);
-        }
+        if (topology_changed(entry) || sample_changed(entry)) {
+            Transaction tx(_conn());
+            entry = read_entry();
+            // One id, one OST: another process with the same identity is
+            // refused for as long as the first one keeps registering.
+            if (entry && entry->location != ost.location &&
+                _alive(ost.id, now)) {
+                rawstd_error(
+                    "OST %s registered at %s while it is registered at %s\n",
+                    name, printable_location(ost.location).c_str(),
+                    printable_location(entry->location).c_str()
+                );
+                RAWSTD_THROW_SYSTEM_ERROR(EEXIST);
+            }
 
-        if (!entry) {
-            rawstd_info(
-                "OST %s registered at %s in %s\n", name,
-                printable_location(ost.location).c_str(), domain.c_str()
-            );
-        } else {
-            if (entry->location != ost.location) {
+            if (!entry) {
                 rawstd_info(
-                    "OST %s moved from %s to %s\n", name,
-                    printable_location(entry->location).c_str(),
-                    printable_location(ost.location).c_str()
+                    "OST %s registered at %s in %s\n", name,
+                    printable_location(ost.location).c_str(), domain.c_str()
                 );
+            } else {
+                if (entry->location != ost.location) {
+                    rawstd_info(
+                        "OST %s moved from %s to %s\n", name,
+                        printable_location(entry->location).c_str(),
+                        printable_location(ost.location).c_str()
+                    );
+                }
+                // A domain or weight is the OST's own setting. The chunks
+                // placed under the old one stay where they are, even where two
+                // copies of a chunk now share a domain.
+                if (!entry->domain.empty() && entry->domain != domain) {
+                    rawstd_warning(
+                        "OST %s moved from failure domain %s to %s; chunks "
+                        "placed on it stay where they are\n",
+                        name, entry->domain.c_str(), domain.c_str()
+                    );
+                }
+                if (!entry->domain.empty() && entry->weight != ost.weight) {
+                    rawstd_warning(
+                        "OST %s changed its weight from %llu to %llu\n", name,
+                        (unsigned long long)entry->weight,
+                        (unsigned long long)ost.weight
+                    );
+                }
             }
-            // A domain or weight is the OST's own setting. The chunks placed
-            // under the old one stay where they are, even where two copies of a
-            // chunk now share a domain.
-            if (!entry->domain.empty() && entry->domain != domain) {
-                rawstd_warning(
-                    "OST %s moved from failure domain %s to %s; chunks placed "
-                    "on "
-                    "it stay where they are\n",
-                    name, entry->domain.c_str(), domain.c_str()
+
+            const bool topo_changed = topology_changed(entry);
+            const bool resampled = sample_changed(entry);
+            if (topo_changed) {
+                auto upsert = _conn().prepare(
+                    "INSERT INTO osts (id, location, weight, roles, domain)"
+                    " VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET"
+                    " location = excluded.location, weight = excluded.weight,"
+                    " roles = excluded.roles, domain = excluded.domain;"
                 );
+                upsert->bind_blob(1, ost.id.bytes, sizeof(ost.id.bytes))
+                    .bind_text(2, ost.location)
+                    .bind_int64(3, ost.weight)
+                    .bind_int64(4, role_data | role_witness)
+                    .bind_text(5, domain)
+                    .step();
             }
-            if (!entry->domain.empty() && entry->weight != ost.weight) {
-                rawstd_warning(
-                    "OST %s changed its weight from %llu to %llu\n", name,
-                    (unsigned long long)entry->weight,
-                    (unsigned long long)ost.weight
+            if (resampled) {
+                auto update = _conn().prepare(
+                    "UPDATE osts SET used = ?, total = ?, members = ?,"
+                    " members_hash = ? WHERE id = ?;"
                 );
+                update->bind_int64(1, registration.info.used)
+                    .bind_int64(2, registration.info.total)
+                    .bind_int64(3, registration.members.count)
+                    .bind_int64(4, registration.members.hash)
+                    .bind_blob(5, ost.id.bytes, sizeof(ost.id.bytes))
+                    .step();
+            }
+            tx.commit();
+            if (topo_changed) {
+                _invalidate_topology_cache();
             }
         }
 
-        const bool resampled = sample_changed(entry);
-        if (topology_changed(entry)) {
-            auto upsert = _db->prepare(
-                "INSERT INTO osts (id, location, weight, roles, domain)"
-                " VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET"
-                " location = excluded.location, weight = excluded.weight,"
-                " roles = excluded.roles, domain = excluded.domain;"
-            );
-            upsert->bind_blob(1, ost.id.bytes, sizeof(ost.id.bytes))
-                .bind_text(2, ost.location)
-                .bind_int64(3, ost.weight)
-                .bind_int64(4, role_data | role_witness)
-                .bind_text(5, domain)
-                .step();
+        // Not with a layout that is being replaced.
+        if (registration.sampled && !registration.leaving && !_reconstructing) {
+            _check_members(ost, registration.members, now);
         }
-        if (resampled) {
-            auto update = _db->prepare(
-                "UPDATE osts SET used = ?, total = ?, members = ?,"
-                " members_hash = ? WHERE id = ?;"
-            );
-            update->bind_int64(1, registration.info.used)
-                .bind_int64(2, registration.info.total)
-                .bind_int64(3, registration.members.count)
-                .bind_int64(4, registration.members.hash)
-                .bind_blob(5, ost.id.bytes, sizeof(ost.id.bytes))
-                .step();
+        seen_at = Clock::now();
+        was_alive = _alive(ost.id, seen_at);
+        {
+            std::unique_lock<std::shared_mutex> ul(_state_mutex);
+            _seen[key_of(ost.id)] = Seen{seen_at, registration.leaving};
         }
-        tx.commit();
     }
-
-    // Not with a layout that is being replaced.
-    if (registration.sampled && !registration.leaving && !_reconstructing) {
-        _check_members(ost, registration.members, now);
-    }
-    const bool was_alive = _alive(ost.id, now);
-    _seen[key_of(ost.id)] = Seen{now, registration.leaving};
     if (registration.leaving) {
         rawstd_info("OST %s is leaving\n", name);
     } else if (!was_alive && entry) {
         rawstd_info("OST %s is available\n", name);
     }
     // Until publication there are no slot rows to pin scanned OSTs.
-    if (!_reconstructing) {
-        _sweep(now, registration.leaving);
+    if (!_reconstructing.load(std::memory_order_acquire)) {
+        _sweep(seen_at, registration.leaving);
     }
 }
 
@@ -3066,14 +3638,23 @@ void ObjectStore::register_ost(const OstRegistration& registration) {
  * has just left.
  */
 void ObjectStore::_sweep(Clock::time_point now, bool force) {
-    if (!force && now - _last_sweep < _lease) {
+    std::unique_lock<std::shared_mutex> sweep_lk(_sweep_mu, std::defer_lock);
+    if (force) {
+        sweep_lk.lock();
+    } else if (!sweep_lk.try_lock()) {
         return;
     }
-    auto find_gone = [&]() {
+    {
+        std::shared_lock<std::shared_mutex> sl(_state_mutex);
+        if (!force && now - _last_sweep < _lease) {
+            return;
+        }
+    }
+    auto find_gone = [&](Clock::time_point check_at) {
         // A slot of any kind holds an OST, the records of a plan included,
         // and so do a copy that is still to be released there and an
         // unfinished operation that names it: a repeated run asks for it.
-        auto held = _db->prepare(
+        auto held = _conn().prepare(
             "SELECT 1 WHERE EXISTS"
             " (SELECT 1 FROM slots WHERE ost_id = ?1)"
             " OR EXISTS (SELECT 1 FROM plan_changes c"
@@ -3085,12 +3666,15 @@ void ObjectStore::_sweep(Clock::time_point now, bool force) {
         std::vector<RawstdUUID> gone;
         const Topology topology = _load_topology();
         for (const TopologyOST& ost : topology.osts()) {
-            if (_alive(ost.id, now)) {
+            if (_alive(ost.id, check_at)) {
                 continue;
             }
-            auto seen = _seen.find(key_of(ost.id));
-            if (seen == _seen.end() && now - _started < _lease) {
-                continue;
+            {
+                std::shared_lock<std::shared_mutex> sl(_state_mutex);
+                auto seen = _seen.find(key_of(ost.id));
+                if (seen == _seen.end() && check_at - _started < _lease) {
+                    continue;
+                }
             }
             held->reset();
             held->bind_blob(1, ost.id.bytes, sizeof(ost.id.bytes));
@@ -3103,25 +3687,37 @@ void ObjectStore::_sweep(Clock::time_point now, bool force) {
     };
     std::vector<RawstdUUID> gone;
     {
-        Transaction tx(*_db, db::TransactionMode::read);
-        gone = find_gone();
+        Transaction tx(_conn(), db::TransactionMode::read);
+        gone = find_gone(now);
         tx.commit();
     }
     if (gone.empty()) {
+        std::unique_lock<std::shared_mutex> ul(_state_mutex);
         _last_sweep = now;
         return;
     }
-    Transaction tx(*_db);
-    gone = find_gone();
-    auto del = _db->prepare("DELETE FROM osts WHERE id = ?;");
+    const Clock::time_point del_at = Clock::now();
+    Transaction tx(_conn());
+    gone = find_gone(del_at);
+    auto del = _conn().prepare("DELETE FROM osts WHERE id = ?;");
     for (const RawstdUUID& id : gone) {
         del->reset();
         del->bind_blob(1, id.bytes, sizeof(id.bytes)).step();
     }
     tx.commit();
-    _last_sweep = now;
+    {
+        std::unique_lock<std::shared_mutex> ul(_state_mutex);
+        _last_sweep = del_at;
+        for (const RawstdUUID& id : gone) {
+            auto it = _seen.find(key_of(id));
+            if (it != _seen.end() && it->second.at <= del_at) {
+                _seen.erase(it);
+            }
+        }
+        ++_topology_gen;
+        _topology_cache.reset();
+    }
     for (const RawstdUUID& id : gone) {
-        _seen.erase(key_of(id));
         RawstdUUIDString name;
         rawstd_uuid_to_string(&id, &name);
         rawstd_info("OST %s left the topology\n", name);
@@ -3129,23 +3725,27 @@ void ObjectStore::_sweep(Clock::time_point now, bool force) {
 }
 
 bool ObjectStore::backend_available(const RawstdUUID& id) {
-    std::lock_guard<std::recursive_mutex> lock(_mutex);
+    DbLease db_lease(*this);
     if (!_alive(id, Clock::now())) {
         return false;
     }
-    auto select = _db->prepare("SELECT 1 FROM osts WHERE id = ?;");
+    auto select = _conn().prepare("SELECT 1 FROM osts WHERE id = ?;");
     select->bind_blob(1, id.bytes, sizeof(id.bytes));
     return select->step();
 }
 
 std::vector<TopologyOST> ObjectStore::available_osts() {
-    std::lock_guard<std::recursive_mutex> lock(_mutex);
+    DbLease db_lease(*this);
     std::vector<TopologyOST> ret;
     const Clock::time_point now = Clock::now();
     const Topology topology = _load_topology();
+    RawstdUUID local_w{};
+    {
+        std::shared_lock<std::shared_mutex> sl(_state_mutex);
+        local_w = _local_witness;
+    }
     for (const TopologyOST& ost : topology.osts()) {
-        if (rawstd_uuid_cmp(&ost.id, &_local_witness) != 0 &&
-            _alive(ost.id, now)) {
+        if (rawstd_uuid_cmp(&ost.id, &local_w) != 0 && _alive(ost.id, now)) {
             ret.push_back(ost);
         }
     }
@@ -3153,13 +3753,12 @@ std::vector<TopologyOST> ObjectStore::available_osts() {
 }
 
 void ObjectStore::set_reconstructing(bool reconstructing) {
-    std::lock_guard<std::recursive_mutex> lock(_mutex);
-    _reconstructing = reconstructing;
+    _reconstructing.store(reconstructing, std::memory_order_release);
 }
 
 std::vector<Member> ObjectStore::members_on(const RawstdUUID& ost) {
-    std::lock_guard<std::recursive_mutex> lock(_mutex);
-    auto select = select_members_on(*_db, ost);
+    DbLease db_lease(*this);
+    auto select = select_members_on(_conn(), ost);
     std::vector<Member> ret;
     while (select->step()) {
         Member member{};
@@ -3173,7 +3772,7 @@ std::vector<Member> ObjectStore::members_on(const RawstdUUID& ost) {
 void ObjectStore::set_disagreement_listener(
     std::function<void(const TopologyOST&)> listener
 ) {
-    std::lock_guard<std::recursive_mutex> lock(_mutex);
+    std::unique_lock<std::shared_mutex> ul(_state_mutex);
     _on_disagreement = std::move(listener);
 }
 
@@ -3185,55 +3784,61 @@ void ObjectStore::set_disagreement_listener(
 void ObjectStore::_check_members(
     const TopologyOST& ost, const MemberDigest& reported, Clock::time_point now
 ) {
-    const std::string key = key_of(ost.id);
-    Digests& digests = _digests[key];
     MemberDigest expected;
-    auto select = select_members_on(*_db, ost.id);
+    auto select = select_members_on(_conn(), ost.id);
     while (select->step()) {
         RawstdUUID id;
         select->column_uuid(0, &id);
         expected.add(id, select->column_int64(1));
     }
-    if (!digests.checked || digests.reported != reported ||
-        digests.expected != expected) {
-        digests.reported = reported;
-        digests.expected = expected;
-        digests.checked = true;
-        if (reported == expected) {
-            if (digests.reported_disagreement) {
-                RawstdUUIDString name;
-                rawstd_uuid_to_string(&ost.id, &name);
-                rawstd_info("OST %s agrees with the layout again\n", name);
+    std::function<void(const TopologyOST&)> notify;
+    {
+        std::unique_lock<std::shared_mutex> ul(_state_mutex);
+        const std::string key = key_of(ost.id);
+        Digests& digests = _digests[key];
+        if (!digests.checked || digests.reported != reported ||
+            digests.expected != expected) {
+            digests.reported = reported;
+            digests.expected = expected;
+            digests.checked = true;
+            if (reported == expected) {
+                if (digests.reported_disagreement) {
+                    RawstdUUIDString name;
+                    rawstd_uuid_to_string(&ost.id, &name);
+                    rawstd_info("OST %s agrees with the layout again\n", name);
+                }
+                digests.disagreeing.reset();
+                digests.reported_disagreement = false;
+            } else {
+                digests.disagreeing = now;
+                digests.reported_disagreement = false;
             }
-            digests.disagreeing.reset();
-            digests.reported_disagreement = false;
-        } else {
-            digests.disagreeing = now;
-            digests.reported_disagreement = false;
+        }
+        if (digests.disagreeing && !digests.reported_disagreement &&
+            now - *digests.disagreeing >= _lease) {
+            digests.reported_disagreement = true;
+            RawstdUUIDString name;
+            rawstd_uuid_to_string(&ost.id, &name);
+            rawstd_warning(
+                "OST %s disagrees with the layout: it holds %llu member(s), "
+                "the layout places %llu on it; listing it\n",
+                name, (unsigned long long)digests.reported.count,
+                (unsigned long long)digests.expected.count
+            );
+            notify = _on_disagreement;
         }
     }
-    if (digests.disagreeing && !digests.reported_disagreement &&
-        now - *digests.disagreeing >= _lease) {
-        digests.reported_disagreement = true;
-        RawstdUUIDString name;
-        rawstd_uuid_to_string(&ost.id, &name);
-        rawstd_warning(
-            "OST %s disagrees with the layout: it holds %llu member(s), the "
-            "layout places %llu on it; listing it\n",
-            name, (unsigned long long)digests.reported.count,
-            (unsigned long long)digests.expected.count
-        );
-        if (_on_disagreement) {
-            _on_disagreement(ost);
-        }
+    if (notify) {
+        notify(ost);
     }
 }
 
 RawstorLocationInfo ObjectStore::info() {
-    std::lock_guard<std::recursive_mutex> lock(_mutex);
+    DbLease db_lease(*this);
     RawstorLocationInfo result{};
     // A witness holds no data: the MDS's own counts no storage.
-    auto select = _db->prepare("SELECT used, total FROM osts WHERE roles & ?;");
+    auto select =
+        _conn().prepare("SELECT used, total FROM osts WHERE (roles & ?) <> 0;");
     select->bind_int64(1, role_data);
     while (select->step()) {
         uint64_t used = select->column_int64(0);
@@ -3250,14 +3855,146 @@ RawstorLocationInfo ObjectStore::info() {
 
 Topology ObjectStore::_available_topology() {
     const Clock::time_point now = Clock::now();
+    std::shared_ptr<const Topology> loaded = cached_topology();
     std::vector<RawstdUUID> ids;
-    const Topology topology = _load_topology();
-    for (const TopologyOST& ost : topology.osts()) {
-        if (_alive(ost.id, now)) {
-            ids.push_back(ost.id);
+    ids.reserve(loaded->osts().size());
+    {
+        std::shared_lock<std::shared_mutex> sl(_state_mutex);
+        for (const TopologyOST& ost : loaded->osts()) {
+            bool is_alive =
+                (!rawstd_uuid_is_nil(&_local_witness) &&
+                 rawstd_uuid_cmp(&ost.id, &_local_witness) == 0);
+            if (!is_alive) {
+                auto it = _seen.find(key_of(ost.id));
+                is_alive = it != _seen.end() && !it->second.leaving &&
+                           now - it->second.at < _lease;
+            }
+            if (is_alive) {
+                ids.push_back(ost.id);
+            }
         }
     }
-    return topology.select(ids);
+    return loaded->select(ids);
+}
+
+bool ObjectStore::_is_system_object(const RawstdUUID& id) const {
+    std::shared_lock<std::shared_mutex> sl(_state_mutex);
+    return _system_objects.contains(key_of(id));
+}
+
+void ObjectStore::_apply_system_objects_in_tx(
+    const std::vector<SystemObjectSpec>& objects, bool replace_existing
+) {
+    for (const SystemObjectSpec& spec : objects) {
+        if (rawstd_uuid_is_nil(&spec.id) || spec.logical_size == 0 ||
+            spec.ost_ids.empty() || spec.ost_ids.size() > UINT8_MAX) {
+            RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+        }
+        for (size_t i = 0; i < spec.ost_ids.size(); ++i) {
+            const std::string& loc =
+                i < spec.ost_locations.size() ? spec.ost_locations[i] : "";
+            if (loc.empty()) {
+                continue;
+            }
+            auto ins_ost = _conn().prepare(
+                "INSERT INTO osts (id, location, weight, roles, domain)"
+                " VALUES (?, ?, 100, ?, '') ON CONFLICT(id) DO NOTHING;"
+            );
+            ins_ost->bind_blob(1, spec.ost_ids[i].bytes, sizeof(RawstdUUID))
+                .bind_text(2, loc)
+                .bind_int64(3, role_data | role_witness)
+                .step();
+        }
+
+        if (replace_existing) {
+            auto del_ver =
+                _conn().prepare("DELETE FROM objects WHERE origin_id = ?;");
+            del_ver->bind_blob(1, spec.id.bytes, sizeof(spec.id.bytes)).step();
+            auto del_obj = _conn().prepare("DELETE FROM objects WHERE id = ?;");
+            del_obj->bind_blob(1, spec.id.bytes, sizeof(spec.id.bytes)).step();
+        }
+
+        auto exists = _conn().prepare(
+            "SELECT 1 FROM objects WHERE id = ? AND origin_id IS NULL;"
+        );
+        exists->bind_blob(1, spec.id.bytes, sizeof(spec.id.bytes));
+        if (!exists->step()) {
+            RawstdUUID nil_account{};
+            auto ins_obj = _conn().prepare(
+                "INSERT INTO objects"
+                " (id, origin_id, account_id, logical_size, chunk_size,"
+                " width, failure_domain, stripe_width, revision, deleted)"
+                " VALUES (?, NULL, ?, ?, 0, ?, ?, 0, 1, 0);"
+            );
+            ins_obj->bind_blob(1, spec.id.bytes, sizeof(spec.id.bytes))
+                .bind_blob(2, nil_account.bytes, sizeof(nil_account.bytes))
+                .bind_int64(3, spec.logical_size)
+                .bind_int64(4, spec.ost_ids.size())
+                .bind_int64(5, static_cast<uint64_t>(Level::OST))
+                .step();
+        }
+
+        auto has_chunk = _conn().prepare(
+            "SELECT 1 FROM chunks WHERE object_id = ? AND offset = 0"
+            " AND published <> 0;"
+        );
+        has_chunk->bind_blob(1, spec.id.bytes, sizeof(spec.id.bytes));
+        if (!has_chunk->step()) {
+            std::vector<PlacementSlot> slots;
+            slots.reserve(spec.ost_ids.size());
+            for (size_t i = 0; i < spec.ost_ids.size(); ++i) {
+                slots.push_back(
+                    PlacementSlot{static_cast<uint8_t>(i), spec.ost_ids[i]}
+                );
+            }
+            publish_settled(
+                _conn(), spec.id, 0, slots,
+                static_cast<unsigned int>(spec.ost_ids.size()), RawstdUUID{}
+            );
+        }
+
+        RawstdUUIDString name;
+        rawstd_uuid_to_string(&spec.id, &name);
+        rawstd_info(
+            "Registered protected system object %s (%llu bytes, %zu slots)\n",
+            name, static_cast<unsigned long long>(spec.logical_size),
+            spec.ost_ids.size()
+        );
+    }
+}
+
+void ObjectStore::register_system_objects(
+    const std::vector<SystemObjectSpec>& objects
+) {
+    for (const SystemObjectSpec& spec : objects) {
+        if (rawstd_uuid_is_nil(&spec.id) || spec.logical_size == 0 ||
+            spec.ost_ids.empty() || spec.ost_ids.size() > UINT8_MAX) {
+            RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+        }
+    }
+    DbLease db_lease(*this);
+    Transaction tx(_conn());
+    _apply_system_objects_in_tx(objects, false);
+    tx.commit();
+
+    {
+        std::unique_lock<std::shared_mutex> ul(_state_mutex);
+        for (const SystemObjectSpec& spec : objects) {
+            _system_objects.insert(key_of(spec.id));
+            bool found = false;
+            for (auto& saved : _system_object_specs) {
+                if (rawstd_uuid_cmp(&saved.id, &spec.id) == 0) {
+                    saved = spec;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                _system_object_specs.push_back(spec);
+            }
+        }
+    }
+    _invalidate_topology_cache();
 }
 
 ObjectDescriptor ObjectStore::create(
@@ -3265,86 +4002,216 @@ ObjectDescriptor ObjectStore::create(
     const RawstdUUID& id, uint64_t logical_size, uint64_t chunk_size,
     const PlacementPolicy& policy
 ) {
-    std::lock_guard<std::recursive_mutex> lock(_mutex);
+    DbLease db_lease(*this);
     validate_geometry(logical_size, chunk_size);
-    Transaction tx(*_db);
+    try {
+        Transaction tx(_conn());
 
-    if (replay_mutation(*_db, idempotency_key, MutationType::create, id)) {
-        try {
-            return _descriptor(id);
-        } catch (const std::system_error& e) {
-            if (e.code().value() != ENOENT) {
-                throw;
+        if (replay_mutation(
+                _conn(), idempotency_key, MutationType::create, id
+            )) {
+            try {
+                return _descriptor(id);
+            } catch (const std::system_error& e) {
+                if (e.code().value() != ENOENT) {
+                    throw;
+                }
+                // Created, then removed again by the caller's own rollback:
+                // this retry creates it afresh (record_mutation() below
+                // replaces the stale record).
             }
-            // Created, then removed again by the caller's own rollback:
-            // this retry creates it afresh (record_mutation() below replaces
-            // the stale record).
         }
-    }
 
-    // The copies an object of this id left behind have the names the new
-    // one's chunks would take.
-    {
-        auto pending = _db->prepare(
-            "SELECT 1 FROM plan_changes c"
-            " JOIN plans r ON r.plan_id = c.plan_id"
-            " WHERE r.object_id = ? AND " SQL_RELEASE_PENDING " LIMIT 1;"
-        );
-        pending->bind_blob(1, id.bytes, sizeof(id.bytes));
-        if (pending->step()) {
-            rawstd_error("Copies of this object are still to be released\n");
-            RAWSTD_THROW_SYSTEM_ERROR(EEXIST);
+        // The copies an object of this id left behind have the names the new
+        // one's chunks would take.
+        {
+            auto pending = _conn().prepare(
+                "SELECT 1 FROM plan_changes c"
+                " JOIN plans r ON r.plan_id = c.plan_id"
+                " WHERE r.object_id = ? AND " SQL_RELEASE_PENDING " LIMIT 1;"
+            );
+            pending->bind_blob(1, id.bytes, sizeof(id.bytes));
+            if (pending->step()) {
+                rawstd_error(
+                    "Copies of this object are still to be released\n"
+                );
+                RAWSTD_THROW_SYSTEM_ERROR(EEXIST);
+            }
         }
+
+        ObjectDescriptor ret{};
+        ret.id = id;
+        ret.logical_size = logical_size;
+        ret.chunk_size = chunk_size;
+        ret.policy = policy;
+        ret.revision = 1;
+
+        uint64_t nchunks = nchunks_of(logical_size, chunk_size);
+
+        /* Hard-fails on an unsatisfiable topology before anything lands. */
+        Topology available = _available_topology();
+        place_chunk(available, ret.id, 0, policy);
+
+        {
+            auto insert = _conn().prepare(
+                "INSERT INTO objects"
+                " (id, account_id, logical_size, chunk_size, width,"
+                " failure_domain, stripe_width, revision)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?);"
+            );
+            insert->bind_blob(1, ret.id.bytes, sizeof(ret.id.bytes))
+                .bind_blob(2, account.bytes, sizeof(account.bytes))
+                .bind_int64(3, logical_size)
+                .bind_int64(4, chunk_size)
+                .bind_int64(5, policy.width)
+                .bind_int64(6, static_cast<uint64_t>(policy.failure_domain))
+                .bind_int64(7, policy.stripe_width)
+                .bind_int64(8, ret.revision)
+                .step();
+        }
+
+        insert_chunks(_conn(), available, ret, 0, nchunks);
+
+        record_mutation(_conn(), idempotency_key, MutationType::create, id, {});
+
+        tx.commit();
+
+        return ret;
+    } catch (const std::system_error& e) {
+        if (_concurrent_db && e.code().value() == EEXIST &&
+            !rawstd_uuid_is_nil(&idempotency_key)) {
+            Transaction replay_tx(_conn(), db::TransactionMode::read);
+            if (replay_mutation(
+                    _conn(), idempotency_key, MutationType::create, id
+                )) {
+                ObjectDescriptor desc = _descriptor(id);
+                replay_tx.commit();
+                return desc;
+            }
+        }
+        throw;
     }
-
-    ObjectDescriptor ret{};
-    ret.id = id;
-    ret.logical_size = logical_size;
-    ret.chunk_size = chunk_size;
-    ret.policy = policy;
-    ret.revision = 1;
-
-    uint64_t nchunks = nchunks_of(logical_size, chunk_size);
-
-    /* Hard-fails on an unsatisfiable topology before anything lands. */
-    Topology available = _available_topology();
-    place_chunk(available, ret.id, 0, policy);
-
-    {
-        auto insert = _db->prepare(
-            "INSERT INTO objects"
-            " (id, account_id, logical_size, chunk_size, width,"
-            " failure_domain, stripe_width, revision)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?);"
-        );
-        insert->bind_blob(1, ret.id.bytes, sizeof(ret.id.bytes))
-            .bind_blob(2, account.bytes, sizeof(account.bytes))
-            .bind_int64(3, logical_size)
-            .bind_int64(4, chunk_size)
-            .bind_int64(5, policy.width)
-            .bind_int64(6, static_cast<uint64_t>(policy.failure_domain))
-            .bind_int64(7, policy.stripe_width)
-            .bind_int64(8, ret.revision)
-            .step();
-    }
-
-    insert_chunks(*_db, available, ret, 0, nchunks);
-
-    record_mutation(*_db, idempotency_key, MutationType::create, id, {});
-
-    tx.commit();
-
-    return ret;
 }
 
 ObjectLayout ObjectStore::open(
     const RawstdUUID& id, const RawstdUUID& version_id, bool resizing
 ) {
-    std::lock_guard<std::recursive_mutex> lock(_mutex);
-    Transaction tx(*_db, db::TransactionMode::read);
-    ObjectLayout layout = _open_layout(id, version_id, resizing);
-    tx.commit();
-    return layout;
+    DbLease db_lease(*this);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        try {
+            if (rawstd_uuid_is_nil(&version_id) && !resizing) {
+                // Fast path: fetch object descriptor + published chunks + slots
+                // in a single atomic SQL statement (no explicit BEGIN/COMMIT).
+                auto select = _conn().prepare(
+                    "SELECT o.logical_size, o.chunk_size, o.width,"
+                    " o.failure_domain, o.stripe_width, o.revision,"
+                    " s.offset, s.slot_index, s.ost_id, s.member_role, s.voter,"
+                    " s.prev_voter, m.revision, m.phase, m.plan_id"
+                    " FROM objects o"
+                    " JOIN chunks m ON m.object_id = o.id AND m.published <> 0"
+                    " JOIN slots s ON s.object_id = m.object_id"
+                    " AND s.offset = m.offset AND s.revision = m.revision"
+                    " WHERE o.id = ? AND o.deleted = 0 AND o.origin_id IS NULL"
+                    " AND s.offset < o.logical_size"
+                    " ORDER BY s.offset, s.slot_index;"
+                );
+                select->bind_blob(1, id.bytes, sizeof(id.bytes));
+
+                if (select->step()) {
+                    ObjectLayout ret{};
+                    ret.descriptor.id = id;
+                    ret.descriptor.logical_size = select->column_int64(0);
+                    ret.descriptor.chunk_size = select->column_int64(1);
+                    ret.descriptor.policy.width =
+                        static_cast<unsigned>(select->column_int64(2));
+                    ret.descriptor.policy.failure_domain = level_of(
+                        static_cast<unsigned>(select->column_int64(3))
+                    );
+                    ret.descriptor.policy.stripe_width =
+                        select->column_int64(4);
+                    ret.descriptor.revision = select->column_int64(5);
+
+                    const uint64_t chunk_size = ret.descriptor.chunk_size;
+                    const uint64_t nchunks =
+                        nchunks_of(ret.descriptor.logical_size, chunk_size);
+                    ret.chunks.resize(nchunks);
+                    ret.memberships.resize(nchunks);
+
+                    do {
+                        const uint64_t offset = select->column_int64(6);
+                        const uint64_t index =
+                            chunk_index_of(offset, chunk_size);
+                        if (index >= nchunks ||
+                            !chunk_boundary(offset, chunk_size)) {
+                            rawstd_error("MDS store: invalid chunk offset\n");
+                            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+                        }
+                        PlacementSlot slot{};
+                        slot.slot_index =
+                            static_cast<uint8_t>(select->column_int64(7));
+                        select->column_uuid(8, &slot.ost_id);
+                        ret.chunks[index].push_back(slot);
+
+                        ChunkMembership& membership = ret.memberships[index];
+                        membership.slots.push_back(
+                            MembershipSlot{
+                                static_cast<RawstorMemberRole>(
+                                    select->column_int64(9)
+                                ),
+                                select->column_int64(10) != 0,
+                                select->column_int64(11) != 0,
+                            }
+                        );
+                        select->column_uuid(12, &membership.revision);
+                        membership.phase =
+                            static_cast<RawstorObjectMembershipPhase>(
+                                select->column_int64(13)
+                            );
+                        select->column_uuid(14, &membership.plan_id);
+                    } while (select->step());
+
+                    for (size_t index = 0; index < ret.chunks.size(); ++index) {
+                        if (ret.chunks[index].empty()) {
+                            rawstd_error(
+                                "MDS store: chunk layout is missing a chunk\n"
+                            );
+                            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+                        }
+                        const auto width = ret.descriptor.policy.width;
+                        const auto expected =
+                            width + (width % 2 == 0 ? 1u : 0u);
+                        if (ret.chunks[index].size() != expected) {
+                            rawstd_warning(
+                                "MDS store: chunk %zu has %zu of %u slots\n",
+                                index, ret.chunks[index].size(), expected
+                            );
+                        }
+                    }
+                    if (_conn().in_auth_tx()) {
+                        Transaction tx(_conn(), db::TransactionMode::read);
+                        tx.commit();
+                    }
+                    return ret;
+                }
+                // Zero rows: either ENOENT or missing chunks (EIO); fall
+                // through to _open_layout() to distinguish.
+            }
+
+            Transaction tx(_conn(), db::TransactionMode::read);
+            ObjectLayout layout = _open_layout(id, version_id, resizing);
+            tx.commit();
+            return layout;
+        } catch (const std::system_error& e) {
+            // If an idle pooled connection died (e.g. DB restart/failover),
+            // replace the broken connection and retry once.
+            if (attempt == 0 && _concurrent_db && e.code().value() == EIO &&
+                DbLease::replace_if_broken()) {
+                continue;
+            }
+            throw;
+        }
+    }
+    RAWSTD_THROW_SYSTEM_ERROR(EIO);
 }
 
 ObjectLayout ObjectStore::_open_layout(
@@ -3356,7 +4223,7 @@ ObjectLayout ObjectStore::_open_layout(
     const RawstdUUID& row_id = live ? id : version_id;
     if (live && resizing) {
         ret.descriptor.logical_size =
-            resize_size(*_db, id).value_or(ret.descriptor.logical_size);
+            resize_size(_conn(), id).value_or(ret.descriptor.logical_size);
     }
 
     uint64_t chunk_size = ret.descriptor.chunk_size;
@@ -3366,13 +4233,13 @@ ObjectLayout ObjectStore::_open_layout(
 
     // A live chunk's slots are those of its published membership record; a
     // version's layout has no record (a nil revision).
-    auto select = _db->prepare(
+    auto select = _conn().prepare(
         live ? "SELECT s.offset, s.slot_index, s.ost_id, s.member_role,"
                " s.voter, s.prev_voter, m.revision, m.phase, m.plan_id"
                " FROM slots s JOIN chunks m"
                " ON m.object_id = s.object_id AND m.offset = s.offset"
                " AND m.revision = s.revision"
-               " WHERE s.object_id = ? AND m.published AND s.offset < ?"
+               " WHERE s.object_id = ? AND m.published <> 0 AND s.offset < ?"
                " ORDER BY s.offset, s.slot_index;"
              : "SELECT offset, slot_index, ost_id, member_role, voter,"
                " prev_voter, zeroblob(16), 0, zeroblob(16) FROM slots"
@@ -3440,8 +4307,8 @@ ObjectLayout ObjectStore::_open_layout(
 MembershipRecord ObjectStore::membership(
     const RawstdUUID& id, uint64_t offset, const RawstdUUID& revision
 ) {
-    std::lock_guard<std::recursive_mutex> lock(_mutex);
-    Transaction tx(*_db, db::TransactionMode::read);
+    DbLease db_lease(*this);
+    Transaction tx(_conn(), db::TransactionMode::read);
     ObjectDescriptor descriptor = _descriptor(id);
     if (!chunk_boundary(offset, descriptor.chunk_size) ||
         offset >= descriptor.logical_size) {
@@ -3457,7 +4324,7 @@ MembershipRecord ObjectStore::_record(
 ) {
     MembershipRecord ret{};
     {
-        auto record = _db->prepare(
+        auto record = _conn().prepare(
             "SELECT phase, plan_id FROM chunks"
             " WHERE object_id = ? AND offset = ? AND revision = ?;"
         );
@@ -3473,7 +4340,7 @@ MembershipRecord ObjectStore::_record(
         record->column_uuid(1, &ret.membership.plan_id);
     }
 
-    auto select = _db->prepare(
+    auto select = _conn().prepare(
         "SELECT slot_index, ost_id, member_role, voter, prev_voter FROM slots"
         " WHERE object_id = ? AND offset = ? AND revision = ?"
         " ORDER BY slot_index;"
@@ -3855,7 +4722,7 @@ void ObjectStore::reconstruct(
     const std::vector<ScanRecord>& records,
     const std::vector<ScanFailure>& failures
 ) {
-    std::lock_guard<std::recursive_mutex> lock(_mutex);
+    DbLease db_lease(*this);
     struct Object {
         uint64_t chunk_size;
         // The size of the object, for a chunk_size of 0: its copies' size.
@@ -3877,7 +4744,7 @@ void ObjectStore::reconstruct(
     // read is left out.
     std::map<std::string, SavedObject> saved;
     try {
-        auto select = _db->prepare(
+        auto select = _conn().prepare(
             "SELECT id, account_id, logical_size, chunk_size, width,"
             " failure_domain, stripe_width, revision"
             " FROM objects WHERE origin_id IS NULL;"
@@ -3904,7 +4771,7 @@ void ObjectStore::reconstruct(
         RawstdUUID id;
         memcpy(id.bytes, key.data(), sizeof(id.bytes));
         try {
-            auto select = _db->prepare(
+            auto select = _conn().prepare(
                 "SELECT offset, revision, published FROM chunks"
                 " WHERE object_id = ?;"
             );
@@ -4072,14 +4939,15 @@ void ObjectStore::reconstruct(
         it = o.chunks.empty() ? objects.erase(it) : std::next(it);
     }
 
-    Transaction tx(*_db);
+    Transaction tx(_conn());
 
     // Every version id the database or the scan knows stays used: there may
     // be copies under it on the OSTs, whatever becomes of its version.
     std::map<VersionKey, SavedVersion> saved_versions;
     {
-        auto select = _db->prepare(
-            "SELECT origin_id, id, deleted, creation_key IS NULL, account_id,"
+        auto select = _conn().prepare(
+            "SELECT origin_id, id, deleted,"
+            " CASE WHEN creation_key IS NULL THEN 1 ELSE 0 END, account_id,"
             " logical_size, chunk_size, width, failure_domain, stripe_width,"
             " revision FROM objects WHERE origin_id IS NOT NULL;"
         );
@@ -4110,7 +4978,7 @@ void ObjectStore::reconstruct(
         RawstdUUID id;
         memcpy(id.bytes, key.second.data(), sizeof(id.bytes));
         try {
-            auto select = _db->prepare(
+            auto select = _conn().prepare(
                 "SELECT offset, ost_id FROM slots WHERE object_id = ?"
                 " ORDER BY offset, slot_index;"
             );
@@ -4149,7 +5017,7 @@ void ObjectStore::reconstruct(
         }
     }
 
-    _db->exec(
+    _conn().exec(
         "DELETE FROM objects WHERE origin_id IS NOT NULL;"
         "DELETE FROM objects;"
         // A plan does not cascade with its object, and what one of the
@@ -4276,7 +5144,7 @@ void ObjectStore::reconstruct(
             known ? StoredPolicy{known->failure_domain, known->stripe_width}
                   : scanned_policy(o.chunks, id_str);
         {
-            auto insert = _db->prepare(
+            auto insert = _conn().prepare(
                 "INSERT INTO objects"
                 " (id, account_id, logical_size, chunk_size, width,"
                 " failure_domain, stripe_width, revision)"
@@ -4299,9 +5167,9 @@ void ObjectStore::reconstruct(
             }
             if (const SavedRecord* record =
                     known ? known->find(offset, &chunk) : nullptr) {
-                record->restore(*_db, id, offset);
+                record->restore(_conn(), id, offset);
             } else {
-                chunk.restore(*_db, id, offset);
+                chunk.restore(_conn(), id, offset);
             }
         }
         if (known) {
@@ -4312,7 +5180,7 @@ void ObjectStore::reconstruct(
                     continue;
                 }
                 if (const SavedRecord* record = known->find(offset, nullptr)) {
-                    record->restore(*_db, id, offset);
+                    record->restore(_conn(), id, offset);
                 }
             }
         }
@@ -4331,7 +5199,7 @@ void ObjectStore::reconstruct(
             "reconstruct: %s: no copy found, kept as the database has it\n",
             id_str
         );
-        auto insert = _db->prepare(
+        auto insert = _conn().prepare(
             "INSERT INTO objects"
             " (id, account_id, logical_size, chunk_size, width,"
             " failure_domain, stripe_width, revision)"
@@ -4351,7 +5219,7 @@ void ObjectStore::reconstruct(
                 continue;
             }
             if (const SavedRecord* record = o.find(offset, nullptr)) {
-                record->restore(*_db, id, offset);
+                record->restore(_conn(), id, offset);
             }
         }
     }
@@ -4437,8 +5305,23 @@ void ObjectStore::reconstruct(
         );
     }
 
+    std::vector<SystemObjectSpec> sys_specs;
+    {
+        std::shared_lock<std::shared_mutex> sl(_state_mutex);
+        sys_specs = _system_object_specs;
+    }
+    if (!sys_specs.empty()) {
+        _apply_system_objects_in_tx(sys_specs, true);
+    }
+
     tx.commit();
-    _digests.clear();
+    {
+        std::unique_lock<std::shared_mutex> ul(_state_mutex);
+        _digests.clear();
+    }
+    if (!sys_specs.empty()) {
+        _invalidate_topology_cache();
+    }
 
     rawstd_info(
         "reconstruct: %zu objects rebuilt from %zu records\n", rebuilt,
@@ -4448,21 +5331,26 @@ void ObjectStore::reconstruct(
 
 ObjectLayout
 ObjectStore::remove(const RawstdUUID& idempotency_key, const RawstdUUID& id) {
-    std::lock_guard<std::recursive_mutex> lock(_mutex);
-    Transaction tx(*_db);
-    if (std::optional<std::vector<unsigned char>> recorded =
-            replay_mutation(*_db, idempotency_key, MutationType::remove, id)) {
+    DbLease db_lease(*this);
+    if (_is_system_object(id)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EPERM);
+    }
+    Transaction tx(_conn());
+    _lock_object(id);
+    if (std::optional<std::vector<unsigned char>> recorded = replay_mutation(
+            _conn(), idempotency_key, MutationType::remove, id
+        )) {
         return decode_layout(*recorded);
     }
 
-    if (plan_in_flight(*_db, id)) {
+    if (plan_in_flight(_conn(), id)) {
         RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
     }
 
     {
         /* An object with versions must not silently disappear. */
-        auto busy = _db->prepare(
-            "SELECT 1 FROM objects WHERE origin_id = ? AND NOT deleted LIMIT 1;"
+        auto busy = _conn().prepare(
+            "SELECT 1 FROM objects WHERE origin_id = ? AND deleted = 0 LIMIT 1;"
         );
         busy->bind_blob(1, id.bytes, sizeof(id.bytes));
         if (busy->step()) {
@@ -4473,21 +5361,21 @@ ObjectStore::remove(const RawstdUUID& idempotency_key, const RawstdUUID& id) {
 
     // ENOENT if there is no such object.
     ObjectLayout ret = _open_layout(id, {}, true);
-    RawstdUUID owner = existing_owner(*_db, id);
+    RawstdUUID owner = existing_owner(_conn(), id);
 
     // The used version ids go first: a row referencing the object keeps it.
     for (const char* sql :
          {"DELETE FROM objects WHERE origin_id = ?;",
           "DELETE FROM objects WHERE id = ?;"}) {
-        auto del = _db->prepare(sql);
+        auto del = _conn().prepare(sql);
         del->bind_blob(1, id.bytes, sizeof(id.bytes)).step();
     }
 
     record_mutation(
-        *_db, idempotency_key, MutationType::remove, id, encode_layout(ret)
+        _conn(), idempotency_key, MutationType::remove, id, encode_layout(ret)
     );
     if (!rawstd_uuid_is_nil(&idempotency_key)) {
-        auto saved = _db->prepare(
+        auto saved = _conn().prepare(
             "INSERT INTO removed_owners(idempotency_key,id,account_id) "
             "VALUES(?,?,?);"
         );
@@ -4506,20 +5394,24 @@ RawstdUUID ObjectStore::transfer(
     const RawstdUUID& idempotency_key, const RawstdUUID& id,
     const RawstdUUID& account
 ) {
-    std::lock_guard<std::recursive_mutex> guard(_mutex);
-    Transaction tx(*_db);
-    if (replay_mutation(*_db, idempotency_key, MutationType::transfer, id)) {
+    DbLease db_lease(*this);
+    if (_is_system_object(id)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EPERM);
+    }
+    Transaction tx(_conn());
+    _lock_object(id);
+    if (replay_mutation(_conn(), idempotency_key, MutationType::transfer, id)) {
         // Not applied again: the owner is whoever has it now, ENOENT if the
         // object is gone.
-        return existing_owner(*_db, id);
+        return existing_owner(_conn(), id);
     }
     // The chunk copies an operation is making are written for the owner it was
     // told, and are not in the layout a transfer writes the owner to.
-    if (const std::optional<Operation> operation = load_operation(*_db, id);
+    if (const std::optional<Operation> operation = load_operation(_conn(), id);
         operation && operation->state != OperationState::done) {
         RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
     }
-    auto update = _db->prepare(
+    auto update = _conn().prepare(
         "UPDATE objects SET account_id = ?"
         " WHERE (id = ? AND origin_id IS NULL) OR origin_id = ?;"
     );
@@ -4527,21 +5419,21 @@ RawstdUUID ObjectStore::transfer(
         .bind_blob(2, id.bytes, sizeof(id.bytes))
         .bind_blob(3, id.bytes, sizeof(id.bytes))
         .step();
-    if (_db->changes() == 0) {
+    if (_conn().changes() == 0) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
     }
-    record_mutation(*_db, idempotency_key, MutationType::transfer, id, {});
+    record_mutation(_conn(), idempotency_key, MutationType::transfer, id, {});
     tx.commit();
     return account;
 }
 
 std::vector<RawstdUUID> ObjectStore::list_versions(const RawstdUUID& id) {
-    std::lock_guard<std::recursive_mutex> lock(_mutex);
-    Transaction tx(*_db, db::TransactionMode::read);
+    DbLease db_lease(*this);
+    Transaction tx(_conn(), db::TransactionMode::read);
     _descriptor(id);
 
-    auto select = _db->prepare(
-        "SELECT id FROM objects WHERE origin_id = ? AND NOT deleted"
+    auto select = _conn().prepare(
+        "SELECT id FROM objects WHERE origin_id = ? AND deleted = 0"
         " ORDER BY id;"
     );
     select->bind_blob(1, id.bytes, sizeof(id.bytes));
@@ -4562,7 +5454,7 @@ void ObjectStore::_restore_version(
 ) {
     SavedVersion row{};
     {
-        auto select = _db->prepare(
+        auto select = _conn().prepare(
             "SELECT account_id, logical_size, chunk_size, width,"
             " failure_domain, stripe_width, revision FROM objects"
             " WHERE id = ?1 AND origin_id IS NULL"
@@ -4615,7 +5507,7 @@ void ObjectStore::_restore_version(
     }
 
     {
-        auto insert = _db->prepare(
+        auto insert = _conn().prepare(
             "INSERT INTO objects"
             " (id, origin_id, account_id, logical_size, chunk_size, width,"
             " failure_domain, stripe_width, revision)"
@@ -4633,7 +5525,7 @@ void ObjectStore::_restore_version(
             .step();
     }
 
-    auto insert = _db->prepare(
+    auto insert = _conn().prepare(
         "INSERT INTO slots (object_id, offset, slot_index, ost_id)"
         " VALUES (?, ?, ?, ?);"
     );
@@ -4686,36 +5578,51 @@ void ObjectStore::_insert_version_hold(
     const RawstdUUID& id, const RawstdUUID& version_id,
     const RawstdUUID* creation_key
 ) {
-    auto insert = _db->prepare(
-        "INSERT INTO objects"
-        " (id, origin_id, account_id, logical_size, chunk_size, width,"
-        " failure_domain, stripe_width, revision, deleted,"
-        " creation_key)"
-        " SELECT ?1, id, account_id, 0, chunk_size, width, failure_domain,"
-        " stripe_width, 0, 1, ?3 FROM objects WHERE id = ?2"
-        " AND NOT EXISTS (SELECT 1 FROM objects WHERE id = ?1);"
-    );
-    insert->bind_blob(1, version_id.bytes, sizeof(version_id.bytes))
-        .bind_blob(2, id.bytes, sizeof(id.bytes));
-    // A parameter left unbound is NULL.
     if (creation_key) {
-        insert->bind_blob(3, creation_key->bytes, sizeof(creation_key->bytes));
+        auto insert = _conn().prepare(
+            "INSERT INTO objects"
+            " (id, origin_id, account_id, logical_size, chunk_size, width,"
+            " failure_domain, stripe_width, revision, deleted,"
+            " creation_key)"
+            " SELECT ?1, id, account_id, 0, chunk_size, width, failure_domain,"
+            " stripe_width, 0, 1, ?3 FROM objects WHERE id = ?2"
+            " AND NOT EXISTS (SELECT 1 FROM objects WHERE id = ?1);"
+        );
+        insert->bind_blob(1, version_id.bytes, sizeof(version_id.bytes))
+            .bind_blob(2, id.bytes, sizeof(id.bytes))
+            .bind_blob(3, creation_key->bytes, sizeof(creation_key->bytes))
+            .step();
+    } else {
+        auto insert = _conn().prepare(
+            "INSERT INTO objects"
+            " (id, origin_id, account_id, logical_size, chunk_size, width,"
+            " failure_domain, stripe_width, revision, deleted)"
+            " SELECT ?1, id, account_id, 0, chunk_size, width, failure_domain,"
+            " stripe_width, 0, 1 FROM objects WHERE id = ?2"
+            " AND NOT EXISTS (SELECT 1 FROM objects WHERE id = ?1);"
+        );
+        insert->bind_blob(1, version_id.bytes, sizeof(version_id.bytes))
+            .bind_blob(2, id.bytes, sizeof(id.bytes))
+            .step();
     }
-    insert->step();
 }
 
 void ObjectStore::begin_version(
     const RawstdUUID& idempotency_key, const RawstdUUID& id,
     const RawstdUUID& version_id
 ) {
-    std::lock_guard<std::recursive_mutex> lock(_mutex);
-    Transaction tx(*_db);
+    DbLease db_lease(*this);
+    if (_is_system_object(id)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EPERM);
+    }
+    Transaction tx(_conn());
+    _lock_object(id);
     if (rawstd_uuid_is_nil(&version_id) ||
         rawstd_uuid_is_nil(&idempotency_key)) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
     _descriptor(id);
-    auto taken = _db->prepare("SELECT deleted FROM objects WHERE id = ?;");
+    auto taken = _conn().prepare("SELECT deleted FROM objects WHERE id = ?;");
     taken->bind_blob(1, version_id.bytes, sizeof(version_id.bytes));
     if (taken->step()) {
         // A repeat of the request that holds it is answered as the first was.
@@ -4740,9 +5647,9 @@ bool ObjectStore::_holds_version(
     if (rawstd_uuid_is_nil(&idempotency_key)) {
         return false;
     }
-    auto select = _db->prepare(
+    auto select = _conn().prepare(
         "SELECT 1 FROM objects"
-        " WHERE id = ? AND origin_id = ? AND deleted AND creation_key = ?;"
+        " WHERE id = ? AND origin_id = ? AND deleted <> 0 AND creation_key = ?;"
     );
     select->bind_blob(1, version_id.bytes, sizeof(version_id.bytes))
         .bind_blob(2, id.bytes, sizeof(id.bytes))
@@ -4754,10 +5661,14 @@ uint64_t ObjectStore::commit_version(
     const RawstdUUID& idempotency_key, const RawstdUUID& id,
     const RawstdUUID& version_id, const std::vector<VersionMember>& members
 ) {
-    std::lock_guard<std::recursive_mutex> lock(_mutex);
-    Transaction tx(*_db);
+    DbLease db_lease(*this);
+    if (_is_system_object(id)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EPERM);
+    }
+    Transaction tx(_conn());
+    _lock_object(id);
     if (std::optional<std::vector<unsigned char>> recorded = replay_mutation(
-            *_db, idempotency_key, MutationType::commit_version, id
+            _conn(), idempotency_key, MutationType::commit_version, id
         )) {
         return ResultReader(*recorded).get<uint64_t>();
     }
@@ -4769,8 +5680,9 @@ uint64_t ObjectStore::commit_version(
 
     /* Only the creation that holds the id registers it. */
     if (!_holds_version(idempotency_key, id, version_id)) {
-        auto registered =
-            _db->prepare("SELECT 1 FROM objects WHERE id = ? AND NOT deleted;");
+        auto registered = _conn().prepare(
+            "SELECT 1 FROM objects WHERE id = ? AND deleted = 0;"
+        );
         registered->bind_blob(1, version_id.bytes, sizeof(version_id.bytes));
         if (registered->step()) {
             RAWSTD_THROW_SYSTEM_ERROR(EEXIST);
@@ -4778,7 +5690,7 @@ uint64_t ObjectStore::commit_version(
         RAWSTD_THROW_SYSTEM_ERROR(ECANCELED);
     }
 
-    if (plan_in_flight(*_db, id)) {
+    if (plan_in_flight(_conn(), id)) {
         RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
     }
 
@@ -4809,7 +5721,7 @@ uint64_t ObjectStore::commit_version(
     // A copy is registered only under the published record it was taken under:
     // a member that left since has released the chunk, even if it is back.
     {
-        auto member = _db->prepare(
+        auto member = _conn().prepare(
             "SELECT 1 FROM slots s WHERE s.object_id = ? AND s.offset = ?"
             " AND s.ost_id = ? AND s.revision = ? AND " SQL_IN_LAYOUT
             " LIMIT 1;"
@@ -4831,13 +5743,12 @@ uint64_t ObjectStore::commit_version(
 
     {
         // The size and the policy are the object's as they are now.
-        auto update = _db->prepare(
+        auto update = _conn().prepare(
             "UPDATE objects SET (account_id, logical_size, chunk_size, width,"
-            " failure_domain, stripe_width, revision, deleted,"
-            " creation_key) = (SELECT account_id, logical_size, chunk_size, "
-            "width,"
-            " failure_domain, stripe_width, ?2, 0, NULL"
-            " FROM objects WHERE id = ?3) WHERE id = ?1;"
+            " failure_domain, stripe_width, revision, deleted) ="
+            " (SELECT account_id, logical_size, chunk_size, width,"
+            " failure_domain, stripe_width, ?2, 0"
+            " FROM objects WHERE id = ?3), creation_key = NULL WHERE id = ?1;"
         );
         update->bind_blob(1, version_id.bytes, sizeof(version_id.bytes))
             .bind_int64(2, revision)
@@ -4846,7 +5757,7 @@ uint64_t ObjectStore::commit_version(
     }
 
     {
-        auto insert = _db->prepare(
+        auto insert = _conn().prepare(
             "INSERT INTO slots (object_id, offset, slot_index, ost_id)"
             " VALUES (?, ?, ?, ?);"
         );
@@ -4886,14 +5797,14 @@ uint64_t ObjectStore::commit_version(
 
     {
         auto update =
-            _db->prepare("UPDATE objects SET revision = ? WHERE id = ?;");
+            _conn().prepare("UPDATE objects SET revision = ? WHERE id = ?;");
         update->bind_int64(1, revision)
             .bind_blob(2, id.bytes, sizeof(id.bytes))
             .step();
     }
 
     record_mutation(
-        *_db, idempotency_key, MutationType::commit_version, id,
+        _conn(), idempotency_key, MutationType::commit_version, id,
         ResultWriter().put(revision).data()
     );
 
@@ -4906,11 +5817,15 @@ std::vector<VersionMember> ObjectStore::remove_version(
     const RawstdUUID& idempotency_key, const RawstdUUID& id,
     const RawstdUUID& version_id
 ) {
-    std::lock_guard<std::recursive_mutex> lock(_mutex);
-    Transaction tx(*_db);
+    DbLease db_lease(*this);
+    if (_is_system_object(id)) {
+        RAWSTD_THROW_SYSTEM_ERROR(EPERM);
+    }
+    Transaction tx(_conn());
+    _lock_object(id);
     std::vector<VersionMember> ret;
     if (std::optional<std::vector<unsigned char>> recorded = replay_mutation(
-            *_db, idempotency_key, MutationType::remove_version, id
+            _conn(), idempotency_key, MutationType::remove_version, id
         )) {
         ResultReader r(*recorded);
         ret.resize(r.get<uint64_t>());
@@ -4922,7 +5837,7 @@ std::vector<VersionMember> ObjectStore::remove_version(
     }
     // The removal of an object takes its versions first, so it is refused
     // here, before anything is destroyed.
-    if (plan_in_flight(*_db, id)) {
+    if (plan_in_flight(_conn(), id)) {
         RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
     }
 
@@ -4931,7 +5846,7 @@ std::vector<VersionMember> ObjectStore::remove_version(
     }
     const ObjectDescriptor descriptor = _descriptor(id, version_id);
     {
-        auto select = _db->prepare(
+        auto select = _conn().prepare(
             "SELECT offset, ost_id FROM slots WHERE object_id = ?"
             " ORDER BY offset, slot_index;"
         );
@@ -4950,7 +5865,7 @@ std::vector<VersionMember> ObjectStore::remove_version(
     for (const char* sql :
          {"DELETE FROM slots WHERE object_id = ?;",
           "UPDATE objects SET deleted = 1 WHERE id = ?;"}) {
-        auto stmt = _db->prepare(sql);
+        auto stmt = _conn().prepare(sql);
         stmt->bind_blob(1, version_id.bytes, sizeof(version_id.bytes)).step();
     }
 
@@ -4960,7 +5875,7 @@ std::vector<VersionMember> ObjectStore::remove_version(
         w.put(m.logical_index).put(m.ost_id);
     }
     record_mutation(
-        *_db, idempotency_key, MutationType::remove_version, id, w.data()
+        _conn(), idempotency_key, MutationType::remove_version, id, w.data()
     );
 
     tx.commit();
