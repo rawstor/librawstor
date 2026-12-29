@@ -9,8 +9,9 @@ unit=
 cleanup() {
     status=$?
     trap - EXIT
+    printf 'Exit status: %s\nKernel: %s\n' "$status" "$(uname -r)" > "$work/journal.log"
     if [[ -n $unit ]]; then
-        journalctl -u "$unit" --no-pager > "$work/journal.log" || true
+        journalctl -u "$unit" --no-pager >> "$work/journal.log" || true
         vdpa dev del "$uid" || true
         systemctl stop "$unit" || true
         rm -rf "/run/systemd/system/$unit.d"
@@ -31,7 +32,7 @@ udevadm settle
 [[ $(stat -c '%U:%G:%a' /run/rawstor-vduse) == rawstor:rawstor:700 ]]
 chown rawstor:rawstor "$work"
 target=$(runuser -u rawstor -- rawstor --insecure object create \
-    "file://$work" --size=64M --format value --column target)
+    "file://$work" --size=64M --mirrors=1 --format value --column target)
 uid=${target##*/}
 [[ $uid =~ ^[0-9a-f-]{36}$ ]]
 unit="rawstor-vduse@$uid.service"
