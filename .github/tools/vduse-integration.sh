@@ -29,7 +29,7 @@ set -x
 
 # Direct I/O requires aligned userspace buffers; use GNU dd explicitly.
 dd_bin=$(command -v gnudd || command -v dd)
-"$dd_bin" --version | grep -q 'GNU coreutils'
+"$dd_bin" --version | grep -q '^dd (coreutils)'
 
 # Missing kernel support is a failed integration test, never a silent skip.
 modprobe vduse
