@@ -92,7 +92,10 @@ class Controller(pb_grpc.ControllerServicer):
                 if key in params:
                     spec[key] = int(params[key])
             if "failure_domain" in params:
-                spec["failure_domain"] = params["failure_domain"]
+                domain = params["failure_domain"]
+                if domain not in ("ost", "server", "rack", "row", "dc"):
+                    raise ValueError("invalid failure domain")
+                spec["failure_domain"] = domain
         except ValueError:
             context.abort(
                 grpc.StatusCode.INVALID_ARGUMENT, "invalid storage class parameter")

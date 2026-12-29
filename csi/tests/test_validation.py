@@ -230,6 +230,12 @@ class TestValidation(unittest.TestCase):
         volume = self.create()
         self.assertFalse(self.validate(volume.volume_id, [cap]).HasField("confirmed"))
 
+    def test_unknown_failure_domain_is_invalid_argument(self):
+        self.assert_aborts(grpc.StatusCode.INVALID_ARGUMENT, self.create,
+                           {"failure_domain": "datacenter"})
+        self.assertEqual(self.backend.lookups, [])
+        self.assertEqual(self.backend.creates, [])
+
     def test_validate_requires_volume_id_without_lookup(self):
         self.assert_aborts(grpc.StatusCode.INVALID_ARGUMENT, self.validate, "")
         self.assertEqual(self.backend.lookups, [])
