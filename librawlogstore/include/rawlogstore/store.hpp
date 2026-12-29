@@ -146,6 +146,8 @@ public:
     rawstd::Task<bool>
     delete_snapshot(rawio::Queue& q, uint32_t obj_id, uint64_t snap_gen);
     TryStatus try_delete_snapshot(uint32_t obj_id, uint64_t snap_gen);
+    // Returns an empty list for a missing object. Throws std::system_error
+    // with EIO if the Store has faulted.
     std::vector<uint64_t> list_snapshots(uint32_t obj_id) const;
 
     // Suspends on q until compaction quiesce releases writers (or returns

@@ -166,6 +166,45 @@ void test_relocated_snapshot_history() {
         assert(block.bytes()[i] == 0xab);
 }
 
+void test_snapshot_listing_after_write_failure() {
+    StoreFixture f;
+    auto& s = *f.store;
+    assert(s.list_snapshots(1).empty());
+    assert(sync_run(f.q, s.create_object(f.q, 1, 1)));
+    assert(sync_run(f.q, s.flush(f.q)));
+    uint64_t gen;
+    assert(sync_run(f.q, s.create_snapshot(f.q, 1, gen)));
+    assert(s.list_snapshots(1) == std::vector<uint64_t>{gen});
+
+    struct FailedWriteDevice final : MockBlockDevice {
+        MockBlockDevice& disk;
+        explicit FailedWriteDevice(MockBlockDevice& d) : disk(d) {}
+        uint64_t size() const override { return disk.size(); }
+        bool pread_exact(uint64_t off, void* buf, size_t len) override {
+            return disk.pread_exact(off, buf, len);
+        }
+        bool pwrite_exact(uint64_t, const void*, size_t) override {
+            return false;
+        }
+        bool flush() override { return disk.flush(); }
+    } failed(f.disk);
+    MockQueue q(&failed);
+    assert(!sync_run(q, s.flush(q)));
+    assert(s.faulted());
+    for (uint32_t id : {1u, 2u}) {
+        bool rejected = false;
+        try {
+            s.list_snapshots(id);
+        } catch (const std::system_error& e) {
+            assert(e.code() == std::error_code(EIO, std::generic_category()));
+            rejected = true;
+        }
+        assert(rejected);
+    }
+    f.reopen();
+    assert(f.store->list_snapshots(1).empty());
+}
+
 void test_direct_rmw() {
     StoreFixture f;
     auto& s = *f.store;
@@ -543,6 +582,7 @@ void test_rejected_staging_reservation_preserves_cursor() {
 
 static void test_store_boundaries() {
     test_relocated_snapshot_history();
+    test_snapshot_listing_after_write_failure();
     test_direct_rmw();
     test_pinned_reclaim();
     test_sub_au_space();
