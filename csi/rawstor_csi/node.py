@@ -1,4 +1,5 @@
 import os
+import stat
 import subprocess
 
 import grpc
@@ -215,10 +216,15 @@ class Node(pb_grpc.NodeServicer):
         try:
             device.reload(request.volume_id)
             node = device.block_node(request.volume_id)
-            if node and request.capacity_range.required_bytes:
+            if not node:
+                raise RuntimeError("the volume block device is unavailable")
+            if request.capacity_range.required_bytes:
                 device.wait_size(node, request.capacity_range.required_bytes)
-            src = _source(request.volume_path)
-            if src and not request.volume_capability.HasField("block"):
+            block = stat.S_ISBLK(os.stat(request.volume_path).st_mode)
+            if not block:
+                src = _source(request.volume_path)
+                if not src:
+                    raise RuntimeError("the volume mount source is unavailable")
                 fstype = _fstype(src)
                 if fstype.startswith("ext"):
                     self._check(_run("resize2fs", src))
