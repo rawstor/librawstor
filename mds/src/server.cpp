@@ -9,6 +9,7 @@
 #include <rawstd/logging.hpp>
 #include <rawstd/socket.h>
 
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 
 #include <unistd.h>
@@ -16,6 +17,7 @@
 #include <exception>
 #include <string>
 #include <system_error>
+#include <vector>
 
 #include <cerrno>
 #include <cstring>
@@ -43,21 +45,32 @@ namespace rawstor {
 namespace mdsserver {
 
 Server::Server(
-    unsigned int queue_size, int listen_fd, ObjectStore& store, int wake_fd
+    unsigned int queue_size, int listen_fd, ObjectStore& store, int wake_fd,
+    DbPool* db_pool
 ) :
     _queue(nullptr),
     _fd(listen_fd),
     _wake_fd(wake_fd),
     _stop(false),
     _store(store),
+    _db_pool(db_pool),
+    _db_done_efd(-1),
     _accept_event(nullptr) {
     int res = rawio_queue_create(queue_size, &_queue);
     if (res < 0) {
         RAWSTD_THROW_SYSTEM_ERROR(-res);
     }
+    if (_db_pool != nullptr && _db_pool->active()) {
+        _db_done_efd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        if (_db_done_efd < 0) {
+            rawio_queue_delete(_queue);
+            RAWSTD_THROW_ERRNO();
+        }
+    }
 }
 
 Server::~Server() {
+    _stop = true;
     _clients.clear();
     for (int fd : _handshaking) {
         if (::shutdown(fd, SHUT_RDWR) == -1 && errno != ENOTCONN) {
@@ -72,7 +85,15 @@ Server::~Server() {
         }
     }
 
-    while (_handshakes != 0) {
+    if (_db_done_efd != -1) {
+        std::lock_guard<std::mutex> lk(_db_done_mu);
+        uint64_t one = 1;
+        ssize_t n = ::write(_db_done_efd, &one, sizeof(one));
+        (void)n;
+    }
+
+    while (_handshakes != 0 || _db_done_running ||
+           _db_inflight.load(std::memory_order_acquire) != 0) {
         int res = rawio_wait(_queue);
         if (res < 0 && res != -EINTR) {
             rawstd_warning("Failed to drain clients: %s\n", strerror(-res));
@@ -80,7 +101,65 @@ Server::~Server() {
         }
     }
 
+    if (_db_done_efd != -1) {
+        {
+            std::lock_guard<std::mutex> lk(_db_done_mu);
+        }
+        ::close(_db_done_efd);
+        _db_done_efd = -1;
+    }
     rawio_queue_delete(_queue);
+}
+
+void Server::_post_db_done(std::coroutine_handle<> h) {
+    std::lock_guard<std::mutex> lk(_db_done_mu);
+    const bool notify = _db_done_coros.empty();
+    _db_done_coros.push_back(h);
+    if (notify) {
+        uint64_t one = 1;
+        ssize_t n = ::write(_db_done_efd, &one, sizeof(one));
+        (void)n;
+    }
+}
+
+rawstd::DetachedTask Server::_db_done_task() {
+    _db_done_running = true;
+    struct Guard {
+        bool& flag;
+        ~Guard() { flag = false; }
+    } guard{_db_done_running};
+
+    uint64_t val = 0;
+    while (true) {
+        rawstd::CallbackAwaitable<void> awaiter;
+        int res = rawio_read(
+            _queue, _db_done_efd, &val, sizeof(val), wake_read_trampoline,
+            &awaiter
+        );
+        if (res < 0) {
+            RAWSTD_THROW_SYSTEM_ERROR(-res);
+        }
+        try {
+            co_await awaiter;
+        } catch (const std::system_error& e) {
+            if (e.code().value() == ECANCELED) {
+                co_return;
+            }
+            throw;
+        }
+        std::vector<std::coroutine_handle<>> ready;
+        {
+            std::lock_guard<std::mutex> lk(_db_done_mu);
+            ready.swap(_db_done_coros);
+        }
+        for (auto h : ready) {
+            _db_inflight.fetch_sub(1, std::memory_order_release);
+            h.resume();
+        }
+        if (_stop && _db_inflight.load(std::memory_order_acquire) == 0) {
+            co_return;
+        }
+    }
 }
 
 int Server::bind_listen(const std::string& addr, unsigned int port) {
@@ -192,6 +271,9 @@ rawstd::DetachedTask Server::_wake_task() {
 
 void Server::loop(const std::function<void()>& ready) {
     _accept_task();
+    if (_db_done_efd != -1) {
+        _db_done_task();
+    }
     if (_wake_fd != -1) {
         _wake_task();
     }

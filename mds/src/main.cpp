@@ -1,3 +1,4 @@
+#include <mds/db_pool.hpp>
 #include <mds/opts.hpp>
 #include <mds/plan_ender.hpp>
 #include <mds/reconciler.hpp>
@@ -29,6 +30,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <fstream>
 #include <iostream>
 #include <optional>
 #include <sstream>
@@ -72,6 +74,11 @@ constexpr int opt_id = 1001;
 constexpr int opt_advertise = 1002;
 constexpr int opt_weight = 1003;
 constexpr int opt_domain_path = 1004;
+constexpr int opt_system_manifest = 1005;
+constexpr int opt_db_workers = 1006;
+constexpr int opt_db_max_queue = 1007;
+
+constexpr int64_t MDS_LEADER_LOCK_KEY = 0x52534D44534C4452LL; // "RSMDSLDR"
 
 constexpr uint64_t default_weight = 100;
 
@@ -123,8 +130,18 @@ void usage() {
         << "                        Default port: " << DEFAULT_PORT << std::endl
         << "  -d, --db URI          Database connection string, created if"
         << std::endl
-        << "                        missing: sqlite:///path/to/file"
-        << std::endl;
+        << "                        missing: sqlite:///path/to/file or "
+           "postgres://..."
+        << std::endl
+        << "  --system-manifest F   Manifest of self-hosted DB objects on "
+           "shared OSTs"
+        << std::endl
+        << "  --db-workers N        DB worker pool threads (default: 16 for "
+           "postgres, 0 for sqlite)"
+        << std::endl
+        << "  --db-max-queue N      Max queued client DB tasks before EAGAIN "
+           "(default: "
+        << rawstor::mdsserver::DbPool::default_max_queue << ")" << std::endl;
 }
 
 // The witness this MDS hosts itself, if it was told where clients reach it.
@@ -501,10 +518,112 @@ RawstdUUID local_witness_id(const std::string& id) {
 // SIGHUP never doubles as a stop, and a reload runs as ordinary code, not
 // inside a signal handler. Stop reaches each worker through its own wake
 // pipe (Server::_wake_task()).
+std::vector<rawstor::mdsserver::SystemObjectSpec>
+load_system_manifest(const std::string& path) {
+    std::ifstream in(path);
+    if (!in) {
+        rawstd_error("Failed to open system manifest %s\n", path.c_str());
+        RAWSTD_THROW_SYSTEM_ERROR(ENOENT);
+    }
+    auto trim = [](std::string s) {
+        while (!s.empty() &&
+               (s.back() == '\r' || s.back() == ' ' || s.back() == '\t')) {
+            s.pop_back();
+        }
+        size_t p = 0;
+        while (p < s.size() && (s[p] == ' ' || s[p] == '\t')) {
+            ++p;
+        }
+        return p > 0 ? s.substr(p) : s;
+    };
+    auto parse_u64 = [](const std::string& s) -> uint64_t {
+        if (s.empty() || s[0] < '0' || s[0] > '9') {
+            RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+        }
+        errno = 0;
+        char* end = nullptr;
+        unsigned long long v = std::strtoull(s.c_str(), &end, 10);
+        if (errno != 0 || end == nullptr || *end != '\0') {
+            RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+        }
+        return static_cast<uint64_t>(v);
+    };
+    rawstor::mdsserver::SystemObjectSpec meta{}, data{};
+    std::vector<RawstdUUID> ost_ids;
+    std::vector<std::string> ost_locs;
+    std::string line;
+    while (std::getline(in, line)) {
+        line = trim(std::move(line));
+        if (line.empty() || line[0] == '#') {
+            continue;
+        }
+        auto eq = line.find('=');
+        if (eq == std::string::npos) {
+            RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+        }
+        std::string key = trim(line.substr(0, eq));
+        std::string val = trim(line.substr(eq + 1));
+        if (key == "meta_uuid") {
+            if (rawstd_uuid_from_string(&meta.id, val.c_str()) < 0) {
+                RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+            }
+        } else if (key == "meta_size") {
+            meta.logical_size = parse_u64(val);
+        } else if (key == "data_uuid") {
+            if (rawstd_uuid_from_string(&data.id, val.c_str()) < 0) {
+                RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+            }
+        } else if (key == "data_size") {
+            data.logical_size = parse_u64(val);
+        } else if (key == "ost") {
+            auto sp = val.find(' ');
+            if (sp == std::string::npos) {
+                RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+            }
+            RawstdUUID oid{};
+            if (rawstd_uuid_from_string(&oid, val.substr(0, sp).c_str()) < 0) {
+                RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+            }
+            std::string loc = trim(val.substr(sp + 1));
+            if (loc.empty()) {
+                RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+            }
+            // Validate URI syntax early.
+            (void)rawstd::URI(loc);
+            ost_ids.push_back(oid);
+            ost_locs.push_back(std::move(loc));
+        }
+    }
+    meta.ost_ids = ost_ids;
+    meta.ost_locations = ost_locs;
+    data.ost_ids = ost_ids;
+    data.ost_locations = ost_locs;
+    std::vector<rawstor::mdsserver::SystemObjectSpec> specs;
+    if (!rawstd_uuid_is_nil(&meta.id)) {
+        specs.push_back(std::move(meta));
+    }
+    if (!rawstd_uuid_is_nil(&data.id)) {
+        specs.push_back(std::move(data));
+    }
+    if (specs.empty()) {
+        rawstd_error(
+            "System manifest %s defines no protected objects\n", path.c_str()
+        );
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    return specs;
+}
+
+bool is_postgres_uri(const std::string& uri) {
+    rawstd::URI parsed(uri);
+    return parsed.scheme() == "postgres" || parsed.scheme() == "postgresql";
+}
+
 void mds(
-    unsigned int queue_size, unsigned int workers, const std::string& addr,
-    unsigned int port, const std::string& db_uri, bool do_reconstruct,
-    const LocalWitness& witness, const rawstor::mdsserver::Opts& opts
+    unsigned int queue_size, unsigned int workers, unsigned int db_workers,
+    size_t db_max_queue, const std::string& addr, unsigned int port,
+    const std::string& db_uri, bool do_reconstruct, const LocalWitness& witness,
+    const std::string& system_manifest, const rawstor::mdsserver::Opts& opts
 ) {
     sigset_t signals;
     sigemptyset(&signals);
@@ -519,7 +638,62 @@ void mds(
         );
     }
 
+    // For PostgreSQL / PolarDB backends, acquire a session-level advisory lock
+    // and advance the monotonic database leader epoch before opening the store
+    // and listening socket (Active-Passive HA with DB-side write fencing).
+    std::unique_ptr<rawstor::mdsserver::db::Database> leader_db;
+    uint64_t leader_epoch = 0;
+    if (is_postgres_uri(db_uri)) {
+        bool logged_wait = false;
+        while (true) {
+            try {
+                if (!leader_db) {
+                    leader_db = rawstor::mdsserver::db::Database::open(db_uri);
+                }
+                if (leader_db->try_advisory_lock(MDS_LEADER_LOCK_KEY)) {
+                    leader_epoch = leader_db->advance_leader_epoch();
+                    rawstd_info(
+                        "Acquired MDS leader advisory lock (epoch=%llu)\n",
+                        static_cast<unsigned long long>(leader_epoch)
+                    );
+                    break;
+                }
+                // If connected to a read-only replica (e.g. via VIP during
+                // failover), drop the connection so we reconnect next cycle.
+                if (!leader_db->alive()) {
+                    leader_db.reset();
+                }
+                if (!logged_wait) {
+                    rawstd_info(
+                        "Standby: waiting for MDS leader advisory lock...\n"
+                    );
+                    logged_wait = true;
+                }
+            } catch (const std::exception& e) {
+                if (!logged_wait) {
+                    rawstd_warning(
+                        "Standby: waiting for PostgreSQL Primary (%s)\n",
+                        e.what()
+                    );
+                    logged_wait = true;
+                }
+                leader_db.reset();
+            }
+            struct timespec ts{0, 250 * 1000 * 1000};
+            int sig = sigtimedwait(&signals, nullptr, &ts);
+            if (sig == SIGINT || sig == SIGTERM) {
+                return;
+            }
+        }
+    }
+
     rawstor::mdsserver::ObjectStore store(db_uri, opts);
+    if (leader_epoch != 0) {
+        store.set_leader_epoch(leader_epoch);
+    }
+    if (!system_manifest.empty()) {
+        store.register_system_objects(load_system_manifest(system_manifest));
+    }
     if (!witness.location.empty()) {
         rawstor::mdsserver::TopologyOST ost{};
         ost.id = local_witness_id(witness.id);
@@ -564,16 +738,55 @@ void mds(
             RAWSTD_THROW_SYSTEM_ERROR(-res);
         }
     });
-    std::vector<std::exception_ptr> errors(workers + 3);
-    std::vector<std::thread> threads;
-    threads.reserve(workers + 3);
-    std::atomic<bool> stop{false};
+    rawstor::mdsserver::DbPool db_pool(db_workers, db_max_queue);
+    rawstor::mdsserver::DbPool* db_pool_ptr =
+        db_pool.active() ? &db_pool : nullptr;
+    if (db_pool.active()) {
+        rawstd_info(
+            "DB worker pool: %u thread(s), max queue=%zu\n", db_workers,
+            db_max_queue
+        );
+    }
     rawstor::mdsserver::Reconciler reconciler(store);
     store.set_disagreement_listener(
         [&reconciler](const rawstor::mdsserver::TopologyOST& ost) {
             reconciler.request(ost);
         }
     );
+    rawstor::mdsserver::PlanEnder ender(store);
+    std::vector<std::exception_ptr> errors(workers + 3);
+    std::vector<std::thread> threads;
+    threads.reserve(workers + 4);
+    std::atomic<bool> stop{false};
+    if (leader_db) {
+        threads.emplace_back([&leader_db, &store, &db_pool, &reconciler, &ender,
+                              &stop]() {
+            constexpr int watchdog_timeout_ms = 1500;
+            while (!stop.load(std::memory_order_acquire)) {
+                for (int i = 0; i < 10 && !stop.load(std::memory_order_acquire);
+                     ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
+                if (stop.load(std::memory_order_acquire)) {
+                    break;
+                }
+                if (!leader_db->alive(watchdog_timeout_ms, &stop)) {
+                    if (stop.load(std::memory_order_acquire)) {
+                        break;
+                    }
+                    rawstd_warning(
+                        "Lost MDS leader advisory lock connection, demoting\n"
+                    );
+                    store.fence();
+                    db_pool.cancel_pending();
+                    reconciler.stop();
+                    ender.stop();
+                    kill(getpid(), SIGTERM);
+                    break;
+                }
+            }
+        });
+    }
     threads.emplace_back([&errors, &startup, &reconciler, workers]() {
         try {
             reconciler.loop();
@@ -583,7 +796,6 @@ void mds(
             kill(getpid(), SIGTERM);
         }
     });
-    rawstor::mdsserver::PlanEnder ender(store);
     threads.emplace_back([&errors, &startup, &ender, workers]() {
         try {
             ender.loop();
@@ -612,26 +824,29 @@ void mds(
         });
     }
     for (unsigned int i = 0; i < workers; i++) {
-        threads.emplace_back([&errors, &store, &startup, i, queue_size,
-                              fd = listen_fd.get(),
-                              wake_fd = wake_pipes[i].read_fd()]() {
-            try {
-                rawstor::mdsserver::Server s(queue_size, fd, store, wake_fd);
+        threads.emplace_back(
+            [&errors, &store, &startup, i, queue_size, fd = listen_fd.get(),
+             wake_fd = wake_pipes[i].read_fd(), db_pool_ptr]() {
                 try {
-                    s.loop([&startup] { startup.ready(); });
+                    rawstor::mdsserver::Server s(
+                        queue_size, fd, store, wake_fd, db_pool_ptr
+                    );
+                    try {
+                        s.loop([&startup] { startup.ready(); });
+                    } catch (...) {
+                        // Suppress readiness before ~Server drains any clients.
+                        startup.fail();
+                        throw;
+                    }
                 } catch (...) {
-                    // Suppress readiness before ~Server drains any clients.
                     startup.fail();
-                    throw;
+                    errors[i] = std::current_exception();
+                    // Wakes the sigwait() below: this is the only thread not
+                    // blocking SIGTERM.
+                    kill(getpid(), SIGTERM);
                 }
-            } catch (...) {
-                startup.fail();
-                errors[i] = std::current_exception();
-                // Wakes the sigwait() below: this is the only thread not
-                // blocking SIGTERM.
-                kill(getpid(), SIGTERM);
             }
-        });
+        );
     }
 
     while (true) {
@@ -684,6 +899,9 @@ int main(int argc, char** argv) {
         {"id", required_argument, nullptr, opt_id},
         {"queue-size", required_argument, nullptr, 'q'},
         {"reconstruct", no_argument, nullptr, 'r'},
+        {"system-manifest", required_argument, nullptr, opt_system_manifest},
+        {"db-workers", required_argument, nullptr, opt_db_workers},
+        {"db-max-queue", required_argument, nullptr, opt_db_max_queue},
         {"insecure", no_argument, nullptr, opt_insecure},
         {"version", no_argument, nullptr, 'v'},
         {"weight", required_argument, nullptr, opt_weight},
@@ -695,7 +913,10 @@ int main(int argc, char** argv) {
     const char* bind_arg = nullptr;
     const char* db_arg = nullptr;
     const char* workers_arg = nullptr;
+    const char* db_workers_arg = nullptr;
+    const char* db_max_queue_arg = nullptr;
     const char* weight_arg = nullptr;
+    std::string system_manifest;
     LocalWitness witness;
     bool do_reconstruct = false;
     bool insecure = false;
@@ -742,6 +963,18 @@ int main(int argc, char** argv) {
 
         case opt_weight:
             weight_arg = optarg;
+            break;
+
+        case opt_system_manifest:
+            system_manifest = optarg;
+            break;
+
+        case opt_db_workers:
+            db_workers_arg = optarg;
+            break;
+
+        case opt_db_max_queue:
+            db_max_queue_arg = optarg;
             break;
 
         case 'v':
@@ -863,10 +1096,32 @@ int main(int argc, char** argv) {
         return EX_CONFIG;
     }
 
+    unsigned int db_workers = is_postgres_uri(db_arg) ? 16 : 0;
+    if (db_workers_arg != nullptr) {
+        std::istringstream iss(db_workers_arg);
+        if (iss.peek() < '0' || iss.peek() > '9' || !(iss >> db_workers) ||
+            !iss.eof()) {
+            std::cerr << "db-workers must be unsigned integer" << std::endl;
+            rawstor_terminate();
+            return EX_USAGE;
+        }
+    }
+
+    size_t db_max_queue = rawstor::mdsserver::DbPool::default_max_queue;
+    if (db_max_queue_arg != nullptr) {
+        std::istringstream iss(db_max_queue_arg);
+        if (iss.peek() < '0' || iss.peek() > '9' || !(iss >> db_max_queue) ||
+            !iss.eof()) {
+            std::cerr << "db-max-queue must be unsigned integer" << std::endl;
+            rawstor_terminate();
+            return EX_USAGE;
+        }
+    }
+
     int exit_code = EXIT_SUCCESS;
     try {
-        mds(queue_size, workers, name, port, db_arg, do_reconstruct, witness,
-            opts);
+        mds(queue_size, workers, db_workers, db_max_queue, name, port, db_arg,
+            do_reconstruct, witness, system_manifest, opts);
     } catch (const std::system_error& e) {
         std::cerr << e.what() << std::endl;
         exit_code = rawstd_exitcode_for_errno(e.code().value());

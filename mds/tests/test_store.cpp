@@ -3,6 +3,7 @@
 #include "tmp_dir.hpp"
 #include <rawstor/pki.h>
 
+#include <mds/db_pool.hpp>
 #include <mds/placement.hpp>
 #include <mds/store.hpp>
 #include <mds/topology.hpp>
@@ -5369,6 +5370,67 @@ TEST_F(ObjectStoreTest, reconstruct_preserves_system_objects) {
     EXPECT_EQ(layout.chunks.size(), 1u);
     EXPECT_EQ(layout.chunks[0].size(), 3u);
     EXPECT_EQ(errno_of([&] { store.remove(make_id(), sys_id); }), EPERM);
+}
+
+TEST(DbPoolTest, bounded_backpressure_and_high_priority) {
+    // 1 worker thread, normal queue bound = 2.
+    rawstor::mdsserver::DbPool pool(1, 2);
+    std::mutex gate_mu;
+    std::condition_variable gate_cv;
+    bool worker_started = false;
+    bool release_worker = false;
+
+    std::mutex order_mu;
+    std::vector<int> order;
+
+    ASSERT_TRUE(pool.try_submit([&] {
+        {
+            std::lock_guard<std::mutex> lk(gate_mu);
+            worker_started = true;
+        }
+        gate_cv.notify_all();
+        std::unique_lock<std::mutex> lk(gate_mu);
+        gate_cv.wait(lk, [&] { return release_worker; });
+    }));
+
+    {
+        std::unique_lock<std::mutex> lk(gate_mu);
+        gate_cv.wait(lk, [&] { return worker_started; });
+    }
+
+    // Fill normal queue to capacity (2) -> 3rd normal submit must be rejected.
+    ASSERT_TRUE(pool.try_submit([&] {
+        std::lock_guard<std::mutex> lk(order_mu);
+        order.push_back(1);
+    }));
+    ASSERT_TRUE(pool.try_submit([&] {
+        std::lock_guard<std::mutex> lk(order_mu);
+        order.push_back(2);
+    }));
+    EXPECT_FALSE(pool.try_submit([] {}));
+    EXPECT_EQ(pool.rejected(), 1u);
+
+    // High-priority task (OST heartbeat) must bypass backpressure AND run
+    // before the queued normal tasks.
+    ASSERT_TRUE(pool.try_submit(
+        [&] {
+            std::lock_guard<std::mutex> lk(order_mu);
+            order.push_back(99);
+        },
+        true
+    ));
+
+    {
+        std::lock_guard<std::mutex> lk(gate_mu);
+        release_worker = true;
+    }
+    gate_cv.notify_all();
+    pool.stop();
+
+    ASSERT_EQ(order.size(), 3u);
+    EXPECT_EQ(order[0], 99);
+    EXPECT_EQ(order[1], 1);
+    EXPECT_EQ(order[2], 2);
 }
 
 TEST_F(ObjectStoreTest, postgres_advisory_lock_alive_checks_pg_locks) {
