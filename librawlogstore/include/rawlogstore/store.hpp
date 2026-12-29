@@ -138,7 +138,9 @@ public:
     );
 
     // Linear RO snapshots (O(1) create, ZFS-style birth_gen/death_gen +
-    // deadlist delete)
+    // deadlist delete). Generations are local to one object lifetime.
+    // Discard all snapshot references on object deletion. Recreating the
+    // same object ID can reuse generations, so stale references may alias.
     rawstd::Task<bool>
     create_snapshot(rawio::Queue& q, uint32_t obj_id, uint64_t& out_snap_gen);
     rawstd::Task<bool>
