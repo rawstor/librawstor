@@ -10,6 +10,7 @@ cleanup() {
     status=$?
     trap - EXIT
     printf 'Exit status: %s\nKernel: %s\n' "$status" "$(uname -r)" > "$work/journal.log"
+    dmesg | tail -n 150 >> "$work/journal.log" || true
     if [[ -n $unit ]]; then
         journalctl -u "$unit" --no-pager >> "$work/journal.log" || true
         vdpa dev del "$uid" || true
@@ -21,7 +22,14 @@ cleanup() {
     rm -rf "$work"
     exit "$status"
 }
+trap 'printf "Failed at line %s: %s\n" "$LINENO" "$BASH_COMMAND" >&2' ERR
 trap cleanup EXIT
+PS4='+ line ${LINENO}: '
+set -x
+
+# Direct I/O requires aligned userspace buffers; use GNU dd explicitly.
+dd_bin=$(command -v gnudd || command -v dd)
+"$dd_bin" --version | grep -q 'GNU coreutils'
 
 # Missing kernel support is a failed integration test, never a silent skip.
 modprobe vduse
@@ -56,10 +64,10 @@ done
 [[ -n $node && -b $node ]]
 [[ $(blockdev --getsize64 "$node") == 67108864 ]]
 
-dd if=/dev/urandom of="$work/pattern" bs=1M count=4 status=none
-dd if="$work/pattern" of="$node" bs=1M conv=fsync status=none
+"$dd_bin" if=/dev/urandom of="$work/pattern" bs=1M count=4 status=none
+"$dd_bin" if="$work/pattern" of="$node" bs=1M conv=fsync status=none
 verify() {
-    dd if="$node" of="$work/readback" bs=1M count=4 iflag=direct status=none
+    "$dd_bin" if="$node" of="$work/readback" bs=1M count=4 iflag=direct status=none
     cmp "$work/pattern" "$work/readback"
 }
 verify
@@ -115,7 +123,7 @@ for ((i=0; i<100; i++)); do
     sleep 0.1
 done
 [[ $(blockdev --getro "$node") == 1 ]]
-if dd if=/dev/zero of="$node" bs=512 count=1 conv=fsync status=none; then
+if "$dd_bin" if=/dev/zero of="$node" bs=512 count=1 conv=fsync status=none; then
     printf 'Read-only VDUSE device accepted a write\n' >&2
     exit 1
 fi

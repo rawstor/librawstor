@@ -473,7 +473,7 @@ jobs:
     - name: install packages and kernel support
       run: |
         sudo apt-get update
-        sudo apt-get install -y iproute2 kmod
+        sudo apt-get install -y iproute2 kmod gnu-coreutils
         if ! modinfo vduse >/dev/null 2>&1 || ! modinfo virtio_vdpa >/dev/null 2>&1; then
           sudo apt-get install -y "linux-modules-extra-$(uname -r)"
         fi
