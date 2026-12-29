@@ -32,6 +32,10 @@ if WITH_PYTHON3
     SUBDIRS += pyrawstor
 endif
 
+if WITH_CSI
+    SUBDIRS += csi
+endif
+
 
 ACLOCAL_AMFLAGS = -I m4
 
@@ -56,6 +60,10 @@ deb/python3-rawstor/changelog: $(srcdir)/ChangeLog.md $(srcdir)/.github/tools/de
 	MAINTAINER="$(MAINTAINER)" $(srcdir)/.github/tools/deb-changelog.sh rawstor $(PACKAGE_VERSION_SHORT) $(PACKAGE_VERSION) $(srcdir)/ChangeLog.md $(srcdir)/changelog-authors.tsv > $@
 
 
+deb/rawstor-csi/changelog: $(srcdir)/ChangeLog.md $(srcdir)/.github/tools/deb-changelog.sh
+	MAINTAINER="$(MAINTAINER)" $(srcdir)/.github/tools/deb-changelog.sh rawstor-csi $(PACKAGE_VERSION_SHORT) $(PACKAGE_VERSION) $(srcdir)/ChangeLog.md $(srcdir)/changelog-authors.tsv > $@
+
+
 EXTRA_DIST = deb/librawstor/compat \
              deb/librawstor/format \
              deb/librawstor/librawstor.install \
@@ -78,6 +86,9 @@ EXTRA_DIST = deb/librawstor/compat \
              deb/python3-rawstor/compat \
              deb/python3-rawstor/format \
              deb/python3-rawstor/rules \
+             deb/rawstor-csi/compat \
+             deb/rawstor-csi/format \
+             deb/rawstor-csi/rules \
              systemd/rawstor-ost@.service \
              systemd/rawstor-vhost@.service \
              systemd/rawstor-vduse@.service \
@@ -97,7 +108,8 @@ CLEANFILES = ChangeLog \
              README \
              NEWS \
              deb/librawstor/changelog \
-             deb/python3-rawstor/changelog
+             deb/python3-rawstor/changelog \
+             deb/rawstor-csi/changelog
 
 
 if ENABLE_TESTS
@@ -146,6 +158,9 @@ test-run:
 	$(TEST_ENV) make -C mds test
 	@if [ "x$(WITH_PYTHON3)" = "xyes" ]; then \
 	  $(TEST_ENV) make -C pyrawstor test; \
+	fi
+	@if [ "x$(WITH_CSI)" = "xyes" ]; then \
+	  $(TEST_ENV) make -C csi test; \
 	fi
 
 .PHONY: test test-run

@@ -1,0 +1,10 @@
+rawstor_csi/csi_pb2*.py
+__pycache__/
+*.pyc
+*.egg-info
+config.py
+build/
+dist/
+build-stamp
+sources-stamp
+/deploy/rawstor-csi.yaml

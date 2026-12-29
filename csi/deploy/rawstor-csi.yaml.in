@@ -1,0 +1,173 @@
+# Rawstor CSI driver: a controller Deployment and a node DaemonSet. Set
+# RAWSTOR_LOCATION (or a `location` parameter in the StorageClass) to the mds://
+# address of the cluster.
+#
+# The controller reads its TLS files from the secret rawstor-tls (tls.crt,
+# tls.key, ca.crt). The backend of every volume, rawstor-vduse, is a systemd
+# unit of the node's host, started from the node pod with nsenter into the
+# host's PID 1, so the hosts need the package rawstor-vduse, `vdpa` (iproute2),
+# the `vduse` and `vdpa` kernel modules, and the TLS files at
+# /etc/rawstor/tls (tls.crt, tls.key, ca.crt), readable by the user rawstor.
+# To run without TLS, pass --insecure to both and drop the RAWSTOR_TLS_*
+# variables.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: rawstor-csi
+  namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: rawstor-csi
+rules:
+  - apiGroups: [""]
+    resources: ["persistentvolumes"]
+    verbs: ["get", "list", "watch", "create", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get", "list", "watch", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims/status"]
+    verbs: ["patch"]
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["storageclasses", "csinodes"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["nodes", "pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: rawstor-csi
+subjects:
+  - kind: ServiceAccount
+    name: rawstor-csi
+    namespace: kube-system
+roleRef:
+  kind: ClusterRole
+  name: rawstor-csi
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: storage.k8s.io/v1
+kind: CSIDriver
+metadata:
+  name: csi.rawstor.io
+spec:
+  attachRequired: false
+  podInfoOnMount: false
+  fsGroupPolicy: File
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: rawstor
+provisioner: csi.rawstor.io
+allowVolumeExpansion: true
+volumeBindingMode: Immediate
+parameters:
+  width: "3"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rawstor-csi-controller
+  namespace: kube-system
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: rawstor-csi-controller}
+  template:
+    metadata:
+      labels: {app: rawstor-csi-controller}
+    spec:
+      serviceAccountName: rawstor-csi
+      containers:
+        - name: driver
+          image: rawstor/csi:@PACKAGE_VERSION@
+          command: ["rawstor-csi-controller"]
+          args: ["--endpoint=unix:///csi/csi.sock"]
+          env:
+            - {name: RAWSTOR_LOCATION, value: "mds://mds.example:7776"}
+            - {name: RAWSTOR_TLS_TRUST_DOMAIN, value: "cluster.example"}
+            - {name: RAWSTOR_TLS_CERT, value: /etc/rawstor/tls/tls.crt}
+            - {name: RAWSTOR_TLS_KEY, value: /etc/rawstor/tls/tls.key}
+            - {name: RAWSTOR_TLS_CA, value: /etc/rawstor/tls/ca.crt}
+          volumeMounts:
+            - {name: socket, mountPath: /csi}
+            - {name: tls, mountPath: /etc/rawstor/tls, readOnly: true}
+        - name: provisioner
+          image: registry.k8s.io/sig-storage/csi-provisioner:v5.1.0
+          args: ["--csi-address=/csi/csi.sock"]
+          volumeMounts:
+            - {name: socket, mountPath: /csi}
+        - name: resizer
+          image: registry.k8s.io/sig-storage/csi-resizer:v1.12.0
+          args: ["--csi-address=/csi/csi.sock"]
+          volumeMounts:
+            - {name: socket, mountPath: /csi}
+      volumes:
+        - {name: socket, emptyDir: {}}
+        - {name: tls, secret: {secretName: rawstor-tls}}
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: rawstor-csi-node
+  namespace: kube-system
+spec:
+  selector:
+    matchLabels: {app: rawstor-csi-node}
+  template:
+    metadata:
+      labels: {app: rawstor-csi-node}
+    spec:
+      hostNetwork: true
+      hostPID: true
+      serviceAccountName: rawstor-csi
+      containers:
+        - name: driver
+          image: rawstor/csi:@PACKAGE_VERSION@
+          command: ["rawstor-csi-node"]
+          args: ["--endpoint=unix:///csi/csi.sock",
+                 "--node-id=$(NODE_NAME)"]
+          env:
+            - name: NODE_NAME
+              valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+            # rawstor-vduse and vdpa are the host's: the driver reaches them
+            # through PID 1's namespaces.
+            - {name: RAWSTOR_CSI_NSENTER, value: "1"}
+            # TLS paths forwarded to the backend refer to host-owned files,
+            # provisioned separately from the controller's rawstor-tls secret.
+            - {name: RAWSTOR_TLS_TRUST_DOMAIN, value: "cluster.example"}
+            - {name: RAWSTOR_TLS_CERT, value: /etc/rawstor/tls/tls.crt}
+            - {name: RAWSTOR_TLS_KEY, value: /etc/rawstor/tls/tls.key}
+            - {name: RAWSTOR_TLS_CA, value: /etc/rawstor/tls/ca.crt}
+          securityContext: {privileged: true}
+          volumeMounts:
+            - {name: socket, mountPath: /csi}
+            - {name: kubelet, mountPath: /var/lib/kubelet, mountPropagation: Bidirectional}
+            - {name: dev, mountPath: /dev}
+            - {name: sys, mountPath: /sys}
+            - {name: run, mountPath: /run/rawstor-csi}
+        - name: registrar
+          image: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.12.0
+          args: ["--csi-address=/csi/csi.sock",
+                 "--kubelet-registration-path=/var/lib/kubelet/plugins/csi.rawstor.io/csi.sock"]
+          volumeMounts:
+            - {name: socket, mountPath: /csi}
+            - {name: registration, mountPath: /registration}
+      volumes:
+        - {name: socket, hostPath: {path: /var/lib/kubelet/plugins/csi.rawstor.io, type: DirectoryOrCreate}}
+        - {name: kubelet, hostPath: {path: /var/lib/kubelet, type: Directory}}
+        - {name: registration, hostPath: {path: /var/lib/kubelet/plugins_registry, type: Directory}}
+        - {name: dev, hostPath: {path: /dev}}
+        - {name: sys, hostPath: {path: /sys}}
+        - {name: run, hostPath: {path: /run/rawstor-csi, type: DirectoryOrCreate}}

@@ -23,10 +23,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <shared_mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 #include <cassert>
 #include <cerrno>
@@ -404,9 +406,29 @@ Device::Device(
         }
 
         std::string dev_path = std::string("/dev/vduse/") + _name_buf;
-        _fd = open(dev_path.c_str(), O_RDWR | O_CLOEXEC);
-        if (_fd == -1) {
-            RAWSTD_THROW_ERRNO();
+        // Device creation precedes both node publication and udev's access
+        // rules. Only a device created here gets this bounded startup grace;
+        // reattachment errors must surface immediately.
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (true) {
+            _fd = open(dev_path.c_str(), O_RDWR | O_CLOEXEC);
+            if (_fd != -1) {
+                break;
+            }
+            int error = errno;
+            const auto now = std::chrono::steady_clock::now();
+            if (!created || (error != ENOENT && error != EACCES) ||
+                now >= deadline) {
+                rawstd_error(
+                    "vduse: cannot open %s: %s\n", dev_path.c_str(),
+                    strerror(error)
+                );
+                RAWSTD_THROW_SYSTEM_ERROR(error);
+            }
+            std::this_thread::sleep_until(
+                std::min(deadline, now + std::chrono::milliseconds(20))
+            );
         }
 
         for (size_t i = 0; i < _vqs.size(); ++i) {
