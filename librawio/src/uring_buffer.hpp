@@ -3,46 +3,17 @@
 
 #include <rawio/stream.hpp>
 
-#include <rawstd/ringbuf.hpp>
-
 #include <liburing.h>
 
 #include <coroutine>
-#include <list>
+#include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace rawio {
 namespace uring {
 
 class Queue;
-class BufferRing;
-
-class BufferRingEntry final {
-private:
-    BufferRing* _owner;
-    io_uring_buf_ring* _buf_ring;
-
-    void* _data;
-    size_t _size;
-    size_t _result;
-    unsigned int _index;
-    int _mask;
-
-public:
-    BufferRingEntry(
-        BufferRing* owner, io_uring_buf_ring* buf_ring, void* data, size_t size,
-        size_t result, unsigned int index, int mask
-    );
-    BufferRingEntry(const BufferRingEntry&) = delete;
-    BufferRingEntry(BufferRingEntry&&) = delete;
-    ~BufferRingEntry();
-
-    BufferRingEntry& operator=(const BufferRingEntry&) = delete;
-    BufferRingEntry& operator=(BufferRingEntry&&) = delete;
-
-    inline void* data() noexcept { return _data; }
-    inline size_t result() noexcept { return _result; }
-};
 
 /**
  * Owns the io_uring provided-buffer-ring registration for one
@@ -57,6 +28,11 @@ public:
 class BufferRing final : public rawio::RecvStream::Backend,
                          public std::enable_shared_from_this<BufferRing> {
 private:
+    struct PendingEntry {
+        unsigned int index;
+        size_t result;
+    };
+
     static __u16 _id_counter;
 
     Queue& _q;
@@ -85,7 +61,9 @@ private:
 
     size_t _pending_offset;
     size_t _pending_size;
-    rawstd::RingBuf<BufferRingEntry> _pending_entries;
+    std::vector<PendingEntry> _pending_entries;
+    unsigned int _pending_head;
+    unsigned int _pending_count;
 
     std::coroutine_handle<> _waiter;
     size_t _waiter_want;
@@ -102,6 +80,8 @@ private:
     void* _get_entry(unsigned int index);
 
     void _extract(size_t want, rawio::RecvStream::Item& out);
+
+    static void _release_mask_cb(void* ctx, uint64_t mask) noexcept;
 
     // Submits the registration again after it ended for lack of buffers.
     bool _resubmit() noexcept;
@@ -132,8 +112,9 @@ public:
         _flags = flags;
     }
 
-    // Called when a buffer of a delivered item is given back to the ring.
-    void on_release() noexcept;
+    // Called when `count` buffers of a delivered item are given back to the
+    // ring.
+    void on_release(unsigned int count = 1) noexcept;
 
     // Called once per CQE belonging to this registration: `result` is the
     // raw signed CQE result (negative -errno, or a non-negative byte

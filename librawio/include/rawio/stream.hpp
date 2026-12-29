@@ -8,7 +8,10 @@
 #include <sys/uio.h>
 
 #include <coroutine>
+#include <cstdint>
+#include <cstring>
 #include <memory>
+#include <utility>
 #include <vector>
 
 namespace rawio {
@@ -282,27 +285,106 @@ public:
     // as long as this item is kept alive, so read it out before letting
     // the item go.
     class Item {
+    public:
+        static constexpr unsigned int kInlineIov = 4;
+        using ReleaseFn = void (*)(void*, uint64_t) noexcept;
+
     private:
+        iovec _inline_iov[kInlineIov]{};
+        unsigned int _inline_niov = 0;
         std::vector<iovec> _iov;
-        size_t _size;
+        size_t _size = 0;
         std::shared_ptr<void> _owner;
+        ReleaseFn _release = nullptr;
+        void* _release_ctx = nullptr;
+        uint64_t _release_mask = 0;
+
+        void _reset_release() noexcept {
+            if (_release != nullptr) {
+                ReleaseFn fn = _release;
+                void* ctx = _release_ctx;
+                uint64_t mask = _release_mask;
+                _release = nullptr;
+                _release_ctx = nullptr;
+                _release_mask = 0;
+                fn(ctx, mask);
+            }
+        }
 
     public:
-        Item() noexcept : _iov(), _size(0), _owner() {}
+        Item() noexcept = default;
         Item(
             std::vector<iovec> iov, size_t size, std::shared_ptr<void> owner
         ) noexcept :
             _iov(std::move(iov)),
             _size(size),
             _owner(std::move(owner)) {}
+        Item(
+            const iovec* iov, unsigned int niov, size_t size, ReleaseFn release,
+            void* release_ctx, uint64_t release_mask
+        ) noexcept :
+            _inline_niov(niov <= kInlineIov ? niov : kInlineIov),
+            _size(size),
+            _release(release),
+            _release_ctx(release_ctx),
+            _release_mask(release_mask) {
+            if (_inline_niov > 0) {
+                std::memcpy(_inline_iov, iov, sizeof(iovec) * _inline_niov);
+            }
+        }
+        Item(
+            std::vector<iovec> iov, size_t size, ReleaseFn release,
+            void* release_ctx, uint64_t release_mask
+        ) noexcept :
+            _iov(std::move(iov)),
+            _size(size),
+            _release(release),
+            _release_ctx(release_ctx),
+            _release_mask(release_mask) {}
         Item(const Item&) = delete;
         Item& operator=(const Item&) = delete;
-        Item(Item&&) noexcept = default;
-        Item& operator=(Item&&) noexcept = default;
+        Item(Item&& other) noexcept :
+            _inline_niov(std::exchange(other._inline_niov, 0)),
+            _iov(std::move(other._iov)),
+            _size(std::exchange(other._size, 0)),
+            _owner(std::move(other._owner)),
+            _release(std::exchange(other._release, nullptr)),
+            _release_ctx(std::exchange(other._release_ctx, nullptr)),
+            _release_mask(std::exchange(other._release_mask, 0)) {
+            if (_inline_niov > 0) {
+                std::memcpy(
+                    _inline_iov, other._inline_iov, sizeof(iovec) * _inline_niov
+                );
+            }
+        }
+        Item& operator=(Item&& other) noexcept {
+            if (this != &other) {
+                _reset_release();
+                _owner.reset();
+                _inline_niov = std::exchange(other._inline_niov, 0);
+                if (_inline_niov > 0) {
+                    std::memcpy(
+                        _inline_iov, other._inline_iov,
+                        sizeof(iovec) * _inline_niov
+                    );
+                }
+                _iov = std::move(other._iov);
+                _size = std::exchange(other._size, 0);
+                _owner = std::move(other._owner);
+                _release = std::exchange(other._release, nullptr);
+                _release_ctx = std::exchange(other._release_ctx, nullptr);
+                _release_mask = std::exchange(other._release_mask, 0);
+            }
+            return *this;
+        }
+        ~Item() { _reset_release(); }
 
-        const iovec* iov() const noexcept { return _iov.data(); }
+        const iovec* iov() const noexcept {
+            return _inline_niov > 0 ? _inline_iov : _iov.data();
+        }
         unsigned int niov() const noexcept {
-            return static_cast<unsigned int>(_iov.size());
+            return _inline_niov > 0 ? _inline_niov
+                                    : static_cast<unsigned int>(_iov.size());
         }
         size_t size() const noexcept { return _size; }
     };
