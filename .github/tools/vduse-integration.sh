@@ -31,9 +31,9 @@ udevadm settle
 [[ -c /dev/vduse/control ]]
 [[ $(stat -c '%U:%G:%a' /run/rawstor-vduse) == rawstor:rawstor:700 ]]
 chown rawstor:rawstor "$work"
-target=$(runuser -u rawstor -- rawstor --insecure object create \
-    "file://$work" --size=64M --mirrors=1 --format value --column target)
-uid=${target##*/}
+created=$(runuser -u rawstor -- rawstor --insecure object create \
+    "file://$work" --size=64M --mirrors=1 --format value --column object_id,target)
+read -r uid target <<< "$created"
 [[ $uid =~ ^[0-9a-f-]{36}$ ]]
 unit="rawstor-vduse@$uid.service"
 mkdir -p "/run/systemd/system/$unit.d"
