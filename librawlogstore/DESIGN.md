@@ -111,7 +111,7 @@ flowchart LR
     Q -->|"over target or rollover below reserve"| COMP["Incremental Meta-Log Compaction\n+ Superblock ping-pong"]
 ```
 
-`flush()` and `flush_async()` drive the same coroutine-based flush and compaction state machines. The synchronous API uses an inline `AsyncIoQueue` adapter over `BlockDevice`; the asynchronous API uses the caller's queue. Both preserve the same staging, group-commit, and barrier semantics. The `raw://` backend also uses the caller's queue for 4 KiB-aligned reads and writes on every AU size. Byte-unaligned RMW keeps its synchronous disk read under the per-AU serialization lock to avoid a separate AU-versioning protocol.
+The caller supplies a `rawio::Queue&` to both coroutines. Use `co_await store.write_bytes(q, ...)` to stage data and `co_await store.flush(q)` to wait for durability.
 
 After a nonempty durable wave, automatic compaction runs while the chain exceeds
 `2 + 2 * floor(compact_bytes / segment_bytes)`. On rollover it also tries to
@@ -129,9 +129,9 @@ of distinct updates can still exceed available space before compaction.
 
 The client atomicity unit is one aligned 4 KiB block for all allocation sizes. Larger writes can complete partially. The two staging buffers each hold at most 1024 AUs and at most 8 MiB of data. The sub-AU cache has its own 64 MiB limit.
 
-With 4 KiB allocation units, `write_bytes()` and `write_bytes_async()` reserve one contiguous range of staging slots for an aligned request of up to 4 MiB. A full buffer triggers submission before hashing or copying that range. If submission fails or allocation runs out of space, no prefix of the rejected range becomes visible. Even when allocation spans physical segments, the journal keeps all PUT records for the request in one batch so recovery can validate them together.
+With 4 KiB allocation units, `write_bytes(q, ...)` reserves one contiguous range of staging slots for an aligned request of up to 4 MiB. A full buffer triggers submission before hashing or copying that range. If submission fails or allocation runs out of space, no prefix of the rejected range becomes visible. Even when allocation spans physical segments, the journal keeps all PUT records for the request in one batch so recovery can validate them together.
 
-A successful write is buffered. Call `flush()` or `flush_async()` for durability. Requests larger than 4 MiB can leave a completed prefix if a later part fails.
+A successful write is buffered. Await `flush(q)` for durability. Requests larger than 4 MiB can leave a completed prefix if a later part fails.
 
 A device write or sync failure, including a submission exception during compaction, permanently faults the current Store. All handles sharing it reject reads, catalog requests, mutations and flushes with EIO. Pending disk reads retain their buffers until completion and report the failure. On a healthy store a read through a removed snapshot returns ENOENT, even if its UUID has since been reused. Close all handles and reopen the device to recover the durable state before retrying an operation. Read errors, invalid requests and space exhaustion alone do not trigger this transition.
 
@@ -183,9 +183,9 @@ Formulas per OST disk (`seg_aus = 1024`, i.e. 4 MiB segments at 4K AU and 64 MiB
 | **`AdaptiveMap` (worst-case + live snaps, `delta_gen` 8-bit)** | `1.25 KiB / 1 MiB` *(collapses to `1.00` when snaps deleted)* | **1.25 GiB** | **5.00 GiB** | **20.0 GiB** | **1.25 GiB** |
 | **Total RAM (typical / worst-case no snaps)** | — | **0.2-1.05 GiB** | **0.6-4.15 GiB** | **2.0-16.6 GiB** | **0.3-1.17 GiB** |
 
-**Recovery memory.** Replay reads one segment at a time and applies batches in journal order. It retains the suffix starting at the first unproven batch that requires data verification. Even metadata-only batches behind it must wait because a hash mismatch discards the entire suffix. A long interval without a new durability proof can still require memory proportional to that interval. It uses the allocator bitmap to protect all physical blocks referenced by the accepted prefix, including overwritten and discarded blocks. This prevents a recovery barrier that extends the log from reusing data needed to verify that prefix after another crash. Once the barrier is durable, recovery rebuilds the allocator from the surviving mappings, snapshot history, pending transactions and META chain.
+**Recovery memory.** Compaction can move a snapshot creation record past a deletion of another snapshot. Replay retains historical versions until it knows the final set of snapshots, then rebuilds deadlists and drops unreferenced versions. Replay reads one segment at a time and applies batches in journal order. It retains the suffix starting at the first unproven batch that requires data verification. Even metadata-only batches behind it must wait because a hash mismatch discards the entire suffix. A long interval without a new durability proof can still require memory proportional to that interval. It uses the allocator bitmap to protect all physical blocks referenced by the accepted prefix, including overwritten and discarded blocks. This prevents a recovery barrier that extends the log from reusing data needed to verify that prefix after another crash. Once the barrier is durable, recovery rebuilds the allocator from the surviving mappings, snapshot history, pending transactions and META chain.
 
-**Snapshot generations.** Each chunk assigns increasing 32-bit generations. Deletion never reuses a generation. Snapshot creation stops before the counter wraps. Dense leaves store a shared base and optional 8-bit deltas, falling back to 32 bits per AU for a wider spread. Each retained block occupies a 16-byte history node and a 16-byte deadlist entry, plus hash buckets and spare capacity. At 4 KiB per AU these entries alone cost 8 MiB per GiB of retained data.
+**Snapshot generations.** Snapshot generations increase within one object lifetime. Deleting a snapshot leaves its generation retired. Deleting the object invalidates all its snapshot references. Recreating the same object ID restarts the 32-bit counter at zero, so callers must discard stale references. Snapshot creation stops before the counter wraps. Dense leaves store a shared base and optional 8-bit deltas, falling back to 32 bits per AU for a wider spread. Each retained block occupies a 24-byte history node and a 16-byte deadlist entry, plus hash buckets and spare capacity. At 4 KiB per AU these entries alone cost 10 MiB per GiB of retained data.
 
 ---
 
@@ -216,29 +216,6 @@ steps. It does not cover torn records, multiple generations or EC transactions.
 
 ### C++ recovery checks
 
-Run `librawlogstore/tests/test_all` with tests enabled. The crash matrix
-enumerates every subset of pending 4 KiB sectors before each device flush
-in a bounded workload and again during `Store::open`. Surviving writes to
-the same sector retain submission order. Dropping the remaining writes
-also covers cuts earlier in the wave. The simulator is test-only.
+Run `make -C librawlogstore/tests test` after building the libraries with tests enabled. This runs `test_primitives` and `test_boundaries`. The latter checks that a snapshot still reads the original block after two metadata compactions and a reopen.
 
-The reference model copies logical blocks at snapshot creation. Each
-modeled update wave fits in one normal batch. The recovered objects and
-snapshot images must agree with one complete state before or after that
-wave. Interrupting recovery must preserve its chosen state. The matrix
-also writes, flushes and reopens after recovery.
-Separate gap tests cover multiple object metadata batches. These checks
-assume atomic 4 KiB sectors and successful flushes. The matrix covers a
-bounded sequence of operations.
-
-To run more mixed histories or replay a single failing seed, use
-`librawlogstore/tests/test_all --history-seed 83`. For a larger sweep run
-`seq 1 1024 | xargs -P 8 -n 1 librawlogstore/tests/test_all --history-seed`.
-Each process uses its own in-memory device.
-
-A separate queue test runs every event order for one delayed read and
-two flushes with a snapshot between writes. It checks the recovered
-image at each successful flush callback. In test builds, `stats()`
-also reconstructs physical ownership from the META chain, live blocks,
-snapshot history and quarantine. It checks for
-duplicate owners and compares the result with allocator bookkeeping.
+The full crash matrix and seeded history tests are planned for [Stage 4c](https://github.com/rawstor/librawstor/pull/893).
