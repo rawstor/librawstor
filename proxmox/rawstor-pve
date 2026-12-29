@@ -1,10 +1,13 @@
 #!/usr/bin/python3
 """Privileged PVE storage helper. Requests and results are JSON on stdio.
 
-Inventory mutations require the caller's PVE cluster storage lock. The helper
-never discovers ownership by enumerating backend objects: only its inventory
-can authorize an operation. Ambiguous create outcomes remain reserved intents
-for operator reconciliation, not candidates for automatic deletion.
+Inventory mutations require the caller's PVE cluster storage lock, acquired
+before the host-local UUID lock. Cluster attachment reservations are persisted
+before device startup and released only after confirmed detach; they never
+expire automatically. Missing or uncertain ownership requires reconciliation.
+The helper never discovers ownership by enumerating backend objects: only its
+inventory can authorize an operation. Ambiguous create outcomes remain reserved
+intents for operator reconciliation, not candidates for automatic deletion.
 """
 
 import contextlib
@@ -14,6 +17,7 @@ import json
 import os
 import re
 import secrets
+import socket
 import stat
 import subprocess
 import sys
@@ -32,6 +36,14 @@ STOPPED = ('inactive', 'failed')
 NAME = re.compile(r'vm-([1-9][0-9]*)-disk-(0|[1-9][0-9]*)\Z')
 STORE = re.compile(r'[A-Za-z][A-Za-z0-9_-]*\Z')
 UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\Z')
+HOST = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
+                  r'(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\Z')
+
+
+def hostname(value):
+    if not isinstance(value, str) or len(value) > 253 or not HOST.fullmatch(value):
+        raise Error('invalid attachment hostname')
+    return value
 
 
 class Error(Exception):
@@ -141,6 +153,7 @@ class Storage:
         if self.insecure not in (0, 1, False, True):
             raise Error('invalid insecure setting')
         self.env = environment(self.store)
+        self.host = hostname(socket.gethostname())
         self.file = INVENTORY / ('rawstor-' + self.store + '.json')
         self.data = self.load()
 
@@ -163,6 +176,16 @@ class Storage:
                     or item.get('state') not in ('creating', 'ready', 'deleting')):
                 raise Error('invalid inventory entry or duplicate object UUID')
             capacity(item.get('size'))
+            attachments = item.get('attachments')
+            # Missing metadata cannot prove that an older or interrupted attachment is absent.
+            if not isinstance(attachments, dict):
+                raise Error('unknown inventory attachment ownership; reconcile inventory')
+            for host, attachment in attachments.items():
+                hostname(host)
+                if (not isinstance(attachment, dict) or set(attachment) != {'count', 'target'}
+                        or type(attachment['count']) is not int or attachment['count'] != 1
+                        or attachment['target'] != self.target(item)):
+                    raise Error('invalid inventory attachment ownership; reconcile inventory')
             ids.add(item['uuid'])
         return data
 
@@ -221,7 +244,8 @@ class Storage:
         volume(name, vmid)
         if name in self.data['volumes']:
             raise Error('volume name is already reserved')
-        item = {'vmid': vmid, 'uuid': new_uuid(), 'size': size, 'state': 'creating'}
+        item = {'vmid': vmid, 'uuid': new_uuid(), 'size': size, 'state': 'creating',
+                'attachments': {}}
         if any(e['uuid'] == item['uuid'] for e in self.data['volumes'].values()):
             raise Error('object UUID collision')
         # Never adopt or remove an object merely because a generated UUID matched.
@@ -244,7 +268,13 @@ class Storage:
         with self.locked_entry(name, ready=False) as (item, device):
             if item['state'] == 'creating':
                 raise Error('ambiguous create intent cannot be deleted automatically')
+            attachments = item['attachments']
+            if any(host != self.host for host in attachments):
+                raise Error('volume has attachments on another host')
+            if self.host not in attachments and device.check_owner() is not None:
+                raise Error('local ownership is not represented in inventory; reconcile inventory')
             device.detach()
+            attachments.pop(self.host, None)
             item['state'] = 'deleting'
             self.save()
             result = self.cli('object', 'remove', self.target(item), check=False)
@@ -289,11 +319,21 @@ class Storage:
             return self.path(self.entry(name))
         if op == 'resize':
             return self.resize(name)
-        with self.locked_entry(name) as (_, device):
+        with self.locked_entry(name) as (item, device):
             if op == 'activate':
+                # The caller holds the cluster storage lock before our local UUID lock.
+                # Reserve durably before systemd can start; a failed attach may still
+                # leave a restarting service. Only confirmed detach releases the claim.
+                # One host owns one device, not one reference per activate invocation.
+                if self.host not in item['attachments']:
+                    item['attachments'][self.host] = {'count': 1, 'target': self.target(item)}
+                    self.save()
                 device.attach()
             elif op == 'deactivate':
                 device.detach()
+                if self.host in item['attachments']:
+                    del item['attachments'][self.host]
+                    self.save()
             else:
                 raise Error('unsupported helper operation')
 

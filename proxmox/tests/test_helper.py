@@ -27,6 +27,9 @@ class HelperTests(unittest.TestCase):
             mock = patch.object(pve, attr, path)
             mock.start()
             self.addCleanup(mock.stop)
+        self.hostname = patch.object(pve.socket, 'gethostname', return_value='host-a')
+        self.hostname.start()
+        self.addCleanup(self.hostname.stop)
         self.request = {'storeid': 'test', 'operation': 'alloc', 'vmid': 100,
                         'name': None, 'size': 1048576,
                         'config': {'rawstor-location': 'mds://localhost:1234'}}
@@ -292,6 +295,195 @@ class HelperTests(unittest.TestCase):
             with patch.object(storage, 'cli', return_value=subprocess.CompletedProcess([], 66, '', '')):
                 storage.free(name)
         self.assertFalse(self.storage().data['volumes'])
+
+    def test_cluster_attachment_blocks_remote_free_until_deactivation(self):
+        storage, name, _ = self.allocate()
+        self.request.update(operation='activate', name=name)
+        expected = {'host-a': {'count': 1, 'target': storage.target(storage.entry(name))}}
+
+        def attached(device):
+            self.assertEqual(self.storage().entry(name)['attachments'], expected)
+
+        with patch.object(pve.Device, 'attach', attached):
+            storage.dispatch()
+            self.storage().dispatch()  # Retry must not add another reference.
+        self.assertEqual(self.storage().entry(name)['attachments'], expected)
+        with patch.object(pve.socket, 'gethostname', return_value='host-b'):
+            remote = self.storage()
+            with patch.object(remote, 'cli') as cli, patch.object(pve.Device, 'detach') as detach:
+                with self.assertRaisesRegex(pve.Error, 'another host'):
+                    remote.free(name)
+                cli.assert_not_called()
+                detach.assert_not_called()
+        self.request['operation'] = 'deactivate'
+        with patch.object(pve.Device, 'detach'):
+            self.storage().dispatch()
+            self.storage().dispatch()
+        self.assertEqual(self.storage().entry(name)['attachments'], {})
+        with patch.object(pve.socket, 'gethostname', return_value='host-b'):
+            remote = self.storage()
+            with patch.object(remote, 'cli', return_value=subprocess.CompletedProcess([], 0, '', '')), \
+                    patch.object(pve.Device, 'detach'):
+                remote.free(name)
+        self.assertFalse(self.storage().data['volumes'])
+
+    def test_failed_activation_reserves_attachment_and_blocks_remote_free(self):
+        storage, name, _ = self.allocate()
+        self.request.update(operation='activate', name=name)
+        with patch.object(pve.Device, 'attach', side_effect=pve.Error('uncertain start')):
+            with self.assertRaises(pve.Error):
+                storage.dispatch()
+        self.assertIn('host-a', self.storage().entry(name)['attachments'])
+        with patch.object(pve.socket, 'gethostname', return_value='host-b'):
+            remote = self.storage()
+            with patch.object(remote, 'cli') as cli:
+                with self.assertRaises(pve.Error):
+                    remote.free(name)
+                cli.assert_not_called()
+        self.request['operation'] = 'deactivate'
+        with patch.object(pve.Device, 'detach', side_effect=pve.Error('uncertain stop')):
+            with self.assertRaises(pve.Error):
+                self.storage().dispatch()
+        self.assertIn('host-a', self.storage().entry(name)['attachments'])
+        with patch.object(pve.Device, 'detach'):
+            self.storage().dispatch()
+        self.assertEqual(self.storage().entry(name)['attachments'], {})
+
+    def test_attachment_write_failure_prevents_start_and_retains_failed_release(self):
+        storage, name, _ = self.allocate()
+        self.request.update(operation='activate', name=name)
+        with patch.object(storage, 'save', side_effect=OSError('no quorum')), \
+                patch.object(pve.Device, 'attach') as attach:
+            with self.assertRaises(OSError):
+                storage.dispatch()
+            attach.assert_not_called()
+        with patch.object(pve.Device, 'attach'):
+            self.storage().dispatch()
+        self.request['operation'] = 'deactivate'
+        storage = self.storage()
+        with patch.object(storage, 'save', side_effect=OSError('no quorum')), \
+                patch.object(pve.Device, 'detach'):
+            with self.assertRaises(OSError):
+                storage.dispatch()
+        self.assertIn('host-a', self.storage().entry(name)['attachments'])
+        with patch.object(pve.Device, 'detach'):
+            self.storage().dispatch()
+        self.assertEqual(self.storage().entry(name)['attachments'], {})
+
+    def test_free_only_detaches_represented_local_attachment(self):
+        storage, name, _ = self.allocate()
+        device = pve.Device(storage, storage.entry(name))
+        with device.locked():
+            pve.atomic_json(device.owner, {'storeid': storage.store, 'target': device.target})
+        with patch.object(pve.Device, 'detach') as detach, patch.object(storage, 'cli') as cli:
+            with self.assertRaisesRegex(pve.Error, 'not represented'):
+                storage.free(name)
+            detach.assert_not_called()
+            cli.assert_not_called()
+        self.request.update(operation='activate', name=name)
+        with patch.object(pve.Device, 'attach'):
+            self.storage().dispatch()
+        with patch.object(storage, 'cli', return_value=subprocess.CompletedProcess([], 0, '', '')), \
+                patch.object(pve.Device, 'detach') as detach:
+            storage.free(name)
+            detach.assert_called_once()
+        self.assertFalse(self.storage().data['volumes'])
+
+    def test_multiple_hosts_require_each_host_to_deactivate(self):
+        storage, name, _ = self.allocate()
+        self.request.update(operation='activate', name=name)
+        with patch.object(pve.Device, 'attach'):
+            self.storage().dispatch()
+            with patch.object(pve.socket, 'gethostname', return_value='host-b'):
+                self.storage().dispatch()
+        with patch.object(storage, 'cli') as cli, patch.object(pve.Device, 'detach') as detach:
+            with self.assertRaises(pve.Error):
+                storage.free(name)
+            cli.assert_not_called()
+            detach.assert_not_called()
+        self.request['operation'] = 'deactivate'
+        with patch.object(pve.Device, 'detach'):
+            self.storage().dispatch()
+        self.assertEqual(set(self.storage().entry(name)['attachments']), {'host-b'})
+
+    def test_unknown_or_malformed_attachments_fail_closed(self):
+        storage, name, _ = self.allocate()
+        original = storage.file.read_text()
+        target = storage.target(storage.entry(name))
+        invalid = [None, [], 'unknown', {'../host': {'count': 1, 'target': target}},
+                   {'host-a': None}, {'host-a': {'count': 0, 'target': target}},
+                   {'host-a': {'count': 2, 'target': target}},
+                   {'host-a': {'count': True, 'target': target}},
+                   {'host-a': {'count': 1, 'target': 'other'}},
+                   {'host-a': {'count': 1, 'target': target, 'unknown': True}},
+                   {'host-a': {'target': target}}]
+        for attachments in invalid:
+            with self.subTest(attachments=attachments):
+                data = json.loads(original)
+                data['volumes'][name]['attachments'] = attachments
+                pve.atomic_json(storage.file, data)
+                with self.assertRaises(pve.Error):
+                    self.storage()
+        data = json.loads(original)
+        del data['volumes'][name]['attachments']
+        pve.atomic_json(storage.file, data)
+        with self.assertRaises(pve.Error):
+            self.storage()
+
+    def test_invalid_local_hostname_fails_closed(self):
+        for host in ['', '../host', 'host\n', '-host', 'a' * 64, 'a.' + 'b' * 254]:
+            with self.subTest(host=host), patch.object(pve.socket, 'gethostname', return_value=host):
+                with self.assertRaises(pve.Error):
+                    self.storage()
+
+    def test_free_reloads_remote_attachments_after_local_lock(self):
+        storage, name, _ = self.allocate()
+        target = storage.target(storage.entry(name))
+
+        @contextlib.contextmanager
+        def locked(device):
+            data = json.loads(storage.file.read_text())
+            data['volumes'][name]['attachments']['host-b'] = {'count': 1, 'target': target}
+            pve.atomic_json(storage.file, data)
+            yield
+
+        with patch.object(pve.Device, 'locked', locked), \
+                patch.object(pve.Device, 'detach') as detach, patch.object(storage, 'cli') as cli:
+            with self.assertRaisesRegex(pve.Error, 'another host'):
+                storage.free(name)
+            detach.assert_not_called()
+            cli.assert_not_called()
+
+    def test_attachment_updates_preserve_fresh_inventory(self):
+        storage, name, _ = self.allocate()
+        original = storage.file.read_text()
+        target = storage.target(storage.entry(name))
+        other = 'vm-100-disk-1'
+        self.request['name'] = name
+        for operation in ['activate', 'deactivate']:
+            with self.subTest(operation=operation):
+                storage.file.write_text(original)
+                self.request['operation'] = operation
+                storage = self.storage()
+
+                @contextlib.contextmanager
+                def locked(device):
+                    data = json.loads(storage.file.read_text())
+                    item = data['volumes'][name]
+                    item['attachments']['host-b'] = {'count': 1, 'target': target}
+                    if operation == 'deactivate':
+                        item['attachments']['host-a'] = {'count': 1, 'target': target}
+                    data['volumes'][other] = dict(item, uuid=pve.new_uuid(), attachments={})
+                    pve.atomic_json(storage.file, data)
+                    yield
+
+                with patch.object(pve.Device, 'locked', locked), \
+                        patch.object(pve.Device, 'attach'), patch.object(pve.Device, 'detach'):
+                    storage.dispatch()
+                current = self.storage()
+                self.assertIn('host-b', current.entry(name)['attachments'])
+                self.assertEqual('host-a' in current.entry(name)['attachments'], operation == 'activate')
+                self.assertEqual(current.entry(other)['attachments'], {})
 
     def test_environment_literal_and_no_inherited_secrets(self):
         with patch.dict(os.environ, {'RAWSTOR_OPTS_INSECURE': '1', 'RAWSTOR_TLS_KEY': 'secret'}):

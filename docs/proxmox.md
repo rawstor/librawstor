@@ -109,6 +109,17 @@ reconciliation. Do not delete an object simply because its UUID appears in an
 incomplete record. Check the object and preserve both inventory and backend
 state before recovering a failed operation.
 
+Each volume also records its attached hosts in the shared inventory. Activation
+reserves the local host before starting its device; deactivation releases that
+reservation only after confirming that the device is detached. Deletion refuses
+a volume reserved by another host. Reservations do not expire automatically:
+a crashed or unreachable host can still have a running VM or backend. Keep host
+names unique and stable while volumes are attached. Before recovering a stale
+reservation, fence the affected host and verify that its VM and device can no
+longer access the object. Preserve the inventory before any manual repair.
+Missing or malformed attachment metadata also blocks operations and requires
+checking all participating hosts before repairing the inventory.
+
 Runtime ownership and device links live under `/run/rawstor-proxmox`. A backend
 runs as `rawstor-proxmox-UUID.service`; inspect it with:
 
