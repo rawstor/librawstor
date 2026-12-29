@@ -33,14 +33,13 @@ def _read_only(path):
     return "ro" in r.stdout.strip().split(",")
 
 
-def _check_block_read_only(path):
-    # A read-only bind mount does not prevent writes to a block device. Do
-    # not change the device-wide flag here: another publish may be a writer.
+def _check_block_mode(path, readonly):
+    # Bind mount flags do not change block-device access. Never switch the
+    # device-wide mode underneath other attachments; require a matching one.
     r = _run("blockdev", "--getro", path)
-    if r.returncode or r.stdout.strip() != "1":
-        raise RuntimeError(
-            f"{path} is not a confirmed read-only block device; "
-            "a writable attachment cannot serve a read-only block publish")
+    if r.returncode or r.stdout.strip() != ("1" if readonly else "0"):
+        mode = "read-only" if readonly else "writable"
+        raise RuntimeError(f"{path} is not a confirmed {mode} block device")
 
 
 def _blank(node):
@@ -114,10 +113,9 @@ class Node(pb_grpc.NodeServicer):
             node = device.attach(
                 request.volume_id, insecure=self._insecure,
                 extra_args=args)
-            if reader:
-                # attach can reuse a running backend without applying args.
-                # Reject an incompatible attachment instead of changing it.
-                _check_block_read_only(node)
+            # attach can reuse a running backend without applying args.
+            # Reject incompatible modes instead of changing shared state.
+            _check_block_mode(node, reader)
             if cap.HasField("block"):
                 # The staging path is a directory; the device is bound onto a
                 # file inside it, which publish binds in turn.
@@ -193,9 +191,9 @@ class Node(pb_grpc.NodeServicer):
             source = os.path.join(source, BLOCK_FILE)
         try:
             if block and readonly:
-                _check_block_read_only(source)
+                _check_block_mode(source, True)
                 if _mounted(target):
-                    _check_block_read_only(target)
+                    _check_block_mode(target, True)
             if block:
                 if not os.path.exists(target):
                     os.makedirs(os.path.dirname(target), exist_ok=True)

@@ -84,11 +84,19 @@ class TestReadOnly(unittest.TestCase):
                     self.run.assert_any_call("blockdev", "--getro", "/dev/vda")
 
     def test_writer_stage_preserves_backend_args(self):
+        self.ro = "0\n"
         self.stage_volume(capability(Mode.SINGLE_NODE_WRITER))
         self.attach.assert_called_once_with(
             "volume", insecure=True, extra_args=["--queues", "2"])
-        self.assertFalse(any(
-            call.args[0] == "blockdev" for call in self.run.call_args_list))
+        self.run.assert_any_call("blockdev", "--getro", "/dev/vda")
+
+    def test_writer_stage_rejects_existing_readonly_backend(self):
+        for block in (True, False):
+            with self.subTest(block=block):
+                with self.assertRaisesRegex(RuntimeError, "aborted"):
+                    self.stage_volume(capability(Mode.SINGLE_NODE_WRITER,
+                                                 block=block))
+        self.assert_no_mount()
 
     def test_reader_stage_rejects_existing_writable_attachment(self):
         self.ro = "0\n"
