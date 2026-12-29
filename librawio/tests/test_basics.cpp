@@ -16,8 +16,10 @@
 #include <filesystem>
 #include <sstream>
 #include <system_error>
+#include <thread>
 
 #include <cerrno>
+#include <cstring>
 
 namespace {
 
@@ -446,6 +448,48 @@ TEST(ConnectTest, basics) {
 
     EXPECT_NO_THROW(queue->wait_timeout(0));
     EXPECT_GE(result, 0);
+}
+
+TEST(QueueHandoffTest, create_run_on_worker_destroy_on_creator) {
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(16);
+
+    int pipefd[2] = {-1, -1};
+    ASSERT_EQ(::pipe(pipefd), 0);
+
+    int worker_err = 0;
+    size_t written = 0;
+    size_t read_bytes = 0;
+    char out_buf[4] = {'o', 'k', '!', '\0'};
+    char in_buf[4] = {};
+
+    std::thread worker([&]() {
+        try {
+            rawstd::Task<void> wt = rawio::tests::await_into(
+                queue->write(pipefd[1], out_buf, sizeof(out_buf)), &written
+            );
+            rawstd::Task<void> rt = rawio::tests::await_into(
+                queue->read(pipefd[0], in_buf, sizeof(in_buf)), &read_bytes
+            );
+            while (written == 0 || read_bytes == 0) {
+                queue->wait();
+            }
+        } catch (const std::system_error& e) {
+            worker_err = e.code().value();
+        } catch (...) {
+            worker_err = EIO;
+        }
+    });
+    worker.join();
+
+    EXPECT_EQ(worker_err, 0);
+    EXPECT_EQ(written, sizeof(out_buf));
+    EXPECT_EQ(read_bytes, sizeof(in_buf));
+    EXPECT_EQ(std::memcmp(out_buf, in_buf, sizeof(out_buf)), 0);
+
+    // Destroy queue on the creating thread after the worker drove it.
+    queue.reset();
+    ::close(pipefd[0]);
+    ::close(pipefd[1]);
 }
 
 } // unnamed namespace

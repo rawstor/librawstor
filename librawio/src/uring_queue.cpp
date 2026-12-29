@@ -562,24 +562,12 @@ Queue::Queue(unsigned int depth) :
     _dispatching(0),
     _completion_pool(nullptr),
     _completion_pool_size(0) {
-    int res = -EINVAL;
-#ifdef IORING_SETUP_SINGLE_ISSUER
-    res = io_uring_queue_init(
-        depth, &_ring,
-        IORING_SETUP_SUBMIT_ALL | IORING_SETUP_COOP_TASKRUN |
-            IORING_SETUP_SINGLE_ISSUER
+    int res = io_uring_queue_init(
+        depth, &_ring, IORING_SETUP_SUBMIT_ALL | IORING_SETUP_COOP_TASKRUN
     );
-#endif
-    if (res < 0) {
-        res = io_uring_queue_init(
-            depth, &_ring, IORING_SETUP_SUBMIT_ALL | IORING_SETUP_COOP_TASKRUN
-        );
-    }
     if (res < 0) {
         RAWSTD_THROW_SYSTEM_ERROR(-res);
     }
-    // Best-effort: avoids atomic fdget/fdput on every io_uring_enter().
-    io_uring_register_ring_fd(&_ring);
 }
 
 void* Queue::_pop_pooled_completion() noexcept {
