@@ -45,7 +45,7 @@ numbers its stages separately.
 | Witness: metadata-only members and quorum | 3 | ✅ | `src/chunk.cpp`, SQLite witness records |
 | Witness: durable states, voting rules, synchronous barriers, re-attach | 3 | ✅ | `src/chunk.cpp` |
 | Witness local-role records and per-copy recovery roles | 3 | ✅ | `ObjectStore::sync_accept()`, `RawstorObjectMeta.config.role` |
-| MDS replication (primary + log) | v2+ | ❌ | — |
+| MDS HA on PolarDB-on-RawStor (`PostgresDatabase`, `CASPaxos` failover) | v2+ | ❌ | [MDS on PolarDB](mds-polardb.md) |
 | EC policy | v2+ | ❌ | — |
 | Stored checksums / scrub, version redundancy repair | v2+ | ❌ | — |
 | Authentication and authorization (mTLS, certificate roles) | — | ✅ | [Security](security.md) |
@@ -195,7 +195,7 @@ in four places and spent on one addition:
 | Chunk identity rides `RawstorFrameBasicPayload` unchanged | Keep | see *Chunk identity* |
 | Opaque stable `ost_id` (UUID), resolved via topology | Keep | required for HRW stability |
 | epoch-fence (client cache vs per-chunk hard gate) | **Dropped** | the chunk's register epoch is the hard gate ([Migration](migration.md)); `revision` per object is only the version of the layout, see [revision](#revision) |
-| Shard by `id`; primary + replicated log per shard; reads from any replica | **Replaced in v1: single MDS instance** | witness availability does not require MDS replication (a dead witness = one lost vote); the layout is rebuildable by scan; replication is v2, the epoch/CAS model below is compatible with primary+log |
+| Shard by `id`; primary + replicated log per shard; reads from any replica | **Replaced in v1: single MDS instance; v2: PolarDB-on-RawStor** | witness availability does not require MDS replication (a dead witness = one lost vote); the layout is rebuildable by scan; for HA in v2, [MDS on PolarDB](mds-polardb.md) replaces a custom replicated log with `PostgresDatabase` on PolarDB-on-RawStor while keeping SQLite for single-node installs |
 
 ## Chunk identity
 
@@ -1243,9 +1243,10 @@ same schema, decided at descriptor level).
 One `rawstor-mds` process, no replication in v1. Justification: the layout is
 rebuildable by scan; witness loss costs one vote (availability), not
 correctness; and a witness for the *data* quorum does not itself need to be
-replicated. Replication (primary + log shipping, reads from any replica with
-the `revision` of an answer telling a client its layout is lagging) is reserved for v2 — the
-epoch/CAS data model here is already compatible with it.
+replicated. High availability for v2 is designed in
+[MDS on PolarDB](mds-polardb.md) (`PostgresDatabase` on PolarDB-on-RawStor,
+reusing the `revision`/chunk `epoch` model for Phase 2 RO-replica reads while
+keeping single-binary SQLite for v1/single-node deployments).
 
 Within that one process, `-w/--workers N` (default 4) worker threads each
 run their own I/O queue and client sessions, all accepting on one listening
@@ -1263,7 +1264,7 @@ binary.
 
 | Option | Verdict |
 |---|---|
-| PostgreSQL | **Rejected.** An external server and its operational surface for kilobytes of state; breaks "MDS = one binary"; v2 replication must follow the epoch model anyway, not a DBMS's |
+| PostgreSQL | **Deferred in v1; planned for v2 HA.** Too heavy for single-binary v1 installs, so SQLite remains the default; for multi-node HA, [MDS on PolarDB](mds-polardb.md) adds a `postgres://` backend over PolarDB-on-RawStor behind the existing `db::Database` interface instead of building a custom replicated log |
 | Own format (append-log + version, or per-object files à la `.spec`) | Viable, zero dependencies, codebase style — but the fsync-ordering / torn-write / atomic-rename protocol must be designed and proven by us, and every schema change is manual |
 | **SQLite** (WAL mode; `synchronous=FULL` for witness and layout mutations) | **Chosen.** Crash-safety and transactional atomicity by construction rather than by our own proof; trivial schema migrations; ubiquitous, dependency-wise in the same class as liburing/xxhash. Mutations are rare and synchronous under the shared store mutex on the MDS worker handling the request |
 
@@ -1435,7 +1436,7 @@ Interprocess mirror coordination is [multi-attach](multiattach.md).
 3. **Witness**: metadata-only member in the target list, durable member states
    + voting rules in the client quorum logic, synchronous membership barriers,
    re-attach.
-4. **v2+**: MDS replication (primary + log), EC policy, persistent
+4. **v2+**: MDS HA on PolarDB-on-RawStor ([MDS on PolarDB](mds-polardb.md)), EC policy, persistent
    write-intent bitmap interplay, version redundancy repair, stored
    checksums / scrub.
 
