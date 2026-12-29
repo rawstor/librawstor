@@ -13,7 +13,7 @@ class TestNodeExpand(unittest.TestCase):
         context.abort.side_effect = RuntimeError("aborted")
         request = pb.NodeExpandVolumeRequest(
             volume_id="volume", volume_path="/published",
-            capacity_range=pb.CapacityRange(required_bytes=4 << 20))
+            capacity_range=pb.CapacityRange(required_bytes=4 << 30))
         with mock.patch.object(device, "reload"), \
                 mock.patch.object(device, "block_node", return_value=block_node), \
                 mock.patch.object(device, "wait_size") as wait, \
@@ -26,8 +26,8 @@ class TestNodeExpand(unittest.TestCase):
 
     def test_omitted_capability_on_raw_block_skips_filesystem_probe(self):
         response, wait, probe, run = self.expand()
-        self.assertEqual(response.capacity_bytes, 4 << 20)
-        wait.assert_called_once_with("/dev/vda", 4 << 20)
+        self.assertEqual(response.capacity_bytes, 4 << 30)
+        wait.assert_called_once_with("/dev/vda", 4 << 30)
         probe.assert_not_called()
         run.assert_not_called()
 

@@ -7,7 +7,7 @@ import grpc
 
 from rawstor_csi.controller import Controller
 from rawstor_csi.proto import pb
-from rawstor_csi.volume import ALIGN, default_chunk_size
+from rawstor_csi.volume import ALIGN
 
 
 class Abort(Exception):
@@ -113,12 +113,12 @@ class TestValidation(unittest.TestCase):
         self.assertEqual(caught.exception.code, code)
 
     def test_create_preserves_backend_placement(self):
-        volume = self.create({"width": "3", "chunk_size": str(2 * ALIGN),
+        volume = self.create({"width": "3", "chunk_size": str(ALIGN),
                               "stripe_width": "2", "failure_domain": "rack"})
         spec = self.backend.objects[volume.volume_id]
         self.assertEqual(spec.size, 8 * ALIGN)
         self.assertEqual(spec.width, 3)
-        self.assertEqual(spec.chunk_size, 2 * ALIGN)
+        self.assertEqual(spec.chunk_size, ALIGN)
         self.assertEqual(spec.stripe_width, 2)
         self.assertEqual(spec.failure_domain, 3)
 
@@ -150,7 +150,7 @@ class TestValidation(unittest.TestCase):
 
     def test_retry_rejects_each_incompatible_placement_parameter(self):
         self.create()
-        for key, value in (("width", "2"), ("chunk_size", str(2 * ALIGN)),
+        for key, value in (("width", "2"),
                            ("stripe_width", "2"), ("failure_domain", "rack")):
             with self.subTest(parameter=key):
                 self.assert_aborts(grpc.StatusCode.ALREADY_EXISTS,
@@ -163,7 +163,7 @@ class TestValidation(unittest.TestCase):
         self.assertEqual(len(self.backend.creates), 1)
 
     def test_retry_accepts_matching_explicit_placement(self):
-        params = {"width": "2", "chunk_size": str(2 * ALIGN),
+        params = {"width": "2", "chunk_size": str(ALIGN),
                   "stripe_width": "2", "failure_domain": "rack"}
         volume = self.create(params)
         self.assertEqual(self.create(params), volume)
@@ -178,11 +178,9 @@ class TestValidation(unittest.TestCase):
                            self.create, {"width": "2"})
         self.assertEqual(self.create({"width": "3"}), volume)
 
-    def test_retry_accepts_expanded_volume_with_different_derived_chunk(self):
+    def test_retry_accepts_expanded_volume_with_fixed_chunk(self):
         volume = self.create()
-        expanded = 2 << 30
-        self.assertNotEqual(default_chunk_size(expanded),
-                            default_chunk_size(volume.capacity_bytes))
+        expanded = 16 * ALIGN
         self.controller.ControllerExpandVolume(pb.ControllerExpandVolumeRequest(
             volume_id=volume.volume_id,
             capacity_range=pb.CapacityRange(required_bytes=expanded)),
@@ -192,19 +190,16 @@ class TestValidation(unittest.TestCase):
         self.assertEqual(self.backend.objects[volume.volume_id].chunk_size, ALIGN)
         self.assertEqual(len(self.backend.creates), 1)
 
-    def test_retry_without_explicit_chunk_accepts_larger_original_chunk(self):
-        volume = self.create(required=2 << 30)
-        retry = self.create()
-        self.assertEqual(retry, volume)
+    def test_retry_accepts_larger_original_volume(self):
+        volume = self.create(required=16 * ALIGN)
+        self.assertEqual(self.create(), volume)
         self.assertEqual(len(self.backend.creates), 1)
 
-    def test_retry_compares_explicit_chunk_even_after_expansion(self):
-        volume = self.create({"chunk_size": str(2 * ALIGN)})
-        self.backend.Target(volume.volume_id).resize(2 << 30)
-        self.assert_aborts(grpc.StatusCode.ALREADY_EXISTS, self.create,
-                           {"chunk_size": str(ALIGN)}, required=2 << 30)
-        self.assertEqual(self.create({"chunk_size": str(2 * ALIGN)},
-                                     required=2 << 30).capacity_bytes, 2 << 30)
+    def test_retry_checks_fixed_chunk_against_current_metadata(self):
+        volume = self.create()
+        self.backend.objects[volume.volume_id].chunk_size = 2 * ALIGN
+        self.assert_aborts(grpc.StatusCode.ALREADY_EXISTS, self.create)
+        self.assertEqual(len(self.backend.creates), 1)
 
     def test_retry_still_checks_capacity(self):
         self.create()
@@ -215,7 +210,7 @@ class TestValidation(unittest.TestCase):
 
     def test_validate_rejects_incompatible_placement(self):
         volume = self.create()
-        for params in ({"width": "3"}, {"chunk_size": str(2 * ALIGN)},
+        for params in ({"width": "3"},
                        {"stripe_width": "2"}, {"failure_domain": "rack"}):
             with self.subTest(parameters=params):
                 response = self.controller.ValidateVolumeCapabilities(
@@ -224,6 +219,25 @@ class TestValidation(unittest.TestCase):
                         volume_capabilities=[block_cap()], parameters=params),
                     self.context)
                 self.assertFalse(response.HasField("confirmed"))
+
+    def test_validate_rejects_conflicting_explicit_chunk(self):
+        volume = self.create()
+        self.assert_aborts(
+            grpc.StatusCode.INVALID_ARGUMENT,
+            self.controller.ValidateVolumeCapabilities,
+            pb.ValidateVolumeCapabilitiesRequest(
+                volume_id=volume.volume_id,
+                volume_capabilities=[block_cap()],
+                parameters={"chunk_size": str(2 * ALIGN)}), self.context)
+
+    def test_validate_accepts_fixed_explicit_chunk(self):
+        volume = self.create()
+        response = self.controller.ValidateVolumeCapabilities(
+            pb.ValidateVolumeCapabilitiesRequest(
+                volume_id=volume.volume_id,
+                volume_capabilities=[block_cap()],
+                parameters={"chunk_size": str(ALIGN)}), self.context)
+        self.assertTrue(response.HasField("confirmed"))
 
     def test_different_filesystem_alternatives_are_rejected(self):
         caps = [pb.VolumeCapability(

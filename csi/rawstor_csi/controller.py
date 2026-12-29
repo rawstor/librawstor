@@ -4,9 +4,9 @@ import os
 import grpc
 
 from .proto import pb, pb_grpc
-from .volume import ALIGN, default_chunk_size, round_up, volume_id
+from .volume import ALIGN, volume_id
 
-DEFAULT_SIZE = 1 << 30
+DEFAULT_SIZE = ALIGN
 Mode = pb.VolumeCapability.AccessMode
 SINGLE_NODE = (
     Mode.SINGLE_NODE_WRITER,
@@ -51,23 +51,20 @@ def check_capabilities(caps):
     return None
 
 
-def requested_size(rng, context, align=ALIGN, default=DEFAULT_SIZE):
-    """Choose an aligned size in the range without inflating tiny claims."""
+def requested_size(rng, context, default=DEFAULT_SIZE):
+    """Require whole GiB requests and choose a capacity within the range."""
     required, limit = rng.required_bytes, rng.limit_bytes
     if required < 0 or limit < 0:
         context.abort(grpc.StatusCode.INVALID_ARGUMENT,
                       "capacity bytes must not be negative")
-    if 0 < required < ALIGN:
+    if required and required % ALIGN:
         context.abort(grpc.StatusCode.INVALID_ARGUMENT,
-                      f"required_bytes must be at least {ALIGN}")
-    wanted = required or min(default, limit or default)
-    size = round_up(wanted, align)
-    if limit and size > limit:
-        # With no lower bound, choose a smaller aligned size below the limit.
-        size = limit // align * align if not required else 0
-    if size < ALIGN:
+                      "required_bytes must be a positive multiple of 1 GiB "
+                      f"({ALIGN} bytes)")
+    size = required or default
+    if size < ALIGN or (limit and size > limit):
         context.abort(grpc.StatusCode.OUT_OF_RANGE,
-                      "capacity range leaves no room for an aligned volume")
+                      "capacity range leaves no room for a whole-GiB volume")
     return size
 
 
@@ -85,11 +82,15 @@ class Controller(pb_grpc.ControllerServicer):
         return location
 
     def _spec(self, params, context):
-        spec = {"width": 1}
+        spec = {"width": 1, "chunk_size": ALIGN}
         try:
             for key in ("width", "chunk_size", "stripe_width"):
                 if key in params:
                     spec[key] = int(params[key])
+            if spec["chunk_size"] != ALIGN:
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT,
+                              "chunk_size is fixed at 1 GiB "
+                              f"({ALIGN} bytes) for CSI volumes")
             if "failure_domain" in params:
                 domain = params["failure_domain"]
                 if domain not in ("ost", "server", "rack", "row", "dc"):
@@ -127,16 +128,10 @@ class Controller(pb_grpc.ControllerServicer):
         params = dict(request.parameters)
         location = self._location(params, context)
         spec = self._spec(params, context)
-        requested_spec = spec.copy()
         size = requested_size(request.capacity_range, context)
         minimum = max((FILESYSTEM_MIN_SIZE.get(cap.mount.fs_type, 0)
                        for cap in request.volume_capabilities
                        if cap.HasField("mount")), default=0)
-        # A volume is a multiple of its chunk size, which is what lets it grow.
-        spec.setdefault("chunk_size", default_chunk_size(size))
-        if spec["chunk_size"] <= 0:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT,
-                          "chunk_size must be positive")
         vid = volume_id(location, request.name)
 
         try:
@@ -148,18 +143,9 @@ class Controller(pb_grpc.ControllerServicer):
                     raise
                 found = None
             if found is None:
-                required = request.capacity_range.required_bytes
-                if 0 < required < spec["chunk_size"]:
-                    context.abort(
-                        grpc.StatusCode.INVALID_ARGUMENT,
-                        "required_bytes must be at least chunk_size "
-                        f"({spec['chunk_size']}) for a new volume")
-                have = requested_size(request.capacity_range, context,
-                                      spec["chunk_size"])
+                have = size
             else:
-                # Only an explicit chunk size constrains a retry: the default
-                # is derived from the requested size, not the existing volume.
-                for key, value in requested_spec.items():
+                for key, value in spec.items():
                     if getattr(found, key) != value:
                         context.abort(
                             grpc.StatusCode.ALREADY_EXISTS,
@@ -206,8 +192,7 @@ class Controller(pb_grpc.ControllerServicer):
             target = rawstor.Target(request.volume_id)
             found = target.spec()
             have = found.size
-            size = requested_size(request.capacity_range, context,
-                                  found.chunk_size or ALIGN, default=have)
+            size = requested_size(request.capacity_range, context, default=have)
             if (request.capacity_range.limit_bytes and
                     have > request.capacity_range.limit_bytes):
                 context.abort(grpc.StatusCode.OUT_OF_RANGE,

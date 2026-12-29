@@ -65,12 +65,12 @@ cd csi
 %install
 rm -rf %{buildroot}
 cd csi
-@PYTHON@ install.py --root=%{buildroot} --prefix=%{_prefix} --python=@PYTHON@
+@PYTHON@ install.py --root=%{buildroot} --prefix=%{_prefix} --libdir=%{_datadir} --python=@PYTHON@
 
 %files -n rawstor-csi-controller
 %{_bindir}/rawstor-csi-controller
-%{_prefix}/lib/rawstor-csi-controller
+%{_datadir}/rawstor-csi-controller
 
 %files -n rawstor-csi-node
 %{_bindir}/rawstor-csi-node
-%{_prefix}/lib/rawstor-csi-node
+%{_datadir}/rawstor-csi-node

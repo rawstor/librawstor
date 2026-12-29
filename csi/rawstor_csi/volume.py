@@ -3,10 +3,8 @@
 import uuid
 
 NAMESPACE = uuid.UUID("6f5f3f0e-7a0e-5b0a-9a52-52a3f7b6a001")
-ALIGN = 1 << 20
-MIN_CHUNK_SIZE = 1 << 20
-MAX_CHUNK_SIZE = 64 << 20
-CHUNKS_PER_VOLUME = 1024
+# CSI volumes use fixed 1 GiB chunks and whole-chunk capacities.
+ALIGN = 1 << 30
 
 
 def volume_id(location, name):
@@ -17,16 +15,3 @@ def volume_id(location, name):
 
 def object_uuid(vid):
     return vid.rstrip("/").rsplit("/", 1)[-1]
-
-
-def default_chunk_size(size):
-    """A chunk size that keeps a volume to about CHUNKS_PER_VOLUME chunks
-    but wastes little on a small one: a volume is a multiple of its chunk."""
-    chunk = MIN_CHUNK_SIZE
-    while chunk < MAX_CHUNK_SIZE and chunk * CHUNKS_PER_VOLUME < size:
-        chunk <<= 1
-    return chunk
-
-
-def round_up(size, align=ALIGN):
-    return (size + align - 1) // align * align

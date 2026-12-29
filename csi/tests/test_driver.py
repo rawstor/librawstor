@@ -49,7 +49,7 @@ class TestDriver(unittest.TestCase):
         self.addCleanup(self.server.stop, None)
         self.addCleanup(self.channel.close)
 
-    def create(self, name="pvc-1", size=3 * (1 << 20), **kw):
+    def create(self, name="pvc-1", size=3 * (1 << 30), **kw):
         return self.ctl.CreateVolume(pb.CreateVolumeRequest(
             name=name, volume_capabilities=[mount_cap()],
             capacity_range=pb.CapacityRange(required_bytes=size), **kw))
@@ -77,15 +77,17 @@ class TestDriver(unittest.TestCase):
         b = self.create().volume
         self.assertEqual(a.volume_id, b.volume_id)
         self.assertTrue(a.volume_id.startswith("mds://mds:7776/"))
-        self.assertEqual(a.capacity_bytes, 3 * (1 << 20))
+        self.assertEqual(a.capacity_bytes, 3 * (1 << 30))
 
-    def test_size_is_rounded_up_to_the_chunk(self):
-        self.assertEqual(self.create(size=(1 << 20) + 1).volume.capacity_bytes,
-                         2 << 20)
+    def test_unaligned_size_is_rejected(self):
+        with self.assertRaises(grpc.RpcError) as caught:
+            self.create(size=(1 << 30) + 1)
+        self.assertEqual(caught.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+        self.assertEqual(self.backend.creates, [])
 
     def test_default_volume_has_a_chunk_size(self):
         vid = self.create().volume.volume_id
-        self.assertEqual(self.backend.objects[vid].chunk_size, 1 << 20)
+        self.assertEqual(self.backend.objects[vid].chunk_size, 1 << 30)
 
     def test_content_source_is_refused(self):
         with self.assertRaises(grpc.RpcError) as e:
@@ -99,7 +101,7 @@ class TestDriver(unittest.TestCase):
     def test_create_with_another_size_conflicts(self):
         self.create()
         with self.assertRaises(grpc.RpcError) as e:
-            self.create(size=5 * (1 << 20))
+            self.create(size=5 * (1 << 30))
         self.assertEqual(e.exception.code(), grpc.StatusCode.ALREADY_EXISTS)
 
     def test_multi_node_writers_share_a_block_volume(self):
@@ -146,15 +148,15 @@ class TestDriver(unittest.TestCase):
         vid = self.create().volume.volume_id
         r = self.ctl.ControllerExpandVolume(pb.ControllerExpandVolumeRequest(
             volume_id=vid, capacity_range=pb.CapacityRange(
-                required_bytes=5 * (1 << 20))))
-        self.assertEqual(r.capacity_bytes, 5 * (1 << 20))
-        self.assertEqual(self.backend.objects[vid].size, 5 * (1 << 20))
+                required_bytes=5 * (1 << 30))))
+        self.assertEqual(r.capacity_bytes, 5 * (1 << 30))
+        self.assertEqual(self.backend.objects[vid].size, 5 * (1 << 30))
 
     def test_expand_missing(self):
         with self.assertRaises(grpc.RpcError) as e:
             self.ctl.ControllerExpandVolume(pb.ControllerExpandVolumeRequest(
                 volume_id="mds://mds:7776/none",
-                capacity_range=pb.CapacityRange(required_bytes=1 << 20)))
+                capacity_range=pb.CapacityRange(required_bytes=1 << 30)))
         self.assertEqual(e.exception.code(), grpc.StatusCode.NOT_FOUND)
 
 

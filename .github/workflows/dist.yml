@@ -912,9 +912,9 @@ jobs:
         for p in controller node; do
           rawstor-csi-$p --version | grep -v '^unknown$'
           rawstor-csi-$p --help
-          test -d /usr/lib/rawstor-csi-$p/rawstor_csi
+          test -d /usr/share/rawstor-csi-$p/rawstor_csi
           if rpm -ql rawstor-csi-$p | grep -E '(site|dist)-packages|dist-info'; then exit 1; fi
-          python3 -c "import sys; sys.path.insert(0, '/usr/lib/rawstor-csi-$p'); from rawstor_csi import main; from rawstor_csi.proto import pb, pb_grpc; assert main.version() != 'unknown'; assert 'rawstor' not in sys.modules"
+          python3 -c "import sys; sys.path.insert(0, '/usr/share/rawstor-csi-$p'); from rawstor_csi import main; from rawstor_csi.proto import pb, pb_grpc; assert main.version() != 'unknown'; assert 'rawstor' not in sys.modules"
         done
         test -z "$(comm -12 <(rpm -ql rawstor-csi-controller | sort) <(rpm -ql rawstor-csi-node | sort))"
     - name: ls

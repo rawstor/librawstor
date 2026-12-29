@@ -132,7 +132,7 @@ programs; the node passes it on to the backend.
 |-----------|---------|
 | `location` | Location of the volume, overriding `--location`. |
 | `width` | Copies of every chunk. Default `1`. |
-| `chunk_size` | Positive chunk size in bytes; `0` is rejected because CSI volumes must support expansion. |
+| `chunk_size` | Fixed at `1073741824` bytes (1 GiB); any other explicit value is rejected. Not customizable by the storage class. |
 | `stripe_width` | Stripe width of the placement. |
 | `failure_domain` | `dc`, `row`, `rack`, `server` or `ost`. |
 
@@ -161,12 +161,15 @@ programs; the node passes it on to the backend.
   failed or incomplete probe or
   unknown data on it is refused. Only `ext2`, `ext3`, `ext4` and `xfs` are
   accepted, by the controller and by the node.
-- Volumes are multiples of their chunk size, sized by the request (1 MiB up to
-  a thousandth of it, at most 64 MiB) unless the storage class sets
-  `chunk_size`, which is what lets them grow; a claim gets at most a chunk more
-  than it asked for. Only `ext2`, `ext3`, `ext4` and `xfs` volumes are
-  accepted, the ones the node can grow. A request with a snapshot or clone
-  source is refused.
+- Every CSI volume uses fixed 1 GiB chunks (`1 << 30` bytes), independent of
+  its capacity. Positive `required_bytes` values for creation and expansion
+  must be exact multiples of 1 GiB; unaligned requests are rejected, never
+  rounded or silently enlarged. Use whole `Gi` quantities in PVC requests
+  (for example, `1Gi` or `10Gi`, not `1G` or `1500Mi`). With no lower bound,
+  creation selects 1 GiB and expansion keeps the existing capacity, provided
+  the result fits the upper bound. An upper bound need not be GiB-aligned.
+  Only `ext2`, `ext3`, `ext4` and `xfs` volumes are accepted, the ones the
+  node can grow. A request with a snapshot or clone source is refused.
 - Expansion is online: the controller resizes the object, the node sends
   `SIGHUP` to `rawstor-vduse`, waits for the device to show the new size and
   grows an `ext*` or `xfs` filesystem.
@@ -186,13 +189,12 @@ programs; the node passes it on to the backend.
 
 ## Known limits
 
-- Positive capacity requests below one MiB are rejected rather than silently
-  inflated. A new volume also requires at least one configured chunk when a
-  positive capacity is requested. Larger requests are rounded up to a whole
-  chunk, subject to the requested limit; that alignment overhead is not
-  counted by PVC quota.
-- XFS volumes require at least 300 MiB of selected capacity; smaller volumes
-  are rejected before provisioning rather than silently enlarged.
+- The minimum capacity is 1 GiB and all requested capacities must be whole
+  GiB, for raw block and filesystem volumes alike. There is no hidden
+  chunk-alignment overhead beyond the requested capacity.
+- XFS requires at least 300 MiB; every valid CSI capacity already meets this
+  minimum. The controller also checks existing volumes before accepting an
+  XFS creation retry.
 
 ## Not implemented
 
@@ -202,15 +204,17 @@ Snapshots, cloning, node topology and volume health.
 
 Two deb and rpm packages come from the common sources in `csi/`:
 `rawstor-csi-controller` and `rawstor-csi-node`. Each owns its launcher in
-`/usr/bin` and its complete private modules in `/usr/lib/rawstor-csi-controller`
-or `/usr/lib/rawstor-csi-node`. They can be installed together or independently;
+`/usr/bin` and its complete private modules: deb packages use
+`/usr/lib/rawstor-csi-controller` or `/usr/lib/rawstor-csi-node`, while rpm
+packages use `/usr/share/rawstor-csi-controller` or `/usr/share/rawstor-csi-node`.
+They can be installed together or independently;
 there is no shared CSI Python runtime package or CSI module in site-packages.
 Both need the distribution's `grpcio` and `protobuf`. Only the controller needs
 the `python3-rawstor` bindings (`python3.X-rawstor`). The node instead needs
 `rawstor-vduse`, `systemd`, `iproute2` and the tools that make and mount the file
 systems.
 
-`make install` uses the same private layout under the configured prefix, and
+`make install` uses the private `lib` layout under the configured prefix, and
 `make uninstall` removes both programs and their private modules. The wheel
 built by `make` remains available for development; it is not a runtime dependency
 of either system package. Both installation methods embed the configure-driven
