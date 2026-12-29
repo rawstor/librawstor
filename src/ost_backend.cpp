@@ -78,6 +78,7 @@ rawstd::Task<void> Backend::_connect() {
 }
 
 rawstd::Task<void> Backend::close() {
+    _write_window.close();
     return _wire_close();
 }
 
@@ -771,14 +772,21 @@ rawstd::Task<size_t> Backend::_pwrite(
         co_return co_await rdma->pwrite(buf, size, offset, sync, epoch, resync);
     }
 #endif
+    auto self = std::static_pointer_cast<Backend>(shared_from_this());
+    co_await _write_window.acquire(size);
+    struct Guard {
+        WriteWindow& w;
+        size_t n;
+        ~Guard() { w.release(n); }
+    } window_guard{_write_window, size};
+
     rawstd::TraceEvent trace_event = RAWSTD_TRACE_EVENT(
         's', "fd = %d, size = %zu, offset = %" PRIu64 ", sync = %d\n", fd(),
         size, offset, sync
     );
 
     std::shared_ptr<BackendOpWrite> op = std::make_shared<BackendOpWrite>(
-        std::static_pointer_cast<Backend>(shared_from_this()), _next_cid(), buf,
-        size, offset, sync, trace_event, epoch, resync
+        self, _next_cid(), buf, size, offset, sync, trace_event, epoch, resync
     );
     _add_op(op);
 
@@ -805,14 +813,21 @@ rawstd::Task<size_t> Backend::pwritev(
         co_return co_await rdma->pwritev(iov, niov, size, offset, sync, epoch);
     }
 #endif
+    auto self = std::static_pointer_cast<Backend>(shared_from_this());
+    co_await _write_window.acquire(size);
+    struct Guard {
+        WriteWindow& w;
+        size_t n;
+        ~Guard() { w.release(n); }
+    } window_guard{_write_window, size};
+
     rawstd::TraceEvent trace_event = RAWSTD_TRACE_EVENT(
         's', "fd = %d, size = %zu, offset = %" PRIu64 ", sync = %d\n", fd(),
         size, offset, sync
     );
 
     std::shared_ptr<BackendOpWriteV> op = std::make_shared<BackendOpWriteV>(
-        std::static_pointer_cast<Backend>(shared_from_this()), _next_cid(), iov,
-        niov, size, offset, sync, trace_event, epoch
+        self, _next_cid(), iov, niov, size, offset, sync, trace_event, epoch
     );
     _add_op(op);
 

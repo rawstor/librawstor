@@ -61,7 +61,8 @@ test_all_SOURCES = main.cpp \
                    test_pki.cpp \
                    test_register.cpp \
                    test_rate_pacer.cpp \
-                   test_target.cpp
+                   test_target.cpp \
+                   test_write_window.cpp
 
 # Object::create_version()/version_remove()'s real MDS+OST wire path
 # needs a live rawstor::mdsserver::Server + rawstor::ostserver::Server pair
