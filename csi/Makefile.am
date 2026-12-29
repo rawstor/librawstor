@@ -8,7 +8,7 @@ WHEEL_SOURCES = \
     rawstor_csi/main.py \
     rawstor_csi/node.py \
     rawstor_csi/proto.py \
-    rawstor_csi/store.py \
+    rawstor_csi/volume.py \
     proto/csi.proto \
     MANIFEST.in \
     pyproject.toml \

@@ -17,7 +17,7 @@ import os
 import subprocess
 import time
 
-from .store import object_uuid
+from .volume import object_uuid
 
 STATE_DIR = os.environ.get("RAWSTOR_CSI_STATE", "/run/rawstor-csi")
 ATTACH_TIMEOUT = 30.0

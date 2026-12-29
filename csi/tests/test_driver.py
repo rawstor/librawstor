@@ -1,37 +1,14 @@
 import os
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 import grpc
 
 from rawstor_csi import main
 from rawstor_csi.proto import pb, pb_grpc
 
-
-class FakeStore:
-    def __init__(self):
-        self.sizes = {}
-        self.specs = {}
-
-    def info(self, vid):
-        if vid not in self.sizes:
-            return None
-        return self.sizes[vid], 1 << 20
-
-    def spec(self, vid):
-        if vid not in self.sizes:
-            return None
-        return dict(stripe_width=0, failure_domain=0, **self.specs[vid],
-                    size=self.sizes[vid])
-
-    def create(self, vid, size, **spec):
-        self.sizes[vid] = size
-        self.specs[vid] = spec
-
-    def resize(self, vid, size):
-        self.sizes[vid] = size
-
-    def remove(self, vid):
-        self.sizes.pop(vid, None)
+from tests.test_validation import Backend
 
 
 def mount_cap():
@@ -43,10 +20,14 @@ def mount_cap():
 
 class TestDriver(unittest.TestCase):
     def setUp(self):
-        self.store = FakeStore()
+        self.backend = Backend()
+        patch = mock.patch.dict("sys.modules", {"rawstor": SimpleNamespace(
+            Target=self.backend.Target, FAILURE_DOMAINS=self.backend.domains)})
+        patch.start()
+        self.addCleanup(patch.stop)
         args = main.parse_controller([
             "--endpoint", "localhost:0", "--location", "mds://mds:7776"])
-        self.server = main.controller_server(args, self.store)
+        self.server = main.controller_server(args)
         port = self.server.add_insecure_port("localhost:0")
         self.server.start()
         self.channel = grpc.insecure_channel(f"localhost:{port}")
@@ -58,6 +39,19 @@ class TestDriver(unittest.TestCase):
         return self.ctl.CreateVolume(pb.CreateVolumeRequest(
             name=name, volume_capabilities=[mount_cap()],
             capacity_range=pb.CapacityRange(required_bytes=size), **kw))
+
+    def test_insecure_controller_initializes_pyrawstor(self):
+        args = main.parse_controller(["--insecure"])
+        with mock.patch("rawstor.initialize", create=True) as initialize:
+            server = main.controller_server(args)
+            self.addCleanup(server.stop, None)
+            initialize.assert_called_once_with(insecure=True)
+
+    def test_secure_controller_keeps_pyrawstor_defaults(self):
+        with mock.patch("rawstor.initialize", create=True) as initialize:
+            server = main.controller_server(main.parse_controller([]))
+            self.addCleanup(server.stop, None)
+            initialize.assert_not_called()
 
     def test_plugin_info(self):
         info = pb_grpc.IdentityStub(self.channel).GetPluginInfo(
@@ -77,7 +71,7 @@ class TestDriver(unittest.TestCase):
 
     def test_default_volume_has_a_chunk_size(self):
         vid = self.create().volume.volume_id
-        self.assertEqual(self.store.specs[vid]["chunk_size"], 1 << 20)
+        self.assertEqual(self.backend.objects[vid].chunk_size, 1 << 20)
 
     def test_content_source_is_refused(self):
         with self.assertRaises(grpc.RpcError) as e:
@@ -132,7 +126,7 @@ class TestDriver(unittest.TestCase):
         vid = self.create().volume.volume_id
         for _ in range(2):
             self.ctl.DeleteVolume(pb.DeleteVolumeRequest(volume_id=vid))
-        self.assertEqual(self.store.sizes, {})
+        self.assertEqual(self.backend.objects, {})
 
     def test_expand(self):
         vid = self.create().volume.volume_id
@@ -140,7 +134,7 @@ class TestDriver(unittest.TestCase):
             volume_id=vid, capacity_range=pb.CapacityRange(
                 required_bytes=5 * (1 << 20))))
         self.assertEqual(r.capacity_bytes, 5 * (1 << 20))
-        self.assertEqual(self.store.sizes[vid], 5 * (1 << 20))
+        self.assertEqual(self.backend.objects[vid].size, 5 * (1 << 20))
 
     def test_expand_missing(self):
         with self.assertRaises(grpc.RpcError) as e:

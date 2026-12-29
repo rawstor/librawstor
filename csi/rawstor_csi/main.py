@@ -68,19 +68,15 @@ def _serve(prog, args, server):
     server.wait_for_termination()
 
 
-def controller_server(args, store=None):
+def controller_server(args):
+    import rawstor
+
+    if args.insecure:
+        rawstor.initialize(insecure=True)
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=8))
     pb_grpc.add_IdentityServicer_to_server(Identity(version()), server)
-    if store is None:
-        import rawstor
-
-        if args.insecure:
-            rawstor.initialize(insecure=True)
-        from .store import Store
-
-        store = Store()
     pb_grpc.add_ControllerServicer_to_server(
-        Controller(store, args.location), server)
+        Controller(args.location), server)
     return server
 
 

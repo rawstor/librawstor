@@ -4,7 +4,7 @@ import os
 import grpc
 
 from .proto import pb, pb_grpc
-from .store import ALIGN, default_chunk_size, round_up, volume_id
+from .volume import ALIGN, default_chunk_size, round_up, volume_id
 
 DEFAULT_SIZE = 1 << 30
 Mode = pb.VolumeCapability.AccessMode
@@ -72,8 +72,7 @@ def requested_size(rng, context, align=ALIGN, default=DEFAULT_SIZE):
 
 
 class Controller(pb_grpc.ControllerServicer):
-    def __init__(self, store, default_location=None):
-        self._store = store
+    def __init__(self, default_location=None):
         self._default_location = default_location or os.environ.get(
             "RAWSTOR_LOCATION")
 
@@ -95,7 +94,9 @@ class Controller(pb_grpc.ControllerServicer):
                 domain = params["failure_domain"]
                 if domain not in ("ost", "server", "rack", "row", "dc"):
                     raise ValueError("invalid failure domain")
-                spec["failure_domain"] = domain
+                import rawstor
+
+                spec["failure_domain"] = rawstor.FAILURE_DOMAINS[domain]
         except ValueError:
             context.abort(
                 grpc.StatusCode.INVALID_ARGUMENT, "invalid storage class parameter")
@@ -112,6 +113,8 @@ class Controller(pb_grpc.ControllerServicer):
             for t in types])
 
     def CreateVolume(self, request, context):
+        import rawstor
+
         if not request.name:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "name is required")
         why = check_capabilities(request.volume_capabilities)
@@ -137,7 +140,13 @@ class Controller(pb_grpc.ControllerServicer):
         vid = volume_id(location, request.name)
 
         try:
-            found = self._store.spec(vid)
+            target = rawstor.Target(vid)
+            try:
+                found = target.spec()
+            except OSError as e:
+                if e.errno != errno.ENOENT:
+                    raise
+                found = None
             if found is None:
                 required = request.capacity_range.required_bytes
                 if 0 < required < spec["chunk_size"]:
@@ -151,11 +160,11 @@ class Controller(pb_grpc.ControllerServicer):
                 # Only an explicit chunk size constrains a retry: the default
                 # is derived from the requested size, not the existing volume.
                 for key, value in requested_spec.items():
-                    if found[key] != value:
+                    if getattr(found, key) != value:
                         context.abort(
                             grpc.StatusCode.ALREADY_EXISTS,
                             f"volume exists with incompatible {key}")
-                have = found["size"]
+                have = found.size
                 rng = request.capacity_range
                 if (have < rng.required_bytes or
                         (rng.limit_bytes and have > rng.limit_bytes)):
@@ -168,41 +177,47 @@ class Controller(pb_grpc.ControllerServicer):
                     f"xfs requires a volume of at least {minimum} bytes "
                     "(300 MiB)")
             if found is None:
-                self._store.create(vid, have, **spec)
+                target.create(size=have, **spec)
         except OSError as e:
             context.abort(grpc.StatusCode.INTERNAL, f"create failed: {e}")
         return pb.CreateVolumeResponse(volume=pb.Volume(
             volume_id=vid, capacity_bytes=have))
 
     def DeleteVolume(self, request, context):
+        import rawstor
+
         if not request.volume_id:
             context.abort(
                 grpc.StatusCode.INVALID_ARGUMENT, "volume_id is required")
         try:
-            self._store.remove(request.volume_id)
+            rawstor.Target(request.volume_id).remove()
         except OSError as e:
-            context.abort(grpc.StatusCode.INTERNAL, f"remove failed: {e}")
+            if e.errno != errno.ENOENT:
+                context.abort(grpc.StatusCode.INTERNAL, f"remove failed: {e}")
         return pb.DeleteVolumeResponse()
 
     def ControllerExpandVolume(self, request, context):
+        import rawstor
+
         if not request.volume_id:
             context.abort(
                 grpc.StatusCode.INVALID_ARGUMENT, "volume_id is required")
         try:
-            found = self._store.info(request.volume_id)
-            if found is None:
-                context.abort(grpc.StatusCode.NOT_FOUND, "no such volume")
-            have, chunk = found
+            target = rawstor.Target(request.volume_id)
+            found = target.spec()
+            have = found.size
             size = requested_size(request.capacity_range, context,
-                                  chunk or ALIGN, default=have)
+                                  found.chunk_size or ALIGN, default=have)
             if (request.capacity_range.limit_bytes and
                     have > request.capacity_range.limit_bytes):
                 context.abort(grpc.StatusCode.OUT_OF_RANGE,
                               "existing size exceeds limit_bytes")
             if size > have:
-                self._store.resize(request.volume_id, size)
+                target.resize(size)
                 have = size
         except OSError as e:
+            if e.errno == errno.ENOENT:
+                context.abort(grpc.StatusCode.NOT_FOUND, "no such volume")
             code = (grpc.StatusCode.INVALID_ARGUMENT if e.errno == errno.EINVAL
                     else grpc.StatusCode.INTERNAL)
             context.abort(code, f"resize failed: {e}")
@@ -211,14 +226,16 @@ class Controller(pb_grpc.ControllerServicer):
             capacity_bytes=have, node_expansion_required=True)
 
     def ValidateVolumeCapabilities(self, request, context):
+        import rawstor
+
         if not request.volume_id:
             context.abort(
                 grpc.StatusCode.INVALID_ARGUMENT, "volume_id is required")
         try:
-            found = self._store.spec(request.volume_id)
-            if found is None:
-                context.abort(grpc.StatusCode.NOT_FOUND, "no such volume")
+            found = rawstor.Target(request.volume_id).spec()
         except OSError as e:
+            if e.errno == errno.ENOENT:
+                context.abort(grpc.StatusCode.NOT_FOUND, "no such volume")
             context.abort(grpc.StatusCode.INTERNAL, f"lookup failed: {e}")
         if check_capabilities(request.volume_capabilities):
             return pb.ValidateVolumeCapabilitiesResponse()
@@ -226,7 +243,7 @@ class Controller(pb_grpc.ControllerServicer):
         for key, value in requested.items():
             if key not in request.parameters:
                 continue
-            if found[key] != value:
+            if getattr(found, key) != value:
                 return pb.ValidateVolumeCapabilitiesResponse(
                     message=f"incompatible {key}")
         return pb.ValidateVolumeCapabilitiesResponse(

@@ -7,7 +7,7 @@ import grpc
 
 from rawstor_csi.controller import Controller
 from rawstor_csi.proto import pb
-from rawstor_csi.store import ALIGN, Store, default_chunk_size
+from rawstor_csi.volume import ALIGN, default_chunk_size
 
 
 class Abort(Exception):
@@ -31,6 +31,7 @@ class Backend:
     def __init__(self):
         self.objects = {}
         self.creates = []
+        self.resizes = []
         self.lookups = []
         self.error = None
 
@@ -48,7 +49,9 @@ class Backend:
 
             def create(self, size, width, chunk_size, stripe_width=0,
                        failure_domain=0):
-                backend.creates.append(vid)
+                backend.creates.append((vid, size, dict(
+                    width=width, chunk_size=chunk_size,
+                    stripe_width=stripe_width, failure_domain=failure_domain)))
                 backend.objects[vid] = SimpleNamespace(
                     size=size, width=width, chunk_size=chunk_size,
                     stripe_width=stripe_width,
@@ -56,10 +59,17 @@ class Backend:
                                                        failure_domain))
 
             def resize(self, size):
+                if backend.error:
+                    raise backend.error
+                backend.resizes.append((vid, size))
                 backend.objects[vid].size = size
 
             def remove(self):
-                backend.objects.pop(vid, None)
+                if backend.error:
+                    raise backend.error
+                if vid not in backend.objects:
+                    raise FileNotFoundError(errno.ENOENT, "no such object")
+                del backend.objects[vid]
 
         return Target()
 
@@ -69,9 +79,10 @@ class TestValidation(unittest.TestCase):
         self.backend = Backend()
         rawstor = SimpleNamespace(Target=self.backend.Target,
                                   FAILURE_DOMAINS=self.backend.domains)
-        with mock.patch.dict("sys.modules", {"rawstor": rawstor}):
-            self.store = Store()
-        self.controller = Controller(self.store, "mds://mds:7776")
+        patch = mock.patch.dict("sys.modules", {"rawstor": rawstor})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.controller = Controller("mds://mds:7776")
         self.context = mock.Mock()
 
         def abort(code, details):
@@ -101,38 +112,41 @@ class TestValidation(unittest.TestCase):
             call(*args, **kwargs)
         self.assertEqual(caught.exception.code, code)
 
-    def test_store_spec_preserves_backend_placement_and_info_tuple(self):
+    def test_create_preserves_backend_placement(self):
         volume = self.create({"width": "3", "chunk_size": str(2 * ALIGN),
                               "stripe_width": "2", "failure_domain": "rack"})
-        self.assertEqual(self.store.spec(volume.volume_id), {
-            "size": 8 * ALIGN, "width": 3, "chunk_size": 2 * ALIGN,
-            "stripe_width": 2, "failure_domain": "rack"})
-        self.assertEqual(self.store.info(volume.volume_id),
-                         (8 * ALIGN, 2 * ALIGN))
-        self.assertEqual(
-            self.backend.objects[volume.volume_id].failure_domain, 3)
+        spec = self.backend.objects[volume.volume_id]
+        self.assertEqual(spec.size, 8 * ALIGN)
+        self.assertEqual(spec.width, 3)
+        self.assertEqual(spec.chunk_size, 2 * ALIGN)
+        self.assertEqual(spec.stripe_width, 2)
+        self.assertEqual(spec.failure_domain, 3)
 
-    def test_store_spec_converts_all_named_failure_domains(self):
-        for domain in self.backend.domains:
+    def test_retry_and_validate_match_all_named_failure_domains(self):
+        for domain, value in self.backend.domains.items():
             with self.subTest(domain=domain):
                 self.backend.objects.clear()
                 volume = self.create({"failure_domain": domain})
-                self.assertEqual(self.store.spec(volume.volume_id)[
-                    "failure_domain"], domain)
+                self.assertEqual(self.backend.objects[volume.volume_id].failure_domain,
+                                 value)
                 self.assertEqual(self.create({"failure_domain": domain}), volume)
+                response = self.controller.ValidateVolumeCapabilities(
+                    pb.ValidateVolumeCapabilitiesRequest(
+                        volume_id=volume.volume_id,
+                        volume_capabilities=[block_cap()],
+                        parameters={"failure_domain": domain}), self.context)
+                self.assertTrue(response.HasField("confirmed"))
 
-    def test_store_spec_preserves_default_and_unknown_numeric_domain(self):
+    def test_unspecified_domain_accepts_default_and_unknown_numeric_domain(self):
         volume = self.create()
         spec = self.backend.objects[volume.volume_id]
         for domain in (0, 99):
             with self.subTest(domain=domain):
                 spec.failure_domain = domain
-                self.assertEqual(self.store.spec(volume.volume_id)[
-                    "failure_domain"], domain)
-
-    def test_store_missing_metadata_is_none(self):
-        self.assertIsNone(self.store.spec("missing"))
-        self.assertIsNone(self.store.info("missing"))
+                self.assertEqual(self.create(), volume)
+                self.assertTrue(self.validate(volume.volume_id).HasField("confirmed"))
+                self.assert_aborts(grpc.StatusCode.ALREADY_EXISTS,
+                                   self.create, {"failure_domain": "rack"})
 
     def test_retry_rejects_each_incompatible_placement_parameter(self):
         self.create()
@@ -159,7 +173,7 @@ class TestValidation(unittest.TestCase):
         volume = self.create({"width": "2"})
         self.backend.objects[volume.volume_id].width = 3
         # A new controller has no creation history; metadata is authoritative.
-        self.controller = Controller(self.store, "mds://mds:7776")
+        self.controller = Controller("mds://mds:7776")
         self.assert_aborts(grpc.StatusCode.ALREADY_EXISTS,
                            self.create, {"width": "2"})
         self.assertEqual(self.create({"width": "3"}), volume)
@@ -175,7 +189,7 @@ class TestValidation(unittest.TestCase):
             self.context)
         retry = self.create(required=expanded)
         self.assertEqual(retry.capacity_bytes, expanded)
-        self.assertEqual(self.store.info(volume.volume_id)[1], ALIGN)
+        self.assertEqual(self.backend.objects[volume.volume_id].chunk_size, ALIGN)
         self.assertEqual(len(self.backend.creates), 1)
 
     def test_retry_without_explicit_chunk_accepts_larger_original_chunk(self):
@@ -186,7 +200,7 @@ class TestValidation(unittest.TestCase):
 
     def test_retry_compares_explicit_chunk_even_after_expansion(self):
         volume = self.create({"chunk_size": str(2 * ALIGN)})
-        self.store.resize(volume.volume_id, 2 << 30)
+        self.backend.Target(volume.volume_id).resize(2 << 30)
         self.assert_aborts(grpc.StatusCode.ALREADY_EXISTS, self.create,
                            {"chunk_size": str(ALIGN)}, required=2 << 30)
         self.assertEqual(self.create({"chunk_size": str(2 * ALIGN)},
@@ -245,7 +259,7 @@ class TestValidation(unittest.TestCase):
 
     def test_validate_deleted_volume_is_not_found(self):
         volume = self.create()
-        self.store.remove(volume.volume_id)
+        self.backend.Target(volume.volume_id).remove()
         self.assert_aborts(grpc.StatusCode.NOT_FOUND,
                            self.validate, volume.volume_id)
 
@@ -270,6 +284,38 @@ class TestValidation(unittest.TestCase):
         self.assert_aborts(grpc.StatusCode.NOT_FOUND,
                            self.validate, "missing", [])
 
+    def test_delete_missing_volume_is_idempotent(self):
+        request = pb.DeleteVolumeRequest(volume_id="missing")
+        for _ in range(2):
+            self.controller.DeleteVolume(request, self.context)
+
+    def test_delete_backend_errors_are_internal(self):
+        for error in (errno.EIO, errno.EACCES, errno.ETIMEDOUT):
+            with self.subTest(errno=error):
+                self.backend.error = OSError(error, "backend unavailable")
+                self.assert_aborts(
+                    grpc.StatusCode.INTERNAL, self.controller.DeleteVolume,
+                    pb.DeleteVolumeRequest(volume_id="missing"), self.context)
+
+    def test_expand_missing_volume_is_not_found(self):
+        self.assert_aborts(
+            grpc.StatusCode.NOT_FOUND, self.controller.ControllerExpandVolume,
+            pb.ControllerExpandVolumeRequest(volume_id="missing"), self.context)
+
+    def test_resize_invalid_argument_is_mapped_at_csi_boundary(self):
+        volume = self.create()
+        target = self.backend.Target(volume.volume_id)
+        with mock.patch.object(target, "resize", side_effect=OSError(
+                errno.EINVAL, "invalid size")), mock.patch(
+                    "rawstor.Target", return_value=target):
+            self.assert_aborts(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                self.controller.ControllerExpandVolume,
+                pb.ControllerExpandVolumeRequest(
+                    volume_id=volume.volume_id,
+                    capacity_range=pb.CapacityRange(required_bytes=16 * ALIGN)),
+                self.context)
+
     def test_backend_lookup_errors_are_internal_not_absence(self):
         for error in (errno.EIO, errno.EACCES, errno.ETIMEDOUT):
             with self.subTest(errno=error):
@@ -277,9 +323,11 @@ class TestValidation(unittest.TestCase):
                 self.assert_aborts(grpc.StatusCode.INTERNAL,
                                    self.validate, "missing")
                 self.assert_aborts(grpc.StatusCode.INTERNAL, self.create)
-                with self.assertRaises(OSError) as caught:
-                    self.store.info("missing")
-                self.assertEqual(caught.exception.errno, error)
+                self.assert_aborts(
+                    grpc.StatusCode.INTERNAL,
+                    self.controller.ControllerExpandVolume,
+                    pb.ControllerExpandVolumeRequest(volume_id="missing"),
+                    self.context)
 
 
 if __name__ == "__main__":
