@@ -158,10 +158,15 @@ public:
     // - The returned Awaitable completes as soon as the bytes are queued onto
     //   the socket (so a serializing writer can immediately submit the next
     //   message on the same fd).
-    // - Once the returned Awaitable is created, `on_release(release_ctx)` is
-    //   guaranteed to be invoked exactly once after the kernel finishes
-    //   reading `msg`'s payload buffers (on IORING_CQE_F_NOTIF, or on
-    //   completion if no notification follows / fallback to plain sendmsg).
+    // - `on_release(release_ctx)` is invoked at most once, and only after the
+    //   kernel confirms it has finished reading `msg`'s payload buffers (via
+    //   IORING_CQE_F_NOTIF, a non-F_MORE completion, or plain-sendmsg fallback
+    //   completion).
+    // - Callers must keep the Queue alive (and close sockets / drain pending
+    //   notifications) until all `on_release` callbacks have run. If the Queue
+    //   is destroyed while a zero-copy notification is still outstanding after
+    //   teardown drain, `on_release` is intentionally withheld so the caller
+    //   does not reuse memory that the socket may still reference.
     // Call only when supports_sendmsg_zc() is true.
     virtual Awaitable<size_t> sendmsg_zc(
         int fd, const msghdr* msg, unsigned int flags,

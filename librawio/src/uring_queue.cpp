@@ -246,6 +246,17 @@ private:
     int _fallback_error = 0;
     rawio::uring::Queue::PendingZcNode _zc_node;
 
+    static void _finalize_before_exit(void* owner) noexcept {
+        auto* self = static_cast<SendmsgZcCompletion*>(owner);
+        if (self->_need_fallback) {
+            self->_need_fallback = false;
+            try {
+                self->Completion::complete(self->_fallback_error, 0);
+            } catch (...) {
+            }
+        }
+    }
+
     static void _destroy_owner(void* owner) noexcept {
         delete static_cast<SendmsgZcCompletion*>(owner);
     }
@@ -288,6 +299,7 @@ public:
         _on_release(on_release),
         _release_ctx(release_ctx) {
         _zc_node.owner = this;
+        _zc_node.finalize_before_exit = &_finalize_before_exit;
         _zc_node.destroy = &_destroy_owner;
         _queue.link_zc_notif(&_zc_node);
     }
@@ -295,7 +307,6 @@ public:
     ~SendmsgZcCompletion() override {
         _end_waiting_notif();
         _queue.unlink_zc_notif(&_zc_node);
-        _fire_release();
     }
 
     bool keep_alive_after_complete() const noexcept override {
@@ -740,11 +751,30 @@ Queue::~Queue() {
         }
     }
 
+    // Finalize any fallback awaiters whose ZC rejection arrived with F_MORE
+    // before ring exit; payload release callbacks are intentionally NOT fired
+    // for completions whose kernel notification never arrived, because the
+    // socket may still hold references to their zero-copy pages past ring exit.
+    if (_pending_zc_head != nullptr) {
+        size_t unconfirmed = _pending_zc_notifs;
+        for (PendingZcNode* node = _pending_zc_head; node != nullptr;) {
+            PendingZcNode* next = node->next;
+            node->finalize_before_exit(node->owner);
+            node = next;
+        }
+        if (unconfirmed > 0) {
+            rawstd_warning(
+                "Queue destroyed with %zu unconfirmed zero-copy "
+                "notification(s); withholding buffer release\n",
+                unconfirmed
+            );
+        }
+    }
+
     io_uring_queue_exit(&_ring);
 
-    // Ring teardown is complete; release and free any remaining ZC completions
-    // whose notifications did not arrive before exit so no release callback or
-    // waiting sender is ever abandoned.
+    // Free any remaining ZC completion objects after ring teardown without
+    // firing release callbacks for unconfirmed kernel pages.
     while (_pending_zc_head != nullptr) {
         PendingZcNode* node = _pending_zc_head;
         unlink_zc_notif(node);

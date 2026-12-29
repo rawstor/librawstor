@@ -635,4 +635,83 @@ TEST(SendmsgZcTest, unix_socket_falls_back_and_releases) {
     ::close(sv[1]);
 }
 
+TEST(SendmsgZcTest, teardown_withholds_unconfirmed_release) {
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(16);
+    if (!queue->supports_sendmsg_zc()) {
+        GTEST_SKIP() << "sendmsg_zc not supported by backend/kernel";
+    }
+
+    int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(lfd, 0);
+    int one = 1;
+    ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    int small_rcvbuf = 4096;
+    ::setsockopt(
+        lfd, SOL_SOCKET, SO_RCVBUF, &small_rcvbuf, sizeof(small_rcvbuf)
+    );
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t alen = sizeof(addr);
+    ASSERT_EQ(::bind(lfd, reinterpret_cast<sockaddr*>(&addr), alen), 0);
+    ASSERT_EQ(::getsockname(lfd, reinterpret_cast<sockaddr*>(&addr), &alen), 0);
+    ASSERT_EQ(::listen(lfd, 4), 0);
+
+    int cfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(cfd, 0);
+    int big_sndbuf = 512 * 1024;
+    ::setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &big_sndbuf, sizeof(big_sndbuf));
+    ASSERT_EQ(
+        ::connect(cfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0
+    );
+    int sfd = ::accept(lfd, nullptr, nullptr);
+    ::close(lfd);
+    ASSERT_GE(sfd, 0);
+
+    // Peer never reads: fill peer's small receive window so a subsequent large
+    // ZC send stays queued in cfd's TCP write queue with its pages pinned by
+    // the kernel (no IORING_CQE_F_NOTIF).
+    std::vector<unsigned char> payload(256 * 1024, 0x3c);
+    iovec send_iov{payload.data(), payload.size()};
+    msghdr msg{};
+    msg.msg_iov = &send_iov;
+    msg.msg_iovlen = 1;
+
+    int release_count = 0;
+    auto on_release = [](void* ctx) noexcept { ++(*static_cast<int*>(ctx)); };
+
+    size_t sent = 0;
+    int send_err = 0;
+    bool send_done = false;
+    rawstd::Task<void> send_coro = run_sendmsg_zc(
+        *queue, cfd, &msg, on_release, &release_count, &sent, &send_err,
+        &send_done
+    );
+
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!send_done && std::chrono::steady_clock::now() < deadline) {
+        try {
+            queue->wait_timeout(100);
+        } catch (const std::system_error& e) {
+            if (e.code().value() != ETIME) {
+                throw;
+            }
+        }
+    }
+
+    EXPECT_TRUE(send_done);
+    EXPECT_EQ(send_err, 0);
+    EXPECT_GT(sent, 0u);
+
+    // Tear down the queue while the peer still has not read: if the kernel
+    // has not confirmed buffer release via F_NOTIF, teardown must NOT invoke
+    // on_release prematurely.
+    const int released_before_teardown = release_count;
+    queue.reset();
+    EXPECT_EQ(release_count, released_before_teardown);
+
+    ::close(cfd);
+    ::close(sfd);
+}
+
 } // unnamed namespace
