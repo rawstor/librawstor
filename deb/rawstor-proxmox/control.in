@@ -1,0 +1,23 @@
+Source: rawstor-proxmox
+Section: admin
+Priority: optional
+Maintainer: @MAINTAINER@
+Build-Depends: debhelper (>= 12), perl, python3
+Standards-Version: 4.7.0
+Homepage: https://github.com/rawstor/librawstor
+
+Package: libpve-storage-rawstor-perl
+Architecture: all
+Depends: ${misc:Depends},
+         perl:any,
+         python3 (>= 3.9),
+         libpve-storage-perl (>= 9.1.26),
+         librawstor (>= @PACKAGE_VERSION_MAJOR@.@PACKAGE_VERSION_MINOR@.0),
+         librawstor (<< @PACKAGE_VERSION_MAJOR@.@PACKAGE_VERSION_MINOR_NEXT@.0),
+         rawstor-vduse,
+         systemd,
+         iproute2,
+         util-linux
+Description: Rawstor storage plugin for Proxmox VE
+ Manage Rawstor objects as raw virtual machine disks through the Proxmox
+ storage API and attach them using host-managed VDUSE block devices.

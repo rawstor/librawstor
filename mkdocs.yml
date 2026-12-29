@@ -42,6 +42,7 @@ nav:
       - rawstor-vhost: vhost.md
       - rawstor-vduse: vduse.md
       - rawstor-csi: csi.md
+      - Proxmox VE: proxmox.md
       - Configuration: configuration.md
       - Witness members: witness.md
   - Design:

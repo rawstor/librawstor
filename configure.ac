@@ -306,6 +306,8 @@ AC_CONFIG_FILES(
     [csi/Makefile]
     [deb/rawstor-csi/control]
     [rpm/rawstor-csi.spec]
+    [proxmox/Makefile]
+    [deb/rawstor-proxmox/control]
 )
 
 AC_OUTPUT

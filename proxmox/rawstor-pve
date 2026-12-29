@@ -1,0 +1,451 @@
+#!/usr/bin/python3
+"""Privileged PVE storage helper. Requests and results are JSON on stdio.
+
+Inventory mutations require the caller's PVE cluster storage lock. The helper
+never discovers ownership by enumerating backend objects: only its inventory
+can authorize an operation. Ambiguous create outcomes remain reserved intents
+for operator reconciliation, not candidates for automatic deletion.
+"""
+
+import contextlib
+import fcntl
+import glob
+import json
+import os
+import re
+import secrets
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+ALIGN = 1 << 30
+INVENTORY = Path('/etc/pve/priv')
+CONFIG = Path('/etc/rawstor/proxmox')
+RUNTIME = Path('/run/rawstor-proxmox')
+TIMEOUT = 30
+RUNNING = ('active', 'activating', 'reloading')
+STOPPED = ('inactive', 'failed')
+NAME = re.compile(r'vm-([1-9][0-9]*)-disk-(0|[1-9][0-9]*)\Z')
+STORE = re.compile(r'[A-Za-z][A-Za-z0-9_-]*\Z')
+UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\Z')
+
+
+class Error(Exception):
+    pass
+
+
+def integer(value, minimum=1):
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise Error('invalid integer')
+    return value
+
+
+def capacity(value):
+    value = integer(value)
+    if value % ALIGN or value > (1 << 63) - ALIGN:
+        raise Error('capacity must be positive whole GiB')
+    return value
+
+
+def volume(name, vmid=None):
+    match = NAME.fullmatch(name) if isinstance(name, str) else None
+    if not match or (vmid is not None and int(match[1]) != vmid):
+        raise Error('invalid volume name or VM ownership')
+    return int(match[1])
+
+
+def new_uuid():
+    # RFC 9562 UUIDv7: Unix milliseconds, version, random bits, RFC variant.
+    value = ((time.time_ns() // 1000000) << 80) | (7 << 76)
+    value |= secrets.randbits(12) << 64
+    value |= (2 << 62) | secrets.randbits(62)
+    return str(uuid.UUID(int=value))
+
+
+def atomic_json(path, data, durable=False):
+    # pmxcfs supports regular custom files and same-directory atomic rename;
+    # chmod and directory fsync are deliberately not required on that FUSE FS.
+    fd, tmp = tempfile.mkstemp(prefix=path.name + '.', suffix='.tmp', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w') as stream:
+            json.dump(data, stream, sort_keys=True)
+            stream.write('\n')
+            stream.flush()
+            if durable:
+                os.fsync(stream.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def environment(store):
+    env = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C'}
+    path = CONFIG / (store + '.env')
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return env
+    with os.fdopen(fd) as stream:
+        mode = os.fstat(stream.fileno())
+        if not stat.S_ISREG(mode.st_mode) or mode.st_uid or mode.st_mode & 0o022:
+            raise Error('environment file must be root-owned and not writable by group/others')
+        for line in stream:
+            line = line.strip()
+            if not line or line.startswith('#'):
+                continue
+            key, sep, value = line.partition('=')
+            if (not sep or not re.fullmatch(r'RAWSTOR_(TLS|OPTS)_[A-Z0-9_]+', key)
+                    or 'INSECURE' in key or any(c.isspace() or c in '\x00#;%' for c in value)):
+                raise Error('invalid environment assignment (literal KEY=value required)')
+            if any(c in value for c in ('"', "'", '\\')):
+                raise Error('environment values must be literal, without quoting or escapes')
+            env[key] = value
+    return env
+
+
+def command(args, env=None, check=True):
+    result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=180)
+    if check and result.returncode:
+        # Backend stderr may contain credentials/endpoint configuration.
+        raise Error('%s failed (exit %d)' % (Path(args[0]).name, result.returncode))
+    return result
+
+
+class Storage:
+    def __init__(self, request):
+        self.request = request
+        self.store = request['storeid']
+        if not isinstance(self.store, str) or not STORE.fullmatch(self.store):
+            raise Error('invalid storage ID')
+        self.config = request['config']
+        self.location = self.config['rawstor-location']
+        if (not isinstance(self.location, str) or not self.location
+                or any(c.isspace() or c in '\x00?#@' for c in self.location)):
+            raise Error('invalid location (credentials and URI query/fragment are not supported)')
+        for uri in self.location.split(','):
+            if not re.fullmatch(r'(mds|ost)://[^/]+|file:///[^,]+', uri.rstrip('/')):
+                raise Error('unsupported location')
+        self.width = integer(self.config.get('rawstor-width', 1))
+        if self.width > 255:
+            raise Error('invalid mirror width')
+        self.domain = self.config.get('rawstor-failure-domain')
+        if self.domain is not None and (self.domain not in ('dc', 'row', 'rack', 'server', 'ost')
+                                       or not self.location.startswith('mds://')):
+            raise Error('failure domain requires mds:// and a supported level')
+        self.insecure = self.config.get('rawstor-insecure', 0)
+        if self.insecure not in (0, 1, False, True):
+            raise Error('invalid insecure setting')
+        self.env = environment(self.store)
+        self.file = INVENTORY / ('rawstor-' + self.store + '.json')
+        self.data = self.load()
+
+    def load(self):
+        try:
+            with self.file.open() as stream:
+                data = json.load(stream)
+        except FileNotFoundError:
+            return {'version': 1, 'storeid': self.store, 'location': self.location, 'volumes': {}}
+        if (not isinstance(data, dict) or data.get('version') != 1
+                or data.get('storeid') != self.store or data.get('location') != self.location
+                or not isinstance(data.get('volumes'), dict)):
+            raise Error('invalid inventory or changed storage location')
+        ids = set()
+        for name, item in data['volumes'].items():
+            owner = volume(name)
+            if (not isinstance(item, dict) or item.get('vmid') != owner
+                    or not isinstance(item.get('uuid'), str) or not UUID.fullmatch(item['uuid'])
+                    or item['uuid'] in ids
+                    or item.get('state') not in ('creating', 'ready', 'deleting')):
+                raise Error('invalid inventory entry or duplicate object UUID')
+            capacity(item.get('size'))
+            ids.add(item['uuid'])
+        return data
+
+    def save(self):
+        atomic_json(self.file, self.data)
+
+    def cli(self, *args, check=True):
+        argv = ['/usr/bin/rawstor', '--bytes']
+        if self.insecure:
+            argv += ['--insecure']
+        return command(argv + list(args), self.env, check)
+
+    def target(self, item):
+        return ','.join(uri.rstrip('/') + '/' + item['uuid'] for uri in self.location.split(','))
+
+    def record(self, *args):
+        result = self.cli(*args, '--format', 'json')
+        data = json.loads(result.stdout)
+        if not isinstance(data, dict):
+            raise Error('invalid rawstor JSON record')
+        return data
+
+    def entry(self, name, ready=True):
+        volume(name)
+        item = self.data['volumes'].get(name)
+        if item is None:
+            raise Error('volume is not in this storage inventory')
+        if ready and item['state'] != 'ready':
+            raise Error('volume has an incomplete operation; reconcile inventory before use')
+        return item
+
+    def path(self, item):
+        return str(RUNTIME / self.store / item['uuid'] / 'device')
+
+    def allocate(self):
+        req = self.request
+        vmid = integer(req['vmid'])
+        size = capacity(integer(req['size']) * 1024)  # PVE alloc_image uses KiB.
+        name = req.get('name')
+        if name is None:
+            index = 0
+            while 'vm-%d-disk-%d' % (vmid, index) in self.data['volumes']:
+                index += 1
+            name = 'vm-%d-disk-%d' % (vmid, index)
+        volume(name, vmid)
+        if name in self.data['volumes']:
+            raise Error('volume name is already reserved')
+        item = {'vmid': vmid, 'uuid': new_uuid(), 'size': size, 'state': 'creating'}
+        if any(e['uuid'] == item['uuid'] for e in self.data['volumes'].values()):
+            raise Error('object UUID collision')
+        # Never adopt or remove an object merely because a generated UUID matched.
+        probe = self.cli('object', 'show', self.target(item), '--format', 'json', check=False)
+        if probe.returncode != 66:  # EX_NOINPUT is the CLI's ENOENT mapping.
+            raise Error('cannot establish that the generated object UUID is absent')
+        self.data['volumes'][name] = item
+        self.save()  # Durable intent before the backend can create anything.
+        args = ['object', 'create', self.location, '--uuid', item['uuid'],
+                '--size', str(size), '--chunk-size', str(ALIGN), '--mirrors', str(self.width),
+                '--format', 'json']
+        if self.domain is not None:
+            args += ['--failure-domain', self.domain]
+        self.cli(*args)
+        item['state'] = 'ready'
+        self.save()
+        return name
+
+    def free(self, name):
+        item = self.entry(name, ready=False)
+        if item['state'] == 'creating':
+            raise Error('ambiguous create intent cannot be deleted automatically')
+        with Device(self, item).locked():
+            device = Device(self, item)
+            device.detach()
+            item['state'] = 'deleting'
+            self.save()
+            result = self.cli('object', 'remove', self.target(item), check=False)
+            if result.returncode not in (0, 66):
+                raise Error('object removal failed; deletion intent retained')
+            del self.data['volumes'][name]
+            self.save()
+
+    def resize(self, name):
+        item = self.entry(name)
+        size = capacity(self.request['size'])  # PVE volume_resize uses bytes.
+        with Device(self, item).locked():
+            current = integer(self.record('object', 'show', self.target(item))['size'])
+            if size < current or size < item['size']:
+                raise Error('shrinking a volume is not supported')
+            if size > current:
+                self.cli('object', 'resize', self.target(item), '--size', str(size))
+            item['size'] = size
+            self.save()
+            Device(self, item).reload(size)
+
+    def dispatch(self):
+        op = self.request['operation']
+        if op == 'alloc':
+            return self.allocate()
+        if op == 'status':
+            record = self.record('location', 'info', self.location)
+            return [integer(record['total'], 0), integer(record['available'], 0),
+                    integer(record['used'], 0), 1]
+        if op == 'list':
+            result = []
+            for name, item in sorted(self.data['volumes'].items()):
+                # Surface incomplete operations instead of quietly hiding allocations.
+                self.entry(name)
+                result.append({'volid': self.store + ':' + name, 'vmid': item['vmid'],
+                               'format': 'raw', 'size': item['size'], 'used': item['size'],
+                               'content': 'vm-vol'})
+            return result
+        name = self.request['name']
+        if op == 'free':
+            return self.free(name)
+        item = self.entry(name)
+        if op == 'path':
+            return self.path(item)
+        if op == 'resize':
+            return self.resize(name)
+        device = Device(self, item)
+        with device.locked():
+            if op == 'activate':
+                device.attach()
+            elif op == 'deactivate':
+                device.detach()
+            else:
+                raise Error('unsupported helper operation')
+
+
+class Device:
+    def __init__(self, storage, item):
+        self.storage = storage
+        self.item = item
+        self.uid = item['uuid']
+        self.target = storage.target(item)
+        self.unit = 'rawstor-proxmox-' + self.uid + '.service'
+        self.owner = RUNTIME / 'owners' / (self.uid + '.json')
+        self.link = Path(storage.path(item))
+        self.vdpa = Path('/sys/bus/vdpa/devices') / self.uid
+
+    @contextlib.contextmanager
+    def locked(self):
+        directory = RUNTIME / 'owners'
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with (directory / (self.uid + '.lock')).open('a') as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            yield
+
+    def state(self):
+        result = command(['systemctl', 'show', '--property=ActiveState', '--value', self.unit],
+                         check=False)
+        state = result.stdout.strip()
+        if result.returncode or state not in RUNNING + STOPPED + ('deactivating',):
+            raise Error('cannot establish systemd unit state')
+        return state
+
+    def check_owner(self):
+        try:
+            with self.owner.open() as stream:
+                owner = json.load(stream)
+        except FileNotFoundError:
+            owner = None
+        expected = {'storeid': self.storage.store, 'target': self.target}
+        if owner is not None and owner != expected:
+            raise Error('UUID is attached to another storage or target')
+        return owner
+
+    def node(self):
+        nodes = glob.glob(str(self.vdpa / 'virtio*/block/*'))
+        if len(nodes) != 1:
+            return None
+        node = '/dev/' + Path(nodes[0]).name
+        try:
+            return node if stat.S_ISBLK(os.stat(node).st_mode) else None
+        except FileNotFoundError:
+            return None
+
+    def attach(self):
+        owner = self.check_owner()
+        state = self.state()
+        if owner is None:
+            if state not in STOPPED or self.vdpa.exists() or Path('/dev/vduse', self.uid).exists():
+                raise Error('refusing to adopt a device without ownership metadata')
+            atomic_json(self.owner, {'storeid': self.storage.store, 'target': self.target}, True)
+        if state not in RUNNING:
+            args = ['systemd-run', '--quiet', '--collect', '--unit', self.unit,
+                    '-p', 'Type=notify', '-p', 'NotifyAccess=main', '-p', 'TimeoutStartSec=30',
+                    '-p', 'Restart=always', '-p', 'RestartSec=2',
+                    '-p', 'RestartPreventExitStatus=66 77 78',
+                    '-p', 'User=rawstor', '-p', 'Group=rawstor',
+                    '-p', 'LimitMEMLOCK=infinity', '-p', 'LimitNOFILE=65536',
+                    '-p', 'NoNewPrivileges=yes', '-p', 'ProtectSystem=strict',
+                    '-p', 'ProtectHome=yes',
+                    '-p', 'RuntimeDirectory=rawstor-proxmox-vduse-' + self.uid,
+                    '-p', 'RuntimeDirectoryMode=0700', '-p', 'RuntimeDirectoryPreserve=yes',
+                    '-p', 'BindPaths=/run/rawstor-proxmox-vduse-' + self.uid + ':/run/rawstor-vduse',
+                    '-p', 'ReadWritePaths=/run/rawstor-vduse']
+            config_file = CONFIG / (self.storage.store + '.env')
+            if config_file.exists():
+                # PID 1 reads the root-owned file: TLS values never enter argv.
+                args += ['-p', 'EnvironmentFile=' + str(config_file)]
+            args += ['/usr/bin/rawstor-vduse']
+            if self.storage.insecure:
+                args += ['--insecure']
+            args += ['--num-queues', '1', self.target]
+            # A failed start may still leave a restarting unit: retain the owner.
+            command(args, self.storage.env)
+        deadline = time.monotonic() + TIMEOUT
+        while time.monotonic() < deadline:
+            if not self.vdpa.exists():
+                command(['vdpa', 'dev', 'add', 'name', self.uid, 'mgmtdev', 'vduse'], check=False)
+            node = self.node()
+            if node and self.state() == 'active':
+                self.link.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                if os.path.lexists(self.link):
+                    if not self.link.is_symlink() or os.readlink(self.link) != node:
+                        raise Error('unexpected device path; refusing to replace it')
+                else:
+                    self.link.symlink_to(node)
+                return
+            time.sleep(0.2)
+        raise Error('block device activation timed out; ownership retained')
+
+    def detach(self):
+        owner = self.check_owner()
+        state = self.state()
+        if owner is None:
+            if state not in STOPPED or self.vdpa.exists() or Path('/dev/vduse', self.uid).exists():
+                raise Error('refusing to detach an unowned device')
+            if os.path.lexists(self.link):
+                raise Error('device path exists without ownership metadata')
+            return
+        if self.vdpa.exists():
+            command(['vdpa', 'dev', 'del', self.uid])
+        command(['systemctl', 'stop', self.unit], check=False)
+        if self.state() not in STOPPED or self.vdpa.exists():
+            raise Error('device did not stop; ownership retained')
+        if os.path.lexists(self.link):
+            if not self.link.is_symlink():
+                raise Error('unexpected device path; ownership retained')
+            self.link.unlink()
+        self.owner.unlink()
+
+    def reload(self, size):
+        owner = self.check_owner()
+        state = self.state()
+        if owner is None:
+            if state not in STOPPED or self.vdpa.exists():
+                raise Error('unowned active device during resize')
+            return
+        if state in STOPPED and not self.vdpa.exists():
+            return
+        command(['systemctl', 'kill', '--signal=SIGHUP', '--kill-whom=main', self.unit])
+        deadline = time.monotonic() + TIMEOUT
+        while time.monotonic() < deadline:
+            node = self.node()
+            if node:
+                try:
+                    sectors = int((Path('/sys/class/block') / Path(node).name / 'size').read_text())
+                    if sectors * 512 >= size:
+                        return
+                except (FileNotFoundError, ValueError):
+                    # The sysfs node can briefly disappear while the kernel rescans.
+                    pass
+            time.sleep(0.2)
+        raise Error('block device resize timed out; retry the same resize')
+
+
+def main():
+    try:
+        if os.geteuid() != 0:
+            raise Error('helper must run as root')
+        request = json.load(sys.stdin)
+        result = Storage(request).dispatch()
+        json.dump(result, sys.stdout)
+        sys.stdout.write('\n')
+        return 0
+    except (Error, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        # Never render request contents or subprocess output (TLS/endpoint secrets).
+        message = str(exc) if isinstance(exc, Error) else type(exc).__name__
+        print('rawstor-pve: ' + message, file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())
