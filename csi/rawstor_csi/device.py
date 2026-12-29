@@ -254,6 +254,7 @@ def wait_size(node, size, timeout=ATTACH_TIMEOUT):
                 if int(f.read()) * 512 >= size:
                     return
         except (OSError, ValueError):
+            # Sysfs can be temporarily unavailable during resize; retry until timeout.
             pass
         if time.monotonic() >= deadline:
             raise DeviceError("the block device did not grow")

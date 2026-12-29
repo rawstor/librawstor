@@ -129,13 +129,41 @@ class TestDriver(TestCase):
                 name="x", volume_capabilities=[cap]))
         self.assertEqual(e.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
 
-    def test_multi_node_readers_may_share_a_file_system(self):
+    def test_new_readonly_filesystems_are_rejected_before_allocation(self):
+        for mode in (pb.VolumeCapability.AccessMode.SINGLE_NODE_READER_ONLY,
+                     pb.VolumeCapability.AccessMode.MULTI_NODE_READER_ONLY):
+            with self.subTest(mode=mode):
+                cap = mount_cap()
+                cap.access_mode.mode = mode
+                with self.assertRaises(grpc.RpcError) as caught:
+                    self.ctl.CreateVolume(pb.CreateVolumeRequest(
+                        name="x", volume_capabilities=[cap]))
+                self.assertEqual(caught.exception.code(),
+                                 grpc.StatusCode.INVALID_ARGUMENT)
+        self.assertEqual(self.backend.creates, [])
+
+    def test_existing_filesystem_volume_accepts_reader_retry(self):
+        volume = self.create(name="prepared").volume
         cap = mount_cap()
-        cap.access_mode.mode = (
-            pb.VolumeCapability.AccessMode.MULTI_NODE_READER_ONLY)
-        r = self.ctl.CreateVolume(pb.CreateVolumeRequest(
-            name="x", volume_capabilities=[cap]))
-        self.assertTrue(r.volume.volume_id)
+        cap.access_mode.mode = pb.VolumeCapability.AccessMode.MULTI_NODE_READER_ONLY
+        response = self.ctl.CreateVolume(pb.CreateVolumeRequest(
+            name="prepared", volume_capabilities=[cap],
+            capacity_range=pb.CapacityRange(required_bytes=3 << 30)))
+        self.assertEqual(response.volume, volume)
+        confirmed = self.ctl.ValidateVolumeCapabilities(
+            pb.ValidateVolumeCapabilitiesRequest(
+                volume_id=volume.volume_id, volume_capabilities=[cap]))
+        self.assertTrue(confirmed.HasField("confirmed"))
+        self.assertEqual(len(self.backend.creates), 1)
+
+    def test_new_readonly_raw_block_volume_is_supported(self):
+        cap = pb.VolumeCapability(
+            block=pb.VolumeCapability.BlockVolume(),
+            access_mode=pb.VolumeCapability.AccessMode(
+                mode=pb.VolumeCapability.AccessMode.MULTI_NODE_READER_ONLY))
+        response = self.ctl.CreateVolume(pb.CreateVolumeRequest(
+            name="readonly-block", volume_capabilities=[cap]))
+        self.assertTrue(response.volume.volume_id)
 
     def test_delete_is_idempotent(self):
         vid = self.create().volume.volume_id

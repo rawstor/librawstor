@@ -143,6 +143,12 @@ class Controller(pb_grpc.ControllerServicer):
                     raise
                 found = None
             if found is None:
+                if any(cap.HasField("mount") and cap.access_mode.mode in READ_ONLY
+                       for cap in request.volume_capabilities):
+                    context.abort(
+                        grpc.StatusCode.INVALID_ARGUMENT,
+                        "new read-only filesystem volumes cannot be initialized; "
+                        "prepare the filesystem through a writable volume first")
                 have = size
             else:
                 for key, value in spec.items():

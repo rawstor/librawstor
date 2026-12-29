@@ -153,7 +153,10 @@ programs; the node passes it on to the backend.
   and requires the kernel block device to report read-only. File systems are
   mounted with `ro` and without journal replay (`noload` for ext3/ext4,
   `norecovery` for xfs). Reader volumes must already contain a file system;
-  prepare it through a writable attachment first. Read-only raw block publish
+  prepare it through a writable attachment first. Creating a new volume with
+  a read-only filesystem capability is rejected before allocation; existing
+  prepared volumes remain available for read-only staging and validation.
+  Read-only raw block publish
   requires an already read-only device, even when requested with a writer
   capability; an existing writable attachment is rejected, not switched to
   read-only underneath other writers. A device is formatted only when `blkid`
