@@ -3916,6 +3916,90 @@ TEST(MirrorResyncTest, a_copy_left_out_by_a_recovery_gets_behind_in_sync_id) {
     object_close(queue, object);
 }
 
+// A new configuration can fence the source between two regions of the same
+// resync. The copy continues after taking the register's decision over.
+TEST(
+    MirrorResyncTest, a_resync_adopts_a_source_epoch_changed_by_another_writer
+) {
+    ScopedLease lease(30000, 30000);
+    Queue queue(16);
+    Queue other(16);
+    Members members(3, "00000000-0000-7000-8000-0000000000f9");
+    const size_t size = 4u << 20;
+    RawstorObjectSpec spec{
+        .size = size,
+        .width = 3,
+        .chunk_size = 0,
+        .stripe_width = 0,
+        .failure_domain = 0,
+    };
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+    rawstor::tests::Configuration fresh{};
+    fresh.config.epoch = 2;
+    fresh.config.sync_history[0] = 0x1111111111111111ull;
+    fresh.config.sync_history[1] = 0x2222222222222222ull;
+    for (size_t i : {0, 1}) {
+        ASSERT_EQ(target_set_config(queue, members.target(i), fresh), 0);
+    }
+    const std::string content(size, 'a');
+    object_write_single(
+        queue, members.target(0), content.data(), content.size(), 0
+    );
+    object_write_single(
+        queue, members.target(1), content.data(), content.size(), 0
+    );
+    RawstorOpts opts{};
+    opts.copy_rate = 4u << 20;
+    opts.mirror_probe_interval = 60000;
+    ASSERT_EQ(rawstor_opts_initialize(&opts), 0);
+    struct Restore {
+        ~Restore() { rawstor_opts_initialize(nullptr); }
+    } restore;
+    rawstor::tests::ScopedStderrCapture capture;
+    RawstorObject* object = nullptr;
+    ASSERT_EQ(target_open(queue, members.target_all(), &object), 0);
+    RawstorObjectMeta copying{};
+    const auto started =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    do {
+        rawio_wait_timeout(queue, 5);
+        ASSERT_EQ(target_meta(queue, members.target(2), &copying), 0);
+    } while ((copying.config.role != RAWSTOR_OBJECT_MEMBER_SYNCING ||
+              read_file(members.dat(2)).substr(0, 1u << 20) !=
+                  content.substr(0, 1u << 20)) &&
+             std::chrono::steady_clock::now() < started);
+    ASSERT_EQ(copying.config.role, RAWSTOR_OBJECT_MEMBER_SYNCING);
+    ASSERT_TRUE(
+        read_file(members.dat(2)).substr(0, 1u << 20) ==
+        content.substr(0, 1u << 20)
+    );
+    // A client write to the copied region waits until its copy releases it.
+    object_write(queue, object, content.data(), 1u << 20, 0, 0);
+    rawstor::tests::Configuration decided = copying.config;
+    decided.roles = {
+        RAWSTOR_OBJECT_MEMBER_IN_SYNC, RAWSTOR_OBJECT_MEMBER_IN_SYNC,
+        RAWSTOR_OBJECT_MEMBER_SYNCING
+    };
+    ++decided.config.epoch;
+    // The first region has reached the target. Publish while the resync's
+    // queue is paused, before it reads the next region.
+    for (size_t i : {0, 1, 2}) {
+        ASSERT_EQ(target_set_config(other, members.target(i), decided, i), 0);
+    }
+    const auto until =
+        std::chrono::steady_clock::now() + std::chrono::seconds(4);
+    do {
+        rawio_wait_timeout(queue, 10);
+        ASSERT_EQ(target_meta(queue, members.target(2), &copying), 0);
+    } while (copying.config.role != RAWSTOR_OBJECT_MEMBER_IN_SYNC &&
+             std::chrono::steady_clock::now() < until);
+    EXPECT_EQ(copying.config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    object_close_clean(queue, object);
+    const std::string log = capture.take();
+    EXPECT_EQ(log.find("source read failed"), std::string::npos) << log;
+    EXPECT_TRUE(read_file(members.dat(2)) == content) << log;
+}
+
 // A resync whose SYNCING mark met another writer's decision retries without
 // waiting for a probe or a client write to start another attempt.
 TEST(MirrorResyncTest, a_resync_refused_as_stale_is_started_again) {
