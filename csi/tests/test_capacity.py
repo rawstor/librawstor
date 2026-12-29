@@ -23,6 +23,14 @@ class FakeStore:
     def info(self, vid):
         return self.volumes.get(vid)
 
+    def spec(self, vid):
+        found = self.info(vid)
+        if found is None:
+            return None
+        params = next(spec for volume, _, spec in reversed(self.creates)
+                      if volume == vid)
+        return dict(stripe_width=0, failure_domain=0, **params, size=found[0])
+
     def create(self, vid, size, **spec):
         self.creates.append((vid, size, spec))
         self.volumes[vid] = (size, spec["chunk_size"])

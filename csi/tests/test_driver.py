@@ -17,6 +17,12 @@ class FakeStore:
             return None
         return self.sizes[vid], 1 << 20
 
+    def spec(self, vid):
+        if vid not in self.sizes:
+            return None
+        return dict(stripe_width=0, failure_domain=0, **self.specs[vid],
+                    size=self.sizes[vid])
+
     def create(self, vid, size, **spec):
         self.sizes[vid] = size
         self.specs[vid] = spec

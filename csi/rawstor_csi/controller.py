@@ -118,6 +118,7 @@ class Controller(pb_grpc.ControllerServicer):
         params = dict(request.parameters)
         location = self._location(params, context)
         spec = self._spec(params, context)
+        requested_spec = spec.copy()
         size = requested_size(request.capacity_range, context)
         minimum = max((FILESYSTEM_MIN_SIZE.get(cap.mount.fs_type, 0)
                        for cap in request.volume_capabilities
@@ -130,7 +131,7 @@ class Controller(pb_grpc.ControllerServicer):
         vid = volume_id(location, request.name)
 
         try:
-            found = self._store.info(vid)
+            found = self._store.spec(vid)
             if found is None:
                 required = request.capacity_range.required_bytes
                 if 0 < required < spec["chunk_size"]:
@@ -141,7 +142,14 @@ class Controller(pb_grpc.ControllerServicer):
                 have = requested_size(request.capacity_range, context,
                                       spec["chunk_size"])
             else:
-                have = found[0]
+                # Only an explicit chunk size constrains a retry: the default
+                # is derived from the requested size, not the existing volume.
+                for key, value in requested_spec.items():
+                    if found[key] != value:
+                        context.abort(
+                            grpc.StatusCode.ALREADY_EXISTS,
+                            f"volume exists with incompatible {key}")
+                have = found["size"]
                 rng = request.capacity_range
                 if (have < rng.required_bytes or
                         (rng.limit_bytes and have > rng.limit_bytes)):
@@ -197,6 +205,14 @@ class Controller(pb_grpc.ControllerServicer):
             capacity_bytes=have, node_expansion_required=True)
 
     def ValidateVolumeCapabilities(self, request, context):
+        if not request.volume_id:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT, "volume_id is required")
+        try:
+            if self._store.info(request.volume_id) is None:
+                context.abort(grpc.StatusCode.NOT_FOUND, "no such volume")
+        except OSError as e:
+            context.abort(grpc.StatusCode.INTERNAL, f"lookup failed: {e}")
         if check_capabilities(request.volume_capabilities):
             return pb.ValidateVolumeCapabilitiesResponse()
         return pb.ValidateVolumeCapabilitiesResponse(

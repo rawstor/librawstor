@@ -44,15 +44,31 @@ class Store:
     def _target(self, vid):
         return self._rawstor.Target(vid)
 
-    def info(self, vid):
-        """(size, chunk_size) of the object, None if there is none."""
+    def spec(self, vid):
+        """Backend size and placement, None if absent; domains use create names."""
         try:
             spec = self._target(vid).spec()
-            return spec.size, spec.chunk_size
         except OSError as e:
             if e.errno == errno.ENOENT:
                 return None
             raise
+        domains = {value: name for name, value in
+                   self._rawstor.FAILURE_DOMAINS.items()}
+        return {
+            "size": spec.size,
+            "width": spec.width,
+            "chunk_size": spec.chunk_size,
+            "stripe_width": spec.stripe_width,
+            "failure_domain": domains.get(spec.failure_domain,
+                                          spec.failure_domain),
+        }
+
+    def info(self, vid):
+        """(size, chunk_size) of the object, None if there is none."""
+        spec = self.spec(vid)
+        if spec is None:
+            return None
+        return spec["size"], spec["chunk_size"]
 
     def create(self, vid, size, **spec):
         self._target(vid).create(size=size, **spec)
