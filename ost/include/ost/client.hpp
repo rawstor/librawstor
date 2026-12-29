@@ -25,6 +25,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 
 namespace rawstor {
@@ -191,14 +192,41 @@ private:
         std::weak_ptr<Client> weak, RawstorFrameHead head,
         RawstorFrameSetObjectPayload payload
     );
+    // Uninitialized I/O payload buffer: avoids std::vector's per-request
+    // zero-fill on bytes immediately overwritten by recv/pread.
+    struct IoBuffer {
+        std::unique_ptr<unsigned char[]> ptr;
+        size_t size = 0;
+
+        IoBuffer() = default;
+        explicit IoBuffer(size_t n) :
+            ptr(n > 0 ? new unsigned char[n] : nullptr),
+            size(n) {}
+        IoBuffer(const IoBuffer&) = delete;
+        IoBuffer& operator=(const IoBuffer&) = delete;
+        IoBuffer(IoBuffer&& other) noexcept :
+            ptr(std::move(other.ptr)),
+            size(std::exchange(other.size, 0)) {}
+        IoBuffer& operator=(IoBuffer&& other) noexcept {
+            if (this != &other) {
+                ptr = std::move(other.ptr);
+                size = std::exchange(other.size, 0);
+            }
+            return *this;
+        }
+
+        unsigned char* data() noexcept { return ptr.get(); }
+        const unsigned char* data() const noexcept { return ptr.get(); }
+        size_t length() const noexcept { return size; }
+    };
+
     static rawstd::DetachedTask _read(
         std::weak_ptr<Client> weak, RawstorFrameHead head,
         RawstorFrameIOPayload payload
     );
     static rawstd::DetachedTask _write(
         std::weak_ptr<Client> weak, RawstorFrameHead head,
-        RawstorFrameIOPayload payload,
-        std::shared_ptr<std::vector<unsigned char>> data
+        RawstorFrameIOPayload payload, IoBuffer data
     );
     static rawstd::DetachedTask _discard(
         std::weak_ptr<Client> weak, RawstorFrameHead head,
@@ -228,6 +256,10 @@ private:
     rawstd::Task<void> _send_response(
         const RawstorCommandType& type, uint16_t cid, int32_t result,
         uint64_t hash
+    );
+    rawstd::Task<void> _send_response(
+        const RawstorCommandType& type, uint16_t cid, int32_t result,
+        uint64_t hash, const void* data, size_t size
     );
     rawstd::Task<void> _send_response(
         const RawstorCommandType& type, uint16_t cid, int32_t result,

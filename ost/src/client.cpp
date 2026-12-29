@@ -943,7 +943,7 @@ rawstd::DetachedTask Client::_recv_pump(std::weak_ptr<Client> weak, int fd) {
                 // nothing here needs to pause the recv while a write
                 // waits for a dispatch slot: _write() below only
                 // dispatches, never awaits.
-                std::vector<unsigned char> write_data(io.len);
+                IoBuffer write_data(io.len);
                 if (io.len > 0) {
                     co_await recv_frame(
                         stream, write_data.data(), io.len, fd, "request data"
@@ -961,12 +961,7 @@ rawstd::DetachedTask Client::_recv_pump(std::weak_ptr<Client> weak, int fd) {
                     );
                     break;
                 }
-                _write(
-                    weak, head, io,
-                    std::make_shared<std::vector<unsigned char>>(
-                        std::move(write_data)
-                    )
-                );
+                _write(weak, head, io, std::move(write_data));
                 rawstd::DetachedTask::rethrow_if_pending();
                 break;
             }
@@ -2068,7 +2063,7 @@ rawstd::DetachedTask Client::_read(
     auto target = client->_io_target();
     client.reset();
 
-    std::vector<unsigned char> data;
+    IoBuffer data;
     size_t result = 0;
     int error = 0;
     try {
@@ -2078,7 +2073,7 @@ rawstd::DetachedTask Client::_read(
         if (payload.len > (1ULL << 26)) {
             RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
         }
-        data.resize(payload.len);
+        data = IoBuffer(payload.len);
         result = co_await _execute_io(target, head.cmd, payload, data.data());
     } catch (const std::system_error& e) {
         error = e.code().value();
@@ -2086,7 +2081,7 @@ rawstd::DetachedTask Client::_read(
     if (error) {
         rawstd_warning("%s\n", strerror(error));
     }
-    data.resize(error ? 0 : result);
+    const size_t reply_len = error ? 0 : std::min(result, data.length());
 
     client = weak.lock();
     if (client == nullptr) {
@@ -2097,7 +2092,8 @@ rawstd::DetachedTask Client::_read(
         co_await client->_send_response(
             RAWSTOR_CMD_READ, head.cid,
             error ? -error : static_cast<int32_t>(result),
-            error ? 0 : rawstd_hash_scalar(data.data(), data.size()), data
+            error ? 0 : rawstd_hash_scalar(data.data(), reply_len), data.data(),
+            reply_len
         );
     } catch (const std::exception& e) {
         rawstd_error("%s\n", e.what());
@@ -2110,8 +2106,7 @@ rawstd::DetachedTask Client::_read(
 
 rawstd::DetachedTask Client::_write(
     std::weak_ptr<Client> weak, RawstorFrameHead head,
-    RawstorFrameIOPayload payload,
-    std::shared_ptr<std::vector<unsigned char>> data
+    RawstorFrameIOPayload payload, IoBuffer data
 ) {
     std::shared_ptr<Client> client = weak.lock();
     if (client == nullptr) {
@@ -2127,11 +2122,11 @@ rawstd::DetachedTask Client::_write(
         if (!target.slot) {
             RAWSTD_THROW_SYSTEM_ERROR(EBADF);
         }
-        hash = rawstd_hash_scalar(data->data(), data->size());
+        hash = rawstd_hash_scalar(data.data(), data.length());
         if (hash != payload.hash) {
             RAWSTD_THROW_SYSTEM_ERROR(EBADMSG);
         }
-        result = co_await _execute_io(target, head.cmd, payload, data->data());
+        result = co_await _execute_io(target, head.cmd, payload, data.data());
     } catch (const std::system_error& e) {
         error = e.code().value();
         rawstd_warning("WRITE: %s\n", strerror(error));
@@ -2392,7 +2387,7 @@ rawstd::Task<void> Client::_send_response(
 
 rawstd::Task<void> Client::_send_response(
     const RawstorCommandType& type, uint16_t cid, int32_t result, uint64_t hash,
-    const std::vector<unsigned char>& data
+    const void* data, size_t size
 ) {
     RawstorFrameResponse response{
         .head =
@@ -2413,8 +2408,8 @@ rawstd::Task<void> Client::_send_response(
             .iov_len = sizeof(response),
         },
         {
-            .iov_base = const_cast<unsigned char*>(data.data()),
-            .iov_len = data.size(),
+            .iov_base = const_cast<void*>(data),
+            .iov_len = size,
         },
     };
 
@@ -2422,19 +2417,25 @@ rawstd::Task<void> Client::_send_response(
         .msg_name = nullptr,
         .msg_namelen = 0,
         .msg_iov = iov,
-        .msg_iovlen = static_cast<decltype(msghdr::msg_iovlen)>(
-            sizeof(iov) / sizeof(iov[0])
-        ),
+        .msg_iovlen =
+            static_cast<decltype(msghdr::msg_iovlen)>(size > 0 ? 2 : 1),
         .msg_control = nullptr,
         .msg_controllen = 0,
         .msg_flags = 0,
     };
 
     size_t sent = co_await _transport->sendmsg(&msg, RAWSTD_MSG_NOSIGNAL);
-    int error = validate_result(_fd, sizeof(response) + data.size(), sent);
+    int error = validate_result(_fd, sizeof(response) + size, sent);
     if (error) {
         RAWSTD_THROW_SYSTEM_ERROR(error);
     }
+}
+
+rawstd::Task<void> Client::_send_response(
+    const RawstorCommandType& type, uint16_t cid, int32_t result, uint64_t hash,
+    const std::vector<unsigned char>& data
+) {
+    co_await _send_response(type, cid, result, hash, data.data(), data.size());
 }
 
 } // namespace ostserver
