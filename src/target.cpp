@@ -1303,10 +1303,13 @@ const std::chrono::seconds busy_limit{120};
 // being asked.
 rawstd::Task<void> release_leftovers(
     rawio::Queue& queue, rawstor::Slot& mds, const RawstdUUID& id,
-    const RawstdUUID& dead
+    const RawstdUUID& dead, std::optional<uint64_t> offset = std::nullopt
 ) {
     for (const rawstor::mds::WireRelease& release :
          co_await mds.plan_releases(id)) {
+        if (offset && release.offset != *offset) {
+            continue;
+        }
         // An OST the topology no longer has cannot be asked.
         if (release.slot.location.empty()) {
             continue;
@@ -1438,6 +1441,48 @@ rawstd::Task<Outcome> move_chunk(
             static_cast<unsigned long long>(offset), attempt + 1,
             strerror(error)
         );
+        if (!have_plan && error == EINVAL &&
+            attempt + 1 < std::max(1u, attempts)) {
+            bool cleanup_cancelled = false;
+            try {
+                const auto releases = co_await slot.plan_releases(id);
+                const bool pending = std::any_of(
+                    releases.begin(), releases.end(), [&](const auto& release) {
+                        return release.offset == offset;
+                    }
+                );
+                if (pending) {
+                    // An ended plan can still occupy the only destination
+                    // while its data sessions depart. Wait without holding
+                    // the copy's record lock, then retry this chunk's cleanup.
+                    constexpr unsigned int slice_usec = 50000;
+                    for (unsigned int waited = 0; waited < busy_poll_usec;
+                         waited += slice_usec) {
+                        co_await queue.timeout(slice_usec);
+                        if (cancelled && cancelled()) {
+                            cleanup_cancelled = true;
+                            break;
+                        }
+                    }
+                    if (!cleanup_cancelled) {
+                        co_await release_leftovers(
+                            queue, slot, id, dead, offset
+                        );
+                    }
+                }
+            } catch (const std::system_error& e) {
+                cleanup_cancelled = e.code().value() == ECANCELED;
+                if (!cleanup_cancelled) {
+                    rawstd_warning(
+                        "Chunk cleanup failed: %s\n", strerror(e.code().value())
+                    );
+                }
+            }
+            if (cleanup_cancelled || (cancelled && cancelled())) {
+                stopped = true;
+                break;
+            }
+        }
         // The plan this run holds is not the chunk's any more: the next
         // attempt asks for the one it has now. The last one keeps the plan,
         // to give it up.
