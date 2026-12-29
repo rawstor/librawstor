@@ -107,8 +107,8 @@ struct StoreFixture {
     MockQueue q;
     std::unique_ptr<Store> store;
 
-    explicit StoreFixture(uint32_t au = 4096) :
-        cfg{au, 64, 4ULL * 64 * au + std::max(8192u, au)},
+    explicit StoreFixture(uint32_t au = 4096, uint32_t segments = 4) :
+        cfg{au, 64, segments * 64ULL * au + std::max(8192u, au)},
         disk(cfg.total_bytes),
         q(&disk),
         store(sync_run(q, Store::format(q, 0, disk.size(), cfg))) {
@@ -126,6 +126,45 @@ struct StoreFixture {
                                     cfg.seg_aus * cfg.au_size;
     }
 };
+
+void test_relocated_snapshot_history() {
+    StoreFixture f(4096, 12);
+    auto& s = *f.store;
+    auto& q = f.q;
+    assert(sync_run(q, s.create_object(q, 1, 1)));
+    assert(sync_run(q, s.create_object(q, 2, 1)));
+    auto advance = [&](auto done) {
+        for (unsigned i = 0; i < f.cfg.seg_aus && !done(); ++i) {
+            assert(sync_run(q, s.set_object_meta(q, 2, &i, sizeof(i))));
+            assert(sync_run(q, s.flush(q)));
+        }
+        assert(done());
+    };
+
+    // The first segment owns the block. The second owns its only reader.
+    AlignedBuffer block(4096);
+    uint64_t first, second;
+    assert(sync_run(q, s.create_snapshot(q, 1, first)));
+    std::memset(block.ptr, 0xab, block.size);
+    assert(sync_run(q, s.write_bytes(q, 1, 0, block.ptr, block.size)));
+    advance([&] { return s.stats().meta_segments == 2; });
+    assert(sync_run(q, s.create_snapshot(q, 1, second)));
+    std::memset(block.ptr, 0xcd, block.size);
+    assert(sync_run(q, s.write_bytes(q, 1, 0, block.ptr, block.size)));
+    advance([&] { return s.stats().meta_compactions == 1; });
+
+    // Replay sees COMPACT_HIST, SNAP_DELETE, then the relocated SNAP_CREATE.
+    assert(sync_run(q, s.delete_snapshot(q, 1, first)));
+    assert(sync_run(q, s.flush(q)));
+    assert(sync_run(q, s.compact_meta_log(q)));
+    assert(s.stats().meta_compactions == 2);
+    f.reopen();
+    assert(
+        sync_run(q, f.store->read_bytes(q, 1, 0, block.ptr, block.size, second))
+    );
+    for (size_t i = 0; i < block.size; ++i)
+        assert(block.bytes()[i] == 0xab);
+}
 
 void test_direct_rmw() {
     StoreFixture f;
@@ -503,6 +542,7 @@ void test_rejected_staging_reservation_preserves_cursor() {
 } // namespace
 
 static void test_store_boundaries() {
+    test_relocated_snapshot_history();
     test_direct_rmw();
     test_pinned_reclaim();
     test_sub_au_space();
