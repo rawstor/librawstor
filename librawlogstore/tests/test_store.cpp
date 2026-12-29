@@ -5605,6 +5605,121 @@ void test_corrupt_durable_delete_after_reuse_fails_closed() {
         << "[PASS] test_corrupt_durable_delete_after_reuse_fails_closed\n";
 }
 
+void test_space_accounting_stats() {
+    // 1. 4 KiB AU store: 32 MiB file -> 7 segments of 4 MiB (1024 AUs each).
+    //    1 META segment + 2 reserved META segments -> 4 usable DATA segments.
+    {
+        StoreFormatConfig cfg{4096, 1024, 32ULL << 20};
+        MemBlockDevice dev(cfg.total_bytes);
+        auto store = TestStore::format(&dev, cfg);
+        assert(store);
+
+        auto s0 = store->stats();
+        assert(s0.total_pool_aus == 7u * cfg.seg_aus);
+        assert(s0.meta_aus == cfg.seg_aus);
+        assert(s0.reserved_meta_aus == 2u * cfg.seg_aus);
+        assert(s0.sub_au_reserved_aus == 0);
+        assert(s0.data_used_aus == 0);
+        assert(s0.avail_data_aus == 4u * cfg.seg_aus);
+
+        assert(store->create_object(1, 5u * cfg.seg_aus));
+        auto blk = make_pattern(4096, 8, 41);
+        assert(write_aus(*store, 1, 0, blk.data(), 8));
+        assert(store->flush());
+
+        auto s1 = store->stats();
+        assert(s1.data_used_aus == 8);
+        assert(s1.avail_data_aus == 4u * cfg.seg_aus - 8);
+
+        // Snapshot + overwrite retains old 8 AUs in history (and 0 quarantine).
+        uint64_t snap = 0;
+        assert(store->create_snapshot(1, snap));
+        auto blk2 = make_pattern(4096, 8, 42);
+        assert(write_aus(*store, 1, 0, blk2.data(), 8));
+        assert(store->flush());
+        auto s2 = store->stats();
+        assert(s2.data_used_aus == 16);
+        assert(s2.avail_data_aus == 4u * cfg.seg_aus - 16);
+
+        // Overwrite again without snapshot -> 8 AUs quarantined until next
+        // durable proof, then reclaimed.
+        auto blk3 = make_pattern(4096, 8, 43);
+        assert(write_aus(*store, 1, 0, blk3.data(), 8));
+        assert(store->flush());
+        auto s3 = store->stats();
+        assert(s3.quarantined_aus == 8);
+        assert(s3.data_used_aus == 24);
+        assert(s3.avail_data_aus == 4u * cfg.seg_aus - 24);
+
+        // A subsequent durable wave carries durable_lsn proof for the prior
+        // batch and drains the 8 quarantined AUs.
+        assert(write_aus(*store, 1, 8, blk3.data(), 1));
+        assert(store->flush());
+        auto s4 = store->stats();
+        assert(s4.quarantined_aus == 0);
+        assert(s4.data_used_aus == 17);
+        assert(s4.avail_data_aus == 4u * cfg.seg_aus - 17);
+    }
+
+    // 2. 64 KiB AU store: dirty unflushed sub-AU overlay is counted in
+    //    sub_au_reserved_aus and deducted from avail_data_aus immediately, then
+    //    transitions seamlessly into physical data_used_aus on flush.
+    {
+        StoreFormatConfig cfg{65536, 64, 32ULL << 20};
+        MemBlockDevice dev(cfg.total_bytes);
+        auto store = TestStore::format(&dev, cfg);
+        assert(store && store->create_object(1, 256));
+
+        auto before = store->stats();
+        assert(before.data_used_aus == 0);
+        assert(before.sub_au_reserved_aus == 0);
+        const uint64_t usable0 = before.data_used_aus + before.avail_data_aus;
+        assert(usable0 == 4u * cfg.seg_aus);
+
+        auto slice = make_pattern(4096, 1, 55);
+        assert(store->write_bytes(1, 0, slice.data(), slice.size()));
+        auto dirty = store->stats();
+        assert(dirty.sub_au_reserved_aus == 1);
+        assert(dirty.data_used_aus == 1);
+        assert(dirty.avail_data_aus == before.avail_data_aus - 1);
+
+        assert(store->flush());
+        auto flushed = store->stats();
+        assert(flushed.sub_au_reserved_aus == 0);
+        assert(flushed.data_used_aus == 1);
+        assert(flushed.avail_data_aus == before.avail_data_aus - 1);
+    }
+
+    // 3. Fill up to ENOSPC: avail_data_aus drops to 0 exactly when data
+    //    allocation fails.
+    {
+        StoreFormatConfig cfg{4096, 64, 2ULL << 20};
+        MemBlockDevice dev(cfg.total_bytes);
+        auto store = TestStore::format(&dev, cfg);
+        assert(store && store->create_object(1, 1024));
+
+        auto s0 = store->stats();
+        assert(s0.avail_data_aus > 0);
+        auto page = make_pattern(4096, 1, 99);
+        uint32_t lba = 0;
+        for (;;) {
+            auto r = store->write_bytes(
+                1, static_cast<uint64_t>(lba) * 4096, page.data(), page.size()
+            );
+            if (!r) {
+                assert(r.error == ENOSPC);
+                break;
+            }
+            ++lba;
+        }
+        auto full = store->stats();
+        assert(full.avail_data_aus == 0);
+        assert(full.data_used_aus == lba);
+    }
+
+    std::cout << "[PASS] test_space_accounting_stats\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -5722,6 +5837,7 @@ int main(int argc, char** argv) {
     test_list_objects_fails_when_faulted();
     test_abandoned_direct_write_frees_space_immediately();
     test_corrupt_durable_delete_after_reuse_fails_closed();
+    test_space_accounting_stats();
     std::cout << "ALL TESTS PASSED!\n";
     return 0;
 }

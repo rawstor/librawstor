@@ -1064,8 +1064,25 @@ StoreStats Store::Impl::stats() const {
         if (seg.is_degraded())
             ++s.degraded_segments;
     }
-    s.live_aus = total_data_aus_ - free_aus_;
+    const uint64_t allocated_aus = total_data_aus_ - free_aus_;
+    const uint64_t meta_aus =
+        static_cast<uint64_t>(meta_chain_.size()) * cfg_.seg_aus;
+    const uint64_t reserved_meta_aus = reserved_meta_aus_locked();
+    const uint64_t sub_au_reserved_aus =
+        sub_au_active_.load(std::memory_order_acquire);
+    const uint64_t non_meta_allocated_aus =
+        (allocated_aus > meta_aus) ? (allocated_aus - meta_aus) : 0;
+    const uint64_t reserved_aus = reserved_meta_aus + sub_au_reserved_aus;
+
+    s.live_aus = allocated_aus;
     s.quarantined_aus = quarantined_aus_;
+    s.total_pool_aus = total_data_aus_;
+    s.meta_aus = meta_aus;
+    s.reserved_meta_aus = reserved_meta_aus;
+    s.sub_au_reserved_aus = sub_au_reserved_aus;
+    s.data_used_aus = non_meta_allocated_aus + sub_au_reserved_aus;
+    s.avail_data_aus =
+        (free_aus_ > reserved_aus) ? (free_aus_ - reserved_aus) : 0;
     s.bitmap_ram_bytes = used_bitmap_.capacity() * sizeof(uint64_t) +
                          segments_.capacity() * sizeof(SegmentInfo);
 
