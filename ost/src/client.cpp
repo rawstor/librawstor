@@ -1375,7 +1375,11 @@ rawstd::DetachedTask Client::_release(
             client->_server.meta_cache(),
             [&](rawstor::Slot& slot) -> rawstd::Task<void> {
                 if (payload.val) {
-                    co_await slot.release(uuid, payload.offset, version_id);
+                    // Return a failed attempt to the caller so local writer
+                    // sessions can adopt membership and close their handles.
+                    co_await slot.release(
+                        uuid, payload.offset, version_id, false
+                    );
                 } else if (rawstd_uuid_is_nil(&version_id)) {
                     co_await slot.remove(uuid, payload.offset);
                 } else {
