@@ -459,6 +459,34 @@ jobs:
           *.ddeb
         if-no-files-found: error
 
+  vduse-integration:
+    needs: deb-librawstor
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+    - uses: actions/checkout@v7
+    - uses: actions/download-artifact@v8
+      with:
+        name: librawstor.deb
+        path: packages
+    - name: install packages and kernel support
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y iproute2 kmod
+        if ! modinfo vduse >/dev/null 2>&1 || ! modinfo virtio_vdpa >/dev/null 2>&1; then
+          sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+        fi
+        sudo apt-get install -y ./packages/librawstor_*.deb ./packages/rawstor-vduse_*.deb
+    - name: VDUSE package integration
+      run: sudo env VDUSE_TEST_LOG="$RUNNER_TEMP/vduse-integration.log" bash .github/tools/vduse-integration.sh
+    - uses: actions/upload-artifact@v7
+      if: always()
+      with:
+        name: vduse-integration-log
+        path: ${{ runner.temp }}/vduse-integration.log
+        if-no-files-found: warn
+
   deb-python3-rawstor:
     needs:
     - sources
@@ -1147,6 +1175,7 @@ jobs:
     - deb-librawstor
     - deb-python3-rawstor
     - deb-install
+    - vduse-integration
     - rpm-librawstor
     - rpm-python3-rawstor
     - rpm-install
@@ -1179,6 +1208,7 @@ jobs:
     - deb-librawstor
     - deb-python3-rawstor
     - deb-install
+    - vduse-integration
     - rpm-librawstor
     - rpm-python3-rawstor
     - rpm-install
