@@ -66,12 +66,25 @@ protected:
 
 public:
     rawstd::TraceEvent trace_event;
+    Completion* pool_next = nullptr;
+    bool pooled = false;
 
-    explicit Completion(rawstd::TraceEvent trace_event) :
+    explicit Completion(
+        rawstd::TraceEvent trace_event, bool is_pooled = false
+    ) :
         _handle(),
         _value_ptr(nullptr),
         _error_ptr(nullptr),
-        trace_event(std::move(trace_event)) {}
+        trace_event(std::move(trace_event)),
+        pooled(is_pooled) {}
+
+    void reset(rawstd::TraceEvent te) noexcept {
+        _handle = {};
+        _value_ptr = nullptr;
+        _error_ptr = nullptr;
+        trace_event = std::move(te);
+        pool_next = nullptr;
+    }
 
     virtual ~Completion() = default;
 
@@ -529,6 +542,15 @@ public:
     }
 };
 
+std::unique_ptr<Completion>
+acquire_completion(rawio::uring::Queue& q, rawstd::TraceEvent te) {
+    if (auto* c = static_cast<Completion*>(q.pop_pooled_completion())) {
+        c->reset(std::move(te));
+        return std::unique_ptr<Completion>(c);
+    }
+    return std::make_unique<Completion>(std::move(te), /*is_pooled=*/true);
+}
+
 } // namespace
 
 namespace rawio {
@@ -537,13 +559,41 @@ namespace uring {
 Queue::Queue(unsigned int depth) :
     rawio::Queue(depth),
     _dispatch_generation(0),
-    _dispatching(0) {
+    _dispatching(0),
+    _completion_pool(nullptr),
+    _completion_pool_size(0) {
     int res = io_uring_queue_init(
         depth, &_ring, IORING_SETUP_SUBMIT_ALL | IORING_SETUP_COOP_TASKRUN
     );
     if (res < 0) {
         RAWSTD_THROW_SYSTEM_ERROR(-res);
-    };
+    }
+}
+
+void* Queue::_pop_pooled_completion() noexcept {
+    auto* c = static_cast<Completion*>(_completion_pool);
+    if (c != nullptr) {
+        _completion_pool = c->pool_next;
+        --_completion_pool_size;
+        c->pool_next = nullptr;
+    }
+    return c;
+}
+
+void Queue::_recycle_or_delete_completion(void* raw) noexcept {
+    auto* c = static_cast<Completion*>(raw);
+    if (c == nullptr) {
+        return;
+    }
+    static constexpr size_t kMaxCompletionPool = 512;
+    if (c->pooled && _completion_pool_size < kMaxCompletionPool) {
+        rawstd::TraceEvent drop(std::move(c->trace_event));
+        c->pool_next = static_cast<Completion*>(_completion_pool);
+        _completion_pool = c;
+        ++_completion_pool_size;
+        return;
+    }
+    delete c;
 }
 
 Queue::~Queue() {
@@ -589,12 +639,28 @@ Queue::~Queue() {
     }
 
     io_uring_queue_exit(&_ring);
+
+    auto* c = static_cast<Completion*>(_completion_pool);
+    while (c != nullptr) {
+        Completion* next = c->pool_next;
+        delete c;
+        c = next;
+    }
+    _completion_pool = nullptr;
+    _completion_pool_size = 0;
 }
 
 void Queue::_dispatch() {
     std::exception_ptr pending;
 
     ++_dispatch_generation;
+
+    struct CompletionDeleter {
+        Queue* q;
+        void operator()(Completion* c) const noexcept {
+            q->_recycle_or_delete_completion(c);
+        }
+    };
 
     // Each entry leaves the ring before its completion runs: that may wait on
     // this queue again (a destructor closing what it holds), which must not
@@ -607,20 +673,23 @@ void Queue::_dispatch() {
         }
         const int result = cqe->res;
         const unsigned int flags = cqe->flags;
-        std::unique_ptr<Completion> c(
-            static_cast<Completion*>(io_uring_cqe_get_data(cqe))
+        Completion* raw_c =
+            static_cast<Completion*>(io_uring_cqe_get_data(cqe));
+        std::unique_ptr<Completion, CompletionDeleter> owned(
+            (flags & IORING_CQE_F_MORE) ? nullptr : raw_c,
+            CompletionDeleter{this}
         );
         io_uring_cqe_seen(&_ring, cqe);
 
         rawstd_trace("cqe->res = %d\n", result);
 
         RAWSTD_TRACE_EVENT_MESSAGE(
-            c->trace_event, "result = %d, flags = %u\n", result, flags
+            raw_c->trace_event, "result = %d, flags = %u\n", result, flags
         );
 
         ++_dispatching;
         try {
-            c->complete(result, flags);
+            raw_c->complete(result, flags);
             // complete() may have resumed a rawstd::DetachedTask that
             // threw -- see DetachedTask's own doc comment for why
             // that can't be delivered by rethrowing directly out of
@@ -641,10 +710,6 @@ void Queue::_dispatch() {
             }
         }
         --_dispatching;
-
-        if (flags & IORING_CQE_F_MORE) {
-            c.release();
-        }
     }
 
     if (pending) {
@@ -717,7 +782,7 @@ rawio::Awaitable<int> Queue::open(const char* path, int flags, mode_t mode) {
     rawstd::TraceEvent trace_event =
         RAWSTD_TRACE_EVENT('|', "flags = %d, mode = %u\n", flags, mode);
     io_uring_sqe* sqe = _get_sqe();
-    auto c = std::make_unique<Completion>(std::move(trace_event));
+    auto c = acquire_completion(*this, std::move(trace_event));
     io_uring_prep_openat(sqe, AT_FDCWD, path, flags, mode);
     io_uring_sqe_set_data(sqe, c.get());
 
@@ -727,7 +792,7 @@ rawio::Awaitable<int> Queue::open(const char* path, int flags, mode_t mode) {
 rawio::Awaitable<int> Queue::close(int fd) {
     rawstd::TraceEvent trace_event = RAWSTD_TRACE_EVENT('|', "%s\n", "");
     io_uring_sqe* sqe = _get_sqe();
-    auto c = std::make_unique<Completion>(std::move(trace_event));
+    auto c = acquire_completion(*this, std::move(trace_event));
     io_uring_prep_close(sqe, fd);
     io_uring_sqe_set_data(sqe, c.get());
 
@@ -738,7 +803,7 @@ rawio::Awaitable<int> Queue::shutdown(int fd, int how) {
     rawstd::TraceEvent trace_event =
         RAWSTD_TRACE_EVENT('|', "fd = %d, how = %d\n", fd, how);
     io_uring_sqe* sqe = _get_sqe();
-    auto c = std::make_unique<Completion>(std::move(trace_event));
+    auto c = acquire_completion(*this, std::move(trace_event));
     io_uring_prep_shutdown(sqe, fd, how);
     io_uring_sqe_set_data(sqe, c.get());
 
@@ -749,7 +814,7 @@ rawio::Awaitable<int> Queue::poll(int fd, unsigned int mask) {
     rawstd::TraceEvent trace_event =
         RAWSTD_TRACE_EVENT('|', "fd = %d, mask = %u\n", fd, mask);
     io_uring_sqe* sqe = _get_sqe();
-    auto c = std::make_unique<Completion>(std::move(trace_event));
+    auto c = acquire_completion(*this, std::move(trace_event));
     io_uring_prep_poll_add(sqe, fd, mask);
     io_uring_sqe_set_data(sqe, c.get());
 
@@ -805,7 +870,7 @@ Queue::connect(int fd, const sockaddr* addr, socklen_t addrlen) {
     rawstd::TraceEvent trace_event = RAWSTD_TRACE_EVENT('|', "fd = %d\n", fd);
     io_uring_sqe* sqe = _get_sqe();
     io_uring_prep_connect(sqe, fd, addr, addrlen);
-    auto c = std::make_unique<Completion>(std::move(trace_event));
+    auto c = acquire_completion(*this, std::move(trace_event));
     io_uring_sqe_set_data(sqe, c.get());
 
     return rawio::Awaitable<int>(this, static_cast<rawio::Event*>(c.release()));
@@ -816,7 +881,7 @@ rawio::Awaitable<size_t> Queue::read(int fd, void* buf, size_t size) {
         RAWSTD_TRACE_EVENT('|', "fd = %d, size = %zu\n", fd, size);
     io_uring_sqe* sqe = _get_sqe();
     io_uring_prep_read(sqe, fd, buf, size, 0);
-    auto c = std::make_unique<Completion>(std::move(trace_event));
+    auto c = acquire_completion(*this, std::move(trace_event));
     io_uring_sqe_set_data(sqe, c.get());
 
     return rawio::Awaitable<size_t>(
@@ -829,7 +894,7 @@ rawio::Awaitable<size_t> Queue::readv(int fd, iovec* iov, unsigned int niov) {
         RAWSTD_TRACE_EVENT('|', "fd = %d, niov = %zu\n", fd, niov);
     io_uring_sqe* sqe = _get_sqe();
     io_uring_prep_readv(sqe, fd, iov, niov, 0);
-    auto c = std::make_unique<Completion>(std::move(trace_event));
+    auto c = acquire_completion(*this, std::move(trace_event));
     io_uring_sqe_set_data(sqe, c.get());
 
     return rawio::Awaitable<size_t>(
@@ -844,7 +909,7 @@ Queue::pread(int fd, void* buf, size_t size, off_t offset) {
     );
     io_uring_sqe* sqe = _get_sqe();
     io_uring_prep_read(sqe, fd, buf, size, offset);
-    auto c = std::make_unique<Completion>(std::move(trace_event));
+    auto c = acquire_completion(*this, std::move(trace_event));
     io_uring_sqe_set_data(sqe, c.get());
 
     return rawio::Awaitable<size_t>(
@@ -859,7 +924,7 @@ Queue::preadv(int fd, iovec* iov, unsigned int niov, off_t offset) {
     );
     io_uring_sqe* sqe = _get_sqe();
     io_uring_prep_readv(sqe, fd, iov, niov, offset);
-    auto c = std::make_unique<Completion>(std::move(trace_event));
+    auto c = acquire_completion(*this, std::move(trace_event));
     io_uring_sqe_set_data(sqe, c.get());
 
     return rawio::Awaitable<size_t>(
@@ -874,7 +939,7 @@ Queue::recv(int fd, void* buf, size_t size, unsigned int flags) {
     );
     io_uring_sqe* sqe = _get_sqe();
     io_uring_prep_recv(sqe, fd, buf, size, flags);
-    auto c = std::make_unique<Completion>(std::move(trace_event));
+    auto c = acquire_completion(*this, std::move(trace_event));
     io_uring_sqe_set_data(sqe, c.get());
 
     return rawio::Awaitable<size_t>(
@@ -931,7 +996,7 @@ Queue::recvmsg(int fd, msghdr* msg, unsigned int flags) {
         '|', "fd = %d, niov = %zu, flags = %u\n", fd, msg->msg_iovlen, flags
     );
     io_uring_sqe* sqe = _get_sqe();
-    auto c = std::make_unique<Completion>(std::move(trace_event));
+    auto c = acquire_completion(*this, std::move(trace_event));
     io_uring_prep_recvmsg(sqe, fd, msg, flags);
     io_uring_sqe_set_data(sqe, c.get());
 
@@ -944,7 +1009,7 @@ rawio::Awaitable<size_t> Queue::write(int fd, const void* buf, size_t size) {
     rawstd::TraceEvent trace_event =
         RAWSTD_TRACE_EVENT('|', "fd = %d, size = %zu\n", fd, size);
     io_uring_sqe* sqe = _get_sqe();
-    auto c = std::make_unique<Completion>(std::move(trace_event));
+    auto c = acquire_completion(*this, std::move(trace_event));
     io_uring_prep_write(sqe, fd, buf, size, 0);
     io_uring_sqe_set_data(sqe, c.get());
 
@@ -958,7 +1023,7 @@ Queue::writev(int fd, const iovec* iov, unsigned int niov) {
     rawstd::TraceEvent trace_event =
         RAWSTD_TRACE_EVENT('|', "fd = %d, niov = %u\n", fd, niov);
     io_uring_sqe* sqe = _get_sqe();
-    auto c = std::make_unique<Completion>(std::move(trace_event));
+    auto c = acquire_completion(*this, std::move(trace_event));
     io_uring_prep_writev(sqe, fd, iov, niov, 0);
     io_uring_sqe_set_data(sqe, c.get());
 
@@ -974,7 +1039,7 @@ Queue::pwrite(int fd, const void* buf, size_t size, off_t offset, bool sync) {
         (intmax_t)offset, sync
     );
     io_uring_sqe* sqe = _get_sqe();
-    auto c = std::make_unique<Completion>(std::move(trace_event));
+    auto c = acquire_completion(*this, std::move(trace_event));
     io_uring_prep_write(sqe, fd, buf, size, offset);
     if (sync) {
         sqe->rw_flags |= RWF_DSYNC;
@@ -994,7 +1059,7 @@ rawio::Awaitable<size_t> Queue::pwritev(
         (intmax_t)offset, sync
     );
     io_uring_sqe* sqe = _get_sqe();
-    auto c = std::make_unique<Completion>(std::move(trace_event));
+    auto c = acquire_completion(*this, std::move(trace_event));
     io_uring_prep_writev(sqe, fd, iov, niov, offset);
     if (sync) {
         sqe->rw_flags |= RWF_DSYNC;
@@ -1010,7 +1075,7 @@ rawio::Awaitable<int> Queue::fsync(int fd, bool datasync) {
     rawstd::TraceEvent trace_event =
         RAWSTD_TRACE_EVENT('|', "fd = %d, datasync = %d\n", fd, datasync);
     io_uring_sqe* sqe = _get_sqe();
-    auto c = std::make_unique<Completion>(std::move(trace_event));
+    auto c = acquire_completion(*this, std::move(trace_event));
     io_uring_prep_fsync(sqe, fd, datasync ? IORING_FSYNC_DATASYNC : 0);
     io_uring_sqe_set_data(sqe, c.get());
 
@@ -1033,7 +1098,7 @@ rawio::Awaitable<int> Queue::unlink(const char* path) {
     if (sqe == nullptr) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOBUFS);
     }
-    auto c = std::make_unique<Completion>(std::move(trace_event));
+    auto c = acquire_completion(*this, std::move(trace_event));
     io_uring_prep_unlink(sqe, path, 0);
     io_uring_sqe_set_data(sqe, c.get());
 
@@ -1047,7 +1112,7 @@ Queue::fallocate(int fd, int mode, off_t offset, off_t len) {
         (intmax_t)offset, (intmax_t)len
     );
     io_uring_sqe* sqe = _get_sqe();
-    auto c = std::make_unique<Completion>(std::move(trace_event));
+    auto c = acquire_completion(*this, std::move(trace_event));
     io_uring_prep_fallocate(sqe, fd, mode, offset, len);
     io_uring_sqe_set_data(sqe, c.get());
 
@@ -1060,7 +1125,7 @@ Queue::send(int fd, const void* buf, size_t size, unsigned int flags) {
         '|', "fd = %d, size = %zu, flags = %u\n", fd, size, flags
     );
     io_uring_sqe* sqe = _get_sqe();
-    auto c = std::make_unique<Completion>(std::move(trace_event));
+    auto c = acquire_completion(*this, std::move(trace_event));
     io_uring_prep_send(sqe, fd, buf, size, flags);
     io_uring_sqe_set_data(sqe, c.get());
 
@@ -1075,7 +1140,7 @@ Queue::sendmsg(int fd, const msghdr* msg, unsigned int flags) {
         '|', "fd = %d, niov = %zu, flags = %u\n", fd, msg->msg_iovlen, flags
     );
     io_uring_sqe* sqe = _get_sqe();
-    auto c = std::make_unique<Completion>(std::move(trace_event));
+    auto c = acquire_completion(*this, std::move(trace_event));
     io_uring_prep_sendmsg(sqe, fd, msg, flags);
     io_uring_sqe_set_data(sqe, c.get());
 

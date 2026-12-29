@@ -16,31 +16,11 @@
 #include <bit>
 #include <memory>
 #include <new>
-#include <sstream>
 #include <utility>
 #include <vector>
 
 namespace rawio {
 namespace uring {
-
-BufferRingEntry::BufferRingEntry(
-    BufferRing* owner, io_uring_buf_ring* buf_ring, void* data, size_t size,
-    size_t result, unsigned int index, int mask
-) :
-    _owner(owner),
-    _buf_ring(buf_ring),
-    _data(data),
-    _size(size),
-    _result(result),
-    _index(index),
-    _mask(mask) {
-}
-
-BufferRingEntry::~BufferRingEntry() {
-    io_uring_buf_ring_add(_buf_ring, _data, _size, _index, _mask, 0);
-    io_uring_buf_ring_advance(_buf_ring, 1);
-    _owner->on_release();
-}
 
 __u16 BufferRing::_id_counter = 0;
 
@@ -67,6 +47,8 @@ BufferRing::BufferRing(
     _pending_offset(0),
     _pending_size(0),
     _pending_entries(entries),
+    _pending_head(0),
+    _pending_count(0),
     _waiter(),
     _waiter_want(0),
     _waiter_exact(true),
@@ -119,9 +101,7 @@ BufferRing::BufferRing(
 
 BufferRing::~BufferRing() {
     _closed = true;
-    while (!_pending_entries.empty()) {
-        _pending_entries.pop();
-    }
+    _pending_count = 0;
 
     munmap(_buf_ring, _buf_ring_size);
     int res = io_uring_unregister_buf_ring(&_ring, _id);
@@ -142,36 +122,143 @@ unsigned int BufferRing::id() const noexcept {
     return _id;
 }
 
+void BufferRing::_release_mask_cb(void* ctx, uint64_t mask) noexcept {
+    auto* self = static_cast<BufferRing*>(ctx);
+    if (self->_closed) {
+        return;
+    }
+    unsigned int count = 0;
+    while (mask != 0) {
+        unsigned int index = static_cast<unsigned int>(std::countr_zero(mask));
+        mask &= mask - 1;
+        io_uring_buf_ring_add(
+            self->_buf_ring, self->_get_entry(index), self->_entry_size, index,
+            self->_mask, static_cast<int>(count)
+        );
+        ++count;
+    }
+    if (count > 0) {
+        io_uring_buf_ring_advance(self->_buf_ring, static_cast<int>(count));
+        self->on_release(count);
+    }
+}
+
 void BufferRing::_extract(size_t want, rawio::RecvStream::Item& out) {
-    auto entries =
-        std::make_shared<std::list<std::unique_ptr<BufferRingEntry>>>();
+    if (_entries <= 64) [[likely]] {
+        iovec stack_iov[rawio::RecvStream::Item::kInlineIov];
+        unsigned int stack_niov = 0;
+        std::vector<iovec> heap_iov;
+        size_t iov_size = 0;
+        uint64_t release_mask = 0;
+
+        auto push_iov = [&](void* base, size_t len) {
+            if (heap_iov.empty() &&
+                stack_niov < rawio::RecvStream::Item::kInlineIov) {
+                stack_iov[stack_niov++] = {.iov_base = base, .iov_len = len};
+            } else {
+                if (heap_iov.empty()) {
+                    heap_iov.reserve(_pending_count);
+                    heap_iov.assign(stack_iov, stack_iov + stack_niov);
+                }
+                heap_iov.push_back({.iov_base = base, .iov_len = len});
+            }
+        };
+
+        while (_pending_count > 0 && want) {
+            const PendingEntry& e = _pending_entries[_pending_head];
+            void* e_data =
+                static_cast<char*>(_get_entry(e.index)) + _pending_offset;
+            size_t e_size = e.result - _pending_offset;
+            if (e_size <= want - iov_size) [[likely]] {
+                push_iov(e_data, e_size);
+                _pending_offset = 0;
+                _pending_size -= e_size;
+                release_mask |= (uint64_t{1} << e.index);
+                _pending_head = (_pending_head + 1) & _mask;
+                --_pending_count;
+                iov_size += e_size;
+                if (iov_size == want) {
+                    break;
+                }
+            } else {
+                size_t take = want - iov_size;
+                push_iov(e_data, take);
+                _pending_offset += take;
+                _pending_size -= take;
+                iov_size += take;
+                break;
+            }
+        }
+
+        auto rel_fn = release_mask ? &_release_mask_cb : nullptr;
+        if (heap_iov.empty()) {
+            out = rawio::RecvStream::Item(
+                stack_iov, stack_niov, iov_size, rel_fn, this, release_mask
+            );
+        } else {
+            out = rawio::RecvStream::Item(
+                std::move(heap_iov), iov_size, rel_fn, this, release_mask
+            );
+        }
+        return;
+    }
+
+    // Fallback for rings with > 64 entries.
+    struct IndexRelease {
+        BufferRing* owner;
+        std::vector<unsigned int> indices;
+        ~IndexRelease() {
+            if (owner->_closed || indices.empty()) {
+                return;
+            }
+            unsigned int count = 0;
+            for (unsigned int index : indices) {
+                io_uring_buf_ring_add(
+                    owner->_buf_ring, owner->_get_entry(index),
+                    owner->_entry_size, index, owner->_mask,
+                    static_cast<int>(count)
+                );
+                ++count;
+            }
+            io_uring_buf_ring_advance(
+                owner->_buf_ring, static_cast<int>(count)
+            );
+            owner->on_release(count);
+        }
+    };
+
+    auto rel = std::make_shared<IndexRelease>(IndexRelease{this, {}});
     std::vector<iovec> iov;
     size_t iov_size = 0;
-    iov.reserve(_pending_entries.size());
+    iov.reserve(_pending_count);
 
-    while (!_pending_entries.empty() && want) {
-        BufferRingEntry& e = _pending_entries.tail();
-        void* e_data = static_cast<char*>(e.data()) + _pending_offset;
-        size_t e_size = e.result() - _pending_offset;
+    while (_pending_count > 0 && want) {
+        const PendingEntry& e = _pending_entries[_pending_head];
+        void* e_data =
+            static_cast<char*>(_get_entry(e.index)) + _pending_offset;
+        size_t e_size = e.result - _pending_offset;
         if (e_size <= want - iov_size) [[likely]] {
             iov.push_back({.iov_base = e_data, .iov_len = e_size});
             _pending_offset = 0;
             _pending_size -= e_size;
-            entries->push_back(_pending_entries.pop());
+            rel->indices.push_back(e.index);
+            _pending_head = (_pending_head + 1) & _mask;
+            --_pending_count;
             iov_size += e_size;
             if (iov_size == want) {
                 break;
             }
         } else {
-            iov.push_back({.iov_base = e_data, .iov_len = want - iov_size});
-            _pending_offset += iov.back().iov_len;
-            _pending_size -= iov.back().iov_len;
-            iov_size += iov.back().iov_len;
+            size_t take = want - iov_size;
+            iov.push_back({.iov_base = e_data, .iov_len = take});
+            _pending_offset += take;
+            _pending_size -= take;
+            iov_size += take;
             break;
         }
     }
 
-    out = rawio::RecvStream::Item(std::move(iov), iov_size, std::move(entries));
+    out = rawio::RecvStream::Item(std::move(iov), iov_size, std::move(rel));
 }
 
 void BufferRing::on_arrival(int result, unsigned int flags) {
@@ -181,14 +268,11 @@ void BufferRing::on_arrival(int result, unsigned int flags) {
 
     if (result > 0 && (flags & IORING_CQE_F_BUFFER)) {
         unsigned int index = flags >> IORING_CQE_BUFFER_SHIFT;
-        std::unique_ptr<BufferRingEntry> pending_entry =
-            std::make_unique<BufferRingEntry>(
-                this, _buf_ring, _get_entry(index), _entry_size, result, index,
-                _mask
-            );
+        unsigned int tail = (_pending_head + _pending_count) & _mask;
+        _pending_entries[tail] = {index, static_cast<size_t>(result)};
+        ++_pending_count;
         --_free;
         _pending_size += result;
-        _pending_entries.push(std::move(pending_entry));
     }
 
     if (result == 0) {
@@ -255,7 +339,7 @@ bool BufferRing::try_produce(
     // nothing can free one, so the stream cannot be refilled -- what is wanted
     // does not fit the ring.
     if (exact && _starved && !_has_terminal && _free == 0 &&
-        _pending_entries.size() == _entries && _pending_size < want) {
+        _pending_count == _entries && _pending_size < want) {
         _has_terminal = true;
         _terminal_error = ENOBUFS;
     }
@@ -300,8 +384,8 @@ bool BufferRing::_resubmit() noexcept {
     return true;
 }
 
-void BufferRing::on_release() noexcept {
-    ++_free;
+void BufferRing::on_release(unsigned int count) noexcept {
+    _free += count;
     if (_starved && !_closed && !_has_terminal && !_resubmit()) {
         // Nothing is armed and nothing will release a buffer to try again:
         // a consumer that waits would wait for ever.

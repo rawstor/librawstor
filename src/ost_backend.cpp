@@ -205,6 +205,9 @@ private:
     RawstorFrameIO _request;
 
     uint64_t _hash;
+    size_t _expected_size = 0;
+    uint64_t _single_hash = 0;
+    bool _has_single_hash = false;
     StreamHasher _hasher;
 
 public:
@@ -255,7 +258,8 @@ public:
                 RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
             }
             _hash = response->body.hash;
-            return static_cast<size_t>(response->body.res);
+            _expected_size = static_cast<size_t>(response->body.res);
+            return _expected_size;
         }
 
         // No body follows either way: a real error, or a genuine
@@ -269,14 +273,20 @@ public:
     void response_body_chunk(
         const iovec* iov, unsigned int niov, size_t offset, size_t size
     ) override {
-        _hasher.update(iov, niov);
+        if (offset == 0 && size == _expected_size) {
+            _single_hash = hash(iov, niov);
+            _has_single_hash = true;
+        } else {
+            _hasher.update(iov, niov);
+        }
         rawstd_iovec_to_buf(
             iov, niov, 0, static_cast<unsigned char*>(_buf) + offset, size
         );
     }
 
     void response_body_done(size_t result) override {
-        int error = validate_hash(_hasher.digest(), _hash);
+        uint64_t actual = _has_single_hash ? _single_hash : _hasher.digest();
+        int error = validate_hash(actual, _hash);
         RAWSTD_TRACE_EVENT_MESSAGE(
             _trace_event, "result = %zu, error = %d\n", result, error
         );
@@ -292,6 +302,9 @@ private:
     RawstorFrameIO _request;
 
     uint64_t _hash;
+    size_t _expected_size = 0;
+    uint64_t _single_hash = 0;
+    bool _has_single_hash = false;
     StreamHasher _hasher;
     unsigned int _dst_idx = 0;
     size_t _dst_off = 0;
@@ -345,7 +358,8 @@ public:
                 RAWSTD_THROW_SYSTEM_ERROR(EPROTO);
             }
             _hash = response->body.hash;
-            return static_cast<size_t>(response->body.res);
+            _expected_size = static_cast<size_t>(response->body.res);
+            return _expected_size;
         }
 
         // No body follows either way: a real error, or a genuine
@@ -357,9 +371,14 @@ public:
     bool streams_response_body() const noexcept override { return true; }
 
     void response_body_chunk(
-        const iovec* iov, unsigned int niov, size_t /*offset*/, size_t /*size*/
+        const iovec* iov, unsigned int niov, size_t offset, size_t size
     ) override {
-        _hasher.update(iov, niov);
+        if (offset == 0 && size == _expected_size) {
+            _single_hash = hash(iov, niov);
+            _has_single_hash = true;
+        } else {
+            _hasher.update(iov, niov);
+        }
         for (unsigned int i = 0; i < niov && _dst_idx < _niov; ++i) {
             const unsigned char* src =
                 static_cast<const unsigned char*>(iov[i].iov_base);
@@ -384,7 +403,8 @@ public:
     }
 
     void response_body_done(size_t result) override {
-        int error = validate_hash(_hasher.digest(), _hash);
+        uint64_t actual = _has_single_hash ? _single_hash : _hasher.digest();
+        int error = validate_hash(actual, _hash);
         RAWSTD_TRACE_EVENT_MESSAGE(
             _trace_event, "result = %zu, error = %d\n", result, error
         );

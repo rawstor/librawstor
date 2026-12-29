@@ -35,10 +35,19 @@ private:
     unsigned int _dispatch_generation;
     // The _dispatch() calls now on the stack.
     unsigned int _dispatching;
+    // Freelist of plain Completion objects owned by this single-threaded Queue.
+    void* _completion_pool;
+    size_t _completion_pool_size;
 
     io_uring_sqe* _get_sqe();
 
     void _dispatch();
+
+    void* _pop_pooled_completion() noexcept;
+    void _recycle_or_delete_completion(void* completion) noexcept;
+
+public:
+    void* pop_pooled_completion() noexcept { return _pop_pooled_completion(); }
 
 protected:
     void _attach(
