@@ -194,6 +194,17 @@ class Storage:
             raise Error('volume has an incomplete operation; reconcile inventory before use')
         return item
 
+    @contextlib.contextmanager
+    def locked_entry(self, name, ready=True):
+        device = Device(self, self.entry(name, ready=ready))
+        with device.locked():
+            # The volume may have been deleted or replaced while waiting for its UUID lock.
+            self.data = self.load()
+            item = self.entry(name, ready=ready)
+            if item['uuid'] != device.uid:
+                raise Error('volume UUID changed while waiting for the device lock')
+            yield item, Device(self, item)
+
     def path(self, item):
         return str(RUNTIME / self.store / item['uuid'] / 'device')
 
@@ -230,11 +241,9 @@ class Storage:
         return name
 
     def free(self, name):
-        item = self.entry(name, ready=False)
-        if item['state'] == 'creating':
-            raise Error('ambiguous create intent cannot be deleted automatically')
-        with Device(self, item).locked():
-            device = Device(self, item)
+        with self.locked_entry(name, ready=False) as (item, device):
+            if item['state'] == 'creating':
+                raise Error('ambiguous create intent cannot be deleted automatically')
             device.detach()
             item['state'] = 'deleting'
             self.save()
@@ -245,9 +254,8 @@ class Storage:
             self.save()
 
     def resize(self, name):
-        item = self.entry(name)
         size = capacity(self.request['size'])  # PVE volume_resize uses bytes.
-        with Device(self, item).locked():
+        with self.locked_entry(name) as (item, device):
             current = integer(self.record('object', 'show', self.target(item))['size'])
             if size < current or size < item['size']:
                 raise Error('shrinking a volume is not supported')
@@ -255,7 +263,7 @@ class Storage:
                 self.cli('object', 'resize', self.target(item), '--size', str(size))
             item['size'] = size
             self.save()
-            Device(self, item).reload(size)
+            device.reload(size)
 
     def dispatch(self):
         op = self.request['operation']
@@ -277,13 +285,11 @@ class Storage:
         name = self.request['name']
         if op == 'free':
             return self.free(name)
-        item = self.entry(name)
         if op == 'path':
-            return self.path(item)
+            return self.path(self.entry(name))
         if op == 'resize':
             return self.resize(name)
-        device = Device(self, item)
-        with device.locked():
+        with self.locked_entry(name) as (_, device):
             if op == 'activate':
                 device.attach()
             elif op == 'deactivate':

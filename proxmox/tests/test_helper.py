@@ -1,3 +1,4 @@
+import contextlib
 import importlib.machinery
 import importlib.util
 import json
@@ -150,6 +151,94 @@ class HelperTests(unittest.TestCase):
         with patch.object(storage, 'record', return_value={'size': 2 << 30}):
             with self.assertRaises(pve.Error):
                 storage.resize(name)
+
+    def test_device_operations_revalidate_inventory_after_lock(self):
+        storage, name, _ = self.allocate()
+        original = storage.file.read_text()
+        uid = storage.entry(name)['uuid']
+        for operation in ['activate', 'deactivate', 'resize', 'free']:
+            for change in ['creating', 'deleting', 'deleted', 'reallocated']:
+                # Free can resume a deletion intent, but cannot use any other stale identity.
+                if operation == 'free' and change == 'deleting':
+                    continue
+                with self.subTest(operation=operation, change=change):
+                    storage.file.write_text(original)
+                    self.request.update(operation=operation, name=name, size=2 << 30)
+                    storage = self.storage()
+
+                    @contextlib.contextmanager
+                    def locked(device):
+                        self.assertEqual(device.uid, uid)
+                        data = json.loads(storage.file.read_text())
+                        if change == 'deleted':
+                            del data['volumes'][name]
+                        elif change == 'reallocated':
+                            data['volumes'][name]['uuid'] = pve.new_uuid()
+                        else:
+                            data['volumes'][name]['state'] = change
+                        pve.atomic_json(storage.file, data)
+                        yield
+
+                    with patch.object(pve.Device, 'locked', locked):
+                        with patch.object(pve.Device, 'attach') as attach, \
+                                patch.object(pve.Device, 'detach') as detach, \
+                                patch.object(pve.Device, 'reload') as reload, \
+                                patch.object(pve, 'command') as command, \
+                                patch.object(storage, 'save') as save:
+                            with self.assertRaises(pve.Error):
+                                storage.dispatch()
+                            attach.assert_not_called()
+                            detach.assert_not_called()
+                            reload.assert_not_called()
+                            command.assert_not_called()
+                            save.assert_not_called()
+
+    def test_device_operations_accept_current_ready_entry(self):
+        storage, name, _ = self.allocate()
+        original = storage.file.read_text()
+        self.request['name'] = name
+        for operation, method in [('activate', 'attach'), ('deactivate', 'detach')]:
+            with self.subTest(operation=operation):
+                storage.file.write_text(original)
+                self.request['operation'] = operation
+                storage = self.storage()
+
+                @contextlib.contextmanager
+                def locked(device):
+                    data = json.loads(storage.file.read_text())
+                    data['volumes'][name]['size'] = 2 << 30
+                    pve.atomic_json(storage.file, data)
+                    yield
+
+                observed = []
+
+                def mutate(device):
+                    observed.append(device.item.copy())
+
+                with patch.object(pve.Device, 'locked', locked), \
+                        patch.object(pve.Device, method, mutate):
+                    storage.dispatch()
+                self.assertEqual(observed, [self.storage().entry(name)])
+                self.assertEqual(observed[0]['size'], 2 << 30)
+
+    def test_resize_preserves_inventory_changes_while_waiting_for_lock(self):
+        storage, name, _ = self.allocate()
+        self.request['size'] = 2 << 30
+        other = 'vm-100-disk-1'
+
+        @contextlib.contextmanager
+        def locked(device):
+            data = json.loads(storage.file.read_text())
+            data['volumes'][other] = dict(data['volumes'][name], uuid=pve.new_uuid())
+            pve.atomic_json(storage.file, data)
+            yield
+
+        with patch.object(pve.Device, 'locked', locked), \
+                patch.object(storage, 'record', return_value={'size': 1 << 30}), \
+                patch.object(storage, 'cli'), patch.object(pve.Device, 'reload'):
+            storage.resize(name)
+        self.assertEqual(self.storage().entry(name)['size'], 2 << 30)
+        self.assertEqual(self.storage().entry(other)['state'], 'ready')
 
     def test_foreign_uuid_owner_blocks_every_device_mutation(self):
         storage, name, _ = self.allocate()

@@ -1,10 +1,6 @@
-# The storage plugin targets PVE storage API 17 (libpve-storage-perl >= 9.1.26).
-rawstor_pve_plugindir = /usr/share/perl5/PVE/Storage/Custom
-rawstor_pve_plugin_DATA = RawstorPlugin.pm
-rawstor_pve_helperdir = /usr/libexec
-rawstor_pve_helper_SCRIPTS = rawstor-pve
-
-EXTRA_DIST = $(rawstor_pve_plugin_DATA) $(rawstor_pve_helper_SCRIPTS) \
+# PVE has its own Debian package: ordinary library installs must not add a
+# host-specific storage plugin, including on non-PVE systems and RPM builds.
+EXTRA_DIST = RawstorPlugin.pm rawstor-pve \
     tests/test_helper.py tests/plugin.t tests/lib/PVE/Storage/Plugin.pm \
     tests/lib/PVE/Tools.pm
 
