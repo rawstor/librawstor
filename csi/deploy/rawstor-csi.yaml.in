@@ -91,7 +91,7 @@ spec:
       serviceAccountName: rawstor-csi
       containers:
         - name: driver
-          image: rawstor/csi:0.4.0
+          image: rawstor/csi:@PACKAGE_VERSION@
           command: ["rawstor-csi-controller"]
           args: ["--endpoint=unix:///csi/csi.sock"]
           env:
@@ -134,7 +134,7 @@ spec:
       serviceAccountName: rawstor-csi
       containers:
         - name: driver
-          image: rawstor/csi:0.4.0
+          image: rawstor/csi:@PACKAGE_VERSION@
           command: ["rawstor-csi-node"]
           args: ["--endpoint=unix:///csi/csi.sock",
                  "--node-id=$(NODE_NAME)"]

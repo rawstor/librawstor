@@ -7,3 +7,4 @@ build/
 dist/
 build-stamp
 sources-stamp
+/deploy/rawstor-csi.yaml

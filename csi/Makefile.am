@@ -16,7 +16,7 @@ WHEEL_SOURCES = \
 
 SOURCES = $(WHEEL_SOURCES) \
     config.py \
-    deploy/rawstor-csi.yaml \
+    deploy/rawstor-csi.yaml.in \
     tests/__init__.py \
     tests/test_attachment_cleanup.py \
     tests/test_blank.py \

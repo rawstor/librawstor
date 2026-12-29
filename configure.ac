@@ -302,6 +302,7 @@ AC_CONFIG_FILES(
     [pyrawstor/config.py]
     [pyrawstor/Makefile]
     [csi/config.py]
+    [csi/deploy/rawstor-csi.yaml]
     [csi/Makefile]
     [deb/rawstor-csi/control]
     [rpm/rawstor-csi.spec]
