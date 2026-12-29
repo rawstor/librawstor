@@ -84,6 +84,10 @@ public:
 
     inline void set_used_idx(uint16_t idx) noexcept { _used->idx = idx; }
 
+    inline void set_used_flags(uint16_t flags) noexcept {
+        _used->flags = flags;
+    }
+
     inline void set_used(uint16_t pos, uint32_t id, uint32_t len) noexcept {
         vring_used_elem_t& e = _used->ring[pos % _num];
         e.id = id;
@@ -126,6 +130,15 @@ public:
         if (log_used()) {
             log.mark(
                 _log_guest_addr + offsetof(vring_used, idx), sizeof(uint16_t)
+            );
+        }
+    }
+
+    /** Marks used->flags dirty in `log`; call after set_used_flags(). */
+    inline void log_used_flags(DirtyLog& log) const noexcept {
+        if (log_used()) {
+            log.mark(
+                _log_guest_addr + offsetof(vring_used, flags), sizeof(uint16_t)
             );
         }
     }

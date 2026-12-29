@@ -201,6 +201,10 @@ public:
     // for may need the caller to return first.
     virtual bool dispatching() const noexcept = 0;
 
+    // Non-blocking submit + dispatch: returns true if any completions were
+    // dispatched, false if the queue was idle.
+    virtual bool poll_once() { return false; }
+
     // Best-effort submission of the operations queued so far, without
     // waiting or dispatching completions: it only makes them start earlier
     // than the next wait()/wait_timeout() would. Callers must keep driving

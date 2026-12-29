@@ -324,4 +324,43 @@ TEST_F(RawioCApiTest, unlink_enoent) {
     EXPECT_EQ(result, -ENOENT);
 }
 
+TEST_F(RawioCApiTest, poll_once_basic) {
+    EXPECT_EQ(rawio_poll_once(_queue.get()), 0);
+
+    const char server_buf[] = "data";
+    _server.write(server_buf, sizeof(server_buf));
+    _server.wait();
+
+    char client_buf[sizeof(server_buf)] = {};
+    int count = 0;
+    ASSERT_EQ(
+        rawio_read(
+            _queue.get(), _fd, client_buf, sizeof(client_buf), counting_read_cb,
+            &count
+        ),
+        0
+    );
+
+    int polled = 0;
+    for (int i = 0; i < 1000 && polled == 0; ++i) {
+        polled = rawio_poll_once(_queue.get());
+        if (polled == 0) {
+            usleep(100);
+        }
+    }
+    EXPECT_EQ(polled, 1);
+    EXPECT_EQ(count, 1);
+    if (count == 0) {
+        rawio_cancel_all(_queue.get(), _fd);
+        for (int i = 0; i < 100 && count == 0; ++i) {
+            if (rawio_wait_timeout(_queue.get(), 10000000) < 0) {
+                break;
+            }
+        }
+        return;
+    }
+    EXPECT_EQ(strcmp(client_buf, server_buf), 0);
+    EXPECT_EQ(rawio_poll_once(_queue.get()), 0);
+}
+
 } // unnamed namespace

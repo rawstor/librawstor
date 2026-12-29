@@ -176,6 +176,9 @@ private:
      * signalled_used_valid, which starts false for the same reason.
      */
     bool _signalled_used_valid;
+    uint16_t _signalled_used;
+    bool _notify_pending;
+    bool _polling;
 
     /*
      * This virtqueue's in-flight log (see set_inflight()), or nullptr.
@@ -283,6 +286,9 @@ public:
         _enable_count(0),
         _kick_armed(false),
         _signalled_used_valid(false),
+        _signalled_used(0),
+        _notify_pending(false),
+        _polling(false),
         _inflight_log(nullptr),
         _inflight_check_pending(false),
         _inflight_counter(0),
@@ -509,6 +515,12 @@ public:
      * immediately after it.
      */
     void notify(bool event_idx_negotiated);
+
+    void flush_notify();
+
+    void set_kick_suppressed(bool suppressed);
+
+    bool has_avail() const noexcept;
 
     /**
      * Drain and process every descriptor chain currently available,
