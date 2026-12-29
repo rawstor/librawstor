@@ -20,7 +20,8 @@ SOURCES = $(WHEEL_SOURCES) \
     tests/__init__.py \
     tests/test_capacity.py \
     tests/test_driver.py \
-    tests/test_node_expand.py
+    tests/test_node_expand.py \
+    tests/test_readonly.py
 
 
 # The sources are built in the build directory, which is also where the gRPC

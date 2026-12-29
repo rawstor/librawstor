@@ -156,13 +156,10 @@ def _attach(vid, insecure, extra_args):
     if state is None:
         raise DeviceError(f"cannot query {_unit(vid)}.service")
     if state not in RUNNING:
-        try:
-            _start(vid, insecure, extra_args)
-            started = True
-        except DeviceError:
-            if not os.path.isdir(_vdpa_dir(vid)):
-                _forget(vid)
-            raise
+        # Keep ownership even if activation fails: Restart=always may still
+        # bring this target's backend up. Only confirmed detach releases it.
+        _start(vid, insecure, extra_args)
+        started = True
     deadline = time.monotonic() + ATTACH_TIMEOUT
     added = os.path.isdir(_vdpa_dir(vid))
     while time.monotonic() < deadline:

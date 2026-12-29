@@ -144,11 +144,14 @@ programs; the node passes it on to the backend.
   the same object and writers on them are coordinated by the mirror register
   ([multi-attach](multiattach.md)). A file system is not made for several
   writers, so a mounted volume is refused for those two modes; a block volume
-  is accepted. A read-only mode mounts with `ro` and without journal replay
-  (`noload` for ext3/ext4, `norecovery` for xfs); a blank device is formatted
-  at stage, as for any new volume, except for a multi-node reader volume:
-  several nodes can stage it at once and nothing orders their formats, so it
-  has to be made from one node first. A device is formatted only when `blkid`
+  is accepted. A read-only capability starts the backend with `--readonly`
+  and requires the kernel block device to report read-only. File systems are
+  mounted with `ro` and without journal replay (`noload` for ext3/ext4,
+  `norecovery` for xfs). Reader volumes must already contain a file system;
+  prepare it through a writable attachment first. Read-only raw block publish
+  requires an already read-only device, even when requested with a writer
+  capability; an existing writable attachment is rejected, not switched to
+  read-only underneath other writers. A device is formatted only when `blkid`
   finds no file system and the device reads as zeros, so a failed probe or
   unknown data on it is refused. Only `ext2`, `ext3`, `ext4` and `xfs` are
   accepted, by the controller and by the node.

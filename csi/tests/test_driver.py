@@ -330,8 +330,7 @@ class TestDevice(unittest.TestCase):
         with self.assertRaises(self.device.DeviceError):
             self.device.attach(f"mds://b:1/{UID}")
 
-    def test_failed_start_forgets_the_owner(self):
-        import os
+    def test_failed_start_keeps_owner_until_confirmed_detach(self):
         from unittest import mock
 
         self.host.start_fails = True
@@ -339,6 +338,12 @@ class TestDevice(unittest.TestCase):
                 self.device, "_vdpa_dir", lambda v: "/nonexistent"):
             with self.assertRaises(self.device.DeviceError):
                 self.device.attach(f"mds://a:1/{UID}")
+            self.assertEqual(self.owner(), f"mds://a:1/{UID}")
+            # Systemd can restart the backend after the failed start call.
+            self.host.state = "active"
+            with self.assertRaises(self.device.DeviceError):
+                self.device.attach(f"mds://b:1/{UID}")
+            self.device.detach(f"mds://a:1/{UID}")
         self.assertFalse(os.path.exists(f"{self.dir.name}/{UID}.owner"))
 
     def test_detach_stops_the_unit_and_forgets_the_owner(self):

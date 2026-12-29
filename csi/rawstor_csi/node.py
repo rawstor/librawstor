@@ -33,6 +33,16 @@ def _read_only(path):
     return "ro" in r.stdout.strip().split(",")
 
 
+def _check_block_read_only(path):
+    # A read-only bind mount does not prevent writes to a block device. Do
+    # not change the device-wide flag here: another publish may be a writer.
+    r = _run("blockdev", "--getro", path)
+    if r.returncode or r.stdout.strip() != "1":
+        raise RuntimeError(
+            f"{path} is not a confirmed read-only block device; "
+            "a writable attachment cannot serve a read-only block publish")
+
+
 def _blank(node):
     """Whether the first and last MiB of the device are all zeros. Raises if
     the device cannot be read: then nothing is known about its content."""
@@ -96,10 +106,18 @@ class Node(pb_grpc.NodeServicer):
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, why)
         stage = request.staging_target_path
         cap = request.volume_capability
+        reader = cap.access_mode.mode in READ_ONLY
+        args = [*self._vduse_args]
+        if reader:
+            args.append("--readonly")
         try:
             node = device.attach(
                 request.volume_id, insecure=self._insecure,
-                extra_args=self._vduse_args)
+                extra_args=args)
+            if reader:
+                # attach can reuse a running backend without applying args.
+                # Reject an incompatible attachment instead of changing it.
+                _check_block_read_only(node)
             if cap.HasField("block"):
                 # The staging path is a directory; the device is bound onto a
                 # file inside it, which publish binds in turn.
@@ -114,7 +132,6 @@ class Node(pb_grpc.NodeServicer):
                 if not _mounted(stage):
                     fstype = cap.mount.fs_type or "ext4"
                     mode = cap.access_mode.mode
-                    reader = mode in READ_ONLY
                     if not _fstype(node):
                         if mode == MULTI_NODE_READER:
                             # Several nodes can stage a blank volume at once
@@ -170,9 +187,15 @@ class Node(pb_grpc.NodeServicer):
         target = request.target_path
         block = request.volume_capability.HasField("block")
         source = request.staging_target_path
+        readonly = (request.readonly
+                    or request.volume_capability.access_mode.mode in READ_ONLY)
         if block:
             source = os.path.join(source, BLOCK_FILE)
         try:
+            if block and readonly:
+                _check_block_read_only(source)
+                if _mounted(target):
+                    _check_block_read_only(target)
             if block:
                 if not os.path.exists(target):
                     os.makedirs(os.path.dirname(target), exist_ok=True)
@@ -181,9 +204,7 @@ class Node(pb_grpc.NodeServicer):
                 os.makedirs(target, exist_ok=True)
             if not _mounted(target):
                 self._check(_run("mount", "--bind", source, target))
-            if ((request.readonly
-                 or request.volume_capability.access_mode.mode in READ_ONLY)
-                    and not _read_only(target)):
+            if readonly and not _read_only(target):
                 # A retry after a remount that failed finds the bind and
                 # makes it read-only; one that fails again leaves nothing
                 # mounted.
