@@ -1,7 +1,6 @@
 import os
 import tempfile
-import unittest
-from unittest import mock
+from unittest import TestCase, mock
 
 import grpc
 
@@ -19,7 +18,7 @@ def capability(mode=Mode.SINGLE_NODE_READER_ONLY, *, block=True):
         access_mode=Mode(mode=mode), **fields)
 
 
-class TestReadOnly(unittest.TestCase):
+class TestReadOnly(TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)

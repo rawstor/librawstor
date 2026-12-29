@@ -1,7 +1,6 @@
 import errno
-import unittest
 from types import SimpleNamespace
-from unittest import mock
+from unittest import TestCase, main as unittest_main, mock
 
 import grpc
 
@@ -74,7 +73,7 @@ class Backend:
         return Target()
 
 
-class TestValidation(unittest.TestCase):
+class TestValidation(TestCase):
     def setUp(self):
         self.backend = Backend()
         rawstor = SimpleNamespace(Target=self.backend.Target,
@@ -345,4 +344,4 @@ class TestValidation(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    unittest_main()

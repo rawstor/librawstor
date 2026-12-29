@@ -1,6 +1,5 @@
-import unittest
 from types import SimpleNamespace
-from unittest import mock
+from unittest import TestCase, main as unittest_main, mock
 
 import grpc
 
@@ -16,7 +15,7 @@ class Abort(Exception):
         super().__init__(details)
 
 
-class TestCapacity(unittest.TestCase):
+class TestCapacity(TestCase):
     def setUp(self):
         self.backend = Backend()
         patch = mock.patch.dict("sys.modules", {"rawstor": SimpleNamespace(
@@ -287,4 +286,4 @@ class TestCapacity(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    unittest_main()

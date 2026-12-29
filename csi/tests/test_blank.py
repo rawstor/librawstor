@@ -1,11 +1,10 @@
 import io
-import unittest
-from unittest import mock
+from unittest import TestCase, mock
 
 from rawstor_csi import node
 
 
-class TestBlank(unittest.TestCase):
+class TestBlank(TestCase):
     def probe(self, data, reported=None):
         size = len(data) if reported is None else reported
 

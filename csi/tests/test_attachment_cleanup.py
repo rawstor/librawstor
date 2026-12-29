@@ -1,8 +1,7 @@
 import fcntl
 import os
 import tempfile
-import unittest
-from unittest import mock
+from unittest import TestCase, mock
 
 from rawstor_csi import device
 
@@ -12,7 +11,7 @@ VOLUME = f"mds://a:1/{UID}"
 OTHER = f"mds://b:1/{UID}"
 
 
-class TestAttachmentCleanup(unittest.TestCase):
+class TestAttachmentCleanup(TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)

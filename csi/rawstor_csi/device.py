@@ -106,6 +106,7 @@ def _forget(vid):
     try:
         os.unlink(_owner_file(vid))
     except FileNotFoundError:
+        # Teardown is idempotent: an absent owner record is already forgotten.
         pass
 
 

@@ -1,12 +1,11 @@
 import stat
-import unittest
-from unittest import mock
+from unittest import TestCase, mock
 
 from rawstor_csi import device, node
 from rawstor_csi.proto import pb
 
 
-class TestNodeExpand(unittest.TestCase):
+class TestNodeExpand(TestCase):
     def expand(self, *, mode=stat.S_IFBLK, block_node="/dev/vda",
                source=None):
         context = mock.Mock()

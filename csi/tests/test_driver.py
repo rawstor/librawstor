@@ -1,7 +1,6 @@
 import os
-import unittest
 from types import SimpleNamespace
-from unittest import mock
+from unittest import TestCase, main as unittest_main, mock
 
 import grpc
 
@@ -18,7 +17,7 @@ def mount_cap():
             mode=pb.VolumeCapability.AccessMode.SINGLE_NODE_WRITER))
 
 
-class TestPrivateRuntime(unittest.TestCase):
+class TestPrivateRuntime(TestCase):
     def test_version_without_wheel_metadata(self):
         from rawstor_csi.config import package_version
 
@@ -32,7 +31,7 @@ class TestPrivateRuntime(unittest.TestCase):
             server.stop(None)
 
 
-class TestDriver(unittest.TestCase):
+class TestDriver(TestCase):
     def setUp(self):
         self.backend = Backend()
         patch = mock.patch.dict("sys.modules", {"rawstor": SimpleNamespace(
@@ -160,11 +159,10 @@ class TestDriver(unittest.TestCase):
         self.assertEqual(e.exception.code(), grpc.StatusCode.NOT_FOUND)
 
 
-class TestNodePublish(unittest.TestCase):
+class TestNodePublish(TestCase):
     """A read-only publish whose remount fails is not left writable."""
 
     def setUp(self):
-        from unittest import mock
 
         from rawstor_csi import node
 
@@ -197,7 +195,7 @@ class TestNodePublish(unittest.TestCase):
         self.addCleanup(patch.stop)
 
     def publish(self, target):
-        ctx = unittest.mock.Mock()
+        ctx = mock.Mock()
         ctx.abort.side_effect = RuntimeError("aborted")
         req = pb.NodePublishVolumeRequest(
             volume_id="v", staging_target_path="/stage", target_path=target,
@@ -217,10 +215,9 @@ class TestNodePublish(unittest.TestCase):
             self.assertTrue(self.ro)
 
 
-class TestNodeUnstage(unittest.TestCase):
+class TestNodeUnstage(TestCase):
     def test_filesystem_volume_keeps_a_user_file_named_device(self):
         import tempfile
-        from unittest import mock
 
         from rawstor_csi import device, node
 
@@ -251,7 +248,6 @@ class FakeHost:
         self.show_fails = False
 
     def __call__(self, *args, check=True):
-        from unittest import mock
 
         from rawstor_csi import device
 
@@ -277,10 +273,9 @@ class FakeHost:
 UID = "00000000-0000-0000-0000-000000000001"
 
 
-class TestDevice(unittest.TestCase):
+class TestDevice(TestCase):
     def setUp(self):
         import tempfile
-        from unittest import mock
 
         from rawstor_csi import device
 
@@ -314,7 +309,6 @@ class TestDevice(unittest.TestCase):
         self.assertEqual(self.owner(), f"mds://a:1/{UID}")
 
     def test_attach_does_not_start_a_unit_that_runs(self):
-        from unittest import mock
 
         self.host.state = "activating"
         with mock.patch.object(self.device, "_state", side_effect=["activating", "active"]):
@@ -323,7 +317,6 @@ class TestDevice(unittest.TestCase):
 
     def test_unit_gets_the_rawstor_settings_but_not_the_drivers(self):
         import os
-        from unittest import mock
 
         with mock.patch.dict(os.environ, {
                 "RAWSTOR_TLS_CA": "/ca.pem", "RAWSTOR_CSI_STATE": "/x"}):
@@ -347,7 +340,6 @@ class TestDevice(unittest.TestCase):
             self.device.attach(f"mds://b:1/{UID}")
 
     def test_failed_start_keeps_owner_until_confirmed_detach(self):
-        from unittest import mock
 
         self.host.start_fails = True
         with mock.patch.object(
@@ -379,7 +371,6 @@ class TestDevice(unittest.TestCase):
         self.assertIn(f"rawstor-vduse-{UID}.service", kill)
 
     def test_attach_timeout_leaves_an_existing_device_alone(self):
-        from unittest import mock
 
         self.host.state = "activating"
         with mock.patch.object(self.device, "_state", lambda v: "activating"):
@@ -391,7 +382,6 @@ class TestDevice(unittest.TestCase):
 
     def test_attach_timeout_removes_a_device_it_started(self):
         import os
-        from unittest import mock
 
         gone = f"{self.dir.name}/gone"
         with mock.patch.object(self.device, "_find_block", lambda v: None), \
@@ -412,7 +402,6 @@ class TestDevice(unittest.TestCase):
         self.assertEqual(len(self.host.ran("systemd-run")), 1)
 
     def test_detach_keeps_the_owner_if_the_unit_does_not_stop(self):
-        from unittest import mock
 
         self.device.attach(f"mds://a:1/{UID}")
         with mock.patch.object(self.device, "_state", lambda v: "active"):
@@ -422,10 +411,9 @@ class TestDevice(unittest.TestCase):
 
 
 
-class TestStage(unittest.TestCase):
+class TestStage(TestCase):
     def test_a_blank_multi_node_reader_volume_is_not_formatted(self):
         import tempfile
-        from unittest import mock
 
         from rawstor_csi import device, node
 
@@ -457,9 +445,8 @@ class TestStage(unittest.TestCase):
         self.assertEqual([c for c in calls if c[0].startswith("mkfs")], [])
 
 
-class TestFsProbe(unittest.TestCase):
+class TestFsProbe(TestCase):
     def probe(self, code, out="", blank=True):
-        from unittest import mock
 
         from rawstor_csi import node
 
@@ -483,7 +470,6 @@ class TestFsProbe(unittest.TestCase):
             self.probe(4)
 
     def test_an_unreadable_device_is_an_error(self):
-        from unittest import mock
 
         from rawstor_csi import node
 
@@ -495,4 +481,4 @@ class TestFsProbe(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    unittest_main()
