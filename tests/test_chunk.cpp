@@ -760,3 +760,197 @@ TEST(ChunkTest, all_zero_aligned_pwrite_and_pwritev_use_write_zeroes) {
         EXPECT_EQ(task.get(), 4096u);
     }
 }
+
+TEST(ChunkTest, pwritev_inline_and_heap_iov_wire_frames) {
+    constexpr size_t kIovCount = 70; // exceeds BackendOpWriteV::kInlineIov (65)
+    constexpr size_t kSegSize = 64;
+    constexpr size_t kTotalSize = kIovCount * kSegSize;
+
+    rawstor::tests::Server server(8755, sizeof(RawstorFrameIO) + kTotalSize);
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(256);
+
+    RawstdUUID id;
+    ASSERT_EQ(rawstd_uuid7_init(&id), 0);
+    rawstd::URI location(rawstor::tests::loc("ost", 8755));
+
+    RawstorFrameMetaPayload clean_meta = {
+        .account_id = {},
+        .size = 1ull << 20,
+        .state = RAWSTOR_OBJECT_SYNC_STATE_CLEAN,
+        .chunk_shift = 0,
+        .width = 1,
+        .member_role = RAWSTOR_MEMBER_DATA,
+        .writers = 0,
+        .config =
+            {
+                .epoch = 0,
+                .sync_history = {0},
+                .resync_owner = 0,
+                .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
+                .phase = RAWSTOR_OBJECT_PHASE_SETTLED,
+                .reserved = {},
+                .revision = {},
+                .plan_id = {},
+                .plan_gen = 0,
+                .source = {},
+                .target = {},
+            },
+        .promised = {},
+        .accepted = {},
+        .stripe_width = 0,
+        .failure_domain = 0,
+        .version_size = 0,
+    };
+
+    rawstor::tests::Session s(server);
+    s.cmd_set_object(RAWSTOR_MAGIC, 0, 0);
+    s.cmd_meta(RAWSTOR_MAGIC, 1, 0, clean_meta);
+
+    std::unique_ptr<rawstor::Chunk> object =
+        run(*queue,
+            rawstor::Chunk::create(*queue, {location}, id, 0, 0, RawstdUUID{}));
+
+    std::vector<uint8_t> expected(kTotalSize);
+    for (size_t i = 0; i < kTotalSize; ++i) {
+        expected[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xffu);
+    }
+
+    // 1. Contiguous pwrite computes reference wire hash.
+    uint64_t contiguous_hash = 0;
+    {
+        rawstd::Task<size_t> task =
+            object->pwrite(expected.data(), expected.size(), 4096, false);
+        ASSERT_FALSE(task.done());
+
+        std::atomic<uint16_t> got_req{0};
+        RawstorFrameIO req{};
+        std::vector<uint8_t> wire_body(kTotalSize);
+        server.read(
+            "WRITE (contiguous) <<<", sizeof(RawstorFrameIO) + kTotalSize,
+            [&](const void* buf) {
+                std::memcpy(&req, buf, sizeof(req));
+                std::memcpy(
+                    wire_body.data(),
+                    static_cast<const uint8_t*>(buf) + sizeof(req), kTotalSize
+                );
+                got_req.store(1, std::memory_order_release);
+            }
+        );
+        wait_for_nonzero(*queue, got_req);
+        EXPECT_EQ(req.head.cmd, RAWSTOR_CMD_WRITE);
+        EXPECT_EQ(req.payload.len, kTotalSize);
+        EXPECT_EQ(wire_body, expected);
+        contiguous_hash = req.payload.hash;
+        EXPECT_NE(contiguous_hash, 0u);
+
+        RawstorFrameResponse resp = {
+            .head{
+                .magic = RAWSTOR_MAGIC,
+                .cmd = RAWSTOR_CMD_WRITE,
+                .cid = req.head.cid,
+            },
+            .body = {.hash = 0, .res = static_cast<int32_t>(kTotalSize)},
+        };
+        server.write("WRITE >>>", &resp, sizeof(resp));
+        while (!task.done()) {
+            queue->wait_timeout(rawstor_opts_tcp_user_timeout());
+        }
+        EXPECT_EQ(task.get(), kTotalSize);
+    }
+
+    // 2. Inline pwritev (4 iovecs <= kInlineIov) produces identical hash/body.
+    {
+        const iovec iov[] = {
+            {.iov_base = expected.data(), .iov_len = 1000},
+            {.iov_base = expected.data() + 1000, .iov_len = 1200},
+            {.iov_base = expected.data() + 2200, .iov_len = 1100},
+            {.iov_base = expected.data() + 3300, .iov_len = kTotalSize - 3300},
+        };
+        rawstd::Task<size_t> task =
+            object->pwritev(iov, 4, kTotalSize, 8192, false);
+        ASSERT_FALSE(task.done());
+
+        std::atomic<uint16_t> got_req{0};
+        RawstorFrameIO req{};
+        std::vector<uint8_t> wire_body(kTotalSize);
+        server.read(
+            "WRITE (inline pwritev) <<<", sizeof(RawstorFrameIO) + kTotalSize,
+            [&](const void* buf) {
+                std::memcpy(&req, buf, sizeof(req));
+                std::memcpy(
+                    wire_body.data(),
+                    static_cast<const uint8_t*>(buf) + sizeof(req), kTotalSize
+                );
+                got_req.store(1, std::memory_order_release);
+            }
+        );
+        wait_for_nonzero(*queue, got_req);
+        EXPECT_EQ(req.head.cmd, RAWSTOR_CMD_WRITE);
+        EXPECT_EQ(req.payload.hash, contiguous_hash);
+        EXPECT_EQ(wire_body, expected);
+
+        RawstorFrameResponse resp = {
+            .head{
+                .magic = RAWSTOR_MAGIC,
+                .cmd = RAWSTOR_CMD_WRITE,
+                .cid = req.head.cid,
+            },
+            .body = {.hash = 0, .res = static_cast<int32_t>(kTotalSize)},
+        };
+        server.write("WRITE >>>", &resp, sizeof(resp));
+        while (!task.done()) {
+            queue->wait_timeout(rawstor_opts_tcp_user_timeout());
+        }
+        EXPECT_EQ(task.get(), kTotalSize);
+    }
+
+    // 3. Heap-fallback pwritev (70 iovecs > kInlineIov) produces identical
+    // hash/body.
+    {
+        std::vector<iovec> iov(kIovCount);
+        for (size_t i = 0; i < kIovCount; ++i) {
+            iov[i] = {
+                .iov_base = expected.data() + i * kSegSize,
+                .iov_len = kSegSize,
+            };
+        }
+        rawstd::Task<size_t> task = object->pwritev(
+            iov.data(), static_cast<unsigned int>(iov.size()), kTotalSize,
+            16384, false
+        );
+        ASSERT_FALSE(task.done());
+
+        std::atomic<uint16_t> got_req{0};
+        RawstorFrameIO req{};
+        std::vector<uint8_t> wire_body(kTotalSize);
+        server.read(
+            "WRITE (heap pwritev) <<<", sizeof(RawstorFrameIO) + kTotalSize,
+            [&](const void* buf) {
+                std::memcpy(&req, buf, sizeof(req));
+                std::memcpy(
+                    wire_body.data(),
+                    static_cast<const uint8_t*>(buf) + sizeof(req), kTotalSize
+                );
+                got_req.store(1, std::memory_order_release);
+            }
+        );
+        wait_for_nonzero(*queue, got_req);
+        EXPECT_EQ(req.head.cmd, RAWSTOR_CMD_WRITE);
+        EXPECT_EQ(req.payload.hash, contiguous_hash);
+        EXPECT_EQ(wire_body, expected);
+
+        RawstorFrameResponse resp = {
+            .head{
+                .magic = RAWSTOR_MAGIC,
+                .cmd = RAWSTOR_CMD_WRITE,
+                .cid = req.head.cid,
+            },
+            .body = {.hash = 0, .res = static_cast<int32_t>(kTotalSize)},
+        };
+        server.write("WRITE >>>", &resp, sizeof(resp));
+        while (!task.done()) {
+            queue->wait_timeout(rawstor_opts_tcp_user_timeout());
+        }
+        EXPECT_EQ(task.get(), kTotalSize);
+    }
+}

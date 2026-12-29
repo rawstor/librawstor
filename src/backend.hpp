@@ -469,7 +469,8 @@ public:
     // context travels with remote requests so the destination enforces its
     // current configuration too; raw storage I/O needs no further checks.
     virtual rawstd::Task<size_t> pwrite(
-        const void* buf, size_t size, uint64_t offset, bool sync, uint64_t epoch
+        const void* buf, size_t size, uint64_t offset, bool sync,
+        uint64_t epoch, std::optional<uint64_t>* hash_cache = nullptr
     ) = 0;
 
     // Copy restoration data; remote backends preserve the RESYNC flag so
@@ -480,7 +481,7 @@ public:
 
     virtual rawstd::Task<size_t> pwritev(
         const iovec* iov, unsigned int niov, size_t size, uint64_t offset,
-        bool sync, uint64_t epoch
+        bool sync, uint64_t epoch, std::optional<uint64_t>* hash_cache = nullptr
     ) = 0;
 
     // Hints that [offset, offset + size) is no longer in use -- a pure

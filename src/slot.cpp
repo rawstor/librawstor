@@ -2008,7 +2008,8 @@ rawstd::Task<size_t> Slot::preadv(
 }
 
 rawstd::Task<size_t> Slot::pwrite(
-    const void* buf, size_t size, uint64_t offset, bool sync, uint64_t epoch
+    const void* buf, size_t size, uint64_t offset, bool sync, uint64_t epoch,
+    std::optional<uint64_t>* hash_cache
 ) {
     OperationGuard operation(*this);
     _check_write();
@@ -2033,7 +2034,7 @@ rawstd::Task<size_t> Slot::pwrite(
 
         size_t result = co_await _with_retry(
             func_name, trace_event, &Backend::pwrite, buf, size, offset, sync,
-            epoch
+            epoch, hash_cache
         );
         _finish(t_call);
         co_return result;
@@ -2087,7 +2088,7 @@ rawstd::Task<size_t> Slot::resync_pwrite(
 
 rawstd::Task<size_t> Slot::pwritev(
     const iovec* iov, unsigned int niov, size_t size, uint64_t offset,
-    bool sync, uint64_t epoch
+    bool sync, uint64_t epoch, std::optional<uint64_t>* hash_cache
 ) {
     OperationGuard operation(*this);
     _check_write();
@@ -2111,7 +2112,7 @@ rawstd::Task<size_t> Slot::pwritev(
 
         size_t result = co_await _with_retry(
             func_name, trace_event, &Backend::pwritev, iov, niov, size, offset,
-            sync, epoch
+            sync, epoch, hash_cache
         );
         _finish(t_call);
         co_return result;

@@ -9,8 +9,6 @@
 #include <cinttypes>
 #include <utility>
 
-#define IOVEC_SIZE 256
-
 namespace {
 
 int validate_hash(uint64_t hash, uint64_t expected) noexcept {
@@ -392,19 +390,29 @@ public:
     }
 };
 
-class BackendOpWrite final : public BackendOp {
-private:
-    std::vector<iovec> _iov;
-    RawstorFrameIO _request;
-    msghdr _msg;
+template <typename Compute>
+uint64_t cached_hash(std::optional<uint64_t>* cache, Compute&& compute) {
+    if (cache == nullptr) {
+        return compute();
+    }
+    if (!cache->has_value()) {
+        *cache = compute();
+    }
+    return **cache;
+}
 
-public:
-    BackendOpWrite(
+class BackendOpWriteBase : public BackendOp {
+protected:
+    RawstorFrameIO _request;
+    msghdr _msg{};
+
+    BackendOpWriteBase(
         const std::shared_ptr<rawstor::wire::Backend>& backend, uint16_t cid,
-        const void* buf, size_t size, uint64_t offset, bool sync,
-        const rawstd::TraceEvent& trace_event, uint64_t epoch, bool resync
+        const char* op_name, size_t size, uint64_t offset, bool sync,
+        bool resync, const rawstd::TraceEvent& trace_event, uint64_t epoch,
+        uint64_t data_hash
     ) :
-        BackendOp(backend, cid, trace_event, "pwrite", size, offset),
+        BackendOp(backend, cid, trace_event, op_name, size, offset),
         _request({
             .head =
                 {
@@ -414,7 +422,7 @@ public:
                 },
             .payload = {
                 .offset = (uint64_t)offset,
-                .hash = hash(buf, size),
+                .hash = data_hash,
                 .epoch = epoch,
                 .len = (uint32_t)size,
                 .flags = static_cast<uint8_t>(
@@ -422,27 +430,21 @@ public:
                     (resync ? RAWSTOR_FLAG_RESYNC : 0)
                 ),
             },
-        }) {
-        _iov.reserve(2);
-        _iov.push_back({
-            .iov_base = &_request,
-            .iov_len = sizeof(_request),
-        });
-        _iov.push_back({
-            .iov_base = const_cast<void*>(buf),
-            .iov_len = size,
-        });
+        }) {}
+
+    void _set_iov(iovec* iov, size_t count) noexcept {
         _msg = {
             .msg_name = nullptr,
             .msg_namelen = 0,
-            .msg_iov = _iov.data(),
-            .msg_iovlen = static_cast<decltype(_msg.msg_iovlen)>(_iov.size()),
+            .msg_iov = iov,
+            .msg_iovlen = static_cast<decltype(_msg.msg_iovlen)>(count),
             .msg_control = nullptr,
             .msg_controllen = 0,
             .msg_flags = 0,
         };
     }
 
+public:
     const msghdr* request_msg() const noexcept { return &_msg; }
 
     size_t request_size() const noexcept override {
@@ -470,77 +472,55 @@ public:
     }
 };
 
-class BackendOpWriteV final : public BackendOp {
+class BackendOpWrite final : public BackendOpWriteBase {
 private:
-    RawstorFrameIO _request;
-    std::vector<iovec> _iov;
-    msghdr _msg;
+    iovec _iov[2];
+
+public:
+    BackendOpWrite(
+        const std::shared_ptr<rawstor::wire::Backend>& backend, uint16_t cid,
+        const void* buf, size_t size, uint64_t offset, bool sync,
+        const rawstd::TraceEvent& trace_event, uint64_t epoch, bool resync,
+        uint64_t data_hash
+    ) :
+        BackendOpWriteBase(
+            backend, cid, "pwrite", size, offset, sync, resync, trace_event,
+            epoch, data_hash
+        ) {
+        _iov[0] = {.iov_base = &_request, .iov_len = sizeof(_request)};
+        _iov[1] = {.iov_base = const_cast<void*>(buf), .iov_len = size};
+        _set_iov(_iov, 2);
+    }
+};
+
+class BackendOpWriteV final : public BackendOpWriteBase {
+private:
+    static constexpr unsigned int kInlineIov = 65;
+    iovec _inline_iov[kInlineIov];
+    std::vector<iovec> _heap_iov;
 
 public:
     BackendOpWriteV(
         const std::shared_ptr<rawstor::wire::Backend>& backend, uint16_t cid,
         const iovec* iov, unsigned int niov, size_t size, uint64_t offset,
-        bool sync, const rawstd::TraceEvent& trace_event, uint64_t epoch
+        bool sync, const rawstd::TraceEvent& trace_event, uint64_t epoch,
+        uint64_t data_hash
     ) :
-        BackendOp(backend, cid, trace_event, "pwritev", size, offset),
-        _request({
-            .head =
-                {
-                    .magic = RAWSTOR_MAGIC,
-                    .cmd = RAWSTOR_CMD_WRITE,
-                    .cid = cid,
-                },
-            .payload = {
-                .offset = (uint64_t)offset,
-                .hash = hash(iov, niov),
-                .epoch = epoch,
-                .len = (uint32_t)size,
-                .flags = static_cast<uint8_t>(sync ? RAWSTOR_FLAG_SYNC : 0),
-            },
-        }) {
-        _iov.reserve(1 + niov);
-        _iov.push_back({
-            .iov_base = &_request,
-            .iov_len = sizeof(_request),
-        });
-        for (unsigned int i = 0; i < niov; ++i) {
-            _iov.push_back(iov[i]);
+        BackendOpWriteBase(
+            backend, cid, "pwritev", size, offset, sync, false, trace_event,
+            epoch, data_hash
+        ) {
+        const size_t total_iov = size_t{1} + niov;
+        iovec* dst = _inline_iov;
+        if (total_iov > kInlineIov) {
+            _heap_iov.resize(total_iov);
+            dst = _heap_iov.data();
         }
-        _msg = {
-            .msg_name = nullptr,
-            .msg_namelen = 0,
-            .msg_iov = _iov.data(),
-            .msg_iovlen = static_cast<decltype(_msg.msg_iovlen)>(_iov.size()),
-            .msg_control = nullptr,
-            .msg_controllen = 0,
-            .msg_flags = 0,
-        };
-    }
-
-    const msghdr* request_msg() const noexcept { return &_msg; }
-
-    size_t request_size() const noexcept override {
-        return sizeof(_request) + _request.payload.len;
-    }
-
-    size_t
-    response_head_cb(const RawstorFrameResponse* response, int error) override {
-        RAWSTD_TRACE_EVENT_MESSAGE(_trace_event, "error = %d\n", error);
-
-        if (!error) {
-            error = validate_response(response);
+        dst[0] = {.iov_base = &_request, .iov_len = sizeof(_request)};
+        if (niov > 0) {
+            std::memcpy(dst + 1, iov, niov * sizeof(iovec));
         }
-
-        if (!error) {
-            error = validate_cmd(response->head.cmd, RAWSTOR_CMD_WRITE);
-        }
-
-        _dispatch(
-            !error && response != nullptr ? response->body.res : 0, error
-        );
-
-        // A write response never carries a body, regardless of error.
-        return 0;
+        _set_iov(dst, total_iov);
     }
 };
 
@@ -750,21 +730,41 @@ rawstd::Task<size_t> Backend::preadv(
     co_return co_await *op;
 }
 
-rawstd::Task<size_t> Backend::pwrite(
-    const void* buf, size_t size, uint64_t offset, bool sync, uint64_t epoch
+rawstd::Task<size_t> Backend::_send_write(
+    const std::shared_ptr<wire::BackendOp>& op, const msghdr* msg,
+    const rawstd::TraceEvent& trace_event
 ) {
-    return _pwrite(buf, size, offset, sync, epoch, false);
+    _add_op(op);
+
+    try {
+        size_t result = co_await _sendmsg(msg, RAWSTD_MSG_NOSIGNAL);
+        RAWSTD_TRACE_EVENT_MESSAGE(
+            trace_event, "%zu of %zu\n", result, op->request_size()
+        );
+        op->request_cb(validate_result(op->request_size(), result));
+    } catch (const std::system_error& e) {
+        op->request_cb(e.code().value());
+    }
+
+    co_return co_await *op;
+}
+
+rawstd::Task<size_t> Backend::pwrite(
+    const void* buf, size_t size, uint64_t offset, bool sync, uint64_t epoch,
+    std::optional<uint64_t>* hash_cache
+) {
+    return _pwrite(buf, size, offset, sync, epoch, false, hash_cache);
 }
 
 rawstd::Task<size_t> Backend::resync_pwrite(
     const void* buf, size_t size, uint64_t offset, bool sync, uint64_t epoch
 ) {
-    return _pwrite(buf, size, offset, sync, epoch, true);
+    return _pwrite(buf, size, offset, sync, epoch, true, nullptr);
 }
 
 rawstd::Task<size_t> Backend::_pwrite(
     const void* buf, size_t size, uint64_t offset, bool sync, uint64_t epoch,
-    bool resync
+    bool resync, std::optional<uint64_t>* hash_cache
 ) {
 #ifdef RAWSTOR_WITH_RDMA
     if (auto rdma = _rdma_session(size)) {
@@ -776,29 +776,18 @@ rawstd::Task<size_t> Backend::_pwrite(
         size, offset, sync
     );
 
+    const uint64_t data_hash =
+        cached_hash(hash_cache, [&] { return hash(buf, size); });
     std::shared_ptr<BackendOpWrite> op = std::make_shared<BackendOpWrite>(
         std::static_pointer_cast<Backend>(shared_from_this()), _next_cid(), buf,
-        size, offset, sync, trace_event, epoch, resync
+        size, offset, sync, trace_event, epoch, resync, data_hash
     );
-    _add_op(op);
-
-    try {
-        size_t result =
-            co_await _sendmsg(op->request_msg(), RAWSTD_MSG_NOSIGNAL);
-        RAWSTD_TRACE_EVENT_MESSAGE(
-            trace_event, "%zu of %zu\n", result, op->request_size()
-        );
-        op->request_cb(validate_result(op->request_size(), result));
-    } catch (const std::system_error& e) {
-        op->request_cb(e.code().value());
-    }
-
-    co_return co_await *op;
+    co_return co_await _send_write(op, op->request_msg(), trace_event);
 }
 
 rawstd::Task<size_t> Backend::pwritev(
     const iovec* iov, unsigned int niov, size_t size, uint64_t offset,
-    bool sync, uint64_t epoch
+    bool sync, uint64_t epoch, std::optional<uint64_t>* hash_cache
 ) {
 #ifdef RAWSTOR_WITH_RDMA
     if (auto rdma = _rdma_session(size)) {
@@ -810,24 +799,13 @@ rawstd::Task<size_t> Backend::pwritev(
         size, offset, sync
     );
 
+    const uint64_t data_hash =
+        cached_hash(hash_cache, [&] { return hash(iov, niov); });
     std::shared_ptr<BackendOpWriteV> op = std::make_shared<BackendOpWriteV>(
         std::static_pointer_cast<Backend>(shared_from_this()), _next_cid(), iov,
-        niov, size, offset, sync, trace_event, epoch
+        niov, size, offset, sync, trace_event, epoch, data_hash
     );
-    _add_op(op);
-
-    try {
-        size_t result =
-            co_await _sendmsg(op->request_msg(), RAWSTD_MSG_NOSIGNAL);
-        RAWSTD_TRACE_EVENT_MESSAGE(
-            trace_event, "%zu of %zu\n", result, op->request_size()
-        );
-        op->request_cb(validate_result(op->request_size(), result));
-    } catch (const std::system_error& e) {
-        op->request_cb(e.code().value());
-    }
-
-    co_return co_await *op;
+    co_return co_await _send_write(op, op->request_msg(), trace_event);
 }
 
 rawstd::Task<size_t>

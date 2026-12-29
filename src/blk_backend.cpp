@@ -539,7 +539,8 @@ rawstd::Task<size_t> Backend::preadv(
 }
 
 rawstd::Task<size_t> Backend::pwrite(
-    const void* buf, size_t size, uint64_t offset, bool sync, uint64_t
+    const void* buf, size_t size, uint64_t offset, bool sync, uint64_t,
+    std::optional<uint64_t>*
 ) {
 
     rawstd_debug(
@@ -570,7 +571,7 @@ rawstd::Task<size_t> Backend::resync_pwrite(
 
 rawstd::Task<size_t> Backend::pwritev(
     const iovec* iov, unsigned int niov, size_t size, uint64_t offset,
-    bool sync, uint64_t epoch
+    bool sync, uint64_t epoch, std::optional<uint64_t>*
 ) {
     (void)epoch;
     rawstd_debug(
