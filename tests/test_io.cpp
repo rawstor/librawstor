@@ -2132,6 +2132,74 @@ rawstd::Task<void> read_then_read_again(
     }
 }
 
+TEST(OstIOTest, closing_metadata_connection_drains_an_unanswered_meta) {
+    rawstor::tests::Server server(8892, 256);
+    std::atomic<bool> requested(false);
+    server.accept("metadata connection");
+    rawstor::tests::serve_handshake(server);
+    server.read("unanswered META", sizeof(RawstorFrameBasic), [&](const void*) {
+        requested = true;
+    });
+    server.wait_close("metadata connection closed");
+
+    const std::string written = "unrelated connection remains writable";
+    rawstor::tests::Server data_server(8893, 256);
+    rawstor::tests::Session data_session(data_server);
+    data_session.cmd_write(RAWSTOR_MAGIC, 0, written.size());
+    data_session.cmd_read(RAWSTOR_MAGIC, 1, written.data(), written.size());
+    auto queue = rawio::Queue::create(32);
+    auto finish = [&]<typename T>(rawstd::Task<T> task) -> T {
+        while (!task.done()) {
+            queue->wait_timeout(100);
+        }
+        return task.get();
+    };
+    auto data = finish(
+        rawstor::Backend::create(
+            *queue, rawstd::URI(rawstor::tests::loc("ost", 8893)), false
+        )
+    );
+    RawstdUUID id{};
+    ASSERT_EQ(
+        rawstd_uuid_from_string(&id, "00000000-0000-7000-8000-00000000010b"), 0
+    );
+    auto observer = finish(
+        rawstor::Backend::create(
+            *queue, rawstd::URI(rawstor::tests::loc("ost", 8892)), false
+        )
+    );
+    const RawstdUUID version_id{};
+    auto pending = observer->meta(id, 0, version_id);
+    const auto until =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!requested && std::chrono::steady_clock::now() < until) {
+        try {
+            queue->wait_timeout(20);
+        } catch (const std::system_error& e) {
+            if (e.code().value() != ETIME) {
+                throw;
+            }
+        }
+    }
+    EXPECT_TRUE(requested);
+    EXPECT_FALSE(pending.done());
+    finish(observer->close());
+    try {
+        finish(std::move(pending));
+        ADD_FAILURE() << "unanswered META succeeded";
+    } catch (const std::system_error& e) {
+        EXPECT_EQ(e.code().value(), ECONNABORTED);
+    }
+    EXPECT_EQ(
+        finish(data->pwrite(written.data(), written.size(), 0, false, 0)),
+        written.size()
+    );
+    std::string read(written.size(), '\0');
+    EXPECT_EQ(finish(data->pread(read.data(), read.size(), 0, 0)), read.size());
+    EXPECT_EQ(read, written);
+    finish(data->close());
+}
+
 // Cancelling the queue under a pending OST read fails it with ECANCELED;
 // a read its caller issues in response must fail too rather than wait
 // forever on a receive pump that has already stopped.
