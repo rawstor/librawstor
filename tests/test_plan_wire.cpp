@@ -1980,6 +1980,58 @@ TEST_F(ExecutorTest, a_copy_left_behind_is_released_by_the_next_run) {
     run(*_queue, mds->close());
 }
 
+// A release can temporarily keep the only destination unavailable.
+TEST_F(ExecutorTest, a_pending_copy_release_is_retried_before_placing_again) {
+    allocate_new();
+    decide(_old, RAWSTOR_OBJECT_PHASE_ADD, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    decide(_new, RAWSTOR_OBJECT_PHASE_ADD, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    auto mds =
+        run(*_queue,
+            rawstor::Slot::create(*_queue, rawstd::URI(_env.location())));
+    RawstdUUIDString uuid;
+    rawstd_uuid_to_string(&_id, &uuid);
+    const auto chunk_data = _dir.path() / uuid / "0" / "data";
+    const auto saved = _dir.path() / "saved-data";
+    std::filesystem::rename(chunk_data, saved);
+    std::filesystem::create_directory(chunk_data);
+    rawstor::ChunkMove executor(*_queue, rawstd::URI(_env.location()), _plan);
+    ASSERT_TRUE(run(*_queue, executor.abort()));
+    run(*_queue, mds->operation_finish(_id, _operation_id));
+    ASSERT_EQ(run(*_queue, mds->plan_releases(_id)).size(), 1u);
+    rawstor::Target target(rawstd::URI::uriv(object().c_str()));
+    const auto single =
+        run(*_queue,
+            target.migrate(*_queue, _old.str(), _new.str(), 1, 1, {}, {}));
+    EXPECT_EQ(single.failed, std::vector<uint64_t>{0});
+    EXPECT_EQ(single.moved, 0u);
+    unsigned cancel_checks = 0;
+    auto stop = [&]() { return ++cancel_checks >= 3; };
+    const auto stopped =
+        run(*_queue,
+            target.migrate(*_queue, _old.str(), _new.str(), 1, 3, stop, {}));
+    EXPECT_TRUE(stopped.failed.empty());
+    EXPECT_EQ(stopped.left, 1u);
+    EXPECT_EQ(stopped.moved, 0u);
+    EXPECT_EQ(run(*_queue, mds->plan_releases(_id)).size(), 1u);
+    unsigned checks = 0;
+    auto cancelled = [&]() {
+        if (++checks == 2) {
+            std::filesystem::remove(chunk_data);
+            std::filesystem::rename(saved, chunk_data);
+        }
+        return false;
+    };
+    const auto result = run(
+        *_queue,
+        target.migrate(*_queue, _old.str(), _new.str(), 1, 3, cancelled, {})
+    );
+    EXPECT_TRUE(result.failed.empty());
+    EXPECT_EQ(result.moved, 1u);
+    EXPECT_TRUE(run(*_queue, mds->plan_releases(_id)).empty());
+    EXPECT_EQ(read(*_queue, object()), "before");
+    run(*_queue, mds->close());
+}
+
 // A version is read only: neither operation changes the live object through it.
 TEST_F(ExecutorTest, a_target_bound_to_a_version_is_not_changed) {
     RawstdUUIDString version;
