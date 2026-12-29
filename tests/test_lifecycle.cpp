@@ -1,5 +1,6 @@
 #include "server.hpp"
 #include "session.hpp"
+#include "slot.hpp"
 #include "tmp_dir.hpp"
 
 #include "opts.h"
@@ -1014,6 +1015,32 @@ TEST(OstLifecycleTest, create_spec_remove) {
         ssize_t res = target_remove(*queue, target);
         EXPECT_EQ(res, 0);
     }
+}
+
+TEST(OstLifecycleTest, release_reconnects_after_a_lost_response) {
+    rawstor::tests::Server server(8755, 256);
+    {
+        rawstor::tests::Session session(server);
+        session.cmd_release_request();
+    }
+    {
+        rawstor::tests::Session session(server);
+        session.cmd_release(RAWSTOR_MAGIC, 0, 0);
+    }
+    auto queue = rawio::Queue::create(16);
+    auto finish = [&]<typename T>(rawstd::Task<T> task) -> T {
+        while (!task.done()) {
+            queue->wait();
+        }
+        return task.get();
+    };
+    auto slot = finish(
+        rawstor::Slot::create(
+            *queue, rawstd::URI(rawstor::tests::loc("ost", 8755))
+        )
+    );
+    EXPECT_NO_THROW(finish(slot->release({}, 0, {})));
+    finish(slot->close());
 }
 
 // A bound version's META asks the far end about that version: the

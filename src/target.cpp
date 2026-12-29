@@ -1332,7 +1332,9 @@ rawstd::Task<void> release_leftovers(
                 queue, rawstor::mds::slot_location(release.slot)
             );
             try {
-                co_await member->release(id, release.offset, release.plan_id);
+                co_await member->release(
+                    id, release.offset, release.plan_id, false
+                );
             } catch (const std::system_error& e) {
                 if (e.code().value() != ENOENT) {
                     throw;

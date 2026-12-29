@@ -302,7 +302,7 @@ ChunkMove::_release_leftover(Member& member, const uint8_t (&held_plan)[16]) {
         }
         try {
             co_await member.slot->release(
-                _plan.object_id, _plan.offset, release.plan_id
+                _plan.object_id, _plan.offset, release.plan_id, false
             );
         } catch (const std::system_error& e) {
             if (e.code().value() != ENOENT) {
@@ -613,7 +613,7 @@ rawstd::Task<void> ChunkMove::_release() {
         bool done = false;
         try {
             co_await member.slot->release(
-                _plan.object_id, _plan.offset, _plan.plan_id
+                _plan.object_id, _plan.offset, _plan.plan_id, false
             );
             done = true;
         } catch (const std::system_error& e) {
@@ -728,7 +728,7 @@ rawstd::Task<bool> ChunkMove::abort() {
                 bool done = false;
                 try {
                     co_await member.slot->release(
-                        _plan.object_id, _plan.offset, _plan.plan_id
+                        _plan.object_id, _plan.offset, _plan.plan_id, false
                     );
                     done = true;
                 } catch (const std::system_error& e) {

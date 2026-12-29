@@ -1528,10 +1528,10 @@ rawstd::Task<bool> Slot::remove_owed(
         }
         MetaCache::Write write(_meta_cache.get(), id, offset);
         try {
-            co_await _with_retry(
-                func_name, trace_event, &Backend::remove, new_idempotency_key(),
-                id, offset
-            );
+            // Leave a failed deletion owed for a later cleanup pass. Retrying
+            // under the record lock blocks sessions that must close it.
+            auto backend = _get_backend();
+            co_await backend->remove(new_idempotency_key(), id, offset);
         } catch (const std::system_error& e) {
             if (e.code().value() != ENOENT) {
                 throw;
@@ -1547,7 +1547,7 @@ rawstd::Task<bool> Slot::remove_owed(
 }
 
 rawstd::Task<void> Slot::release(
-    const RawstdUUID& id, uint64_t offset, const RawstdUUID& plan_id
+    const RawstdUUID& id, uint64_t offset, const RawstdUUID& plan_id, bool retry
 ) {
     OperationGuard operation(*this);
 
@@ -1561,10 +1561,21 @@ rawstd::Task<void> Slot::release(
             co_await _lock_copy_state(id, offset);
         RecordLockGuard guard{member->record};
         MetaCache::Write write(_meta_cache.get(), id, offset);
-        co_await _with_retry(
-            func_name, trace_event, &Backend::release, new_idempotency_key(),
-            id, offset, plan_id
-        );
+        auto backend = _get_backend();
+        if (retry) {
+            // Callers without durable release debt need bounded recovery
+            // before they finish the operation that owns this copy.
+            co_await _with_retry(
+                func_name, trace_event, &Backend::release,
+                new_idempotency_key(), id, offset, plan_id
+            );
+        } else {
+            // Do not retry a local deletion while its sessions wait for the
+            // record lock. The caller keeps failed cleanup pending.
+            co_await backend->release(
+                new_idempotency_key(), id, offset, plan_id
+            );
+        }
         _copy_state(id, offset, true);
         _finish(t_call);
     } catch (...) {

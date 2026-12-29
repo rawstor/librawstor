@@ -320,9 +320,12 @@ public:
     rawstd::Task<void> remove(const RawstdUUID& id, uint64_t offset);
 
     // remove() bounded by a plan (Backend::release()), under the lock of the
-    // copy's record.
-    rawstd::Task<void>
-    release(const RawstdUUID& id, uint64_t offset, const RawstdUUID& plan_id);
+    // copy's record. Cleanup with durable release debt can disable retries
+    // so open sessions can advance before a later cleanup pass.
+    rawstd::Task<void> release(
+        const RawstdUUID& id, uint64_t offset, const RawstdUUID& plan_id,
+        bool retry = true
+    );
 
     rawstd::Task<std::vector<RawstdUUID>>
     list_versions(const RawstdUUID& id, uint64_t offset);

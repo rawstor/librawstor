@@ -4205,6 +4205,85 @@ TEST(MirrorResyncTest, a_round_leaving_no_quorum_keeps_the_copies_of_its_set) {
     object_close(queue, object);
 }
 
+// A failed conditional deletion leaves its debt for a fresh cleanup pass.
+TEST(FileMetaTest, a_failed_release_leaves_the_copy_for_the_next_cleanup) {
+    Queue setup(16);
+    Members members(1, "00000000-0000-7000-8000-00000000010b");
+    RawstorObjectSpec spec{
+        .size = 1ull << 20,
+        .width = 1,
+        .chunk_size = 0,
+        .stripe_width = 0,
+        .failure_domain = 0,
+    };
+    ASSERT_EQ(target_create(setup, members.target_all(), spec), 0);
+    // A directory at the data pathname makes unlink fail without changing
+    // the metadata needed by another session's configuration round.
+    fs::remove(members.dat(0));
+    fs::create_directory(members.dat(0));
+    RawstorOpts opts{};
+    opts.io_attempts = 2;
+    opts.io_retry_backoff_base = 1;
+    opts.io_retry_backoff_max = 1;
+    ASSERT_EQ(rawstor_opts_initialize(&opts), 0);
+    struct Restore {
+        ~Restore() { rawstor_opts_initialize(nullptr); }
+    } restore;
+    auto queue = rawio::Queue::create(16);
+    auto finish = [&]<typename T>(rawstd::Task<T> task) -> T {
+        while (!task.done()) {
+            queue->wait();
+        }
+        return task.get();
+    };
+    const std::string target = members.target(0);
+    rawstd::URI location(target.substr(0, target.rfind('/')));
+    auto slot = finish(rawstor::Slot::create(*queue, location));
+    RawstdUUID id{};
+    ASSERT_EQ(
+        rawstd_uuid_from_string(&id, "00000000-0000-7000-8000-00000000010b"), 0
+    );
+    auto writer = finish(rawstor::Slot::create(*queue, location));
+    const auto before = finish(writer->meta(id, 0)).front();
+    const RawstorObjectBallot ballot{
+        std::max(before.promised.counter, before.accepted.counter) + 1, 7
+    };
+    RawstorObjectMeta promised{};
+    std::unique_ptr<rawstd::Task<bool>> prepare;
+    unsigned checks = 0;
+    auto owed = [&]() -> rawstd::Task<bool> {
+        if (++checks == 1) {
+            // This round waits on the removal attempt's record lock.
+            prepare = std::make_unique<rawstd::Task<bool>>(
+                writer->sync_prepare(id, 0, ballot, promised)
+            );
+            co_return true;
+        }
+        co_return false;
+    };
+    rawstor::tests::ScopedStderrCapture capture;
+    try {
+        finish(slot->remove_owed(id, 0, owed));
+        ADD_FAILURE() << "removal unexpectedly succeeded";
+    } catch (const std::system_error& e) {
+        EXPECT_TRUE(e.code().value() == EISDIR || e.code().value() == EPERM);
+    }
+    EXPECT_EQ(checks, 1u);
+    EXPECT_EQ(capture.take().find("retrying..."), std::string::npos);
+    ASSERT_NE(prepare, nullptr);
+    EXPECT_TRUE(finish(std::move(*prepare)));
+    EXPECT_TRUE(fs::exists(members.meta(0)));
+    EXPECT_FALSE(finish(slot->remove_owed(id, 0, owed)));
+    EXPECT_EQ(checks, 2u);
+    fs::remove(members.dat(0));
+    std::ofstream(members.dat(0)) << "data";
+    auto still_owed = []() -> rawstd::Task<bool> { co_return true; };
+    EXPECT_TRUE(finish(slot->remove_owed(id, 0, still_owed)));
+    EXPECT_FALSE(fs::exists(members.meta(0)));
+    finish(writer->close());
+    finish(slot->close());
+}
+
 // A copy created where a removed one was starts clean: the epoch of the old
 // one, which a session still holds, does not fence the new one.
 TEST(FileMetaTest, a_new_copy_does_not_inherit_the_epoch_of_the_old_one) {
