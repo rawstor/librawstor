@@ -5344,6 +5344,33 @@ TEST_F(PlanTest, the_mds_releases_the_copies_left_on_its_own_witness) {
     EXPECT_EQ(releases_of(store, plan).size(), 1u);
 }
 
+TEST_F(ObjectStoreTest, reconstruct_preserves_system_objects) {
+    ObjectStore& store = make_store();
+    const Topology hosts = make_hosts(3);
+    std::vector<RawstdUUID> ost_ids;
+    std::vector<std::string> ost_locs;
+    for (const TopologyOST& ost : hosts.osts()) {
+        store.register_ost(registration_of(ost));
+        ost_ids.push_back(ost.id);
+        ost_locs.push_back(ost.location);
+    }
+
+    const RawstdUUID sys_id = make_id();
+    store.register_system_objects({
+        rawstor::mdsserver::SystemObjectSpec{sys_id, 4096, ost_ids, ost_locs},
+    });
+    EXPECT_EQ(errno_of([&] { store.remove(make_id(), sys_id); }), EPERM);
+
+    // Reconstruct from an empty scan wipes client objects but must preserve
+    // registered system objects and their removal protection.
+    store.reconstruct({});
+    const ObjectLayout layout = store.open(sys_id, RawstdUUID{});
+    EXPECT_EQ(layout.descriptor.logical_size, 4096u);
+    EXPECT_EQ(layout.chunks.size(), 1u);
+    EXPECT_EQ(layout.chunks[0].size(), 3u);
+    EXPECT_EQ(errno_of([&] { store.remove(make_id(), sys_id); }), EPERM);
+}
+
 TEST_F(ObjectStoreTest, postgres_advisory_lock_alive_checks_pg_locks) {
 #ifndef RAWSTOR_WITH_LIBPQ
     GTEST_SKIP() << "PostgreSQL backend not compiled";
@@ -5406,6 +5433,72 @@ TEST_F(ObjectStoreTest, list_locations_unlimited_works_on_all_backends) {
     const std::vector<TopologyOST> all = store.list_locations(token, 0);
     EXPECT_EQ(all.size(), 3u);
     EXPECT_TRUE(rawstd_uuid_is_nil(&token));
+}
+
+TEST_F(ObjectStoreTest, authorize_witness_remove_witness_commits_under_tls) {
+    ObjectStore& store = make_store();
+    RawstdUUID account = make_id();
+    RawstdUUID object = make_id();
+    RawstorObjectSpec spec{};
+    spec.size = 4096;
+    spec.width = 2;
+    store.create_witness(account, object, 0, spec);
+
+    rawtls::SpiffeId admin("spiffe://cluster.example/admin/ops");
+    {
+        auto access =
+            store.authorize_witness(&admin, RAWSTOR_CMD_RELEASE, object, 0);
+        store.remove_witness(object, 0);
+    }
+
+    // Must actually be deleted (not rolled back with auth_tx on PG).
+    try {
+        (void)store.witness_meta(object, 0);
+        FAIL() << "expected ENOENT";
+    } catch (const std::system_error& e) {
+        EXPECT_EQ(e.code().value(), ENOENT);
+    }
+}
+
+TEST_F(ObjectStoreTest, concurrent_sync_prepare_preserves_monotonic_ballot) {
+    ObjectStore& store = make_store();
+    RawstdUUID account = make_id();
+    RawstdUUID object = make_id();
+    RawstorObjectSpec spec{};
+    spec.size = 4096;
+    spec.width = 2;
+    store.create_witness(account, object, 0, spec);
+
+    constexpr int nthreads = 4;
+    constexpr int iters = 25;
+    std::vector<std::thread> workers;
+    workers.reserve(nthreads);
+    std::atomic<uint64_t> max_promised{0};
+    for (int t = 0; t < nthreads; ++t) {
+        workers.emplace_back([&, t] {
+            for (int i = 1; i <= iters; ++i) {
+                RawstorObjectBallot b{
+                    static_cast<uint64_t>(i), static_cast<uint64_t>(t + 1)
+                };
+                bool ok = false;
+                RawstorObjectMeta meta = store.sync_prepare(object, 0, b, ok);
+                if (ok) {
+                    uint64_t prev = max_promised.load();
+                    while (prev < meta.promised.counter &&
+                           !max_promised.compare_exchange_weak(
+                               prev, meta.promised.counter
+                           )) {
+                    }
+                }
+            }
+        });
+    }
+    for (auto& w : workers) {
+        w.join();
+    }
+    RawstorObjectMeta final_meta = store.witness_meta(object, 0);
+    EXPECT_EQ(final_meta.promised.counter, static_cast<uint64_t>(iters));
+    EXPECT_EQ(final_meta.promised.proposer, static_cast<uint64_t>(nthreads));
 }
 
 TEST_F(ObjectStoreTest, database_validate_rejects_malformed_postgres_uri) {
