@@ -33,7 +33,8 @@ class TestReadOnly(unittest.TestCase):
         self.getro_status = 0
         self.mounted = set()
         self.run = self.patch(node, "_run", side_effect=self.host)
-        self.attach = self.patch(device, "attach", return_value="/dev/vda")
+        self.attach = self.patch(device, "staged_attachment")
+        self.attach.return_value.__enter__.return_value = "/dev/vda"
         self.patch(node, "_fstype", return_value="ext4")
 
     def patch(self, obj, name, **kwargs):

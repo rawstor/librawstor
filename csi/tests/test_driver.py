@@ -420,6 +420,8 @@ class TestStage(unittest.TestCase):
             r = mock.Mock(returncode=0, stdout="", stderr="")
             if args[0] == "mountpoint":
                 r.returncode = 1
+            elif args[0] == "blockdev":
+                r.stdout = "1\n"
             return r
 
         cap = mount_cap()
@@ -429,7 +431,8 @@ class TestStage(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, \
                 mock.patch.object(node, "_run", run), \
                 mock.patch.object(node, "_fstype", lambda n: ""), \
-                mock.patch.object(device, "attach", lambda *a, **k: "/dev/vda"):
+                mock.patch.object(device, "staged_attachment") as attachment:
+            attachment.return_value.__enter__.return_value = "/dev/vda"
             req = pb.NodeStageVolumeRequest(
                 volume_id="v", staging_target_path=d,
                 volume_capability=cap)

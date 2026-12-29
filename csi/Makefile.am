@@ -18,6 +18,8 @@ SOURCES = $(WHEEL_SOURCES) \
     config.py \
     deploy/rawstor-csi.yaml \
     tests/__init__.py \
+    tests/test_attachment_cleanup.py \
+    tests/test_blank.py \
     tests/test_capacity.py \
     tests/test_driver.py \
     tests/test_node_expand.py \

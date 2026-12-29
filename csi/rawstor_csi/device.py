@@ -148,11 +148,35 @@ def attach(vid, *, insecure=False, extra_args=()):
         return _attach(vid, insecure, extra_args)
 
 
-def _attach(vid, insecure, extra_args):
+@contextlib.contextmanager
+def staged_attachment(vid, *, insecure=False, extra_args=()):
+    """Keep an attachment locked through staging, rolling back a failed stage.
+
+    A running backend or an existing vDPA device may serve other staging paths
+    and is never detached on failure. Activation failures retain ownership:
+    systemd may still restart the backend after the start command fails.
+    """
+    with _locked(vid):
+        _check_owner(vid)
+        state = _state(vid)
+        if state is None:
+            raise DeviceError(f"cannot query {_unit(vid)}.service")
+        reused = state in RUNNING or os.path.isdir(_vdpa_dir(vid))
+        node = _attach(vid, insecure, extra_args, state=state)
+        try:
+            yield node
+        except BaseException:
+            if not reused:
+                _detach(vid)
+            raise
+
+
+def _attach(vid, insecure, extra_args, *, state=None):
     _check_owner(vid)
     _set_owner(vid)
     started = False
-    state = _state(vid)
+    if state is None:
+        state = _state(vid)
     if state is None:
         raise DeviceError(f"cannot query {_unit(vid)}.service")
     if state not in RUNNING:

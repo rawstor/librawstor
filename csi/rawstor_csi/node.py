@@ -5,7 +5,7 @@ import subprocess
 import grpc
 
 from . import device
-from .controller import MULTI_NODE_READER, READ_ONLY, check_capabilities
+from .controller import READ_ONLY, check_capabilities
 from .proto import pb, pb_grpc
 
 BLOCK_FILE = "device"
@@ -43,17 +43,24 @@ def _check_block_mode(path, readonly):
 
 
 def _blank(node):
-    """Whether the first and last MiB of the device are all zeros. Raises if
-    the device cannot be read: then nothing is known about its content."""
+    """Read every byte before allowing a signature-less device to be formatted.
+    Short reads and read failures leave its contents unknown, never blank.
+    """
     name = os.path.basename(node)
     with open(f"/sys/class/block/{name}/size") as f:
         size = int(f.read()) * 512
-    span = min(1 << 20, size)
+    if size <= 0:
+        return False
     with open(node, "rb") as f:
-        head = f.read(span)
-        f.seek(max(size - span, 0))
-        tail = f.read(span)
-    return not any(head) and not any(tail)
+        remaining = size
+        while remaining:
+            data = f.read(min(1 << 20, remaining))
+            if not data:
+                raise OSError("short read while checking unformatted device")
+            if any(data):
+                return False
+            remaining -= len(data)
+    return True
 
 
 def _fstype(node):
@@ -65,8 +72,8 @@ def _fstype(node):
         return r.stdout.strip()
     if r.returncode not in (0, 2):
         raise RuntimeError(f"cannot probe {node}: {r.stderr.strip()}")
-    # blkid also exits 2 when it cannot read the device, so a device is only
-    # taken as empty when it reads and its ends are zero.
+    # blkid also exits 2 when it cannot read the device. Formatting requires
+    # a successful scan of the entire device with no nonzero bytes.
     try:
         blank = _blank(node)
     except OSError as e:
@@ -110,43 +117,36 @@ class Node(pb_grpc.NodeServicer):
         if reader:
             args.append("--readonly")
         try:
-            node = device.attach(
-                request.volume_id, insecure=self._insecure,
-                extra_args=args)
-            # attach can reuse a running backend without applying args.
-            # Reject incompatible modes instead of changing shared state.
-            _check_block_mode(node, reader)
-            if cap.HasField("block"):
-                # The staging path is a directory; the device is bound onto a
-                # file inside it, which publish binds in turn.
-                os.makedirs(stage, exist_ok=True)
-                bound = os.path.join(stage, BLOCK_FILE)
-                if not _mounted(bound):
-                    if not os.path.exists(bound):
-                        open(bound, "a").close()
-                    self._check(_run("mount", "--bind", node, bound))
-            else:
-                os.makedirs(stage, exist_ok=True)
-                if not _mounted(stage):
-                    fstype = cap.mount.fs_type or "ext4"
-                    mode = cap.access_mode.mode
-                    if not _fstype(node):
-                        if mode == MULTI_NODE_READER:
-                            # Several nodes can stage a blank volume at once
-                            # and nothing orders their formats.
-                            raise RuntimeError(
-                                "the volume has no file system; make one "
-                                "from a single node first")
-                        self._check(_run("mkfs." + fstype, node))
-                    opts = list(cap.mount.mount_flags)
-                    if reader:
-                        # No journal replay: a reader must not write.
-                        opts += ["ro", NO_REPLAY[fstype]]
-                        opts = list(dict.fromkeys(opts))
-                    cmd = ["mount", "-t", fstype]
-                    if opts:
-                        cmd += ["-o", ",".join(opts)]
-                    self._check(_run(*cmd, node, stage))
+            with device.staged_attachment(
+                    request.volume_id, insecure=self._insecure,
+                    extra_args=args) as node:
+                # Reused backends must match the requested access mode.
+                _check_block_mode(node, reader)
+                if cap.HasField("block"):
+                    os.makedirs(stage, exist_ok=True)
+                    bound = os.path.join(stage, BLOCK_FILE)
+                    if not _mounted(bound):
+                        if not os.path.exists(bound):
+                            open(bound, "a").close()
+                        self._check(_run("mount", "--bind", node, bound))
+                else:
+                    os.makedirs(stage, exist_ok=True)
+                    if not _mounted(stage):
+                        fstype = cap.mount.fs_type or "ext4"
+                        if not _fstype(node):
+                            if reader:
+                                raise RuntimeError(
+                                    "the volume has no file system; make one "
+                                    "through a writable attachment first")
+                            self._check(_run("mkfs." + fstype, node))
+                        opts = list(cap.mount.mount_flags)
+                        if reader:
+                            opts += ["ro", NO_REPLAY[fstype]]
+                            opts = list(dict.fromkeys(opts))
+                        cmd = ["mount", "-t", fstype]
+                        if opts:
+                            cmd += ["-o", ",".join(opts)]
+                        self._check(_run(*cmd, node, stage))
         except (device.DeviceError, OSError, RuntimeError) as e:
             context.abort(grpc.StatusCode.INTERNAL, str(e))
         return pb.NodeStageVolumeResponse()

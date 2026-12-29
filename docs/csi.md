@@ -152,7 +152,8 @@ programs; the node passes it on to the backend.
   requires an already read-only device, even when requested with a writer
   capability; an existing writable attachment is rejected, not switched to
   read-only underneath other writers. A device is formatted only when `blkid`
-  finds no file system and the device reads as zeros, so a failed probe or
+  finds no file system and every byte of the device reads as zero, so a
+  failed or incomplete probe or
   unknown data on it is refused. Only `ext2`, `ext3`, `ext4` and `xfs` are
   accepted, by the controller and by the node.
 - Volumes are multiples of their chunk size, sized by the request (1 MiB up to

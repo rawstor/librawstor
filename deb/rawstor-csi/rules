@@ -9,7 +9,7 @@ override_dh_auto_configure:
 # pybuild installs everything into python3-rawstor-csi; the two programs
 # belong to their own packages.
 override_dh_auto_install:
-	dh_auto_install
+	dh_auto_install --destdir=debian/python3-rawstor-csi
 	for p in controller node; do \
 	    mkdir -p debian/rawstor-csi-$$p/usr/bin; \
 	    mv debian/python3-rawstor-csi/usr/bin/rawstor-csi-$$p \
