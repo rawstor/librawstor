@@ -16,6 +16,7 @@ WHEEL_SOURCES = \
 
 SOURCES = $(WHEEL_SOURCES) \
     config.py \
+    install.py \
     deploy/rawstor-csi.yaml.in \
     tests/__init__.py \
     tests/test_attachment_cleanup.py \
@@ -48,19 +49,13 @@ $(builddir)/build-stamp: config.py $(builddir)/sources-stamp
 	touch $@
 
 if WITH_CSI
-install-exec-local: $(SOURCES) sources-stamp
-	$(PYTHON) -m pip install \
-	    --no-deps \
-	    --prefix=$(prefix) \
-	    --root=$(DESTDIR) \
-	    $(builddir)/dist/rawstor_csi-*.whl
+install-exec-local: $(builddir)/build-stamp
+	$(PYTHON) $(srcdir)/install.py --root="$(DESTDIR)/" \
+	    --prefix="$(prefix)" --python="$(PYTHON)"
 
 uninstall-local:
-	@echo "Uninstalling python package..."
-	-rm -r $(DESTDIR)$(prefix)/lib/python$(PYTHON_VERSION)/site-packages/rawstor_csi*
-	-rm -r $(DESTDIR)$(prefix)/lib/python$(PYTHON_VERSION)/dist-packages/rawstor_csi*
-	-rm -r $(DESTDIR)$(prefix)/local/lib/python$(PYTHON_VERSION)/site-packages/rawstor_csi*
-	-rm -r $(DESTDIR)$(prefix)/local/lib/python$(PYTHON_VERSION)/dist-packages/rawstor_csi*
+	-rm -rf $(DESTDIR)$(prefix)/lib/rawstor-csi-controller
+	-rm -rf $(DESTDIR)$(prefix)/lib/rawstor-csi-node
 	-rm -f $(DESTDIR)$(prefix)/bin/rawstor-csi-controller
 	-rm -f $(DESTDIR)$(prefix)/bin/rawstor-csi-node
 
@@ -90,7 +85,7 @@ clean-local:
 	    $(builddir)/dist \
 	    $(builddir)/sources-stamp
 	-rm -rf rawstor_csi.egg-info
-	-rm -f rawstor_csi/csi_pb2.py rawstor_csi/csi_pb2_grpc.py
+	-rm -f rawstor_csi/csi_pb2.py rawstor_csi/csi_pb2_grpc.py rawstor_csi/config.py
 
 EXTRA_DIST = $(SOURCES)
 

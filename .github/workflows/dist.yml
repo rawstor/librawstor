@@ -758,10 +758,22 @@ jobs:
         cp ../deb/rawstor-csi/rules debian
         cp COPYING debian/copyright
         dpkg-buildpackage -us -uc -b
-        mv ../python*-rawstor-csi_*.deb ../rawstor-csi-controller_*.deb ../rawstor-csi-node_*.deb ${GITHUB_WORKSPACE}
+        test "$(find .. -maxdepth 1 -name '*.deb' | wc -l)" -eq 2
+        mv ../rawstor-csi-controller_*.deb ../rawstor-csi-node_*.deb ${GITHUB_WORKSPACE}
+    - name: check private runtimes together
+      run: |
+        sudo dpkg --unpack rawstor-csi-controller_*.deb rawstor-csi-node_*.deb
+        for p in controller node; do
+          rawstor-csi-$p --version | grep -v '^unknown$'
+          rawstor-csi-$p --help
+          test -d /usr/lib/rawstor-csi-$p/rawstor_csi
+          if dpkg -L rawstor-csi-$p | grep -E '(site|dist)-packages|dist-info'; then exit 1; fi
+          python3 -c "import sys; sys.path.insert(0, '/usr/lib/rawstor-csi-$p'); from rawstor_csi import main; from rawstor_csi.proto import pb, pb_grpc; assert main.version() != 'unknown'; assert 'rawstor' not in sys.modules"
+        done
+        comm -12 <(dpkg -L rawstor-csi-controller | grep -v '/$' | sort) <(dpkg -L rawstor-csi-node | grep -v '/$' | sort) | while read path; do test -d "$path"; done
     - name: ls
       run: |
-        for i in python*-rawstor-csi_*.deb rawstor-csi-controller_*.deb rawstor-csi-node_*.deb; do \
+        for i in rawstor-csi-controller_*.deb rawstor-csi-node_*.deb; do \
           echo "# $i" >> $GITHUB_STEP_SUMMARY; \
           echo '```' >> $GITHUB_STEP_SUMMARY; \
           dpkg --contents $i >> $GITHUB_STEP_SUMMARY; \
@@ -771,7 +783,6 @@ jobs:
       with:
         name: rawstor-csi-${{ matrix.os }}.deb
         path: |
-          python*-rawstor-csi_*.deb
           rawstor-csi-controller_*.deb
           rawstor-csi-node_*.deb
         if-no-files-found: error
@@ -892,6 +903,20 @@ jobs:
       run: rpmlint ~/rpmbuild/SPECS/rawstor-csi.spec
     - name: rpmbuild
       run: rpmbuild -bb ~/rpmbuild/SPECS/rawstor-csi.spec
+    - name: check private runtimes together
+      shell: bash
+      run: |
+        cd ~/rpmbuild/RPMS/noarch
+        test "$(find . -name '*.rpm' | wc -l)" -eq 2
+        rpm -i --nodeps rawstor-csi-controller-*.rpm rawstor-csi-node-*.rpm
+        for p in controller node; do
+          rawstor-csi-$p --version | grep -v '^unknown$'
+          rawstor-csi-$p --help
+          test -d /usr/lib/rawstor-csi-$p/rawstor_csi
+          if rpm -ql rawstor-csi-$p | grep -E '(site|dist)-packages|dist-info'; then exit 1; fi
+          python3 -c "import sys; sys.path.insert(0, '/usr/lib/rawstor-csi-$p'); from rawstor_csi import main; from rawstor_csi.proto import pb, pb_grpc; assert main.version() != 'unknown'; assert 'rawstor' not in sys.modules"
+        done
+        test -z "$(comm -12 <(rpm -ql rawstor-csi-controller | sort) <(rpm -ql rawstor-csi-node | sort))"
     - name: ls
       run: |
         cd ~/rpmbuild/RPMS/noarch

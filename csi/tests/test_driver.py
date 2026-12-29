@@ -18,6 +18,20 @@ def mount_cap():
             mode=pb.VolumeCapability.AccessMode.SINGLE_NODE_WRITER))
 
 
+class TestPrivateRuntime(unittest.TestCase):
+    def test_version_without_wheel_metadata(self):
+        from rawstor_csi.config import package_version
+
+        with mock.patch("importlib.metadata.version", side_effect=AssertionError):
+            self.assertEqual(main.version(), package_version)
+            self.assertNotEqual(main.version(), "unknown")
+
+    def test_node_server_without_pyrawstor(self):
+        with mock.patch.dict("sys.modules", {"rawstor": None}):
+            server = main.node_server(main.parse_node([]))
+            server.stop(None)
+
+
 class TestDriver(unittest.TestCase):
     def setUp(self):
         self.backend = Backend()

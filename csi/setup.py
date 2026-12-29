@@ -30,6 +30,8 @@ class BuildPy(build_py):
             f"{here}/proto/csi.proto"])
         if rc:
             sys.exit(rc)
+        self.copy_file(os.path.join(here, "config.py"),
+                       os.path.join(out, "config.py"))
         super().run()
 
 

@@ -17,13 +17,10 @@ from .proto import pb_grpc
 
 
 def version():
-    """The version of the installed package, which is the one of the build."""
-    from importlib import metadata
+    """The configure-driven version, also available without wheel metadata."""
+    from .config import package_version
 
-    try:
-        return metadata.version("rawstor-csi")
-    except metadata.PackageNotFoundError:
-        return "unknown"
+    return package_version
 
 
 def _common(prog, desc):

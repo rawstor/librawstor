@@ -58,7 +58,7 @@ group of features shipped together.
 | TLS to the MDS and the OSTs | 1 | ✅ | `RAWSTOR_TLS_*` or `--insecure`, see [TLS](#tls) |
 | The backend of a volume is a systemd unit of the host, restarted by systemd | 1 | ✅ | `rawstor-vduse-UUID.service`, `systemd-run`, `rawstor_csi/device.py` |
 | Kubernetes manifest with RBAC and the sidecars | 1 | ✅ | `csi/deploy/rawstor-csi.yaml` |
-| Packaging: `python3-rawstor-csi`, `rawstor-csi-controller`, `rawstor-csi-node`; `make` and `make test` | 1 | ✅ | `csi/Makefile.am`, `deb/rawstor-csi/`, `rpm/rawstor-csi.spec.in` |
+| Packaging: `rawstor-csi-controller`, `rawstor-csi-node`; `make` and `make test` | 1 | ✅ | `csi/Makefile.am`, `deb/rawstor-csi/`, `rpm/rawstor-csi.spec.in` |
 | Snapshots | 2 | ❌ | — |
 | Cloning and restoring from a snapshot | 2 | ❌ | — |
 | Node topology, accessible topology per volume | 2 | ❌ | — |
@@ -200,11 +200,21 @@ Snapshots, cloning, node topology and volume health.
 
 ## Packaging
 
-Three deb and rpm packages come from `csi/`: `python3-rawstor-csi` with the
-modules (it needs the `python3-rawstor` bindings (`python3.X-rawstor`), `grpcio` and `protobuf` from the
-distribution), `rawstor-csi-controller` and `rawstor-csi-node`, which each hold
-one program and need the modules. The node package also needs `rawstor-vduse`,
-`systemd`, `iproute2` and the tools that make and mount the file systems.
+Two deb and rpm packages come from the common sources in `csi/`:
+`rawstor-csi-controller` and `rawstor-csi-node`. Each owns its launcher in
+`/usr/bin` and its complete private modules in `/usr/lib/rawstor-csi-controller`
+or `/usr/lib/rawstor-csi-node`. They can be installed together or independently;
+there is no shared CSI Python runtime package or CSI module in site-packages.
+Both need the distribution's `grpcio` and `protobuf`. Only the controller needs
+the `python3-rawstor` bindings (`python3.X-rawstor`). The node instead needs
+`rawstor-vduse`, `systemd`, `iproute2` and the tools that make and mount the file
+systems.
+
+`make install` uses the same private layout under the configured prefix, and
+`make uninstall` removes both programs and their private modules. The wheel
+built by `make` remains available for development; it is not a runtime dependency
+of either system package. Both installation methods embed the configure-driven
+version without requiring installed wheel metadata.
 
 ## Tests
 

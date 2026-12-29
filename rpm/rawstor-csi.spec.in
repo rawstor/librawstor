@@ -23,21 +23,13 @@ BuildRequires: python3-protobuf
 Rawstor Container Storage Interface driver.
 
 
-%package -n python@PYTHON_VERSION@-rawstor-csi
-Summary: Rawstor CSI driver, python modules
+%package -n rawstor-csi-controller
+Summary: Rawstor CSI controller
 Requires: python(abi) = @PYTHON_VERSION@
 Requires: python@PYTHON_VERSION@-rawstor >= @PACKAGE_VERSION_MAJOR@.@PACKAGE_VERSION_MINOR@.0
 Requires: python@PYTHON_VERSION@-rawstor < @PACKAGE_VERSION_MAJOR@.@PACKAGE_VERSION_MINOR_NEXT@.0
 Requires: python3-grpcio
 Requires: python3-protobuf
-
-%description -n python@PYTHON_VERSION@-rawstor-csi
-The code shared by rawstor-csi-controller and rawstor-csi-node.
-
-
-%package -n rawstor-csi-controller
-Summary: Rawstor CSI controller
-Requires: python@PYTHON_VERSION@-rawstor-csi = %{version}-%{release}
 
 %description -n rawstor-csi-controller
 Creates, expands and removes the Rawstor objects behind persistent volumes.
@@ -46,7 +38,9 @@ It only reaches the MDS.
 
 %package -n rawstor-csi-node
 Summary: Rawstor CSI node plugin
-Requires: python@PYTHON_VERSION@-rawstor-csi = %{version}-%{release}
+Requires: python(abi) = @PYTHON_VERSION@
+Requires: python3-grpcio
+Requires: python3-protobuf
 Requires: rawstor-vduse
 Requires: systemd
 Requires: iproute
@@ -65,18 +59,18 @@ of every volume runs as a systemd unit of the host.
 %build
 # Configure generates csi/config.py; building the driver does not need librawstor.
 %configure --without-liburing --without-rdma --without-libxxhash --disable-tests
+cd csi
+@PYTHON@ setup.py build
 
 %install
 rm -rf %{buildroot}
 cd csi
-@PYTHON@ -m pip install --no-deps --no-build-isolation --root=%{buildroot} --prefix=%{_prefix} .
-
-%files -n python@PYTHON_VERSION@-rawstor-csi
-%{python3_sitelib}/rawstor_csi
-%{python3_sitelib}/rawstor_csi-*.dist-info
+@PYTHON@ install.py --root=%{buildroot} --prefix=%{_prefix} --python=@PYTHON@
 
 %files -n rawstor-csi-controller
 %{_bindir}/rawstor-csi-controller
+%{_prefix}/lib/rawstor-csi-controller
 
 %files -n rawstor-csi-node
 %{_bindir}/rawstor-csi-node
+%{_prefix}/lib/rawstor-csi-node
