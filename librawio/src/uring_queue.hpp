@@ -37,6 +37,7 @@ public:
         PendingZcNode* prev = nullptr;
         PendingZcNode* next = nullptr;
         void* owner = nullptr;
+        bool finalized = false;
         void (*finalize_before_exit)(void*) noexcept = nullptr;
         void (*destroy)(void*) noexcept = nullptr;
     };

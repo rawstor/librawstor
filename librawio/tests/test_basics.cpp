@@ -552,12 +552,22 @@ TEST(SendmsgZcTest, tcp_delivers_and_releases) {
             }
         }
     }
+    if (!send_done) {
+        queue->cancel(cfd);
+    }
     if (!recv_done) {
         queue->cancel(sfd);
-        while (!recv_done) {
+    }
+    while (!send_done || !recv_done) {
+        try {
             queue->wait_timeout(100);
+        } catch (const std::system_error& e) {
+            if (e.code().value() != ETIME) {
+                throw;
+            }
         }
     }
+    queue.reset();
 
     EXPECT_EQ(send_err, 0);
     EXPECT_EQ(recv_err, 0);
@@ -617,12 +627,22 @@ TEST(SendmsgZcTest, unix_socket_falls_back_and_releases) {
             }
         }
     }
+    if (!send_done) {
+        queue->cancel(sv[0]);
+    }
     if (!recv_done) {
         queue->cancel(sv[1]);
-        while (!recv_done) {
+    }
+    while (!send_done || !recv_done) {
+        try {
             queue->wait_timeout(100);
+        } catch (const std::system_error& e) {
+            if (e.code().value() != ETIME) {
+                throw;
+            }
         }
     }
+    queue.reset();
 
     EXPECT_EQ(send_err, 0);
     EXPECT_EQ(recv_err, 0);
@@ -668,10 +688,14 @@ TEST(SendmsgZcTest, teardown_withholds_unconfirmed_release) {
     ::close(lfd);
     ASSERT_GE(sfd, 0);
 
-    // Peer never reads: fill peer's small receive window so a subsequent large
-    // ZC send stays queued in cfd's TCP write queue with its pages pinned by
-    // the kernel (no IORING_CQE_F_NOTIF).
-    std::vector<unsigned char> payload(256 * 1024, 0x3c);
+    // Peer never reads: first fill sfd's small receive window with plain data
+    // so the subsequent ZC send sits strictly behind a zero TCP receive window
+    // in cfd's write queue, keeping its pages pinned (no IORING_CQE_F_NOTIF)
+    // throughout queue teardown.
+    std::vector<unsigned char> fill(64 * 1024, 0x11);
+    ASSERT_GT(::send(cfd, fill.data(), fill.size(), RAWSTD_MSG_NOSIGNAL), 0);
+
+    std::vector<unsigned char> payload(128 * 1024, 0x3c);
     iovec send_iov{payload.data(), payload.size()};
     msghdr msg{};
     msg.msg_iov = &send_iov;
@@ -699,16 +723,21 @@ TEST(SendmsgZcTest, teardown_withholds_unconfirmed_release) {
         }
     }
 
-    EXPECT_TRUE(send_done);
-    EXPECT_EQ(send_err, 0);
-    EXPECT_GT(sent, 0u);
+    ASSERT_TRUE(send_done);
+    ASSERT_EQ(send_err, 0);
+    ASSERT_GT(sent, 0u);
+    if (release_count != 0) {
+        queue.reset();
+        ::close(cfd);
+        ::close(sfd);
+        GTEST_SKIP() << "kernel copied sendmsg_zc synchronously";
+    }
 
-    // Tear down the queue while the peer still has not read: if the kernel
-    // has not confirmed buffer release via F_NOTIF, teardown must NOT invoke
-    // on_release prematurely.
-    const int released_before_teardown = release_count;
+    // Tear down the queue while the peer still has not read: the kernel cannot
+    // acknowledge the queued ZC pages behind the closed receive window, so
+    // teardown must withhold on_release rather than releasing pinned memory.
     queue.reset();
-    EXPECT_EQ(release_count, released_before_teardown);
+    EXPECT_EQ(release_count, 0);
 
     ::close(cfd);
     ::close(sfd);

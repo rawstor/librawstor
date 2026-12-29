@@ -755,13 +755,27 @@ Queue::~Queue() {
     // before ring exit; payload release callbacks are intentionally NOT fired
     // for completions whose kernel notification never arrived, because the
     // socket may still hold references to their zero-copy pages past ring exit.
+    // Re-scan from _pending_zc_head under _dispatching so resumed continuations
+    // cannot invalidate a saved next pointer.
     if (_pending_zc_head != nullptr) {
         size_t unconfirmed = _pending_zc_notifs;
-        for (PendingZcNode* node = _pending_zc_head; node != nullptr;) {
-            PendingZcNode* next = node->next;
-            node->finalize_before_exit(node->owner);
-            node = next;
+        ++_dispatching;
+        while (true) {
+            PendingZcNode* target = nullptr;
+            for (PendingZcNode* node = _pending_zc_head; node != nullptr;
+                 node = node->next) {
+                if (!node->finalized) {
+                    node->finalized = true;
+                    target = node;
+                    break;
+                }
+            }
+            if (target == nullptr) {
+                break;
+            }
+            target->finalize_before_exit(target->owner);
         }
+        --_dispatching;
         if (unconfirmed > 0) {
             rawstd_warning(
                 "Queue destroyed with %zu unconfirmed zero-copy "
