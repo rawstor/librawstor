@@ -153,6 +153,14 @@ configuration it creates `/run/rawstor-vduse` as `rawstor:rawstor` mode
 no timed cleanup or `RuntimeDirectory=` removal: logs survive backend
 stops and restarts while their kernel devices exist.
 
+After creating a device, the backend retries opening its node for up to
+five seconds while the node appears and udev applies its access rules.
+Only `ENOENT` and `EACCES` are retried; a persistent failure still aborts
+startup with the original error. Opening `/dev/vduse/control` and
+reattaching an existing device do not use this grace period. Missing udev
+rules or incorrect group membership must be fixed, not bypassed by
+relaxing device permissions or running the packaged service as root.
+
 The in-flight directory is fixed at `/run/rawstor-vduse`; there is no
 environment override. It must already exist, must not be a symlink, must
 be owned by the backend's effective UID, and must have no group or other
