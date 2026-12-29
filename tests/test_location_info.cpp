@@ -4,6 +4,7 @@
 
 #include "ports.hpp"
 #include "rawio_sync.hpp"
+#include "tmp_dir.hpp"
 
 #include <rawio/awaitable.hpp>
 #include <rawio/queue.hpp>
@@ -19,7 +20,6 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
-#include <filesystem>
 #include <memory>
 #include <string>
 #include <thread>
@@ -71,12 +71,8 @@ ssize_t target_remove(rawio::Queue& queue, const std::string& target) {
 }
 
 TEST(FileLocationInfoTest, empty_then_used) {
-    std::filesystem::path location_path =
-        std::filesystem::temp_directory_path() / "test_location_info";
-    std::filesystem::create_directories(location_path);
-    std::ostringstream oss;
-    oss << "file://" << location_path.string();
-    rawstd::URI location_uri(oss.str());
+    rawstor::tests::TmpDir location_dir;
+    rawstd::URI location_uri(location_dir.uri());
     std::string location = location_uri.str();
     std::string uuid = "00000000-0000-7000-8000-000000000005";
     std::string target = rawstd::URI(location_uri, uuid).str();
@@ -109,19 +105,11 @@ TEST(FileLocationInfoTest, empty_then_used) {
 }
 
 TEST(FileLocationInfoTest, multi_location_aggregation) {
-    std::filesystem::path location_a_path =
-        std::filesystem::temp_directory_path() / "test_location_info_a";
-    std::filesystem::path location_b_path =
-        std::filesystem::temp_directory_path() / "test_location_info_b";
-    std::filesystem::create_directories(location_a_path);
-    std::filesystem::create_directories(location_b_path);
+    rawstor::tests::TmpDir location_a_dir;
+    rawstor::tests::TmpDir location_b_dir;
 
-    rawstd::URI location_a_uri(
-        (std::ostringstream() << "file://" << location_a_path.string()).str()
-    );
-    rawstd::URI location_b_uri(
-        (std::ostringstream() << "file://" << location_b_path.string()).str()
-    );
+    rawstd::URI location_a_uri(location_a_dir.uri());
+    rawstd::URI location_b_uri(location_b_dir.uri());
     std::string uuid_a = "00000000-0000-7000-8000-000000000006";
     std::string uuid_b = "00000000-0000-7000-8000-000000000007";
     std::string target_a = rawstd::URI(location_a_uri, uuid_a).str();
@@ -167,13 +155,51 @@ TEST(FileLocationInfoTest, multi_location_aggregation) {
     EXPECT_EQ(res, 0);
     EXPECT_EQ(info_b.used, (uint64_t)(3ull << 20) + META_FILE_SIZE);
 
-    // total is capped by the smallest backend.
-    EXPECT_EQ(info.total, std::min(info_a.total, info_b.total));
+    // Live statvfs().f_bavail on the shared temp filesystem can shift by a few
+    // blocks between separate location_info() calls when other processes touch
+    // the filesystem, so assert non-summation here; exact min(total)
+    // aggregation is verified deterministically in
+    // OstLocationInfoTest.multi_location_aggregation.
+    EXPECT_GT(info.total, info.used);
+    EXPECT_LT(info.total, info_a.total + info_b.total);
 
     res = target_remove(*queue, target_a);
     EXPECT_EQ(res, 0);
     res = target_remove(*queue, target_b);
     EXPECT_EQ(res, 0);
+}
+
+TEST(OstLocationInfoTest, multi_location_aggregation) {
+    rawstor::tests::Server server_a(8756, 256);
+    rawstor::tests::Server server_b(8757, 256);
+
+    RawstorLocationInfo info_a{
+        .used = 1ull << 20,
+        .total = 4ull << 30,
+    };
+    RawstorLocationInfo info_b{
+        .used = 3ull << 20,
+        .total = 10ull << 30,
+    };
+
+    {
+        rawstor::tests::Session sa(server_a);
+        sa.cmd_location_info(RAWSTOR_MAGIC, 0, info_a);
+    }
+    {
+        rawstor::tests::Session sb(server_b);
+        sb.cmd_location_info(RAWSTOR_MAGIC, 0, info_b);
+    }
+
+    std::string location = rawstor::tests::loc("ost", 8756) + "," +
+                           rawstor::tests::loc("ost", 8757);
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(4);
+
+    RawstorLocationInfo info = {};
+    ssize_t res = location_info(*queue, location, &info);
+    EXPECT_EQ(res, 0);
+    EXPECT_EQ(info.used, info_b.used);
+    EXPECT_EQ(info.total, info_a.total);
 }
 
 TEST(OstLocationInfoTest, location_info) {
