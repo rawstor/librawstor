@@ -31,6 +31,26 @@ class TestAttachmentCleanup(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
 
+    def test_unstage_holds_lock_before_unmount_and_through_detach(self):
+        with device.staged_attachment(VOLUME):
+            pass
+        with device.unstaged_attachment(VOLUME):
+            self.assert_locked()
+            self.assert_owner()
+            self.assertTrue(os.path.isdir(self.vdpa))
+        self.assertFalse(os.path.isdir(self.vdpa))
+        self.assertFalse(os.path.exists(self.owner))
+
+    def test_failed_unmount_preserves_attachment(self):
+        with device.staged_attachment(VOLUME):
+            pass
+        with self.assertRaisesRegex(RuntimeError, "unmount failed"):
+            with device.unstaged_attachment(VOLUME):
+                self.assert_locked()
+                raise RuntimeError("unmount failed")
+        self.assertTrue(os.path.isdir(self.vdpa))
+        self.assert_owner()
+
     def assert_locked(self):
         path = os.path.join(self.directory.name, UID + ".lock")
         with open(path, "w") as lock:

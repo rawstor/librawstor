@@ -208,6 +208,15 @@ def _attach(vid, insecure, extra_args, *, state=None):
     raise DeviceError("the block device did not appear")
 
 
+@contextlib.contextmanager
+def unstaged_attachment(vid):
+    """Serialize unmount and teardown with staging the same volume."""
+    with _locked(vid):
+        _check_owner(vid)
+        yield
+        _detach(vid)
+
+
 def detach(vid):
     with _locked(vid):
         _detach(vid)

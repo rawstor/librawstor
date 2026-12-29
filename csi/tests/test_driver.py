@@ -219,7 +219,7 @@ class TestNodeUnstage(unittest.TestCase):
             req = pb.NodeUnstageVolumeRequest(
                 volume_id="v", staging_target_path=d)
             with mock.patch.object(node, "_run", run), \
-                    mock.patch.object(device, "detach"):
+                    mock.patch.object(device, "unstaged_attachment"):
                 node.Node("n").NodeUnstageVolume(req, ctx)
             self.assertTrue(os.path.exists(d + "/device"))
 
