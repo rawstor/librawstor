@@ -18,14 +18,16 @@ void Store::Impl::apply_live_overwrite(
             if (!obj.alive_snaps.empty() &&
                 old_birth <= obj.alive_snaps.back()) {
                 uint32_t newest_snap = obj.alive_snaps.back();
-                auto& dl = obj.deadlists[newest_snap];
+                auto* dl =
+                    track_quarantine ? &obj.deadlists[newest_snap] : nullptr;
                 for (uint16_t i = 0; i < old_len; ++i) {
                     obj.history.insert(
                         old_lba + i, old_pba + i, old_birth, obj.cur_gen
                     );
-                    dl.push_back(
-                        {old_lba + i, old_pba + i, old_birth, obj.cur_gen}
-                    );
+                    if (dl)
+                        dl->push_back(
+                            {old_lba + i, old_pba + i, old_birth, obj.cur_gen}
+                        );
                 }
             } else if (track_quarantine) {
                 quarantine_run(old_pba, old_len, staging_idx);
@@ -48,14 +50,16 @@ void Store::Impl::apply_live_discard(
             if (!obj.alive_snaps.empty() &&
                 old_birth <= obj.alive_snaps.back()) {
                 uint32_t newest_snap = obj.alive_snaps.back();
-                auto& dl = obj.deadlists[newest_snap];
+                auto* dl =
+                    track_quarantine ? &obj.deadlists[newest_snap] : nullptr;
                 for (uint16_t i = 0; i < old_len; ++i) {
                     obj.history.insert(
                         old_lba + i, old_pba + i, old_birth, obj.cur_gen
                     );
-                    dl.push_back(
-                        {old_lba + i, old_pba + i, old_birth, obj.cur_gen}
-                    );
+                    if (dl)
+                        dl->push_back(
+                            {old_lba + i, old_pba + i, old_birth, obj.cur_gen}
+                        );
                 }
             } else if (track_quarantine) {
                 quarantine_run(old_pba, old_len, staging_idx);

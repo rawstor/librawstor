@@ -82,37 +82,7 @@ struct Store::Impl::ReplayState {
     std::unordered_set<uint32_t> awaiting_meta;
     std::unordered_map<uint32_t, ObjMetaValue> deferred_obj_metas;
     std::unordered_set<uint32_t> known_generations;
-    std::unordered_set<uint32_t> compacted_history_objs;
 };
-
-template <typename Obj>
-static void rebuild_obj_deadlists(Obj& obj) {
-    obj.deadlists.clear();
-    struct Entry {
-        uint32_t lba_au;
-        uint32_t pba_au;
-        uint32_t birth_gen;
-        uint32_t death_gen;
-    };
-    std::vector<Entry> orphan;
-    obj.history.for_each([&](uint32_t lba, uint32_t pba, uint32_t bgen,
-                             uint32_t dgen) {
-        auto it = std::lower_bound(
-            obj.alive_snaps.begin(), obj.alive_snaps.end(), dgen
-        );
-        if (it != obj.alive_snaps.begin()) {
-            uint32_t owner_snap = *(it - 1);
-            if (owner_snap >= bgen) {
-                obj.deadlists[owner_snap].push_back({lba, pba, bgen, dgen});
-                return;
-            }
-        }
-        orphan.push_back({lba, pba, bgen, dgen});
-    });
-    for (const auto& e : orphan) {
-        obj.history.erase(e.lba_au, e.pba_au, e.birth_gen, e.death_gen);
-    }
-}
 
 bool Store::Impl::apply_replay_record(
     const MetaRecord& rec, ReplayState& state
@@ -206,33 +176,9 @@ bool Store::Impl::apply_replay_record(
     case MetaOp::SNAP_DELETE: {
         auto it = objects_.find(rec.obj_id);
         if (it != objects_.end()) {
-            auto& obj = it->second;
-            if (state.compacted_history_objs.erase(rec.obj_id) > 0) {
-                rebuild_obj_deadlists(obj);
-            }
-            uint32_t sg = static_cast<uint32_t>(rec.aux0);
-            auto sit =
-                std::find(obj.alive_snaps.begin(), obj.alive_snaps.end(), sg);
-            if (sit != obj.alive_snaps.end()) {
-                int64_t g_prev = (sit == obj.alive_snaps.begin())
-                                     ? -1
-                                     : static_cast<int64_t>(*(sit - 1));
-                obj.alive_snaps.erase(sit);
-                auto dit = obj.deadlists.find(sg);
-                if (dit != obj.deadlists.end()) {
-                    for (const auto& e : dit->second) {
-                        if (g_prev < 0 || e.birth_gen > g_prev) {
-                            obj.history.erase(
-                                e.lba_au, e.pba_au, e.birth_gen, e.death_gen
-                            );
-                        } else {
-                            obj.deadlists[static_cast<uint32_t>(g_prev)]
-                                .push_back(e);
-                        }
-                    }
-                    obj.deadlists.erase(sg);
-                }
-            }
+            // A relocated SNAP_CREATE may still follow this deletion.
+            // Keep history until the complete snapshot set is known.
+            std::erase(it->second.alive_snaps, static_cast<uint32_t>(rec.aux0));
         }
         break;
     }
@@ -249,7 +195,6 @@ bool Store::Impl::apply_replay_record(
         uint32_t bgen = static_cast<uint32_t>(rec.aux0);
         uint32_t dgen = static_cast<uint32_t>(rec.aux1);
         obj.history.insert(rec.lba_au, rec.pba_au, bgen, dgen, /*dedup=*/true);
-        state.compacted_history_objs.insert(rec.obj_id);
         break;
     }
     case MetaOp::LINK_NEXT_SEG:
@@ -561,14 +506,27 @@ Store::Impl::replay_meta_log(rawio::Queue& q, const Superblock& sb) {
     for (uint32_t id : state.awaiting_meta)
         objects_.erase(id);
 
-    bool has_surviving_mappings = false;
-    for (const auto& [_, obj] : objects_) {
-        if (obj.compact_bytes() > 0) {
-            has_surviving_mappings = true;
-            break;
-        }
+    // COMPACT_HIST can precede its SNAP_CREATE, so only the final
+    // snapshot set determines whether a version still owns its PBA.
+    for (auto& [_, obj] : objects_) {
+        obj.deadlists.clear();
+        std::vector<DeadlistEntry> obsolete;
+        obj.history.for_each([&](uint32_t lba, uint32_t pba, uint32_t bgen,
+                                 uint32_t dgen) {
+            auto end = std::ranges::lower_bound(obj.alive_snaps, dgen);
+            if (end == obj.alive_snaps.begin() || *std::prev(end) < bgen)
+                obsolete.push_back({lba, pba, bgen, dgen});
+            else
+                obj.deadlists[*std::prev(end)].push_back(
+                    {lba, pba, bgen, dgen}
+                );
+        });
+        for (const auto& e : obsolete)
+            obj.history.erase(e.lba_au, e.pba_au, e.birth_gen, e.death_gen);
+        compact_bytes_ += obj.compact_bytes();
     }
-    if (durable_gap_detected && has_surviving_mappings)
+
+    if (durable_gap_detected && compact_bytes_ > 0)
         co_return false;
 
     if ((stopped_on_corrupt_block || truncated_suffix) &&
@@ -623,13 +581,6 @@ Store::Impl::replay_meta_log(rawio::Queue& q, const Superblock& sb) {
         }
     }
 
-    for (uint32_t oid : state.compacted_history_objs) {
-        auto oit = objects_.find(oid);
-        if (oit != objects_.end()) {
-            rebuild_obj_deadlists(oit->second);
-        }
-    }
-
     // Trim meta_chain_ to only segments up through final_seg (discard any
     // unreached tail link)
     while (meta_chain_.size() > 1 && meta_chain_.back().seg_id != final_seg) {
@@ -642,26 +593,6 @@ Store::Impl::replay_meta_log(rawio::Queue& q, const Superblock& sb) {
         for (const auto& entry : meta_chain_)
             mark_meta_segment(entry.seg_id);
         rebuild_segment_buckets();
-    }
-
-    // COMPACT_HIST can precede its SNAP_CREATE, so only the final
-    // snapshot set determines whether a version still owns its PBA.
-    for (auto& [_, obj] : objects_) {
-        obj.deadlists.clear();
-        std::vector<DeadlistEntry> obsolete;
-        obj.history.for_each([&](uint32_t lba, uint32_t pba, uint32_t bgen,
-                                 uint32_t dgen) {
-            auto end = std::ranges::lower_bound(obj.alive_snaps, dgen);
-            if (end == obj.alive_snaps.begin() || *std::prev(end) < bgen)
-                obsolete.push_back({lba, pba, bgen, dgen});
-            else
-                obj.deadlists[*std::prev(end)].push_back(
-                    {lba, pba, bgen, dgen}
-                );
-        });
-        for (const auto& e : obsolete)
-            obj.history.erase(e.lba_au, e.pba_au, e.birth_gen, e.death_gen);
-        compact_bytes_ += obj.compact_bytes();
     }
 
     meta_head_off_ = final_off;
