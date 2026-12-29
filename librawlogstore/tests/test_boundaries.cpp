@@ -450,6 +450,56 @@ void test_concurrent_readers_and_writer() {
     assert(sync_run(f.q, f.store->read_bytes(f.q, 1, 0, wbuf.ptr, wbuf.size)));
     assert(wbuf.bytes()[0] == 0x55);
 }
+
+void test_rejected_staging_reservation_preserves_cursor() {
+    StoreFixture f;
+    auto& s = *f.store;
+    assert(sync_run(f.q, s.create_object(f.q, 1, 64)));
+
+    // Use a non-page-aligned source buffer so multi-AU writes stay on the
+    // staging path rather than redirecting to direct I/O.
+    std::vector<uint8_t> unaligned_buf(2 * 4096 + 1, 0x33);
+    const uint8_t* unaligned = unaligned_buf.data() + 1;
+    AlignedBuffer one_au(4096);
+    std::memset(one_au.ptr, 0x44, one_au.size);
+
+    // Measure exact staging capacity, flush, then leave exactly 1 slot free.
+    uint32_t cap = 0;
+    while (auto r = s.try_write_bytes(1, 0, one_au.ptr, 4096)) {
+        assert(*r);
+        ++cap;
+        assert(cap < 100000);
+    }
+    assert(cap >= 2);
+    assert(sync_run(f.q, s.flush(f.q)));
+
+    for (uint32_t i = 0; i + 1 < cap; ++i) {
+        auto r = s.try_write_bytes(1, 0, one_au.ptr, 4096);
+        assert(r && *r);
+    }
+
+    // Repeated rejected reservations must not advance slot_cursor (which could
+    // consume the last slot or wrap uint32_t on sustained retries).
+    for (int i = 0; i < 128; ++i) {
+        assert(!s.try_write_bytes(1, 0, unaligned, 2 * 4096).has_value());
+    }
+
+    // The single remaining slot must still be reservable and persist intact.
+    AlignedBuffer last_au(4096);
+    std::memset(last_au.ptr, 0x77, last_au.size);
+    {
+        auto r = s.try_write_bytes(1, 4096, last_au.ptr, 4096);
+        assert(r && *r);
+    }
+    assert(!s.try_write_bytes(1, 4096, last_au.ptr, 4096).has_value());
+
+    assert(sync_run(f.q, s.flush(f.q)));
+    f.reopen();
+    AlignedBuffer got(4096);
+    assert(sync_run(f.q, f.store->read_bytes(f.q, 1, 4096, got.ptr, got.size)));
+    for (size_t i = 0; i < got.size; ++i)
+        assert(got.bytes()[i] == 0x77);
+}
 } // namespace
 
 static void test_store_boundaries() {
@@ -461,4 +511,5 @@ static void test_store_boundaries() {
     test_full_batch_rollover_fence();
     test_sub_au_flush_stale_incarnation();
     test_concurrent_readers_and_writer();
+    test_rejected_staging_reservation_preserves_cursor();
 }

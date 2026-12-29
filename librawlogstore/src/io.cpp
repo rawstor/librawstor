@@ -146,15 +146,28 @@ bool Store::Impl::write(
 
         // Only a writer pinned in the designated generation may use
         // the reserved range. An intervening flush expires the ticket.
-        uint32_t base_slot;
+        uint32_t base_slot = 0;
+        bool reserved = false;
         if (reservation && reservation->generation == generation &&
-            reservation->slot < staging_slots_) {
+            reservation->slot <= staging_slots_ &&
+            len_aus <= staging_slots_ - reservation->slot) {
             base_slot = reservation->slot;
+            reserved = true;
         } else {
-            base_slot =
-                stg.slot_cursor.fetch_add(len_aus, std::memory_order_acq_rel);
+            uint32_t cursor = stg.slot_cursor.load(std::memory_order_acquire);
+            while (cursor <= staging_slots_ &&
+                   len_aus <= staging_slots_ - cursor) {
+                if (stg.slot_cursor.compare_exchange_weak(
+                        cursor, cursor + len_aus, std::memory_order_acq_rel,
+                        std::memory_order_acquire
+                    )) {
+                    base_slot = cursor;
+                    reserved = true;
+                    break;
+                }
+            }
         }
-        if (base_slot + len_aus > staging_slots_) {
+        if (!reserved) {
             writer_pin.release();
             if (reservation)
                 reserve_retry(*reservation, generation, len_aus);
