@@ -4205,8 +4205,8 @@ TEST(MirrorResyncTest, a_round_leaving_no_quorum_keeps_the_copies_of_its_set) {
     object_close(queue, object);
 }
 
-// A failed cleanup attempt must revalidate the release before trying again.
-TEST(FileMetaTest, a_removal_retry_rechecks_whether_the_copy_is_still_owed) {
+// A failed conditional deletion leaves its debt for a fresh cleanup pass.
+TEST(FileMetaTest, a_failed_release_leaves_the_copy_for_the_next_cleanup) {
     Queue setup(16);
     Members members(1, "00000000-0000-7000-8000-00000000010b");
     RawstorObjectSpec spec{
@@ -4261,13 +4261,25 @@ TEST(FileMetaTest, a_removal_retry_rechecks_whether_the_copy_is_still_owed) {
         }
         co_return false;
     };
-    bool removed = true;
-    EXPECT_NO_THROW(removed = finish(slot->remove_owed(id, 0, owed)));
-    EXPECT_FALSE(removed);
-    EXPECT_EQ(checks, 2u);
+    rawstor::tests::ScopedStderrCapture capture;
+    try {
+        finish(slot->remove_owed(id, 0, owed));
+        ADD_FAILURE() << "removal unexpectedly succeeded";
+    } catch (const std::system_error& e) {
+        EXPECT_TRUE(e.code().value() == EISDIR || e.code().value() == EPERM);
+    }
+    EXPECT_EQ(checks, 1u);
+    EXPECT_EQ(capture.take().find("retrying..."), std::string::npos);
     ASSERT_NE(prepare, nullptr);
     EXPECT_TRUE(finish(std::move(*prepare)));
     EXPECT_TRUE(fs::exists(members.meta(0)));
+    EXPECT_FALSE(finish(slot->remove_owed(id, 0, owed)));
+    EXPECT_EQ(checks, 2u);
+    fs::remove(members.dat(0));
+    std::ofstream(members.dat(0)) << "data";
+    auto still_owed = []() -> rawstd::Task<bool> { co_return true; };
+    EXPECT_TRUE(finish(slot->remove_owed(id, 0, still_owed)));
+    EXPECT_FALSE(fs::exists(members.meta(0)));
     finish(writer->close());
     finish(slot->close());
 }

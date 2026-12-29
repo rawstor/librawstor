@@ -1480,36 +1480,6 @@ rawstd::Task<void> Slot::create(
     }
 }
 
-// One removal attempt holds the record lock through its ownership check and
-// deletion. Retry backoff must leave it free for sessions to adopt a changed
-// membership and close the data handles preventing deletion.
-rawstd::Task<bool> Slot::_remove(
-    const RawstdUUID& idempotency_key, const RawstdUUID& id, uint64_t offset,
-    const RawstdUUID& plan_id, bool release,
-    const std::function<rawstd::Task<bool>()>& owed
-) {
-    std::shared_ptr<CopyState> member = co_await _lock_copy_state(id, offset);
-    RecordLockGuard guard{member->record};
-    if (owed && !co_await owed()) {
-        co_return false;
-    }
-    MetaCache::Write write(_meta_cache.get(), id, offset);
-    try {
-        auto backend = _get_backend();
-        if (release) {
-            co_await backend->release(idempotency_key, id, offset, plan_id);
-        } else {
-            co_await backend->remove(idempotency_key, id, offset);
-        }
-    } catch (const std::system_error& e) {
-        if (!owed || e.code().value() != ENOENT) {
-            throw;
-        }
-    }
-    _copy_state(id, offset, true);
-    co_return true;
-}
-
 rawstd::Task<void> Slot::remove(const RawstdUUID& id, uint64_t offset) {
     OperationGuard operation(*this);
 
@@ -1549,16 +1519,31 @@ rawstd::Task<bool> Slot::remove_owed(
     rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
 
     try {
-        bool removed = co_await _with_retry(
-            func_name, trace_event, &Slot::_remove, new_idempotency_key(), id,
-            offset, RawstdUUID{}, false, owed
-        );
+        std::shared_ptr<CopyState> member =
+            co_await _lock_copy_state(id, offset);
+        RecordLockGuard guard{member->record};
+        if (!co_await owed()) {
+            _finish(t_call);
+            co_return false;
+        }
+        MetaCache::Write write(_meta_cache.get(), id, offset);
+        try {
+            // Leave a failed deletion owed for a later cleanup pass. Retrying
+            // under the record lock blocks sessions that must close it.
+            auto backend = _get_backend();
+            co_await backend->remove(new_idempotency_key(), id, offset);
+        } catch (const std::system_error& e) {
+            if (e.code().value() != ENOENT) {
+                throw;
+            }
+        }
+        _copy_state(id, offset, true);
         _finish(t_call);
-        co_return removed;
     } catch (...) {
         _finish(t_call);
         throw;
     }
+    co_return true;
 }
 
 rawstd::Task<void> Slot::release(
@@ -1572,10 +1557,15 @@ rawstd::Task<void> Slot::release(
     rawstor::telemetry::TimePoint t_call = rawstor::telemetry::now();
 
     try {
-        co_await _with_retry(
-            func_name, trace_event, &Slot::_remove, new_idempotency_key(), id,
-            offset, plan_id, true, std::function<rawstd::Task<bool>()>{}
-        );
+        std::shared_ptr<CopyState> member =
+            co_await _lock_copy_state(id, offset);
+        RecordLockGuard guard{member->record};
+        MetaCache::Write write(_meta_cache.get(), id, offset);
+        // The caller retains the release debt on failure. Do not keep
+        // sessions waiting on this record throughout deletion retries.
+        auto backend = _get_backend();
+        co_await backend->release(new_idempotency_key(), id, offset, plan_id);
+        _copy_state(id, offset, true);
         _finish(t_call);
     } catch (...) {
         _finish(t_call);

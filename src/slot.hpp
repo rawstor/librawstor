@@ -72,11 +72,6 @@ private:
     class Admission;
     class Resync;
 
-    rawstd::Task<bool> _remove(
-        const RawstdUUID& idempotency_key, const RawstdUUID& id,
-        uint64_t offset, const RawstdUUID& plan_id, bool release,
-        const std::function<rawstd::Task<bool>()>& owed
-    );
     rawstd::Task<void> _create_version(
         const RawstdUUID& idempotency_key, const RawstdUUID& id,
         uint64_t offset, const RawstdUUID& version_id

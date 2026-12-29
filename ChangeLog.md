@@ -65,7 +65,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Retrying a migration's copy release no longer blocks writers from adopting the configuration that lets them close it.
+- A failed migration copy release leaves cleanup pending instead of blocking writers throughout deletion retries.
 - A mirror resync retries source reads fenced by another writer's configuration.
 - A change of mirrors no longer hangs when another writer finishes resyncing the added copy while the command is waiting.
 - A mirror resync retries its start on another writer's configuration instead of leaving the added copy waiting for the next probe.
