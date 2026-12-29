@@ -85,8 +85,10 @@ VM state images, templates, snapshots, clones and renaming are not supported.
 The plugin declines unsupported storage features rather than advertising them
 through inherited defaults.
 
-Grow a disk using Proxmox's disk resize operation. Shrinking is not supported.
-The plugin grows the backend object, signals the local VDUSE service and waits
+Grow a disk using Proxmox's disk resize operation. Growth requires a single
+`mds://` storage location; disks on plain `ost://` or `file://` locations have a
+fixed size. Shrinking is not supported. The plugin grows the backend object,
+signals the local VDUSE service and waits
 for the kernel device size before returning. The guest must still grow its
 partition and filesystem as appropriate.
 

@@ -155,6 +155,25 @@ class HelperTests(unittest.TestCase):
             with self.assertRaises(pve.Error):
                 storage.resize(name)
 
+    def test_plain_locations_reject_growth_without_side_effects(self):
+        for location in ['ost://localhost:1234', 'file:///srv/rawstor',
+                         'ost://host-a:1234,ost://host-b:1234']:
+            with self.subTest(location=location):
+                self.request['storeid'] = 'plain' + str(len(location))
+                self.request['config']['rawstor-location'] = location
+                self.request['size'] = 1048576
+                storage, name, _ = self.allocate()
+                before = storage.file.read_bytes()
+                self.request['size'] = 2 << 30
+                with patch.object(storage, 'record', return_value={'size': 1 << 30}), \
+                        patch.object(storage, 'cli') as cli, \
+                        patch.object(pve.Device, 'reload') as reload:
+                    with self.assertRaisesRegex(pve.Error, 'single mds://'):
+                        storage.resize(name)
+                    cli.assert_not_called()
+                    reload.assert_not_called()
+                self.assertEqual(storage.file.read_bytes(), before)
+
     def test_device_operations_revalidate_inventory_after_lock(self):
         storage, name, _ = self.allocate()
         original = storage.file.read_text()
