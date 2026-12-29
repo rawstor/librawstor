@@ -5531,7 +5531,8 @@ rawstd::DetachedTask Chunk::_lease_watch() {
     // Launch completion reads before awaiting the source: its response is
     // not required for discovering a decision published on other members.
     for (size_t i = 0; i < _members.size(); ++i) {
-        if (i != source && _members[i].slot && _members[i].reachable) {
+        if ((i != source || _lease_pending) && _members[i].slot &&
+            _members[i].reachable) {
             _completion_watch(i);
         }
     }
