@@ -28,6 +28,8 @@
 #include <system_error>
 #include <vector>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -1133,6 +1135,41 @@ TEST_F(TransportTest, PlainBatchOfSendsSurvivesShortSends) {
     std::unique_ptr<Transport> a = Transport::plain(*queue, pair.fds[0]);
     std::unique_ptr<Transport> b = Transport::plain(*queue, pair.fds[1]);
     check_concurrent_sends(*queue, *a, *b, 64, 20000);
+}
+
+TEST_F(TransportTest, PlainTcpLargeZeroCopySendsArriveWholeAndInOrder) {
+    int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(lfd, 0);
+    int one = 1;
+    ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t alen = sizeof(addr);
+    ASSERT_EQ(::bind(lfd, reinterpret_cast<sockaddr*>(&addr), alen), 0);
+    ASSERT_EQ(::getsockname(lfd, reinterpret_cast<sockaddr*>(&addr), &alen), 0);
+    ASSERT_EQ(::listen(lfd, 4), 0);
+
+    int cfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(cfd, 0);
+    ASSERT_EQ(
+        ::connect(cfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0
+    );
+    int sfd = ::accept(lfd, nullptr, nullptr);
+    ::close(lfd);
+    ASSERT_GE(sfd, 0);
+
+    rawio::Queue::setup_fd(cfd);
+    rawio::Queue::setup_fd(sfd);
+    shrink_send_buffer(cfd);
+
+    {
+        std::unique_ptr<Transport> a = Transport::plain(*queue, cfd);
+        std::unique_ptr<Transport> b = Transport::plain(*queue, sfd);
+        check_concurrent_sends(*queue, *a, *b, 16, 131072);
+    }
+    ::close(cfd);
+    ::close(sfd);
 }
 
 TEST_F(TransportTest, TlsSendsStartedTogetherArriveWholeAndInOrder) {

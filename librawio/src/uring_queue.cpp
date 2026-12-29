@@ -1,5 +1,6 @@
 #include "uring_queue.hpp"
 
+#include "config.h"
 #include "uring_buffer.hpp"
 
 #include <rawio/awaitable.hpp>
@@ -98,6 +99,8 @@ public:
     // throws doesn't throw back out of resume() itself -- see
     // DetachedTask's own doc comment -- but _dispatch() still needs to
     // check DetachedTask::rethrow_if_pending() right after this call.
+    virtual bool keep_alive_after_complete() const noexcept { return false; }
+
     virtual void complete(int raw_result, unsigned int /*flags*/) {
         if (raw_result >= 0) {
             if (_value_ptr) {
@@ -227,6 +230,141 @@ public:
         Completion::complete(raw_result == -ETIME ? 0 : raw_result, flags);
     }
 };
+
+#ifdef RAWIO_HAVE_SENDMSG_ZC
+class SendmsgZcCompletion final : public Completion {
+private:
+    rawio::uring::Queue& _queue;
+    int _fd;
+    const msghdr* _msg;
+    unsigned int _flags;
+    void (*_on_release)(void*) noexcept;
+    void* _release_ctx;
+    bool _waiting_notif = false;
+    bool _need_fallback = false;
+    bool _fallback_plain = false;
+    int _fallback_error = 0;
+    rawio::uring::Queue::PendingZcNode _zc_node;
+
+    static void _finalize_before_exit(void* owner) noexcept {
+        auto* self = static_cast<SendmsgZcCompletion*>(owner);
+        if (self->_need_fallback) {
+            self->_need_fallback = false;
+            try {
+                self->Completion::complete(self->_fallback_error, 0);
+            } catch (...) {
+            }
+        }
+    }
+
+    static void _destroy_owner(void* owner) noexcept {
+        delete static_cast<SendmsgZcCompletion*>(owner);
+    }
+
+    void _begin_waiting_notif() noexcept {
+        if (!_waiting_notif) {
+            _waiting_notif = true;
+            _queue.inc_pending_zc_notifs();
+        }
+    }
+
+    void _end_waiting_notif() noexcept {
+        if (_waiting_notif) {
+            _waiting_notif = false;
+            _queue.dec_pending_zc_notifs();
+        }
+    }
+
+    void _fire_release() noexcept {
+        if (_on_release != nullptr) {
+            auto fn = _on_release;
+            void* ctx = _release_ctx;
+            _on_release = nullptr;
+            _release_ctx = nullptr;
+            fn(ctx);
+        }
+    }
+
+public:
+    SendmsgZcCompletion(
+        rawstd::TraceEvent trace_event, rawio::uring::Queue& queue, int fd,
+        const msghdr* msg, unsigned int flags,
+        void (*on_release)(void*) noexcept, void* release_ctx
+    ) :
+        Completion(std::move(trace_event)),
+        _queue(queue),
+        _fd(fd),
+        _msg(msg),
+        _flags(flags),
+        _on_release(on_release),
+        _release_ctx(release_ctx) {
+        _zc_node.owner = this;
+        _zc_node.finalize_before_exit = &_finalize_before_exit;
+        _zc_node.destroy = &_destroy_owner;
+        _queue.link_zc_notif(&_zc_node);
+    }
+
+    ~SendmsgZcCompletion() override {
+        _end_waiting_notif();
+        _queue.unlink_zc_notif(&_zc_node);
+    }
+
+    bool keep_alive_after_complete() const noexcept override {
+        return _fallback_plain;
+    }
+
+    void complete(int raw_result, unsigned int flags) override {
+        if (flags & IORING_CQE_F_NOTIF) {
+            _end_waiting_notif();
+            if (_need_fallback) {
+                _need_fallback = false;
+                if (_queue.resubmit_plain_sendmsg(this, _fd, _msg, _flags)) {
+                    _fallback_plain = true;
+                    return;
+                }
+                _fire_release();
+                Completion::complete(_fallback_error, 0);
+                return;
+            }
+            _fire_release();
+            return;
+        }
+
+        if (_fallback_plain) {
+            _fallback_plain = false;
+            _fire_release();
+            Completion::complete(raw_result, flags);
+            return;
+        }
+
+        // Socket or kernel rejected zero-copy (e.g. AF_UNIX returns
+        // -EOPNOTSUPP, or RLIMIT_MEMLOCK / optmem limits return -ENOMEM /
+        // -ENOBUFS, often still accompanied by IORING_CQE_F_MORE +
+        // IORING_CQE_F_NOTIF): transparently resubmit as plain sendmsg().
+        if (raw_result == -EOPNOTSUPP || raw_result == -EINVAL ||
+            raw_result == -ENOMEM || raw_result == -ENOBUFS) {
+            if (flags & IORING_CQE_F_MORE) {
+                _need_fallback = true;
+                _fallback_error = raw_result;
+                _begin_waiting_notif();
+                return;
+            }
+            if (_queue.resubmit_plain_sendmsg(this, _fd, _msg, _flags)) {
+                _fallback_plain = true;
+                return;
+            }
+        }
+
+        if (flags & IORING_CQE_F_MORE) {
+            _begin_waiting_notif();
+            Completion::complete(raw_result, flags);
+        } else {
+            _fire_release();
+            Completion::complete(raw_result, flags);
+        }
+    }
+};
+#endif
 
 /*
  * Shared single-slot "pull" backend for poll_multishot()/
@@ -537,16 +675,28 @@ namespace uring {
 Queue::Queue(unsigned int depth) :
     rawio::Queue(depth),
     _dispatch_generation(0),
-    _dispatching(0) {
+    _dispatching(0),
+    _supports_sendmsg_zc(false),
+    _closing(false),
+    _pending_zc_notifs(0),
+    _pending_zc_head(nullptr) {
     int res = io_uring_queue_init(
         depth, &_ring, IORING_SETUP_SUBMIT_ALL | IORING_SETUP_COOP_TASKRUN
     );
     if (res < 0) {
         RAWSTD_THROW_SYSTEM_ERROR(-res);
     };
+#ifdef RAWIO_HAVE_SENDMSG_ZC
+    if (io_uring_probe* probe = io_uring_get_probe_ring(&_ring)) {
+        _supports_sendmsg_zc =
+            io_uring_opcode_supported(probe, IORING_OP_SENDMSG_ZC) != 0;
+        io_uring_free_probe(probe);
+    }
+#endif
 }
 
 Queue::~Queue() {
+    _closing = true;
     int res = io_uring_submit(&_ring);
     if (res < 0) {
         rawstd_error("Failed to submit sqes: %s\n", strerror(-res));
@@ -588,7 +738,62 @@ Queue::~Queue() {
         }
     }
 
+    for (int attempts = 0; _pending_zc_notifs > 0 && attempts < 50;
+         ++attempts) {
+        try {
+            wait_timeout(10);
+        } catch (const std::system_error& e) {
+            if (e.code().value() != ETIME && e.code().value() != ECANCELED) {
+                break;
+            }
+        } catch (...) {
+            break;
+        }
+    }
+
+    // Finalize any fallback awaiters whose ZC rejection arrived with F_MORE
+    // before ring exit; payload release callbacks are intentionally NOT fired
+    // for completions whose kernel notification never arrived, because the
+    // socket may still hold references to their zero-copy pages past ring exit.
+    // Re-scan from _pending_zc_head under _dispatching so resumed continuations
+    // cannot invalidate a saved next pointer.
+    if (_pending_zc_head != nullptr) {
+        size_t unconfirmed = _pending_zc_notifs;
+        ++_dispatching;
+        while (true) {
+            PendingZcNode* target = nullptr;
+            for (PendingZcNode* node = _pending_zc_head; node != nullptr;
+                 node = node->next) {
+                if (!node->finalized) {
+                    node->finalized = true;
+                    target = node;
+                    break;
+                }
+            }
+            if (target == nullptr) {
+                break;
+            }
+            target->finalize_before_exit(target->owner);
+        }
+        --_dispatching;
+        if (unconfirmed > 0) {
+            rawstd_warning(
+                "Queue destroyed with %zu unconfirmed zero-copy "
+                "notification(s); withholding buffer release\n",
+                unconfirmed
+            );
+        }
+    }
+
     io_uring_queue_exit(&_ring);
+
+    // Free any remaining ZC completion objects after ring teardown without
+    // firing release callbacks for unconfirmed kernel pages.
+    while (_pending_zc_head != nullptr) {
+        PendingZcNode* node = _pending_zc_head;
+        unlink_zc_notif(node);
+        node->destroy(node->owner);
+    }
 }
 
 void Queue::_dispatch() {
@@ -607,20 +812,26 @@ void Queue::_dispatch() {
         }
         const int result = cqe->res;
         const unsigned int flags = cqe->flags;
-        std::unique_ptr<Completion> c(
-            static_cast<Completion*>(io_uring_cqe_get_data(cqe))
+        Completion* raw_c =
+            static_cast<Completion*>(io_uring_cqe_get_data(cqe));
+        // If IORING_CQE_F_MORE is set, the kernel retains ownership until a
+        // later CQE without F_MORE arrives. Do not hold a unique_ptr across
+        // complete(): a nested wait() inside complete() can reap and destroy
+        // raw_c before we return here.
+        std::unique_ptr<Completion> owned(
+            (flags & IORING_CQE_F_MORE) ? nullptr : raw_c
         );
         io_uring_cqe_seen(&_ring, cqe);
 
         rawstd_trace("cqe->res = %d\n", result);
 
         RAWSTD_TRACE_EVENT_MESSAGE(
-            c->trace_event, "result = %d, flags = %u\n", result, flags
+            raw_c->trace_event, "result = %d, flags = %u\n", result, flags
         );
 
         ++_dispatching;
         try {
-            c->complete(result, flags);
+            raw_c->complete(result, flags);
             // complete() may have resumed a rawstd::DetachedTask that
             // threw -- see DetachedTask's own doc comment for why
             // that can't be delivered by rethrowing directly out of
@@ -642,8 +853,8 @@ void Queue::_dispatch() {
         }
         --_dispatching;
 
-        if (flags & IORING_CQE_F_MORE) {
-            c.release();
+        if (owned && owned->keep_alive_after_complete()) {
+            owned.release();
         }
     }
 
@@ -1082,6 +1293,54 @@ Queue::sendmsg(int fd, const msghdr* msg, unsigned int flags) {
     return rawio::Awaitable<size_t>(
         this, static_cast<rawio::Event*>(c.release())
     );
+}
+
+bool Queue::resubmit_plain_sendmsg(
+    void* completion, int fd, const msghdr* msg, unsigned int flags
+) noexcept {
+    if (_closing) {
+        return false;
+    }
+    try {
+        io_uring_sqe* sqe = _get_sqe();
+        io_uring_prep_sendmsg(sqe, fd, msg, flags);
+        io_uring_sqe_set_data(sqe, completion);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+rawio::Awaitable<size_t> Queue::sendmsg_zc(
+    int fd, const msghdr* msg, unsigned int flags,
+    void (*on_release)(void*) noexcept, void* release_ctx
+) {
+#ifdef RAWIO_HAVE_SENDMSG_ZC
+    if (!_supports_sendmsg_zc) {
+        RAWSTD_THROW_SYSTEM_ERROR(EOPNOTSUPP);
+    }
+    rawstd::TraceEvent trace_event = RAWSTD_TRACE_EVENT(
+        '|', "fd = %d, niov = %zu, flags = %u (zc)\n", fd, msg->msg_iovlen,
+        flags
+    );
+    io_uring_sqe* sqe = _get_sqe();
+    auto c = std::make_unique<SendmsgZcCompletion>(
+        std::move(trace_event), *this, fd, msg, flags, on_release, release_ctx
+    );
+    io_uring_prep_sendmsg_zc(sqe, fd, msg, flags);
+    io_uring_sqe_set_data(sqe, c.get());
+
+    return rawio::Awaitable<size_t>(
+        this, static_cast<rawio::Event*>(c.release())
+    );
+#else
+    (void)fd;
+    (void)msg;
+    (void)flags;
+    (void)on_release;
+    (void)release_ctx;
+    RAWSTD_THROW_SYSTEM_ERROR(EOPNOTSUPP);
+#endif
 }
 
 // Unlike every op above, this one's timer has to start counting the moment

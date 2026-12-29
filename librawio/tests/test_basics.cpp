@@ -2,9 +2,12 @@
 #include "server.hpp"
 
 #include <rawstd/gpp.hpp>
+#include <rawstd/socket.h>
 
 #include <gtest/gtest.h>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -446,6 +449,298 @@ TEST(ConnectTest, basics) {
 
     EXPECT_NO_THROW(queue->wait_timeout(0));
     EXPECT_GE(result, 0);
+}
+
+rawstd::Task<void> run_sendmsg_zc(
+    rawio::Queue& q, int fd, const msghdr* msg,
+    void (*on_release)(void*) noexcept, void* rel_ctx, size_t* out, int* err,
+    bool* done
+) {
+    try {
+        *out = co_await q.sendmsg_zc(
+            fd, msg, RAWSTD_MSG_NOSIGNAL, on_release, rel_ctx
+        );
+    } catch (const std::system_error& e) {
+        *err = e.code().value();
+    }
+    *done = true;
+}
+
+rawstd::Task<void> run_recv_exact(
+    rawio::Queue& q, int fd, unsigned char* dst, size_t len, size_t* got,
+    int* err, bool* done
+) {
+    try {
+        while (*got < len) {
+            size_t n = co_await q.recv(fd, dst + *got, len - *got, 0);
+            if (n == 0) {
+                break;
+            }
+            *got += n;
+        }
+    } catch (const std::system_error& e) {
+        *err = e.code().value();
+    }
+    *done = true;
+}
+
+TEST(SendmsgZcTest, tcp_delivers_and_releases) {
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(16);
+    if (!queue->supports_sendmsg_zc()) {
+        GTEST_SKIP() << "sendmsg_zc not supported by backend/kernel";
+    }
+
+    int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(lfd, 0);
+    int one = 1;
+    ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t alen = sizeof(addr);
+    ASSERT_EQ(::bind(lfd, reinterpret_cast<sockaddr*>(&addr), alen), 0);
+    ASSERT_EQ(::getsockname(lfd, reinterpret_cast<sockaddr*>(&addr), &alen), 0);
+    ASSERT_EQ(::listen(lfd, 4), 0);
+
+    int cfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(cfd, 0);
+    ASSERT_EQ(
+        ::connect(cfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0
+    );
+    int sfd = ::accept(lfd, nullptr, nullptr);
+    ::close(lfd);
+    ASSERT_GE(sfd, 0);
+
+    std::vector<unsigned char> payload(65536);
+    for (size_t i = 0; i < payload.size(); ++i) {
+        payload[i] = static_cast<unsigned char>((i * 31 + 7) & 0xff);
+    }
+    std::vector<unsigned char> received(payload.size(), 0);
+
+    iovec send_iov{payload.data(), payload.size()};
+    msghdr msg{};
+    msg.msg_iov = &send_iov;
+    msg.msg_iovlen = 1;
+
+    int release_count = 0;
+    auto on_release = [](void* ctx) noexcept { ++(*static_cast<int*>(ctx)); };
+
+    size_t sent = 0;
+    int send_err = 0;
+    bool send_done = false;
+    rawstd::Task<void> send_coro = run_sendmsg_zc(
+        *queue, cfd, &msg, on_release, &release_count, &sent, &send_err,
+        &send_done
+    );
+
+    size_t got = 0;
+    int recv_err = 0;
+    bool recv_done = false;
+    rawstd::Task<void> recv_coro = run_recv_exact(
+        *queue, sfd, received.data(), payload.size(), &got, &recv_err,
+        &recv_done
+    );
+
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while ((!send_done || !recv_done || release_count == 0) && send_err == 0 &&
+           std::chrono::steady_clock::now() < deadline) {
+        try {
+            queue->wait_timeout(100);
+        } catch (const std::system_error& e) {
+            if (e.code().value() != ETIME) {
+                throw;
+            }
+        }
+    }
+    if (!send_done) {
+        queue->cancel(cfd);
+    }
+    if (!recv_done) {
+        queue->cancel(sfd);
+    }
+    while (!send_done || !recv_done) {
+        try {
+            queue->wait_timeout(100);
+        } catch (const std::system_error& e) {
+            if (e.code().value() != ETIME) {
+                throw;
+            }
+        }
+    }
+    queue.reset();
+
+    EXPECT_EQ(send_err, 0);
+    EXPECT_EQ(recv_err, 0);
+    EXPECT_EQ(sent, payload.size());
+    EXPECT_EQ(got, payload.size());
+    EXPECT_EQ(release_count, 1);
+    EXPECT_EQ(received, payload);
+
+    ::close(cfd);
+    ::close(sfd);
+}
+
+TEST(SendmsgZcTest, unix_socket_falls_back_and_releases) {
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(16);
+    if (!queue->supports_sendmsg_zc()) {
+        GTEST_SKIP() << "sendmsg_zc not supported by backend/kernel";
+    }
+
+    int sv[2] = {-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
+
+    std::vector<unsigned char> payload(32768, 0x5a);
+    std::vector<unsigned char> received(payload.size(), 0);
+
+    iovec send_iov{payload.data(), payload.size()};
+    msghdr msg{};
+    msg.msg_iov = &send_iov;
+    msg.msg_iovlen = 1;
+
+    int release_count = 0;
+    auto on_release = [](void* ctx) noexcept { ++(*static_cast<int*>(ctx)); };
+
+    size_t sent = 0;
+    int send_err = 0;
+    bool send_done = false;
+    rawstd::Task<void> send_coro = run_sendmsg_zc(
+        *queue, sv[0], &msg, on_release, &release_count, &sent, &send_err,
+        &send_done
+    );
+
+    size_t got = 0;
+    int recv_err = 0;
+    bool recv_done = false;
+    rawstd::Task<void> recv_coro = run_recv_exact(
+        *queue, sv[1], received.data(), payload.size(), &got, &recv_err,
+        &recv_done
+    );
+
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while ((!send_done || !recv_done || release_count == 0) && send_err == 0 &&
+           std::chrono::steady_clock::now() < deadline) {
+        try {
+            queue->wait_timeout(100);
+        } catch (const std::system_error& e) {
+            if (e.code().value() != ETIME) {
+                throw;
+            }
+        }
+    }
+    if (!send_done) {
+        queue->cancel(sv[0]);
+    }
+    if (!recv_done) {
+        queue->cancel(sv[1]);
+    }
+    while (!send_done || !recv_done) {
+        try {
+            queue->wait_timeout(100);
+        } catch (const std::system_error& e) {
+            if (e.code().value() != ETIME) {
+                throw;
+            }
+        }
+    }
+    queue.reset();
+
+    EXPECT_EQ(send_err, 0);
+    EXPECT_EQ(recv_err, 0);
+    EXPECT_EQ(sent, payload.size());
+    EXPECT_EQ(got, payload.size());
+    EXPECT_EQ(release_count, 1);
+    EXPECT_EQ(received, payload);
+
+    ::close(sv[0]);
+    ::close(sv[1]);
+}
+
+TEST(SendmsgZcTest, teardown_withholds_unconfirmed_release) {
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(16);
+    if (!queue->supports_sendmsg_zc()) {
+        GTEST_SKIP() << "sendmsg_zc not supported by backend/kernel";
+    }
+
+    int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(lfd, 0);
+    int one = 1;
+    ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    int small_rcvbuf = 4096;
+    ::setsockopt(
+        lfd, SOL_SOCKET, SO_RCVBUF, &small_rcvbuf, sizeof(small_rcvbuf)
+    );
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t alen = sizeof(addr);
+    ASSERT_EQ(::bind(lfd, reinterpret_cast<sockaddr*>(&addr), alen), 0);
+    ASSERT_EQ(::getsockname(lfd, reinterpret_cast<sockaddr*>(&addr), &alen), 0);
+    ASSERT_EQ(::listen(lfd, 4), 0);
+
+    int cfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(cfd, 0);
+    int big_sndbuf = 512 * 1024;
+    ::setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &big_sndbuf, sizeof(big_sndbuf));
+    ASSERT_EQ(
+        ::connect(cfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0
+    );
+    int sfd = ::accept(lfd, nullptr, nullptr);
+    ::close(lfd);
+    ASSERT_GE(sfd, 0);
+
+    // Peer never reads: first fill sfd's small receive window with plain data
+    // so the subsequent ZC send sits strictly behind a zero TCP receive window
+    // in cfd's write queue, keeping its pages pinned (no IORING_CQE_F_NOTIF)
+    // throughout queue teardown.
+    std::vector<unsigned char> fill(64 * 1024, 0x11);
+    ASSERT_GT(::send(cfd, fill.data(), fill.size(), RAWSTD_MSG_NOSIGNAL), 0);
+
+    std::vector<unsigned char> payload(128 * 1024, 0x3c);
+    iovec send_iov{payload.data(), payload.size()};
+    msghdr msg{};
+    msg.msg_iov = &send_iov;
+    msg.msg_iovlen = 1;
+
+    int release_count = 0;
+    auto on_release = [](void* ctx) noexcept { ++(*static_cast<int*>(ctx)); };
+
+    size_t sent = 0;
+    int send_err = 0;
+    bool send_done = false;
+    rawstd::Task<void> send_coro = run_sendmsg_zc(
+        *queue, cfd, &msg, on_release, &release_count, &sent, &send_err,
+        &send_done
+    );
+
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!send_done && std::chrono::steady_clock::now() < deadline) {
+        try {
+            queue->wait_timeout(100);
+        } catch (const std::system_error& e) {
+            if (e.code().value() != ETIME) {
+                throw;
+            }
+        }
+    }
+
+    ASSERT_TRUE(send_done);
+    ASSERT_EQ(send_err, 0);
+    ASSERT_GT(sent, 0u);
+    if (release_count != 0) {
+        queue.reset();
+        ::close(cfd);
+        ::close(sfd);
+        GTEST_SKIP() << "kernel copied sendmsg_zc synchronously";
+    }
+
+    // Tear down the queue while the peer still has not read: the kernel cannot
+    // acknowledge the queued ZC pages behind the closed receive window, so
+    // teardown must withhold on_release rather than releasing pinned memory.
+    queue.reset();
+    EXPECT_EQ(release_count, 0);
+
+    ::close(cfd);
+    ::close(sfd);
 }
 
 } // unnamed namespace

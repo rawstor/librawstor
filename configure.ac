@@ -124,6 +124,27 @@ AM_CONDITIONAL([WITH_LIBURING], [test "x$with_liburing" = "xyes"])
 AS_IF([test "x$with_liburing" = "xyes"], [
     PKG_CHECK_MODULES([LIBURING], [liburing >= $LIBURING_MIN_VERSION])
     AC_DEFINE([RAWIO_WITH_LIBURING], 1, [Load io_uring as a runtime module])
+    AC_MSG_CHECKING([for io_uring_prep_sendmsg_zc])
+    rawio_saved_CFLAGS="$CFLAGS"
+    CFLAGS="$CFLAGS $LIBURING_CFLAGS"
+    AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[
+        #include <liburing.h>
+    ]], [[
+        struct io_uring_sqe sqe;
+        struct msghdr msg;
+        int op = IORING_OP_SENDMSG_ZC;
+        unsigned int f = IORING_CQE_F_NOTIF;
+        (void)op;
+        (void)f;
+        io_uring_prep_sendmsg_zc(&sqe, 0, &msg, 0);
+    ]])], [
+        AC_MSG_RESULT([yes])
+        AC_DEFINE([RAWIO_HAVE_SENDMSG_ZC], 1,
+            [liburing headers provide io_uring_prep_sendmsg_zc])
+    ], [
+        AC_MSG_RESULT([no])
+    ])
+    CFLAGS="$rawio_saved_CFLAGS"
 ])
 
 
