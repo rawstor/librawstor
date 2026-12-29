@@ -180,6 +180,25 @@ PKG_CHECK_MODULES([OPENSSL], [openssl >= $OPENSSL_MIN_VERSION])
 
 PKG_CHECK_MODULES([SQLITE3], [sqlite3])
 
+AC_ARG_WITH([libpq], [AS_HELP_STRING([--with-libpq],
+    [enable PostgreSQL / PolarDB MDS database backend via libpq (auto by default)])],
+    [with_libpq=$withval],
+    [with_libpq="auto"])
+AS_CASE([$with_libpq],
+    [yes|no|auto], [],
+    [AC_MSG_ERROR([--with-libpq must be yes, no, or auto])]
+)
+AS_IF([test "x$with_libpq" = "xyes"], [
+    PKG_CHECK_MODULES([LIBPQ], [libpq])
+], [test "x$with_libpq" = "xauto"], [
+    PKG_CHECK_MODULES([LIBPQ], [libpq], [with_libpq="yes"], [with_libpq="no"])
+])
+AM_CONDITIONAL([WITH_LIBPQ], [test "x$with_libpq" = "xyes"])
+AC_SUBST([WITH_LIBPQ], [$with_libpq])
+AS_IF([test "x$with_libpq" = "xyes"], [
+    AC_DEFINE([RAWSTOR_WITH_LIBPQ], [1], [Enable PostgreSQL / PolarDB MDS database backend])
+])
+
 
 AS_CASE([$host_os],
     [linux*], [vduse_backend_default="yes"],

@@ -50,6 +50,7 @@ public:
     ~SqliteDatabase() override;
 
     void exec(const char* sql) override;
+    void init_schema() override;
     std::unique_ptr<Statement> prepare(const char* sql) override;
 
     void begin(TransactionMode mode) override;

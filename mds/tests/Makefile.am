@@ -3,6 +3,7 @@ noinst_PROGRAMS = test_all
 
 AM_CXXFLAGS = $(GENERIC_CXXFLAGS) \
               $(SQLITE3_CFLAGS) \
+              $(LIBPQ_CFLAGS) \
               $(ASAN_CFLAGS) \
               $(COVERAGE_CFLAGS) \
               $(GTEST_CFLAGS) \
@@ -28,7 +29,8 @@ test_all_LDADD = $(top_builddir)/mds/src/libmds.la \
                  $(top_builddir)/mds/src/libmdsstore.la \
                  $(top_builddir)/src/librawstor.la \
                  $(top_builddir)/librawstd/src/librawstd.la \
-                 $(SQLITE3_LIBS)
+                 $(SQLITE3_LIBS) \
+                 $(LIBPQ_LIBS)
 
 
 test: all
