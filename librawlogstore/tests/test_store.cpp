@@ -5224,10 +5224,18 @@ void test_slab_holey_demotion_and_reopen() {
     assert(s->create_object(1, kObjAus));
     assert(s->create_object(2, kObjAus));
     assert(s->create_object(3, kObjAus));
-    auto pat128 = make_pattern(4096, 32, 501);
+    // Keep pat128 deliberately unaligned mod 4 KiB so the 128 KiB writes stay
+    // on the staged path deterministically instead of flipping to
+    // write_large_direct_bytes (whose proactive two-barrier reclaim drains
+    // freed cls-5 segments into FREE before 8K/16K allocations) based on heap
+    // alignment.
+    auto pat128_raw = make_pattern(4096, 33, 501);
+    const uint8_t* pat128 =
+        pat128_raw.data() +
+        ((reinterpret_cast<uintptr_t>(pat128_raw.data()) % 4096 == 0) ? 16 : 0);
     for (uint32_t oid : {1u, 2u, 3u}) {
         for (uint32_t lba = 0; lba < kObjAus; lba += 32)
-            assert(write_aus(*s, oid, lba, pat128.data(), 32));
+            assert(write_aus(*s, oid, lba, pat128, 32));
     }
     assert(s->flush());
 
@@ -5246,7 +5254,7 @@ void test_slab_holey_demotion_and_reopen() {
             assert(write_aus(*s, 2, lba, pat16.data(), 4));
         }
         uint32_t lba3 = static_cast<uint32_t>((round * 32) % kObjAus);
-        assert(write_aus(*s, 3, lba3, pat128.data(), 32));
+        assert(write_aus(*s, 3, lba3, pat128, 32));
         if ((round & 1) == 1)
             assert(s->flush());
     }
