@@ -3,6 +3,8 @@
 #include "store_internal.hpp"
 
 #include <algorithm>
+#include <cerrno>
+#include <system_error>
 
 namespace rawlog {
 
@@ -200,6 +202,8 @@ rawstd::Task<bool> Store::Impl::delete_snapshot(
 
 std::vector<uint64_t> Store::Impl::list_snapshots(uint32_t obj_id) const {
     std::shared_lock lk(mu_);
+    if (faulted())
+        throw std::system_error(EIO, std::generic_category());
     auto it = objects_.find(obj_id);
     if (it == objects_.end())
         return {};

@@ -3,9 +3,10 @@
 RawLogStore gives `rawstor-ost` direct control over block placement, snapshot
 lifetimes and the order in which data and metadata reach disk. With `file://`,
 ZFS or LVM, the underlying filesystem or volume manager controls allocation.
-The `raw://` backend manages a shared pool for chunk data and metadata
-so it can batch updates across chunks and reclaim overwritten blocks without
-copying live data during log compaction.
+RawLogStore manages a shared pool for object data and metadata so it can
+batch updates across objects and reclaim overwritten blocks without copying
+live data during log compaction. Stage 5 will expose this pool to the OST
+through the `raw://` backend.
 
 Controlling when writes become visible and how they survive a crash also
 lets Rawstor build stronger write guarantees (for example, versioned
