@@ -199,6 +199,29 @@ class TestValidation(unittest.TestCase):
                 self.assert_aborts(grpc.StatusCode.ALREADY_EXISTS,
                                    self.create, required=required, limit=limit)
 
+    def test_validate_rejects_incompatible_placement(self):
+        volume = self.create()
+        for params in ({"width": "3"}, {"chunk_size": str(2 * ALIGN)},
+                       {"stripe_width": "2"}, {"failure_domain": "rack"}):
+            with self.subTest(parameters=params):
+                response = self.controller.ValidateVolumeCapabilities(
+                    pb.ValidateVolumeCapabilitiesRequest(
+                        volume_id=volume.volume_id,
+                        volume_capabilities=[block_cap()], parameters=params),
+                    self.context)
+                self.assertFalse(response.HasField("confirmed"))
+
+    def test_different_filesystem_alternatives_are_rejected(self):
+        caps = [pb.VolumeCapability(
+            mount=pb.VolumeCapability.MountVolume(fs_type=fs),
+            access_mode=pb.VolumeCapability.AccessMode(
+                mode=pb.VolumeCapability.AccessMode.SINGLE_NODE_WRITER))
+                for fs in ("ext4", "xfs")]
+        from rawstor_csi.controller import check_capabilities
+        self.assertIsNotNone(check_capabilities(caps))
+        caps[1].mount.fs_type = ""
+        self.assertIsNone(check_capabilities(caps))
+
     def test_validate_requires_volume_id_without_lookup(self):
         self.assert_aborts(grpc.StatusCode.INVALID_ARGUMENT, self.validate, "")
         self.assertEqual(self.backend.lookups, [])

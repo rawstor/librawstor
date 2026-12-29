@@ -34,6 +34,10 @@ def check_capabilities(caps):
     """None if every capability can be served, else why not."""
     if not caps:
         return "volume capabilities are required"
+    filesystems = {cap.mount.fs_type or "ext4" for cap in caps
+                   if cap.HasField("mount")}
+    if len(filesystems) > 1:
+        return "one volume cannot serve different file systems"
     for cap in caps:
         mode = cap.access_mode.mode
         if mode not in SINGLE_NODE + MULTI_NODE_READERS + MULTI_NODE_WRITERS:
@@ -209,12 +213,20 @@ class Controller(pb_grpc.ControllerServicer):
             context.abort(
                 grpc.StatusCode.INVALID_ARGUMENT, "volume_id is required")
         try:
-            if self._store.info(request.volume_id) is None:
+            found = self._store.spec(request.volume_id)
+            if found is None:
                 context.abort(grpc.StatusCode.NOT_FOUND, "no such volume")
         except OSError as e:
             context.abort(grpc.StatusCode.INTERNAL, f"lookup failed: {e}")
         if check_capabilities(request.volume_capabilities):
             return pb.ValidateVolumeCapabilitiesResponse()
+        requested = self._spec(dict(request.parameters), context)
+        for key, value in requested.items():
+            if key not in request.parameters:
+                continue
+            if found[key] != value:
+                return pb.ValidateVolumeCapabilitiesResponse(
+                    message=f"incompatible {key}")
         return pb.ValidateVolumeCapabilitiesResponse(
             confirmed=pb.ValidateVolumeCapabilitiesResponse.Confirmed(
                 volume_context=request.volume_context,
