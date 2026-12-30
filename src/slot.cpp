@@ -7,6 +7,7 @@
 
 #include <rawstor/location.h>
 #include <rawstor/object.h>
+#include <rawstor/protocol.h>
 
 #include <rawio/awaitable.hpp>
 #include <rawio/queue.hpp>
@@ -272,6 +273,9 @@ struct Slot::CopyState {
     // The sessions counted in `writers`. Changed only with `record` held,
     // and by a Slot's destructor.
     std::vector<Slot*> sessions;
+    // Protected by record. Only meaningful while writers is nonzero,
+    // including the grace period after the last transport drops.
+    RawstdUUID exclusive_owner{};
     // Writers that ended without leave() and wait out their grace for a
     // replacement (set_departure_grace()). Each is still counted in
     // `writers`: its writes are unaccounted for until a session of the same
@@ -279,6 +283,7 @@ struct Slot::CopyState {
     // Changed only with `record` held.
     struct Orphan {
         RawstdUUID session_id;
+        bool wrote;
         std::shared_ptr<std::atomic<bool>> adopted;
     };
     std::vector<Orphan> orphans;
@@ -781,22 +786,25 @@ rawstd::Task<void> Slot::_depart(std::shared_ptr<Backend> be) {
     RecordLockGuard guard{member->record};
     uint32_t remaining = --member->writers;
     std::erase(member->sessions, this);
-    if (!_left && _wrote) {
+    if (!_left && (_wrote || _flags == RAWSTOR_EXCLUSIVE_WRITER)) {
         // The session ended without a LEAVE. Another one of the same writer
         // is open on the copy: it takes over what this one wrote, and
         // answers for it when it departs.
         for (Slot* other : member->sessions) {
             if (rawstd_uuid_cmp(&other->_session_id, &_session_id) == 0) {
-                other->_wrote = true;
+                if (_wrote) {
+                    other->_wrote = true;
+                }
                 co_return;
             }
         }
-        if (_flags != RAWSTOR_EXCLUSIVE_WRITER &&
-            _departure_grace.count() > 0) {
+        if (_departure_grace.count() > 0) {
             // The writer may replace this connection in a moment: keep the
             // copy DIRTY and its writes accounted for until it does.
             _orphan_adopted = std::make_shared<std::atomic<bool>>(false);
-            member->orphans.push_back({_session_id, _orphan_adopted});
+            member->orphans.push_back(
+                {_session_id, _wrote.load(), _orphan_adopted}
+            );
             ++member->writers;
             _orphan_member = member;
             co_return;
@@ -853,7 +861,7 @@ rawstd::Task<void> Slot::_expire_departure(
     }
     member->orphans.erase(orphan);
     --member->writers;
-    if (member->removed.load(std::memory_order_acquire)) {
+    if (!_wrote || member->removed.load(std::memory_order_acquire)) {
         co_return;
     }
     co_await transition_state(
@@ -1175,8 +1183,10 @@ void Slot::_end_backoffs() noexcept {
 }
 
 rawstd::Task<void> Slot::_reconnect(std::shared_ptr<Backend> be) {
-    // A new connection would be a new grant, even with the same session ID.
-    if (_flags == RAWSTOR_EXCLUSIVE_WRITER) {
+    // Only an OST can confirm continuity of an exclusive grant. Never
+    // replace the serving Slot's local storage behind that grant.
+    if (_flags == RAWSTOR_EXCLUSIVE_WRITER &&
+        be->location().scheme() != "ost") {
         RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
     }
     // Several operations in flight against the same backend all fail
@@ -1225,9 +1235,11 @@ rawstd::Task<void> Slot::_reconnect(std::shared_ptr<Backend> be) {
                 // recv-multishot registration.
                 std::exception_ptr set_eptr;
                 try {
+                    const int flags = _flags == RAWSTOR_EXCLUSIVE_WRITER
+                                          ? _flags | RAWSTOR_SET_OBJECT_RESUME
+                                          : _flags;
                     co_await set_object_or_version(
-                        _session_id, *backend, *_id, _offset, _flags,
-                        _version_id
+                        _session_id, *backend, *_id, _offset, flags, _version_id
                     );
                     // The result is unused -- this is purely to keep
                     // the same SET_OBJECT+META wire round trip every
@@ -1770,6 +1782,15 @@ rawstd::Task<RawstorObjectMeta> Slot::open(
     const RawstdUUID& session_id, const RawstdUUID& id, uint64_t offset,
     int flags, const RawstdUUID& version_id
 ) {
+    const bool resume =
+        flags == (RAWSTOR_EXCLUSIVE_WRITER | RAWSTOR_SET_OBJECT_RESUME);
+    const int wire_flags = flags;
+    if (resume) {
+        if (rawstd_uuid_is_nil(&session_id)) {
+            RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+        }
+        flags = RAWSTOR_EXCLUSIVE_WRITER;
+    }
     if ((flags != RAWSTOR_EXCLUSIVE_WRITER &&
          (flags & ~(RAWSTOR_READONLY | RAWSTOR_FORCE)) != 0) ||
         (!rawstd_uuid_is_nil(&version_id) && !(flags & RAWSTOR_READONLY))) {
@@ -1799,7 +1820,8 @@ rawstd::Task<RawstorObjectMeta> Slot::open(
     bool failed = false;
     try {
         co_await set_object_or_version(
-            _session_id, *be, id, offset, flags, version_id
+            _session_id, *be, id, offset,
+            be->location().scheme() == "ost" ? wire_flags : flags, version_id
         );
     } catch (const std::system_error& e) {
         // The copy itself is missing (docs/mirroring.md, case F10), not a
@@ -1847,14 +1869,21 @@ rawstd::Task<RawstorObjectMeta> Slot::open(
         // Only the serving backend arbitrates. Client-side slots may still
         // be closing after their server has drained and released the copy.
         if (be->location().scheme() != "ost") {
-            if (flags == RAWSTOR_EXCLUSIVE_WRITER) {
-                if (member->writers != 0) {
-                    RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
-                }
-            } else if (!member->sessions.empty() &&
-                       member->sessions.front()->_flags ==
-                           RAWSTOR_EXCLUSIVE_WRITER) {
+            const bool held = member->writers != 0;
+            const bool exclusive = flags == RAWSTOR_EXCLUSIVE_WRITER;
+            const bool same_owner =
+                held && exclusive &&
+                rawstd_uuid_cmp(&member->exclusive_owner, &_session_id) == 0;
+            if (resume && !same_owner) {
+                RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+            }
+            if (held && !same_owner &&
+                (exclusive || !rawstd_uuid_is_nil(&member->exclusive_owner))) {
                 RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
+            }
+            if (!held) {
+                member->exclusive_owner =
+                    exclusive ? _session_id : RawstdUUID{};
             }
         }
         if (member->writers == 0) {
@@ -1882,9 +1911,9 @@ rawstd::Task<RawstorObjectMeta> Slot::open(
             // This session replaces a writer that departed without leave():
             // it takes over what that one wrote and answers for it.
             orphan->adopted->store(true);
+            _wrote = orphan->wrote;
             member->orphans.erase(orphan);
             --member->writers;
-            _wrote = true;
         }
         _member = std::move(member);
     }

@@ -7,6 +7,7 @@
 #ifndef RAWSTOR_OBJECT_H
 #define RAWSTOR_OBJECT_H
 
+#include <rawstor/rawio.h>
 #include <rawstor/rawstor.h>
 
 #include <sys/types.h>
@@ -335,7 +336,20 @@ int rawstor_object_acquire_writer(
     RawstorObject* object, int (*cb)(ssize_t result, void* data), void* data
 ) RAWSTOR_NOEXCEPT;
 
-/** Flush and relinquish exclusive access, keeping a read-only handle. */
+/**
+ * Open another handle to the same exclusive writer on @p queue.
+ * Submit on the destination queue's thread. Keep @p writer open and
+ * in exclusive mode until completion. The new handle has its own I/O
+ * and flush barrier. Closing or releasing either handle leaves the other
+ * writable. A lost grant cannot be acquired by this call.
+ * Same callback and output rules as rawstor_target_open().
+ */
+int rawstor_object_open_writer_queue(
+    RawIOQueue* queue, RawstorObject* writer, RawstorObject** object,
+    int (*cb)(ssize_t result, void* data), void* data
+) RAWSTOR_NOEXCEPT;
+
+/** Flush and relinquish this handle's write access, keeping a reader. */
 int rawstor_object_release_writer(
     RawstorObject* object, int (*cb)(ssize_t result, void* data), void* data
 ) RAWSTOR_NOEXCEPT;

@@ -283,11 +283,22 @@ protocol negotiation mechanism.
 
 `SET_OBJECT`: names the session the connection serves, then the copy to bind
 (Basic's `object_id`, `offset`, `version_id`, `val`). `session_id` identifies
-the client session (never nil). `val` carries the open flags. The standalone
-`RAWSTOR_EXCLUSIVE_WRITER` (4) requests the sole writable connection to the
-addressed data copy of a chunk. Conflicting writable binds return `-EBUSY`, including
-binds with the same session ID. The grant ends when the OST drains and
-closes the slot. Clients must never reconnect it automatically.
+the client session (never nil). For an exclusive writer, all queues and
+data members use the same fresh ID for one acquisition. The OST checks
+the following `val` combinations under the copy record lock.
+
+| `val` | Writable bind | Result |
+|---|---|---|
+| 0 | Ordinary | `-EBUSY` while an exclusive grant exists |
+| 4 | `RAWSTOR_EXCLUSIVE_WRITER` | Acquire a free copy or join its matching exclusive owner. Other writers get `-EBUSY`. |
+| 12 | `RAWSTOR_EXCLUSIVE_WRITER \| RAWSTOR_SET_OBJECT_RESUME` | Only join an existing matching exclusive owner. Return `-ESTALE` otherwise. |
+
+`RAWSTOR_SET_OBJECT_RESUME` (8) is a wire-only modifier. Queue joins and
+reconnects must use it and never fall back to acquisition. A grant survives
+until the last connection drains and leaves, or until the two-second
+disconnect grace expires. An OST restart forgets outstanding grants.
+Read-only binds remain available throughout.
+
 To switch access explicitly, wait for `LEAVE` to complete and send
 `SET_OBJECT` with the new flags and a fresh session ID on the same connection. See the
 [mirror quorum rules](multiattach.md#exclusive-writer-for-an-append-allocator).

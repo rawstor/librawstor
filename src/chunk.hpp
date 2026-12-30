@@ -600,8 +600,11 @@ public:
         const RawstdUUID& published = {}, unsigned int followed = 0,
         std::optional<rawstd::URI> excluded = std::nullopt,
         bool replaces = false,
-        std::vector<std::unique_ptr<Slot>>* reuse = nullptr
+        std::vector<std::unique_ptr<Slot>>* reuse = nullptr,
+        const Chunk* join = nullptr
     );
+    rawstd::Task<std::unique_ptr<Chunk>>
+    open_writer_queue(rawio::Queue& queue) const;
 
     Chunk(
         Private, rawio::Queue& queue, const RawstdUUID& id, uint64_t offset,

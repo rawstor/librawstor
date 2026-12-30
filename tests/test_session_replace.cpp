@@ -1,6 +1,7 @@
 #include "object.hpp"
 #include "object_env.hpp"
 #include "opts.h"
+#include "ost_server.hpp"
 #include "owner.hpp"
 #include "ports.hpp"
 #include "slot.hpp"
@@ -463,4 +464,107 @@ TEST(SessionReplaceTest, ost_session_not_replaced_after_server_drop_is_lost) {
     EXPECT_EQ(meta.writers, 0u);
 
     run(*queue, writer->close(false));
+}
+
+TEST(SessionReplaceTest, exclusive_resumes_only_while_the_grant_survives) {
+    rawstor::tests::ObjectEnv env(19891, 19892);
+    SeveringProxy proxy(19893, 19892);
+    auto queue = rawio::Queue::create(64);
+    const auto id = new_id();
+    const auto target = [&](unsigned port) {
+        return rawstor::Target({rawstd::URI(
+            rawstd::URI(rawstor::tests::loc("ost", port)), id_string(id)
+        )});
+    };
+    auto direct = target(19892);
+    auto via_proxy = target(19893);
+    RawstorObjectSpec spec{};
+    spec.size = 4096;
+    spec.width = 1;
+    run(*queue, direct.create(*queue, spec));
+    constexpr int exclusive = RAWSTOR_EXCLUSIVE_WRITER;
+    auto writer = run(*queue, via_proxy.open(*queue, exclusive));
+
+    // The first drop is idle. The second has dirty data to hand over.
+    for (int i = 0; i < 2; ++i) {
+        proxy.sever();
+        try {
+            auto contender = run(*queue, direct.open(*queue, exclusive));
+            run(*queue, contender->close());
+            FAIL() << "another writer took a grant during grace";
+        } catch (const std::system_error& e) {
+            EXPECT_EQ(e.code().value(), EBUSY);
+        }
+        write_one(*queue, *writer);
+        const auto meta = run(*queue, direct.meta(*queue)).front();
+        EXPECT_EQ(meta.writers, 1u);
+        EXPECT_EQ(meta.state, RAWSTOR_OBJECT_SYNC_STATE_DIRTY);
+    }
+    run(*queue, writer->flush());
+    proxy.sever();
+    // Let the OST expire the last grant, then let a successor come and go.
+    const auto until =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (run(*queue, direct.meta(*queue)).front().writers != 0 &&
+           std::chrono::steady_clock::now() < until) {
+        pump(*queue, 20);
+    }
+    auto successor = run(*queue, direct.open(*queue, exclusive));
+    const std::string value = "next";
+    run(*queue, successor->pwrite(value.data(), value.size(), 0, true));
+    run(*queue, successor->close());
+    try {
+        write_one(*queue, *writer);
+        FAIL() << "stale writer reacquired a free grant";
+    } catch (const std::system_error& e) {
+        EXPECT_EQ(e.code().value(), ESTALE);
+    }
+    run(*queue, writer->close(false));
+    auto reader = run(*queue, direct.open(*queue, RAWSTOR_READONLY));
+    std::string actual(value.size(), ' ');
+    run(*queue, reader->pread(actual.data(), actual.size(), 0));
+    EXPECT_EQ(actual, value);
+    run(*queue, reader->close());
+}
+
+TEST(SessionReplaceTest, resume_requires_the_same_live_exclusive_session) {
+    rawstor::tests::OstServer server(19901);
+    auto a = rawio::Queue::create(16);
+    auto b = rawio::Queue::create(16);
+    const rawstd::URI location(server.location());
+    const auto id = new_id(), owner = new_id(), other = new_id();
+    constexpr int acquire = RAWSTOR_EXCLUSIVE_WRITER;
+    constexpr int resume = acquire | RAWSTOR_SET_OBJECT_RESUME;
+    auto first = run(*a, rawstor::Slot::create(*a, location));
+    RawstorObjectSpec spec{};
+    spec.size = 4096;
+    spec.width = 1;
+    run(*a,
+        first->create(
+            id, 0, spec, RAWSTOR_MEMBER_DATA, rawstor::tests::default_owner()
+        ));
+    auto attempt = [&](const RawstdUUID& session, int flags) {
+        auto slot = run(*b, rawstor::Slot::create(*b, location));
+        int error = 0;
+        try {
+            run(*b, slot->open(session, id, 0, flags, RawstdUUID{}));
+            run(*b, slot->leave());
+        } catch (const std::system_error& e) {
+            error = e.code().value();
+        }
+        run(*b, slot->close());
+        return error;
+    };
+
+    EXPECT_EQ(attempt(owner, resume), ESTALE);
+    run(*a, first->open(owner, id, 0, acquire, RawstdUUID{}));
+    EXPECT_EQ(attempt(other, resume), ESTALE);
+    EXPECT_EQ(attempt(other, acquire), EBUSY);
+    EXPECT_EQ(attempt(owner, 0), EBUSY);
+    EXPECT_EQ(attempt(owner, acquire), 0);
+    EXPECT_EQ(attempt(owner, resume), 0);
+    run(*a, first->leave());
+    run(*a, first->close());
+    EXPECT_EQ(attempt(owner, resume), ESTALE);
+    EXPECT_EQ(attempt(other, acquire), 0);
 }

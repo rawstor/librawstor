@@ -719,7 +719,9 @@ int rawstor_target_remove(
  * Request exclusive write access to one chunk across its OST replicas.
  * Requires a quorum and a majority of data copies. Readers remain
  * allowed. Returns -EBUSY while another writer is attached. Use alone.
- * Connection loss requires a fresh open and allocator recovery.
+ * A replacement connection can resume only a grant the OST still holds.
+ * After grant loss, close all writer handles, reopen and recover the cursor.
+ * Use rawstor_object_open_writer_queue() to share a grant across queues.
  */
 #define RAWSTOR_EXCLUSIVE_WRITER 4
 

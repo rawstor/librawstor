@@ -203,10 +203,7 @@ private:
     ChunkRef _chunk;
     int _flags;
 
-    // Object is only ever built by Target::open() (a friend), which has
-    // already opened `chunk` by the time it constructs this -- unlike
-    // MultiChunkObject, this class never reopens a chunk on its own, so
-    // it never needs to remember its own locations past this call.
+    // Both a target open and an explicit queue join supply an open chunk.
     SingleChunkObject(
         rawio::Queue& queue, const RawstdUUID& id, const RawstdUUID& version_id,
         uint64_t size, int flags, std::unique_ptr<Chunk> chunk
@@ -217,6 +214,8 @@ private:
 public:
     ~SingleChunkObject() override;
     rawstd::Task<void> change_writer(int flags);
+    rawstd::Task<void>
+    open_writer_queue(rawio::Queue& queue, RawstorObject** object) const;
 
     rawstd::Task<size_t>
     pread(void* buf, size_t size, uint64_t offset) override;

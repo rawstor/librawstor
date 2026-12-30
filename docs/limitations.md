@@ -10,6 +10,9 @@ deciding how to deploy.
 - **Writer exclusivity requires an explicit single-chunk OST open.**
   `RAWSTOR_EXCLUSIVE_WRITER` excludes competing writers on a fixed OST
   placement ([Exclusive writer](multiattach.md#exclusive-writer-for-an-append-allocator)).
+  Use `rawstor_object_open_writer_queue()` to share one exclusive writer.
+  An automatic reconnect needs a live matching grant or the two-second
+  disconnect grace. After grant loss, reopen and recover the cursor.
   Ordinary multi-attach remains the default, so a guest that must not be
   attached twice needs coordination by the caller. There is no forced
   takeover of live writer sessions. Inside one process ordinary opens, for

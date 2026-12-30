@@ -2597,6 +2597,7 @@ TEST(OstIOTest, busy_recreated_copy_refuses_exclusive_open) {
         session.cmd_meta(RAWSTOR_MAGIC, 0, 0, meta);
         session.cmd_set_object(RAWSTOR_MAGIC, 1, 0);
         session.cmd_meta(RAWSTOR_MAGIC, 2, 0, meta);
+        session.cmd_leave(RAWSTOR_MAGIC, 3, 0);
         server->wait_close("release partial grant");
     }
     {

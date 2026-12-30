@@ -320,6 +320,20 @@ SingleChunkObject::SingleChunkObject(
 
 SingleChunkObject::~SingleChunkObject() = default;
 
+rawstd::Task<void> SingleChunkObject::open_writer_queue(
+    rawio::Queue& queue, RawstorObject** object
+) const {
+    *object = nullptr;
+    if (!_chunk.chunk) {
+        RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+    }
+    auto chunk = co_await _chunk.chunk->open_writer_queue(queue);
+    *object = new SingleChunkObject(
+        queue, _id, _version_id, _size, RAWSTOR_EXCLUSIVE_WRITER,
+        std::move(chunk)
+    );
+}
+
 rawstd::Task<void> SingleChunkObject::change_writer(int flags) {
     if (_operations->changing.running() || _healing->closing) {
         RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
@@ -1111,6 +1125,31 @@ int rawstor_object_write_zeroes(
         return -EINVAL;
     } catch (...) {
         rawstd_error("Unexpected error\n");
+        return -EINVAL;
+    }
+}
+
+int rawstor_object_open_writer_queue(
+    RawIOQueue* queue, RawstorObject* writer, RawstorObject** object,
+    int (*cb)(ssize_t, void*), void* data
+) noexcept {
+    auto* single = dynamic_cast<rawstor::SingleChunkObject*>(
+        static_cast<rawstor::Object*>(writer)
+    );
+    if (!single) {
+        return -EOPNOTSUPP;
+    }
+    try {
+        launch_flush_op(
+            single->open_writer_queue(
+                *static_cast<rawio::Queue*>(queue), object
+            ),
+            cb, data
+        );
+        return 0;
+    } catch (const std::bad_alloc&) {
+        return -ENOMEM;
+    } catch (...) {
         return -EINVAL;
     }
 }
