@@ -65,6 +65,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Membership changes keep stale data copies excluded until resync instead of marking them in sync.
 - A repeated migration retries cleanup when a previous plan's busy copy blocks placement.
 - A failed migration copy release leaves cleanup pending instead of blocking writers throughout deletion retries.
 - A mirror resync retries source reads fenced by another writer's configuration.
