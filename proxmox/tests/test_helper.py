@@ -155,6 +155,35 @@ class HelperTests(unittest.TestCase):
             with self.assertRaises(pve.Error):
                 storage.resize(name)
 
+    def test_resize_rejects_remote_attachments_before_side_effects(self):
+        storage, name, _ = self.allocate()
+        item = storage.entry(name)
+        claim = {'count': 1, 'target': storage.target(item)}
+        self.request['size'] = 2 << 30
+        for hosts in [('host-b',), ('host-a', 'host-b')]:
+            with self.subTest(hosts=hosts):
+                item['attachments'] = {host: claim.copy() for host in hosts}
+                storage.save()
+                before = storage.file.read_bytes()
+                with patch.object(storage, 'record') as record, \
+                        patch.object(storage, 'cli') as cli, \
+                        patch.object(pve.Device, 'reload') as reload:
+                    with self.assertRaisesRegex(pve.Error, 'other hosts'):
+                        storage.resize(name)
+                    record.assert_not_called()
+                    cli.assert_not_called()
+                    reload.assert_not_called()
+                self.assertEqual(storage.file.read_bytes(), before)
+                item = storage.entry(name)
+        item['attachments'] = {'host-a': claim.copy()}
+        storage.save()
+        with patch.object(storage, 'record', return_value={'size': 1 << 30}), \
+                patch.object(storage, 'cli') as cli, \
+                patch.object(pve.Device, 'reload') as reload:
+            storage.resize(name)
+            cli.assert_called_once()
+            reload.assert_called_once_with(2 << 30)
+
     def test_plain_locations_reject_growth_without_side_effects(self):
         for location in ['ost://localhost:1234', 'file:///srv/rawstor',
                          'ost://host-a:1234,ost://host-b:1234']:

@@ -87,10 +87,12 @@ through inherited defaults.
 
 Grow a disk using Proxmox's disk resize operation. Growth requires a single
 `mds://` storage location; disks on plain `ost://` or `file://` locations have a
-fixed size. Shrinking is not supported. The plugin grows the backend object,
-signals the local VDUSE service and waits
-for the kernel device size before returning. The guest must still grow its
-partition and filesystem as appropriate.
+fixed size. Shrinking is not supported. Before resizing, detach the volume from
+all other hosts and run the operation on its remaining attached host, or with
+no attachments. The plugin rejects resize while another host has a reservation,
+because it can only signal the local VDUSE service. It grows the backend object,
+signals that service and waits for the kernel device size before returning.
+The guest must still grow its partition and filesystem as appropriate.
 
 Removing a disk from a VM is distinct from deleting its storage volume. Follow
 Proxmox's normal unused-disk workflow and verify the volume ID before deletion;

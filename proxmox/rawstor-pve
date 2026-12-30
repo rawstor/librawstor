@@ -286,6 +286,8 @@ class Storage:
     def resize(self, name):
         size = capacity(self.request['size'])  # PVE volume_resize uses bytes.
         with self.locked_entry(name) as (item, device):
+            if any(host != self.host for host in item['attachments']):
+                raise Error('resize requires detaching the volume from other hosts')
             current = integer(self.record('object', 'show', self.target(item))['size'])
             if size < current or size < item['size']:
                 raise Error('shrinking a volume is not supported')
