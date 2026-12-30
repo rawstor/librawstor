@@ -2532,6 +2532,27 @@ TEST_F(MoveTest, the_slot_drives_a_plan_to_its_end) {
     run(*_queue, mds->close());
 }
 
+TEST_F(MoveTest, a_readonly_open_refreshes_an_epoch_on_the_same_membership) {
+    rawstor::Target target(rawstd::URI::uriv(object().c_str()));
+    auto reader = run(*_queue, target.open(*_queue, RAWSTOR_READONLY));
+    char data[6];
+    ASSERT_EQ(run(*_queue, reader->pread(data, sizeof(data), 0)), sizeof(data));
+    const auto before = meta(_old);
+    auto config = before.config;
+    ++config.epoch;
+    rawstor::Target copy(rawstd::URI::uriv(copy_target(_old).c_str()));
+    RawstorObjectMeta reply{};
+    const RawstorObjectBallot ballot{
+        std::max(before.promised.counter, before.accepted.counter) + 1, 1
+    };
+    ASSERT_TRUE(
+        run(*_queue, copy.sync_accept(*_queue, 0, ballot, {}, config, reply))
+    );
+    EXPECT_EQ(run(*_queue, reader->pread(data, sizeof(data), 0)), sizeof(data));
+    EXPECT_EQ(std::string(data, sizeof(data)), "before");
+    run(*_queue, reader->close());
+}
+
 TEST_F(MoveTest, an_open_follows_a_committed_move) {
     decide(_old, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
     decide(_new, RAWSTOR_OBJECT_PHASE_JOINT, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
