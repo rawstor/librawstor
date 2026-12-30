@@ -413,12 +413,17 @@ Store::Impl::replay_meta_log(rawio::Queue& q, const Superblock& sb) {
                     pb.recs.assign(
                         batch.recs, batch.recs + batch.hdr.record_count
                     );
-                    pb.needs_verification = std::any_of(
-                        pb.recs.begin(), pb.recs.end(), needs_data_hash
-                    );
-                    if (static_cast<MetaOp>(pb.recs[0].op) ==
-                        MetaOp::LINK_NEXT_SEG) {
-                        next_seg = static_cast<uint32_t>(pb.recs[0].aux0);
+                    for (const auto& rec : pb.recs) {
+                        if (needs_data_hash(rec))
+                            pb.needs_verification = true;
+                        if (static_cast<MetaOp>(rec.op) !=
+                            MetaOp::LINK_NEXT_SEG)
+                            continue;
+                        if (pb.recs.size() != 1 || rec.aux0 >= total_segments_)
+                            co_return false;
+                        next_seg = static_cast<uint32_t>(rec.aux0);
+                        if (visited_segs.contains(next_seg))
+                            co_return false;
                         pb.linked_next_seg = next_seg;
                     }
                 } else if (pb.flags == batch_flag_dense_region) {

@@ -75,6 +75,15 @@ void Store::Impl::apply_live_discard(
 rawstd::Task<bool> Store::Impl::create_snapshot(
     rawio::Queue& q, uint32_t obj_id, uint64_t& out_snap_gen
 ) {
+    // Draining dirty data or waiting for compaction can let the ID be reused.
+    uint64_t incarnation;
+    {
+        std::shared_lock lk(mu_);
+        auto it = objects_.find(obj_id);
+        if (it == objects_.end())
+            co_return false;
+        incarnation = it->second.incarnation;
+    }
     for (;;) {
         if (compact_quiesce_.load(std::memory_order_acquire)) {
             co_await wait_writable(q);
@@ -114,7 +123,7 @@ rawstd::Task<bool> Store::Impl::create_snapshot(
         if (has_dirty)
             continue;
         auto it = objects_.find(obj_id);
-        if (it == objects_.end())
+        if (it == objects_.end() || it->second.incarnation != incarnation)
             co_return false;
         auto& obj = it->second;
         if (obj.cur_gen >= UINT32_MAX)
