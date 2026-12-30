@@ -3,3 +3,4 @@
 /test_all
 /test_boundaries
 /test_primitives
+/test_wal_crash
