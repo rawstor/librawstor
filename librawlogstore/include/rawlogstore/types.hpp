@@ -164,6 +164,13 @@ struct StoreStats {
     uint64_t degraded_segments = 0;
     uint64_t live_aus = 0;
     uint64_t quarantined_aus = 0;
+    uint64_t total_pool_aus = 0;      // total_segments * seg_aus
+    uint64_t meta_aus = 0;            // active META segments * seg_aus
+    uint64_t reserved_meta_aus = 0;   // FREE AUs reserved for META growth
+    uint64_t sub_au_reserved_aus = 0; // dirty sub-AU overlays awaiting AUs
+    uint64_t data_used_aus = 0; // non-META allocated AUs + sub_au_reserved_aus
+    uint64_t avail_data_aus =
+        0; // AUs currently allocatable for data before ENOSPC
     uint64_t extent_regions = 0;
     uint64_t dense_regions = 0;
     uint64_t map_ram_bytes = 0;

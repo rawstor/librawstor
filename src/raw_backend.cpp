@@ -1459,11 +1459,11 @@ rawstd::Task<RawstorLocationInfo> Backend::info() {
     h->require_healthy();
     auto st = h->store->stats();
     uint64_t au = h->store->config().au_size;
-    uint64_t total = h->store->config().total_bytes;
-    uint64_t used = st.live_aus * au;
+    uint64_t used = st.data_used_aus * au;
+    uint64_t available = st.avail_data_aus * au;
     RawstorLocationInfo li{};
     li.used = used;
-    li.total = total;
+    li.total = used + available;
     co_return li;
 }
 

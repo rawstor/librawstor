@@ -141,8 +141,11 @@ TEST(RawBackendTest, LifecycleReadWriteSnapshotsAndReopen) {
         EXPECT_EQ(rawstd_uuid_cmp(&groups[0].id, &id), 0);
 
         auto li = run_task(*q, b->info());
-        EXPECT_EQ(li.total, 32ULL << 20);
-        EXPECT_GT(li.used, 0u);
+        // 32 MiB store with 4 MiB segments: 7 pool segments - 1 META - 2
+        // reserved META = 4 usable segments (16 MiB); 1 live AU + 1 snapshot
+        // AU = 8 KiB used.
+        EXPECT_EQ(li.total, 16ULL << 20);
+        EXPECT_EQ(li.used, 8192u);
         EXPECT_LT(li.used, li.total);
 
         run_task(*q, b->close());
@@ -551,7 +554,8 @@ TEST(RawBackendTest, FormatGeometryAndRetry) {
         EXPECT_EQ(e.code().value(), EIO);
     }
     auto b = open(path, "size=32M&au_size=64k&format=1");
-    EXPECT_EQ(run_task(*q, b->info()).total, 32ULL << 20);
+    // 7 pool segments (4 MiB each) - 1 META - 2 reserved META = 16 MiB usable.
+    EXPECT_EQ(run_task(*q, b->info()).total, 16ULL << 20);
     run_task(*q, b->close());
     {
         rawlog::RawDevice dev(path, 32ULL << 20);
@@ -564,7 +568,8 @@ TEST(RawBackendTest, FormatGeometryAndRetry) {
     auto tiny = open(small, "size=8M&seg_aus=64");
     run_task(*q, tiny->close());
     auto reopened = open(small, "size=64M");
-    EXPECT_EQ(run_task(*q, reopened->info()).total, 8ULL << 20);
+    // 31 pool segments (256 KiB each) - 1 META - 2 reserved META = 7 MiB.
+    EXPECT_EQ(run_task(*q, reopened->info()).total, 7ULL << 20);
     EXPECT_EQ(std::filesystem::file_size(small), 8ULL << 20);
     run_task(*q, reopened->close());
 }
@@ -1263,7 +1268,8 @@ TEST(RawBackendTest, AccountQualifiedUriAndClosedBackendAndInvalidQuery) {
     );
     auto b = run_task(*q, rawstor::Backend::create(*q, acct_uri));
     auto li = run_task(*q, b->info());
-    EXPECT_EQ(li.total, 32ULL << 20);
+    EXPECT_EQ(li.used, 0u);
+    EXPECT_EQ(li.total, 16ULL << 20);
 
     // Methods on a closed backend must throw EBADF, not crash.
     run_task(*q, b->close());
@@ -1393,4 +1399,100 @@ TEST(RawBackendTest, CachedStoreRejectsSymlinkAndDetectsReplacedPath) {
     run_task(*q, b3->close());
     run_task(*q, b2->close());
     run_task(*q, b1->close());
+}
+
+TEST(RawBackendTest, InfoReflectsUsableCapacitySubAuAndEnospc) {
+    rawstor::tests::TmpDir dir;
+    auto q = rawio::Queue::create(64);
+    RawstdUUID id = make_uuid(211);
+    RawstdUUID owner = make_uuid(212);
+    RawstdUUID ver_id = make_uuid(213);
+    RawstdUUID sess_id = make_uuid(214);
+    RawstdUUID idem = make_uuid(215);
+
+    // 1. Empty 64 KiB AU store reports used == 0 and excludes META + META
+    //    reserve from total; dirty sub-AU overlay counts against used/free
+    //    even before flush.
+    {
+        std::string img = (dir.path() / "subau_info.img").string();
+        rawstd::URI uri("raw://" + img + "?size=32M&au_size=64k&seg_aus=64");
+        auto b = run_task(*q, rawstor::Backend::create(*q, uri));
+
+        auto empty = run_task(*q, b->info());
+        EXPECT_EQ(empty.used, 0u);
+        EXPECT_EQ(empty.total, 16ULL << 20);
+
+        RawstorObjectSpec spec{};
+        spec.size = 4ULL << 20;
+        spec.width = 1;
+        spec.chunk_size = 4ULL << 20;
+        run_task(*q, b->create(idem, id, 0, spec, RAWSTOR_MEMBER_DATA, owner));
+        run_task(*q, b->set_object(sess_id, id, 0, 0));
+
+        // Unflushed 4 KiB write on 64 KiB AU reserves 1 AU immediately.
+        std::vector<uint8_t> slice(4096, 0x33);
+        EXPECT_EQ(
+            run_task(*q, b->pwrite(slice.data(), slice.size(), 0, false, 0)),
+            slice.size()
+        );
+        auto dirty = run_task(*q, b->info());
+        EXPECT_EQ(dirty.used, 65536u);
+        EXPECT_EQ(dirty.total, empty.total);
+
+        run_task(*q, b->flush(0));
+        auto flushed = run_task(*q, b->info());
+        EXPECT_EQ(flushed.used, 65536u);
+        EXPECT_EQ(flushed.total, empty.total);
+
+        // Snapshot + overwrite doubles used to 2 AUs.
+        run_task(*q, b->create_version(idem, id, 0, ver_id));
+        std::vector<uint8_t> slice2(4096, 0x44);
+        EXPECT_EQ(
+            run_task(*q, b->pwrite(slice2.data(), slice2.size(), 0, true, 0)),
+            slice2.size()
+        );
+        auto snap_info = run_task(*q, b->info());
+        EXPECT_EQ(snap_info.used, 2u * 65536u);
+        EXPECT_EQ(snap_info.total, empty.total);
+
+        run_task(*q, b->close());
+    }
+
+    // 2. Filling a small store to ENOSPC reaches used == total (0 available).
+    {
+        std::string img = (dir.path() / "full_info.img").string();
+        rawstd::URI uri("raw://" + img + "?size=2M&au_size=4k&seg_aus=64");
+        auto b = run_task(*q, rawstor::Backend::create(*q, uri));
+
+        auto empty = run_task(*q, b->info());
+        EXPECT_EQ(empty.used, 0u);
+        EXPECT_GT(empty.total, 0u);
+
+        RawstorObjectSpec spec{};
+        spec.size = empty.total + (1ULL << 20);
+        spec.width = 1;
+        spec.chunk_size = spec.size;
+        run_task(*q, b->create(idem, id, 0, spec, RAWSTOR_MEMBER_DATA, owner));
+        run_task(*q, b->set_object(sess_id, id, 0, 0));
+
+        std::vector<uint8_t> blk(4096, 0x77);
+        uint64_t off = 0;
+        bool hit_enospc = false;
+        while (off + blk.size() <= spec.size) {
+            try {
+                run_task(*q, b->pwrite(blk.data(), blk.size(), off, false, 0));
+            } catch (const std::system_error& e) {
+                EXPECT_EQ(e.code().value(), ENOSPC);
+                hit_enospc = true;
+                break;
+            }
+            off += blk.size();
+        }
+        ASSERT_TRUE(hit_enospc);
+        auto full = run_task(*q, b->info());
+        EXPECT_EQ(full.used, off);
+        EXPECT_EQ(full.used, full.total);
+
+        run_task(*q, b->close());
+    }
 }
