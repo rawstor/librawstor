@@ -9,6 +9,32 @@ This integration is part of unreleased 0.4.0. It targets storage plugin API 17
 (`libpve-storage-perl` 9.1.26 or newer). Installation and VM lifecycle on a real
 Proxmox system still require validation; unit tests do not establish that support.
 
+## Architecture
+
+The control path manages objects and host devices. Guest I/O goes directly
+through the host backend, not through the storage plugin or helper.
+
+```mermaid
+flowchart TD
+    PVE["Proxmox API / pvesm / qm"] --> Plugin["Rawstor storage plugin"]
+    Plugin --> Helper["rawstor-pve helper"]
+    Helper --> Inventory["pmxcfs inventory<br/>volume UUIDs and host reservations"]
+    Helper --> CLI["rawstor CLI<br/>create / show / resize / remove"]
+    Helper --> Systemd["systemd<br/>one service per volume UUID"]
+    Systemd --> Backend["rawstor-vduse"]
+    Helper --> Bus["vDPA device management"]
+    Guest["VM guest"] --> QEMU["QEMU host block device"]
+    QEMU --> Block["Kernel block device<br/>virtio-vdpa / VDUSE"]
+    Bus -. "attach / detach" .-> Block
+    Block --> Backend
+    CLI --> Storage["Rawstor storage"]
+    Backend --> Storage
+```
+
+For an `mds://` location, Rawstor resolves the object's chunk layout through
+MDS and performs data I/O against its OSTs. The diagram groups those services
+as Rawstor storage; MDS is not a proxy for guest data I/O.
+
 ## Install and prepare hosts
 
 Install the matching `libpve-storage-rawstor-perl`, `librawstor` and
@@ -97,6 +123,37 @@ The guest must still grow its partition and filesystem as appropriate.
 Removing a disk from a VM is distinct from deleting its storage volume. Follow
 Proxmox's normal unused-disk workflow and verify the volume ID before deletion;
 freeing a managed volume removes the underlying Rawstor object.
+
+## Attachment lifecycle
+
+Activation and deactivation take the cluster storage lock before the host-local
+UUID lock. The shared reservation outlives both locks and the helper process.
+
+```mermaid
+sequenceDiagram
+    participant P as Proxmox
+    participant H as rawstor-pve
+    participant I as pmxcfs inventory
+    participant D as Local device / systemd
+    P->>H: Activate volume (cluster storage lock held)
+    H->>H: Lock UUID, reload and validate inventory
+    H->>I: Save local host reservation
+    H->>D: Start backend and attach vDPA device
+    D-->>H: Backend active and block device ready
+    H-->>P: Activation complete; release locks
+    Note over I,D: Reservation remains while the disk is attached
+    P->>H: Deactivate volume (cluster storage lock held)
+    H->>H: Lock UUID, reload and validate inventory
+    H->>D: Remove vDPA device, then stop backend
+    D-->>H: Detached and stopped
+    H->>I: Remove local host reservation
+    H-->>P: Deactivation complete; release locks
+```
+
+A failed activation or uncertain detach retains the reservation. Repeated
+activation on the same host does not add another reference. Multiple hosts may
+hold reservations, but resize and deletion reject reservations belonging to
+other hosts.
 
 ## Inventory and recovery
 
