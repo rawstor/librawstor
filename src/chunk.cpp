@@ -4218,6 +4218,11 @@ rawstd::Task<size_t> Chunk::_fan_out_write_once(
     }
 
     if (st->stale) {
+        // An exclusive writer cannot adopt another epoch and replay.
+        // A partial write must prevent a clean departure on all queues.
+        if (_exclusive) {
+            RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+        }
         // Nothing of this attempt counts: the caller takes the new
         // configuration over and repeats the write.
         stale = true;
@@ -5279,9 +5284,7 @@ void Chunk::_resync_abort_locked(
 
 // Launches _probe_watch() (a no-op for a single-target object).
 void Chunk::_probe_setup() {
-    // Recovery opens fresh sessions. Only a fresh exclusive open may
-    // acquire grants after a disconnect.
-    if (_exclusive || _members.size() == 1) {
+    if (_members.size() == 1) {
         return;
     }
 
@@ -5889,16 +5892,24 @@ rawstd::DetachedTask Chunk::_probe_watch(std::weak_ptr<void> alive) {
                 if (alive.expired() || _closing) {
                     co_return;
                 }
-                _recover();
+                // Exclusive writers keep watching recovery leases, but
+                // only RESUME may replace a lost data connection.
+                if (!_exclusive) {
+                    _recover();
+                }
                 _heal_maybe_start();
                 // A resync that could not be started is tried again: a
                 // chunk with no I/O has nothing else to start it.
                 if (!_readonly) {
                     _resync_maybe_start();
                 }
-                _probe_tick();
+                if (!_exclusive) {
+                    _probe_tick();
+                }
                 _lease_watch();
-                _lost_watch();
+                if (!_exclusive) {
+                    _lost_watch();
+                }
             }
             if (alive.expired() || error != ENOBUFS) {
                 co_return;
