@@ -12,12 +12,129 @@
 #include <stdexcept>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 
 static void test_store_boundaries();
 
 using namespace rawlog;
 
+static void test_direct_write_requires_device_flush() {
+    StoreFormatConfig cfg{4096, 64, 16ULL << 20};
+    MemBlockDevice dev(cfg.total_bytes);
+    MockQueue q(&dev);
+    auto store = sync_run(q, Store::format(q, 0, dev.size(), cfg));
+    assert(store && sync_run(q, store->create_object(q, 1, 32)));
+    q.fsync_calls = q.sync_writes = 0;
+    assert(sync_run(q, store->flush(q)));
+    assert(q.fsync_calls == 0 && q.sync_writes == 1);
+
+    // A synchronous journal write alone cannot persist prior direct I/O.
+    AlignedBuffer data(32 * block_align, block_align);
+    std::memset(data.ptr, 0x42, data.size);
+    assert(sync_run(q, store->write_bytes(q, 1, 0, data.ptr, data.size)));
+    assert(sync_run(q, store->flush(q)));
+    assert(q.fsync_calls == 1 && q.sync_writes == 1);
+
+    assert(sync_run(q, store->create_object(q, 2, 32)));
+    auto metadata_flush = store->flush(q);
+    assert(!metadata_flush.done());
+    // A direct write published on another queue while the metadata write
+    // is pending must remain unsynced when that wave completes.
+    MockQueue writer(&dev);
+    auto write = store->write_bytes(writer, 2, 0, data.ptr, data.size);
+    writer.wait();
+    assert(write.done() && write.get());
+    assert(sync_run(q, std::move(metadata_flush)));
+    assert(q.fsync_calls == 1 && q.sync_writes == 2);
+    assert(sync_run(q, store->flush(q)));
+    assert(q.fsync_calls == 2 && q.sync_writes == 2);
+}
+
+static void test_concurrent_same_queue_flush() {
+    StoreFormatConfig cfg;
+    MemBlockDevice dev(cfg.total_bytes);
+    MockQueue q(&dev);
+    auto store = sync_run(q, Store::format(q, 0, dev.size(), cfg));
+    assert(store && sync_run(q, store->create_object(q, 1, 1)));
+    auto f1 = store->flush(q);
+    assert(sync_run(q, store->create_object(q, 2, 1)));
+    auto f2 = store->flush(q);
+    while (!f1.done() || !f2.done())
+        q.wait();
+    assert(f1.get() && f2.get());
+}
+
+static void test_partial_write_visibility() {
+    StoreFormatConfig cfg{65536, 64, 128ULL << 20};
+    MemBlockDevice dev(cfg.total_bytes);
+    auto s = TestStore::format(&dev, cfg);
+    assert(s && s->create_object(1, 1025));
+    uint8_t data[4096] = {77};
+    std::vector<uint8_t> out(cfg.au_size);
+    assert(s->write_bytes(1, 0, data, sizeof(data)));
+    assert(s->read(1, 0, out.data(), 1) && out[0] == 77);
+    // One dirty slice per AU fills the 64 MiB cache. The next write must drain
+    // it.
+    for (unsigned i = 1; i <= 1024; ++i)
+        assert(s->write_bytes(1, i * cfg.au_size, data, sizeof(data)));
+    assert(s->flush());
+    assert(s->read(1, 1024, out.data(), 1) && out[0] == 77);
+}
+
+static void test_recovery_barrier_fences_old_proof() {
+    StoreFormatConfig cfg{4096, 64, 16ULL << 20};
+    MemBlockDevice dev(cfg.total_bytes);
+    {
+        auto s = TestStore::format(&dev, cfg);
+        assert(s);
+        assert(s->create_object(1, 1) && s->flush());
+        assert(s->create_object(2, 1) && s->flush());
+        assert(s->create_object(3, 1) && s->flush());
+    }
+    // Damage batch 2 while leaving batch 3 (which carries durable_lsn == 2)
+    // intact on disk.
+    std::vector<uint8_t> junk(4096, 0xCC);
+    assert(dev.pwrite_exact(8192 + 4096, junk.data(), junk.size()));
+
+    // First open truncates at batch 2 and writes a recovery barrier at LSN 2.
+    {
+        auto s = TestStore::open(&dev);
+        assert(s);
+        auto objs = s->list_objects();
+        assert(objs.size() == 1 && objs[0] == 1);
+    }
+    // Second open must NOT accept the old batch 3 behind the recovery barrier.
+    {
+        auto s = TestStore::open(&dev);
+        assert(s);
+        auto objs = s->list_objects();
+        assert(objs.size() == 1 && objs[0] == 1);
+    }
+}
+
+static void test_meta_log_reserves_recovery_barrier_room() {
+    StoreFormatConfig cfg{4096, 64, 8192 + 4 * 64 * 4096};
+    MemBlockDevice dev(cfg.total_bytes);
+    {
+        auto s = TestStore::format(&dev, cfg);
+        assert(s && s->create_object(1, 1) && s->flush());
+        std::vector<uint8_t> blob(62 * 4096, 0x33);
+        assert(s->set_object_meta(1, blob.data(), blob.size()) && s->flush());
+        assert(s->set_object_meta(1, blob.data(), blob.size()) && s->flush());
+        assert(s->set_object_meta(1, blob.data(), blob.size()));
+        (void)s->flush();
+    }
+    // The store must remain reopenable after the final flush attempt.
+    auto reopened = TestStore::open(&dev);
+    assert(reopened);
+}
+
 int main() {
+    test_recovery_barrier_fences_old_proof();
+    test_meta_log_reserves_recovery_barrier_room();
+    test_partial_write_visibility();
+    test_direct_write_requires_device_flush();
+    test_concurrent_same_queue_flush();
     AdaptiveMap map;
     map.set_range(0, 1, invalid_pba - 1, 0, {});
     try {

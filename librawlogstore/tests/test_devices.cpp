@@ -122,8 +122,10 @@ rawio::Awaitable<size_t>
 MockQueue::pwrite(int, const void* buf, size_t size, off_t offset, bool sync) {
     bool ok = dev_ && offset >= 0 &&
               dev_->pwrite_exact(static_cast<uint64_t>(offset), buf, size);
-    if (ok && sync)
+    if (ok && sync) {
+        ++sync_writes;
         ok = dev_->flush();
+    }
     return rawio::Awaitable<size_t>(
         this, enqueue_ready(ok ? size : 0, ok ? 0 : EIO)
     );
@@ -140,14 +142,17 @@ rawio::Awaitable<size_t> MockQueue::pwritev(
         off += iov[i].iov_len;
         total += iov[i].iov_len;
     }
-    if (ok && sync)
+    if (ok && sync) {
+        ++sync_writes;
         ok = dev_->flush();
+    }
     return rawio::Awaitable<size_t>(
         this, enqueue_ready(ok ? total : 0, ok ? 0 : EIO)
     );
 }
 
 rawio::Awaitable<int> MockQueue::fsync(int, bool) {
+    ++fsync_calls;
     bool ok = dev_ && dev_->flush();
     return rawio::Awaitable<int>(this, enqueue_ready(0, ok ? 0 : EIO));
 }
