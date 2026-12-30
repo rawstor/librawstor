@@ -73,10 +73,11 @@ rawstor_object_release_writer(object, on_released, data);
 Both transitions drain previous I/O. Release also flushes pending writes.
 Healthy data connections send `LEAVE` and a new `SET_OBJECT` over the
 existing transport. A failed acquisition attempts to restore the reader,
-which can require new connections. An unrestored handle reports `-ESTALE`
-on I/O. Close it and open again. Repeating the current mode returns
-`-EALREADY`. Versions, forced reads, ordinary shared writers and
-multi-chunk handles cannot switch modes.
+which can require new connections. The callback reports the acquisition
+error (such as `-EBUSY`) even if restoring the reader also fails. In that
+case subsequent I/O returns `-ESTALE`. Close the handle and open it again.
+Repeating the current mode returns `-EALREADY`. Versions, forced reads,
+ordinary shared writers and multi-chunk handles cannot switch modes.
 
 Each data OST serializes writable binds under the copy record lock and
 holds the session until its I/O drains. Readers can stay attached. A

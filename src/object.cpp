@@ -373,9 +373,14 @@ rawstd::Task<void> SingleChunkObject::change_writer(int flags) {
         failure = std::current_exception();
     }
     if (flags == RAWSTOR_EXCLUSIVE_WRITER) {
-        _chunk.chunk = co_await Chunk::create(
-            _queue, locations, _id, offset, RAWSTOR_READONLY, _version_id, mds
-        );
+        try {
+            _chunk.chunk = co_await Chunk::create(
+                _queue, locations, _id, offset, RAWSTOR_READONLY, _version_id,
+                mds
+            );
+        } catch (...) {
+            // Leave the handle stale and report the original acquisition error.
+        }
     }
     std::rethrow_exception(failure);
 }

@@ -2642,7 +2642,7 @@ TEST(OstIOTest, failed_writer_transition_leaves_a_closeable_stale_handle) {
         }
         if (acquire) {
             rawstor::tests::Session session(server);
-            session.cmd_set_object(RAWSTOR_MAGIC, 0, -EBUSY);
+            session.cmd_set_object(RAWSTOR_MAGIC, 0, -ENOENT);
         }
         RawstorObject* object = nullptr;
         ASSERT_EQ(
