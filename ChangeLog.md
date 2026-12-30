@@ -65,6 +65,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A new writer follows an active mirror resync instead of replacing its owner and interrupting the copy.
 - A read-only MDS object refreshes its copies when healing changes their epoch without changing membership instead of returning a stale file handle error.
 - A new writer waits for an active resync to restore its write quorum instead of freezing the chunk at its first write.
 - Membership changes keep stale data copies excluded until resync instead of marking them in sync.

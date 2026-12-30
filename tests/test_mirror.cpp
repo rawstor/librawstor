@@ -3489,6 +3489,48 @@ TEST(MirrorResyncTest, dirty_gate_keeps_the_owner_of_another_writers_resync) {
     object_close_clean(queue, object);
 }
 
+TEST(MirrorResyncTest, an_open_during_a_foreign_resync_keeps_its_owner) {
+    ScopedLease lease(30000, 30000);
+    Queue queue(16);
+    Members members(3, "00000000-0000-7000-8000-0000000000df");
+    RawstorObjectSpec spec{};
+    spec.size = 1 << 20;
+    spec.width = 3;
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+    RawstorObject* seeded = nullptr;
+    ASSERT_EQ(target_open(queue, members.target_all(), &seeded), 0);
+    const std::string first = "first";
+    object_write(queue, seeded, first.data(), first.size(), 0, 0);
+    object_close_clean(queue, seeded);
+
+    RawstorObjectMeta before{};
+    ASSERT_EQ(target_meta(queue, members.target(0), &before), 0);
+    rawstor::tests::Configuration copying = before.config;
+    ++copying.config.epoch;
+    copying.config.resync_owner = 0x77;
+    copying.roles = {
+        RAWSTOR_OBJECT_MEMBER_IN_SYNC, RAWSTOR_OBJECT_MEMBER_IN_SYNC,
+        RAWSTOR_OBJECT_MEMBER_SYNCING
+    };
+    for (size_t i = 0; i < 3; ++i) {
+        ASSERT_EQ(target_set_config(queue, members.target(i), copying, i), 0);
+    }
+
+    RawstorObject* follower = nullptr;
+    ASSERT_EQ(target_open(queue, members.target_all(), &follower), 0);
+    const std::string second = "second";
+    object_write(queue, follower, second.data(), second.size(), 16, 0);
+    for (size_t i = 0; i < 3; ++i) {
+        RawstorObjectMeta after{};
+        ASSERT_EQ(target_meta(queue, members.target(i), &after), 0);
+        EXPECT_EQ(after.config.resync_owner, copying.config.resync_owner) << i;
+        EXPECT_EQ(after.config.role, copying.roles[i]) << i;
+        EXPECT_EQ(read_file(members.dat(i)).substr(16, second.size()), second)
+            << i;
+    }
+    object_close_clean(queue, follower);
+}
+
 // The writer that heals a LOST copy vanishes in the middle: the copy is
 // syncing under its name and nobody sweeps. Another writer that goes on
 // restarts the heal once the lease is over, keeping the copy in the quorum.
