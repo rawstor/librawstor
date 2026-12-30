@@ -15,13 +15,11 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
-#include <filesystem>
 #include <iostream>
 #include <memory>
 #include <random>
 #include <string>
 #include <thread>
-#include <unistd.h>
 #include <vector>
 #include <xxhash.h>
 
@@ -754,18 +752,10 @@ void test_recovery_epoch_overflow_fails_closed() {
     std::cout << "[PASS] test_recovery_epoch_overflow_fails_closed\n";
 }
 
-// 10. Real kernel io_uring + RawDevice: concurrent same-queue flush
-// (SameQueueAwaiter + RWF_DSYNC) and cross-queue flush (Wake) stress test.
-void test_real_iouring_concurrent_same_and_cross_queue_flush() {
-    const std::string path = "/tmp/rawlogstore_wal_crash_iouring_" +
-                             std::to_string(::getpid()) + ".img";
-    ::unlink(path.c_str());
-
-    struct Cleanup {
-        std::string p;
-        ~Cleanup() { ::unlink(p.c_str()); }
-    } cleanup{path};
-
+// 10. Concurrent flushes on a real device with the selected RawIO backend.
+void test_rawio_concurrent_same_and_cross_queue_flush() {
+    TestTempDir temp_dir;
+    const auto path = temp_dir.file("wal.img");
     StoreFormatConfig cfg{4096, 64, 16ULL << 20};
     {
         RawDevice rdev(path, cfg.total_bytes, /*direct_io=*/false);
@@ -775,7 +765,7 @@ void test_real_iouring_concurrent_same_and_cross_queue_flush() {
         assert(sync_run(*q, store->create_object(*q, 1, 128)));
         assert(sync_run(*q, store->flush(*q)));
 
-        // Part A: 8 concurrent coroutines on the SAME io_uring queue.
+        // Part A: 8 concurrent coroutines on the SAME RawIO queue.
         constexpr int kWorkers = 8;
         constexpr int kIters = 20;
         std::vector<std::vector<uint8_t>> expected(kWorkers);
@@ -805,7 +795,7 @@ void test_real_iouring_concurrent_same_and_cross_queue_flush() {
         };
         assert(sync_run(*q, run_same_queue()));
 
-        // Part B: 2 threads with 2 separate io_uring queues flushing
+        // Part B: 2 threads with 2 separate RawIO queues flushing
         // concurrently (cross-queue Wake + same-queue wakeup).
         std::atomic<bool> cross_ok{true};
         std::vector<uint8_t> t0_last, t1_last;
@@ -870,8 +860,8 @@ void test_real_iouring_concurrent_same_and_cross_queue_flush() {
         assert(got == t1_last);
     }
 
-    std::cout
-        << "[PASS] test_real_iouring_concurrent_same_and_cross_queue_flush\n";
+    std::cout << "[PASS] test_rawio_concurrent_same_and_cross_queue_flush ("
+              << rawio::Queue::engine_name() << ")\n";
 }
 
 } // namespace
@@ -886,7 +876,7 @@ int main() {
     test_repeated_recovery_crashes_with_rollover();
     test_proactive_two_barrier_reclaim_crash_safety();
     test_recovery_epoch_overflow_fails_closed();
-    test_real_iouring_concurrent_same_and_cross_queue_flush();
+    test_rawio_concurrent_same_and_cross_queue_flush();
     std::cout << "ALL WAL CRASH TESTS PASSED!\n";
     return 0;
 }

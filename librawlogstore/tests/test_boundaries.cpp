@@ -166,8 +166,9 @@ int main() {
     AlignedBuffer empty(0, 0);
     assert(empty.size == 0);
 
-    char path[] = "/tmp/rawlogstore-capacity-XXXXXX";
-    int fd = mkstemp(path);
+    TestTempDir temp_dir;
+    auto path = temp_dir.file("device-XXXXXX");
+    int fd = mkstemp(path.data());
     assert(fd >= 0);
     assert(ftruncate(fd, 8192) == 0);
     close(fd);
@@ -185,7 +186,6 @@ int main() {
         capped.grow_for_format(16384);
         assert(std::filesystem::file_size(path) == 16384);
     }
-    unlink(path);
 
     // Reverse-order completions must work without losing unattached ops.
     {

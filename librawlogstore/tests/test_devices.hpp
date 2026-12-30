@@ -14,9 +14,24 @@
 #include <memory>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace rawlog {
+
+class TestTempDir {
+public:
+    TestTempDir();
+    ~TestTempDir();
+    TestTempDir(const TestTempDir&) = delete;
+    TestTempDir& operator=(const TestTempDir&) = delete;
+
+    const std::string& path() const { return dir_; }
+    std::string file(const char* name) const { return dir_ + '/' + name; }
+
+private:
+    std::string dir_;
+};
 
 // Test-only synchronous mock device interface, driven through MockQueue so
 // production code stays purely on rawio::Queue.

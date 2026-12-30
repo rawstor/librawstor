@@ -52,33 +52,6 @@ test_assertion_failed(const char* expression, const char* file, int line) {
 
 namespace {
 
-class TestTempDir {
-public:
-    TestTempDir() {
-        const char* tmpdir = std::getenv("TMPDIR");
-        std::string pattern = std::string(tmpdir != nullptr ? tmpdir : "/tmp") +
-                              "/rawlogstore-test-XXXXXX";
-        std::vector<char> path(pattern.begin(), pattern.end());
-        path.push_back('\0');
-        char* dir = ::mkdtemp(path.data());
-        if (dir == nullptr) {
-            throw std::system_error(
-                errno, std::generic_category(), "mkdtemp failed"
-            );
-        }
-        dir_ = dir;
-    }
-
-    ~TestTempDir() { ::rmdir(dir_.c_str()); }
-
-    const std::string& path() const { return dir_; }
-
-    std::string file(const char* name) const { return dir_ + '/' + name; }
-
-private:
-    std::string dir_;
-};
-
 // Keep AU-based test scenarios readable while exercising the public byte API.
 static bool write_aus(
     TestStore& store, uint32_t id, uint32_t lba, const void* data,
@@ -888,10 +861,9 @@ void test_segment_crossing_extent_accounting() {
     std::cout << "[PASS] test_segment_crossing_extent_accounting\n";
 }
 
-void test_concurrent_readers_and_writers_iouring() {
+void test_concurrent_readers_and_writers_rawio() {
     TestTempDir temp_dir;
     const std::string path = temp_dir.file("store.img");
-    ::unlink(path.c_str());
 
     {
         StoreFormatConfig cfg;
@@ -983,11 +955,10 @@ void test_concurrent_readers_and_writers_iouring() {
             th.join();
         assert(reads_done.load() > 0);
         assert(verified_while_writing);
-        std::cout << "[PASS] test_concurrent_readers_and_writers_iouring "
+        std::cout << "[PASS] test_concurrent_readers_and_writers_rawio "
                      "(reads_verified="
                   << reads_done.load() << ")\n";
     }
-    ::unlink(path.c_str());
 }
 
 void test_dense_replay_preserves_object_size() {
@@ -1314,10 +1285,9 @@ void test_obj_meta_and_compaction() {
     std::cout << "[PASS] test_obj_meta_and_compaction\n";
 }
 
-void test_async_read_iouring_event_loop() {
+void test_async_read_rawio_event_loop() {
     TestTempDir temp_dir;
     const std::string path = temp_dir.file("store.img");
-    ::unlink(path.c_str());
 
     {
         StoreFormatConfig cfg;
@@ -1363,8 +1333,7 @@ void test_async_read_iouring_event_loop() {
             );
         }
     }
-    ::unlink(path.c_str());
-    std::cout << "[PASS] test_async_read_iouring_event_loop\n";
+    std::cout << "[PASS] test_async_read_rawio_event_loop\n";
 }
 
 void test_sub_au_hdd_64k_coalescing() {
@@ -1599,7 +1568,6 @@ void test_mid_log_corruption_truncates_suffix() {
 void test_rawio_queue_adapter_integration() {
     TestTempDir temp_dir;
     const std::string path = temp_dir.file("store.img");
-    ::unlink(path.c_str());
 
     {
         StoreFormatConfig cfg;
@@ -1663,14 +1631,12 @@ void test_rawio_queue_adapter_integration() {
         std::vector<uint8_t> got(4096);
         assert(reopened->read(1, 0, got.data(), 1) && got == b_new);
     }
-    ::unlink(path.c_str());
     std::cout << "[PASS] test_rawio_queue_adapter_integration\n";
 }
 
 void test_async_flush_compaction_and_mixed_sync() {
     TestTempDir temp_dir;
     const std::string path = temp_dir.file("store.img");
-    ::unlink(path.c_str());
 
     {
         StoreFormatConfig cfg;
@@ -1754,7 +1720,6 @@ void test_async_flush_compaction_and_mixed_sync() {
         std::vector<uint8_t> got(4096);
         assert(reopened->read(1, 219 % 16, got.data(), 1) && got == last_blk);
     }
-    ::unlink(path.c_str());
     std::cout << "[PASS] test_async_flush_compaction_and_mixed_sync\n";
 }
 
@@ -2915,7 +2880,6 @@ void test_async_compaction_drains_dirty_staging() {
 void test_same_worker_sync_flush_and_multi_adapter_no_deadlock() {
     TestTempDir temp_dir;
     const std::string path = temp_dir.file("store.img");
-    ::unlink(path.c_str());
 
     {
         StoreFormatConfig cfg;
@@ -2972,7 +2936,6 @@ void test_same_worker_sync_flush_and_multi_adapter_no_deadlock() {
         assert(reopened->read(1, 2, got.data(), 1) && got == b3);
         assert(reopened->read(1, 3, got.data(), 1) && got == b4);
     }
-    ::unlink(path.c_str());
     std::cout
         << "[PASS] test_same_worker_sync_flush_and_multi_adapter_no_deadlock\n";
 }
@@ -3365,7 +3328,6 @@ void test_sub_au_512k_no_corruption() {
 void test_exclusive_device_flock() {
     TestTempDir temp_dir;
     const std::string path = temp_dir.file("store.img");
-    ::unlink(path.c_str());
 
     {
         RawDevice dev1(path, 8ULL << 20, /*direct_io=*/true);
@@ -3424,7 +3386,6 @@ void test_exclusive_device_flock() {
     ::unlink(link.c_str());
     ::unlink(target.c_str());
 
-    ::unlink(path.c_str());
     std::cout << "[PASS] test_exclusive_device_flock\n";
 }
 
@@ -5276,7 +5237,6 @@ void test_slab_holey_demotion_and_reopen() {
 void test_rawio_adapter_preadv_coalescing() {
     TestTempDir temp_dir;
     const std::string path = temp_dir.file("preadv.img");
-    ::unlink(path.c_str());
 
     StoreFormatConfig cfg{4096, 256, 16ULL << 20};
     RawDevice dev(path, cfg.total_bytes, /*direct_io=*/true);
@@ -5644,7 +5604,7 @@ int main(int argc, char** argv) {
     test_group_commit_reused_pba_crash_recovery();
     test_empty_flush_reuses_only_encoded_proof();
     test_segment_crossing_extent_accounting();
-    test_concurrent_readers_and_writers_iouring();
+    test_concurrent_readers_and_writers_rawio();
     test_dense_replay_preserves_object_size();
     test_dynamic_meta_segments_and_dense_compaction();
     test_discard_trim_and_snapshot_preservation();
@@ -5660,7 +5620,7 @@ int main(int argc, char** argv) {
     test_compaction_copy_exception_stops_writes();
     test_large_write_failure_stops_mutations();
     test_flush_waiter_snapshot_drain();
-    test_async_read_iouring_event_loop();
+    test_async_read_rawio_event_loop();
     test_sub_au_hdd_64k_coalescing();
     test_staged_range_overwrite();
     test_hot_block_lockfree_coalescing();

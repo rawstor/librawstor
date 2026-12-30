@@ -4,11 +4,29 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <poll.h>
+#include <system_error>
 #include <utility>
 
 namespace rawlog {
+
+TestTempDir::TestTempDir() {
+    // RawDevice rejects symlink components, including those in TMPDIR.
+    namespace fs = std::filesystem;
+    dir_ =
+        (fs::canonical(fs::temp_directory_path()) / "rawlogstore-test-XXXXXX")
+            .string();
+    if (!::mkdtemp(dir_.data()))
+        throw std::system_error(errno, std::generic_category(), "mkdtemp");
+}
+
+TestTempDir::~TestTempDir() {
+    std::error_code ec;
+    std::filesystem::remove_all(dir_, ec);
+}
 
 // ---------------- MockQueue ----------------
 

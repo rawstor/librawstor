@@ -87,8 +87,9 @@ void test_mock_queue_and_fault_inject_device() {
 }
 
 void test_raw_device_and_rawio_queue() {
-    char path[] = "/tmp/rawlogstore-rawdev-XXXXXX";
-    int fd = mkstemp(path);
+    TestTempDir temp_dir;
+    auto path = temp_dir.file("device-XXXXXX");
+    int fd = mkstemp(path.data());
     assert(fd >= 0);
     close(fd);
     {
@@ -116,7 +117,6 @@ void test_raw_device_and_rawio_queue() {
         assert(std::memcmp(w1.ptr, r1.ptr, 4096) == 0);
         assert(std::memcmp(w2.ptr, r2.ptr, 4096) == 0);
     }
-    unlink(path);
     std::cout << "[PASS] test_raw_device_and_rawio_queue\n";
 }
 
