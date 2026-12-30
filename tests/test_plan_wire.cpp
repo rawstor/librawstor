@@ -7,6 +7,7 @@
 #include "object.hpp"
 #include "object_env.hpp"
 #include "opts.h"
+#include "plan_change.hpp"
 #include "ports.hpp"
 #include "rawio_sync.hpp"
 #include "slot.hpp"
@@ -71,6 +72,238 @@ struct Response {
         return ret;
     }
 };
+
+template <typename T>
+T run(rawio::Queue& queue, rawstd::Task<T> task);
+
+// The register transport uses the same acceptor rules as a stored copy.
+class PlanRegister : public rawstor::PlanAcceptors {
+public:
+    std::vector<RawstorObjectMeta> records;
+    bool interrupt_commit = false;
+    bool miss_commit = false;
+    bool interrupt_settle = false;
+    bool first_unavailable = false;
+
+    explicit PlanRegister(size_t size) : records(size) {}
+
+    rawstd::Task<bool> prepare(
+        size_t index, const RawstorObjectBallot& ballot, RawstorObjectMeta& meta
+    ) override {
+        if (first_unavailable && index == 0) {
+            RAWSTD_THROW_SYSTEM_ERROR(ENOTCONN);
+        }
+        auto& record = records.at(index);
+        rawstd::caspaxos::Acceptor<RawstorObjectConfig> acceptor(
+            {record.promised.counter, record.promised.proposer},
+            {record.accepted.counter, record.accepted.proposer}, record.config
+        );
+        const bool ok = acceptor.prepare({ballot.counter, ballot.proposer});
+        record.promised = {
+            acceptor.promised().counter, acceptor.promised().proposer
+        };
+        meta = record;
+        co_return ok;
+    }
+
+    rawstd::Task<bool> accept(
+        size_t index, const RawstorObjectBallot& ballot,
+        const RawstorObjectBallot& next, const RawstorObjectConfig& config,
+        RawstorObjectMeta& meta
+    ) override {
+        if ((config.phase == RAWSTOR_OBJECT_PHASE_JOINT &&
+             ((interrupt_commit && index != 3) ||
+              (miss_commit && index == 1))) ||
+            (interrupt_settle && config.phase == RAWSTOR_OBJECT_PHASE_SETTLED &&
+             index != 3) ||
+            (first_unavailable && index == 0)) {
+            RAWSTD_THROW_SYSTEM_ERROR(ENOTCONN);
+        }
+        auto& record = records.at(index);
+        rawstd::caspaxos::Acceptor<RawstorObjectConfig> acceptor(
+            {record.promised.counter, record.promised.proposer},
+            {record.accepted.counter, record.accepted.proposer}, record.config
+        );
+        const bool ok = acceptor.accept(
+            {ballot.counter, ballot.proposer}, config,
+            {next.counter, next.proposer}
+        );
+        record.promised = {
+            acceptor.promised().counter, acceptor.promised().proposer
+        };
+        record.accepted = {
+            acceptor.accepted().counter, acceptor.accepted().proposer
+        };
+        record.config = acceptor.value();
+        meta = record;
+        co_return ok;
+    }
+
+    rawstd::Task<void> fence() override { co_return; }
+};
+
+class PlanChangeTest : public ::testing::TestWithParam<bool> {};
+
+TEST_P(PlanChangeTest, a_copy_from_an_older_sync_set_stays_excluded) {
+    auto queue = rawio::Queue::create(16);
+    rawstor::mds::Plan plan{};
+    plan.source_revision.bytes[0] = 1;
+    plan.add_revision.bytes[0] = 2;
+    plan.joint_revision.bytes[0] = 3;
+    plan.plan_id.bytes[0] = 4;
+    plan.abort_revision.bytes[0] = 5;
+    plan.generation = 1;
+    const bool abort = GetParam();
+
+    // Source data, a stale data mirror, the witness, and a blank joiner.
+    std::vector<rawstor::PlanMember> members(4);
+    std::vector<rawstor::PlanMember*> pointers;
+    PlanRegister transport(members.size());
+    for (size_t i = 0; i < members.size(); ++i) {
+        members[i].source = i < 3;
+        members[i].target = i != 0;
+        members[i].role = i == 2 ? RAWSTOR_MEMBER_WITNESS : RAWSTOR_MEMBER_DATA;
+        pointers.push_back(&members[i]);
+        auto& record = transport.records[i];
+        record.config.epoch = 4;
+        record.config.role = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+        record.config.sync_history[0] = 20;
+        record.config.sync_history[1] = 10;
+        memcpy(record.config.revision, plan.source_revision.bytes, 16);
+        memcpy(record.config.source.revision, plan.source_revision.bytes, 16);
+        record.config.source.data = 2;
+        record.config.source.witnesses = 1;
+        record.config.source.member = i < 3;
+        record.accepted = {4, 1};
+        record.promised = {4, 1};
+    }
+    auto& stale = transport.records[1].config;
+    stale.epoch = 1;
+    stale.sync_history[0] = 10;
+    stale.sync_history[1] = 0;
+    transport.records[1].accepted = {1, 1};
+    transport.records[1].promised = {1, 1};
+    transport.records[1].state = RAWSTOR_OBJECT_SYNC_STATE_LOST;
+    transport.records[3] = {};
+    if (abort) {
+        for (size_t i = 0; i < 3; ++i) {
+            auto& config = transport.records[i].config;
+            config.phase = RAWSTOR_OBJECT_PHASE_ADD;
+            memcpy(config.revision, plan.add_revision.bytes, 16);
+            memcpy(config.plan_id, plan.plan_id.bytes, 16);
+            config.plan_gen = plan.generation;
+        }
+    }
+
+    rawstor::PlanChange change(*queue, plan, pointers, transport);
+    EXPECT_FALSE(run(*queue, abort ? change.give_up() : change.add()));
+    EXPECT_EQ(transport.records[0].config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    EXPECT_EQ(transport.records[1].config.role, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    EXPECT_EQ(transport.records[2].config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    if (!abort) {
+        EXPECT_EQ(
+            transport.records[3].config.role, RAWSTOR_OBJECT_MEMBER_EXCLUDED
+        );
+    }
+    for (size_t i = 0; i < (abort ? 3u : 4u); ++i) {
+        const auto& record = transport.records[i];
+        EXPECT_EQ(record.config.sync_history[0], 20u);
+        EXPECT_EQ(
+            record.config.phase,
+            abort ? RAWSTOR_OBJECT_PHASE_SETTLED : RAWSTOR_OBJECT_PHASE_ADD
+        );
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(Decisions, PlanChangeTest, ::testing::Bool());
+
+class PlanCommitTest : public ::testing::TestWithParam<bool> {};
+
+TEST_P(PlanCommitTest, recovery_keeps_the_retained_copies_in_sync) {
+    auto queue = rawio::Queue::create(16);
+    rawstor::mds::Plan plan{};
+    plan.add_revision.bytes[0] = 2;
+    plan.joint_revision.bytes[0] = 3;
+    plan.settled_revision.bytes[0] = 4;
+    plan.plan_id.bytes[0] = 5;
+    plan.generation = 1;
+    std::vector<rawstor::PlanMember> members(4);
+    std::vector<rawstor::PlanMember*> pointers;
+    PlanRegister transport(members.size());
+    for (size_t i = 0; i < members.size(); ++i) {
+        members[i].source = i < 3;
+        members[i].target = i != 2;
+        members[i].role = i == 2 ? RAWSTOR_MEMBER_WITNESS : RAWSTOR_MEMBER_DATA;
+        pointers.push_back(&members[i]);
+        auto& record = transport.records[i];
+        auto& config = record.config;
+        config.epoch = 4;
+        config.phase = RAWSTOR_OBJECT_PHASE_ADD;
+        config.role = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+        config.sync_history[0] = 20;
+        config.sync_history[1] = 10;
+        memcpy(config.revision, plan.add_revision.bytes, 16);
+        memcpy(config.plan_id, plan.plan_id.bytes, 16);
+        config.plan_gen = plan.generation;
+        config.source.data = 2;
+        config.source.witnesses = 1;
+        config.source.member = members[i].source;
+        config.target.data = 3;
+        config.target.member = members[i].target;
+        memcpy(config.target.revision, plan.joint_revision.bytes, 16);
+        record.accepted = {4, 1};
+        record.promised = {4, 1};
+    }
+    const bool partial_settle = GetParam();
+    transport.interrupt_commit = !partial_settle;
+    transport.miss_commit = partial_settle;
+    {
+        rawstor::PlanChange change(*queue, plan, pointers, transport);
+        if (partial_settle) {
+            run(*queue, change.commit());
+            transport.interrupt_settle = true;
+            EXPECT_THROW(run(*queue, change.settle()), std::system_error);
+        } else {
+            EXPECT_THROW(run(*queue, change.commit()), std::system_error);
+        }
+    }
+    ASSERT_EQ(
+        transport.records[3].config.phase, partial_settle
+                                               ? RAWSTOR_OBJECT_PHASE_SETTLED
+                                               : RAWSTOR_OBJECT_PHASE_JOINT
+    );
+    ASSERT_NE(transport.records[3].config.sync_history[0], 20u);
+    ASSERT_EQ(transport.records[1].config.phase, RAWSTOR_OBJECT_PHASE_ADD);
+    transport.interrupt_commit = false;
+    transport.miss_commit = false;
+    transport.interrupt_settle = false;
+    transport.first_unavailable = partial_settle;
+    rawstor::PlanChange retry(*queue, plan, pointers, transport);
+    if (partial_settle) {
+        run(*queue, retry.settle());
+    } else {
+        EXPECT_TRUE(run(*queue, retry.add()));
+        run(*queue, retry.commit());
+        run(*queue, retry.settle());
+    }
+    for (size_t i : {0u, 1u, 3u}) {
+        if (partial_settle && i == 0) {
+            continue;
+        }
+        EXPECT_EQ(
+            transport.records[i].config.phase, RAWSTOR_OBJECT_PHASE_SETTLED
+        );
+        EXPECT_EQ(
+            transport.records[i].config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC
+        );
+        EXPECT_EQ(
+            transport.records[i].config.sync_history[0],
+            transport.records[3].config.sync_history[0]
+        );
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(Interrupted, PlanCommitTest, ::testing::Bool());
 
 // One control connection to the MDS, one request at a time.
 class Connection {

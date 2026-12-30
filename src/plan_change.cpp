@@ -105,6 +105,42 @@ struct PlanChange::Transport {
         co_return reply(ok, meta);
     }
 
+    Value recover(const Value& latest, rawstd::caspaxos::Ballot) {
+        // A partial commit can leave retained copies on the ADD value from
+        // which JOINT starts its sync set. Those copies still hold its data.
+        // Other histories need a fill; witnesses only need register catch-up.
+        for (PlanMember* member : change._members) {
+            const Value& held = member->meta.config;
+            const bool joint =
+                latest.phase == RAWSTOR_OBJECT_PHASE_JOINT &&
+                same(latest.revision, change._plan.joint_revision.bytes);
+            const bool settled =
+                latest.phase == RAWSTOR_OBJECT_PHASE_SETTLED &&
+                same(latest.revision, change._plan.settled_revision.bytes);
+            const bool committing =
+                (joint || settled) &&
+                same(latest.plan_id, change._plan.plan_id.bytes) &&
+                held.phase == RAWSTOR_OBJECT_PHASE_ADD &&
+                same(held.revision, change._plan.add_revision.bytes) &&
+                same(held.plan_id, latest.plan_id) &&
+                held.epoch < latest.epoch &&
+                latest.epoch - held.epoch == (joint ? 1u : 2u) &&
+                latest.sync_history[1] != 0 &&
+                memcmp(
+                    held.sync_history, &latest.sync_history[1],
+                    (RAWSTOR_OBJECT_SYNC_HISTORY - 1) * sizeof(uint64_t)
+                ) == 0;
+            if (member->role == RAWSTOR_MEMBER_DATA && !committing &&
+                memcmp(
+                    member->meta.config.sync_history, latest.sync_history,
+                    sizeof(latest.sync_history)
+                ) != 0) {
+                member->meta.config.role = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
+            }
+        }
+        return latest;
+    }
+
     rawstd::Task<rawstd::caspaxos::Reply<Value>> accept_member(
         size_t index, rawstd::caspaxos::Ballot ballot, const Value& value,
         rawstd::caspaxos::Ballot next
