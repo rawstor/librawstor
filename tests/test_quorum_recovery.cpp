@@ -485,6 +485,48 @@ TEST(QuorumRecoveryTest, the_copies_are_made_equal_after_a_recovery) {
     run(*queue, object->close());
 }
 
+TEST(QuorumRecoveryTest, a_new_writer_waits_for_the_copy_restoring_its_quorum) {
+    auto queue = rawio::Queue::create(64);
+    rawstor::tests::TmpDir dirs[3];
+    const std::string uuid = "00000000-0000-7000-8000-000000000921";
+    std::vector<rawstd::URI> uris;
+    for (const auto& dir : dirs) {
+        uris.emplace_back(rawstd::URI(dir.uri()), uuid);
+    }
+    rawstor::Target target(uris);
+    RawstorObjectSpec spec{};
+    spec.size = 1 << 20;
+    spec.width = 3;
+    run(*queue, target.create(*queue, spec));
+    {
+        auto seeded = run(*queue, target.open(*queue, 0));
+        run(*queue, seeded->pwrite("before", 6, 0, true));
+        run(*queue, seeded->close());
+    }
+    const auto metas = run(*queue, target.meta(*queue));
+    rawstor::tests::Configuration current(metas[0].config);
+    ++current.config.epoch;
+    std::move_backward(
+        std::begin(current.config.sync_history),
+        std::end(current.config.sync_history) - 1,
+        std::end(current.config.sync_history)
+    );
+    current.config.sync_history[0] = 1234567;
+    current.roles = {
+        RAWSTOR_OBJECT_MEMBER_IN_SYNC, RAWSTOR_OBJECT_MEMBER_EXCLUDED,
+        RAWSTOR_OBJECT_MEMBER_EXCLUDED
+    };
+    run(*queue, rawstor::tests::force_config(*queue, target, 0, current));
+    run(*queue, rawstor::tests::force_config(*queue, target, 1, current));
+
+    auto writer = run(*queue, target.open(*queue, 0));
+    EXPECT_NO_THROW(run(*queue, writer->pwrite("after!", 6, 0, true)));
+    for (const auto& dir : dirs) {
+        EXPECT_TRUE(catches_up(*queue, dir, uuid, 0, "after!"));
+    }
+    EXPECT_NO_THROW(run(*queue, writer->close()));
+}
+
 // A copy the open recreated and resynced holds the data like any other: with
 // one more copy it makes the quorum again.
 TEST(QuorumRecoveryTest, a_recreated_copy_counts_once_resynced) {

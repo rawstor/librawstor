@@ -1303,6 +1303,7 @@ public:
     void discard_unannounced_resync_locked() noexcept {
         assert(_resync && !_resync->announced());
         _resync.reset();
+        _resync_changed();
     }
     // A decided configuration the members of the set already hold: writes
     // carry its epoch from now on.
@@ -3639,7 +3640,17 @@ rawstd::Task<void> Chunk::_with_dirty() {
 
     co_await _connect_missing();
 
-    if (!_control->dirty()) {
+    // A reachable stale copy can restore the quorum through resync.
+    // Do not freeze its source while that copy is still being filled.
+    MirrorControl& c = *_control;
+    co_await c.wait_resync(_queue, [&]() {
+        return _closing || c.frozen() || c.resync_locked() == nullptr ||
+               !_below_write_quorum(_in_sync_members());
+    });
+    while (_meta_gate.running()) {
+        co_await _meta_gate.settle();
+    }
+    if (!c.dirty()) {
         co_await _run_dirty_barrier();
     }
 }
@@ -4551,7 +4562,7 @@ rawstd::DetachedTask Chunk::_resync_maybe_start(bool heal) {
                     co_return;
                 }
                 if (error || _closing) {
-                    // Not announced yet: nobody attached, nothing to wake.
+                    // A writer may be waiting for this run to restore quorum.
                     c.discard_unannounced_resync_locked();
                     if (error) {
                         rawstd_error(
