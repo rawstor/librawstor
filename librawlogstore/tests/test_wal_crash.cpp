@@ -12,6 +12,7 @@
 #include <array>
 #include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -478,33 +479,26 @@ void test_enospc_crash_reopen_delete_reclaim() {
     assert(store->flush());
 
     auto blk = make_pattern(4096, 501);
+    // Snapshot generation zero is valid. Persist it before filling the pool.
+    for (uint32_t i = 0; i < 65; ++i)
+        assert(store->write_bytes(2, i * 4096ULL, blk.data(), blk.size()));
+    assert(store->flush());
     uint64_t snap1 = 0;
-    bool hit_enospc = false;
-    uint32_t written_obj2 = 0;
+    assert(store->create_snapshot(2, snap1));
+    assert(store->flush());
 
-    // Fill object 2 and create a snapshot on object 1 + overwrite until ENOSPC.
-    for (uint32_t i = 0; i < 400; ++i) {
-        if (!store->write_bytes(2, i * 4096ULL, blk.data(), blk.size())) {
-            hit_enospc = true;
-            break;
-        }
-        written_obj2 = i + 1;
-        if (i == 64) {
-            assert(store->flush());
-            assert(store->create_snapshot(2, snap1));
-            assert(store->flush());
-        }
-    }
-    if (!hit_enospc) {
-        for (uint32_t i = 0; i < 512; ++i) {
-            if (!store->write_bytes(1, i * 4096ULL, blk.data(), blk.size())) {
-                hit_enospc = true;
-                break;
+    auto fill = [&](uint32_t id, uint32_t begin, uint32_t end) {
+        for (uint32_t i = begin; i < end; ++i) {
+            auto result =
+                store->write_bytes(id, i * 4096ULL, blk.data(), blk.size());
+            if (!result) {
+                assert(result.error == ENOSPC);
+                return true;
             }
         }
-    }
-    assert(hit_enospc);
-    assert(written_obj2 > 0);
+        return false;
+    };
+    assert(fill(2, 65, 400) || fill(1, 0, 512));
 
     // Simulate abrupt power loss right after ENOSPC.
     auto crashed = dev.simulate_clean_power_loss();
@@ -513,9 +507,9 @@ void test_enospc_crash_reopen_delete_reclaim() {
     auto rec = TestStore::open(crashed.get());
     assert(rec);
 
-    // Deleting snapshot + object 2 must NOT fail with ENOSPC!
-    if (snap1 != 0)
-        assert(rec->delete_snapshot(2, snap1));
+    assert(rec->list_snapshots(2) == std::vector<uint64_t>{snap1});
+    assert(rec->delete_snapshot(2, snap1));
+    assert(rec->list_snapshots(2).empty());
     assert(rec->delete_object(2));
     assert(rec->flush());
     // Second flush advances reusable_lsn_ so quarantined AUs become free.
@@ -532,7 +526,10 @@ void test_enospc_crash_reopen_delete_reclaim() {
     auto rec2 = TestStore::open(crashed.get());
     assert(rec2);
     std::vector<uint8_t> got(4096);
-    assert(rec2->read_bytes(1, 0, got.data(), got.size()) && got == fresh);
+    for (uint32_t i = 0; i < 32; ++i) {
+        assert(rec2->read_bytes(1, i * 4096ULL, got.data(), got.size()));
+        assert(got == fresh);
+    }
 
     std::cout << "[PASS] test_enospc_crash_reopen_delete_reclaim\n";
 }
