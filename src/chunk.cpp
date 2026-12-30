@@ -6509,6 +6509,12 @@ rawstd::Task<size_t> Chunk::_read_fenced(
         try {
             if (_epoch() == epoch) {
                 if (_readonly || superseded()) {
+                    // An epoch can change without a membership revision.
+                    // A live MDS reader reopens to revalidate its copies;
+                    // it must not decide the register just to refresh them.
+                    if (_readonly && _mds && !_version) {
+                        _control->set_superseded();
+                    }
                     RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
                 }
                 co_await _adopt();
