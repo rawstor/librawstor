@@ -2486,7 +2486,7 @@ TEST(OstIOTest, writer_transitions_reuse_one_connection) {
     }
 }
 
-TEST(OstIOTest, flush_does_not_wait_for_a_later_write_reply) {
+static void check_flush_order(bool write_replies_first) {
     Queue queue(16);
     rawstor::tests::Server server(19887, 256);
     const auto target = rawstor::tests::loc("ost", 19887) +
@@ -2496,14 +2496,20 @@ TEST(OstIOTest, flush_does_not_wait_for_a_later_write_reply) {
     session.cmd_meta(RAWSTOR_MAGIC, 1, 0, clean_meta_1mb);
     session.cmd_write(RAWSTOR_MAGIC, 2, 4);
     session.cmd_write_request(4);
-    session.cmd_flush(RAWSTOR_MAGIC, 4, 0);
+    session.cmd_flush_request();
+    if (write_replies_first) {
+        session.cmd_write_response(RAWSTOR_MAGIC, 3, 4);
+    }
+    session.cmd_flush_response(RAWSTOR_MAGIC, 4, 0);
     RawstorObject* object = nullptr;
     ASSERT_EQ(
         rawstor::tests::sync_run(
             queue,
             [&](auto cb, void* data) {
                 return rawstor_target_open(
-                    queue, target.c_str(), 0, &object, cb, data
+                    queue, target.c_str(),
+                    write_replies_first ? RAWSTOR_EXCLUSIVE_WRITER : 0, &object,
+                    cb, data
                 );
             }
         ),
@@ -2536,14 +2542,28 @@ TEST(OstIOTest, flush_does_not_wait_for_a_later_write_reply) {
     );
     EXPECT_TRUE(earlier.done);
     EXPECT_EQ(earlier.error, 0);
-    EXPECT_FALSE(later.done);
-    session.cmd_write_response(RAWSTOR_MAGIC, 3, 4);
-    session.cmd_flush(RAWSTOR_MAGIC, 5, 0);
-    session.cmd_leave(RAWSTOR_MAGIC, 6, 0);
+    EXPECT_EQ(later.done, write_replies_first);
+    if (!write_replies_first) {
+        session.cmd_write_response(RAWSTOR_MAGIC, 3, 4);
+    }
     while (!later.done) {
         queue.wait();
     }
     EXPECT_EQ(later.error, 0);
+    // Cover the later write with an explicit flush or the one at close.
+    if (write_replies_first) {
+        Result flushed;
+        ASSERT_EQ(rawstor_object_flush(object, result_cb, &flushed), 0);
+        ASSERT_FALSE(flushed.done);
+        session.cmd_flush(RAWSTOR_MAGIC, 5, 0);
+        while (!flushed.done) {
+            queue.wait();
+        }
+        EXPECT_EQ(flushed.error, 0);
+    } else {
+        session.cmd_flush(RAWSTOR_MAGIC, 5, 0);
+    }
+    session.cmd_leave(RAWSTOR_MAGIC, 6, 0);
     EXPECT_EQ(
         rawstor::tests::sync_run(
             queue,
@@ -2553,6 +2573,14 @@ TEST(OstIOTest, flush_does_not_wait_for_a_later_write_reply) {
         ),
         0
     );
+}
+
+TEST(OstIOTest, flush_does_not_wait_for_a_later_write_reply) {
+    check_flush_order(false);
+}
+
+TEST(OstIOTest, flush_preserves_a_write_completed_before_its_reply) {
+    check_flush_order(true);
 }
 
 TEST(OstIOTest, failed_writer_transition_leaves_a_closeable_stale_handle) {

@@ -1565,7 +1565,6 @@ Chunk::Chunk(
     _lease_at{},
     _lease_pending(false),
     _lost_pending(false),
-    _unflushed(false),
     _write_failed(false) {
     // Once another Chunk of this process has read the sync set, the
     // members' own records may be mid-transition: it is not read again.
@@ -6675,7 +6674,7 @@ Chunk::pwrite(const void* buf, size_t size, uint64_t offset, bool sync) {
                 return slot.pwrite(buf, size, offset, sync, _epoch());
             }
         );
-        _unflushed = true;
+        ++_write_generation;
         RAWSTD_TRACE_EVENT_MESSAGE(
             trace_event, "result = %zu, error = 0\n", result
         );
@@ -6724,7 +6723,7 @@ rawstd::Task<size_t> Chunk::pwritev(
                 return slot.pwritev(iov, niov, size, offset, sync, _epoch());
             }
         );
-        _unflushed = true;
+        ++_write_generation;
         RAWSTD_TRACE_EVENT_MESSAGE(
             trace_event, "result = %zu, error = 0\n", result
         );
@@ -6809,7 +6808,7 @@ Chunk::write_zeroes(size_t size, uint64_t offset, bool unmap, bool sync) {
                 return slot.write_zeroes(size, offset, unmap, sync, _epoch());
             }
         );
-        _unflushed = true;
+        ++_write_generation;
         RAWSTD_TRACE_EVENT_MESSAGE(
             trace_event, "result = %zu, error = 0\n", result
         );
@@ -6843,7 +6842,7 @@ rawstd::Task<void> Chunk::flush(bool writes_settled) {
     // member's own flush() below would be a pure no-op round trip, so skip
     // dispatching it at all. Not cleared on failure below: a failed flush
     // leaves whatever was dirty still not durable.
-    if (!_unflushed) {
+    if (_write_generation == _flushed_generation) {
         RAWSTD_TRACE_EVENT_MESSAGE(trace_event, "error = 0 (nothing dirty)\n");
         co_return;
     }
@@ -6853,13 +6852,14 @@ rawstd::Task<void> Chunk::flush(bool writes_settled) {
     while (_meta_gate.running()) {
         co_await _meta_gate.settle();
     }
+    const uint64_t generation = _write_generation;
     try {
         co_await _fan_out_write(
             0, 0, [this](Slot& slot) -> rawstd::Task<size_t> {
                 return _flush_one(slot);
             }
         );
-        _unflushed = false;
+        _flushed_generation = std::max(_flushed_generation, generation);
         RAWSTD_TRACE_EVENT_MESSAGE(trace_event, "error = 0\n");
     } catch (const std::system_error& e) {
         rawstd_error("%s\n", strerror(e.code().value()));

@@ -259,20 +259,14 @@ private:
 
     // Each pwrite()/pwritev()/write_zeroes() call takes a ticket at entry
     // (WriteTicket below) and finishes it once it ends, success or failure
-    // -- after a successful write marked itself _unflushed, since finishing
+    // -- after a successful write advanced the generation, since finishing
     // the ticket is what wakes the flush() waiting for it.
     rawstd::OrderedBarrier _writes;
-    // Set once a pwrite()/pwritev() call *succeeds*, cleared once flush()
-    // actually dispatches a durability op that covers it -- lets flush()
-    // (and close(), which calls it) skip that dispatch entirely when
-    // nothing written since the last flush needs it: a never-written or
-    // already-flushed object, or one whose only writes so far all failed
-    // (nothing to flush() failed writes -- there's no data to make
-    // durable), shouldn't pay for a round trip that would be a pure no-op.
-    // Named apart from the mirror-consistency _dirty above -- this one
-    // tracks local flush-barrier state, not the persisted DIRTY/CLEAN/
-    // SYNCING protocol state.
-    bool _unflushed;
+    // A flush covers successful writes up to its dispatch. Later writes
+    // can finish before its reply, and concurrent flushes can reply in
+    // either order. Skip a flush only when the generations match.
+    uint64_t _write_generation = 0;
+    uint64_t _flushed_generation = 0;
     // A write through this open failed without its failed members being
     // excluded (none succeeded): what it left on them is unknown, so
     // close() does not leave them cleanly.
@@ -637,7 +631,11 @@ public:
     // The next flush() reaches the members even if nothing was written
     // through this Chunk: what it covers was written through another one. A
     // READONLY Chunk has nothing to flush.
-    inline void owe_flush() noexcept { _unflushed = !_readonly; }
+    inline void owe_flush() noexcept {
+        if (!_readonly) {
+            ++_write_generation;
+        }
+    }
 
     // The locations of the members, in their order.
     const std::vector<rawstd::URI>& locations() const noexcept;
