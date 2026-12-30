@@ -1,4 +1,4 @@
-noinst_PROGRAMS = test_all test_boundaries test_wal_crash
+noinst_PROGRAMS = test_primitives test_all test_boundaries test_wal_crash
 
 
 AM_CXXFLAGS = $(GENERIC_CXXFLAGS) \
@@ -24,6 +24,10 @@ test_all_LDADD = $(top_builddir)/librawlogstore/src/librawlogstore_test.la \
                  $(LIBXXHASH_LIBS)
 
 
+test_primitives_SOURCES = test_primitives.cpp test_devices.cpp test_devices.hpp
+test_primitives_CXXFLAGS = $(test_all_CXXFLAGS)
+test_primitives_LDADD = $(test_all_LDADD)
+
 test_boundaries_SOURCES = test_boundaries.cpp test_devices.cpp test_devices.hpp
 test_boundaries_CXXFLAGS = $(test_all_CXXFLAGS)
 test_boundaries_LDADD = $(test_all_LDADD)
@@ -33,6 +37,7 @@ test_wal_crash_CXXFLAGS = $(test_all_CXXFLAGS)
 test_wal_crash_LDADD = $(test_all_LDADD)
 
 test: all
+	./test_primitives
 	./test_all
 	./test_boundaries
 	./test_wal_crash

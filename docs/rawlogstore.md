@@ -29,7 +29,7 @@ The implementation stages below link to the corresponding PRs.
 | Bounded TLA+ recovery and snapshot models with TLC CI | 3 | ✅ | `spec/RawLogStore*.tla`, `.github/workflows/logstore-tla.yml` |
 | Store lifecycle, allocation, object metadata, discard, group commit and crash recovery | 4a | ✅ | `librawlogstore/src/{store,io,flush,recovery}.cpp` |
 | O(1) snapshot creation and incremental metadata compaction | 4b | ✅ | `librawlogstore/src/{snapshot,compaction}.cpp` |
-| Sub-AU I/O, fast paths and crash test suite | 4c | Partial | Sub-AU I/O in `librawlogstore/src/io.cpp`. Full crash suite planned in [#893](https://github.com/rawstor/librawstor/pull/893). |
+| Sub-AU I/O, fast paths and crash test suite | 4c | ✅ | `librawlogstore/src/io.cpp`, `librawlogstore/tests/{test_store,test_wal_crash}.cpp` |
 | `raw://` backend and OST integration | 5 | ❌ | Planned in [#894](https://github.com/rawstor/librawstor/pull/894). |
 | Detect a rolled-back `CLEAN` replica with matching `epoch` and `sync_id` | Future | ❌ | [Recovery and mirroring](#recovery-and-mirroring) |
 
@@ -555,9 +555,9 @@ steps. It does not cover torn records, multiple generations or EC transactions.
 
 ### C++ recovery checks (Stages 4a–4c)
 
-Run `make -C librawlogstore/tests test` after building the libraries with tests enabled. This runs `test_primitives` and `test_boundaries`. The latter checks that a snapshot still reads the original block after two metadata compactions and a reopen.
+Run `make -C librawlogstore/tests test` after building the libraries with tests enabled. This runs `test_primitives`, `test_boundaries`, `test_all` and `test_wal_crash`. The boundary suite checks that a snapshot still reads the original block after two metadata compactions and a reopen.
 
-Once Stage 4c lands, run `librawlogstore/tests/test_all` with tests enabled. The crash matrix
+The crash matrix in `test_all`
 enumerates every subset of pending 4 KiB sectors before each device flush
 in a bounded workload and again during `Store::open`. Surviving writes to
 the same sector retain submission order. Dropping the remaining writes

@@ -216,6 +216,6 @@ steps. It does not cover torn records, multiple generations or EC transactions.
 
 ### C++ recovery checks
 
-Run `make -C librawlogstore/tests test` after building the libraries with tests enabled. This runs `test_primitives` and `test_boundaries`. The latter checks that a snapshot still reads the original block after two metadata compactions and a reopen.
+Run `make -C librawlogstore/tests test` after building the libraries with tests enabled. This runs `test_primitives`, `test_boundaries`, `test_all` and `test_wal_crash`. The boundary suite checks that a snapshot still reads the original block after two metadata compactions and a reopen.
 
-The full crash matrix and seeded history tests are planned for [Stage 4c](https://github.com/rawstor/librawstor/pull/893).
+`test_all` exercises the crash matrix and seeded histories. `test_wal_crash` checks journal recovery and superblock selection.

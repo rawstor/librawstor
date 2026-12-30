@@ -1,3 +1,4 @@
+#undef NDEBUG
 #include <rawlogstore/block_device.hpp>
 #include <rawlogstore/store.hpp>
 
@@ -8,6 +9,7 @@
 #include <rawstd/coro.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <cstdint>
@@ -361,39 +363,37 @@ void test_corrupt_and_cyclic_link_next_seg() {
     }
     assert(link_pos != UINT32_MAX);
 
-    auto write_forged_link = [&](MemBlockDevice& target, uint32_t bad_seg) {
-        MetaRecord r = link_rec;
-        r.aux0 = bad_seg;
+    auto reject_link = [&](std::vector<MetaRecord> records) {
+        MemBlockDevice bad = dev;
         MetaBatchHeader h = link_hdr;
+        h.record_count = records.size();
+        const size_t bytes = records.size() * sizeof(MetaRecord);
         h.header_and_body_hash =
-            compute_batch_hash(sb.journal_seed, h, &r, sizeof(r));
+            compute_batch_hash(sb.journal_seed, h, records.data(), bytes);
         std::vector<uint8_t> blk(block_align, 0);
         std::memcpy(blk.data(), &h, sizeof(h));
-        std::memcpy(blk.data() + sizeof(h), &r, sizeof(r));
-        assert(target.pwrite_exact(
+        std::memcpy(blk.data() + sizeof(h), records.data(), bytes);
+        assert(bad.pwrite_exact(
             seg_offset(sb, sb.meta_tail_seg) + link_pos, blk.data(), block_align
         ));
+        OpenStatus st = OpenStatus::Ok;
+        assert(TestStore::open(&bad, &st) == nullptr);
+        assert(st == OpenStatus::Corrupt);
     };
 
-    // Case 1: Self-loop (LINK_NEXT_SEG -> meta_tail_seg).
-    {
-        MemBlockDevice bad = dev;
-        write_forged_link(bad, sb.meta_tail_seg);
-        OpenStatus st = OpenStatus::Ok;
-        assert(TestStore::open(&bad, &st) == nullptr);
-        assert(st == OpenStatus::Corrupt);
+    // Reject self-loops and out-of-range IDs even if the low bits are valid.
+    for (uint64_t target :
+         {uint64_t{sb.meta_tail_seg}, uint64_t{sb.total_segments},
+          link_rec.aux0 | (uint64_t{1} << 32)}) {
+        MetaRecord forged = link_rec;
+        forged.aux0 = target;
+        reject_link({forged});
     }
 
-    // Case 2: Out-of-bounds segment ID (LINK_NEXT_SEG -> total_segments).
-    {
-        MemBlockDevice bad = dev;
-        write_forged_link(bad, sb.total_segments);
-        OpenStatus st = OpenStatus::Ok;
-        assert(TestStore::open(&bad, &st) == nullptr);
-        assert(st == OpenStatus::Corrupt);
-    }
+    // A segment link must occupy its own batch.
+    reject_link({link_rec, link_rec});
 
-    // Case 3: Zeroed LINK_NEXT_SEG block -> must not loop or crash; either
+    // Zeroed LINK_NEXT_SEG block -> must not loop or crash; either
     // recovers valid prefix of seg0 cleanly or fails closed.
     {
         MemBlockDevice bad = dev;
@@ -648,6 +648,7 @@ void test_proactive_two_barrier_reclaim_crash_safety() {
     AlignedBuffer buf(128 * 1024, block_align);
     std::mt19937_64 rng(777);
     unsigned checked_crashes = 0;
+    uint32_t submitted = 0;
 
     dev.before_flush = [&]() {
         if (checked_crashes >= 24 || dev.pending_write_count() == 0)
@@ -656,17 +657,26 @@ void test_proactive_two_barrier_reclaim_crash_safety() {
         OpenStatus st = OpenStatus::Ok;
         auto rec = TestStore::open(snap.get(), &st);
         assert(rec && st == OpenStatus::Ok);
-        // Verify every 128K slot has a valid coherent pattern (all 4K blocks
-        // inside a 128K slot either zero or matching a single write pattern).
+        // Each write uses its one-based sequence as the fill byte. All
+        // slots must describe the same prefix of the round-robin writes.
+        std::array<uint8_t, 32> recovered{};
         std::vector<uint8_t> got(128 * 1024);
         for (uint32_t slot = 0; slot < 32; ++slot) {
             uint64_t slot_off = static_cast<uint64_t>(slot) * got.size();
             assert(rec->read_bytes(1, slot_off, got.data(), got.size()));
-            uint8_t expected = got[0];
+            const uint8_t expected = got[0];
+            recovered[slot] = expected;
             assert(std::all_of(got.begin(), got.end(), [expected](uint8_t b) {
                 return b == expected;
             }));
         }
+        const uint32_t last =
+            *std::max_element(recovered.begin(), recovered.end());
+        assert(last <= submitted);
+        std::array<uint8_t, 32> prefix{};
+        for (uint32_t i = 0; i < last; ++i)
+            prefix[i % prefix.size()] = i + 1;
+        assert(recovered == prefix);
         ++checked_crashes;
     };
 
@@ -674,7 +684,8 @@ void test_proactive_two_barrier_reclaim_crash_safety() {
     // force proactive two-barrier quarantine reclaim multiple times.
     std::array<uint8_t, 32> expected_slot{};
     for (uint32_t wave = 0; wave < 200; ++wave) {
-        uint8_t val = static_cast<uint8_t>((wave % 250) + 1);
+        submitted = wave + 1;
+        uint8_t val = static_cast<uint8_t>(submitted);
         std::memset(buf.ptr, val, buf.size);
         uint32_t slot = wave % 32;
         uint64_t off = static_cast<uint64_t>(slot) * (128ULL * 1024);

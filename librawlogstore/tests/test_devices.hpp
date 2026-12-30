@@ -7,13 +7,13 @@
 #include <rawlogstore/block_device.hpp>
 #include <rawlogstore/store.hpp>
 
-#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <memory>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
 namespace rawlog {
@@ -101,6 +101,9 @@ public:
     void wait_timeout(unsigned int msec) override;
     bool dispatching() const noexcept override { return false; }
     void submit() override {}
+
+    unsigned int fsync_calls = 0;
+    unsigned int sync_writes = 0;
 
     // When true, dispatch_wait() completes ready ops in reverse order and drops
     // unattached completions (mirroring uring::Queue::_dispatch()).
@@ -285,7 +288,8 @@ public:
 
     std::vector<uint32_t> list_objects() const {
         std::vector<uint32_t> out;
-        assert(store_->list_objects(out));
+        if (!store_->list_objects(out))
+            throw std::runtime_error("list_objects failed");
         return out;
     }
     bool set_object_meta(
