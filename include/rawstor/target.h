@@ -716,7 +716,8 @@ int rawstor_target_remove(
 #define RAWSTOR_FORCE 2
 
 /**
- * Request the only writable session on a single OST chunk. Readers remain
+ * Request exclusive write access to one chunk across its OST replicas.
+ * Requires a quorum and a majority of data copies. Readers remain
  * allowed. Returns -EBUSY while another writer is attached. Use alone.
  * Connection loss requires a fresh open and allocator recovery.
  */

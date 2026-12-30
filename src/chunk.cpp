@@ -1530,9 +1530,9 @@ void Chunk::_unlock() noexcept {
 // is safe to let unwind through a throwing constructor.
 Chunk::Chunk(
     Private, rawio::Queue& queue, const RawstdUUID& id, uint64_t offset,
-    bool readonly, bool force, bool version, RawstorObjectSpec spec,
-    const RawstdUUID& owner, std::vector<Member> members,
-    std::shared_ptr<MirrorControl> control, std::optional<rawstd::URI> mds,
+    int flags, bool version, RawstorObjectSpec spec, const RawstdUUID& owner,
+    std::vector<Member> members, std::shared_ptr<MirrorControl> control,
+    std::optional<rawstd::URI> mds,
     std::vector<RawstorObjectConfig> record_configs
 ) :
     _queue(queue),
@@ -1541,10 +1541,11 @@ Chunk::Chunk(
     _spec(spec),
     _owner(owner),
     _members(std::move(members)),
+    _exclusive(flags == RAWSTOR_EXCLUSIVE_WRITER),
     _mds(std::move(mds)),
     _record_configs(std::move(record_configs)),
-    _readonly(readonly),
-    _skip_quorum(readonly && force),
+    _readonly(flags & RAWSTOR_READONLY),
+    _skip_quorum(_readonly && (flags & RAWSTOR_FORCE)),
     _version(version),
     _control(std::move(control)),
     _alive(std::make_shared<char>()),
@@ -2031,8 +2032,8 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     validate_not_empty(locations);
     validate_width(locations);
     validate_different_uris(locations);
-    if (flags == RAWSTOR_EXCLUSIVE_WRITER &&
-        (locations.size() != 1 || locations.front().scheme() != "ost")) {
+    const bool exclusive = flags == RAWSTOR_EXCLUSIVE_WRITER;
+    if (exclusive && locations.front().scheme() != "ost") {
         RAWSTD_THROW_SYSTEM_ERROR(EOPNOTSUPP);
     }
     // A writable, live, mirrored open shares the chunk's control with
@@ -2040,9 +2041,9 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     // The transition lock is held across the whole open, so it never reads
     // the members' records halfway through another Chunk's transition.
     // One copy of an `mds` object is shared too: its membership may move on.
-    bool shared =
-        flags != RAWSTOR_EXCLUSIVE_WRITER && (flags & RAWSTOR_READONLY) == 0 &&
-        rawstd_uuid_is_nil(&version_id) && (locations.size() > 1 || mds);
+    bool shared = !exclusive && (flags & RAWSTOR_READONLY) == 0 &&
+                  rawstd_uuid_is_nil(&version_id) &&
+                  (locations.size() > 1 || mds);
     // Whether the members' registers may name another membership to open:
     // the live chunk of an `mds` object, opened to be trusted or to replace
     // one. A forced open otherwise reads the members as they are.
@@ -2286,6 +2287,13 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
             RAWSTD_THROW_SYSTEM_ERROR(ENOTRECOVERABLE);
         }
     }
+    if (exclusive &&
+        std::any_of(
+            locations.begin(), locations.begin() + data_members,
+            [](const rawstd::URI& uri) { return uri.scheme() != "ost"; }
+        )) {
+        RAWSTD_THROW_SYSTEM_ERROR(EOPNOTSUPP);
+    }
     std::vector<std::optional<rawstd::Task<RawstorObjectMeta>>> open_tasks(
         slots.size()
     );
@@ -2306,6 +2314,7 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     // reason: only such a member can be recreated below, and only if
     // every member failed this way is the chunk reported missing
     // (ENOENT) rather than unreachable (ENOTCONN).
+    int refusal = 0;
     std::vector<bool> missing(locations.size(), false);
     for (size_t i = 0; i < open_tasks.size(); ++i) {
         if (!open_tasks[i]) {
@@ -2338,10 +2347,21 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
             rawstd_warning("Chunk::create(): %s\n", e2.what());
         }
         slots[i].reset();
-        if (slots.size() == 1 &&
-            (unavailable == EBUSY || flags == RAWSTOR_EXCLUSIVE_WRITER)) {
-            RAWSTD_THROW_SYSTEM_ERROR(unavailable);
+        if (unavailable == EBUSY ||
+            (exclusive && (slots.size() == 1 || unavailable == EINVAL ||
+                           unavailable == EOPNOTSUPP))) {
+            refusal = unavailable;
         }
+    }
+    // Settle every concurrent bind before releasing partial grants. A busy
+    // copy is a competing writer, never a failed disk to degrade away.
+    if (refusal) {
+        for (auto& slot : slots) {
+            if (slot) {
+                co_await slot->close();
+            }
+        }
+        RAWSTD_THROW_SYSTEM_ERROR(refusal);
     }
 
     std::vector<bool> leaving =
@@ -2412,6 +2432,15 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
         RAWSTD_THROW_SYSTEM_ERROR(all_missing ? ENOENT : ENOTCONN);
     }
 
+    if (exclusive) {
+        // A physical subset must not shrink the denominator. A managed
+        // placement gets its width from the published membership instead.
+        if ((!managed && spec.width != data_members) ||
+            agreed->config.phase != RAWSTOR_OBJECT_PHASE_SETTLED) {
+            RAWSTD_THROW_SYSTEM_ERROR(EOPNOTSUPP);
+        }
+    }
+
     // A member is reachable only with an agreed record, so there is one here.
     RawstdUUID owner;
     memcpy(owner.bytes, agreed->account_id, sizeof(owner.bytes));
@@ -2452,12 +2481,10 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
         control->set_leaving_locked(leaving);
     }
     std::unique_ptr<Chunk> chunk = std::make_unique<Chunk>(
-        Private(), queue, id, offset, (flags & RAWSTOR_READONLY) != 0,
-        (flags & RAWSTOR_FORCE) != 0, !rawstd_uuid_is_nil(&version_id),
+        Private(), queue, id, offset, flags, !rawstd_uuid_is_nil(&version_id),
         std::move(spec), owner, std::move(members), control, std::move(mds),
         std::move(record)
     );
-    chunk->_exclusive = flags == RAWSTOR_EXCLUSIVE_WRITER;
     chunk->_excluded = excluded;
     open_guard.opened = true;
 
@@ -2491,7 +2518,7 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     // still counts in-sync: excluded before anything is written through
     // this Chunk.
     std::vector<size_t> lost;
-    if (shared) {
+    if (shared || (exclusive && chunk->_members.size() > 1)) {
         for (size_t i = 0; i < chunk->_members.size(); ++i) {
             if (!chunk->_members[i].reachable &&
                 chunk->_state(i) == MemberState::IN_SYNC) {
@@ -2898,6 +2925,10 @@ rawstd::Task<void> Chunk::_decide(
         co_await _lose_quorum();
     }
     if (foreign) {
+        if (_exclusive) {
+            // ESTALE here would retry on the foreign configuration.
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        }
         _expect_membership(*foreign);
         {
             std::lock_guard<std::mutex> guard(c.mutex());
@@ -3085,6 +3116,12 @@ Chunk::_voter_config(size_t index, const RawstorObjectConfig& config) const {
 }
 
 bool Chunk::_below_write_quorum(const std::vector<bool>& votes) const {
+    // Any two writer quorums must intersect on a serving OST. A witness
+    // votes on configuration but never holds a writable data session.
+    if (_exclusive && _members.back().witness &&
+        std::count(votes.begin(), votes.end() - 1, true) <= _spec.width / 2) {
+        return true;
+    }
     return !_control->voters()->decided(votes);
 }
 
@@ -4632,6 +4669,10 @@ void Chunk::_resync_attach_locked(uint64_t generation) {
  */
 rawstd::Task<void> Chunk::_resync_attach(uint64_t generation, size_t idx) {
     Member& member = _members[idx];
+    if (_exclusive && (!member.slot || !member.reachable)) {
+        _resync_abort(generation, "exclusive writer lost its session");
+        co_return;
+    }
     if (!member.slot || !member.reachable) {
         // The replacement serves the session of the Slot it replaces.
         const RawstdUUID session =
@@ -5220,7 +5261,9 @@ void Chunk::_resync_abort_locked(
 
 // Launches _probe_watch() (a no-op for a single-target object).
 void Chunk::_probe_setup() {
-    if (_members.size() == 1) {
+    // Recovery opens fresh sessions. Only a fresh exclusive open may
+    // acquire grants after a disconnect.
+    if (_exclusive || _members.size() == 1) {
         return;
     }
 
@@ -5992,7 +6035,8 @@ rawstd::DetachedTask Chunk::_probe_tick() {
  */
 rawstd::Task<void> Chunk::_connect_missing() {
     const uint64_t recoveries = _control->recoveries();
-    if (recoveries == _connected_recoveries || _control->frozen()) {
+    if (_exclusive || recoveries == _connected_recoveries ||
+        _control->frozen()) {
         co_return;
     }
     bool all = true;

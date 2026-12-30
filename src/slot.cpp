@@ -1851,10 +1851,6 @@ rawstd::Task<RawstorObjectMeta> Slot::open(
                 if (member->writers != 0) {
                     RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
                 }
-                auto metas = co_await be->meta(id, offset, version_id);
-                if (metas.front().spec.width != 1) {
-                    RAWSTD_THROW_SYSTEM_ERROR(EOPNOTSUPP);
-                }
             } else if (!member->sessions.empty() &&
                        member->sessions.front()->_flags ==
                            RAWSTOR_EXCLUSIVE_WRITER) {

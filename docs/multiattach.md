@@ -43,24 +43,42 @@ including the witness vote for two data copies: every transition goes
 through it, another writer's decision is adopted, and a resync runs across
 processes. There is no single-acceptor exception to the register quorum.
 
-## Exclusive writer on one OST
+## Exclusive writer for an append allocator
 
-An append allocator can recover its cursor only after the previous writer
-has stopped. Keep ordinary multi-attach as the default. For a single chunk served by one OST, use
+An S3 gateway reserves ranges in a pack using an in-memory cursor.
+After a crash its successor recovers the cursor from committed extents.
+The gateway can lose its catalog lock while an OST still has writes in
+flight. A late write to an unpublished range could then overwrite the
+next object allocated at the same offset. Replication alone would copy
+the damage.
+
+Open the pack before recovering its cursor. A pack occupies one logical
+chunk and may have multiple OST replicas.
 
 ```c
 rawstor_target_open(queue, target, RAWSTOR_EXCLUSIVE_WRITER, &object, cb, data);
 ```
 
-The OST checks its writer list under the copy record lock. A competing
-writable open returns `-EBUSY` until the old slot drains and closes.
-Readers can stay attached. After connection loss, open a fresh handle
-and recover the cursor before appending. A live connection cannot be
-preempted. Keep the placement fixed and route all access through one OST.
-Direct backend access and independent servers sharing storage are outside
-this guarantee.
+Each data OST serializes writable binds under the copy record lock and
+holds the session until its I/O drains. Readers can stay attached. A
+conflicting bind returns `-EBUSY` and the client releases partial grants.
+Two simultaneous attempts can both back off. Ordinary multi-attach stays
+available when there is no exclusive writer.
 
-### Proposed extension for mirrored chunks and forced handoff
+The normal CASPaxos configuration quorum still applies. Exclusive writers
+also require a majority of data sessions, so any two grant sets intersect
+on an OST. Two out of three replicas suffice. With two replicas and a
+witness both data sessions are required. The witness stores metadata and
+cannot drain a data write.
+
+Use a fixed, settled membership and one serving OST per copy. After losing
+quorum close the handle, open again and recover the cursor. The handle
+cannot automatically reclaim lost sessions. A fresh open is also required
+to bring a disconnected replica back. Live writer preemption, changing
+placement during the grant and direct access to backing storage are outside
+this contract.
+
+### Proposed extension for forced handoff
 
 * Record a unique grant in the chunk's CASPaxos configuration. Open claims
   a free grant or returns `-EBUSY`. Explicit takeover must name the grant

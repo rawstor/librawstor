@@ -101,7 +101,7 @@ private:
     // recreated later belongs to it too.
     RawstdUUID _owner;
     std::vector<Member> _members;
-    bool _exclusive = false;
+    const bool _exclusive;
 
     // The MDS the chunk was opened through, to ask for the record of a
     // membership revision; none for a chunk not opened through an mds://
@@ -610,7 +610,7 @@ public:
 
     Chunk(
         Private, rawio::Queue& queue, const RawstdUUID& id, uint64_t offset,
-        bool readonly, bool force, bool version, RawstorObjectSpec spec,
+        int flags, bool version, RawstorObjectSpec spec,
         const RawstdUUID& owner, std::vector<Member> members,
         std::shared_ptr<MirrorControl> control, std::optional<rawstd::URI> mds,
         std::vector<RawstorObjectConfig> record_configs

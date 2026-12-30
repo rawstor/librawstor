@@ -1457,7 +1457,7 @@ TEST(ExclusiveWriterTest, rejects_unsupported_placement_before_connecting) {
     const std::string path = "/00000000-0000-7000-8000-000000000006";
     for (const auto& target : {
              "file:///dev/shm" + path,
-             "ost://127.0.0.1:9010" + path + ",ost://127.0.0.1:9011" + path,
+             "file:///dev/shm/a" + path + ",ost://127.0.0.1:9011" + path,
          }) {
         EXPECT_EQ(
             target_open(*queue, target, RAWSTOR_EXCLUSIVE_WRITER, &object),
@@ -1495,4 +1495,90 @@ TEST(ExclusiveWriterTest, disconnected_handle_cannot_acquire_a_new_grant) {
     ASSERT_EQ(object_io(*queue, writer, buf.data(), buf.size(), 0), 4096);
     EXPECT_EQ(buf, std::vector<char>(4096, 0));
     EXPECT_EQ(object_close(*queue, writer), 0);
+}
+
+TEST(ExclusiveWriterTest, mirrors_and_releases_every_data_copy) {
+    rawstor::tests::OstServer a(19874), b(19875);
+    auto queue = rawio::Queue::create(32);
+    const std::string path = "/00000000-0000-7000-8000-000000000008";
+    const auto first = a.location() + path, second = b.location() + path;
+    const auto target = first + "," + second;
+    RawstorObjectSpec spec{};
+    spec.size = 1u << 20;
+    spec.width = 2;
+    ASSERT_EQ(target_create(*queue, target, spec), 0);
+    constexpr int exclusive = RAWSTOR_EXCLUSIVE_WRITER;
+    RawstorObject *writer = nullptr, *other = nullptr;
+    ASSERT_EQ(target_open(*queue, target, exclusive, &writer), 0);
+    EXPECT_EQ(target_open(*queue, target, 0, &other), -EBUSY);
+    EXPECT_EQ(
+        target_open(*queue, second + "," + first, exclusive, &other), -EBUSY
+    );
+    std::vector<char> buf(4096, 'm');
+    ASSERT_EQ(object_io(*queue, writer, buf.data(), buf.size(), 0, true), 4096);
+    for (const auto& copy : {first, second}) {
+        EXPECT_EQ(target_open(*queue, copy, 0, &other), -EBUSY);
+        ASSERT_EQ(
+            target_open(*queue, copy, RAWSTOR_READONLY | RAWSTOR_FORCE, &other),
+            0
+        );
+        std::vector<char> result(buf.size());
+        ASSERT_EQ(
+            object_io(*queue, other, result.data(), result.size(), 0), 4096
+        );
+        EXPECT_EQ(result, buf);
+        EXPECT_EQ(object_close(*queue, other), 0);
+    }
+    ASSERT_EQ(object_close(*queue, writer), 0);
+    EXPECT_EQ(target_open(*queue, first, exclusive, &other), -EOPNOTSUPP);
+    ASSERT_EQ(target_open(*queue, target, 0, &writer), 0);
+    EXPECT_EQ(target_open(*queue, target, exclusive, &other), -EBUSY);
+    EXPECT_EQ(object_close(*queue, writer), 0);
+}
+
+TEST(ExclusiveWriterTest, opens_degraded_three_way_mirror_only_with_majority) {
+    auto queue = rawio::Queue::create(32);
+    rawstor::tests::OstServer a(19876);
+    auto b = std::make_unique<rawstor::tests::OstServer>(19877);
+    auto c = std::make_unique<rawstor::tests::OstServer>(19878);
+    const std::string path = "/00000000-0000-7000-8000-000000000009";
+    auto target = a.location() + path + "," + b->location() + path + "," +
+                  c->location() + path;
+    RawstorObjectSpec spec{};
+    spec.size = 1u << 20;
+    spec.width = 3;
+    ASSERT_EQ(target_create(*queue, target, spec), 0);
+    RawstorObject *writer = nullptr, *other = nullptr;
+    constexpr int exclusive = RAWSTOR_EXCLUSIVE_WRITER;
+    // Two free replicas cannot turn a known conflict into a degraded open.
+    ASSERT_EQ(target_open(*queue, c->location() + path, 0, &other), 0);
+    EXPECT_EQ(target_open(*queue, target, exclusive, &writer), -EBUSY);
+    ASSERT_EQ(object_close(*queue, other), 0);
+    c.reset();
+    ASSERT_EQ(target_open(*queue, target, exclusive, &writer), 0);
+    EXPECT_EQ(target_open(*queue, target, exclusive, &other), -EBUSY);
+    std::vector<char> buf(4096, 'q');
+    EXPECT_EQ(object_io(*queue, writer, buf.data(), buf.size(), 0, true), 4096);
+    EXPECT_EQ(object_close(*queue, writer), 0);
+    b.reset();
+    EXPECT_EQ(target_open(*queue, target, exclusive, &writer), -ENOTCONN);
+}
+
+TEST(ExclusiveWriterTest, witness_cannot_replace_a_data_grant) {
+    auto queue = rawio::Queue::create(32);
+    rawstor::tests::OstServer a(19879), witness(19880);
+    auto b = std::make_unique<rawstor::tests::OstServer>(19881);
+    const std::string path = "/00000000-0000-7000-8000-000000000010";
+    auto target = a.location() + path + "," + b->location() + path + "," +
+                  witness.location() + path;
+    RawstorObjectSpec spec{};
+    spec.size = 1u << 20;
+    spec.width = 2;
+    ASSERT_EQ(target_create(*queue, target, spec), 0);
+    RawstorObject* writer = nullptr;
+    constexpr int exclusive = RAWSTOR_EXCLUSIVE_WRITER;
+    ASSERT_EQ(target_open(*queue, target, exclusive, &writer), 0);
+    ASSERT_EQ(object_close(*queue, writer), 0);
+    b.reset();
+    EXPECT_EQ(target_open(*queue, target, exclusive, &writer), -ENOTCONN);
 }
