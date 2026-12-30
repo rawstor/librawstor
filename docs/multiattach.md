@@ -43,6 +43,32 @@ including the witness vote for two data copies: every transition goes
 through it, another writer's decision is adopted, and a resync runs across
 processes. There is no single-acceptor exception to the register quorum.
 
+## Proposal: exclusive writer for a single chunk
+
+An append allocator can recover its cursor only after the previous writer
+has stopped. Keep ordinary multi-attach as the default. For an object
+configured for exclusive writes, callers would open it as follows.
+
+```c
+rawstor_target_open(queue, target, RAWSTOR_EXCLUSIVE_WRITER, &object, cb, data);
+```
+
+* Record a unique grant in the chunk's CASPaxos configuration. Open claims
+  a free grant or returns `-EBUSY`. Explicit takeover must name the grant
+  it replaces. Close releases only its own grant. Give every transition,
+  including release, a fresh ID so a delayed retry cannot match a later open.
+* Recheck the expected ID inside every proposal attempt. Only a decision
+  matching the requested ID wins. See `writer_handoff_is_conditional_on_every_retry`
+  in [the CASPaxos tests](../librawstd/tests/test_caspaxos.cpp).
+* Before returning a writable handle, fence and drain older mutations on
+  every serving data copy. Exclude unreachable copies until they catch up.
+  A quorum decision alone cannot drain I/O. Reject untagged writes too.
+* Bind the grant to the handle across reconnects. A displaced handle
+  returns `-ESTALE` on write, discard, zero and flush even after adopting
+  a newer mirror epoch. Read-only opens need no grant.
+
+The flag and storage enforcement are proposed. Existing opens are unchanged.
+
 ## Overview
 
 A **writer** is a process with the object open for writing: one VM's

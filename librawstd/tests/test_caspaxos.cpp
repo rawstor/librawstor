@@ -322,6 +322,37 @@ TEST(CasPaxosProposerTest, reapply_change_after_a_conflict_between_phases) {
     }
 }
 
+TEST(CasPaxosProposerTest, writer_handoff_is_conditional_on_every_retry) {
+    // Each integer names a distinct grant, even across opens by one writer.
+    auto replace = [](int expected, int next) {
+        return [=](int current) -> std::optional<int> {
+            if (current != expected) {
+                return std::nullopt;
+            }
+            return next;
+        };
+    };
+    MemoryTransport transport;
+    IntProposer first(1, 3), second(2, 3);
+    ASSERT_EQ(first.change(transport, replace(0, 1)).get(), 1);
+
+    // Between prepare and accept, the holder hands the grant to another
+    // open. The competing takeover must still compare against grant 1.
+    bool raced = false;
+    transport.before_accept = [&](size_t) {
+        if (!raced) {
+            raced = true;
+            EXPECT_EQ(first.change(transport, replace(1, 2)).get(), 2);
+        }
+    };
+    EXPECT_EQ(second.change(transport, replace(1, 3)).get(), 2);
+    ASSERT_TRUE(raced);
+
+    EXPECT_EQ(second.change(transport, replace(2, 3)).get(), 3);
+    // A delayed close cannot release the successor's grant.
+    EXPECT_EQ(first.change(transport, replace(2, 4)).get(), 3);
+}
+
 TEST(CasPaxosProposerTest, repeated_conflicts_are_bounded) {
     MemoryTransport transport;
     transport.before_accept = [&](size_t index) {
