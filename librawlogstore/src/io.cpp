@@ -998,9 +998,16 @@ rawstd::Task<WriteResult> Store::Impl::write_large_direct_bytes(
         stats_.writes_total++;
         stats_.write_aus_total += len_aus;
         bump_rmw_gen(obj_id, lba_au, len_aus);
-        if (low_free_locked() && !proactive_reclaim_in_flight_.exchange(
-                                     true, std::memory_order_acq_rel
-                                 )) {
+        // Amortize the two barriers over a segment of retired data (at
+        // most one staging buffer). Reclaim sooner if another write of
+        // this size would run into the metadata reserve.
+        const auto batch_aus = std::min(cfg_.seg_aus, staging_slots_);
+        const bool reclaim =
+            low_free_locked() &&
+            (quarantined_aus_ >= batch_aus || !has_data_space_locked(len_aus));
+        if (reclaim && !proactive_reclaim_in_flight_.exchange(
+                           true, std::memory_order_acq_rel
+                       )) {
             trigger_reclaim = true;
         } else {
             trigger_flush = (stg.meta.size() >= staging_slots_);

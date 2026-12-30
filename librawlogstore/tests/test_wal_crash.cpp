@@ -585,31 +585,34 @@ void test_repeated_recovery_crashes_with_rollover() {
     auto store = TestStore::format(&dev, cfg);
     assert(store && store->create_object(1, 16));
 
-    // Fill segment 0 near the end (61 batches out of 63 usable) so recovery
-    // barriers will cross the segment boundary and trigger rollover.
-    auto last_durable = make_pattern(4096, 3000);
-    for (int i = 0; i < 60; ++i) {
+    // Leave only the link block free. Recovery must persist the new
+    // segment head before publishing the link in the old segment.
+    std::vector<uint8_t> last_durable;
+    for (uint32_t i = 0; i < cfg.seg_aus - 1; ++i) {
         last_durable = make_pattern(4096, 3000 + i);
         assert(
             store->write_bytes(1, 0, last_durable.data(), last_durable.size())
         );
         assert(store->flush());
     }
-    // Leave an unflushed write + partial crash so recovery_barrier_needed_ is
-    // triggered on open().
-    auto uncomm = make_pattern(4096, 4000);
-    assert(store->write_bytes(1, 4096, uncomm.data(), uncomm.size()));
-    std::mt19937_64 rng(42);
-    auto cur_disk = dev.simulate_power_loss(rng);
+    assert(store->stats().meta_segments == 1);
+    auto cur_disk = dev.simulate_clean_power_loss();
     store.reset();
 
-    // Perform 5 consecutive crashes interrupted during open()'s recovery
-    // barrier (each time keeping a subset of pending writes).
+    // Alternate losing the head and losing the link. Keep the final link
+    // to exercise reopening a fully published recovery barrier as well.
     for (int round = 0; round < 5; ++round) {
         std::unique_ptr<FaultInjectDevice> next_crash;
+        int writes = 0;
         cur_disk->before_flush = [&]() {
-            if (!next_crash && cur_disk->pending_write_count() > 0) {
-                next_crash = cur_disk->simulate_power_loss(rng);
+            if (!cur_disk->pending_write_count())
+                return;
+            ++writes;
+            const int crash_at = round == 4 ? 2 : 1 + round % 2;
+            if (writes == crash_at) {
+                next_crash = cur_disk->simulate_power_loss([round](size_t) {
+                    return round == 4;
+                });
             }
         };
         auto rec = TestStore::open(cur_disk.get());
@@ -618,15 +621,21 @@ void test_repeated_recovery_crashes_with_rollover() {
         assert(
             rec->read_bytes(1, 0, got.data(), got.size()) && got == last_durable
         );
+        assert(writes == 2 && next_crash);
+        assert(rec->stats().meta_segments == 2);
         rec.reset();
-        if (next_crash)
-            cur_disk = std::move(next_crash);
+        cur_disk = std::move(next_crash);
     }
 
     // Final clean open + new write + flush + reopen.
     cur_disk->before_flush = nullptr;
     auto final_store = TestStore::open(cur_disk.get());
-    assert(final_store);
+    assert(final_store && final_store->stats().meta_segments == 2);
+    std::vector<uint8_t> got(4096);
+    assert(
+        final_store->read_bytes(1, 0, got.data(), got.size()) &&
+        got == last_durable
+    );
     auto v_after = make_pattern(4096, 5555);
     assert(final_store->write_bytes(1, 0, v_after.data(), v_after.size()));
     assert(final_store->flush());
@@ -634,7 +643,6 @@ void test_repeated_recovery_crashes_with_rollover() {
 
     auto verify = TestStore::open(cur_disk.get());
     assert(verify);
-    std::vector<uint8_t> got(4096);
     assert(verify->read_bytes(1, 0, got.data(), got.size()) && got == v_after);
 
     std::cout << "[PASS] test_repeated_recovery_crashes_with_rollover\n";
@@ -655,10 +663,7 @@ void test_proactive_two_barrier_reclaim_crash_safety() {
     unsigned checked_crashes = 0;
     uint32_t submitted = 0;
 
-    dev.before_flush = [&]() {
-        if (checked_crashes >= 24 || dev.pending_write_count() == 0)
-            return;
-        auto snap = dev.simulate_power_loss(rng);
+    auto recovered_prefix = [&](std::unique_ptr<FaultInjectDevice> snap) {
         OpenStatus st = OpenStatus::Ok;
         auto rec = TestStore::open(snap.get(), &st);
         assert(rec && st == OpenStatus::Ok);
@@ -682,6 +687,20 @@ void test_proactive_two_barrier_reclaim_crash_safety() {
         for (uint32_t i = 0; i < last; ++i)
             prefix[i % prefix.size()] = i + 1;
         assert(recovered == prefix);
+        return last;
+    };
+    uint32_t durable = 0;
+    dev.before_flush = [&]() {
+        if (checked_crashes >= 24 || dev.pending_write_count() == 0)
+            return;
+        const auto persisted =
+            recovered_prefix(dev.simulate_clean_power_loss());
+        // The first barrier commits this batch. Its entire prefix must
+        // survive before the retirement proof is submitted.
+        assert(persisted == (checked_crashes % 2 ? submitted : durable));
+        durable = persisted;
+        const auto last = recovered_prefix(dev.simulate_power_loss(rng));
+        assert(last >= durable);
         ++checked_crashes;
     };
 
@@ -695,11 +714,17 @@ void test_proactive_two_barrier_reclaim_crash_safety() {
         uint32_t slot = wave % 32;
         uint64_t off = static_cast<uint64_t>(slot) * (128ULL * 1024);
         assert(store->write_bytes(1, off, buf.ptr, buf.size));
+        // Two overwrites retire one segment. Neither barrier should
+        // fire on the first overwrite, and both must run on the second.
+        if (wave == 32)
+            assert(checked_crashes == 0);
+        if (wave == 33)
+            assert(checked_crashes == 2 && durable == submitted);
         expected_slot[slot] = val;
     }
     dev.before_flush = nullptr;
     assert(store->flush());
-    assert(checked_crashes > 0);
+    assert(checked_crashes == 24);
     store.reset();
 
     auto rec = TestStore::open(&dev);

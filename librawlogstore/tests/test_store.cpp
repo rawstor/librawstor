@@ -5125,7 +5125,7 @@ void test_read_coalescing_sort_and_gap_bridge() {
     // logically out-of-order) -> must coalesce into 1 disk read!
     std::vector<uint8_t> expected(32 * 4096);
     for (uint32_t i = 0; i < 32; ++i) {
-        auto blk = make_pattern(4096, 100 + i, 7);
+        auto blk = make_pattern(4096, 1, 100 + i);
         std::memcpy(expected.data() + i * 4096, blk.data(), 4096);
     }
     for (int i = 31; i >= 0; --i) {
@@ -5465,6 +5465,7 @@ void test_abandoned_direct_write_frees_space_immediately() {
     AlignedBuffer buf(32 * 4096, 4096); // 128 KiB -> direct-write path
     std::memset(buf.ptr, 0xAB, buf.size);
 
+    const auto initial = store->stats();
     DeferredMockQueue q(&dev);
     auto w = store->raw().write_bytes(q, 1, 0, buf.ptr, buf.size);
     assert(!w.done());
@@ -5475,6 +5476,9 @@ void test_abandoned_direct_write_frees_space_immediately() {
     assert(w.done() && w.get().error == EIO);
 
     // Abandoned runs must be returned directly without needing another flush.
+    const auto after = store->stats();
+    assert(after.live_aus == initial.live_aus);
+    assert(after.quarantined_aus == 0);
     assert(store->create_object(2, 128));
     auto w2 = store->write_bytes(2, 0, buf.ptr, buf.size);
     assert(w2);
