@@ -94,16 +94,16 @@ rawstd::Task<bool> Store::Impl::acquire_flush_lane(
             struct SameQueueAwaiter {
                 Store::Impl* self;
                 rawio::Queue* q;
-                std::shared_ptr<FlushWaiter> waiter;
+                const std::shared_ptr<FlushWaiter>& waiter;
                 bool await_ready() const noexcept { return false; }
-                bool await_suspend(std::coroutine_handle<> h) noexcept {
+                bool await_suspend(std::coroutine_handle<> h) {
                     std::lock_guard<std::mutex> lk(self->flush_lane_mu_);
                     if (!self->flush_in_progress_ ||
                         self->flush_owner_queue_ != q) {
                         return false;
                     }
                     waiter->handle = h;
-                    self->flush_waiters_.push_back(std::move(waiter));
+                    self->flush_waiters_.push_back(waiter);
                     return true;
                 }
                 void await_resume() const noexcept {}

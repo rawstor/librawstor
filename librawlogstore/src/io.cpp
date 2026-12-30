@@ -946,6 +946,12 @@ rawstd::Task<WriteResult> Store::Impl::write_large_direct_bytes(
     }
 
     bool trigger_flush = false;
+    const auto low_free_locked = [this] {
+        const uint64_t headroom =
+            std::max<uint64_t>(4ULL * staging_slots_, total_data_aus_ / 8);
+        return !quarantine_.empty() &&
+               free_aus_ < reserved_meta_aus_locked() + headroom;
+    };
     bool trigger_reclaim = false;
     for (;;) {
         if (compact_quiesce_.load(std::memory_order_acquire)) {
@@ -992,17 +998,9 @@ rawstd::Task<WriteResult> Store::Impl::write_large_direct_bytes(
         stats_.writes_total++;
         stats_.write_aus_total += len_aus;
         bump_rmw_gen(obj_id, lba_au, len_aus);
-        const uint32_t reserved_aus = reserved_meta_aus_locked();
-        const uint32_t proactive_headroom = std::max<uint32_t>(
-            4u * staging_slots_, static_cast<uint32_t>(std::min<uint64_t>(
-                                     UINT32_MAX, total_data_aus_ / 8u
-                                 ))
-        );
-        const bool low_free = !quarantine_.empty() &&
-                              free_aus_ < reserved_aus + proactive_headroom;
-        if (low_free && !proactive_reclaim_in_flight_.exchange(
-                            true, std::memory_order_acq_rel
-                        )) {
+        if (low_free_locked() && !proactive_reclaim_in_flight_.exchange(
+                                     true, std::memory_order_acq_rel
+                                 )) {
             trigger_reclaim = true;
         } else {
             trigger_flush = (stg.meta.size() >= staging_slots_);
@@ -1025,15 +1023,8 @@ rawstd::Task<WriteResult> Store::Impl::write_large_direct_bytes(
         bool need_second_barrier = false;
         {
             std::shared_lock lk(mu_);
-            const uint32_t reserved_aus = reserved_meta_aus_locked();
-            const uint32_t proactive_headroom = std::max<uint32_t>(
-                4u * staging_slots_, static_cast<uint32_t>(std::min<uint64_t>(
-                                         UINT32_MAX, total_data_aus_ / 8u
-                                     ))
-            );
             need_second_barrier =
-                !quarantine_.empty() &&
-                free_aus_ < reserved_aus + proactive_headroom &&
+                low_free_locked() &&
                 quarantine_.front().free_after_lsn > reusable_lsn_;
         }
         if (need_second_barrier) {

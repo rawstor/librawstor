@@ -18,6 +18,38 @@ static void test_store_boundaries();
 
 using namespace rawlog;
 
+static void test_direct_write_requires_device_flush() {
+    StoreFormatConfig cfg{4096, 64, 16ULL << 20};
+    MemBlockDevice dev(cfg.total_bytes);
+    MockQueue q(&dev);
+    auto store = sync_run(q, Store::format(q, 0, dev.size(), cfg));
+    assert(store && sync_run(q, store->create_object(q, 1, 32)));
+    q.fsync_calls = q.sync_writes = 0;
+    assert(sync_run(q, store->flush(q)));
+    assert(q.fsync_calls == 0 && q.sync_writes == 1);
+
+    // A synchronous journal write alone cannot persist prior direct I/O.
+    AlignedBuffer data(32 * block_align, block_align);
+    std::memset(data.ptr, 0x42, data.size);
+    assert(sync_run(q, store->write_bytes(q, 1, 0, data.ptr, data.size)));
+    assert(sync_run(q, store->flush(q)));
+    assert(q.fsync_calls == 1 && q.sync_writes == 1);
+
+    assert(sync_run(q, store->create_object(q, 2, 32)));
+    auto metadata_flush = store->flush(q);
+    assert(!metadata_flush.done());
+    // A direct write published on another queue while the metadata write
+    // is pending must remain unsynced when that wave completes.
+    MockQueue writer(&dev);
+    auto write = store->write_bytes(writer, 2, 0, data.ptr, data.size);
+    writer.wait();
+    assert(write.done() && write.get());
+    assert(sync_run(q, std::move(metadata_flush)));
+    assert(q.fsync_calls == 1 && q.sync_writes == 2);
+    assert(sync_run(q, store->flush(q)));
+    assert(q.fsync_calls == 2 && q.sync_writes == 2);
+}
+
 static void test_concurrent_same_queue_flush() {
     StoreFormatConfig cfg;
     MemBlockDevice dev(cfg.total_bytes);
@@ -101,6 +133,7 @@ int main() {
     test_recovery_barrier_fences_old_proof();
     test_meta_log_reserves_recovery_barrier_room();
     test_partial_write_visibility();
+    test_direct_write_requires_device_flush();
     test_concurrent_same_queue_flush();
     AdaptiveMap map;
     map.set_range(0, 1, invalid_pba - 1, 0, {});
@@ -516,6 +549,27 @@ void test_full_batch_rollover_fence() {
     assert(f.store->list_objects(ids) && ids.size() == 3);
 }
 
+void test_snapshot_stale_incarnation() {
+    constexpr uint32_t au = 65536;
+    StoreFixture f(au);
+    auto& s = *f.store;
+    assert(sync_run(f.q, s.create_object(f.q, 1, 1)));
+    AlignedBuffer data(au);
+    std::memset(data.ptr, 0x55, au);
+    assert(sync_run(f.q, s.write_bytes(f.q, 1, 0, data.ptr, au)));
+    assert(sync_run(f.q, s.flush(f.q)));
+    assert(sync_run(f.q, s.write_bytes(f.q, 1, 0, data.ptr, block_align)));
+
+    // Snapshot creation suspends while draining the partial write.
+    uint64_t gen = 0;
+    auto snapshot = s.create_snapshot(f.q, 1, gen);
+    assert(!snapshot.done());
+    assert(s.try_delete_object(1) == TryStatus::Ok);
+    assert(s.try_create_object(1, 1) == TryStatus::Ok);
+    assert(!sync_run(f.q, std::move(snapshot)));
+    assert(s.list_snapshots(1).empty());
+}
+
 void test_sub_au_flush_stale_incarnation() {
     constexpr uint32_t au = 65536;
     StoreFixture f(au);
@@ -673,6 +727,7 @@ static void test_store_boundaries() {
     test_torn_create();
     test_deferred_rollover();
     test_full_batch_rollover_fence();
+    test_snapshot_stale_incarnation();
     test_sub_au_flush_stale_incarnation();
     test_concurrent_readers_and_writer();
     test_rejected_staging_reservation_preserves_cursor();
