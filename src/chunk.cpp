@@ -1871,11 +1871,18 @@ rawstd::Task<void> connect_member(
     }
 }
 
+// A competing writer or an unsupported exclusive bind cannot be
+// treated as an unavailable replica, even after recreating the copy.
+bool bind_refused(int flags, int error) noexcept {
+    return error == EBUSY || (flags == RAWSTOR_EXCLUSIVE_WRITER &&
+                              (error == EINVAL || error == EOPNOTSUPP));
+}
+
 // Recreate a missing member only with a majority of matching existing
 // records. The blank replacement cannot vote until it completes its rejoin.
 // Surviving metadata provides the logical size for either member type.
 // Read-only opens and bound versions never allocate replacements.
-rawstd::Task<void> recreate_missing(
+rawstd::Task<int> recreate_missing(
     rawio::Queue& queue, const std::vector<rawstd::URI>& locations,
     const RawstdUUID& id, uint64_t offset, int flags,
     const RawstdUUID& version_id,
@@ -1884,13 +1891,13 @@ rawstd::Task<void> recreate_missing(
     const std::vector<bool>& missing, size_t data_members, bool managed
 ) {
     if ((flags & RAWSTOR_READONLY) != 0 || !rawstd_uuid_is_nil(&version_id)) {
-        co_return;
+        co_return 0;
     }
 
     const auto* survivor = select_member_spec(metas, opened, managed);
     if (!survivor ||
         std::find(missing.begin(), missing.end(), true) == missing.end()) {
-        co_return;
+        co_return 0;
     }
     std::vector<bool> votes(metas.size(), false);
     for (size_t i = 0; i < metas.size(); ++i) {
@@ -1906,7 +1913,7 @@ rawstd::Task<void> recreate_missing(
         rawstd_error(
             "Missing member not recreated: surviving records lack quorum\n"
         );
-        co_return;
+        co_return 0;
     }
     RawstorObjectSpec sp = survivor->spec;
     if (managed) {
@@ -1927,7 +1934,7 @@ rawstd::Task<void> recreate_missing(
         // outside the handler.
         std::unique_ptr<rawstor::Slot> slot;
         RawstorObjectMeta meta{};
-        bool failed = false;
+        int error = 0;
         try {
             slot = co_await rawstor::Slot::create(queue, locations[i]);
             const bool data = i < data_members;
@@ -1946,10 +1953,10 @@ rawstd::Task<void> recreate_missing(
             );
         } catch (const std::system_error& e) {
             rawstd_warning("Mirror member recreate failed: %s\n", e.what());
-            failed = true;
+            error = e.code().value();
         }
 
-        if (!failed) {
+        if (!error) {
             slots[i] = std::move(slot);
             metas[i] = meta;
             opened[i] = true;
@@ -1962,7 +1969,11 @@ rawstd::Task<void> recreate_missing(
                 rawstd_warning("Chunk::create(): %s\n", e.what());
             }
         }
+        if (bind_refused(flags, error)) {
+            co_return error;
+        }
     }
+    co_return 0;
 }
 
 // The META of the members connected in `slots`; of a member that gives none,
@@ -2354,11 +2365,24 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
             rawstd_warning("Chunk::create(): %s\n", e2.what());
         }
         slots[i].reset();
-        if (unavailable == EBUSY ||
-            (exclusive && (slots.size() == 1 || unavailable == EINVAL ||
-                           unavailable == EOPNOTSUPP))) {
+        if (bind_refused(flags, unavailable) ||
+            (exclusive && slots.size() == 1)) {
             refusal = unavailable;
         }
+    }
+    std::vector<bool> leaving =
+        membership ? leaving_slots(*membership)
+                   : std::vector<bool>(locations.size(), false);
+    if (!refusal) {
+        // A member on its way out is not made anew.
+        std::vector<bool> recreate = missing;
+        for (size_t i = 0; i < recreate.size(); ++i) {
+            recreate[i] = recreate[i] && !leaving[i];
+        }
+        refusal = co_await recreate_missing(
+            queue, locations, id, offset, flags, version_id, slots, metas,
+            opened, recreate, data_members, managed
+        );
     }
     // Settle every concurrent bind before releasing partial grants. A busy
     // copy is a competing writer, never a failed disk to degrade away.
@@ -2370,19 +2394,6 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
         }
         RAWSTD_THROW_SYSTEM_ERROR(refusal);
     }
-
-    std::vector<bool> leaving =
-        membership ? leaving_slots(*membership)
-                   : std::vector<bool>(locations.size(), false);
-    // A member on its way out is not made anew.
-    std::vector<bool> recreate = missing;
-    for (size_t i = 0; i < recreate.size(); ++i) {
-        recreate[i] = recreate[i] && !leaving[i];
-    }
-    co_await recreate_missing(
-        queue, locations, id, offset, flags, version_id, slots, metas, opened,
-        recreate, data_members, managed
-    );
 
     const auto* agreed = select_member_spec(metas, opened, managed);
 

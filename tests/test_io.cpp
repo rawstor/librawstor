@@ -2583,6 +2583,48 @@ TEST(OstIOTest, flush_preserves_a_write_completed_before_its_reply) {
     check_flush_order(true);
 }
 
+TEST(OstIOTest, busy_recreated_copy_refuses_exclusive_open) {
+    Queue queue(16);
+    rawstor::tests::Server a(19888, 256), b(19889, 256), c(19890, 256);
+    const std::string path = "/00000000-0000-7000-8000-000000000016";
+    const auto target = rawstor::tests::loc("ost", 19888) + path + "," +
+                        rawstor::tests::loc("ost", 19889) + path + "," +
+                        rawstor::tests::loc("ost", 19890) + path;
+    auto meta = clean_meta_1mb;
+    meta.width = 3;
+    for (auto* server : {&a, &b}) {
+        rawstor::tests::Session session(*server);
+        session.cmd_meta(RAWSTOR_MAGIC, 0, 0, meta);
+        session.cmd_set_object(RAWSTOR_MAGIC, 1, 0);
+        session.cmd_meta(RAWSTOR_MAGIC, 2, 0, meta);
+        server->wait_close("release partial grant");
+    }
+    {
+        rawstor::tests::Session session(c);
+        session.cmd_meta(RAWSTOR_MAGIC, 0, -ENOENT, meta);
+        session.cmd_set_object(RAWSTOR_MAGIC, 1, -ENOENT);
+    }
+    {
+        rawstor::tests::Session session(c);
+        session.cmd_allocate(RAWSTOR_MAGIC, 0, 0);
+        session.cmd_set_object(RAWSTOR_MAGIC, 1, -EBUSY);
+    }
+    RawstorObject* object = nullptr;
+    EXPECT_EQ(
+        rawstor::tests::sync_run(
+            queue,
+            [&](auto cb, void* data) {
+                return rawstor_target_open(
+                    queue, target.c_str(), RAWSTOR_EXCLUSIVE_WRITER, &object,
+                    cb, data
+                );
+            }
+        ),
+        -EBUSY
+    );
+    EXPECT_EQ(object, nullptr);
+}
+
 TEST(OstIOTest, failed_writer_transition_leaves_a_closeable_stale_handle) {
     for (bool acquire : {false, true}) {
         SCOPED_TRACE(acquire ? "acquire and restore fail" : "release fails");
