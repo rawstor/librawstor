@@ -469,7 +469,7 @@ void test_fsyncgate_eio_faults_store_permanently() {
 
 // 5. Btrfs / ZFS ENOSPC wedge: fill pool to ENOSPC with snapshots -> crash ->
 // reopen -> delete snapshots & object -> flush -> write again.
-void test_enospc_crash_reopen_delete_reclaim() {
+void check_enospc_crash_reopen_delete_reclaim(bool persist_fill) {
     StoreFormatConfig cfg{4096, 64, 4ULL << 20}; // 16 segments (1024 AUs)
     FaultInjectDevice dev(cfg.total_bytes);
     auto store = TestStore::format(&dev, cfg);
@@ -500,24 +500,30 @@ void test_enospc_crash_reopen_delete_reclaim() {
     };
     assert(fill(2, 65, 400) || fill(1, 0, 512));
 
-    // Simulate abrupt power loss right after ENOSPC.
+    // A crash can discard staged writes and leave space available on reopen.
+    // Also exercise a durable full pool where deletion must free space.
+    if (persist_fill)
+        assert(store->flush());
     auto crashed = dev.simulate_clean_power_loss();
     store.reset();
 
     auto rec = TestStore::open(crashed.get());
     assert(rec);
 
+    if (persist_fill) {
+        auto result =
+            rec->write_bytes(1, 511 * 4096ULL, blk.data(), blk.size());
+        assert(result.error == ENOSPC);
+    }
     assert(rec->list_snapshots(2) == std::vector<uint64_t>{snap1});
     assert(rec->delete_snapshot(2, snap1));
     assert(rec->list_snapshots(2).empty());
     assert(rec->delete_object(2));
     assert(rec->flush());
-    // Second flush advances reusable_lsn_ so quarantined AUs become free.
-    assert(rec->flush());
 
     // Now we must be able to write new data to object 1 and recover it.
     auto fresh = make_pattern(4096, 999);
-    for (uint32_t i = 0; i < 32; ++i) {
+    for (uint32_t i = 480; i < 512; ++i) {
         assert(rec->write_bytes(1, i * 4096ULL, fresh.data(), fresh.size()));
     }
     assert(rec->flush());
@@ -526,11 +532,15 @@ void test_enospc_crash_reopen_delete_reclaim() {
     auto rec2 = TestStore::open(crashed.get());
     assert(rec2);
     std::vector<uint8_t> got(4096);
-    for (uint32_t i = 0; i < 32; ++i) {
+    for (uint32_t i = 480; i < 512; ++i) {
         assert(rec2->read_bytes(1, i * 4096ULL, got.data(), got.size()));
         assert(got == fresh);
     }
+}
 
+void test_enospc_crash_reopen_delete_reclaim() {
+    check_enospc_crash_reopen_delete_reclaim(false);
+    check_enospc_crash_reopen_delete_reclaim(true);
     std::cout << "[PASS] test_enospc_crash_reopen_delete_reclaim\n";
 }
 
