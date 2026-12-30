@@ -2554,3 +2554,87 @@ TEST(OstIOTest, flush_does_not_wait_for_a_later_write_reply) {
         0
     );
 }
+
+TEST(OstIOTest, failed_writer_transition_leaves_a_closeable_stale_handle) {
+    for (bool acquire : {false, true}) {
+        SCOPED_TRACE(acquire ? "acquire and restore fail" : "release fails");
+        Queue queue(16);
+        rawstor::tests::Server server(19885, 256);
+        const auto target = rawstor::tests::loc("ost", 19885) +
+                            "/00000000-0000-7000-8000-000000000013";
+        {
+            rawstor::tests::Session session(server);
+            session.cmd_set_object(RAWSTOR_MAGIC, 0, 0);
+            session.cmd_meta(RAWSTOR_MAGIC, 1, 0, clean_meta_1mb);
+            session.cmd_leave(RAWSTOR_MAGIC, 2, 0);
+            session.cmd_set_object(RAWSTOR_MAGIC, 3, -EBUSY);
+        }
+        if (acquire) {
+            rawstor::tests::Session session(server);
+            session.cmd_set_object(RAWSTOR_MAGIC, 0, -EBUSY);
+        }
+        RawstorObject* object = nullptr;
+        ASSERT_EQ(
+            rawstor::tests::sync_run(
+                queue,
+                [&](auto cb, void* data) {
+                    return rawstor_target_open(
+                        queue, target.c_str(),
+                        acquire ? RAWSTOR_READONLY : RAWSTOR_EXCLUSIVE_WRITER,
+                        &object, cb, data
+                    );
+                }
+            ),
+            0
+        );
+        auto change = acquire ? rawstor_object_acquire_writer
+                              : rawstor_object_release_writer;
+        EXPECT_EQ(
+            rawstor::tests::sync_run(
+                queue,
+                [&](auto cb, void* data) { return change(object, cb, data); }
+            ),
+            -EBUSY
+        );
+        char buf[4096]{};
+        for (bool write : {false, true}) {
+            Result result;
+            auto cb = [](size_t n, int error, void* data) {
+                EXPECT_EQ(n, 0u);
+                return result_cb(-error, data);
+            };
+            int status =
+                write ? rawstor_object_pwrite(
+                            object, buf, sizeof(buf), 0, false, cb, &result
+                        )
+                      : rawstor_object_pread(
+                            object, buf, sizeof(buf), 0, cb, &result
+                        );
+            ASSERT_EQ(status, 0);
+            while (!result.done) {
+                queue.wait();
+            }
+            EXPECT_EQ(result.error, ESTALE);
+        }
+        for (auto fn :
+             {rawstor_object_flush, rawstor_object_acquire_writer,
+              rawstor_object_release_writer}) {
+            EXPECT_EQ(
+                rawstor::tests::sync_run(
+                    queue,
+                    [&](auto cb, void* data) { return fn(object, cb, data); }
+                ),
+                -ESTALE
+            );
+        }
+        EXPECT_EQ(
+            rawstor::tests::sync_run(
+                queue,
+                [&](auto cb, void* data) {
+                    return rawstor_object_close(object, cb, data);
+                }
+            ),
+            0
+        );
+    }
+}
