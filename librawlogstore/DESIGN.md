@@ -127,7 +127,14 @@ relocated value retains its original LSN as a lower bound because compaction
 retires segments in order. The reserve is shared with journal growth. A wave
 of distinct updates can still exceed available space before compaction.
 
-The client atomicity unit is one aligned 4 KiB block for all allocation sizes. Larger writes can complete partially. The two staging buffers each hold at most 1024 AUs and at most 8 MiB of data. The sub-AU cache has its own 64 MiB limit.
+Naturally-aligned power-of-2 writes from `4 KiB` up to
+`Store::atomic_write_max_bytes()` (`4 MiB` at `4 KiB` AU, `8 MiB` at `>= 8 KiB`
+AU) are atomic across crash recovery and concurrent reads for every power-of-2
+allocation size: requests `<= au_size` stay within one AU, and whole-AU
+requests publish all physical runs under one `mu_` acquisition and keep their
+`PUT` records in a single `MetaBatchHeader` (`meta_cont`). Larger or unaligned
+writes can complete partially. The two staging buffers each hold at most 1024
+AUs and at most 8 MiB of data. The sub-AU cache has its own 64 MiB limit.
 
 With 4 KiB allocation units, `write_bytes(q, ...)` reserves one contiguous range of staging slots for an aligned request of up to 4 MiB. A full buffer triggers submission before hashing or copying that range. If submission fails or allocation runs out of space, no prefix of the rejected range becomes visible. Even when allocation spans physical segments, the journal keeps all PUT records for the request in one batch so recovery can validate them together.
 

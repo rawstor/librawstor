@@ -420,25 +420,15 @@ rawstd::Task<bool> Store::Impl::flush_wave(
                     uint32_t count = static_cast<uint32_t>(std::min<size_t>(
                         max_records, flushing.meta.size() - off
                     ));
-                    // Replay validates a whole batch. Keep consecutive staged
-                    // PUTs together so a fragmented write cannot be torn.
-                    // At most staging_slots_ such records fit in a wave.
+                    // Replay validates a whole batch. Never split inside a
+                    // multi-run PUT group (marked via meta_cont) as long as the
+                    // group fits in a single batch.
                     if (off + count < flushing.meta.size()) {
-                        auto same_atomic_put = [&](size_t prev, size_t cur) {
-                            const auto& a = flushing.meta[prev];
-                            const auto& b = flushing.meta[cur];
-                            if (static_cast<MetaOp>(a.op) != MetaOp::PUT ||
-                                static_cast<MetaOp>(b.op) != MetaOp::PUT)
-                                return false;
-                            if (flushing.find_pba(a.pba_au) &&
-                                flushing.find_pba(b.pba_au))
-                                return true;
-                            return a.obj_id == b.obj_id && a.aux0 == b.aux0 &&
-                                   a.lba_au + a.len_aus == b.lba_au;
-                        };
-                        while (count > 1 &&
-                               same_atomic_put(off + count - 1, off + count))
-                            --count;
+                        uint32_t trimmed = count;
+                        while (trimmed > 0 && flushing.meta_cont[off + trimmed])
+                            --trimmed;
+                        if (trimmed > 0)
+                            count = trimmed;
                     }
                     const MetaRecord* batch_records =
                         count == 0 ? nullptr : flushing.meta.data() + off;

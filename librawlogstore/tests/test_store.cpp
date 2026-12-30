@@ -5720,6 +5720,297 @@ void test_space_accounting_stats() {
     std::cout << "[PASS] test_space_accounting_stats\n";
 }
 
+void test_multi_au_atomic_writes() {
+    auto find_obj_puts = [](MemBlockDevice& dev, const StoreFormatConfig& cfg,
+                            uint32_t obj_id, uint32_t target_lba_begin,
+                            uint32_t target_lba_end) {
+        Superblock sb0{}, sb1{};
+        assert(dev.pread_exact(0, &sb0, sizeof(sb0)));
+        assert(dev.pread_exact(block_align, &sb1, sizeof(sb1)));
+        const Superblock& sb =
+            (sb1.magic == superblock_magic && sb1.sb_seqno > sb0.sb_seqno)
+                ? sb1
+                : sb0;
+        const uint64_t data_off = sb.data_offset;
+        const uint64_t seg_bytes =
+            static_cast<uint64_t>(cfg.seg_aus) * cfg.au_size;
+        struct FoundPut {
+            uint64_t lsn = 0;
+            uint32_t lba_au = 0;
+            uint32_t pba_au = 0;
+            uint16_t len_aus = 0;
+        };
+        std::vector<FoundPut> found;
+        uint32_t cur_seg = sb.meta_tail_seg;
+        std::vector<uint8_t> seg_buf(seg_bytes);
+        for (uint32_t hops = 0; hops < sb.total_segments; ++hops) {
+            assert(dev.pread_exact(
+                data_off + static_cast<uint64_t>(cur_seg) * seg_bytes,
+                seg_buf.data(), seg_buf.size()
+            ));
+            uint32_t next_seg = UINT32_MAX;
+            for (uint32_t pos = 0; pos + block_align <= seg_bytes;) {
+                MetaBatchHeader hdr{};
+                std::memcpy(&hdr, seg_buf.data() + pos, sizeof(hdr));
+                if (hdr.magic != meta_batch_magic || hdr.total_bytes == 0 ||
+                    (hdr.total_bytes % block_align) != 0 ||
+                    pos + hdr.total_bytes > seg_bytes) {
+                    break;
+                }
+                if (hdr.flags == batch_flag_normal) {
+                    for (uint32_t i = 0; i < hdr.record_count; ++i) {
+                        MetaRecord rec{};
+                        std::memcpy(
+                            &rec,
+                            seg_buf.data() + pos + sizeof(hdr) +
+                                static_cast<size_t>(i) * sizeof(MetaRecord),
+                            sizeof(rec)
+                        );
+                        auto op = static_cast<MetaOp>(rec.op);
+                        if (op == MetaOp::LINK_NEXT_SEG) {
+                            next_seg = static_cast<uint32_t>(rec.aux0);
+                        } else if (op == MetaOp::PUT && rec.obj_id == obj_id &&
+                                   rec.lba_au >= target_lba_begin &&
+                                   rec.lba_au < target_lba_end) {
+                            found.push_back(
+                                {hdr.lsn, rec.lba_au, rec.pba_au, rec.len_aus}
+                            );
+                        }
+                    }
+                }
+                pos += hdr.total_bytes;
+            }
+            if (next_seg == UINT32_MAX)
+                break;
+            cur_seg = next_seg;
+        }
+        return found;
+    };
+
+    // 1. 4 KiB AU: fragmented 8 KiB (PG) and 16 KiB (InnoDB) writes across
+    //    isolated 1-AU gang holes stay in one MetaBatch and never tear on crash
+    //    when only a subset of physical blocks reaches disk.
+    {
+        StoreFormatConfig cfg{4096, 64, 2ULL << 20};
+        MemBlockDevice dev(cfg.total_bytes);
+        auto store = TestStore::format(&dev, cfg);
+        assert(store);
+        assert(store->raw().atomic_write_max_bytes() == (4ULL << 20));
+
+        const uint32_t usable_aus =
+            static_cast<uint32_t>(store->stats().avail_data_aus);
+        assert(usable_aus == 4u * cfg.seg_aus);
+        assert(store->create_object(1, usable_aus));
+
+        auto old_full = make_pattern(4096, usable_aus, 101);
+        for (uint32_t lba = 0; lba < usable_aus; ++lba) {
+            assert(write_aus(
+                *store, 1, lba,
+                old_full.data() + static_cast<size_t>(lba) * 4096, 1
+            ));
+        }
+        assert(store->flush());
+
+        // Punch isolated 1-AU holes (even LBAs) so no contiguous 2-AU slot
+        // exists anywhere on disk.
+        for (uint32_t lba = 0; lba < 24; lba += 2) {
+            assert(store->discard(1, lba, 1));
+        }
+        assert(store->flush());
+        // Second durable wave drains quarantine so the isolated 1-AU holes are
+        // reusable.
+        auto dummy_blk = make_pattern(4096, 1, 102);
+        assert(write_aus(*store, 1, 22, dummy_blk.data(), 1));
+        assert(store->flush());
+
+        const uint64_t gangs_before = store->stats().gang_allocs;
+        auto new_pg = make_pattern(4096, 2, 201);
+        assert(store->write_bytes(1, 0, new_pg.data(), new_pg.size()));
+        assert(store->stats().gang_allocs > gangs_before);
+        assert(store->flush());
+
+        auto puts = find_obj_puts(dev, cfg, 1, 0, 2);
+        assert(puts.size() >= 2);
+        const auto& p_last = puts[puts.size() - 1];
+        const auto& p_prev = puts[puts.size() - 2];
+        assert(p_last.lsn == p_prev.lsn);
+        assert(p_prev.len_aus == 1 && p_last.len_aus == 1);
+
+        // Corrupt only the second physical AU of the 8 KiB gang write to
+        // simulate a power-loss torn write before FSYNC.
+        MemBlockDevice torn = dev;
+        std::vector<uint8_t> junk(4096, 0x5A);
+        assert(torn.pwrite_exact(
+            8192 + static_cast<uint64_t>(p_last.pba_au) * 4096, junk.data(),
+            junk.size()
+        ));
+
+        auto rec_torn = TestStore::open(&torn);
+        assert(rec_torn);
+        std::vector<uint8_t> got(8192, 0xFF);
+        assert(rec_torn->read(1, 0, got.data(), 2));
+        // LBA 0 was discarded (zeroes), LBA 1 held old_full[1]: must match the
+        // complete pre-write 8 KiB state, never half-new / half-old.
+        std::vector<uint8_t> expected_old(8192, 0);
+        std::memcpy(expected_old.data() + 4096, old_full.data() + 4096, 4096);
+        assert(got == expected_old);
+
+        auto rec_ok = TestStore::open(&dev);
+        assert(rec_ok && rec_ok->read(1, 0, got.data(), 2));
+        assert(got == new_pg);
+    }
+
+    // 2. flush_wave() batch split boundary: meta_cont keeps all runs of a
+    //    multi-run 8 KiB write in the SAME MetaBatchHeader even when it
+    //    straddles max_normal_records_per_batch(). Use 22 MiB (87 segments of
+    //    256 KiB) so 3 FREE segments are reserved for META and the 1-segment
+    //    rollover leaves 2 FREE segments without triggering auto-compaction.
+    {
+        StoreFormatConfig cfg{4096, 64, 22ULL << 20};
+        MemBlockDevice dev(cfg.total_bytes);
+        auto store = TestStore::format(&dev, cfg);
+        assert(store);
+
+        const uint32_t usable_aus =
+            static_cast<uint32_t>(store->stats().avail_data_aus);
+        assert(store->create_object(1, usable_aus));
+        auto old_full = make_pattern(4096, usable_aus, 301);
+        for (uint32_t lba = 0; lba < usable_aus; ++lba) {
+            assert(write_aus(
+                *store, 1, lba,
+                old_full.data() + static_cast<size_t>(lba) * 4096, 1
+            ));
+        }
+        assert(store->flush());
+
+        for (uint32_t lba = 0; lba < 8; lba += 2) {
+            assert(store->discard(1, lba, 1));
+        }
+        assert(store->flush());
+        auto filler = make_pattern(4096, 1, 302);
+        assert(write_aus(*store, 1, 6, filler.data(), 1));
+        assert(store->flush());
+
+        // Stage exactly (max_records - 1) metadata records so the 2-run 8 KiB
+        // PUT straddles the batch boundary.
+        const uint32_t seg_bytes = cfg.seg_aus * cfg.au_size;
+        const uint32_t max_recs =
+            (std::min<uint32_t>(256 * 1024, seg_bytes - 2 * block_align) -
+             static_cast<uint32_t>(sizeof(MetaBatchHeader))) /
+            static_cast<uint32_t>(sizeof(MetaRecord));
+        for (uint32_t id = 10; id < 10 + max_recs - 1; ++id) {
+            assert(store->create_object(id, 1));
+        }
+        const uint64_t gangs_before = store->stats().gang_allocs;
+        auto pg_page = make_pattern(4096, 2, 303);
+        assert(store->write_bytes(1, 0, pg_page.data(), pg_page.size()));
+        assert(store->stats().gang_allocs > gangs_before);
+        assert(store->flush());
+
+        auto puts = find_obj_puts(dev, cfg, 1, 0, 2);
+        assert(puts.size() >= 2);
+        const auto& r1 = puts[puts.size() - 2];
+        const auto& r2 = puts[puts.size() - 1];
+        assert(r1.lsn == r2.lsn);
+        assert(r1.len_aus == 1 && r2.len_aus == 1);
+
+        // Corrupt second run -> entire batch rejected, old 8 KiB preserved.
+        MemBlockDevice torn = dev;
+        std::vector<uint8_t> junk(4096, 0xA5);
+        assert(torn.pwrite_exact(
+            8192 + static_cast<uint64_t>(r2.pba_au) * 4096, junk.data(),
+            junk.size()
+        ));
+        auto rec_torn = TestStore::open(&torn);
+        assert(rec_torn);
+        std::vector<uint8_t> got(8192, 0xFF);
+        assert(rec_torn->read(1, 0, got.data(), 2));
+        std::vector<uint8_t> expected_old(8192, 0);
+        std::memcpy(expected_old.data() + 4096, old_full.data() + 4096, 4096);
+        assert(got == expected_old);
+    }
+
+    // 3. 64 KiB AU store: 8 KiB aligned write fits in 1 AU, and 128 KiB
+    //    (2 whole 64 KiB AUs) writes atomically as one multi-AU write even
+    //    when fragmented into two physical runs.
+    {
+        StoreFormatConfig cfg{65536, 64, 32ULL << 20};
+        MemBlockDevice dev(cfg.total_bytes);
+        auto store = TestStore::format(&dev, cfg);
+        assert(store);
+        assert(store->raw().atomic_write_max_bytes() == (8ULL << 20));
+
+        const uint32_t usable_aus =
+            static_cast<uint32_t>(store->stats().avail_data_aus);
+        assert(usable_aus == 4u * cfg.seg_aus);
+        assert(store->create_object(1, usable_aus));
+
+        auto old_au = make_pattern(65536, 1, 401);
+        for (uint32_t lba = 0; lba < usable_aus; ++lba) {
+            assert(write_aus(*store, 1, lba, old_au.data(), 1));
+        }
+        assert(store->flush());
+
+        // Punch two isolated 64 KiB holes at LBA 0 and LBA 2 (and leave LBA 1
+        // live) so a 128 KiB write at LBA 0 must split across 2 runs.
+        assert(store->discard(1, 0, 1));
+        assert(store->discard(1, 2, 1));
+        assert(store->discard(1, 4, 1));
+        assert(store->flush());
+        auto dummy_au = make_pattern(65536, 1, 402);
+        assert(write_aus(*store, 1, 4, dummy_au.data(), 1));
+        assert(store->flush());
+
+        const uint64_t writes_before = store->stats().writes_total;
+        const uint64_t gangs_before = store->stats().gang_allocs;
+        auto new_128k = make_pattern(65536, 2, 403);
+        assert(store->write_bytes(1, 0, new_128k.data(), new_128k.size()));
+        assert(store->stats().writes_total == writes_before + 1);
+        assert(store->stats().gang_allocs > gangs_before);
+        assert(store->flush());
+
+        auto puts = find_obj_puts(dev, cfg, 1, 0, 2);
+        assert(puts.size() >= 2);
+        const auto& r1 = puts[puts.size() - 2];
+        const auto& r2 = puts[puts.size() - 1];
+        assert(r1.lsn == r2.lsn);
+
+        // Corrupt second 64 KiB physical block -> complete old 128 KiB
+        // recovered.
+        MemBlockDevice torn = dev;
+        std::vector<uint8_t> junk(65536, 0xCC);
+        assert(torn.pwrite_exact(
+            65536 + static_cast<uint64_t>(r2.pba_au) * 65536, junk.data(),
+            junk.size()
+        ));
+        auto rec_torn = TestStore::open(&torn);
+        assert(rec_torn);
+        std::vector<uint8_t> got(131072, 0xFF);
+        assert(rec_torn->read(1, 0, got.data(), 2));
+        std::vector<uint8_t> expected_old(131072, 0);
+        std::memcpy(expected_old.data() + 65536, old_au.data(), 65536);
+        assert(got == expected_old);
+
+        auto rec_ok = TestStore::open(&dev);
+        assert(rec_ok && rec_ok->read(1, 0, got.data(), 2));
+        assert(got == new_128k);
+
+        // 8 KiB aligned PG page inside one 64 KiB AU stays intact across
+        // reopen.
+        auto pg8k = make_pattern(4096, 2, 404);
+        assert(rec_ok->write_bytes(1, 8192, pg8k.data(), pg8k.size()));
+        assert(rec_ok->flush());
+        rec_ok.reset();
+        auto rec_pg = TestStore::open(&dev);
+        assert(rec_pg);
+        std::vector<uint8_t> got8k(8192, 0);
+        assert(rec_pg->read_bytes(1, 8192, got8k.data(), got8k.size()));
+        assert(got8k == pg8k);
+    }
+
+    std::cout << "[PASS] test_multi_au_atomic_writes\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -5838,6 +6129,7 @@ int main(int argc, char** argv) {
     test_abandoned_direct_write_frees_space_immediately();
     test_corrupt_durable_delete_after_reuse_fails_closed();
     test_space_accounting_stats();
+    test_multi_au_atomic_writes();
     std::cout << "ALL TESTS PASSED!\n";
     return 0;
 }
