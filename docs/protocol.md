@@ -283,8 +283,12 @@ protocol negotiation mechanism.
 
 `SET_OBJECT`: names the session the connection serves, then the copy to bind
 (Basic's `object_id`, `offset`, `version_id`, `val`). `session_id` identifies
-the client session (never nil). `val` is the open flags (`RAWSTOR_READONLY` or
-0); `version_id` binds a version (nil = live), which is always opened
+the client session (never nil). `val` carries the open flags. The standalone
+`RAWSTOR_EXCLUSIVE_WRITER` (4) requests the sole writable connection to a
+single-copy chunk. Conflicting writable binds return `-EBUSY`, including
+binds with the same session ID. The grant ends when the OST drains and
+closes the slot. Clients must never reconnect it automatically.
+`version_id` binds a version (nil = live), which is always opened
 read-only.
 
 ```text

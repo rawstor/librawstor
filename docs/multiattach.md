@@ -43,15 +43,24 @@ including the witness vote for two data copies: every transition goes
 through it, another writer's decision is adopted, and a resync runs across
 processes. There is no single-acceptor exception to the register quorum.
 
-## Proposal: exclusive writer for a single chunk
+## Exclusive writer on one OST
 
 An append allocator can recover its cursor only after the previous writer
-has stopped. Keep ordinary multi-attach as the default. For an object
-configured for exclusive writes, callers would open it as follows.
+has stopped. Keep ordinary multi-attach as the default. For a single chunk served by one OST, use
 
 ```c
 rawstor_target_open(queue, target, RAWSTOR_EXCLUSIVE_WRITER, &object, cb, data);
 ```
+
+The OST checks its writer list under the copy record lock. A competing
+writable open returns `-EBUSY` until the old slot drains and closes.
+Readers can stay attached. After connection loss, open a fresh handle
+and recover the cursor before appending. A live connection cannot be
+preempted. Keep the placement fixed and route all access through one OST.
+Direct backend access and independent servers sharing storage are outside
+this guarantee.
+
+### Proposed extension for mirrored chunks and forced handoff
 
 * Record a unique grant in the chunk's CASPaxos configuration. Open claims
   a free grant or returns `-EBUSY`. Explicit takeover must name the grant
@@ -66,8 +75,6 @@ rawstor_target_open(queue, target, RAWSTOR_EXCLUSIVE_WRITER, &object, cb, data);
 * Bind the grant to the handle across reconnects. A displaced handle
   returns `-ESTALE` on write, discard, zero and flush even after adopting
   a newer mirror epoch. Read-only opens need no grant.
-
-The flag and storage enforcement are proposed. Existing opens are unchanged.
 
 ## Overview
 

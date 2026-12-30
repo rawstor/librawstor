@@ -791,7 +791,8 @@ rawstd::Task<void> Slot::_depart(std::shared_ptr<Backend> be) {
                 co_return;
             }
         }
-        if (_departure_grace.count() > 0) {
+        if (_flags != RAWSTOR_EXCLUSIVE_WRITER &&
+            _departure_grace.count() > 0) {
             // The writer may replace this connection in a moment: keep the
             // copy DIRTY and its writes accounted for until it does.
             _orphan_adopted = std::make_shared<std::atomic<bool>>(false);
@@ -1174,6 +1175,10 @@ void Slot::_end_backoffs() noexcept {
 }
 
 rawstd::Task<void> Slot::_reconnect(std::shared_ptr<Backend> be) {
+    // A new connection would be a new grant, even with the same session ID.
+    if (_flags == RAWSTOR_EXCLUSIVE_WRITER) {
+        RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+    }
     // Several operations in flight against the same backend all fail
     // once it drops, and each of them gets here. Only the first one
     // reconnects; the rest return immediately and their own next attempt
@@ -1765,7 +1770,8 @@ rawstd::Task<RawstorObjectMeta> Slot::open(
     const RawstdUUID& session_id, const RawstdUUID& id, uint64_t offset,
     int flags, const RawstdUUID& version_id
 ) {
-    if ((flags & ~(RAWSTOR_READONLY | RAWSTOR_FORCE)) != 0 ||
+    if ((flags != RAWSTOR_EXCLUSIVE_WRITER &&
+         (flags & ~(RAWSTOR_READONLY | RAWSTOR_FORCE)) != 0) ||
         (!rawstd_uuid_is_nil(&version_id) && !(flags & RAWSTOR_READONLY))) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
@@ -1799,7 +1805,8 @@ rawstd::Task<RawstorObjectMeta> Slot::open(
         // The copy itself is missing (docs/mirroring.md, case F10), not a
         // connectivity problem: reconnecting won't bring it back, so it
         // goes straight to the caller (Chunk::create() recreates it).
-        if (e.code().value() == ENOENT) {
+        if (e.code().value() == ENOENT || e.code().value() == EBUSY ||
+            flags == RAWSTOR_EXCLUSIVE_WRITER) {
             throw;
         }
         failed = true;
@@ -1837,6 +1844,23 @@ rawstd::Task<RawstorObjectMeta> Slot::open(
         std::shared_ptr<CopyState> member =
             co_await _lock_copy_state(id, offset);
         RecordLockGuard guard{member->record};
+        // Only the serving backend arbitrates. Client-side slots may still
+        // be closing after their server has drained and released the copy.
+        if (be->location().scheme() != "ost") {
+            if (flags == RAWSTOR_EXCLUSIVE_WRITER) {
+                if (member->writers != 0) {
+                    RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
+                }
+                auto metas = co_await be->meta(id, offset, version_id);
+                if (metas.front().spec.width != 1) {
+                    RAWSTD_THROW_SYSTEM_ERROR(EOPNOTSUPP);
+                }
+            } else if (!member->sessions.empty() &&
+                       member->sessions.front()->_flags ==
+                           RAWSTOR_EXCLUSIVE_WRITER) {
+                RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
+            }
+        }
         if (member->writers == 0) {
             // No session of this process writes the copy, yet it is marked
             // DIRTY: whoever marked it is gone without a word, as when its

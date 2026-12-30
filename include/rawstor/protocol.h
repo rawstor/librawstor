@@ -363,7 +363,8 @@ struct RawstorFrameBasic {
 
 /*
  * SET_OBJECT's request. `object_id`/`offset` address the copy.
- * `val` is the open flags (RAWSTOR_READONLY, <rawstor/target.h>, or 0).
+ * `val` is the open flags from <rawstor/target.h>, including
+ * RAWSTOR_EXCLUSIVE_WRITER for a connection-scoped writer.
  * `version_id` binds a previously created version (nil = live), which a
  * bound version always opens read-only. `session_id` identifies the client
  * session the connection serves; it is never nil.

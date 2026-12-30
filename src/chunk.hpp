@@ -101,6 +101,7 @@ private:
     // recreated later belongs to it too.
     RawstdUUID _owner;
     std::vector<Member> _members;
+    bool _exclusive = false;
 
     // The MDS the chunk was opened through, to ask for the record of a
     // membership revision; none for a chunk not opened through an mds://

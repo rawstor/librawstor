@@ -2690,7 +2690,8 @@ Target::open(rawio::Queue& queue, int flags) const {
     if (is_opaque(_uris)) {
         co_return co_await (co_await _expand(queue)).open(queue, flags);
     }
-    if ((flags & ~(RAWSTOR_READONLY | RAWSTOR_FORCE)) != 0) {
+    if ((flags != RAWSTOR_EXCLUSIVE_WRITER &&
+         (flags & ~(RAWSTOR_READONLY | RAWSTOR_FORCE)) != 0)) {
         rawstd_error("Unknown open flags: %x\n", flags);
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
@@ -2703,6 +2704,10 @@ Target::open(rawio::Queue& queue, int flags) const {
     }
 
     std::vector<std::vector<rawstd::URI>> chunks = chunk_uris_by_offset(_uris);
+
+    if (flags == RAWSTOR_EXCLUSIVE_WRITER && chunks.size() != 1) {
+        RAWSTD_THROW_SYSTEM_ERROR(EOPNOTSUPP);
+    }
 
     // One location list per chunk, in the same order as `chunks` --
     // nothing requires two chunks to share a backend (a multi-chunk

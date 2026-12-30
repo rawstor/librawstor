@@ -2020,7 +2020,8 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     const RawstdUUID& published, unsigned int followed,
     std::optional<rawstd::URI> excluded, bool replaces
 ) {
-    if ((flags & ~(RAWSTOR_READONLY | RAWSTOR_FORCE)) != 0 ||
+    if ((flags != RAWSTOR_EXCLUSIVE_WRITER &&
+         (flags & ~(RAWSTOR_READONLY | RAWSTOR_FORCE)) != 0) ||
         (!rawstd_uuid_is_nil(&version_id) && (flags & RAWSTOR_READONLY) == 0)) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
@@ -2030,14 +2031,18 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     validate_not_empty(locations);
     validate_width(locations);
     validate_different_uris(locations);
+    if (flags == RAWSTOR_EXCLUSIVE_WRITER &&
+        (locations.size() != 1 || locations.front().scheme() != "ost")) {
+        RAWSTD_THROW_SYSTEM_ERROR(EOPNOTSUPP);
+    }
     // A writable, live, mirrored open shares the chunk's control with
     // every other one of this process; any other open has one of its own.
     // The transition lock is held across the whole open, so it never reads
     // the members' records halfway through another Chunk's transition.
     // One copy of an `mds` object is shared too: its membership may move on.
-    bool shared = (flags & RAWSTOR_READONLY) == 0 &&
-                  rawstd_uuid_is_nil(&version_id) &&
-                  (locations.size() > 1 || mds);
+    bool shared =
+        flags != RAWSTOR_EXCLUSIVE_WRITER && (flags & RAWSTOR_READONLY) == 0 &&
+        rawstd_uuid_is_nil(&version_id) && (locations.size() > 1 || mds);
     // Whether the members' registers may name another membership to open:
     // the live chunk of an `mds` object, opened to be trusted or to replace
     // one. A forced open otherwise reads the members as they are.
@@ -2310,7 +2315,7 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
         // co_await isn't allowed inside a catch block, so the failure is
         // only recorded here; closing the connection happens just below,
         // outside the handler.
-        bool unavailable = false;
+        int unavailable = 0;
         try {
             metas[i] = co_await *open_tasks[i];
         } catch (const std::system_error& e) {
@@ -2318,7 +2323,7 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
                 "Mirror member unavailable: %s: %s\n",
                 locations[i].str().c_str(), strerror(e.code().value())
             );
-            unavailable = true;
+            unavailable = e.code().value();
             missing[i] = e.code().value() == ENOENT;
         }
 
@@ -2333,6 +2338,10 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
             rawstd_warning("Chunk::create(): %s\n", e2.what());
         }
         slots[i].reset();
+        if (slots.size() == 1 &&
+            (unavailable == EBUSY || flags == RAWSTOR_EXCLUSIVE_WRITER)) {
+            RAWSTD_THROW_SYSTEM_ERROR(unavailable);
+        }
     }
 
     std::vector<bool> leaving =
@@ -2448,6 +2457,7 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
         std::move(spec), owner, std::move(members), control, std::move(mds),
         std::move(record)
     );
+    chunk->_exclusive = flags == RAWSTOR_EXCLUSIVE_WRITER;
     chunk->_excluded = excluded;
     open_guard.opened = true;
 
@@ -2946,6 +2956,9 @@ void Chunk::_adopt_locked(const MirrorConfig& v) {
  * lock held, and takes it over.
  */
 rawstd::Task<void> Chunk::_adopt() {
+    if (_exclusive) {
+        RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+    }
     MirrorControl& c = *_control;
     RegisterTransport transport{
         *this, std::vector<bool>(_members.size(), true),
@@ -3591,6 +3604,9 @@ const std::vector<rawstd::URI>& Chunk::locations() const noexcept {
 }
 
 rawstd::Task<std::unique_ptr<Chunk>> Chunk::reopen() const {
+    if (_exclusive) {
+        RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+    }
     const int flags =
         (_readonly ? RAWSTOR_READONLY : 0) | (_skip_quorum ? RAWSTOR_FORCE : 0);
     // From the members this one has: the open follows what their registers
