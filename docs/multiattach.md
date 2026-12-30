@@ -91,27 +91,11 @@ witness both data sessions are required. The witness stores metadata and
 cannot drain a data write.
 
 Use a fixed, settled membership and one serving OST per copy. After losing
-quorum close the handle, open again and recover the cursor. The handle
+a data session, close the handle, open again and recover the cursor. The handle
 cannot automatically reclaim lost sessions. A fresh open is also required
 to bring a disconnected replica back. Live writer preemption, changing
 placement during the grant and direct access to backing storage are outside
 this contract.
-
-### Proposed extension for forced handoff
-
-* Record a unique grant in the chunk's CASPaxos configuration. Open claims
-  a free grant or returns `-EBUSY`. Explicit takeover must name the grant
-  it replaces. Close releases only its own grant. Give every transition,
-  including release, a fresh ID so a delayed retry cannot match a later open.
-* Recheck the expected ID inside every proposal attempt. Only a decision
-  matching the requested ID wins. See `writer_handoff_is_conditional_on_every_retry`
-  in [the CASPaxos tests](../librawstd/tests/test_caspaxos.cpp).
-* Before returning a writable handle, fence and drain older mutations on
-  every serving data copy. Exclude unreachable copies until they catch up.
-  A quorum decision alone cannot drain I/O. Reject untagged writes too.
-* Bind the grant to the handle across reconnects. A displaced handle
-  returns `-ESTALE` on write, discard, zero and flush even after adopting
-  a newer mirror epoch. Read-only opens need no grant.
 
 ## Overview
 
