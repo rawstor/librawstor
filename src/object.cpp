@@ -2,6 +2,7 @@
 
 #include "chunk.hpp"
 #include "opts.h"
+#include "slot.hpp"
 #include "target.hpp"
 
 #include <rawio/awaitable.hpp>
@@ -31,8 +32,11 @@ class Object::Operation final {
     std::shared_ptr<Operations> _state;
 
 public:
-    explicit Operation(const std::shared_ptr<Operations>& state) noexcept :
+    explicit Operation(const std::shared_ptr<Operations>& state) :
         _state(state) {
+        if (_state->changing.running()) {
+            RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
+        }
         if (!_state->active++) {
             _state->gate.begin();
         }
@@ -173,6 +177,9 @@ static bool _is_stale(const std::exception_ptr& error) noexcept {
 
 template <class Op>
 rawstd::Task<size_t> Object::_run(ChunkRef& ref, IO io, Op op) {
+    if (!ref.chunk) {
+        RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+    }
     // A membership that changes faster than the chunk can be opened ends the
     // repeats.
     std::optional<std::chrono::steady_clock::time_point> give_up;
@@ -267,11 +274,15 @@ rawstd::Task<void> Object::_flush(OpenChunks open_chunks) {
 template <class OpenChunks>
 rawstd::Task<void> Object::_close(OpenChunks open_chunks, bool clean) {
     _healing->closing = true;
+    co_await _operations->changing.settle();
     co_await _operations->gate.settle();
     co_await _healing->gate.settle();
     const auto refs = open_chunks();
     auto close_one = [this, clean](ChunkRef* ref) -> rawstd::Task<void> {
         std::exception_ptr error;
+        if (!ref->chunk) {
+            co_return;
+        }
         // Only a chunk of an `mds` object moves. It is flushed as any request
         // is: a superseded Chunk, or one found to have moved only now, is
         // replaced by the one that flushes.
@@ -301,12 +312,59 @@ SingleChunkObject::SingleChunkObject(
     rawio::Queue& queue, const RawstdUUID& id, const RawstdUUID& version_id,
     uint64_t size, int flags, std::unique_ptr<Chunk> chunk
 ) :
-    Object(queue, id, version_id, size, flags == 0) {
+    Object(queue, id, version_id, size, flags == 0),
+    _flags(flags) {
     _chunk.chunk = std::move(chunk);
     _heal(*_chunk.chunk);
 }
 
 SingleChunkObject::~SingleChunkObject() = default;
+
+rawstd::Task<void> SingleChunkObject::change_writer(int flags) {
+    if (_operations->changing.running() || _healing->closing) {
+        RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
+    }
+    if (!_chunk.chunk) {
+        RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+    }
+    if (!rawstd_uuid_is_nil(&_version_id) ||
+        (_flags != RAWSTOR_READONLY && _flags != RAWSTOR_EXCLUSIVE_WRITER) ||
+        _chunk.chunk->locations().front().scheme() != "ost") {
+        RAWSTD_THROW_SYSTEM_ERROR(EOPNOTSUPP);
+    }
+    if (_flags == flags) {
+        RAWSTD_THROW_SYSTEM_ERROR(EALREADY);
+    }
+    _operations->changing.begin();
+    struct Finish {
+        std::shared_ptr<Operations> state;
+        ~Finish() { state->changing.end(); }
+    } finish{_operations};
+    co_await _operations->gate.settle();
+    auto locations = _chunk.chunk->locations();
+    auto mds = _chunk.chunk->mds();
+    auto offset = _chunk.chunk->offset();
+    auto old = std::move(_chunk.chunk);
+    std::vector<std::unique_ptr<Slot>> reuse;
+    co_await old->close(true, false, &reuse);
+    std::exception_ptr failure;
+    try {
+        _chunk.chunk = co_await Chunk::create(
+            _queue, locations, _id, offset, flags, _version_id, mds, {}, 0,
+            std::nullopt, false, &reuse
+        );
+        _flags = flags;
+        co_return;
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    if (flags == RAWSTOR_EXCLUSIVE_WRITER) {
+        _chunk.chunk = co_await Chunk::create(
+            _queue, locations, _id, offset, RAWSTOR_READONLY, _version_id, mds
+        );
+    }
+    std::rethrow_exception(failure);
+}
 
 rawstd::Task<size_t>
 SingleChunkObject::pread(void* buf, size_t size, uint64_t offset) {
@@ -1055,6 +1113,37 @@ int rawstor_object_write_zeroes(
         rawstd_error("Unexpected error\n");
         return -EINVAL;
     }
+}
+
+static int change_writer(
+    RawstorObject* object, int flags, int (*cb)(ssize_t, void*), void* data
+) noexcept {
+    auto* single = dynamic_cast<rawstor::SingleChunkObject*>(
+        static_cast<rawstor::Object*>(object)
+    );
+    if (!single) {
+        return -EOPNOTSUPP;
+    }
+    try {
+        launch_flush_op(single->change_writer(flags), cb, data);
+        return 0;
+    } catch (const std::bad_alloc&) {
+        return -ENOMEM;
+    } catch (...) {
+        return -EINVAL;
+    }
+}
+
+int rawstor_object_acquire_writer(
+    RawstorObject* object, int (*cb)(ssize_t, void*), void* data
+) noexcept {
+    return change_writer(object, RAWSTOR_EXCLUSIVE_WRITER, cb, data);
+}
+
+int rawstor_object_release_writer(
+    RawstorObject* object, int (*cb)(ssize_t, void*), void* data
+) noexcept {
+    return change_writer(object, RAWSTOR_READONLY, cb, data);
 }
 
 int rawstor_object_flush(

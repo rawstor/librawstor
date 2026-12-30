@@ -605,7 +605,8 @@ public:
         std::optional<rawstd::URI> mds = std::nullopt,
         const RawstdUUID& published = {}, unsigned int followed = 0,
         std::optional<rawstd::URI> excluded = std::nullopt,
-        bool replaces = false
+        bool replaces = false,
+        std::vector<std::unique_ptr<Slot>>* reuse = nullptr
     );
 
     Chunk(
@@ -689,7 +690,10 @@ public:
     // nothing left to close -- the async counterpart to ~Chunk()'s own
     // run()-pumped connection cleanup.
     // A replacement takes responsibility for flushing prior writes.
-    rawstd::Task<void> close(bool clean = true, bool replaced = false);
+    rawstd::Task<void> close(
+        bool clean = true, bool replaced = false,
+        std::vector<std::unique_ptr<Slot>>* reuse = nullptr
+    );
 
     // For tests/ to verify flush()'s wait for in-flight writes (see
     // _writes above) without depending on real

@@ -59,6 +59,25 @@ chunk and may have multiple OST replicas.
 rawstor_target_open(queue, target, RAWSTOR_EXCLUSIVE_WRITER, &object, cb, data);
 ```
 
+A cached reader can acquire and release the writer on the same handle.
+Submit each call only after the preceding callback succeeds.
+
+```c
+rawstor_target_open(queue, target, RAWSTOR_READONLY, &object, on_open, data);
+rawstor_object_acquire_writer(object, on_acquired, data);
+/* Recover the cursor, then append and publish. */
+rawstor_object_release_writer(object, on_released, data);
+/* Reads continue on object. Writes now return -EROFS. */
+```
+
+Both transitions drain previous I/O. Release also flushes pending writes.
+Healthy data connections send `LEAVE` and a new `SET_OBJECT` over the
+existing transport. A failed acquisition attempts to restore the reader,
+which can require new connections. An unrestored handle reports `-ESTALE`
+on I/O. Close it and open again. Repeating the current mode returns
+`-EALREADY`. Versions, forced reads, ordinary shared writers and
+multi-chunk handles cannot switch modes.
+
 Each data OST serializes writable binds under the copy record lock and
 holds the session until its I/O drains. Readers can stay attached. A
 conflicting bind returns `-EBUSY` and the client releases partial grants.

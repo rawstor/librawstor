@@ -1582,3 +1582,60 @@ TEST(ExclusiveWriterTest, witness_cannot_replace_a_data_grant) {
     b.reset();
     EXPECT_EQ(target_open(*queue, target, exclusive, &writer), -ENOTCONN);
 }
+
+TEST(ExclusiveWriterTest, reader_acquires_releases_and_survives_contention) {
+    auto queue = rawio::Queue::create(32);
+    rawstor::tests::OstServer a(19882), b(19883);
+    const std::string path = "/00000000-0000-7000-8000-000000000011";
+    auto target = a.location() + path + "," + b.location() + path;
+    RawstorObjectSpec spec{};
+    spec.size = 1u << 20;
+    spec.width = 2;
+    ASSERT_EQ(target_create(*queue, target, spec), 0);
+    RawstorObject *first = nullptr, *second = nullptr;
+    ASSERT_EQ(target_open(*queue, target, RAWSTOR_READONLY, &first), 0);
+    ASSERT_EQ(target_open(*queue, target, RAWSTOR_READONLY, &second), 0);
+    auto change = [&](RawstorObject* object, auto fn) {
+        return rawstor::tests::sync_run(queue.get(), [&](auto cb, void* data) {
+            return fn(object, cb, data);
+        });
+    };
+    std::vector<char> buf(4096, 'w'), readback(4096);
+    ASSERT_EQ(change(first, rawstor_object_acquire_writer), 0);
+    EXPECT_EQ(change(first, rawstor_object_acquire_writer), -EALREADY);
+    EXPECT_EQ(change(second, rawstor_object_acquire_writer), -EBUSY);
+    ASSERT_EQ(object_io(*queue, first, buf.data(), buf.size(), 0, true), 4096);
+    ASSERT_EQ(
+        object_io(*queue, second, readback.data(), readback.size(), 0), 4096
+    );
+    EXPECT_EQ(buf, readback);
+    // Submit the downgrade before pumping the asynchronous write.
+    bool done = false;
+    ASSERT_EQ(
+        rawstor_object_pwrite(
+            first, buf.data(), buf.size(), 4096, false,
+            [](size_t n, int error, void* data) {
+                EXPECT_EQ(error, 0);
+                EXPECT_EQ(n, 4096u);
+                *static_cast<bool*>(data) = true;
+                return 0;
+            },
+            &done
+        ),
+        0
+    );
+    ASSERT_EQ(change(first, rawstor_object_release_writer), 0);
+    EXPECT_TRUE(done);
+    readback.assign(buf.size(), 0);
+    ASSERT_EQ(
+        object_io(*queue, first, readback.data(), readback.size(), 4096), 4096
+    );
+    EXPECT_EQ(buf, readback);
+    EXPECT_EQ(
+        object_io(*queue, first, buf.data(), buf.size(), 0, true), -EROFS
+    );
+    ASSERT_EQ(change(second, rawstor_object_acquire_writer), 0);
+    EXPECT_EQ(change(first, rawstor_object_acquire_writer), -EBUSY);
+    EXPECT_EQ(object_close(*queue, first), 0);
+    EXPECT_EQ(object_close(*queue, second), 0);
+}

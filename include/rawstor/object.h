@@ -321,6 +321,25 @@ int rawstor_object_flush(
     RawstorObject* object, int (*cb)(ssize_t result, void* data), void* data
 ) RAWSTOR_NOEXCEPT;
 
+/**
+ * Upgrade a live RAWSTOR_READONLY handle to RAWSTOR_EXCLUSIVE_WRITER.
+ * One OST-backed chunk, including mirrors. A competing writer yields
+ * -EBUSY. Recover the allocation cursor after a successful acquisition.
+ *
+ * Both transitions drain prior operations. Wait for the callback before
+ * submitting more I/O. On failure the handle is read-only, or returns
+ * -ESTALE if the reader could not be restored. Close it in either case
+ * if the release failed. Same callback and submission rules as flush.
+ */
+int rawstor_object_acquire_writer(
+    RawstorObject* object, int (*cb)(ssize_t result, void* data), void* data
+) RAWSTOR_NOEXCEPT;
+
+/** Flush and relinquish exclusive access, keeping a read-only handle. */
+int rawstor_object_release_writer(
+    RawstorObject* object, int (*cb)(ssize_t result, void* data), void* data
+) RAWSTOR_NOEXCEPT;
+
 #ifdef __cplusplus
 }
 #endif

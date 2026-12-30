@@ -90,6 +90,7 @@ protected:
     };
 
     struct Operations {
+        rawstd::Gate changing;
         unsigned int active = 0;
         rawstd::Gate gate;
     };
@@ -200,6 +201,7 @@ public:
 class SingleChunkObject final : public Object {
 private:
     ChunkRef _chunk;
+    int _flags;
 
     // Object is only ever built by Target::open() (a friend), which has
     // already opened `chunk` by the time it constructs this -- unlike
@@ -214,6 +216,7 @@ private:
 
 public:
     ~SingleChunkObject() override;
+    rawstd::Task<void> change_writer(int flags);
 
     rawstd::Task<size_t>
     pread(void* buf, size_t size, uint64_t offset) override;

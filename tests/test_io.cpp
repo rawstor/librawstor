@@ -2447,3 +2447,41 @@ TEST(OstIOTest, fragmented_list_response_exceeding_ring) {
 }
 
 } // unnamed namespace
+
+TEST(OstIOTest, writer_transitions_reuse_one_connection) {
+    Queue queue(16);
+    rawstor::tests::Server server(19884, 256);
+    const auto target = rawstor::tests::loc("ost", 19884) +
+                        "/00000000-0000-7000-8000-000000000012";
+    // All three binds on one TCP session with a continuous CID sequence.
+    {
+        rawstor::tests::Session session(server);
+        for (uint16_t cid : {0, 3, 6}) {
+            session.cmd_set_object(RAWSTOR_MAGIC, cid, 0);
+            session.cmd_meta(RAWSTOR_MAGIC, cid + 1, 0, clean_meta_1mb);
+            session.cmd_leave(RAWSTOR_MAGIC, cid + 2, 0);
+        }
+    }
+    RawstorObject* object = nullptr;
+    ASSERT_EQ(
+        rawstor::tests::sync_run(
+            queue,
+            [&](auto cb, void* data) {
+                return rawstor_target_open(
+                    queue, target.c_str(), RAWSTOR_READONLY, &object, cb, data
+                );
+            }
+        ),
+        0
+    );
+    for (auto fn :
+         {rawstor_object_acquire_writer, rawstor_object_release_writer,
+          rawstor_object_close}) {
+        ASSERT_EQ(
+            rawstor::tests::sync_run(
+                queue, [&](auto cb, void* data) { return fn(object, cb, data); }
+            ),
+            0
+        );
+    }
+}

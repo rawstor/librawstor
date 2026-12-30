@@ -1835,8 +1835,12 @@ rawstd::Task<RawstorObjectMeta> open_member(
 // the open excludes.
 rawstd::Task<std::unique_ptr<rawstor::Slot>> connect_slot(
     rawio::Queue& queue, rawstd::URI location,
-    std::optional<rawstd::URI> excluded
+    std::optional<rawstd::URI> excluded,
+    std::unique_ptr<rawstor::Slot> reused = {}
 ) {
+    if (reused) {
+        co_return reused;
+    }
     if (excluded && excluded->str() == location.str()) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOTCONN);
     }
@@ -2019,7 +2023,8 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     const RawstdUUID& id, uint64_t offset, int flags,
     const RawstdUUID& version_id, std::optional<rawstd::URI> mds,
     const RawstdUUID& published, unsigned int followed,
-    std::optional<rawstd::URI> excluded, bool replaces
+    std::optional<rawstd::URI> excluded, bool replaces,
+    std::vector<std::unique_ptr<Slot>>* reuse
 ) {
     if ((flags != RAWSTOR_EXCLUSIVE_WRITER &&
          (flags & ~(RAWSTOR_READONLY | RAWSTOR_FORCE)) != 0) ||
@@ -2089,7 +2094,10 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     std::vector<rawstd::Task<std::unique_ptr<Slot>>> connect_tasks;
     connect_tasks.reserve(locations.size());
     for (const auto& location : locations) {
-        connect_tasks.push_back(connect_slot(queue, location, excluded));
+        connect_tasks.push_back(connect_slot(
+            queue, location, excluded,
+            reuse ? std::move(reuse->at(connect_tasks.size())) : nullptr
+        ));
     }
 
     // A connect failure Slot::create() itself classifies as
@@ -6858,7 +6866,9 @@ rawstd::Task<void> Chunk::flush() {
     }
 }
 
-rawstd::Task<void> Chunk::close(bool clean, bool replaced) {
+rawstd::Task<void> Chunk::close(
+    bool clean, bool replaced, std::vector<std::unique_ptr<Slot>>* reuse
+) {
     rawstd::TraceEvent trace_event = RAWSTD_TRACE_EVENT('o', "%s\n", "close()");
 
     // Every write issued before this call is guaranteed durable before
@@ -6933,11 +6943,8 @@ rawstd::Task<void> Chunk::close(bool clean, bool replaced) {
     c.release();
     _unlock();
     _control.reset();
-    std::vector<Slot*> slots;
-    for (auto& member : _members) {
-        if (member.slot) {
-            slots.push_back(member.slot.get());
-        }
+    if (reuse) {
+        reuse->resize(_members.size());
     }
 
     // Every Slot is closed concurrently; every one is still attempted
@@ -6947,9 +6954,15 @@ rawstd::Task<void> Chunk::close(bool clean, bool replaced) {
     // ~Chunk() (which still runs once the caller deletes this Chunk
     // after this Task completes) has nothing left to close.
     try {
-        co_await rawstd::gather(slots.size(), [&](size_t i) {
-            return slots[i]->close();
-        });
+        co_await rawstd::gather(
+            _members.size(), [&](size_t i) -> rawstd::Task<void> {
+                if (_members[i].slot) {
+                    co_await _members[i].slot->close(
+                        reuse ? &(*reuse)[i] : nullptr
+                    );
+                }
+            }
+        );
         if (flush_failed) {
             RAWSTD_TRACE_EVENT_MESSAGE(trace_event, "error = %d\n", EIO);
             RAWSTD_THROW_SYSTEM_ERROR(EIO);

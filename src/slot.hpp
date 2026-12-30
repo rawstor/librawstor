@@ -462,7 +462,7 @@ public:
     // each Backend's own -- see Backend::close()'s doc comment) --
     // callers that want a graceful async teardown must co_await this
     // themselves.
-    rawstd::Task<void> close();
+    rawstd::Task<void> close(std::unique_ptr<Slot>* reuse = nullptr);
 
     rawstd::Task<size_t>
     pread(void* buf, size_t size, uint64_t offset, uint64_t epoch);

@@ -1960,7 +1960,7 @@ rawstd::Task<RawstorObjectMeta> Slot::open(
     co_return *answer;
 }
 
-rawstd::Task<void> Slot::close() {
+rawstd::Task<void> Slot::close(std::unique_ptr<Slot>* reuse) {
     _closing = true;
     while (_operations > 0) {
         co_await _drained.at_least(_drained.value() + 1);
@@ -1979,6 +1979,13 @@ rawstd::Task<void> Slot::close() {
     }
     _id = std::nullopt;
     _data_bound = false;
+    // Transfer only the transport. The new bind gets fresh session state.
+    if (reuse && _left) {
+        *reuse = std::make_unique<Slot>(
+            Private(), _queue, std::move(be), _meta_cache
+        );
+        co_return;
+    }
     try {
         co_await be->close();
     } catch (const std::exception& e) {
