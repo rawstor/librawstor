@@ -432,6 +432,27 @@ void test_full_batch_rollover_fence() {
     assert(f.store->list_objects(ids) && ids.size() == 3);
 }
 
+void test_snapshot_stale_incarnation() {
+    constexpr uint32_t au = 65536;
+    StoreFixture f(au);
+    auto& s = *f.store;
+    assert(sync_run(f.q, s.create_object(f.q, 1, 1)));
+    AlignedBuffer data(au);
+    std::memset(data.ptr, 0x55, au);
+    assert(sync_run(f.q, s.write_bytes(f.q, 1, 0, data.ptr, au)));
+    assert(sync_run(f.q, s.flush(f.q)));
+    assert(sync_run(f.q, s.write_bytes(f.q, 1, 0, data.ptr, block_align)));
+
+    // Snapshot creation suspends while draining the partial write.
+    uint64_t gen = 0;
+    auto snapshot = s.create_snapshot(f.q, 1, gen);
+    assert(!snapshot.done());
+    assert(s.try_delete_object(1) == TryStatus::Ok);
+    assert(s.try_create_object(1, 1) == TryStatus::Ok);
+    assert(!sync_run(f.q, std::move(snapshot)));
+    assert(s.list_snapshots(1).empty());
+}
+
 void test_sub_au_flush_stale_incarnation() {
     constexpr uint32_t au = 65536;
     StoreFixture f(au);
@@ -589,6 +610,7 @@ static void test_store_boundaries() {
     test_torn_create();
     test_deferred_rollover();
     test_full_batch_rollover_fence();
+    test_snapshot_stale_incarnation();
     test_sub_au_flush_stale_incarnation();
     test_concurrent_readers_and_writer();
     test_rejected_staging_reservation_preserves_cursor();
