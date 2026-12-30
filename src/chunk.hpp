@@ -679,7 +679,9 @@ public:
     // complete (see _writes above), then flushes every in-sync
     // member -- without the wait, a flush() racing an in-flight write
     // could report success before that write's data is actually durable.
-    rawstd::Task<void> flush();
+    // Object supplies writes_settled after its logical write barrier has
+    // covered the prefix, including retries across a membership change.
+    rawstd::Task<void> flush(bool writes_settled = false);
 
     // flush()es (see above); for a mirrored object that is DIRTY, also
     // durably marks the in-sync members CLEAN with the current epoch/sync_id

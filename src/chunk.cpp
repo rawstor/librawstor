@@ -6823,7 +6823,7 @@ Chunk::write_zeroes(size_t size, uint64_t offset, bool unmap, bool sync) {
     }
 }
 
-rawstd::Task<void> Chunk::flush() {
+rawstd::Task<void> Chunk::flush(bool writes_settled) {
 
     rawstd::TraceEvent trace_event = RAWSTD_TRACE_EVENT('o', "%s\n", "flush()");
 
@@ -6835,7 +6835,9 @@ rawstd::Task<void> Chunk::flush() {
     // the barrier reaching it is only ever a matter of the writes already
     // issued finishing -- unaffected by anything issued afterward, same as
     // fsync() never covering a write that hasn't happened yet.
-    co_await _writes.settled();
+    if (!writes_settled) {
+        co_await _writes.settled();
+    }
 
     // Nothing written since the last successful flush (or ever) -- every
     // member's own flush() below would be a pure no-op round trip, so skip

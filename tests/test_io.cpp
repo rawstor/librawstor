@@ -2485,3 +2485,72 @@ TEST(OstIOTest, writer_transitions_reuse_one_connection) {
         );
     }
 }
+
+TEST(OstIOTest, flush_does_not_wait_for_a_later_write_reply) {
+    Queue queue(16);
+    rawstor::tests::Server server(19887, 256);
+    const auto target = rawstor::tests::loc("ost", 19887) +
+                        "/00000000-0000-7000-8000-000000000015";
+    rawstor::tests::Session session(server);
+    session.cmd_set_object(RAWSTOR_MAGIC, 0, 0);
+    session.cmd_meta(RAWSTOR_MAGIC, 1, 0, clean_meta_1mb);
+    session.cmd_write(RAWSTOR_MAGIC, 2, 4);
+    session.cmd_write_request(4);
+    session.cmd_flush(RAWSTOR_MAGIC, 4, 0);
+    RawstorObject* object = nullptr;
+    ASSERT_EQ(
+        rawstor::tests::sync_run(
+            queue,
+            [&](auto cb, void* data) {
+                return rawstor_target_open(
+                    queue, target.c_str(), 0, &object, cb, data
+                );
+            }
+        ),
+        0
+    );
+    const char buf[] = "ping";
+    Result earlier, later;
+    auto complete = [](size_t n, int error, void* data) {
+        EXPECT_EQ(n, 4u);
+        return result_cb(-error, data);
+    };
+    ASSERT_EQ(
+        rawstor_object_pwrite(object, buf, 4, 0, false, complete, &earlier), 0
+    );
+    ASSERT_EQ(
+        rawstor::tests::sync_run(
+            queue,
+            [&](auto cb, void* data) {
+                int status = rawstor_object_flush(object, cb, data);
+                EXPECT_EQ(
+                    rawstor_object_pwrite(
+                        object, buf, 4, 4, false, complete, &later
+                    ),
+                    0
+                );
+                return status;
+            }
+        ),
+        0
+    );
+    EXPECT_TRUE(earlier.done);
+    EXPECT_EQ(earlier.error, 0);
+    EXPECT_FALSE(later.done);
+    session.cmd_write_response(RAWSTOR_MAGIC, 3, 4);
+    session.cmd_flush(RAWSTOR_MAGIC, 5, 0);
+    session.cmd_leave(RAWSTOR_MAGIC, 6, 0);
+    while (!later.done) {
+        queue.wait();
+    }
+    EXPECT_EQ(later.error, 0);
+    EXPECT_EQ(
+        rawstor::tests::sync_run(
+            queue,
+            [&](auto cb, void* data) {
+                return rawstor_object_close(object, cb, data);
+            }
+        ),
+        0
+    );
+}

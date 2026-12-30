@@ -27,6 +27,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `rawstor object mirrors` with the number of copies the object already has replaces the members `--reconstruct` could not find.
 - `rawstor-mds --reconstruct` reads what is left of the database: it keeps the MDS's own witnesses, the addresses of members that did not answer, the placement policy and the objects it found no copy of.
 
+### Fixed
+
+- An object flush waits for earlier writes without waiting for later writes.
+
 ### Removed
 
 - Static builds (`--disable-shared`) are not supported.

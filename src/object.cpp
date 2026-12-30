@@ -261,7 +261,7 @@ rawstd::Task<void> Object::_flush(OpenChunks open_chunks) {
     const auto refs = open_chunks();
     auto flush_one = [this](ChunkRef* ref) -> rawstd::Task<void> {
         auto op = [](Chunk& chunk) -> rawstd::Task<size_t> {
-            co_await chunk.flush();
+            co_await chunk.flush(true);
             co_return 0;
         };
         co_await _run(*ref, IO::Flush, op);
