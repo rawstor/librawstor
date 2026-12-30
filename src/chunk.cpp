@@ -3542,6 +3542,16 @@ void Chunk::_reconcile_sync_set() {
                        ? RAWSTOR_OBJECT_MEMBER_HEALING
                        : RAWSTOR_OBJECT_MEMBER_IN_SYNC)
                 : RAWSTOR_OBJECT_MEMBER_EXCLUDED;
+        // A named resync stays untrusted but follows its owner until the
+        // lease expires. A new open must duplicate writes, not restart it.
+        const Member& member = _members[i];
+        if (current && current->resync_owner != 0 && member.reachable &&
+            !member.recreated &&
+            member.meta.config.role == RAWSTOR_OBJECT_MEMBER_SYNCING &&
+            member_has_config(member.meta, *current)) {
+            state[i] = MemberState::SYNCING;
+            configuration.roles[i] = RAWSTOR_OBJECT_MEMBER_SYNCING;
+        }
     }
     c.initialize_locked(state, size, configuration, unrecorded_stale);
     if (!_record_configs.empty()) {
@@ -3817,6 +3827,11 @@ rawstd::Task<void> Chunk::_record(bool bump, size_t joining, bool* joined) {
                     targets.push_back(i);
                     accepting[i] = true;
                     present[i] = true;
+                } else if (_state(i) == MemberState::SYNCING &&
+                           c.resync_locked() == nullptr) {
+                    // Observe the foreign copy's role when recovering its
+                    // owner's decision; it contributes no write vote.
+                    accepting[i] = true;
                 } else if (_state(i) == MemberState::LEAVING) {
                     leaving.push_back(i);
                     configuration.roles[i] = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
