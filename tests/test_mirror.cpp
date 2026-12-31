@@ -1881,6 +1881,7 @@ TEST(MirrorResyncTest, write_failing_on_rejoining_member_degrades_it) {
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
                 .phase = RAWSTOR_OBJECT_PHASE_SETTLED,
                 .reserved = {},
+                .resync_renewal = 0,
                 .revision = {},
                 .plan_id = {},
                 .plan_gen = 0,
@@ -2040,6 +2041,7 @@ TEST(MirrorResyncTest, member_refusing_its_rejoin_is_excluded_again) {
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
                 .phase = RAWSTOR_OBJECT_PHASE_SETTLED,
                 .reserved = {},
+                .resync_renewal = 0,
                 .revision = {},
                 .plan_id = {},
                 .plan_gen = 0,
@@ -2633,7 +2635,7 @@ struct ForeignResync {
 
     ForeignResync(const char* uuid) : queue(16), members(3, uuid) {}
 
-    void start() {
+    void start(uint64_t owner = 0x77) {
         RawstorObjectSpec spec{
             .size = 1ull << 20,
             .width = 3,
@@ -2656,7 +2658,7 @@ struct ForeignResync {
         );
         ++decided.config.epoch;
         decided.roles[2] = RAWSTOR_OBJECT_MEMBER_SYNCING;
-        decided.config.resync_owner = 0x77;
+        decided.config.resync_owner = owner;
         for (size_t i : {0, 1, 2}) {
             ASSERT_EQ(
                 target_set_config(queue, members.target(i), decided, i), 0
@@ -2666,8 +2668,9 @@ struct ForeignResync {
         object_write(queue, object, second.data(), second.size(), 16, 0);
     }
 
-    // The other writer's sign of life: the register decided anew.
+    // The owner advances its renewal counter before recording the value.
     void renew() {
+        ++decided.config.resync_renewal;
         for (size_t i : {0, 1}) {
             ASSERT_EQ(
                 target_set_config(queue, members.target(i), decided, i), 0
@@ -2765,6 +2768,49 @@ TEST(MirrorResyncTest, an_idle_writer_observes_a_completed_foreign_resync) {
         finish(observer->close());
         object_close_clean(f.queue, f.object);
     }
+}
+
+TEST(MirrorResyncTest, other_writers_cannot_renew_a_dead_resync_owner) {
+    ScopedLease lease(20, 200);
+    ForeignResync f("00000000-0000-7000-8000-00000000010e");
+    // target_set_config publishes under proposer 7, not this owner's prefix.
+    f.start(0x10077);
+    bool released = false;
+    const auto until =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < until) {
+        RawstorObjectMeta current{};
+        ASSERT_EQ(target_meta(f.queue, f.members.target(0), &current), 0);
+        if (current.config.resync_owner != f.decided.config.resync_owner) {
+            released = true;
+            break;
+        }
+        for (size_t i = 0; i < 3; ++i) {
+            const auto res =
+                target_set_config(f.queue, f.members.target(i), f.decided, i);
+            EXPECT_TRUE(res == 0 || res == -EAGAIN) << res;
+        }
+        rawio_wait_timeout(f.queue, 30);
+    }
+    EXPECT_TRUE(released);
+    object_close_clean(f.queue, f.object);
+}
+
+TEST(
+    MirrorResyncTest, a_partial_final_renewal_can_expire_beside_a_stale_source
+) {
+    ScopedLease lease(20, 200);
+    ForeignResync f("00000000-0000-7000-8000-00000000010f");
+    f.start();
+    ASSERT_EQ(target_set_config(f.queue, f.members.target(0), f.decided, 0), 0);
+    auto last = f.decided;
+    ++last.config.resync_renewal;
+    // The higher ballot and final heartbeat reached only the second source.
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_EQ(target_set_config(f.queue, f.members.target(1), last, 1), 0);
+    }
+    EXPECT_TRUE(f.wait_excluded(50));
+    object_close_clean(f.queue, f.object);
 }
 
 // A resync that renews itself within the lease is left alone.
@@ -2870,6 +2916,7 @@ TEST(MirrorResyncTest, resync_renews_the_register_while_a_write_is_pending) {
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
                 .phase = RAWSTOR_OBJECT_PHASE_SETTLED,
                 .reserved = {},
+                .resync_renewal = 0,
                 .revision = {},
                 .plan_id = {},
                 .plan_gen = 0,
@@ -2923,16 +2970,19 @@ TEST(MirrorResyncTest, resync_renews_the_register_while_a_write_is_pending) {
 
     // While the member does not answer, the register keeps being decided.
     std::set<uint64_t> ballots;
+    std::set<uint32_t> renewals;
     for (int i = 0; i < 500 && !answered; ++i) {
         rawio_wait_timeout(queue, 10);
         RawstorObjectMeta meta{};
         if (target_meta(queue, members.target(0), &meta) == 0 &&
             meta.config.resync_owner != 0) {
             ballots.insert(meta.accepted.counter);
+            renewals.insert(meta.config.resync_renewal);
         }
     }
     EXPECT_TRUE(answered);
     EXPECT_GE(ballots.size(), 4u);
+    EXPECT_GE(renewals.size(), 4u);
 
     for (int i = 0; i < 500; ++i) {
         rawio_wait_timeout(queue, 10);
@@ -3489,7 +3539,8 @@ TEST(MirrorResyncTest, dirty_gate_keeps_the_owner_of_another_writers_resync) {
     object_close_clean(queue, object);
 }
 
-TEST(MirrorResyncTest, an_open_during_a_foreign_resync_keeps_its_owner) {
+void open_during_foreign_resync(bool renew_after_open) {
+    SCOPED_TRACE(renew_after_open);
     ScopedLease lease(30000, 30000);
     Queue queue(16);
     Members members(3, "00000000-0000-7000-8000-0000000000df");
@@ -3508,6 +3559,7 @@ TEST(MirrorResyncTest, an_open_during_a_foreign_resync_keeps_its_owner) {
     rawstor::tests::Configuration copying = before.config;
     ++copying.config.epoch;
     copying.config.resync_owner = 0x77;
+    copying.config.resync_renewal = 3;
     copying.roles = {
         RAWSTOR_OBJECT_MEMBER_IN_SYNC, RAWSTOR_OBJECT_MEMBER_IN_SYNC,
         RAWSTOR_OBJECT_MEMBER_SYNCING
@@ -3518,16 +3570,83 @@ TEST(MirrorResyncTest, an_open_during_a_foreign_resync_keeps_its_owner) {
 
     RawstorObject* follower = nullptr;
     ASSERT_EQ(target_open(queue, members.target_all(), &follower), 0);
+    if (renew_after_open) {
+        ++copying.config.resync_renewal;
+        // Renew on the sources while the target retains its earlier ballot.
+        for (size_t i : {0, 1}) {
+            ASSERT_EQ(
+                target_set_config(queue, members.target(i), copying, i), 0
+            );
+        }
+    }
     const std::string second = "second";
     object_write(queue, follower, second.data(), second.size(), 16, 0);
     for (size_t i = 0; i < 3; ++i) {
         RawstorObjectMeta after{};
         ASSERT_EQ(target_meta(queue, members.target(i), &after), 0);
         EXPECT_EQ(after.config.resync_owner, copying.config.resync_owner) << i;
+        EXPECT_EQ(after.config.resync_renewal, copying.config.resync_renewal)
+            << i;
         EXPECT_EQ(after.config.role, copying.roles[i]) << i;
         EXPECT_EQ(read_file(members.dat(i)).substr(16, second.size()), second)
             << i;
     }
+    object_close_clean(queue, follower);
+}
+
+TEST(MirrorResyncTest, an_open_during_a_foreign_resync_keeps_its_owner) {
+    open_during_foreign_resync(false);
+}
+
+TEST(MirrorResyncTest, an_unrelated_decision_preserves_a_newer_owner_renewal) {
+    open_during_foreign_resync(true);
+}
+
+TEST(MirrorResyncTest, a_new_writer_restarts_a_silent_foreign_resync) {
+    ScopedLease lease(20, 200);
+    Queue queue(16);
+    Members members(3, "00000000-0000-7000-8000-00000000010d");
+    RawstorObjectSpec spec{};
+    spec.size = 1 << 20;
+    spec.width = 2;
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+    RawstorObject* seeded = nullptr;
+    ASSERT_EQ(target_open(queue, members.target_all(), &seeded), 0);
+    const std::string first = "first";
+    object_write(queue, seeded, first.data(), first.size(), 0, 0);
+    object_close_clean(queue, seeded);
+
+    RawstorObjectMeta before{};
+    ASSERT_EQ(target_meta(queue, members.target(0), &before), 0);
+    rawstor::tests::Configuration copying = before.config;
+    ++copying.config.epoch;
+    copying.config.resync_owner = 0x77;
+    copying.roles = {
+        RAWSTOR_OBJECT_MEMBER_IN_SYNC, RAWSTOR_OBJECT_MEMBER_SYNCING,
+        RAWSTOR_OBJECT_MEMBER_IN_SYNC
+    };
+    for (size_t i = 0; i < 3; ++i) {
+        ASSERT_EQ(target_set_config(queue, members.target(i), copying, i), 0);
+    }
+
+    RawstorObject* follower = nullptr;
+    ASSERT_EQ(target_open(queue, members.target_all(), &follower), 0);
+    const std::string second = "second";
+    object_write(queue, follower, second.data(), second.size(), 16, 0);
+    const auto until =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    RawstorObjectMeta rejoined{};
+    do {
+        ASSERT_EQ(target_meta(queue, members.target(1), &rejoined), 0);
+        if (rejoined.config.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC &&
+            rejoined.config.resync_owner == 0) {
+            break;
+        }
+        rawio_wait_timeout(queue, 20);
+    } while (std::chrono::steady_clock::now() < until);
+    EXPECT_EQ(rejoined.config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    EXPECT_EQ(rejoined.config.resync_owner, 0u);
+    EXPECT_EQ(read_file(members.dat(1)).substr(16, second.size()), second);
     object_close_clean(queue, follower);
 }
 
@@ -4540,6 +4659,7 @@ TEST(MirrorResyncTest, closing_during_the_rejoin_keeps_the_member) {
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
                 .phase = RAWSTOR_OBJECT_PHASE_SETTLED,
                 .reserved = {},
+                .resync_renewal = 0,
                 .revision = {},
                 .plan_id = {},
                 .plan_gen = 0,
@@ -5295,6 +5415,7 @@ TEST(MirrorOstTest, read_failover_and_repair) {
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
                 .phase = RAWSTOR_OBJECT_PHASE_SETTLED,
                 .reserved = {},
+                .resync_renewal = 0,
                 .revision = {},
                 .plan_id = {},
                 .plan_gen = 0,
@@ -5391,6 +5512,7 @@ TEST(MirrorOstTest, two_members_freeze_below_majority) {
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
                 .phase = RAWSTOR_OBJECT_PHASE_SETTLED,
                 .reserved = {},
+                .resync_renewal = 0,
                 .revision = {},
                 .plan_id = {},
                 .plan_gen = 0,
@@ -5462,6 +5584,7 @@ RawstorFrameMetaPayload clean_legacy_meta() {
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
                 .phase = RAWSTOR_OBJECT_PHASE_SETTLED,
                 .reserved = {},
+                .resync_renewal = 0,
                 .revision = {},
                 .plan_id = {},
                 .plan_gen = 0,
@@ -5616,6 +5739,7 @@ TEST(MirrorOstTest, all_mirrors_stale_write_reports_eio) {
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
                 .phase = RAWSTOR_OBJECT_PHASE_SETTLED,
                 .reserved = {},
+                .resync_renewal = 0,
                 .revision = {},
                 .plan_id = {},
                 .plan_gen = 0,
@@ -5700,6 +5824,7 @@ TEST(MirrorOstTest, session_loss_while_dirty_excludes_member) {
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
                 .phase = RAWSTOR_OBJECT_PHASE_SETTLED,
                 .reserved = {},
+                .resync_renewal = 0,
                 .revision = {},
                 .plan_id = {},
                 .plan_gen = 0,

@@ -167,6 +167,7 @@ Every copy's record keeps, next to its own `state`:
 | value: `sync_history[5]` | Sync-set identity and lineage; membership changes advance both the sync ID and epoch |
 | `role` | This member's role at its recorded epoch, persisted independently of other members' roles |
 | value: `resync_owner` | The resync or heal owner, 0 when none: the proposer running it (high 48 bits) and the number of the run (low 16 bits), which is new with every recovery run |
+| value: `resync_renewal` | Owner-controlled renewal counter for that run; other proposers preserve it, so their register traffic cannot keep a vanished owner alive |
 
 `RawstorObjectConfig` carries common fields and the receiver's role.
 The complete role vector is internal to the client. Metadata replies
@@ -399,15 +400,19 @@ replaced by a new heal at a higher epoch without excluding the copy.
 - **Rejoin** is a transition "m → in-sync, `resync_owner` = 0". Stage 1
   flushes the restored copy before clearing `LOST` in this transition.
 - The owner renews the register on a timer of its own while the resync
-  runs, three times within the lease (`mirror_resync_lease`, 30 s): a
-  decision that changes nothing but the ballot, whatever the sweep is
-  waiting for. A renewal that fails is tried again at the next step; if none
-  succeeds for a whole lease, the other writers have excluded the member by
-  then, and the owner ends the resync. A writer that duplicates onto m for a resync it does not run
-  watches the ballot the register was last accepted under; if it has not
-  moved for a whole lease, the owner is gone, and the writer decides "m →
-  excluded, `resync_owner` = 0". The next reconnect probe of any writer may
-  start the resync anew.
+  runs, three times within the lease (`mirror_resync_lease`, 30 s). Each
+  successful renewal advances `resync_renewal` without changing the owner,
+  epoch or protected client-write ranges. Other writers carry that counter
+  forward but do not advance it. A renewal that fails is tried again at
+  the next step; if none succeeds for a whole lease, the owner ends the
+  resync. A writer duplicating onto m watches the owner and renewal counter,
+  not ordinary consensus ballot traffic. If neither changes for a whole
+  lease, it conditionally decides "m → excluded, `resync_owner` = 0,
+  `resync_renewal` = 0". The condition is checked against the selected value
+  before recovery can change roles, and again when a reserved ballot is
+  used, so a newer owner or renewal cannot be expired by an older observation.
+  A healing member retains its role and quorum vote when its owner is
+  released. The next reconnect probe may start a fresh resync or heal.
 - An owner that closes before the rejoin, or whose resync ends for any other
   reason without one, takes the same decision when it closes, so that no
   writer goes on duplicating for a resync nobody runs. The decision is made only if the register still names the

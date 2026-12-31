@@ -439,6 +439,9 @@ refused with `-EINVAL`.
 
 SYNC_ACCEPT proposes one member's `role`. The complete role vector
 is internal client state. META returns the same per-copy configuration.
+`resync_renewal` is at offset 60 and advances only on the recovery owner's
+renewal timer. Other proposers preserve it when accepting the same owner's
+configuration. The owner and renewal are zero when no recovery is owned.
 
 ```text
      +0         +1         +2         +3         +4         +5         +6         +7
@@ -460,8 +463,8 @@ is internal client state. META returns the same per-copy configuration.
  48  |                                 uint64_t resync_owner                                 |
      |                                                                                       |
      +----------+----------+-----------------------------------------------------------------+
- 56  |   role   |  phase   |                       uint8_t reserved[6]                       |
-     |          |          |                                                                 |
+ 56  |   role   |  phase   |    reserved[2]        |            uint32_t resync_renewal          |
+     |          |          |                       |                                             |
      +----------+----------+-----------------------------------------------------------------+
  64  |                                  uint8_t revision[16]                                 |
      |                                                                                       |

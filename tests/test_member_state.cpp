@@ -24,6 +24,7 @@
 #include <array>
 #include <barrier>
 #include <chrono>
+#include <cstddef>
 #include <exception>
 #include <fstream>
 #include <iterator>
@@ -893,6 +894,28 @@ TEST(
     run(*queue, slot->close());
 }
 
+TEST(ProtocolTest, config_wire_layout_preserves_existing_offsets) {
+    EXPECT_EQ(sizeof(RawstorFrameConfig), 152u);
+    EXPECT_EQ(offsetof(RawstorFrameConfig, epoch), 0u);
+    EXPECT_EQ(offsetof(RawstorFrameConfig, sync_history), 8u);
+    EXPECT_EQ(offsetof(RawstorFrameConfig, resync_owner), 48u);
+    EXPECT_EQ(offsetof(RawstorFrameConfig, role), 56u);
+    EXPECT_EQ(offsetof(RawstorFrameConfig, phase), 57u);
+    EXPECT_EQ(offsetof(RawstorFrameConfig, reserved), 58u);
+    EXPECT_EQ(offsetof(RawstorFrameConfig, resync_renewal), 60u);
+    EXPECT_EQ(offsetof(RawstorFrameConfig, revision), 64u);
+    EXPECT_EQ(offsetof(RawstorFrameConfig, plan_id), 80u);
+    EXPECT_EQ(offsetof(RawstorFrameConfig, plan_gen), 96u);
+    EXPECT_EQ(offsetof(RawstorFrameConfig, source), 104u);
+    EXPECT_EQ(offsetof(RawstorFrameConfig, target), 128u);
+
+    RawstorFrameConfig wire{};
+    RawstorObjectConfig config{};
+    config.resync_renewal = UINT32_MAX;
+    ASSERT_EQ(rawstor_frame_config_decode(&wire, &config), 0);
+    EXPECT_EQ(config.resync_renewal, 0u);
+}
+
 TEST(ProtocolTest, metadata_round_trip_preserves_members_and_register) {
     for (auto role : {RAWSTOR_MEMBER_DATA, RAWSTOR_MEMBER_WITNESS}) {
         RawstorObjectMeta input{};
@@ -910,6 +933,7 @@ TEST(ProtocolTest, metadata_round_trip_preserves_members_and_register) {
         input.config.sync_history[0] = 42;
         input.config.sync_history[4] = 19;
         input.config.resync_owner = 11;
+        input.config.resync_renewal = UINT32_MAX;
         input.config.role = RAWSTOR_OBJECT_MEMBER_HEALING;
         input.promised = {5, 7};
         input.accepted = {3, 9};
@@ -929,6 +953,7 @@ TEST(ProtocolTest, metadata_round_trip_preserves_members_and_register) {
         EXPECT_EQ(output.config.sync_history[0], input.config.sync_history[0]);
         EXPECT_EQ(output.config.sync_history[4], 19u);
         EXPECT_EQ(output.config.resync_owner, 11u);
+        EXPECT_EQ(output.config.resync_renewal, UINT32_MAX);
         EXPECT_EQ(output.config.role, RAWSTOR_OBJECT_MEMBER_HEALING);
         EXPECT_EQ(output.promised.counter, 5u);
         EXPECT_EQ(output.promised.proposer, 7u);

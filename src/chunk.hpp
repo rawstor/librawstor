@@ -135,7 +135,9 @@ private:
     rawstd::Task<void> _resync_drain();
     rawstd::Task<void> _resync_release();
     rawstd::Task<void> _release_heal(size_t idx);
-    rawstd::Task<void> _exclude_syncing(size_t idx, bool own);
+    rawstd::Task<bool> _exclude_syncing(
+        size_t idx, bool own, const RawstorObjectConfig* expired = nullptr
+    );
     // Renews the register under which the resync `generation` runs.
     rawstd::Task<bool> _resync_renew(uint64_t generation);
     // Does so on a timer of its own, until the resync ends.
@@ -239,10 +241,12 @@ private:
     // names this process its owner until the rejoin or a release.
     size_t _owned_syncing;
 
-    // The resync another writer runs, as _lease_watch() last saw it: the
-    // member, the ballot the register was last accepted under and when that
-    // changed. A running resync renews itself within the lease.
+    // The foreign recovery run and owner-controlled renewal last observed.
+    // Consensus re-acceptance by other writers does not extend its lease.
     size_t _lease_member;
+    uint64_t _lease_owner;
+    uint32_t _lease_renewal;
+    // Orders observations from different copies; never renews the lease.
     RawstorObjectBallot _lease_ballot;
     std::chrono::steady_clock::time_point _lease_at;
     bool _lease_pending;
@@ -368,8 +372,9 @@ private:
     // Throws EIO with no in-sync member left, or once fewer than a write
     // quorum survive (`joining` counts a member about to rejoin), freezing
     // writes.
-    rawstd::Task<void>
-    _record(bool bump, size_t joining, bool* joined = nullptr);
+    rawstd::Task<void> _record(
+        bool bump, size_t joining, bool* joined = nullptr, bool renew = false
+    );
 
     // Mirrored write fan-out shared by pwrite()/pwritev()/discard()/
     // write_zeroes()/flush(): `issue` is co_await-ed against every

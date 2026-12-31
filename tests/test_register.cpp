@@ -97,6 +97,7 @@ TEST(RegisterTest, file_member_promises_and_accepts) {
     config.epoch = 9;
     config.sync_history[0] = 0x99;
     config.resync_owner = 1;
+    config.resync_renewal = 0xfedcba98;
     config.role = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
     accepted =
         run(*queue,
@@ -113,6 +114,7 @@ TEST(RegisterTest, file_member_promises_and_accepts) {
     EXPECT_EQ(meta.config.epoch, 9u);
     EXPECT_EQ(meta.config.sync_history[0], 0x99u);
     EXPECT_EQ(meta.config.resync_owner, 1u);
+    EXPECT_EQ(meta.config.resync_renewal, 0xfedcba98u);
     EXPECT_EQ(meta.accepted.counter, 4u);
     EXPECT_EQ(meta.promised.counter, 5u);
 
@@ -315,6 +317,7 @@ TEST(RegisterTest, ost_member_request_and_reply) {
     config.sync_history[0] = 0x33;
     config.sync_history[1] = 0x22;
     config.resync_owner = 0x77;
+    config.resync_renewal = 0x89abcdef;
     config.role = RAWSTOR_OBJECT_MEMBER_SYNCING;
     rawstor::tests::set_uuid(config.revision, 12);
     config.source = rawstor::tests::voter_set(12, 2, 1, 1);
@@ -336,6 +339,7 @@ TEST(RegisterTest, ost_member_request_and_reply) {
     EXPECT_EQ(seen.payload.config.epoch, 3u);
     EXPECT_EQ(seen.payload.config.sync_history[1], 0x22u);
     EXPECT_EQ(seen.payload.config.resync_owner, 0x77u);
+    EXPECT_EQ(seen.payload.config.resync_renewal, 0x89abcdefu);
     EXPECT_EQ(seen.payload.config.role, RAWSTOR_OBJECT_MEMBER_SYNCING);
     uint8_t revision[16];
     rawstor::tests::set_uuid(revision, 12);
@@ -363,6 +367,7 @@ TEST(RegisterTest, ost_member_request_and_reply) {
     out.reply.meta.width = 3;
     out.reply.meta.writers = 4;
     out.reply.meta.config.epoch = 8;
+    out.reply.meta.config.resync_renewal = 0xfedcba98;
     out.reply.meta.config.role = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
     rawstor::tests::set_uuid(out.reply.meta.config.revision, 13);
     rawstor::tests::set_uuid(out.reply.meta.config.source.revision, 12);
@@ -375,6 +380,7 @@ TEST(RegisterTest, ost_member_request_and_reply) {
     bool accepted = run(*queue, std::move(task));
     EXPECT_FALSE(accepted);
     EXPECT_EQ(reply.config.epoch, 8u);
+    EXPECT_EQ(reply.config.resync_renewal, 0xfedcba98u);
     EXPECT_EQ(reply.writers, 4u);
     EXPECT_EQ(reply.promised.counter, 9u);
     EXPECT_EQ(reply.accepted.proposer, 0x11u);

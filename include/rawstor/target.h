@@ -257,6 +257,9 @@ struct RawstorObjectConfig {
     uint64_t plan_gen;
     struct RawstorObjectVoterSet source;
     struct RawstorObjectVoterSet target;
+    /** Durable heartbeat advanced only by the resync owner's timer;
+     *  followers preserve it. */
+    uint32_t resync_renewal;
 };
 
 /**
