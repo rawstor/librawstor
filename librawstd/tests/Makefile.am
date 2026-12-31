@@ -20,6 +20,7 @@ endif
 test_all_SOURCES = test_caspaxos.cpp \
                    test_coro.cpp \
                    test_env.cpp \
+                   test_erasure_code.cpp \
                    test_fsm.cpp \
                    test_hash.cpp \
                    test_iovec.cpp \

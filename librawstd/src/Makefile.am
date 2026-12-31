@@ -20,6 +20,7 @@ librawstd_la_SOURCES = $(top_srcdir)/librawstd/include/rawstd/caspaxos.hpp \
                        $(top_srcdir)/librawstd/include/rawstd/coro.hpp \
                        $(top_srcdir)/librawstd/include/rawstd/endian.h \
                        $(top_srcdir)/librawstd/include/rawstd/env.h \
+                       $(top_srcdir)/librawstd/include/rawstd/erasure_code.hpp \
                        $(top_srcdir)/librawstd/include/rawstd/exitcode.h \
                        $(top_srcdir)/librawstd/include/rawstd/fsm.hpp \
                        $(top_srcdir)/librawstd/include/rawstd/gcc.h \
@@ -45,6 +46,7 @@ librawstd_la_SOURCES = $(top_srcdir)/librawstd/include/rawstd/caspaxos.hpp \
                        $(top_srcdir)/librawstd/include/rawstd/uuid.h \
                        $(top_srcdir)/librawstd/include/rawstd/zero.h \
                        env.c \
+                       erasure_code.cpp \
                        exitcode.c \
                        hash.c \
                        hash_simd.h \
