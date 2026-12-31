@@ -40,6 +40,7 @@ class Target;
 // RawstorObjectConfig. object.cpp includes "chunk.hpp" directly for
 // the complete type its own method bodies need.
 class Chunk;
+class EcChunk;
 
 /*
  * The client-facing entity a target addresses (`architecture.md`:
@@ -360,6 +361,50 @@ private:
 
 public:
     ~MultiChunkObject() override;
+
+    rawstd::Task<size_t>
+    pread(void* buf, size_t size, uint64_t offset) override;
+
+    rawstd::Task<size_t> preadv(
+        iovec* iov, unsigned int niov, size_t size, uint64_t offset
+    ) override;
+
+    rawstd::Task<size_t>
+    pwrite(const void* buf, size_t size, uint64_t offset, bool sync) override;
+
+    rawstd::Task<size_t> pwritev(
+        const iovec* iov, unsigned int niov, size_t size, uint64_t offset,
+        bool sync
+    ) override;
+
+    rawstd::Task<size_t> discard(size_t size, uint64_t offset) override;
+
+    rawstd::Task<size_t>
+    write_zeroes(size_t size, uint64_t offset, bool unmap, bool sync) override;
+
+    rawstd::Task<void> flush() override;
+
+    rawstd::Task<void> close(bool clean = true) override;
+};
+
+// A single-chunk erasure-coded target (`ost://...,ost://.../<uuid>?ec=k+m`).
+// Wraps EcChunk directly behind the polymorphic rawstor::Object interface so
+// rawstor-vhost, rawstor-vduse, and the CLI operate on EC objects without
+// knowing about EC internals. Handles iovec scatter/gather and sub-4K RMW.
+class EcObject final : public Object {
+private:
+    std::unique_ptr<EcChunk> _chunk;
+    rawstd::Gate _sub4k_gate;
+
+    EcObject(
+        rawio::Queue& queue, const RawstdUUID& id, const RawstdUUID& version_id,
+        uint64_t size, std::unique_ptr<EcChunk> chunk
+    );
+
+    friend class Target;
+
+public:
+    ~EcObject() override;
 
     rawstd::Task<size_t>
     pread(void* buf, size_t size, uint64_t offset) override;

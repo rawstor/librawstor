@@ -3,6 +3,7 @@
 
 #include "chunk.hpp"
 #include "chunk_move.hpp"
+#include "ec_chunk.hpp"
 #include "location.hpp"
 #include "mds_backend.hpp"
 #include "object.hpp"
@@ -23,6 +24,7 @@
 #include <rawstd/uuid.h>
 
 #include <algorithm>
+#include <charconv>
 #include <exception>
 #include <functional>
 #include <map>
@@ -288,6 +290,64 @@ void validate_same_uuid(
             RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
         }
     }
+}
+
+// Parses optional direct-EC query parameters (`?ec=k+m[&strip=N][&rot=R]`)
+// from a target URI list. Returns std::nullopt if no URI carries `ec`.
+std::optional<rawstor::EcConfig> parse_ec_config(
+    const std::vector<rawstd::URI>& uris, uint64_t logical_size = 0
+) {
+    auto parameter = [&](std::string_view name) {
+        std::optional<std::string_view> result;
+        for (const auto& uri : uris) {
+            for (const auto& [key, value] : uri.query().params()) {
+                if (key != name) {
+                    continue;
+                }
+                if (result && *result != value) {
+                    RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+                }
+                result = value;
+            }
+        }
+        return result;
+    };
+    auto ec = parameter("ec");
+    if (!ec) {
+        return std::nullopt;
+    }
+    auto number = [](std::string_view text) {
+        uint32_t value = 0;
+        const auto end = text.data() + text.size();
+        auto [ptr, error] = std::from_chars(text.data(), end, value);
+        if (error != std::errc{} || ptr != end || value == 0) {
+            RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+        }
+        return value;
+    };
+    const auto plus = ec->find('+');
+    if (plus == std::string_view::npos) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    const auto k = number(ec->substr(0, plus));
+    const auto m = number(ec->substr(plus + 1));
+    if (k > 32 || m > 32 || k + m != uris.size()) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    rawstor::EcConfig cfg{};
+    cfg.k = static_cast<uint8_t>(k);
+    cfg.m = static_cast<uint8_t>(m);
+    if (auto strip = parameter("strip")) {
+        cfg.strip_size = number(*strip);
+    }
+    if (auto rot = parameter("rot")) {
+        cfg.rotation_stripes = number(*rot);
+    }
+    cfg.logical_size = logical_size;
+    if (!cfg.valid_layout() || (logical_size && !cfg.valid())) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    return cfg;
 }
 
 // One URI's worth of Target::create()/remove() work: connect a
@@ -703,6 +763,41 @@ rawstd::Task<RawstorObjectSpec> resolve_spec(
         }
     }
 
+    RAWSTD_THROW_SYSTEM_ERROR(first_error ? first_error : ENOTCONN);
+}
+
+rawstd::Task<RawstorObjectSpec> resolve_ec_spec(
+    rawio::Queue& queue, std::vector<rawstd::URI> locations, RawstdUUID id,
+    RawstdUUID version_id, rawstor::EcConfig cfg
+) {
+    int first_error = 0;
+    for (size_t i = 0; i < locations.size(); ++i) {
+        try {
+            std::vector<RawstorObjectMeta> ms = co_await meta_one(
+                queue, locations[i], id, static_cast<uint64_t>(i), version_id
+            );
+            auto answered = std::find_if(
+                ms.begin(), ms.end(), [](const RawstorObjectMeta& m) {
+                    return m.state != RAWSTOR_OBJECT_SYNC_STATE_UNREACHABLE;
+                }
+            );
+            if (answered == ms.end()) {
+                RAWSTD_THROW_SYSTEM_ERROR(ENOTCONN);
+            }
+            RawstorObjectSpec ret = answered->spec;
+            if (ret.size > UINT64_MAX / cfg.k) {
+                RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
+            }
+            ret.size *= cfg.k;
+            ret.width = cfg.total_shards();
+            co_return ret;
+        } catch (const std::system_error& e) {
+            rawstd_warning("EC shard %zu unreachable: %s\n", i, e.what());
+            if (first_error == 0) {
+                first_error = e.code().value();
+            }
+        }
+    }
     RAWSTD_THROW_SYSTEM_ERROR(first_error ? first_error : ENOTCONN);
 }
 
@@ -1865,6 +1960,12 @@ rawstd::Task<void> Target::create(
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
 
+    if (auto ec = parse_ec_config(_uris, sp.size)) {
+        auto locations = locations_for(_uris, 0, true);
+        co_await EcChunk::create(queue, locations, _id, *ec, owner);
+        co_return;
+    }
+
     std::vector<std::vector<rawstd::URI>> chunks = chunk_uris_by_offset(_uris);
     if (!memberships.empty() && memberships.size() != chunks.size()) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
@@ -2069,6 +2170,21 @@ rawstd::Task<void> Target::initialize(
 rawstd::Task<std::vector<rawstd::URI>>
 Target::_data_members(rawio::Queue& queue) const {
     std::vector<rawstd::URI> members;
+    if (parse_ec_config(_uris)) {
+        // Each EC shard is a single physical chunk at its index.
+        RawstdUUIDString id, version;
+        rawstd_uuid_to_string(&_id, &id);
+        rawstd_uuid_to_string(&_version_id, &version);
+        for (size_t i = 0; i < _uris.size(); ++i) {
+            std::ostringstream path;
+            path << id << "/" << std::hex << i;
+            if (!rawstd_uuid_is_nil(&_version_id)) {
+                path << "/" << version;
+            }
+            members.emplace_back(strip_path(_uris[i]), path.str());
+        }
+        co_return members;
+    }
     for (const auto& uris : chunk_uris_by_offset(_uris)) {
         bool skip_last = false;
         if (uris.size() > 1) {
@@ -2157,7 +2273,8 @@ Target::create_version(rawio::Queue& queue, bool frozen) const {
     // acknowledged between that and the CoW.
     std::vector<rawstd::URI> copies;
     try {
-        for (const auto& uris : chunk_uris_by_offset(_uris)) {
+        for (const auto& uris :
+             chunk_uris_by_offset(parse_ec_config(_uris) ? members : _uris)) {
             std::vector<rawstd::URI> locations;
             for (const auto& uri : uris) {
                 locations.push_back(strip_path(uri));
@@ -2277,6 +2394,13 @@ Target::commit_version(rawio::Queue& queue, uint64_t size) const {
 // plain target takes that one chunk's own size instead, whatever its
 // chunk_size.
 rawstd::Task<RawstorObjectSpec> Target::spec(rawio::Queue& queue) const {
+    if (auto ec = parse_ec_config(_uris)) {
+        auto locations = locations_for(_uris, 0, true);
+        co_return co_await resolve_ec_spec(
+            queue, std::move(locations), _id, _version_id, *ec
+        );
+    }
+
     bool opaque = is_opaque(_uris);
     RawstdUUID id = uuid_from_target(_uris.front());
 
@@ -2412,21 +2536,23 @@ rawstd::Task<std::vector<Target>> Target::slots(rawio::Queue& queue) const {
 // fails the call.
 rawstd::Task<std::vector<RawstdUUID>>
 Target::versions(rawio::Queue& queue) const {
+    const bool ec = parse_ec_config(_uris).has_value();
     bool opaque = is_opaque(_uris);
     RawstdUUID id = uuid_from_target(_uris.front());
     // A version covers the whole object, so the first chunk's copies
     // answer for it; an mds:// backend ignores the offset.
     uint64_t offset = 0;
-    if (!opaque) {
+    if (!opaque && !ec) {
         std::vector<uint64_t> offsets = co_await _offsets(queue);
         offset = offsets.front();
     }
-    std::vector<rawstd::URI> locations = locations_for(_uris, offset, opaque);
+    std::vector<rawstd::URI> locations =
+        locations_for(_uris, offset, opaque || ec);
 
     std::vector<rawstd::Task<std::vector<RawstdUUID>>> tasks;
     tasks.reserve(locations.size());
-    for (const auto& location : locations) {
-        tasks.push_back(versions_one(queue, location, id, offset));
+    for (size_t i = 0; i < locations.size(); ++i) {
+        tasks.push_back(versions_one(queue, locations[i], id, ec ? i : offset));
     }
 
     std::vector<RawstdUUID> ret;
@@ -2551,6 +2677,12 @@ rawstd::Task<bool> Target::sync_accept(
 rawstd::Task<void> Target::remove(rawio::Queue& queue) const {
     if (is_logical_chunk(_uris)) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+
+    if (parse_ec_config(_uris)) {
+        auto members = co_await _data_members(queue);
+        co_await remove_many(queue, members);
+        co_return;
     }
 
     // Every URI of every chunk's own REMOVE goes out concurrently
@@ -2700,6 +2832,29 @@ Target::open(rawio::Queue& queue, int flags) const {
         (flags & RAWSTOR_READONLY) == 0) {
         rawstd_error("A bound version can only be opened RAWSTOR_READONLY\n");
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+
+    if (auto ec = parse_ec_config(_uris)) {
+        auto locations = locations_for(_uris, 0, true);
+        RawstorObjectSpec sp =
+            co_await resolve_ec_spec(queue, locations, _id, _version_id, *ec);
+        ec->logical_size = sp.size;
+        if (!ec->valid()) {
+            rawstd_error(
+                "Invalid EC logical size %llu for k=%u strip=%u\n",
+                static_cast<unsigned long long>(ec->logical_size), ec->k,
+                ec->strip_size
+            );
+            RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+        }
+        const bool readonly = (flags & RAWSTOR_READONLY) != 0 ||
+                              !rawstd_uuid_is_nil(&bound_version_id);
+        auto chunk =
+            std::make_unique<EcChunk>(queue, std::move(locations), _id, *ec);
+        co_await chunk->open(1, readonly, bound_version_id);
+        co_return std::unique_ptr<Object>(new EcObject(
+            queue, _id, _version_id, ec->logical_size, std::move(chunk)
+        ));
     }
 
     std::vector<std::vector<rawstd::URI>> chunks = chunk_uris_by_offset(_uris);

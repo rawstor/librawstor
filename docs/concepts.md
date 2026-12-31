@@ -573,3 +573,18 @@ unused failure domain: an OST, a DATA and witness candidate each, or the
 witness the MDS hosts itself (`rawstor-mds --advertise`), an `ost://` location
 at the MDS endpoint. With no eligible extra failure domain, placement fails
 instead of silently leaving out a witness.
+
+## Experimental direct erasure coding
+
+A direct target can name one raw-backed OST per shard. Append
+`?ec=5+2&strip=16384&rot=16` to the object URI to select five data shards
+and two parity shards. The example uses the default strip size in bytes
+and the default number of stripes between parity rotations. The object
+size must be a multiple of the data stripe size (81920 bytes here).
+Keep the URI order and parameters identical on every open. The shards
+do not independently verify the layout.
+
+Use a single writer and quiesce writes before taking a snapshot. This
+experimental path has no rebuild protocol for a shard that missed writes.
+Reconnecting such a shard can return stale data even after a successful
+synchronous write. Use disposable data only.
