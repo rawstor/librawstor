@@ -322,7 +322,9 @@ sequenceDiagram
    The summary names `S'` as the planned target, so every slot that accepts
    the add value records whether it stays, leaves or was added.
 4. **Fill.** The existing resync copies the data, the writers duplicate their
-   writes; a witness has nothing to copy.
+   writes; a witness has nothing to copy. An added copy is ready only when it
+   is reachable, in sync and has no pending or active heal. A healing copy can
+   retain its quorum vote without being ready to finish the fill.
 5. **Commit.** One decision selects the joint membership revision, whose MDS record
    sets `voter` to `S'` and `prev_voters = S`, retaining the leaving members
    as non-voters. The decision gives those slots local role EXCLUDED,

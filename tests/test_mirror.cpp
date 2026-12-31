@@ -3379,6 +3379,116 @@ TEST(MirrorResyncTest, healing_copy_cannot_serve_reads_after_reopen) {
     object_close_clean(queue, reader);
 }
 
+TEST(MirrorResyncTest, a_healing_member_is_not_ready_for_a_membership_change) {
+    ScopedLease lease(30000, 30000);
+    Queue publisher(16);
+    const char* const uuid = "00000000-0000-7000-8000-000000000116";
+    Members members(2, uuid);
+    RawstorObjectSpec spec{};
+    spec.size = 1ull << 20;
+    spec.width = 2;
+    ASSERT_EQ(target_create(publisher, members.target_all(), spec), 0);
+    RawstorObject* seeded = nullptr;
+    ASSERT_EQ(target_open(publisher, members.target_all(), &seeded), 0);
+    const std::string expected = "trusted";
+    object_write(publisher, seeded, expected.data(), expected.size(), 0, 0);
+    object_close_clean(publisher, seeded);
+
+    RawstorObjectMeta meta{};
+    ASSERT_EQ(target_meta(publisher, members.target(1), &meta), 0);
+    rawstor::tests::Configuration config = meta.config;
+    ++config.config.epoch;
+    config.roles = {
+        RAWSTOR_OBJECT_MEMBER_HEALING, RAWSTOR_OBJECT_MEMBER_IN_SYNC
+    };
+    config.config.resync_owner = 0x77;
+    auto publish = [&] {
+        for (size_t i = 0; i < 2; ++i) {
+            EXPECT_EQ(
+                target_set_config(publisher, members.target(i), config, i), 0
+            );
+        }
+    };
+    publish();
+
+    auto queue = rawio::Queue::create(16);
+    auto finish = [&]<typename T>(rawstd::Task<T> task) -> T {
+        while (!task.done()) {
+            queue->wait();
+        }
+        return task.get();
+    };
+    auto locations = rawstd::URI::uriv(members.target_all().c_str());
+    for (auto& location : locations) {
+        const std::string target = location.str();
+        location = rawstd::URI(target.substr(0, target.rfind('/')));
+    }
+    RawstdUUID id{};
+    ASSERT_EQ(rawstd_uuid_from_string(&id, uuid), 0);
+    auto open = [&] {
+        return finish(
+            rawstor::Chunk::create(
+                *queue, locations, id, 0, RAWSTOR_READONLY, {}
+            )
+        );
+    };
+    auto chunk = open();
+    EXPECT_FALSE(chunk->member_in_sync(locations[0]));
+    EXPECT_TRUE(chunk->member_in_sync(locations[1]));
+    finish(chunk->close());
+
+    ++config.config.epoch;
+    config.roles[0] = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+    config.config.resync_owner = 0;
+    publish();
+    chunk = open();
+    EXPECT_TRUE(chunk->member_in_sync(locations[0]));
+    EXPECT_TRUE(chunk->member_in_sync(locations[1]));
+    finish(chunk->close());
+}
+
+TEST(MirrorResyncTest, an_unhealed_member_is_not_ready_immediately_after_open) {
+    ScopedLease restore(30000, 30000);
+    RawstorOpts opts{};
+    opts.mirror_probe_interval = 30000;
+    opts.mirror_resync_lease = 30000;
+    opts.copy_rate = 1024;
+    ASSERT_EQ(rawstor_opts_initialize(&opts), 0);
+    Queue publisher(16);
+    const char* const uuid = "00000000-0000-7000-8000-000000000117";
+    Members members(2, uuid);
+    RawstorObjectSpec spec{};
+    spec.size = 1ull << 20;
+    spec.width = 2;
+    ASSERT_EQ(target_create(publisher, members.target_all(), spec), 0);
+    RawstorObject* seeded = nullptr;
+    ASSERT_EQ(target_open(publisher, members.target_all(), &seeded), 0);
+    const std::string expected = "trusted";
+    object_write(publisher, seeded, expected.data(), expected.size(), 0, 0);
+    object_close_clean(publisher, seeded);
+    vanished_writer(publisher, members, 0, 4096, "unacknowledged");
+
+    auto queue = rawio::Queue::create(16);
+    auto finish = [&]<typename T>(rawstd::Task<T> task) -> T {
+        while (!task.done()) {
+            queue->wait();
+        }
+        return task.get();
+    };
+    auto locations = rawstd::URI::uriv(members.target_all().c_str());
+    for (auto& location : locations) {
+        const std::string target = location.str();
+        location = rawstd::URI(target.substr(0, target.rfind('/')));
+    }
+    RawstdUUID id{};
+    ASSERT_EQ(rawstd_uuid_from_string(&id, uuid), 0);
+    auto chunk =
+        finish(rawstor::Chunk::create(*queue, locations, id, 0, 0, {}));
+    EXPECT_FALSE(chunk->member_in_sync(locations[0]));
+    EXPECT_TRUE(chunk->member_in_sync(locations[1]));
+    finish(chunk->close(false));
+}
+
 TEST(MirrorResyncTest, closing_a_healer_preserves_the_two_member_quorum) {
     ScopedLease restore(50, 300);
     RawstorOpts opts{};

@@ -650,9 +650,10 @@ public:
     rawstd::Task<std::unique_ptr<Chunk>> reopen() const;
     bool superseded() const noexcept;
 
-    // Whether the member at `location` is reachable and in sync: what a
-    // change of members waits for once a resync has been started onto the
-    // member it added. False for a location this chunk has no member at.
+    // Whether the member at `location` is reachable and fully in sync,
+    // with no heal outstanding: what a change of members waits for once a
+    // resync has been started onto the member it added. False for an unknown
+    // location.
     bool member_in_sync(const rawstd::URI& location) const noexcept;
 
     bool member_reachable(const rawstd::URI& location) const noexcept;
