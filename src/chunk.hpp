@@ -138,6 +138,10 @@ private:
     rawstd::Task<bool> _exclude_syncing(
         size_t idx, bool own, const RawstorObjectConfig* expired = nullptr
     );
+    // With the transition lock held, sample a foreign lease before open
+    // returns.
+    rawstd::Task<void> _observe_open_recovery();
+    void _restart_released_heal(size_t idx);
     // Renews the register under which the resync `generation` runs.
     rawstd::Task<bool> _resync_renew(uint64_t generation);
     // Does so on a timer of its own, until the resync ends.

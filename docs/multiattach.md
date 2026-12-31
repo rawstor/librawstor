@@ -413,8 +413,11 @@ replaced by a new heal at a higher epoch without excluding the copy.
   used, so a newer owner or renewal cannot be expired by an older observation.
   A healing member retains its role and quorum vote when its owner is
   released. The next reconnect probe may start a fresh resync or heal.
-  Writable opens begin observation immediately, even when they close before
-  the first periodic probe. A bounded process-local cache retains at most
+  Writable opens record a sample from their validated member metadata before
+  returning, even when they close before the first periodic probe. If the
+  observed lease has expired, its conditional release completes during open;
+  closing the returned handle cannot cancel that initial check. A bounded
+  process-local cache retains at most
   512 observations across closes and library initialization cycles. Entries
   are scoped by account, object, chunk offset, ordered member locations and
   sync-set identity; they retain timing evidence, not sessions or queues.

@@ -2554,6 +2554,10 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
         );
     }
 
+    if (!chunk->_readonly && chunk->_members.size() > 1) {
+        co_await chunk->_observe_open_recovery();
+    }
+
     // Start background work only once the control has been accepted.
     if (!chunk->_readonly) {
         if (chunk->_members.size() > 1) {
@@ -2601,12 +2605,6 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     if (!lost.empty()) {
         co_await chunk->_degrade(std::move(lost));
     }
-    // Short writable sessions can end before the first periodic probe.
-    if (!chunk->_readonly && chunk->_members.size() > 1 &&
-        !control->resyncing()) {
-        chunk->_lease_watch();
-    }
-
     co_return chunk;
 }
 
@@ -5719,6 +5717,88 @@ rawstd::DetachedTask Chunk::_completion_watch(size_t idx) {
     }
 }
 
+rawstd::Task<void> Chunk::_observe_open_recovery() {
+    MirrorControl& c = *_control;
+    size_t idx = _members.size();
+    std::optional<RawstorObjectMeta> sample;
+    {
+        std::lock_guard<std::mutex> guard(c.mutex());
+        if (c.superseded() || c.resync_locked() != nullptr) {
+            co_return;
+        }
+        const auto current = c.configuration_locked().config;
+        if (current.resync_owner == 0) {
+            co_return;
+        }
+        for (size_t i = 0; i < _members.size(); ++i) {
+            if (idx == _members.size() &&
+                (_state(i) == MemberState::SYNCING || c.healing_locked(i))) {
+                idx = i;
+            }
+            const Member& member = _members[i];
+            if (_state(i) == MemberState::IN_SYNC && member.reachable &&
+                member_has_config(member.meta, current) &&
+                (!sample ||
+                 std::pair(
+                     member.meta.accepted.counter, member.meta.accepted.proposer
+                 ) >
+                     std::pair(
+                         sample->accepted.counter, sample->accepted.proposer
+                     ))) {
+                sample = member.meta;
+            }
+        }
+    }
+    if (idx == _members.size() || !sample) {
+        co_return;
+    }
+    // These records have already passed open's membership and quorum checks.
+    // Save timing evidence before the caller can close this Chunk.
+    const auto observation = observe_recovery(
+        _owner, _id, _offset, locations(), idx, sample->config, sample->accepted
+    );
+    if (std::chrono::steady_clock::now() - observation.changed <
+        std::chrono::milliseconds(rawstor_opts_mirror_resync_lease())) {
+        co_return;
+    }
+    auto expired = sample->config;
+    expired.resync_owner = observation.owner;
+    expired.resync_renewal = observation.renewal;
+    try {
+        if (co_await _exclude_syncing(idx, false, &expired)) {
+            _restart_released_heal(idx);
+        }
+    } catch (const std::system_error& e) {
+        rawstd_warning(
+            "Mirror recovery: checking the lease during open failed: %s\n",
+            e.what()
+        );
+    }
+}
+
+void Chunk::_restart_released_heal(size_t idx) {
+    MirrorControl& c = *_control;
+    size_t reference = _members.size();
+    {
+        std::lock_guard<std::mutex> guard(c.mutex());
+        if (!c.healing_locked(idx) || c.resync_locked() != nullptr) {
+            return;
+        }
+        for (size_t i = 0; i < _members.size(); ++i) {
+            if (i != idx && _state(i) == MemberState::IN_SYNC &&
+                !c.healing_locked(i) && !_members[i].witness &&
+                _members[i].slot && _members[i].reachable) {
+                reference = i;
+                c.set_unhealed_locked({idx}, reference);
+                break;
+            }
+        }
+    }
+    if (reference < _members.size()) {
+        _heal_maybe_start();
+    }
+}
+
 /*
  * A member that is SYNCING in the register while this Chunk runs no resync of
  * it belongs to a resync another writer runs. Its owner-controlled renewal
@@ -5817,25 +5897,7 @@ rawstd::DetachedTask Chunk::_lease_watch() {
         if (!released) {
             co_return;
         }
-        if (c.healing(idx)) {
-            size_t reference = _members.size();
-            for (size_t i = 0; i < _members.size(); ++i) {
-                if (i != idx && _state(i) == MemberState::IN_SYNC &&
-                    !c.healing(i) && !_members[i].witness && _members[i].slot &&
-                    _members[i].reachable) {
-                    reference = i;
-                    break;
-                }
-            }
-            if (reference < _members.size()) {
-                {
-                    std::lock_guard<std::mutex> guard(c.mutex());
-                    c.set_unhealed_locked({idx}, reference);
-                }
-                _heal_maybe_start();
-            }
-            co_return;
-        }
+        _restart_released_heal(idx);
     } catch (const std::system_error& e) {
         rawstd_warning(
             "Mirror resync: watching it failed: %s\n",

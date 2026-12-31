@@ -3650,13 +3650,16 @@ TEST(MirrorResyncTest, a_new_writer_restarts_a_silent_foreign_resync) {
     object_close_clean(queue, follower);
 }
 
-void short_lived_writers(bool renew) {
+void short_lived_writers(bool renew, bool immediate_close = false) {
     SCOPED_TRACE(renew);
+    SCOPED_TRACE(immediate_close);
     // Every session ends before the first periodic probe.
     ScopedLease lease(10000, 300);
     ForeignResync f(
-        renew ? "00000000-0000-7000-8000-000000000111"
-              : "00000000-0000-7000-8000-000000000110"
+        immediate_close ? (renew ? "00000000-0000-7000-8000-000000000113"
+                                 : "00000000-0000-7000-8000-000000000112")
+                        : (renew ? "00000000-0000-7000-8000-000000000111"
+                                 : "00000000-0000-7000-8000-000000000110")
     );
     f.start();
     object_close_clean(f.queue, f.object);
@@ -3683,12 +3686,14 @@ void short_lived_writers(bool renew) {
             }
         }
         ASSERT_EQ(target_open(f.queue, f.members.target_all(), &f.object), 0);
-        const std::string data = "after";
-        object_write(f.queue, f.object, data.data(), data.size(), 32, 0);
-        const auto close_at =
-            std::chrono::steady_clock::now() + std::chrono::milliseconds(80);
-        while (std::chrono::steady_clock::now() < close_at) {
-            rawio_wait_timeout(f.queue, 10);
+        if (!immediate_close) {
+            const std::string data = "after";
+            object_write(f.queue, f.object, data.data(), data.size(), 32, 0);
+            const auto close_at = std::chrono::steady_clock::now() +
+                                  std::chrono::milliseconds(80);
+            while (std::chrono::steady_clock::now() < close_at) {
+                rawio_wait_timeout(f.queue, 10);
+            }
         }
         object_close_clean(f.queue, f.object);
         RawstorObjectMeta meta{};
@@ -3701,7 +3706,11 @@ void short_lived_writers(bool renew) {
     }
     EXPECT_EQ(rejoined, !renew);
     if (rejoined) {
-        EXPECT_EQ(read_file(f.members.dat(2)).substr(32, 5), "after");
+        EXPECT_EQ(
+            read_file(f.members.dat(2))
+                .substr(immediate_close ? 16 : 32, immediate_close ? 6 : 5),
+            immediate_close ? "second" : "after"
+        );
     }
 }
 
@@ -3711,6 +3720,16 @@ TEST(MirrorResyncTest, short_lived_writers_share_a_foreign_resync_observation) {
 
 TEST(MirrorResyncTest, short_lived_writers_do_not_expire_an_owner_that_renews) {
     short_lived_writers(true);
+}
+
+TEST(
+    MirrorResyncTest, immediate_close_does_not_discard_every_lease_observation
+) {
+    short_lived_writers(false, true);
+}
+
+TEST(MirrorResyncTest, immediate_close_preserves_an_owner_that_renews) {
+    short_lived_writers(true, true);
 }
 
 // The writer that heals a LOST copy vanishes in the middle: the copy is
