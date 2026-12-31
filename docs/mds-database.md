@@ -248,4 +248,6 @@ MDS uses `PRAGMA user_version` to decide whether to initialize or open a
 database. The current schema is version 0: its tables are created on open if
 they are not there. Other versions are rejected.
 See [reconstruction](mds.md#reconstruct--dr) for which live object
-metadata can be recovered from OSTs.
+metadata can be recovered from OSTs, and
+[MDS on PolarDB](mds-polardb.md#postgresdatabase-in-rawstor-mds) for the
+planned PostgreSQL / PolarDB-on-RawStor backend mapping of this schema.

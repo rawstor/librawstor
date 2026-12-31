@@ -47,6 +47,7 @@ nav:
   - Design:
       - Protocol: protocol.md
       - MDS design: mds.md
+      - MDS on PolarDB: mds-polardb.md
       - Accounts: accounts.md
       - Mirroring: mirroring.md
       - Migration: migration.md
