@@ -304,7 +304,11 @@ rawstd::Task<int> Client::_authorize(
     bool bound = command == RAWSTOR_CMD_READ || command == RAWSTOR_CMD_WRITE ||
                  command == RAWSTOR_CMD_FLUSH || command == RAWSTOR_CMD_LEAVE ||
                  command == RAWSTOR_CMD_DISCARD ||
-                 command == RAWSTOR_CMD_WRITE_ZEROES;
+                 command == RAWSTOR_CMD_WRITE_ZEROES ||
+                 command == RAWSTOR_CMD_EC_WRITE ||
+                 command == RAWSTOR_CMD_EC_WRITE_XOR ||
+                 command == RAWSTOR_CMD_EC_UNDO_QUERY ||
+                 command == RAWSTOR_CMD_EC_ROLLBACK;
     uint64_t generation = ownership_generation.load();
     if (bound && _owner_generation == generation) {
         co_return 0;
@@ -1055,6 +1059,90 @@ rawstd::DetachedTask Client::_recv_pump(std::weak_ptr<Client> weak, int fd) {
                 rawstd::DetachedTask::rethrow_if_pending();
                 break;
             }
+            case RAWSTOR_CMD_EC_WRITE:
+            case RAWSTOR_CMD_EC_WRITE_XOR: {
+                RawstorFrameEcIOPayload io;
+                co_await recv_frame(
+                    stream, &io, sizeof(io), fd, "ec request payload"
+                );
+                client = weak.lock();
+                if (client == nullptr) {
+                    co_return;
+                }
+                const bool is_zero = (head.cmd == RAWSTOR_CMD_EC_WRITE) &&
+                                     ((io.flags & RAWSTOR_EC_FLAG_ZERO) != 0);
+                const uint32_t wire_len = is_zero ? 0 : io.len;
+                if (int error =
+                        co_await client->_authorize_io(head.cmd, io.flags)) {
+                    co_await client->_send_response(
+                        head.cmd, head.cid, -error, 0
+                    );
+                    if (wire_len) {
+                        RAWSTD_THROW_SYSTEM_ERROR(error);
+                    }
+                    break;
+                }
+                if (io.len > (1ULL << 26)) {
+                    rawstd_error(
+                        "fd %d: EC_WRITE len too large: %u\n", fd, io.len
+                    );
+                    RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+                }
+                IoBuffer write_data(wire_len);
+                if (wire_len > 0) {
+                    co_await recv_frame(
+                        stream, write_data.data(), wire_len, fd,
+                        "ec request data"
+                    );
+                    client = weak.lock();
+                    if (client == nullptr) {
+                        co_return;
+                    }
+                }
+                _ec_write(weak, head, io, std::move(write_data));
+                rawstd::DetachedTask::rethrow_if_pending();
+                break;
+            }
+            case RAWSTOR_CMD_EC_UNDO_QUERY: {
+                RawstorFrameEcControlPayload ctrl;
+                co_await recv_frame(
+                    stream, &ctrl, sizeof(ctrl), fd, "ec undo query payload"
+                );
+                client = weak.lock();
+                if (client == nullptr) {
+                    co_return;
+                }
+                if (int error =
+                        co_await client->_authorize_io(head.cmd, ctrl.flags)) {
+                    co_await client->_send_response(
+                        head.cmd, head.cid, -error, 0
+                    );
+                    break;
+                }
+                _ec_undo_query(weak, head, ctrl);
+                rawstd::DetachedTask::rethrow_if_pending();
+                break;
+            }
+            case RAWSTOR_CMD_EC_ROLLBACK: {
+                RawstorFrameEcControlPayload ctrl;
+                co_await recv_frame(
+                    stream, &ctrl, sizeof(ctrl), fd, "ec rollback payload"
+                );
+                client = weak.lock();
+                if (client == nullptr) {
+                    co_return;
+                }
+                if (int error =
+                        co_await client->_authorize_io(head.cmd, ctrl.flags)) {
+                    co_await client->_send_response(
+                        head.cmd, head.cid, -error, 0
+                    );
+                    break;
+                }
+                _ec_rollback(weak, head, ctrl);
+                rawstd::DetachedTask::rethrow_if_pending();
+                break;
+            }
             default: {
                 // Forward-compat with a newer client talking to this
                 // (older, unaware-of-the-new-opcode) server: answer
@@ -1140,7 +1228,7 @@ rawstd::DetachedTask Client::_handshake(
     }
 
     // The capabilities both sides know.
-    uint64_t supported = RAWSTOR_FEATURES_SUPPORTED;
+    uint64_t supported = RAWSTOR_FEATURES_SUPPORTED | RAWSTOR_FEATURE_EC;
 #ifdef RAWSTOR_WITH_RDMA
     if ((payload.features & RAWSTOR_FEATURE_RDMA) != 0 && rawstor_opts_rdma() &&
         client->_transport->peer() && rawrdma::provider() != nullptr) {
@@ -2569,6 +2657,204 @@ rawstd::Task<void> Client::_send_response(
     const std::vector<unsigned char>& data
 ) {
     co_await _send_response(type, cid, result, hash, data.data(), data.size());
+}
+
+rawstd::DetachedTask Client::_ec_write(
+    std::weak_ptr<Client> weak, RawstorFrameHead head,
+    RawstorFrameEcIOPayload payload, IoBuffer data
+) {
+    std::shared_ptr<Client> client = weak.lock();
+    if (client == nullptr) {
+        co_return;
+    }
+    auto target = client->_io_target();
+    client.reset();
+
+    size_t result = 0;
+    int error = 0;
+    uint64_t hash = 0;
+    const bool swap_delta = (head.cmd == RAWSTOR_CMD_EC_WRITE) &&
+                            ((payload.flags & RAWSTOR_EC_FLAG_SWAP_DELTA) != 0);
+    IoBuffer delta_buf(swap_delta ? payload.len : 0);
+    try {
+        if (!target.slot) {
+            RAWSTD_THROW_SYSTEM_ERROR(EBADF);
+        }
+        FreezeAdmission admission;
+        if (!admission.try_enter(*target.gate.member)) {
+            co_await admission.wait(*target.gate.member, *target.gate.queue);
+        }
+        const bool is_zero = (head.cmd == RAWSTOR_CMD_EC_WRITE) &&
+                             ((payload.flags & RAWSTOR_EC_FLAG_ZERO) != 0);
+        if (!is_zero && data.length() > 0) {
+            hash = rawstd_hash_scalar(data.data(), data.length());
+            if (hash != payload.hash) {
+                RAWSTD_THROW_SYSTEM_ERROR(EBADMSG);
+            }
+        }
+        const bool sync = (payload.flags & RAWSTOR_FLAG_SYNC) != 0;
+        if (head.cmd == RAWSTOR_CMD_EC_WRITE) {
+            result = co_await target.slot->ec_write(
+                is_zero ? nullptr : data.data(), payload.len, payload.offset,
+                payload.epoch, payload.seq, payload.write_set,
+                payload.trimmed_seq, payload.boot_id, sync, is_zero,
+                swap_delta ? delta_buf.data() : nullptr
+            );
+            if (swap_delta && result > 0) {
+                hash = rawstd_hash_scalar(delta_buf.data(), result);
+            }
+        } else {
+            result = co_await target.slot->ec_write_xor(
+                data.data(), payload.len, payload.offset, payload.epoch,
+                payload.seq, payload.write_set, payload.trimmed_seq,
+                payload.boot_id, sync
+            );
+        }
+    } catch (const std::system_error& e) {
+        error = e.code().value();
+        rawstd_warning("EC_WRITE: %s\n", strerror(error));
+    }
+    client = weak.lock();
+    if (!client) {
+        co_return;
+    }
+    bool send_failed = false;
+    try {
+        if (!error && swap_delta && result > 0) {
+            co_await client->_send_response(
+                head.cmd, head.cid, static_cast<int32_t>(result), hash,
+                delta_buf.data(), result
+            );
+        } else {
+            co_await client->_send_response(
+                head.cmd, head.cid,
+                error ? -error : static_cast<int32_t>(result), error ? 0 : hash
+            );
+        }
+    } catch (const std::exception& e) {
+        rawstd_error("%s\n", e.what());
+        send_failed = true;
+    }
+    if (send_failed) {
+        co_await client->_server.del_client(client->_fd);
+    }
+}
+
+rawstd::DetachedTask Client::_ec_undo_query(
+    std::weak_ptr<Client> weak, RawstorFrameHead head,
+    RawstorFrameEcControlPayload payload
+) {
+    std::shared_ptr<Client> client = weak.lock();
+    if (client == nullptr) {
+        co_return;
+    }
+    auto target = client->_io_target();
+    client.reset();
+
+    int error = 0;
+    std::vector<unsigned char> body;
+    try {
+        if (!target.slot) {
+            RAWSTD_THROW_SYSTEM_ERROR(EBADF);
+        }
+        auto rep = co_await target.slot->ec_undo_query(payload.epoch);
+        RawstorFrameEcUndoHeader hdr{
+            .boot_id = rep.boot_id,
+            .trimmed_seq = rep.trimmed_seq,
+            .fenced_epoch = rep.fenced_epoch,
+            .entry_count = static_cast<uint32_t>(rep.entries.size()),
+        };
+        body.resize(
+            sizeof(hdr) + rep.entries.size() * sizeof(RawstorFrameEcUndoEntry)
+        );
+        memcpy(body.data(), &hdr, sizeof(hdr));
+        for (size_t i = 0; i < rep.entries.size(); ++i) {
+            const auto& e = rep.entries[i];
+            RawstorFrameEcUndoEntry wire{
+                .seq = e.seq,
+                .epoch = e.epoch,
+                .write_set = e.write_set,
+                .lba_au = e.lba_au,
+                .len_aus = e.len_aus,
+                .flags =
+                    static_cast<uint8_t>(e.zero ? RAWSTOR_EC_FLAG_ZERO : 0),
+                .reserved = 0,
+            };
+            memcpy(
+                body.data() + sizeof(hdr) + i * sizeof(wire), &wire,
+                sizeof(wire)
+            );
+        }
+    } catch (const std::system_error& e) {
+        error = e.code().value();
+        rawstd_warning("EC_UNDO_QUERY: %s\n", strerror(error));
+    }
+    client = weak.lock();
+    if (!client) {
+        co_return;
+    }
+    bool send_failed = false;
+    try {
+        if (error) {
+            co_await client->_send_response(head.cmd, head.cid, -error, 0);
+        } else {
+            co_await client->_send_response(
+                head.cmd, head.cid, static_cast<int32_t>(body.size()), 0, body
+            );
+        }
+    } catch (const std::exception& e) {
+        rawstd_error("%s\n", e.what());
+        send_failed = true;
+    }
+    if (send_failed) {
+        co_await client->_server.del_client(client->_fd);
+    }
+}
+
+rawstd::DetachedTask Client::_ec_rollback(
+    std::weak_ptr<Client> weak, RawstorFrameHead head,
+    RawstorFrameEcControlPayload payload
+) {
+    std::shared_ptr<Client> client = weak.lock();
+    if (client == nullptr) {
+        co_return;
+    }
+    auto target = client->_io_target();
+    client.reset();
+
+    int error = 0;
+    try {
+        if (!target.slot) {
+            RAWSTD_THROW_SYSTEM_ERROR(EBADF);
+        }
+        FreezeAdmission admission;
+        if (!admission.try_enter(*target.gate.member)) {
+            co_await admission.wait(*target.gate.member, *target.gate.queue);
+        }
+        co_await target.slot->ec_rollback(
+            payload.epoch, payload.seq, payload.trimmed_seq,
+            (payload.flags & RAWSTOR_FLAG_SYNC) != 0
+        );
+    } catch (const std::system_error& e) {
+        error = e.code().value();
+        rawstd_warning("EC_ROLLBACK: %s\n", strerror(error));
+    }
+    client = weak.lock();
+    if (!client) {
+        co_return;
+    }
+    bool send_failed = false;
+    try {
+        co_await client->_send_response(
+            head.cmd, head.cid, error ? -error : 0, 0
+        );
+    } catch (const std::exception& e) {
+        rawstd_error("%s\n", e.what());
+        send_failed = true;
+    }
+    if (send_failed) {
+        co_await client->_server.del_client(client->_fd);
+    }
 }
 
 } // namespace ostserver

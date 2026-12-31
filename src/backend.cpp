@@ -244,6 +244,60 @@ Backend::list_versions(const RawstdUUID&, uint64_t) {
     co_return std::vector<RawstdUUID>{};
 }
 
+rawstd::Task<size_t> Backend::ec_write(
+    const void*, size_t, uint64_t, uint32_t, uint64_t, uint32_t, uint64_t,
+    uint64_t, bool, bool, void*
+) {
+    RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
+}
+
+rawstd::Task<size_t> Backend::ec_writev(
+    const iovec* iov, unsigned int niov, size_t size, uint64_t offset,
+    uint32_t epoch, uint64_t seq, uint32_t write_set, uint64_t trimmed_seq,
+    uint64_t boot_id, bool sync, bool zero_data
+) {
+    if (zero_data || size == 0) {
+        co_return co_await ec_write(
+            nullptr, size, offset, epoch, seq, write_set, trimmed_seq, boot_id,
+            sync, zero_data, nullptr
+        );
+    }
+    if (niov == 1 && iov[0].iov_len >= size) {
+        co_return co_await ec_write(
+            iov[0].iov_base, size, offset, epoch, seq, write_set, trimmed_seq,
+            boot_id, sync, false, nullptr
+        );
+    }
+    std::vector<uint8_t> tmp(size);
+    size_t done = 0;
+    for (unsigned int i = 0; i < niov && done < size; ++i) {
+        const size_t n = std::min(iov[i].iov_len, size - done);
+        if (n > 0) {
+            memcpy(tmp.data() + done, iov[i].iov_base, n);
+            done += n;
+        }
+    }
+    co_return co_await ec_write(
+        tmp.data(), size, offset, epoch, seq, write_set, trimmed_seq, boot_id,
+        sync, false, nullptr
+    );
+}
+
+rawstd::Task<size_t> Backend::ec_write_xor(
+    const void*, size_t, uint64_t, uint32_t, uint64_t, uint32_t, uint64_t,
+    uint64_t, bool
+) {
+    RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
+}
+
+rawstd::Task<EcUndoReport> Backend::ec_undo_query(uint32_t) {
+    RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
+}
+
+rawstd::Task<void> Backend::ec_rollback(uint32_t, uint64_t, uint64_t, bool) {
+    RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);
+}
+
 rawstd::Task<void>
 Backend::resize(const RawstdUUID&, const RawstdUUID&, uint64_t, uint64_t) {
     RAWSTD_THROW_SYSTEM_ERROR(ENOTSUP);

@@ -83,6 +83,10 @@ uint32_t member_permission(RawstorCommandType command, uint64_t flags) {
     case RAWSTOR_CMD_SYNC_ACCEPT:
     case RAWSTOR_CMD_DISCARD:
     case RAWSTOR_CMD_WRITE_ZEROES:
+    case RAWSTOR_CMD_EC_WRITE:
+    case RAWSTOR_CMD_EC_WRITE_XOR:
+    case RAWSTOR_CMD_EC_UNDO_QUERY:
+    case RAWSTOR_CMD_EC_ROLLBACK:
         return RAWSTOR_PERM_WRITE;
     case RAWSTOR_CMD_ALLOCATE:
     case RAWSTOR_CMD_RELEASE:
@@ -115,6 +119,10 @@ bool provider_member(Type type, RawstorCommandType command) {
     case RAWSTOR_CMD_LEAVE:
     case RAWSTOR_CMD_DISCARD:
     case RAWSTOR_CMD_WRITE_ZEROES:
+    case RAWSTOR_CMD_EC_WRITE:
+    case RAWSTOR_CMD_EC_WRITE_XOR:
+    case RAWSTOR_CMD_EC_UNDO_QUERY:
+    case RAWSTOR_CMD_EC_ROLLBACK:
     case RAWSTOR_CMD_SYNC_PREPARE:
     case RAWSTOR_CMD_SYNC_ACCEPT:
     case RAWSTOR_CMD_ALLOCATE:

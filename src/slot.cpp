@@ -2900,4 +2900,47 @@ rawstd::Task<void> Slot::flush(uint64_t epoch) {
     }
 }
 
+rawstd::Task<size_t> Slot::ec_write(
+    const void* buf, size_t size, uint64_t offset, uint32_t epoch, uint64_t seq,
+    uint32_t write_set, uint64_t trimmed_seq, uint64_t boot_id, bool sync,
+    bool zero_data, void* out_delta_buf
+) {
+    OperationGuard operation(*this);
+    _check_write();
+    auto be = _get_backend();
+    co_return co_await be->ec_write(
+        buf, size, offset, epoch, seq, write_set, trimmed_seq, boot_id, sync,
+        zero_data, out_delta_buf
+    );
+}
+
+rawstd::Task<size_t> Slot::ec_write_xor(
+    const void* delta_buf, size_t size, uint64_t offset, uint32_t epoch,
+    uint64_t seq, uint32_t write_set, uint64_t trimmed_seq, uint64_t boot_id,
+    bool sync
+) {
+    OperationGuard operation(*this);
+    _check_write();
+    auto be = _get_backend();
+    co_return co_await be->ec_write_xor(
+        delta_buf, size, offset, epoch, seq, write_set, trimmed_seq, boot_id,
+        sync
+    );
+}
+
+rawstd::Task<EcUndoReport> Slot::ec_undo_query(uint32_t epoch) {
+    OperationGuard operation(*this);
+    auto be = _get_backend();
+    co_return co_await be->ec_undo_query(epoch);
+}
+
+rawstd::Task<void> Slot::ec_rollback(
+    uint32_t epoch, uint64_t seq, uint64_t trimmed_seq, bool sync
+) {
+    OperationGuard operation(*this);
+    _check_write();
+    auto be = _get_backend();
+    co_await be->ec_rollback(epoch, seq, trimmed_seq, sync);
+}
+
 } // namespace rawstor

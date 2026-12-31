@@ -43,6 +43,22 @@ struct ChunkGroup {
     RawstdUUID account;
 };
 
+struct EcUndoItem {
+    uint64_t seq = 0;
+    uint32_t epoch = 0;
+    uint32_t write_set = 0;
+    uint32_t lba_au = 0;
+    uint16_t len_aus = 0;
+    bool zero = false;
+};
+
+struct EcUndoReport {
+    uint64_t boot_id = 0;
+    uint64_t trimmed_seq = 0;
+    uint32_t fenced_epoch = 0;
+    std::vector<EcUndoItem> entries;
+};
+
 class Backend : public std::enable_shared_from_this<Backend> {
 private:
     rawstd::URI _location;
@@ -512,6 +528,29 @@ public:
     ) = 0;
 
     virtual rawstd::Task<void> flush(uint64_t epoch) = 0;
+
+    // Erasure Coding versioned CoW rollback log operations.
+    // Default implementations throw ENOTSUP; implemented by raw::Backend and
+    // ost::Backend.
+    virtual rawstd::Task<size_t> ec_write(
+        const void* buf, size_t size, uint64_t offset, uint32_t epoch,
+        uint64_t seq, uint32_t write_set, uint64_t trimmed_seq,
+        uint64_t boot_id, bool sync, bool zero_data = false,
+        void* out_delta_buf = nullptr
+    );
+    virtual rawstd::Task<size_t> ec_writev(
+        const iovec* iov, unsigned int niov, size_t size, uint64_t offset,
+        uint32_t epoch, uint64_t seq, uint32_t write_set, uint64_t trimmed_seq,
+        uint64_t boot_id, bool sync, bool zero_data = false
+    );
+    virtual rawstd::Task<size_t> ec_write_xor(
+        const void* delta_buf, size_t size, uint64_t offset, uint32_t epoch,
+        uint64_t seq, uint32_t write_set, uint64_t trimmed_seq,
+        uint64_t boot_id, bool sync
+    );
+    virtual rawstd::Task<EcUndoReport> ec_undo_query(uint32_t epoch);
+    virtual rawstd::Task<void>
+    ec_rollback(uint32_t epoch, uint64_t seq, uint64_t trimmed_seq, bool sync);
 };
 
 } // namespace rawstor

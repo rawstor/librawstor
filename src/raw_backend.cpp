@@ -19,6 +19,7 @@
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <coroutine>
 #include <cstring>
 #include <exception>
@@ -91,6 +92,15 @@ RawstdUUID str_to_uuid(const std::string& s) {
 struct StoreHandle {
     std::string path;
     bool registered = false;
+    uint64_t boot_id = []() {
+        static std::atomic<uint64_t> counter{1};
+        uint64_t ts = static_cast<uint64_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count()
+        );
+        uint64_t id =
+            (ts << 16) ^ counter.fetch_add(1, std::memory_order_relaxed);
+        return id ? id : 1;
+    }();
     std::unique_ptr<rawlog::RawDevice> dev;
     std::unique_ptr<rawlog::Store> store;
 
@@ -102,6 +112,7 @@ struct StoreHandle {
     std::map<ChunkKey, ChunkEntry> chunks;
     std::map<ChunkKey, ChunkEntry> pending_creates;
     std::set<ChunkKey> pending_removes;
+    std::unordered_map<uint32_t, uint32_t> ec_fenced_epoch;
 
     // Check before catalog lookups: an uncommitted removal can already
     // be absent from the in-memory catalog.
@@ -1813,6 +1824,172 @@ rawstd::Task<void> Backend::flush(uint64_t) {
     if (!_bound)
         RAWSTD_THROW_SYSTEM_ERROR(EBADF);
     co_await _flush_async();
+    co_return;
+}
+
+rawstd::Task<size_t> Backend::ec_write(
+    const void* buf, size_t size, uint64_t offset, uint32_t epoch, uint64_t seq,
+    uint32_t write_set, uint64_t trimmed_seq, uint64_t boot_id, bool sync,
+    bool zero_data, void* out_delta_buf
+) {
+    if (!_bound || _readonly)
+        RAWSTD_THROW_SYSTEM_ERROR(EBADF);
+    auto h = _require_handle();
+    h->require_healthy();
+    if (boot_id != 0 && boot_id != h->boot_id)
+        RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+    if (epoch == 0 || seq == 0)
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    {
+        std::lock_guard<std::mutex> lk(h->catalog_mu);
+        auto fit = h->ec_fenced_epoch.find(_bound_obj_id);
+        if (fit != h->ec_fenced_epoch.end() && epoch < fit->second)
+            RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+    }
+    if (offset > _bound_size || size > _bound_size - offset)
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    const uint32_t au_size = h->store->config().au_size;
+    if (size == 0 || (offset % au_size) != 0 || (size % au_size) != 0)
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    const uint64_t lba_au64 = offset / au_size;
+    const uint64_t len_aus64 = size / au_size;
+    if (lba_au64 > UINT32_MAX || len_aus64 > UINT16_MAX)
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+
+    bool ok = false;
+    if (out_delta_buf) {
+        ok = co_await h->store->ec_put_swap_delta(
+            _queue, _bound_obj_id, static_cast<uint32_t>(lba_au64), buf,
+            out_delta_buf, static_cast<uint16_t>(len_aus64), epoch, seq,
+            write_set, zero_data
+        );
+    } else {
+        ok = co_await h->store->ec_put(
+            _queue, _bound_obj_id, static_cast<uint32_t>(lba_au64), buf,
+            static_cast<uint16_t>(len_aus64), epoch, seq, write_set, zero_data
+        );
+    }
+    if (!ok)
+        RAWSTD_THROW_SYSTEM_ERROR(h->store->faulted() ? EIO : ENOSPC);
+    if (trimmed_seq > 0) {
+        if (!co_await h->store->ec_trim_undo(
+                _queue, _bound_obj_id, epoch, trimmed_seq
+            ))
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
+    if (sync) {
+        co_await _flush_async();
+    }
+    co_return size;
+}
+
+rawstd::Task<size_t> Backend::ec_write_xor(
+    const void* delta_buf, size_t size, uint64_t offset, uint32_t epoch,
+    uint64_t seq, uint32_t write_set, uint64_t trimmed_seq, uint64_t boot_id,
+    bool sync
+) {
+    if (!_bound || _readonly)
+        RAWSTD_THROW_SYSTEM_ERROR(EBADF);
+    auto h = _require_handle();
+    h->require_healthy();
+    if (boot_id != 0 && boot_id != h->boot_id)
+        RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+    if (epoch == 0 || seq == 0 || !delta_buf)
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    {
+        std::lock_guard<std::mutex> lk(h->catalog_mu);
+        auto fit = h->ec_fenced_epoch.find(_bound_obj_id);
+        if (fit != h->ec_fenced_epoch.end() && epoch < fit->second)
+            RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+    }
+    if (offset > _bound_size || size > _bound_size - offset)
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    const uint32_t au_size = h->store->config().au_size;
+    if (size == 0 || (offset % au_size) != 0 || (size % au_size) != 0)
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    const uint64_t lba_au64 = offset / au_size;
+    const uint64_t len_aus64 = size / au_size;
+    if (lba_au64 > UINT32_MAX || len_aus64 > UINT16_MAX)
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+
+    bool ok = co_await h->store->ec_put_xor(
+        _queue, _bound_obj_id, static_cast<uint32_t>(lba_au64), delta_buf,
+        static_cast<uint16_t>(len_aus64), epoch, seq, write_set
+    );
+    if (!ok)
+        RAWSTD_THROW_SYSTEM_ERROR(h->store->faulted() ? EIO : ENOSPC);
+    if (trimmed_seq > 0) {
+        if (!co_await h->store->ec_trim_undo(
+                _queue, _bound_obj_id, epoch, trimmed_seq
+            ))
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
+    if (sync) {
+        co_await _flush_async();
+    }
+    co_return size;
+}
+
+rawstd::Task<EcUndoReport> Backend::ec_undo_query(uint32_t epoch) {
+    if (!_bound)
+        RAWSTD_THROW_SYSTEM_ERROR(EBADF);
+    auto h = _require_handle();
+    h->require_healthy();
+    uint32_t fenced = 0;
+    {
+        std::lock_guard<std::mutex> lk(h->catalog_mu);
+        auto& f = h->ec_fenced_epoch[_bound_obj_id];
+        if (epoch > f)
+            f = epoch;
+        fenced = f;
+    }
+    rawlog::EcUndoState st;
+    if (!h->store->ec_list_undo(_bound_obj_id, st))
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+
+    EcUndoReport rep;
+    rep.boot_id = h->boot_id;
+    rep.trimmed_seq = st.trimmed_seq;
+    rep.fenced_epoch = fenced;
+    rep.entries.reserve(st.entries.size());
+    for (const auto& e : st.entries) {
+        rep.entries.push_back(
+            {e.seq, e.epoch, e.write_set, e.lba_au, e.len_aus, e.zero}
+        );
+    }
+    co_return rep;
+}
+
+rawstd::Task<void> Backend::ec_rollback(
+    uint32_t epoch, uint64_t seq, uint64_t trimmed_seq, bool sync
+) {
+    if (!_bound || _readonly)
+        RAWSTD_THROW_SYSTEM_ERROR(EBADF);
+    auto h = _require_handle();
+    h->require_healthy();
+    if (epoch == 0)
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    {
+        std::lock_guard<std::mutex> lk(h->catalog_mu);
+        auto& f = h->ec_fenced_epoch[_bound_obj_id];
+        if (epoch < f)
+            RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+        if (epoch > f)
+            f = epoch;
+    }
+    if (seq > 0) {
+        if (!co_await h->store->ec_rollback(_queue, _bound_obj_id, epoch, seq))
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
+    if (trimmed_seq > 0) {
+        if (!co_await h->store->ec_trim_undo(
+                _queue, _bound_obj_id, epoch, trimmed_seq
+            ))
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    }
+    if (sync) {
+        co_await _flush_async();
+    }
     co_return;
 }
 

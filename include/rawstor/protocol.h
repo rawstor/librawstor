@@ -28,6 +28,7 @@ extern "C" {
  * connections. An OST connection can additionally negotiate RDMA.
  */
 #define RAWSTOR_FEATURE_RDMA (UINT64_C(1) << 0)
+#define RAWSTOR_FEATURE_EC (UINT64_C(1) << 1)
 #define RAWSTOR_FEATURES_SUPPORTED UINT64_C(0)
 
 /*
@@ -175,6 +176,20 @@ extern "C" {
  * parameters.
  */
 #define RAWSTOR_CMD_RDMA_CONNECT 0x15
+
+/*
+ * Erasure Coding versioned CoW rollback log commands:
+ * - EC_WRITE / EC_WRITE_XOR: optimistic RoW write or atomic parity XOR-delta
+ *   carrying (epoch, seq, write_set, trimmed_seq, boot_id, flags).
+ * - EC_UNDO_QUERY: returns boot_id, durable trimmed_seq, fenced_epoch, and
+ *   untrimmed undo-log entries for barriered recovery.
+ * - EC_ROLLBACK: O(1) CoW rollback of tail seq and/or explicit trimmed_seq
+ *   advance with optional SYNC barrier.
+ */
+#define RAWSTOR_CMD_EC_WRITE 0x17
+#define RAWSTOR_CMD_EC_WRITE_XOR 0x18
+#define RAWSTOR_CMD_EC_UNDO_QUERY 0x19
+#define RAWSTOR_CMD_EC_ROLLBACK 0x1a
 
 /* 0x20 is reserved. */
 /*
@@ -604,10 +619,66 @@ struct RawstorFrameIOPayload {
 // keeps no record of them (docs/multiattach.md, "Resync across
 // processes").
 #define RAWSTOR_FLAG_RESYNC (1u << 2)
+/* EC_WRITE zero-block optimization: no payload bytes follow the header. */
+#define RAWSTOR_EC_FLAG_ZERO (1u << 3)
+/*
+ * EC_WRITE swap-delta optimization: the data shard atomically reads D_old,
+ * computes delta = D_old ^ D_new, stages D_new, and returns delta in the
+ * response body so the client can overlap D_shard flush with parity XOR writes.
+ */
+#define RAWSTOR_EC_FLAG_SWAP_DELTA (1u << 4)
 
 struct RawstorFrameIO {
     struct RawstorFrameHead head;
     struct RawstorFrameIOPayload payload;
+} RAWSTOR_PACKED;
+
+struct RawstorFrameEcIOPayload {
+    uint64_t offset;
+    uint64_t hash;
+    uint64_t seq;
+    uint64_t trimmed_seq;
+    uint64_t boot_id;
+    uint32_t epoch;
+    uint32_t write_set;
+    uint32_t len;
+    uint8_t flags;
+    uint8_t reserved[3];
+} RAWSTOR_PACKED;
+
+struct RawstorFrameEcIO {
+    struct RawstorFrameHead head;
+    struct RawstorFrameEcIOPayload payload;
+} RAWSTOR_PACKED;
+
+struct RawstorFrameEcControlPayload {
+    uint64_t seq;
+    uint64_t trimmed_seq;
+    uint32_t epoch;
+    uint8_t flags;
+    uint8_t reserved[3];
+} RAWSTOR_PACKED;
+
+struct RawstorFrameEcControl {
+    struct RawstorFrameHead head;
+    struct RawstorFrameEcControlPayload payload;
+} RAWSTOR_PACKED;
+
+struct RawstorFrameEcUndoHeader {
+    uint64_t boot_id;
+    uint64_t trimmed_seq;
+    uint32_t fenced_epoch;
+    uint32_t entry_count;
+} RAWSTOR_PACKED;
+
+struct RawstorFrameEcUndoEntry {
+    uint64_t seq;
+    uint32_t epoch;
+    uint32_t write_set;
+    uint32_t lba_au;
+    uint16_t len_aus;
+    uint8_t flags;
+    uint8_t reserved;
 } RAWSTOR_PACKED;
 
 /*
@@ -1309,6 +1380,12 @@ RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameLocationEntry, 2);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameOstRegisterPayload, 64);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameOstRegisteredPayload, 16);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameIOPayload, 29);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameEcIOPayload, 56);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameEcIO, 64);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameEcControlPayload, 24);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameEcControl, 32);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameEcUndoHeader, 24);
+RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameEcUndoEntry, 24);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameRdmaConnectPayload, 40);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorObjectBallot, 16);
 RAWSTOR_PROTOCOL_ASSERT_SIZE(RawstorFrameVoterSet, 24);

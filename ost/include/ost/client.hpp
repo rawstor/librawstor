@@ -229,6 +229,18 @@ private:
     );
     static rawstd::DetachedTask
     _flush(std::weak_ptr<Client> weak, RawstorFrameHead head, uint64_t epoch);
+    static rawstd::DetachedTask _ec_write(
+        std::weak_ptr<Client> weak, RawstorFrameHead head,
+        RawstorFrameEcIOPayload payload, IoBuffer data
+    );
+    static rawstd::DetachedTask _ec_undo_query(
+        std::weak_ptr<Client> weak, RawstorFrameHead head,
+        RawstorFrameEcControlPayload payload
+    );
+    static rawstd::DetachedTask _ec_rollback(
+        std::weak_ptr<Client> weak, RawstorFrameHead head,
+        RawstorFrameEcControlPayload payload
+    );
     // The session's clean departure: closes the object it set cleanly.
     static rawstd::DetachedTask
     _leave(std::weak_ptr<Client> weak, RawstorFrameHead head);
