@@ -51,7 +51,7 @@ private:
     bool _left;
     rawstd::Gate _dirty_gate;
 
-    rawstd::Task<void> _mark_dirty();
+    rawstd::Task<void> _mark_dirty(bool sync);
     rawstd::Task<void> _depart(std::shared_ptr<Backend> be);
     rawstd::Task<void> _lose_backend(std::shared_ptr<Backend> be);
 

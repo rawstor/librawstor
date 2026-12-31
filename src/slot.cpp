@@ -732,13 +732,17 @@ Slot::~Slot() {
     }
 }
 
-rawstd::Task<void> Slot::_mark_dirty() {
+rawstd::Task<void> Slot::_mark_dirty(bool sync) {
     if (!_member) {
         co_return;
     }
     _wrote = true;
     std::shared_ptr<CopyState> member = _member;
-    ++member->writes_issued;
+    // Even a synchronous write makes this a writer session. Only writes
+    // that still need a durability barrier advance the flush target.
+    if (!sync) {
+        ++member->writes_issued;
+    }
     if (member->removed.load(std::memory_order_acquire) ||
         member->dirty.load(std::memory_order_acquire)) {
         co_return;
@@ -2029,7 +2033,7 @@ rawstd::Task<size_t> Slot::pwrite(
         if (_member) {
             co_await _member->client_write(_queue, offset, size);
         }
-        co_await _mark_dirty();
+        co_await _mark_dirty(sync);
 
         size_t result = co_await _with_retry(
             func_name, trace_event, &Backend::pwrite, buf, size, offset, sync,
@@ -2066,7 +2070,7 @@ rawstd::Task<size_t> Slot::resync_pwrite(
         if (copy_error) {
             RAWSTD_THROW_SYSTEM_ERROR(copy_error);
         }
-        co_await _mark_dirty();
+        co_await _mark_dirty(sync);
         for (const auto& [begin, end] : copy.runs) {
             size_t written = co_await _with_retry(
                 func_name, trace_event, &Backend::resync_pwrite,
@@ -2107,7 +2111,7 @@ rawstd::Task<size_t> Slot::pwritev(
         if (_member) {
             co_await _member->client_write(_queue, offset, size);
         }
-        co_await _mark_dirty();
+        co_await _mark_dirty(sync);
 
         size_t result = co_await _with_retry(
             func_name, trace_event, &Backend::pwritev, iov, niov, size, offset,
@@ -2141,7 +2145,7 @@ Slot::discard(size_t size, uint64_t offset, uint64_t epoch) {
         if (_member) {
             co_await _member->client_write(_queue, offset, size);
         }
-        co_await _mark_dirty();
+        co_await _mark_dirty(false);
 
         size_t result = co_await _with_retry(
             func_name, trace_event, &Backend::discard, size, offset, epoch
@@ -2177,7 +2181,7 @@ rawstd::Task<size_t> Slot::write_zeroes(
         if (_member) {
             co_await _member->client_write(_queue, offset, size);
         }
-        co_await _mark_dirty();
+        co_await _mark_dirty(sync);
 
         size_t result = co_await _with_retry(
             func_name, trace_event, &Backend::write_zeroes, size, offset, unmap,
@@ -2215,7 +2219,7 @@ rawstd::Task<size_t> Slot::resync_write_zeroes(
         if (copy_error) {
             RAWSTD_THROW_SYSTEM_ERROR(copy_error);
         }
-        co_await _mark_dirty();
+        co_await _mark_dirty(sync);
         for (const auto& [begin, end] : copy.runs) {
             size_t written = co_await _with_retry(
                 func_name, trace_event, &Backend::resync_write_zeroes,
