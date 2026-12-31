@@ -55,7 +55,10 @@ rawstd::Task<bool> Store::Impl::write_recovery_barrier(rawio::Queue& q) {
 }
 
 static bool needs_data_hash(const MetaRecord& rec) {
-    return static_cast<MetaOp>(rec.op) == MetaOp::PUT;
+    auto op = static_cast<MetaOp>(rec.op);
+    return op == MetaOp::PUT ||
+           (op == MetaOp::EC_PUT_UNDO &&
+            (rec.flags & (kEcUndoFlagCompacted | kEcUndoFlagZero)) == 0);
 }
 
 rawstd::Task<Store::Impl::DataVerifyStatus>
@@ -197,6 +200,127 @@ bool Store::Impl::apply_replay_record(
         obj.history.insert(rec.lba_au, rec.pba_au, bgen, dgen, /*dedup=*/true);
         break;
     }
+    case MetaOp::EC_PUT_UNDO: {
+        auto& obj = ensure_obj(rec.obj_id, rec.lba_au + rec.len_aus);
+        const uint64_t seq = rec.aux0;
+        const uint32_t epoch = static_cast<uint32_t>(rec.aux1 >> 32);
+        const uint32_t ws = static_cast<uint32_t>(rec.aux1 & 0xFFFFFFFFu);
+        const bool is_zero = (rec.flags & kEcUndoFlagZero) != 0;
+
+        if (seq <= obj.ec_trimmed_seq)
+            break;
+
+        // Multi-run EC_PUT_UNDO shares the same seq; keep ec_undo sorted by
+        // seq so concurrent disjoint-stripe writes replay cleanly.
+        EcUndoRecord* urec = nullptr;
+        auto existing = std::lower_bound(
+            obj.ec_undo.begin(), obj.ec_undo.end(), seq,
+            [](const EcUndoRecord& u, uint64_t s) { return u.seq < s; }
+        );
+        if (existing != obj.ec_undo.end() && existing->seq == seq) {
+            // Multi-run continuation or compacted duplicate
+            bool dup_run = false;
+            for (const auto& nr : existing->new_runs) {
+                if (nr.lba_au == rec.lba_au && nr.pba_au == rec.pba_au) {
+                    dup_run = true;
+                    break;
+                }
+            }
+            if (dup_run || (is_zero && existing->zero))
+                break;
+            urec = &(*existing);
+        } else {
+            EcUndoRecord fresh{};
+            fresh.seq = seq;
+            fresh.epoch = epoch;
+            fresh.write_set = ws;
+            fresh.lba_au = rec.lba_au;
+            fresh.write_gen = obj.cur_gen;
+            fresh.len_aus = rec.len_aus;
+            fresh.zero = is_zero;
+            urec = &(*obj.ec_undo.insert(existing, std::move(fresh)));
+        }
+
+        auto capture_old = [&](uint32_t olba, uint32_t opba, uint16_t olen,
+                               uint32_t obirth) {
+            urec->old_runs.push_back({olba, opba, olen, obirth});
+        };
+        if (is_zero) {
+            obj.live.clear_range(rec.lba_au, rec.len_aus, capture_old);
+        } else {
+            obj.live.set_range(
+                rec.lba_au, rec.len_aus, rec.pba_au, obj.cur_gen, capture_old
+            );
+            urec->new_runs.push_back(
+                {rec.lba_au, rec.pba_au, rec.len_aus, rec.data_hash}
+            );
+            const uint32_t run_end = rec.lba_au + rec.len_aus;
+            const uint32_t u_end = urec->lba_au + urec->len_aus;
+            if (run_end > u_end)
+                urec->len_aus = static_cast<uint16_t>(run_end - urec->lba_au);
+        }
+        break;
+    }
+    case MetaOp::EC_ROLLBACK: {
+        auto it = objects_.find(rec.obj_id);
+        if (it != objects_.end()) {
+            auto& obj = it->second;
+            auto uit = std::lower_bound(
+                obj.ec_undo.begin(), obj.ec_undo.end(), rec.aux0,
+                [](const EcUndoRecord& u, uint64_t s) { return u.seq < s; }
+            );
+            if (uit != obj.ec_undo.end() && uit->seq == rec.aux0) {
+                auto urec = std::move(*uit);
+                obj.ec_undo.erase(uit);
+                obj.live.clear_range(
+                    urec.lba_au, urec.len_aus,
+                    [](uint32_t, uint32_t, uint16_t, uint32_t) {}
+                );
+                for (const auto& oldr : urec.old_runs) {
+                    obj.live.set_range(
+                        oldr.lba_au, oldr.len_aus, oldr.pba_au, oldr.birth_gen,
+                        [](uint32_t, uint32_t, uint16_t, uint32_t) {}
+                    );
+                }
+            }
+        }
+        break;
+    }
+    case MetaOp::EC_TRIM_UNDO: {
+        auto& obj = ensure_obj(rec.obj_id, 1);
+        if (rec.aux0 > obj.ec_trimmed_seq) {
+            obj.ec_trimmed_seq = rec.aux0;
+            obj.ec_written_trimmed_seq = rec.aux0;
+            obj.ec_durable_trimmed_seq = rec.aux0;
+            while (!obj.ec_undo.empty() &&
+                   obj.ec_undo.front().seq <= rec.aux0) {
+                const auto& u = obj.ec_undo.front();
+                const uint32_t death_gen = u.write_gen;
+                auto snap_ub = std::lower_bound(
+                    obj.alive_snaps.begin(), obj.alive_snaps.end(), death_gen
+                );
+                for (const auto& oldr : u.old_runs) {
+                    if (snap_ub != obj.alive_snaps.begin()) {
+                        const uint32_t cover_snap = *(snap_ub - 1);
+                        if (cover_snap >= oldr.birth_gen) {
+                            for (uint16_t i = 0; i < oldr.len_aus; ++i) {
+                                obj.history.insert(
+                                    oldr.lba_au + i, oldr.pba_au + i,
+                                    oldr.birth_gen, death_gen
+                                );
+                                obj.deadlists[cover_snap].push_back(
+                                    {oldr.lba_au + i, oldr.pba_au + i,
+                                     oldr.birth_gen, death_gen}
+                                );
+                            }
+                        }
+                    }
+                }
+                obj.ec_undo.pop_front();
+            }
+        }
+        break;
+    }
     case MetaOp::LINK_NEXT_SEG:
     case MetaOp::OBJ_META:
         break;
@@ -254,6 +378,10 @@ Store::Impl::replay_meta_log(rawio::Queue& q, const Superblock& sb) {
         case MetaOp::PUT:
         case MetaOp::COMPACT_LIVE:
             return retain_range(rec.pba_au, rec.len_aus);
+        case MetaOp::EC_PUT_UNDO:
+            if (rec.flags & kEcUndoFlagZero)
+                return true;
+            return retain_range(rec.pba_au, rec.len_aus);
         case MetaOp::COMPACT_HIST:
             return retain_range(rec.pba_au, 1);
         default:
@@ -273,7 +401,9 @@ Store::Impl::replay_meta_log(rawio::Queue& q, const Superblock& sb) {
                 if (op == MetaOp::PUT && rec.data_hash != 0) {
                     applied_puts.emplace_back(b.lsn, rec);
                 }
-                if (op == MetaOp::PUT || op == MetaOp::COMPACT_LIVE) {
+                if (op == MetaOp::PUT || op == MetaOp::COMPACT_LIVE ||
+                    (op == MetaOp::EC_PUT_UNDO &&
+                     !(rec.flags & kEcUndoFlagZero))) {
                     for (uint16_t i = 0; i < rec.len_aus; ++i) {
                         latest_pba_lsn[rec.pba_au + i] = b.lsn;
                     }
@@ -529,7 +659,14 @@ Store::Impl::replay_meta_log(rawio::Queue& q, const Superblock& sb) {
         compact_bytes_ += obj.compact_bytes();
     }
 
-    if (durable_gap_detected && compact_bytes_ > 0)
+    bool has_ec_state = false;
+    for (const auto& [_, obj] : objects_) {
+        if (!obj.ec_undo.empty() || obj.ec_trimmed_seq > 0) {
+            has_ec_state = true;
+            break;
+        }
+    }
+    if (durable_gap_detected && (compact_bytes_ > 0 || has_ec_state))
         co_return false;
 
     if ((stopped_on_corrupt_block || truncated_suffix) &&
@@ -651,6 +788,12 @@ void Store::Impl::rebuild_allocator_from_ram() {
             mark_recovered_range(pba, 1);
             record_align(pba, 1);
         });
+        for (const auto& u : obj.ec_undo) {
+            for (const auto& oldr : u.old_runs) {
+                mark_recovered_range(oldr.pba_au, oldr.len_aus);
+                record_align(oldr.pba_au, oldr.len_aus);
+            }
+        }
     }
 
     for (uint32_t s = 0; s < total_segments_; ++s) {

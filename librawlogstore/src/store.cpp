@@ -901,7 +901,7 @@ Store::Impl::try_delete_object(uint32_t obj_id, bool require_pristine) {
                 }
             }
             if (!obj.meta.blob.empty() || obj.cur_gen || obj.compact_bytes() ||
-                has_overlay)
+                !obj.ec_undo.empty() || obj.ec_trimmed_seq || has_overlay)
                 return TryStatus::Error;
         }
         obj.live.for_each_live([&](uint32_t, uint32_t pba, uint16_t len,
@@ -911,6 +911,11 @@ Store::Impl::try_delete_object(uint32_t obj_id, bool require_pristine) {
         obj.history.for_each([&](uint32_t, uint32_t pba, uint32_t, uint32_t) {
             quarantine_run(pba, 1, active_staging_);
         });
+        for (const auto& u : obj.ec_undo) {
+            for (const auto& oldr : u.old_runs) {
+                quarantine_run(oldr.pba_au, oldr.len_aus, active_staging_);
+            }
+        }
         compact_bytes_ -= obj.compact_bytes();
         objects_.erase(it);
 
