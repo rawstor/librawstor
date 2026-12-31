@@ -242,6 +242,9 @@ public:
     // raise the next ballot above them, saving a refused prepare.
     void observe(const Ballot& ballot) noexcept {
         _counter = std::max(_counter, ballot.counter);
+        if (_next && !(ballot < *_next)) {
+            _next.reset();
+        }
     }
 
     // The transport and this proposer must outlive the returned task.
