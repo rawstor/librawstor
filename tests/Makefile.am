@@ -64,7 +64,8 @@ test_all_SOURCES = main.cpp \
 
 if WITH_LIBXXHASH
 AM_CXXFLAGS += -I$(top_srcdir)/librawlogstore/include
-test_all_SOURCES += test_raw_backend.cpp
+test_all_SOURCES += test_raw_backend.cpp \
+                    test_ec_ost.cpp
 endif
 
 # Object::create_version()/version_remove()'s real MDS+OST wire path
