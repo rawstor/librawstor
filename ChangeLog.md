@@ -65,6 +65,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A mirror resync retries a rejoin refused for a higher ballot instead of discarding a completed copy.
 - Short-lived writable sessions preserve recovery lease observations so a crashed resync owner can expire across repeated opens.
 - Recovery leases expire crashed resync owners despite other writers' register traffic; upgrade clients, OSTs and MDS together and rebuild API consumers.
 - A new writer follows an active mirror resync instead of replacing its owner and interrupting the copy.

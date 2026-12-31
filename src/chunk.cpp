@@ -3940,7 +3940,9 @@ Chunk::_record(bool bump, size_t joining, bool* joined, bool renew) {
         return r == nullptr ||
                (_state(r->member()) != MemberState::SYNCING && !r->heal());
     };
+    size_t refusals = 0;
     for (;;) {
+        bool publish = false;
         std::vector<size_t> targets, leaving;
         std::vector<bool> accepting(_members.size(), false);
         std::vector<bool> present(_members.size(), false);
@@ -4032,7 +4034,7 @@ Chunk::_record(bool bump, size_t joining, bool* joined, bool renew) {
                     if (!joining || joiner_votes) {
                         co_return;
                     }
-                    break;
+                    publish = true;
                 }
             }
             for (size_t i : failed) {
@@ -4040,27 +4042,43 @@ Chunk::_record(bool bump, size_t joining, bool* joined, bool renew) {
                 _members[i].reachable = false;
             }
         }
+        if (publish) {
+            // A higher promise is a register conflict, not a failed copy.
+            // Re-decide above it before publishing the completed rejoin.
+            const auto decided = c.proposer().decided();
+            std::vector<bool> accepting(_members.size(), false);
+            accepting[joiner] = true;
+            RegisterTransport transport{
+                *this, accepting, std::vector<bool>(_members.size(), false)
+            };
+            bool taken = false;
+            bool retry = false;
+            try {
+                const auto reply = co_await transport.accept(
+                    joiner, *decided, configuration, {}
+                );
+                taken = reply.ok;
+                if (!taken && *decided < reply.state.promised() &&
+                    refusals < 16) {
+                    c.proposer().observe(reply.state.promised());
+                    c.proposer().observe(reply.state.accepted());
+                    ++refusals;
+                    retry = true;
+                }
+            } catch (const std::system_error&) {
+            }
+            if (retry) {
+                co_await transport.backoff(refusals);
+                continue;
+            }
+            if (!taken && joined != nullptr) {
+                *joined = false;
+            }
+            co_return;
+        }
         ++configuration.config.epoch;
         begin_sync_set(configuration.config);
         bump = true;
-    }
-
-    // The joining member accepts the decision it missed, under the ballot
-    // it was decided with. If it does not, the caller drops it again.
-    const auto decided = c.proposer().decided();
-    std::vector<bool> accepting(_members.size(), false);
-    accepting[joiner] = true;
-    RegisterTransport transport{
-        *this, accepting, std::vector<bool>(_members.size(), false)
-    };
-    bool taken = false;
-    try {
-        taken =
-            (co_await transport.accept(joiner, *decided, configuration, {})).ok;
-    } catch (const std::system_error&) {
-    }
-    if (!taken && joined != nullptr) {
-        *joined = false;
     }
 }
 

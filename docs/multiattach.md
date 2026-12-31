@@ -266,9 +266,13 @@ and the writer its owner and moves the epoch; the rejoin names it in-sync
 again with a new `sync_id`. The member takes the rejoin decision after the
 in-sync members and the writer have moved to its epoch (the writer teaches
 it the decided value under the decision's own ballot), so the writes the
-writer duplicates onto the member are never stamped below it. A chunk
-without a majority among its in-sync members lets the member take part in
-the decision itself; no write goes on then.
+writer duplicates onto the member are never stamped below it. If that member
+refuses because it promised a higher ballot, the writer observes the promise
+and re-decides the rejoin above it, with bounded retries and backoff. Observing
+a promise at or above the proposer's reserved ballot invalidates that reservation
+so the next decision prepares a new ballot. An unreachable member or an exhausted
+retry budget is excluded instead. A chunk without a majority among its in-sync
+members lets the member take part in the decision itself; no write goes on then.
 
 `rawstor-ost` applies both requests to the copy it is, on its one
 location; multiple locations are rejected at startup

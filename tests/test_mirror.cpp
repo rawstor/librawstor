@@ -2117,6 +2117,105 @@ TEST(MirrorResyncTest, member_refusing_its_rejoin_is_excluded_again) {
     object_close_clean(queue, object);
 }
 
+TEST(MirrorResyncTest, a_higher_promise_does_not_discard_a_completed_resync) {
+    struct ScopedOpts {
+        ScopedOpts() {
+            RawstorOpts opts{};
+            opts.mirror_probe_interval = 60000;
+            rawstor_opts_initialize(&opts);
+        }
+        ~ScopedOpts() { rawstor_opts_initialize(nullptr); }
+    } opts;
+
+    Queue queue(16);
+    Members members(3, "00000000-0000-7000-8000-000000000115");
+    RawstorObjectSpec spec{};
+    spec.size = 4096;
+    spec.width = 3;
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+    rawstor::tests::Configuration fresh{};
+    fresh.config.epoch = 2;
+    fresh.config.sync_history[0] = 0x1111111111111111ull;
+    fresh.config.sync_history[1] = 0x2222222222222222ull;
+    ASSERT_EQ(target_set_config(queue, members.target(0), fresh), 0);
+    ASSERT_EQ(target_set_config(queue, members.target(2), fresh), 0);
+
+    rawstor::tests::Server server(8814, 256);
+    RawstorFrameMetaPayload stale{};
+    stale.size = spec.size;
+    stale.width = 3;
+    stale.member_role = RAWSTOR_MEMBER_DATA;
+    stale.state = RAWSTOR_OBJECT_SYNC_STATE_CLEAN;
+    stale.config.epoch = 1;
+    stale.config.sync_history[0] = fresh.config.sync_history[1];
+    stale.config.role = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+    auto session = std::make_unique<rawstor::tests::Session>(server);
+    session->cmd_meta(RAWSTOR_MAGIC, 0, 0, stale);
+    session->cmd_set_object(RAWSTOR_MAGIC, 1, 0);
+    session->cmd_meta(RAWSTOR_MAGIC, 2, 0, stale);
+    session->cmd_sync_prepare(RAWSTOR_MAGIC, 3, 0, stale);
+    auto syncing = stale;
+    syncing.config.role = RAWSTOR_OBJECT_MEMBER_SYNCING;
+    session->cmd_sync_accept(RAWSTOR_MAGIC, 5, 0, syncing);
+    session->cmd_write_zeroes(RAWSTOR_MAGIC, 7, spec.size);
+    session->cmd_flush(RAWSTOR_MAGIC, 8, 0);
+
+    // Another proposer promised the joiner a higher ballot after the other
+    // voters decided the rejoin. The protected copy itself is complete.
+    std::atomic<bool> refused{false};
+    RawstorObjectBallot first{};
+    session->cmd_meta(RAWSTOR_MAGIC, 9, 0, syncing);
+    server.read(
+        "first rejoin SYNC_ACCEPT <<<", sizeof(RawstorFrameSyncPropose),
+        [&](const void* data) {
+            first = static_cast<const RawstorFrameSyncPropose*>(data)
+                        ->payload.ballot;
+            refused = true;
+        }
+    );
+    auto promised = syncing;
+    promised.promised = {100, 9};
+    session->cmd_sync_response(
+        RAWSTOR_CMD_SYNC_ACCEPT, RAWSTOR_MAGIC, 10, 0, false, promised
+    );
+    std::atomic<bool> rejoined{false};
+    session->cmd_meta(RAWSTOR_MAGIC, 11, 0, promised);
+    server.read(
+        "retried rejoin SYNC_ACCEPT <<<", sizeof(RawstorFrameSyncPropose),
+        [&](const void* data) {
+            const auto& request =
+                static_cast<const RawstorFrameSyncPropose*>(data)->payload;
+            EXPECT_GT(request.ballot.counter, promised.promised.counter);
+            EXPECT_EQ(request.config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+            EXPECT_EQ(request.config.resync_owner, 0u);
+            rejoined = true;
+        }
+    );
+    auto final_meta = stale;
+    final_meta.config.role = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+    session->cmd_sync_response(
+        RAWSTOR_CMD_SYNC_ACCEPT, RAWSTOR_MAGIC, 12, 0, true, final_meta
+    );
+    session->cmd_leave(RAWSTOR_MAGIC, 13, 0);
+
+    const std::string target =
+        members.target(0) + "," + rawstor::tests::loc("ost", 8814) +
+        "/00000000-0000-7000-8000-000000000115," + members.target(2);
+    RawstorObject* object = nullptr;
+    ASSERT_EQ(target_open(queue, target, &object), 0);
+    const auto until =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!rejoined && std::chrono::steady_clock::now() < until) {
+        rawio_wait_timeout(queue, 10);
+    }
+    EXPECT_TRUE(refused);
+    if (refused) {
+        EXPECT_LT(first.counter, promised.promised.counter);
+    }
+    EXPECT_TRUE(rejoined);
+    object_close_clean(queue, object);
+}
+
 // Another writer decides a new configuration (here: it excludes the third
 // member) while this one has the object open. This writer's next write is
 // refused for its old epoch; it takes the decision over and writes to the

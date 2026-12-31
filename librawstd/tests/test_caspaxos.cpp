@@ -199,6 +199,7 @@ TEST(CasPaxosProposerTest, decides_and_then_skips_prepare) {
     IntProposer proposer(1, 3);
     EXPECT_EQ(proposer.change(transport, increment).get(), 1);
     EXPECT_EQ(transport.prepares, 3u);
+    proposer.observe(*proposer.decided());
     EXPECT_EQ(proposer.change(transport, increment).get(), 2);
     EXPECT_EQ(transport.prepares, 3u);
     EXPECT_EQ(transport.accepts, 6u);
@@ -239,6 +240,23 @@ TEST(CasPaxosProposerTest, observed_counter_saves_a_refused_prepare) {
     for (const auto& state : transport.states) {
         EXPECT_GT(state.accepted(), (Ballot{7, 9}));
     }
+}
+
+TEST(
+    CasPaxosProposerTest, a_higher_observed_promise_invalidates_the_reservation
+) {
+    MemoryTransport transport;
+    transport.unavailable[2] = true;
+    IntProposer proposer(1, 3);
+    EXPECT_EQ(proposer.change(transport, increment).get(), 1);
+    transport.unavailable[2] = false;
+    ASSERT_TRUE(transport.states[2].prepare({100, 9}));
+    proposer.observe(transport.states[2].promised());
+
+    EXPECT_EQ(proposer.change(transport, increment).get(), 2);
+    EXPECT_EQ(transport.prepares, 6u);
+    EXPECT_EQ(transport.states[2].value(), 2);
+    EXPECT_GT(transport.states[2].accepted(), (Ballot{100, 9}));
 }
 
 TEST(
