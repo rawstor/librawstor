@@ -368,6 +368,39 @@ Store::Impl::FilteredMetaSeg Store::Impl::parse_and_filter_meta_seg(
                 check_pba_in_live_or_hist(oit->second, rec.lba_au, rec.pba_au);
                 break;
             }
+            case MetaOp::EC_PUT_UNDO: {
+                auto oit = objects_.find(rec.obj_id);
+                if (oit == objects_.end())
+                    break;
+                const auto& obj = oit->second;
+                auto uit = std::lower_bound(
+                    obj.ec_undo.begin(), obj.ec_undo.end(), rec.aux0,
+                    [](const EcUndoRecord& u, uint64_t s) { return u.seq < s; }
+                );
+                const bool in_undo =
+                    (uit != obj.ec_undo.end() && uit->seq == rec.aux0);
+                if (in_undo) {
+                    MetaRecord pr = rec;
+                    pr.flags |= kEcUndoFlagCompacted;
+                    keep_recs.push_back(pr);
+                } else if (!(rec.flags & kEcUndoFlagZero)) {
+                    for (uint16_t i = 0; i < rec.len_aus; ++i) {
+                        check_pba_in_live_or_hist(
+                            obj, rec.lba_au + i, rec.pba_au + i
+                        );
+                    }
+                }
+                break;
+            }
+            case MetaOp::EC_TRIM_UNDO: {
+                auto oit = objects_.find(rec.obj_id);
+                if (oit != objects_.end() &&
+                    oit->second.ec_trimmed_seq == rec.aux0) {
+                    keep_recs.push_back(rec);
+                }
+                break;
+            }
+            case MetaOp::EC_ROLLBACK:
             case MetaOp::SNAP_DELETE:
             case MetaOp::OBJ_DELETE:
             case MetaOp::LINK_NEXT_SEG:

@@ -222,6 +222,28 @@ struct Store::Impl {
         uint16_t len_aus, uint64_t snap_gen = gen_infinity
     );
 
+    rawstd::Task<bool> ec_put(
+        rawio::Queue& q, uint32_t obj_id, uint32_t lba_au, const void* buf,
+        uint16_t len_aus, uint32_t epoch, uint64_t seq, uint32_t write_set,
+        bool zero_data = false, uint64_t* sequence = nullptr
+    );
+    rawstd::Task<bool> ec_put_xor(
+        rawio::Queue& q, uint32_t obj_id, uint32_t lba_au,
+        const void* delta_buf, uint16_t len_aus, uint32_t epoch, uint64_t seq,
+        uint32_t write_set, uint64_t* sequence = nullptr
+    );
+    rawstd::Task<bool> ec_put_swap_delta(
+        rawio::Queue& q, uint32_t obj_id, uint32_t lba_au, const void* new_buf,
+        void* out_delta_buf, uint16_t len_aus, uint32_t epoch, uint64_t seq,
+        uint32_t write_set, bool zero_data = false, uint64_t* sequence = nullptr
+    );
+    rawstd::Task<bool>
+    ec_rollback(rawio::Queue& q, uint32_t obj_id, uint32_t epoch, uint64_t seq);
+    rawstd::Task<bool> ec_trim_undo(
+        rawio::Queue& q, uint32_t obj_id, uint32_t epoch, uint64_t trimmed_seq
+    );
+    bool ec_list_undo(uint32_t obj_id, EcUndoState& out) const;
+
     // Linear RO snapshots
     rawstd::Task<bool>
     create_snapshot(rawio::Queue& q, uint32_t obj_id, uint64_t& out_snap_gen);
@@ -525,11 +547,41 @@ struct Store::Impl {
         uint64_t lsn = 0;
     };
 
+    struct EcUndoOldRun {
+        uint32_t lba_au = 0;
+        uint32_t pba_au = invalid_pba;
+        uint16_t len_aus = 0;
+        uint32_t birth_gen = 0;
+    };
+
+    struct EcUndoNewRun {
+        uint32_t lba_au = 0;
+        uint32_t pba_au = invalid_pba;
+        uint16_t len_aus = 0;
+        uint64_t data_hash = 0;
+    };
+
+    struct EcUndoRecord {
+        uint64_t seq = 0;
+        uint32_t epoch = 0;
+        uint32_t write_set = 0;
+        uint32_t lba_au = 0;
+        uint32_t write_gen = 0;
+        uint16_t len_aus = 0;
+        bool zero = false;
+        std::vector<EcUndoOldRun> old_runs;
+        std::vector<EcUndoNewRun> new_runs;
+    };
+
     struct ObjectState {
         uint32_t id = 0;
         uint32_t cur_gen = 0;
         uint64_t incarnation = 0;
         AdaptiveMap live;
+        uint64_t ec_trimmed_seq = 0;
+        uint64_t ec_written_trimmed_seq = 0;
+        uint64_t ec_durable_trimmed_seq = 0;
+        std::deque<EcUndoRecord> ec_undo; // strictly ascending seq
 
         bool contains(uint32_t lba, uint16_t count) const {
             return count && lba < live.size_aus() &&
@@ -546,7 +598,22 @@ struct Store::Impl {
             if (gen == gen_infinity ||
                 (current.pba != invalid_pba && current.birth_gen <= gen))
                 return current.pba;
-            return history.lookup(lba, gen);
+            uint32_t hpba = history.lookup(lba, gen);
+            if (hpba != invalid_pba)
+                return hpba;
+            // Untrimmed EC undo entries still hold overwritten old_runs before
+            // ec_trim_undo migrates them into history.
+            for (auto it = ec_undo.rbegin(); it != ec_undo.rend(); ++it) {
+                if (it->write_gen <= gen)
+                    continue;
+                for (const auto& oldr : it->old_runs) {
+                    if (oldr.birth_gen <= gen && lba >= oldr.lba_au &&
+                        lba < oldr.lba_au + oldr.len_aus) {
+                        return oldr.pba_au + (lba - oldr.lba_au);
+                    }
+                }
+            }
+            return invalid_pba;
         }
 
         uint64_t compact_bytes() const {
@@ -970,6 +1037,13 @@ struct Store::Impl {
     rawstd::Task<WriteResult> write_unaligned_bytes(
         rawio::Queue& q, uint32_t obj_id, uint64_t byte_off, const void* buf,
         size_t len, uint64_t expected_incarnation = 0
+    );
+    rawstd::Task<bool> ec_put_impl(
+        rawio::Queue& q, uint32_t obj_id, uint32_t lba_au, const void* buf,
+        uint16_t len_aus, uint32_t epoch, uint64_t seq, uint32_t write_set,
+        bool zero_data, uint64_t* sequence, WriteAction& action,
+        uint64_t expected_incarnation = 0, const void* xor_buf = nullptr,
+        const uint64_t* expected_rmw_gen = nullptr, bool* rmw_conflict = nullptr
     );
     rawstd::Task<WriteResult> write_large_direct_bytes(
         rawio::Queue& q, uint32_t obj_id, uint64_t byte_off, const void* buf,

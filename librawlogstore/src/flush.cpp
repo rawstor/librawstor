@@ -365,6 +365,12 @@ rawstd::Task<bool> Store::Impl::flush_wave(
                         post_open_rollover_fence_ = false;
                 }
                 durable_lsn_ = barrier_lsn;
+                for (auto& [oid, obj] : objects_) {
+                    if (obj.ec_written_trimmed_seq >
+                        obj.ec_durable_trimmed_seq) {
+                        obj.ec_durable_trimmed_seq = obj.ec_written_trimmed_seq;
+                    }
+                }
                 uint64_t prev_flushed =
                     flushed_seq_.load(std::memory_order_relaxed);
                 if (written_seq_ > prev_flushed) {
@@ -563,6 +569,17 @@ rawstd::Task<bool> Store::Impl::flush_wave(
                     if (it != objects_.end())
                         it->second.meta.lsn = value.lsn;
                 }
+                // A newer trim can be staged while this batch is in flight.
+                // Only a submitted record can become durable at a barrier.
+                for (const auto& rec : flushing.meta) {
+                    if (rec.op != static_cast<uint8_t>(MetaOp::EC_TRIM_UNDO))
+                        continue;
+                    auto it = objects_.find(rec.obj_id);
+                    if (it != objects_.end()) {
+                        auto& written = it->second.ec_written_trimmed_seq;
+                        written = std::max<uint64_t>(written, rec.aux0);
+                    }
+                }
                 flushing.clear();
                 retry_flushing_idx_ = -1;
                 stats_.meta_batches++;
@@ -576,6 +593,13 @@ rawstd::Task<bool> Store::Impl::flush_wave(
                             post_open_rollover_fence_ = false;
                     }
                     durable_lsn_ = batch_lsn;
+                    for (auto& [oid, obj] : objects_) {
+                        if (obj.ec_written_trimmed_seq >
+                            obj.ec_durable_trimmed_seq) {
+                            obj.ec_durable_trimmed_seq =
+                                obj.ec_written_trimmed_seq;
+                        }
+                    }
                     uint64_t prev_flushed =
                         flushed_seq_.load(std::memory_order_relaxed);
                     if (written_seq_ > prev_flushed) {

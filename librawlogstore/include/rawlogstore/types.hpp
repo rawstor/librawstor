@@ -79,12 +79,22 @@ enum class MetaOp : uint8_t {
                        // meta compaction
     LINK_NEXT_SEG = 8, // End of current META segment: aux0 = next_meta_seg_id
     DISCARD = 9,       // Unmap/trim logical range: (obj, lba, len)
-    OBJ_META = 10, // Per-chunk metadata blob (stored in batch_flag_obj_meta)
+    OBJ_META = 10,    // Per-chunk metadata blob (stored in batch_flag_obj_meta)
+    EC_PUT_UNDO = 11, // Optimistic RoW EC write: (obj, lba, pba, len,
+                      // aux0=seq, aux1=(epoch<<32)|write_set, data_hash)
+    EC_ROLLBACK = 12, // O(1) CoW rollback of tail seq: (obj, aux0=seq,
+                      // aux1=epoch)
+    EC_TRIM_UNDO = 13, // Persist cumulative trimmed_seq: (obj,
+                       // aux0=trimmed_seq, aux1=epoch)
 };
 
 // OBJ_CREATE is provisional until the corresponding OBJ_META is replayed.
 inline constexpr uint8_t create_requires_meta =
     1u << 1; // Bit 0 marks compacted creates.
+
+// Flags in MetaRecord::flags for MetaOp::EC_PUT_UNDO
+static constexpr uint8_t kEcUndoFlagCompacted = 1u << 0;
+static constexpr uint8_t kEcUndoFlagZero = 1u << 1;
 
 // Batch flags in MetaBatchHeader::flags
 static constexpr uint32_t batch_flag_normal =

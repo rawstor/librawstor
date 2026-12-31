@@ -15,6 +15,20 @@
 
 namespace rawlog {
 
+struct EcUndoEntry {
+    uint64_t seq = 0;
+    uint32_t epoch = 0;
+    uint32_t write_set = 0;
+    uint32_t lba_au = 0;
+    uint16_t len_aus = 0;
+    bool zero = false;
+};
+
+struct EcUndoState {
+    uint64_t trimmed_seq = 0;
+    std::vector<EcUndoEntry> entries; // strictly ascending seq
+};
+
 enum class OpenStatus : uint8_t {
     Ok = 0,
     Unformatted,
@@ -136,6 +150,34 @@ public:
         rawio::Queue& q, uint32_t obj_id, uint32_t lba_au, void* buf,
         uint16_t len_aus, uint64_t snap_gen = gen_infinity
     );
+
+    // Versioned CoW rollback log primitives for EC:
+    // Optimistic RoW write that updates live[lba] immediately and pins old_pba
+    // until ec_trim_undo(obj_id, ..., >= seq). Idempotent on (epoch, seq).
+    rawstd::Task<bool> ec_put(
+        rawio::Queue& q, uint32_t obj_id, uint32_t lba_au, const void* buf,
+        uint16_t len_aus, uint32_t epoch, uint64_t seq, uint32_t write_set,
+        bool zero_data = false, uint64_t* sequence = nullptr
+    );
+    rawstd::Task<bool> ec_put_xor(
+        rawio::Queue& q, uint32_t obj_id, uint32_t lba_au,
+        const void* delta_buf, uint16_t len_aus, uint32_t epoch, uint64_t seq,
+        uint32_t write_set, uint64_t* sequence = nullptr
+    );
+    // Atomic read-old + compute delta (D_old ^ D_new) + stage D_new in one RPC
+    // for 1.5-RTT overlapped EC partial-stripe RMW
+    // (RAWSTOR_EC_FLAG_SWAP_DELTA).
+    rawstd::Task<bool> ec_put_swap_delta(
+        rawio::Queue& q, uint32_t obj_id, uint32_t lba_au, const void* new_buf,
+        void* out_delta_buf, uint16_t len_aus, uint32_t epoch, uint64_t seq,
+        uint32_t write_set, bool zero_data = false, uint64_t* sequence = nullptr
+    );
+    rawstd::Task<bool>
+    ec_rollback(rawio::Queue& q, uint32_t obj_id, uint32_t epoch, uint64_t seq);
+    rawstd::Task<bool> ec_trim_undo(
+        rawio::Queue& q, uint32_t obj_id, uint32_t epoch, uint64_t trimmed_seq
+    );
+    bool ec_list_undo(uint32_t obj_id, EcUndoState& out) const;
 
     // Linear RO snapshots (O(1) create, ZFS-style birth_gen/death_gen +
     // deadlist delete). Generations are local to one object lifetime.
