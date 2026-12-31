@@ -1513,7 +1513,8 @@ struct RecoveryLeaseObservation {
 RecoveryLeaseObservation observe_recovery(
     const RawstdUUID& account, const RawstdUUID& id, uint64_t offset,
     const std::vector<rawstd::URI>& locations, size_t member,
-    const RawstorObjectConfig& config, RawstorObjectBallot ballot
+    const RawstorObjectConfig& config, RawstorObjectBallot ballot,
+    bool authoritative = false
 ) {
     using Key =
         std::tuple<std::string, uint64_t, std::vector<std::string>, uint64_t>;
@@ -1559,7 +1560,7 @@ RecoveryLeaseObservation observe_recovery(
         const auto accepted = std::pair(ballot.counter, ballot.proposer);
         const auto previous =
             std::pair(recorded.ballot.counter, recorded.ballot.proposer);
-        if (member != recorded.member ||
+        if (authoritative || member != recorded.member ||
             (sample.owner != recorded.owner && accepted > previous) ||
             (sample.owner == recorded.owner &&
              sample.renewal > recorded.renewal)) {
@@ -5497,15 +5498,14 @@ rawstd::Task<bool> Chunk::_exclude_syncing(
         );
     } catch (const std::system_error& e) {
         if (expired && e.code().value() == ESTALE) {
-            // A final renewal can reach only a different copy before its
-            // owner dies. Observe it once rather than repeatedly expiring
-            // the older marker still returned by the first source.
+            // The register's selected marker starts a fresh lease wait,
+            // even below a cached partial renewal whose only holder failed.
             auto renewed = *expired;
             renewed.resync_owner = transport.observed_owner;
             renewed.resync_renewal = transport.observed_renewal;
             observe_recovery(
                 _owner, _id, _offset, locations(), idx, renewed,
-                transport.observed_ballot
+                transport.observed_ballot, true
             );
             co_return false;
         }

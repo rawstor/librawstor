@@ -2813,6 +2813,76 @@ TEST(
     object_close_clean(f.queue, f.object);
 }
 
+TEST(
+    MirrorResyncTest, a_partial_renewal_can_expire_after_its_only_holder_fails
+) {
+    ScopedLease lease(20, 200);
+    Queue queue(16);
+    Members members(5, "00000000-0000-7000-8000-000000000114");
+    RawstorObjectSpec spec{};
+    spec.size = 1 << 20;
+    spec.width = 5;
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+    RawstorObject* object = nullptr;
+    ASSERT_EQ(target_open(queue, members.target_all(), &object), 0);
+    const std::string first = "first";
+    object_write(queue, object, first.data(), first.size(), 0, 0);
+    object_close_clean(queue, object);
+
+    RawstorObjectMeta before{};
+    ASSERT_EQ(target_meta(queue, members.target(0), &before), 0);
+    rawstor::tests::Configuration copying = before.config;
+    ++copying.config.epoch;
+    copying.config.resync_owner = 0x77;
+    copying.roles.assign(5, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    copying.roles[4] = RAWSTOR_OBJECT_MEMBER_SYNCING;
+    for (size_t i = 0; i < 5; ++i) {
+        ASSERT_EQ(target_set_config(queue, members.target(i), copying, i), 0);
+    }
+    auto last = copying;
+    ++last.config.resync_renewal;
+    ASSERT_EQ(target_set_config(queue, members.target(0), last, 0), 0);
+
+    // The short open observes the partial renewal without publishing it.
+    ASSERT_EQ(target_open(queue, members.target_all(), &object), 0);
+    object_close_clean(queue, object);
+    RawstorObjectMeta partial{};
+    ASSERT_EQ(target_meta(queue, members.target(0), &partial), 0);
+    ASSERT_EQ(partial.config.resync_renewal, last.config.resync_renewal);
+    for (size_t i = 1; i < 4; ++i) {
+        RawstorObjectMeta older{};
+        ASSERT_EQ(target_meta(queue, members.target(i), &older), 0);
+        ASSERT_EQ(older.config.resync_owner, copying.config.resync_owner);
+        ASSERT_EQ(older.config.resync_renewal, copying.config.resync_renewal);
+    }
+    members.drop(0);
+
+    // The cached renewal is now old enough to expire, but the surviving
+    // quorum carries the earlier marker. It must receive a fresh lease wait.
+    const auto expired_at =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+    while (std::chrono::steady_clock::now() < expired_at) {
+        rawio_wait_timeout(queue, 10);
+    }
+    ASSERT_EQ(target_open(queue, members.target_all(), &object), 0);
+    RawstorObjectMeta current{};
+    ASSERT_EQ(target_meta(queue, members.target(1), &current), 0);
+    EXPECT_EQ(current.config.resync_owner, copying.config.resync_owner);
+
+    const auto until =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    do {
+        ASSERT_EQ(target_meta(queue, members.target(1), &current), 0);
+        if (current.config.resync_owner == 0) {
+            break;
+        }
+        rawio_wait_timeout(queue, 10);
+    } while (std::chrono::steady_clock::now() < until);
+    EXPECT_EQ(current.config.resync_owner, 0u);
+    EXPECT_GT(current.config.epoch, copying.config.epoch);
+    object_close_clean(queue, object);
+}
+
 // A resync that renews itself within the lease is left alone.
 TEST(MirrorResyncTest, renewed_foreign_resync_is_not_released) {
     ScopedLease lease(50, 300);

@@ -423,6 +423,9 @@ replaced by a new heal at a higher epoch without excluding the copy.
   sync-set identity; they retain timing evidence, not sessions or queues.
   Eviction, allocation failure or a new process conservatively starts a fresh
   lease wait. Cached evidence never bypasses the register's owner/renewal check.
+  A different marker selected by that check replaces the cached observation
+  and starts a fresh lease wait, even if its renewal counter is lower: a partial
+  renewal may have disappeared with its only holder.
 - An owner that closes before the rejoin, or whose resync ends for any other
   reason without one, takes the same decision when it closes, so that no
   writer goes on duplicating for a resync nobody runs. The decision is made only if the register still names the
