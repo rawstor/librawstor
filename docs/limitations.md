@@ -7,13 +7,17 @@ deciding how to deploy.
 
 ## Data safety and mirroring
 
-- **No writer exclusivity.** Several writer processes may open one mirrored
-  object (multi-attach) and nothing refuses a second one: there is no lease or
-  exclusive open, so a guest that must not be attached twice has to be
-  protected by the caller. Inside one process the object may be open several
-  times, for example by every virtqueue of a multiqueue device; those opens
-  act as one writer. See [Mirroring](mirroring.md#model-and-assumptions) and
-  [Multi-attach](multiattach.md).
+- **Writer exclusivity requires an explicit single-chunk OST open.**
+  `RAWSTOR_EXCLUSIVE_WRITER` excludes competing writers on a fixed OST
+  placement ([Exclusive writer](multiattach.md#exclusive-writer-for-an-append-allocator)).
+  Use `rawstor_object_open_writer_queue()` to share one exclusive writer.
+  An automatic reconnect needs a live matching grant or the two-second
+  disconnect grace. After grant loss, reopen and recover the cursor.
+  Ordinary multi-attach remains the default, so a guest that must not be
+  attached twice needs coordination by the caller. There is no forced
+  takeover of live writer sessions. Inside one process ordinary opens, for
+  example by every virtqueue of a multiqueue device, act as one writer.
+  See [Mirroring](mirroring.md#model-and-assumptions).
 - **The degrade-barrier window.** Without a durable data write per request,
   there is a short window between an acknowledged write and the durable
   exclusion of a failed member. If an OST crash that loses acknowledged writes

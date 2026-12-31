@@ -7,6 +7,7 @@
 #ifndef RAWSTOR_OBJECT_H
 #define RAWSTOR_OBJECT_H
 
+#include <rawstor/rawio.h>
 #include <rawstor/rawstor.h>
 
 #include <sys/types.h>
@@ -318,6 +319,38 @@ int rawstor_object_write_zeroes(
  * @see rawstor_object_pwritev
  */
 int rawstor_object_flush(
+    RawstorObject* object, int (*cb)(ssize_t result, void* data), void* data
+) RAWSTOR_NOEXCEPT;
+
+/**
+ * Upgrade a live RAWSTOR_READONLY handle to RAWSTOR_EXCLUSIVE_WRITER.
+ * One OST-backed chunk, including mirrors. A competing writer yields
+ * -EBUSY. Recover the allocation cursor after a successful acquisition.
+ *
+ * Both transitions drain prior operations. Wait for the callback before
+ * submitting more I/O. On failure the handle is read-only, or returns
+ * -ESTALE if the reader could not be restored. Close it in either case
+ * if the release failed. Same callback and submission rules as flush.
+ */
+int rawstor_object_acquire_writer(
+    RawstorObject* object, int (*cb)(ssize_t result, void* data), void* data
+) RAWSTOR_NOEXCEPT;
+
+/**
+ * Open another handle to the same exclusive writer on @p queue.
+ * Submit on the destination queue's thread. Keep @p writer open and
+ * in exclusive mode until completion. The new handle has its own I/O
+ * and flush barrier. Closing or releasing either handle leaves the other
+ * writable. A lost grant cannot be acquired by this call.
+ * Same callback and output rules as rawstor_target_open().
+ */
+int rawstor_object_open_writer_queue(
+    RawIOQueue* queue, RawstorObject* writer, RawstorObject** object,
+    int (*cb)(ssize_t result, void* data), void* data
+) RAWSTOR_NOEXCEPT;
+
+/** Flush and relinquish this handle's write access, keeping a reader. */
+int rawstor_object_release_writer(
     RawstorObject* object, int (*cb)(ssize_t result, void* data), void* data
 ) RAWSTOR_NOEXCEPT;
 

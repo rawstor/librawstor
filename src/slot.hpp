@@ -103,7 +103,7 @@ private:
     // (_reconnect()) rebinds to the same chunk/version, not
     // silently back to the whole object's own live one.
     uint64_t _offset;
-    // The open flags (RAWSTOR_READONLY or 0) open() bound _id with --
+    // The open flags without the wire-only RESUME bit open() bound _id with --
     // carried alongside _id/_offset/_version_id for the same replay reason.
     int _flags;
     // Departure waits for the session's outstanding I/O before closing its
@@ -441,6 +441,7 @@ public:
         int flags, const RawstdUUID& version_id
     );
 
+    // The last exclusive connection retains its grant even when idle.
     // A server holding a session for a remote writer sets this: a dropped
     // connection is the usual way such a writer replaces a broken one, and
     // its replacement opens only after the server has seen the old
@@ -462,7 +463,7 @@ public:
     // each Backend's own -- see Backend::close()'s doc comment) --
     // callers that want a graceful async teardown must co_await this
     // themselves.
-    rawstd::Task<void> close();
+    rawstd::Task<void> close(std::unique_ptr<Slot>* reuse = nullptr);
 
     rawstd::Task<size_t>
     pread(void* buf, size_t size, uint64_t offset, uint64_t epoch);

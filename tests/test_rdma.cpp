@@ -240,6 +240,8 @@ void check_flush_prefix(
     ASSERT_EQ(rawstd_uuid7_init(&token), 0);
     ASSERT_EQ(rawstd_uuid_from_string(&id, object_id), 0);
     run(*control_queue, control->set_object(session, id, 0, RAWSTOR_READONLY));
+    const uint64_t epoch =
+        run(*control_queue, control->meta(id, 0)).front().config.epoch;
 
     std::array<unsigned char, 4096> first_data, seen{};
     first_data.fill(0x71);
@@ -259,7 +261,7 @@ void check_flush_prefix(
     do {
         EXPECT_EQ(
             run(*control_queue,
-                control->pread(seen.data(), seen.size(), first_offset, 0)),
+                control->pread(seen.data(), seen.size(), first_offset, epoch)),
             seen.size()
         );
     } while (seen != first_data && std::chrono::steady_clock::now() < deadline);

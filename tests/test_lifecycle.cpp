@@ -1,3 +1,4 @@
+#include "ost_server.hpp"
 #include "server.hpp"
 #include "session.hpp"
 #include "slot.hpp"
@@ -29,6 +30,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <memory>
 #include <string>
@@ -117,9 +119,9 @@ ssize_t object_close(rawio::Queue& queue, RawstorObject* object) {
 // shared by every other rawstor_target_*()/rawstor_object_close() call
 // above -- so this pumps `queue` itself instead, the same way
 // tests/test_chunk.cpp's own ChunkTest cases do.
-ssize_t object_pread(
+ssize_t object_io(
     rawio::Queue& queue, RawstorObject* object, void* buf, size_t size,
-    uint64_t offset
+    uint64_t offset, bool write = false
 ) {
     struct Result {
         size_t result = 0;
@@ -137,7 +139,9 @@ ssize_t object_pread(
         return 0;
     };
 
-    int res = rawstor_object_pread(object, buf, size, offset, cb, &r);
+    int res =
+        write ? rawstor_object_pwrite(object, buf, size, offset, true, cb, &r)
+              : rawstor_object_pread(object, buf, size, offset, cb, &r);
     if (res < 0) {
         return res;
     }
@@ -635,7 +639,7 @@ TEST(FileLifecycleTest, open_version_readonly_reaches_backend) {
     );
     EXPECT_EQ(target_open(*queue, target, RAWSTOR_READONLY, &object), 0);
     char head[6] = {};
-    EXPECT_EQ(object_pread(*queue, object, head, sizeof(head), 0), 6);
+    EXPECT_EQ(object_io(*queue, object, head, sizeof(head), 0), 6);
     EXPECT_EQ(std::string(head, 6), "before");
     EXPECT_EQ(object_close(*queue, object), 0);
 
@@ -675,7 +679,7 @@ TEST(FileLifecycleTest, create_is_zero_filled) {
     ASSERT_EQ(res, 0);
 
     std::vector<unsigned char> buf(size, 0xff);
-    ssize_t rres = object_pread(*queue, object, buf.data(), buf.size(), 0);
+    ssize_t rres = object_io(*queue, object, buf.data(), buf.size(), 0);
     EXPECT_EQ(rres, static_cast<ssize_t>(size));
     EXPECT_TRUE(std::all_of(buf.begin(), buf.end(), [](unsigned char c) {
         return c == 0;
@@ -1385,3 +1389,417 @@ TEST(OstLifecycleTest, create_at_spec_remove) {
 }
 
 } // unnamed namespace
+
+TEST(ExclusiveWriterTest, ost_serializes_writers_but_allows_readers) {
+    rawstor::tests::OstServer server(19872);
+    auto queue = rawio::Queue::create(16);
+    auto target = server.location() + "/00000000-0000-7000-8000-000000000006";
+    RawstorObjectSpec spec{};
+    spec.size = 1u << 20;
+    spec.width = 1;
+    ASSERT_EQ(target_create(*queue, target, spec), 0);
+    RawstorObject *writer = nullptr, *other = nullptr;
+    constexpr int exclusive = RAWSTOR_EXCLUSIVE_WRITER;
+    EXPECT_EQ(
+        target_open(*queue, target, exclusive | RAWSTOR_READONLY, &other),
+        -EINVAL
+    );
+    ASSERT_EQ(target_open(*queue, target, exclusive, &writer), 0);
+    EXPECT_EQ(target_open(*queue, target, exclusive, &other), -EBUSY);
+    EXPECT_EQ(target_open(*queue, target, 0, &other), -EBUSY);
+    ASSERT_EQ(target_open(*queue, target, RAWSTOR_READONLY, &other), 0);
+    std::vector<char> buf(4096, 'x');
+    ASSERT_EQ(object_io(*queue, writer, buf.data(), buf.size(), 0, true), 4096);
+    std::vector<char> readback(buf.size());
+    EXPECT_EQ(
+        object_io(*queue, other, readback.data(), readback.size(), 0), 4096
+    );
+    EXPECT_EQ(readback, buf);
+    EXPECT_EQ(object_close(*queue, other), 0);
+    EXPECT_EQ(object_close(*queue, writer), 0);
+    ASSERT_EQ(target_open(*queue, target, 0, &writer), 0);
+    EXPECT_EQ(target_open(*queue, target, exclusive, &other), -EBUSY);
+    ASSERT_EQ(target_open(*queue, target, 0, &other), 0);
+    EXPECT_EQ(object_close(*queue, other), 0);
+    EXPECT_EQ(object_close(*queue, writer), 0);
+    // Submit both before pumping either completion.
+    struct Open {
+        RawstorObject* object = nullptr;
+        ssize_t status = -EINPROGRESS;
+    } a, b;
+    for (auto* attempt : {&a, &b}) {
+        ASSERT_EQ(
+            rawstor_target_open(
+                queue.get(), target.c_str(), exclusive, &attempt->object,
+                [](ssize_t status, void* data) {
+                    static_cast<Open*>(data)->status = status;
+                    return 0;
+                },
+                attempt
+            ),
+            0
+        );
+    }
+    while (a.status == -EINPROGRESS || b.status == -EINPROGRESS) {
+        queue->wait_timeout(rawstor_opts_tcp_user_timeout());
+    }
+    if (a.status != 0) {
+        std::swap(a, b);
+    }
+    ASSERT_EQ(a.status, 0);
+    EXPECT_EQ(b.status, -EBUSY);
+    EXPECT_EQ(b.object, nullptr);
+    EXPECT_EQ(object_close(*queue, a.object), 0);
+}
+
+TEST(ExclusiveWriterTest, rejects_unsupported_placement_before_connecting) {
+    auto queue = rawio::Queue::create(2);
+    RawstorObject* object = nullptr;
+    const std::string path = "/00000000-0000-7000-8000-000000000006";
+    for (const auto& target : {
+             "file:///dev/shm" + path,
+             "file:///dev/shm/a" + path + ",ost://127.0.0.1:9011" + path,
+         }) {
+        EXPECT_EQ(
+            target_open(*queue, target, RAWSTOR_EXCLUSIVE_WRITER, &object),
+            -EOPNOTSUPP
+        );
+        EXPECT_EQ(object, nullptr);
+    }
+}
+
+TEST(ExclusiveWriterTest, disconnected_handle_cannot_acquire_a_new_grant) {
+    auto queue = rawio::Queue::create(16);
+    const std::string path = "/00000000-0000-7000-8000-000000000007";
+    RawstorObjectSpec spec{};
+    spec.size = 1u << 20;
+    spec.width = 1;
+    RawstorObject* writer = nullptr;
+    {
+        rawstor::tests::OstServer server(19873);
+        auto target = server.location() + path;
+        ASSERT_EQ(target_create(*queue, target, spec), 0);
+        ASSERT_EQ(
+            target_open(*queue, target, RAWSTOR_EXCLUSIVE_WRITER, &writer), 0
+        );
+    }
+    // The same endpoint and UUID accept new opens again.
+    rawstor::tests::OstServer replacement(19873);
+    auto target = replacement.location() + path;
+    ASSERT_EQ(target_create(*queue, target, spec), 0);
+    std::vector<char> buf(4096, 'x');
+    EXPECT_LT(object_io(*queue, writer, buf.data(), buf.size(), 0, true), 0);
+    object_close(*queue, writer);
+    ASSERT_EQ(
+        target_open(*queue, target, RAWSTOR_EXCLUSIVE_WRITER, &writer), 0
+    );
+    ASSERT_EQ(object_io(*queue, writer, buf.data(), buf.size(), 0), 4096);
+    EXPECT_EQ(buf, std::vector<char>(4096, 0));
+    EXPECT_EQ(object_close(*queue, writer), 0);
+}
+
+TEST(ExclusiveWriterTest, mirrors_and_releases_every_data_copy) {
+    rawstor::tests::OstServer a(19874), b(19875);
+    auto queue = rawio::Queue::create(32);
+    const std::string path = "/00000000-0000-7000-8000-000000000008";
+    const auto first = a.location() + path, second = b.location() + path;
+    const auto target = first + "," + second;
+    RawstorObjectSpec spec{};
+    spec.size = 1u << 20;
+    spec.width = 2;
+    ASSERT_EQ(target_create(*queue, target, spec), 0);
+    constexpr int exclusive = RAWSTOR_EXCLUSIVE_WRITER;
+    RawstorObject *writer = nullptr, *other = nullptr;
+    ASSERT_EQ(target_open(*queue, target, exclusive, &writer), 0);
+    EXPECT_EQ(target_open(*queue, target, 0, &other), -EBUSY);
+    EXPECT_EQ(
+        target_open(*queue, second + "," + first, exclusive, &other), -EBUSY
+    );
+    std::vector<char> buf(4096, 'm');
+    ASSERT_EQ(object_io(*queue, writer, buf.data(), buf.size(), 0, true), 4096);
+    for (const auto& copy : {first, second}) {
+        EXPECT_EQ(target_open(*queue, copy, 0, &other), -EBUSY);
+        ASSERT_EQ(
+            target_open(*queue, copy, RAWSTOR_READONLY | RAWSTOR_FORCE, &other),
+            0
+        );
+        std::vector<char> result(buf.size());
+        ASSERT_EQ(
+            object_io(*queue, other, result.data(), result.size(), 0), 4096
+        );
+        EXPECT_EQ(result, buf);
+        EXPECT_EQ(object_close(*queue, other), 0);
+    }
+    ASSERT_EQ(object_close(*queue, writer), 0);
+    EXPECT_EQ(target_open(*queue, first, exclusive, &other), -EOPNOTSUPP);
+    ASSERT_EQ(target_open(*queue, target, 0, &writer), 0);
+    EXPECT_EQ(target_open(*queue, target, exclusive, &other), -EBUSY);
+    EXPECT_EQ(object_close(*queue, writer), 0);
+}
+
+TEST(ExclusiveWriterTest, opens_degraded_three_way_mirror_only_with_majority) {
+    auto queue = rawio::Queue::create(32);
+    rawstor::tests::OstServer a(19876);
+    auto b = std::make_unique<rawstor::tests::OstServer>(19877);
+    auto c = std::make_unique<rawstor::tests::OstServer>(19878);
+    const std::string path = "/00000000-0000-7000-8000-000000000009";
+    auto target = a.location() + path + "," + b->location() + path + "," +
+                  c->location() + path;
+    RawstorObjectSpec spec{};
+    spec.size = 1u << 20;
+    spec.width = 3;
+    ASSERT_EQ(target_create(*queue, target, spec), 0);
+    RawstorObject *writer = nullptr, *other = nullptr;
+    constexpr int exclusive = RAWSTOR_EXCLUSIVE_WRITER;
+    // Two free replicas cannot turn a known conflict into a degraded open.
+    ASSERT_EQ(target_open(*queue, c->location() + path, 0, &other), 0);
+    EXPECT_EQ(target_open(*queue, target, exclusive, &writer), -EBUSY);
+    ASSERT_EQ(object_close(*queue, other), 0);
+    c.reset();
+    ASSERT_EQ(target_open(*queue, target, exclusive, &writer), 0);
+    EXPECT_EQ(target_open(*queue, target, exclusive, &other), -EBUSY);
+    std::vector<char> buf(4096, 'q');
+    EXPECT_EQ(object_io(*queue, writer, buf.data(), buf.size(), 0, true), 4096);
+    EXPECT_EQ(object_close(*queue, writer), 0);
+    b.reset();
+    EXPECT_EQ(target_open(*queue, target, exclusive, &writer), -ENOTCONN);
+    // Failed acquisition releases the surviving grant without waiting
+    // for the disconnect grace to expire.
+    RawstorObject* local = nullptr;
+    ASSERT_EQ(target_open(*queue, a.location() + path, 0, &local), 0);
+    EXPECT_EQ(object_close(*queue, local), 0);
+}
+
+TEST(ExclusiveWriterTest, witness_cannot_replace_a_data_grant) {
+    auto queue = rawio::Queue::create(32);
+    rawstor::tests::OstServer a(19879), witness(19880);
+    auto b = std::make_unique<rawstor::tests::OstServer>(19881);
+    const std::string path = "/00000000-0000-7000-8000-000000000010";
+    auto target = a.location() + path + "," + b->location() + path + "," +
+                  witness.location() + path;
+    RawstorObjectSpec spec{};
+    spec.size = 1u << 20;
+    spec.width = 2;
+    ASSERT_EQ(target_create(*queue, target, spec), 0);
+    RawstorObject* writer = nullptr;
+    constexpr int exclusive = RAWSTOR_EXCLUSIVE_WRITER;
+    ASSERT_EQ(target_open(*queue, target, exclusive, &writer), 0);
+    ASSERT_EQ(object_close(*queue, writer), 0);
+    b.reset();
+    EXPECT_EQ(target_open(*queue, target, exclusive, &writer), -ENOTCONN);
+    // Failed acquisition releases the surviving grant without waiting
+    // for the disconnect grace to expire.
+    RawstorObject* local = nullptr;
+    ASSERT_EQ(target_open(*queue, a.location() + path, 0, &local), 0);
+    EXPECT_EQ(object_close(*queue, local), 0);
+}
+
+TEST(ExclusiveWriterTest, reader_acquires_releases_and_survives_contention) {
+    auto queue = rawio::Queue::create(32);
+    rawstor::tests::OstServer a(19882), b(19883);
+    const std::string path = "/00000000-0000-7000-8000-000000000011";
+    auto target = a.location() + path + "," + b.location() + path;
+    RawstorObjectSpec spec{};
+    spec.size = 1u << 20;
+    spec.width = 2;
+    ASSERT_EQ(target_create(*queue, target, spec), 0);
+    RawstorObject *first = nullptr, *second = nullptr;
+    ASSERT_EQ(target_open(*queue, target, RAWSTOR_READONLY, &first), 0);
+    ASSERT_EQ(target_open(*queue, target, RAWSTOR_READONLY, &second), 0);
+    auto change = [&](RawstorObject* object, auto fn) {
+        return rawstor::tests::sync_run(queue.get(), [&](auto cb, void* data) {
+            return fn(object, cb, data);
+        });
+    };
+    std::vector<char> buf(4096, 'w'), readback(4096);
+    ASSERT_EQ(change(first, rawstor_object_acquire_writer), 0);
+    EXPECT_EQ(change(first, rawstor_object_acquire_writer), -EALREADY);
+    EXPECT_EQ(change(second, rawstor_object_acquire_writer), -EBUSY);
+    ASSERT_EQ(object_io(*queue, first, buf.data(), buf.size(), 0, true), 4096);
+    ASSERT_EQ(
+        object_io(*queue, second, readback.data(), readback.size(), 0), 4096
+    );
+    EXPECT_EQ(buf, readback);
+    // Submit the downgrade before pumping the asynchronous write.
+    bool done = false;
+    ASSERT_EQ(
+        rawstor_object_pwrite(
+            first, buf.data(), buf.size(), 4096, false,
+            [](size_t n, int error, void* data) {
+                EXPECT_EQ(error, 0);
+                EXPECT_EQ(n, 4096u);
+                *static_cast<bool*>(data) = true;
+                return 0;
+            },
+            &done
+        ),
+        0
+    );
+    ASSERT_EQ(change(first, rawstor_object_release_writer), 0);
+    EXPECT_TRUE(done);
+    readback.assign(buf.size(), 0);
+    ASSERT_EQ(
+        object_io(*queue, first, readback.data(), readback.size(), 4096), 4096
+    );
+    EXPECT_EQ(buf, readback);
+    EXPECT_EQ(
+        object_io(*queue, first, buf.data(), buf.size(), 0, true), -EROFS
+    );
+    ASSERT_EQ(change(second, rawstor_object_acquire_writer), 0);
+    EXPECT_EQ(change(first, rawstor_object_acquire_writer), -EBUSY);
+    EXPECT_EQ(object_close(*queue, first), 0);
+    EXPECT_EQ(object_close(*queue, second), 0);
+}
+
+TEST(ExclusiveWriterTest, close_drains_a_pending_writer_transition) {
+    auto queue = rawio::Queue::create(16);
+    rawstor::tests::OstServer server(19886);
+    const auto target =
+        server.location() + "/00000000-0000-7000-8000-000000000014";
+    RawstorObjectSpec spec{};
+    spec.size = 1u << 20;
+    spec.width = 1;
+    ASSERT_EQ(target_create(*queue, target, spec), 0);
+    RawstorObject* object = nullptr;
+    ASSERT_EQ(target_open(*queue, target, RAWSTOR_READONLY, &object), 0);
+    ssize_t acquired = -EINPROGRESS;
+    ASSERT_EQ(
+        rawstor_object_acquire_writer(
+            object,
+            [](ssize_t result, void* data) {
+                *static_cast<ssize_t*>(data) = result;
+                return 0;
+            },
+            &acquired
+        ),
+        0
+    );
+    for (auto fn :
+         {rawstor_object_acquire_writer, rawstor_object_release_writer,
+          rawstor_object_flush}) {
+        EXPECT_EQ(
+            rawstor::tests::sync_run(
+                queue.get(),
+                [&](auto cb, void* data) { return fn(object, cb, data); }
+            ),
+            -EBUSY
+        );
+    }
+    std::vector<char> buf(4096);
+    EXPECT_EQ(object_io(*queue, object, buf.data(), buf.size(), 0), -EBUSY);
+    EXPECT_EQ(object_close(*queue, object), 0);
+    EXPECT_EQ(acquired, 0);
+    ASSERT_EQ(
+        target_open(*queue, target, RAWSTOR_EXCLUSIVE_WRITER, &object), 0
+    );
+    EXPECT_EQ(object_close(*queue, object), 0);
+}
+
+TEST(ExclusiveWriterTest, explicit_queue_join_shares_the_grant) {
+    auto first = rawio::Queue::create(32);
+    auto second = rawio::Queue::create(32);
+    rawstor::tests::OstServer a(19894), b(19895);
+    const std::string path = "/00000000-0000-7000-8000-000000000017";
+    const auto target = a.location() + path + "," + b.location() + path;
+    RawstorObjectSpec spec{};
+    spec.size = 1u << 20;
+    spec.width = 2;
+    ASSERT_EQ(target_create(*first, target, spec), 0);
+    constexpr int exclusive = RAWSTOR_EXCLUSIVE_WRITER;
+    RawstorObject *owner = nullptr, *peer = nullptr, *other = nullptr;
+    ASSERT_EQ(target_open(*first, target, exclusive, &owner), 0);
+    auto join = [&]() {
+        return rawstor::tests::sync_run(second.get(), [&](auto cb, void* data) {
+            return rawstor_object_open_writer_queue(
+                second.get(), owner, &peer, cb, data
+            );
+        });
+    };
+    ASSERT_EQ(join(), 0);
+    std::vector<char> data(4096, 'a'), actual(data.size());
+    ASSERT_EQ(
+        object_io(*first, owner, data.data(), data.size(), 0, true), 4096
+    );
+    ASSERT_EQ(object_io(*second, peer, actual.data(), actual.size(), 0), 4096);
+    EXPECT_EQ(actual, data);
+    EXPECT_EQ(target_open(*second, target, exclusive, &other), -EBUSY);
+    ASSERT_EQ(
+        rawstor::tests::sync_run(
+            first.get(),
+            [&](auto cb, void* ctx) {
+                return rawstor_object_release_writer(owner, cb, ctx);
+            }
+        ),
+        0
+    );
+    EXPECT_EQ(target_open(*first, target, 0, &other), -EBUSY);
+    ASSERT_EQ(
+        object_io(*second, peer, data.data(), data.size(), 4096, true), 4096
+    );
+    EXPECT_EQ(object_close(*second, peer), 0);
+    EXPECT_EQ(join(), -EOPNOTSUPP);
+    EXPECT_EQ(peer, nullptr);
+    ASSERT_EQ(target_open(*second, target, exclusive, &other), 0);
+    EXPECT_EQ(object_close(*second, other), 0);
+    EXPECT_EQ(object_close(*first, owner), 0);
+}
+
+TEST(ExclusiveWriterTest, concurrent_queues_write_disjoint_ranges) {
+    rawstor::tests::OstServer a(19910), b(19911), c(19912);
+    const std::string path = "/00000000-0000-7000-8000-000000000021";
+    const auto target = a.location() + path + "," + b.location() + path + "," +
+                        c.location() + path;
+    auto queue = rawio::Queue::create(32);
+    RawstorObjectSpec spec{};
+    spec.width = 3;
+    spec.size = 1u << 20;
+    ASSERT_EQ(target_create(*queue, target, spec), 0);
+    RawstorObject* writer = nullptr;
+    ASSERT_EQ(
+        target_open(*queue, target, RAWSTOR_EXCLUSIVE_WRITER, &writer), 0
+    );
+
+    // The source queue stays idle while the other threads join and write.
+    constexpr size_t queues = 4, blocks = 8, size = 4096;
+    std::vector<std::future<void>> workers;
+    for (size_t i = 0; i < queues; ++i) {
+        workers.push_back(std::async(std::launch::async, [writer, i]() {
+            auto local = rawio::Queue::create(32);
+            RawstorObject* peer = nullptr;
+            ASSERT_EQ(
+                rawstor::tests::sync_run(
+                    local.get(),
+                    [&](auto cb, void* ctx) {
+                        return rawstor_object_open_writer_queue(
+                            local.get(), writer, &peer, cb, ctx
+                        );
+                    }
+                ),
+                0
+            );
+            std::vector<char> data(size, 'a' + i);
+            for (size_t j = 0; j < blocks; ++j) {
+                EXPECT_EQ(
+                    object_io(
+                        *local, peer, data.data(), size,
+                        size * (blocks * i + j), true
+                    ),
+                    static_cast<ssize_t>(size)
+                );
+            }
+            EXPECT_EQ(object_close(*local, peer), 0);
+        }));
+    }
+    for (auto& worker : workers) {
+        worker.get();
+    }
+    std::vector<char> result(size);
+    for (size_t i = 0; i < queues * blocks; ++i) {
+        EXPECT_EQ(
+            object_io(*queue, writer, result.data(), size, size * i),
+            static_cast<ssize_t>(size)
+        );
+        EXPECT_EQ(result, std::vector<char>(size, 'a' + i / blocks));
+    }
+    EXPECT_EQ(object_close(*queue, writer), 0);
+}

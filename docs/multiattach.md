@@ -43,6 +43,99 @@ including the witness vote for two data copies: every transition goes
 through it, another writer's decision is adopted, and a resync runs across
 processes. There is no single-acceptor exception to the register quorum.
 
+## Exclusive writer for an append allocator
+
+An S3 gateway reserves ranges in a pack using an in-memory cursor.
+After a crash its successor recovers the cursor from committed extents.
+The gateway can lose its catalog lock while an OST still has writes in
+flight. A late write to an unpublished range could then overwrite the
+next object allocated at the same offset. Replication alone would copy
+the damage.
+
+Open the pack before recovering its cursor. A pack occupies one logical
+chunk and may have multiple OST replicas.
+
+```c
+rawstor_target_open(queue, target, RAWSTOR_EXCLUSIVE_WRITER, &object, cb, data);
+```
+
+A cached reader can acquire and release the writer on the same handle.
+Submit each call only after the preceding callback succeeds.
+
+```c
+rawstor_target_open(queue, target, RAWSTOR_READONLY, &object, on_open, data);
+rawstor_object_acquire_writer(object, on_acquired, data);
+/* Recover the cursor, then append, flush and publish. */
+rawstor_object_release_writer(object, on_released, data);
+/* Reads continue on object. Writes now return -EROFS. */
+```
+
+Both transitions drain previous I/O. Release also flushes pending writes.
+Healthy data connections send `LEAVE` and a new `SET_OBJECT` over the
+existing transport. A failed acquisition attempts to restore the reader,
+which can require new connections. The callback reports the acquisition
+error (such as `-EBUSY`) even if restoring the reader also fails. In that
+case subsequent I/O returns `-ESTALE`. Close the handle and open it again.
+Repeating the current mode returns `-EALREADY`. Versions, forced reads,
+ordinary shared writers and multi-chunk handles cannot switch modes.
+
+Each data OST serializes writable binds under the copy record lock and
+holds the session until its I/O drains. Readers can stay attached. A
+conflicting bind returns `-EBUSY` and the client releases partial grants.
+Two simultaneous attempts can both back off. Ordinary multi-attach stays
+available when there is no exclusive writer.
+
+The normal CASPaxos configuration quorum still applies. Exclusive writers
+also require a majority of data sessions, so any two grant sets intersect
+on an OST. Two out of three replicas suffice. With two replicas and a
+witness both data sessions are required. The witness stores metadata and
+cannot drain a data write.
+
+### One writer on several queues
+
+Each successful acquisition creates one logical writer with a fresh
+`session_id` shared across its data replicas. An independent open competes
+for ownership even in the same process. To use another queue, submit the
+following call on that queue's thread after acquisition succeeds. Keep
+`object` open in exclusive mode until the callback runs.
+
+```c
+RawstorObject *peer = NULL;
+rawstor_object_open_writer_queue(other_queue, object, &peer, on_join, data);
+```
+
+Keep the output pointer alive through completion. The new handle has its
+own connections and shares the writer's mirror configuration and resync
+state. Each queue drives its own callbacks. Coordinate allocation through
+one cursor, assign disjoint ranges and flush every contributing handle
+before publishing their extents. Closing or downgrading a handle drains
+only that handle. Other handles can keep writing. The last clean departure
+releases the grant on each OST.
+
+### Reconnecting a writer
+
+The OST keeps ownership while any connection of the writer remains.
+If the last connection drops without `LEAVE`, it waits up to two seconds
+for a replacement, even if the writer was idle. Competing writers receive
+`-EBUSY` during that interval. A replacement can then replay unacknowledged
+I/O under the same grant.
+
+Both a queue join and automatic reconnect use
+[`SET_OBJECT` with `RESUME`](protocol.md#setobject--64-bytes).
+The OST must still hold the matching grant. A free copy, a different owner,
+or a restarted OST cannot confirm it. For example, if A disconnects and B
+acquires, writes and releases, A's late resume returns `-ESTALE` even
+though the copy is free. No retry upgrades a resume to a fresh acquisition.
+
+On grant loss, stop allocating, close all handles for that writer, open a
+new exclusive writer and recover the cursor from published extents before
+appending. A frozen writer cannot recover quorum by acquiring new grants.
+A fresh open can also bring back a previously excluded replica.
+
+Use fixed, settled membership and one serving OST per copy. Live writer
+preemption, changing placement during the grant and direct access to
+backing storage are outside this contract.
+
 ## Overview
 
 A **writer** is a process with the object open for writing: one VM's

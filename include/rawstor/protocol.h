@@ -361,9 +361,14 @@ struct RawstorFrameBasic {
     struct RawstorFrameBasicPayload payload;
 } RAWSTOR_PACKED;
 
+/* Wire-only modifier of RAWSTOR_EXCLUSIVE_WRITER. A resume can join
+ * an existing grant but must never create one. */
+#define RAWSTOR_SET_OBJECT_RESUME 8
+
 /*
  * SET_OBJECT's request. `object_id`/`offset` address the copy.
- * `val` is the open flags (RAWSTOR_READONLY, <rawstor/target.h>, or 0).
+ * `val` is the open flags from <rawstor/target.h>, including
+ * RAWSTOR_EXCLUSIVE_WRITER with optional RAWSTOR_SET_OBJECT_RESUME.
  * `version_id` binds a previously created version (nil = live), which a
  * bound version always opens read-only. `session_id` identifies the client
  * session the connection serves; it is never nil.

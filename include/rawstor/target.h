@@ -716,6 +716,16 @@ int rawstor_target_remove(
 #define RAWSTOR_FORCE 2
 
 /**
+ * Request exclusive write access to one chunk across its OST replicas.
+ * Requires a quorum and a majority of data copies. Readers remain
+ * allowed. Returns -EBUSY while another writer is attached. Use alone.
+ * A replacement connection can resume only a grant the OST still holds.
+ * After grant loss, close all writer handles, reopen and recover the cursor.
+ * Use rawstor_object_open_writer_queue() to share a grant across queues.
+ */
+#define RAWSTOR_EXCLUSIVE_WRITER 4
+
+/**
  * @brief Asynchronously open an existing object for reading and/or writing.
  *
  * Given a target string (as defined in the Rawstor location/target syntax),
@@ -740,7 +750,8 @@ int rawstor_target_remove(
  *                - "file:///var/rawstor/019cbfad-a389-7d42-a0f6-c29993ac8c00"
  *                - "ost://host1:9090/abc,ost://host2:9090/abc"  (mirroring)
  *                - "file:///data/abc,ost://host1:9090/abc"      (locality)
- * @param flags   Open flags: 0, or a combination of RAWSTOR_READONLY and
+ * @param flags   Open flags: RAWSTOR_EXCLUSIVE_WRITER, 0, or a combination
+ *                of RAWSTOR_READONLY and
  *                RAWSTOR_FORCE. A @p target that names a bound version
  *                (see rawstor_target_version_id()) can only be opened
  *                with RAWSTOR_READONLY (@c -EINVAL otherwise).

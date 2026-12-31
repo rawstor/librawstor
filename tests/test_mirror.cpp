@@ -1,5 +1,6 @@
 #include "chunk.hpp"
 #include "opts.h"
+#include "ost_server.hpp"
 #include "ports.hpp"
 #include "rawio_sync.hpp"
 #include "register.hpp"
@@ -6159,3 +6160,62 @@ TEST(MirrorOstTest, reads_round_robin_across_in_sync_copies) {
 }
 
 } // unnamed namespace
+
+TEST(MirrorOstTest, exclusive_partial_stale_write_cannot_leave_cleanly) {
+    Queue queue(16);
+    rawstor::tests::Server a(19896, 256), b(19897, 256);
+    const std::string path = "/00000000-0000-7000-8000-000000000018";
+    const auto target = rawstor::tests::loc("ost", 19896) + path + "," +
+                        rawstor::tests::loc("ost", 19897) + path;
+    auto meta = clean_legacy_meta();
+    meta.width = 2;
+    for (auto* server : {&a, &b}) {
+        rawstor::tests::Session s(*server);
+        s.cmd_set_object(RAWSTOR_MAGIC, 0, 0);
+        s.cmd_meta(RAWSTOR_MAGIC, 1, 0, meta);
+        s.cmd_sync_prepare(RAWSTOR_MAGIC, 2, 0, meta);
+        s.cmd_sync_accept(RAWSTOR_MAGIC, 4, 0, meta);
+        s.cmd_write_request(4);
+        s.cmd_write_response(RAWSTOR_MAGIC, 6, server == &a ? 4 : -ESTALE);
+        server->wait_close("partial write must not send LEAVE");
+    }
+    RawstorObject* object = nullptr;
+    ASSERT_EQ(target_open(queue, target, &object, RAWSTOR_EXCLUSIVE_WRITER), 0);
+    object_write(queue, object, "ping", 4, 0, ESTALE);
+    EXPECT_EQ(object_close(queue, object), 0);
+}
+
+TEST(MirrorOstTest, exclusive_writer_recovers_a_vanished_healer) {
+    ScopedLease lease(100, 300);
+    Queue queue(32);
+    rawstor::tests::OstServer a(19898), b(19899);
+    const std::string path = "/00000000-0000-7000-8000-000000000019";
+    const auto first = a.location() + path, second = b.location() + path;
+    const auto target = first + "," + second;
+    RawstorObjectSpec spec{};
+    spec.size = 1u << 20;
+    spec.width = 2;
+    ASSERT_EQ(target_create(queue, target, spec), 0);
+    RawstorObjectMeta meta{};
+    ASSERT_EQ(target_meta(queue, first, &meta), 0);
+    rawstor::tests::Configuration decided = meta.config;
+    ++decided.config.epoch;
+    decided.config.resync_owner = 0x77;
+    decided.roles = {
+        RAWSTOR_OBJECT_MEMBER_IN_SYNC, RAWSTOR_OBJECT_MEMBER_HEALING
+    };
+    ASSERT_EQ(target_set_config(queue, first, decided, 0), 0);
+    ASSERT_EQ(target_set_config(queue, second, decided, 1), 0);
+    RawstorObject* object = nullptr;
+    ASSERT_EQ(target_open(queue, target, &object, RAWSTOR_EXCLUSIVE_WRITER), 0);
+    const auto until =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    do {
+        rawio_wait_timeout(queue, 10);
+        ASSERT_EQ(target_meta(queue, second, &meta), 0);
+    } while (meta.config.role == RAWSTOR_OBJECT_MEMBER_HEALING &&
+             std::chrono::steady_clock::now() < until);
+    EXPECT_EQ(meta.config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    EXPECT_EQ(meta.config.resync_owner, 0u);
+    object_close_clean(queue, object);
+}

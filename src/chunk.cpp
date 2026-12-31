@@ -1,5 +1,6 @@
 #include "chunk.hpp"
 #include <rawstor/object.h>
+#include <rawstor/protocol.h>
 
 #include "backend.hpp"
 #include "config.h"
@@ -934,6 +935,11 @@ private:
     }
 
 public:
+    // One fresh identity per acquisition. Only explicit queue joins
+    // share this control and can resume its grants.
+    RawstdUUID writer_session{};
+    std::atomic<bool> unclean_writer{false};
+
     explicit MirrorControl(const std::vector<rawstd::URI>& locations) :
         _locations(locations),
         _unhealed(locations.size(), false),
@@ -1531,9 +1537,9 @@ void Chunk::_unlock() noexcept {
 // is safe to let unwind through a throwing constructor.
 Chunk::Chunk(
     Private, rawio::Queue& queue, const RawstdUUID& id, uint64_t offset,
-    bool readonly, bool force, bool version, RawstorObjectSpec spec,
-    const RawstdUUID& owner, std::vector<Member> members,
-    std::shared_ptr<MirrorControl> control, std::optional<rawstd::URI> mds,
+    int flags, bool version, RawstorObjectSpec spec, const RawstdUUID& owner,
+    std::vector<Member> members, std::shared_ptr<MirrorControl> control,
+    std::optional<rawstd::URI> mds,
     std::vector<RawstorObjectConfig> record_configs
 ) :
     _queue(queue),
@@ -1542,10 +1548,11 @@ Chunk::Chunk(
     _spec(spec),
     _owner(owner),
     _members(std::move(members)),
+    _exclusive(flags == RAWSTOR_EXCLUSIVE_WRITER),
     _mds(std::move(mds)),
     _record_configs(std::move(record_configs)),
-    _readonly(readonly),
-    _skip_quorum(readonly && force),
+    _readonly(flags & RAWSTOR_READONLY),
+    _skip_quorum(_readonly && (flags & RAWSTOR_FORCE)),
     _version(version),
     _control(std::move(control)),
     _alive(std::make_shared<char>()),
@@ -1565,7 +1572,6 @@ Chunk::Chunk(
     _lease_at{},
     _lease_pending(false),
     _lost_pending(false),
-    _unflushed(false),
     _write_failed(false) {
     // Once another Chunk of this process has read the sync set, the
     // members' own records may be mid-transition: it is not read again.
@@ -1835,8 +1841,12 @@ rawstd::Task<RawstorObjectMeta> open_member(
 // the open excludes.
 rawstd::Task<std::unique_ptr<rawstor::Slot>> connect_slot(
     rawio::Queue& queue, rawstd::URI location,
-    std::optional<rawstd::URI> excluded
+    std::optional<rawstd::URI> excluded,
+    std::unique_ptr<rawstor::Slot> reused = {}
 ) {
+    if (reused) {
+        co_return reused;
+    }
     if (excluded && excluded->str() == location.str()) {
         RAWSTD_THROW_SYSTEM_ERROR(ENOTCONN);
     }
@@ -1868,26 +1878,34 @@ rawstd::Task<void> connect_member(
     }
 }
 
+// A competing writer or an unsupported exclusive bind cannot be
+// treated as an unavailable replica, even after recreating the copy.
+bool bind_refused(int flags, int error) noexcept {
+    return error == EBUSY || (flags == RAWSTOR_EXCLUSIVE_WRITER &&
+                              (error == EINVAL || error == EOPNOTSUPP));
+}
+
 // Recreate a missing member only with a majority of matching existing
 // records. The blank replacement cannot vote until it completes its rejoin.
 // Surviving metadata provides the logical size for either member type.
 // Read-only opens and bound versions never allocate replacements.
-rawstd::Task<void> recreate_missing(
+rawstd::Task<int> recreate_missing(
     rawio::Queue& queue, const std::vector<rawstd::URI>& locations,
     const RawstdUUID& id, uint64_t offset, int flags,
     const RawstdUUID& version_id,
     std::vector<std::unique_ptr<rawstor::Slot>>& slots,
     std::vector<RawstorObjectMeta>& metas, std::vector<bool>& opened,
-    const std::vector<bool>& missing, size_t data_members, bool managed
+    const std::vector<bool>& missing, size_t data_members, bool managed,
+    const RawstdUUID& session
 ) {
     if ((flags & RAWSTOR_READONLY) != 0 || !rawstd_uuid_is_nil(&version_id)) {
-        co_return;
+        co_return 0;
     }
 
     const auto* survivor = select_member_spec(metas, opened, managed);
     if (!survivor ||
         std::find(missing.begin(), missing.end(), true) == missing.end()) {
-        co_return;
+        co_return 0;
     }
     std::vector<bool> votes(metas.size(), false);
     for (size_t i = 0; i < metas.size(); ++i) {
@@ -1903,7 +1921,7 @@ rawstd::Task<void> recreate_missing(
         rawstd_error(
             "Missing member not recreated: surviving records lack quorum\n"
         );
-        co_return;
+        co_return 0;
     }
     RawstorObjectSpec sp = survivor->spec;
     if (managed) {
@@ -1924,7 +1942,7 @@ rawstd::Task<void> recreate_missing(
         // outside the handler.
         std::unique_ptr<rawstor::Slot> slot;
         RawstorObjectMeta meta{};
-        bool failed = false;
+        int error = 0;
         try {
             slot = co_await rawstor::Slot::create(queue, locations[i]);
             const bool data = i < data_members;
@@ -1939,14 +1957,14 @@ rawstd::Task<void> recreate_missing(
                 survivor_owner
             );
             meta = co_await open_member(
-                *slot, id, offset, flags, version_id, data
+                *slot, id, offset, flags, version_id, data, session
             );
         } catch (const std::system_error& e) {
             rawstd_warning("Mirror member recreate failed: %s\n", e.what());
-            failed = true;
+            error = e.code().value();
         }
 
-        if (!failed) {
+        if (!error) {
             slots[i] = std::move(slot);
             metas[i] = meta;
             opened[i] = true;
@@ -1959,7 +1977,11 @@ rawstd::Task<void> recreate_missing(
                 rawstd_warning("Chunk::create(): %s\n", e.what());
             }
         }
+        if (bind_refused(flags, error)) {
+            co_return error;
+        }
     }
+    co_return 0;
 }
 
 // The META of the members connected in `slots`; of a member that gives none,
@@ -2014,14 +2036,27 @@ newest_membership(const std::vector<RawstorObjectMeta>& metas) noexcept {
 
 namespace rawstor {
 
+rawstd::Task<std::unique_ptr<Chunk>>
+Chunk::open_writer_queue(rawio::Queue& queue) const {
+    if (!_exclusive) {
+        RAWSTD_THROW_SYSTEM_ERROR(EOPNOTSUPP);
+    }
+    co_return co_await create(
+        queue, locations(), _id, _offset, RAWSTOR_EXCLUSIVE_WRITER,
+        RawstdUUID{}, _mds, {}, 0, std::nullopt, false, nullptr, this
+    );
+}
+
 rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     rawio::Queue& queue, const std::vector<rawstd::URI>& locations,
     const RawstdUUID& id, uint64_t offset, int flags,
     const RawstdUUID& version_id, std::optional<rawstd::URI> mds,
     const RawstdUUID& published, unsigned int followed,
-    std::optional<rawstd::URI> excluded, bool replaces
+    std::optional<rawstd::URI> excluded, bool replaces,
+    std::vector<std::unique_ptr<Slot>>* reuse, const Chunk* join
 ) {
-    if ((flags & ~(RAWSTOR_READONLY | RAWSTOR_FORCE)) != 0 ||
+    if ((flags != RAWSTOR_EXCLUSIVE_WRITER &&
+         (flags & ~(RAWSTOR_READONLY | RAWSTOR_FORCE)) != 0) ||
         (!rawstd_uuid_is_nil(&version_id) && (flags & RAWSTOR_READONLY) == 0)) {
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
@@ -2031,12 +2066,16 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     validate_not_empty(locations);
     validate_width(locations);
     validate_different_uris(locations);
-    // A writable, live, mirrored open shares the chunk's control with
-    // every other one of this process; any other open has one of its own.
+    const bool exclusive = flags == RAWSTOR_EXCLUSIVE_WRITER;
+    if (exclusive && locations.front().scheme() != "ost") {
+        RAWSTD_THROW_SYSTEM_ERROR(EOPNOTSUPP);
+    }
+    // Ordinary writable opens share control by chunk. Exclusive writers
+    // share only with handles explicitly opened from the same writer.
     // The transition lock is held across the whole open, so it never reads
     // the members' records halfway through another Chunk's transition.
     // One copy of an `mds` object is shared too: its membership may move on.
-    bool shared = (flags & RAWSTOR_READONLY) == 0 &&
+    bool shared = !exclusive && (flags & RAWSTOR_READONLY) == 0 &&
                   rawstd_uuid_is_nil(&version_id) &&
                   (locations.size() > 1 || mds);
     // Whether the members' registers may name another membership to open:
@@ -2044,11 +2083,13 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     // one. A forced open otherwise reads the members as they are.
     const bool forced = (flags & (RAWSTOR_FORCE | RAWSTOR_READONLY)) ==
                         (RAWSTOR_FORCE | RAWSTOR_READONLY);
-    const bool follows =
-        mds && rawstd_uuid_is_nil(&version_id) && (!forced || replaces);
+    const bool follows = !join && mds && rawstd_uuid_is_nil(&version_id) &&
+                         (!forced || replaces);
     std::shared_ptr<MirrorControl> control;
     std::shared_ptr<MirrorControl> other;
-    if (shared) {
+    if (join) {
+        control = join->_control;
+    } else if (shared) {
         control = shared_control(id, offset, locations);
         if (!same_uris(control->locations(), locations)) {
             other = std::move(control);
@@ -2056,6 +2097,12 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     }
     if (!control) {
         control = std::make_shared<MirrorControl>(locations);
+        if (exclusive) {
+            int error = rawstd_uuid7_init(&control->writer_session);
+            if (error < 0) {
+                RAWSTD_THROW_SYSTEM_ERROR(-error);
+            }
+        }
     }
     co_await control->lock_transition(queue);
     control->retain();
@@ -2072,6 +2119,9 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
             control->unlock_transition();
         }
     } open_guard{control};
+    if (join && (control->frozen() || control->unclean_writer)) {
+        RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+    }
 
     // Every location's Slot goes out concurrently instead of one at a
     // time -- just Slot::create(), kept in a plain local vector parallel
@@ -2084,7 +2134,10 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     std::vector<rawstd::Task<std::unique_ptr<Slot>>> connect_tasks;
     connect_tasks.reserve(locations.size());
     for (const auto& location : locations) {
-        connect_tasks.push_back(connect_slot(queue, location, excluded));
+        connect_tasks.push_back(connect_slot(
+            queue, location, excluded,
+            reuse ? std::move(reuse->at(connect_tasks.size())) : nullptr
+        ));
     }
 
     // A connect failure Slot::create() itself classifies as
@@ -2254,7 +2307,9 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     // width of a chunk whose members name none.
     size_t data_members = locations.size();
     const RawstorObjectMeta* newest = newest_membership(metas);
-    if (membership) {
+    if (join) {
+        data_members = join->_spec.width;
+    } else if (membership) {
         data_members = data_slots(*membership);
     } else if (managed && !rawstd_uuid_is_nil(&version_id)) {
         // A version of a managed chunk has data copies only, whatever the
@@ -2282,6 +2337,13 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
             RAWSTD_THROW_SYSTEM_ERROR(ENOTRECOVERABLE);
         }
     }
+    if (exclusive &&
+        std::any_of(
+            locations.begin(), locations.begin() + data_members,
+            [](const rawstd::URI& uri) { return uri.scheme() != "ost"; }
+        )) {
+        RAWSTD_THROW_SYSTEM_ERROR(EOPNOTSUPP);
+    }
     std::vector<std::optional<rawstd::Task<RawstorObjectMeta>>> open_tasks(
         slots.size()
     );
@@ -2291,7 +2353,9 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
         }
         if (i < data_members || rawstd_uuid_is_nil(&version_id)) {
             open_tasks[i] = open_member(
-                *slots[i], id, offset, flags, version_id, i < data_members
+                *slots[i], id, offset,
+                join ? flags | RAWSTOR_SET_OBJECT_RESUME : flags, version_id,
+                i < data_members, control->writer_session
             );
         }
     }
@@ -2302,6 +2366,7 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     // reason: only such a member can be recreated below, and only if
     // every member failed this way is the chunk reported missing
     // (ENOENT) rather than unreachable (ENOTCONN).
+    int refusal = 0;
     std::vector<bool> missing(locations.size(), false);
     for (size_t i = 0; i < open_tasks.size(); ++i) {
         if (!open_tasks[i]) {
@@ -2311,7 +2376,7 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
         // co_await isn't allowed inside a catch block, so the failure is
         // only recorded here; closing the connection happens just below,
         // outside the handler.
-        bool unavailable = false;
+        int unavailable = 0;
         try {
             metas[i] = co_await *open_tasks[i];
         } catch (const std::system_error& e) {
@@ -2319,7 +2384,7 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
                 "Mirror member unavailable: %s: %s\n",
                 locations[i].str().c_str(), strerror(e.code().value())
             );
-            unavailable = true;
+            unavailable = e.code().value();
             missing[i] = e.code().value() == ENOENT;
         }
 
@@ -2334,22 +2399,80 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
             rawstd_warning("Chunk::create(): %s\n", e2.what());
         }
         slots[i].reset();
+        if (bind_refused(flags, unavailable) ||
+            (exclusive && slots.size() == 1)) {
+            refusal = unavailable;
+        }
     }
-
     std::vector<bool> leaving =
         membership ? leaving_slots(*membership)
                    : std::vector<bool>(locations.size(), false);
-    // A member on its way out is not made anew.
-    std::vector<bool> recreate = missing;
-    for (size_t i = 0; i < recreate.size(); ++i) {
-        recreate[i] = recreate[i] && !leaving[i];
+    const RawstorObjectMeta* agreed = nullptr;
+    try {
+        if (!refusal && join) {
+            // A new queue cannot change the grant set or exclude a copy for
+            // the other queues. Resume every member currently serving I/O.
+            for (size_t i = 0; i < slots.size(); ++i) {
+                if (control->state(i) != MemberState::STALE &&
+                    (!opened[i] ||
+                     !same_spec(metas[i].spec, join->_spec, managed))) {
+                    refusal = ESTALE;
+                    break;
+                }
+            }
+        } else if (!refusal) {
+            // A member on its way out is not made anew.
+            std::vector<bool> recreate = missing;
+            for (size_t i = 0; i < recreate.size(); ++i) {
+                recreate[i] = recreate[i] && !leaving[i];
+            }
+            refusal = co_await recreate_missing(
+                queue, locations, id, offset, flags, version_id, slots, metas,
+                opened, recreate, data_members, managed, control->writer_session
+            );
+        }
+        if (!refusal) {
+            agreed = select_member_spec(metas, opened, managed);
+        }
+    } catch (const std::system_error& e) {
+        refusal = e.code().value();
     }
-    co_await recreate_missing(
-        queue, locations, id, offset, flags, version_id, slots, metas, opened,
-        recreate, data_members, managed
-    );
-
-    const auto* agreed = select_member_spec(metas, opened, managed);
+    if (exclusive && agreed) {
+        // Reject partial placements before handing the slots to the chunk.
+        // Recreated copies cannot vote until their rejoin completes.
+        size_t grants = 0;
+        for (size_t i = 0; i < data_members; ++i) {
+            grants += opened[i] && !missing[i] &&
+                      same_spec(metas[i].spec, agreed->spec, managed);
+        }
+        if ((!managed && agreed->spec.width != data_members) ||
+            agreed->config.phase != RAWSTOR_OBJECT_PHASE_SETTLED) {
+            refusal = EOPNOTSUPP;
+        } else if (grants <= data_members / 2) {
+            refusal = ENOTCONN;
+        }
+    }
+    // Settle every concurrent bind before releasing partial grants. A busy
+    // copy is a competing writer, never a failed disk to degrade away.
+    if (refusal) {
+        for (size_t i = 0; i < slots.size(); ++i) {
+            if (!slots[i]) {
+                continue;
+            }
+            // An explicit departure skips the disconnect grace period.
+            if (exclusive && opened[i] && i < data_members) {
+                try {
+                    co_await slots[i]->leave();
+                } catch (const std::system_error& e) {
+                    rawstd_warning(
+                        "Partial grant leave failed: %s\n", e.what()
+                    );
+                }
+            }
+            co_await slots[i]->close();
+        }
+        RAWSTD_THROW_SYSTEM_ERROR(refusal);
+    }
 
     // Members are assembled only now, with connect/open all already
     // settled -- one slot per location (the only member identity this
@@ -2412,7 +2535,9 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     // members, every one of them a voter: the voters of a register that holds
     // none come from it.
     std::vector<RawstorObjectConfig> record;
-    if (membership) {
+    if (join) {
+        record = join->_record_configs;
+    } else if (membership) {
         if (membership->membership.phase == RAWSTOR_OBJECT_PHASE_SETTLED) {
             record = settled_configs(*membership);
         }
@@ -2444,8 +2569,7 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
         control->set_leaving_locked(leaving);
     }
     std::unique_ptr<Chunk> chunk = std::make_unique<Chunk>(
-        Private(), queue, id, offset, (flags & RAWSTOR_READONLY) != 0,
-        (flags & RAWSTOR_FORCE) != 0, !rawstd_uuid_is_nil(&version_id),
+        Private(), queue, id, offset, flags, !rawstd_uuid_is_nil(&version_id),
         std::move(spec), owner, std::move(members), control, std::move(mds),
         std::move(record)
     );
@@ -2482,7 +2606,7 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     // still counts in-sync: excluded before anything is written through
     // this Chunk.
     std::vector<size_t> lost;
-    if (shared) {
+    if (shared || (exclusive && chunk->_members.size() > 1)) {
         for (size_t i = 0; i < chunk->_members.size(); ++i) {
             if (!chunk->_members[i].reachable &&
                 chunk->_state(i) == MemberState::IN_SYNC) {
@@ -2889,6 +3013,10 @@ rawstd::Task<void> Chunk::_decide(
         co_await _lose_quorum();
     }
     if (foreign) {
+        if (_exclusive) {
+            // ESTALE here would retry on the foreign configuration.
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        }
         _expect_membership(*foreign);
         {
             std::lock_guard<std::mutex> guard(c.mutex());
@@ -2947,6 +3075,9 @@ void Chunk::_adopt_locked(const MirrorConfig& v) {
  * lock held, and takes it over.
  */
 rawstd::Task<void> Chunk::_adopt() {
+    if (_exclusive) {
+        RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+    }
     MirrorControl& c = *_control;
     RegisterTransport transport{
         *this, std::vector<bool>(_members.size(), true),
@@ -3073,6 +3204,12 @@ Chunk::_voter_config(size_t index, const RawstorObjectConfig& config) const {
 }
 
 bool Chunk::_below_write_quorum(const std::vector<bool>& votes) const {
+    // Any two writer quorums must intersect on a serving OST. A witness
+    // votes on configuration but never holds a writable data session.
+    if (_exclusive && _members.back().witness &&
+        std::count(votes.begin(), votes.end() - 1, true) <= _spec.width / 2) {
+        return true;
+    }
     return !_control->voters()->decided(votes);
 }
 
@@ -3602,6 +3739,9 @@ const std::vector<rawstd::URI>& Chunk::locations() const noexcept {
 }
 
 rawstd::Task<std::unique_ptr<Chunk>> Chunk::reopen() const {
+    if (_exclusive) {
+        RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+    }
     const int flags =
         (_readonly ? RAWSTOR_READONLY : 0) | (_skip_quorum ? RAWSTOR_FORCE : 0);
     // From the members this one has: the open follows what their registers
@@ -4173,6 +4313,11 @@ rawstd::Task<size_t> Chunk::_fan_out_write_once(
     }
 
     if (st->stale) {
+        // An exclusive writer cannot adopt another epoch and replay.
+        // A partial write must prevent a clean departure on all queues.
+        if (_exclusive) {
+            RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+        }
         // Nothing of this attempt counts: the caller takes the new
         // configuration over and repeats the write.
         stale = true;
@@ -4642,6 +4787,10 @@ void Chunk::_resync_attach_locked(uint64_t generation) {
  */
 rawstd::Task<void> Chunk::_resync_attach(uint64_t generation, size_t idx) {
     Member& member = _members[idx];
+    if (_exclusive && (!member.slot || !member.reachable)) {
+        _resync_abort(generation, "exclusive writer lost its session");
+        co_return;
+    }
     if (!member.slot || !member.reachable) {
         // The replacement serves the session of the Slot it replaces.
         const RawstdUUID session =
@@ -5838,16 +5987,24 @@ rawstd::DetachedTask Chunk::_probe_watch(std::weak_ptr<void> alive) {
                 if (alive.expired() || _closing) {
                     co_return;
                 }
-                _recover();
+                // Exclusive writers keep watching recovery leases, but
+                // only RESUME may replace a lost data connection.
+                if (!_exclusive) {
+                    _recover();
+                }
                 _heal_maybe_start();
                 // A resync that could not be started is tried again: a
                 // chunk with no I/O has nothing else to start it.
                 if (!_readonly) {
                     _resync_maybe_start();
                 }
-                _probe_tick();
+                if (!_exclusive) {
+                    _probe_tick();
+                }
                 _lease_watch();
-                _lost_watch();
+                if (!_exclusive) {
+                    _lost_watch();
+                }
             }
             if (alive.expired() || error != ENOBUFS) {
                 co_return;
@@ -6002,7 +6159,8 @@ rawstd::DetachedTask Chunk::_probe_tick() {
  */
 rawstd::Task<void> Chunk::_connect_missing() {
     const uint64_t recoveries = _control->recoveries();
-    if (recoveries == _connected_recoveries || _control->frozen()) {
+    if (_exclusive || recoveries == _connected_recoveries ||
+        _control->frozen()) {
         co_return;
     }
     bool all = true;
@@ -6639,7 +6797,7 @@ Chunk::pwrite(const void* buf, size_t size, uint64_t offset, bool sync) {
                 return slot.pwrite(buf, size, offset, sync, _epoch());
             }
         );
-        _unflushed = true;
+        ++_write_generation;
         RAWSTD_TRACE_EVENT_MESSAGE(
             trace_event, "result = %zu, error = 0\n", result
         );
@@ -6688,7 +6846,7 @@ rawstd::Task<size_t> Chunk::pwritev(
                 return slot.pwritev(iov, niov, size, offset, sync, _epoch());
             }
         );
-        _unflushed = true;
+        ++_write_generation;
         RAWSTD_TRACE_EVENT_MESSAGE(
             trace_event, "result = %zu, error = 0\n", result
         );
@@ -6773,7 +6931,7 @@ Chunk::write_zeroes(size_t size, uint64_t offset, bool unmap, bool sync) {
                 return slot.write_zeroes(size, offset, unmap, sync, _epoch());
             }
         );
-        _unflushed = true;
+        ++_write_generation;
         RAWSTD_TRACE_EVENT_MESSAGE(
             trace_event, "result = %zu, error = 0\n", result
         );
@@ -6787,7 +6945,7 @@ Chunk::write_zeroes(size_t size, uint64_t offset, bool unmap, bool sync) {
     }
 }
 
-rawstd::Task<void> Chunk::flush() {
+rawstd::Task<void> Chunk::flush(bool writes_settled) {
 
     rawstd::TraceEvent trace_event = RAWSTD_TRACE_EVENT('o', "%s\n", "flush()");
 
@@ -6799,13 +6957,15 @@ rawstd::Task<void> Chunk::flush() {
     // the barrier reaching it is only ever a matter of the writes already
     // issued finishing -- unaffected by anything issued afterward, same as
     // fsync() never covering a write that hasn't happened yet.
-    co_await _writes.settled();
+    if (!writes_settled) {
+        co_await _writes.settled();
+    }
 
     // Nothing written since the last successful flush (or ever) -- every
     // member's own flush() below would be a pure no-op round trip, so skip
     // dispatching it at all. Not cleared on failure below: a failed flush
     // leaves whatever was dirty still not durable.
-    if (!_unflushed) {
+    if (_write_generation == _flushed_generation) {
         RAWSTD_TRACE_EVENT_MESSAGE(trace_event, "error = 0 (nothing dirty)\n");
         co_return;
     }
@@ -6815,13 +6975,14 @@ rawstd::Task<void> Chunk::flush() {
     while (_meta_gate.running()) {
         co_await _meta_gate.settle();
     }
+    const uint64_t generation = _write_generation;
     try {
         co_await _fan_out_write(
             0, 0, [this](Slot& slot) -> rawstd::Task<size_t> {
                 return _flush_one(slot);
             }
         );
-        _unflushed = false;
+        _flushed_generation = std::max(_flushed_generation, generation);
         RAWSTD_TRACE_EVENT_MESSAGE(trace_event, "error = 0\n");
     } catch (const std::system_error& e) {
         rawstd_error("%s\n", strerror(e.code().value()));
@@ -6830,7 +6991,9 @@ rawstd::Task<void> Chunk::flush() {
     }
 }
 
-rawstd::Task<void> Chunk::close(bool clean, bool replaced) {
+rawstd::Task<void> Chunk::close(
+    bool clean, bool replaced, std::vector<std::unique_ptr<Slot>>* reuse
+) {
     rawstd::TraceEvent trace_event = RAWSTD_TRACE_EVENT('o', "%s\n", "close()");
 
     // Every write issued before this call is guaranteed durable before
@@ -6885,6 +7048,12 @@ rawstd::Task<void> Chunk::close(bool clean, bool replaced) {
     co_await _resync_release();
     bool leave = clean && !flush_failed && !_write_failed && !_any_leaving() &&
                  c.exclusions_recorded() && !c.unhealed();
+    if (_exclusive) {
+        if (!leave) {
+            c.unclean_writer = true;
+        }
+        leave = leave && !c.unclean_writer;
+    }
     // Only the members in the set: an excluded one's record is rewritten
     // by its next resync anyway. A witness takes no writes, so it has no
     // session to leave (an MDS hosting it doesn't know LEAVE at all).
@@ -6905,11 +7074,8 @@ rawstd::Task<void> Chunk::close(bool clean, bool replaced) {
     c.release();
     _unlock();
     _control.reset();
-    std::vector<Slot*> slots;
-    for (auto& member : _members) {
-        if (member.slot) {
-            slots.push_back(member.slot.get());
-        }
+    if (reuse) {
+        reuse->resize(_members.size());
     }
 
     // Every Slot is closed concurrently; every one is still attempted
@@ -6919,9 +7085,15 @@ rawstd::Task<void> Chunk::close(bool clean, bool replaced) {
     // ~Chunk() (which still runs once the caller deletes this Chunk
     // after this Task completes) has nothing left to close.
     try {
-        co_await rawstd::gather(slots.size(), [&](size_t i) {
-            return slots[i]->close();
-        });
+        co_await rawstd::gather(
+            _members.size(), [&](size_t i) -> rawstd::Task<void> {
+                if (_members[i].slot) {
+                    co_await _members[i].slot->close(
+                        reuse ? &(*reuse)[i] : nullptr
+                    );
+                }
+            }
+        );
         if (flush_failed) {
             RAWSTD_TRACE_EVENT_MESSAGE(trace_event, "error = %d\n", EIO);
             RAWSTD_THROW_SYSTEM_ERROR(EIO);

@@ -101,6 +101,7 @@ private:
     // recreated later belongs to it too.
     RawstdUUID _owner;
     std::vector<Member> _members;
+    const bool _exclusive;
 
     // The MDS the chunk was opened through, to ask for the record of a
     // membership revision; none for a chunk not opened through an mds://
@@ -258,20 +259,14 @@ private:
 
     // Each pwrite()/pwritev()/write_zeroes() call takes a ticket at entry
     // (WriteTicket below) and finishes it once it ends, success or failure
-    // -- after a successful write marked itself _unflushed, since finishing
+    // -- after a successful write advanced the generation, since finishing
     // the ticket is what wakes the flush() waiting for it.
     rawstd::OrderedBarrier _writes;
-    // Set once a pwrite()/pwritev() call *succeeds*, cleared once flush()
-    // actually dispatches a durability op that covers it -- lets flush()
-    // (and close(), which calls it) skip that dispatch entirely when
-    // nothing written since the last flush needs it: a never-written or
-    // already-flushed object, or one whose only writes so far all failed
-    // (nothing to flush() failed writes -- there's no data to make
-    // durable), shouldn't pay for a round trip that would be a pure no-op.
-    // Named apart from the mirror-consistency _dirty above -- this one
-    // tracks local flush-barrier state, not the persisted DIRTY/CLEAN/
-    // SYNCING protocol state.
-    bool _unflushed;
+    // A flush covers successful writes up to its dispatch. Later writes
+    // can finish before its reply, and concurrent flushes can reply in
+    // either order. Skip a flush only when the generations match.
+    uint64_t _write_generation = 0;
+    uint64_t _flushed_generation = 0;
     // A write through this open failed without its failed members being
     // excluded (none succeeded): what it left on them is unknown, so
     // close() does not leave them cleanly.
@@ -604,12 +599,16 @@ public:
         std::optional<rawstd::URI> mds = std::nullopt,
         const RawstdUUID& published = {}, unsigned int followed = 0,
         std::optional<rawstd::URI> excluded = std::nullopt,
-        bool replaces = false
+        bool replaces = false,
+        std::vector<std::unique_ptr<Slot>>* reuse = nullptr,
+        const Chunk* join = nullptr
     );
+    rawstd::Task<std::unique_ptr<Chunk>>
+    open_writer_queue(rawio::Queue& queue) const;
 
     Chunk(
         Private, rawio::Queue& queue, const RawstdUUID& id, uint64_t offset,
-        bool readonly, bool force, bool version, RawstorObjectSpec spec,
+        int flags, bool version, RawstorObjectSpec spec,
         const RawstdUUID& owner, std::vector<Member> members,
         std::shared_ptr<MirrorControl> control, std::optional<rawstd::URI> mds,
         std::vector<RawstorObjectConfig> record_configs
@@ -635,7 +634,11 @@ public:
     // The next flush() reaches the members even if nothing was written
     // through this Chunk: what it covers was written through another one. A
     // READONLY Chunk has nothing to flush.
-    inline void owe_flush() noexcept { _unflushed = !_readonly; }
+    inline void owe_flush() noexcept {
+        if (!_readonly) {
+            ++_write_generation;
+        }
+    }
 
     // The locations of the members, in their order.
     const std::vector<rawstd::URI>& locations() const noexcept;
@@ -677,7 +680,9 @@ public:
     // complete (see _writes above), then flushes every in-sync
     // member -- without the wait, a flush() racing an in-flight write
     // could report success before that write's data is actually durable.
-    rawstd::Task<void> flush();
+    // Object supplies writes_settled after its logical write barrier has
+    // covered the prefix, including retries across a membership change.
+    rawstd::Task<void> flush(bool writes_settled = false);
 
     // flush()es (see above); for a mirrored object that is DIRTY, also
     // durably marks the in-sync members CLEAN with the current epoch/sync_id
@@ -688,7 +693,10 @@ public:
     // nothing left to close -- the async counterpart to ~Chunk()'s own
     // run()-pumped connection cleanup.
     // A replacement takes responsibility for flushing prior writes.
-    rawstd::Task<void> close(bool clean = true, bool replaced = false);
+    rawstd::Task<void> close(
+        bool clean = true, bool replaced = false,
+        std::vector<std::unique_ptr<Slot>>* reuse = nullptr
+    );
 
     // For tests/ to verify flush()'s wait for in-flight writes (see
     // _writes above) without depending on real

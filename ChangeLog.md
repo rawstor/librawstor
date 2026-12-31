@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Support `RAWSTOR_EXCLUSIVE_WRITER` across the OST replicas of a chunk. Readers can acquire and release write access. Multiple queues can share a writer and resume its live grants.
 - The OST, MDS, vhost and VDUSE systemd services report readiness before dependent units start.
 - `rawstor-csi-controller` and `rawstor-csi-node` are a CSI driver that provisions `mds://` objects as volumes and attaches them over `rawstor-vduse` units of the host.
 - OST clients and servers can use RDMA for reads and writes on a trusted storage network.
@@ -25,6 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - With TLS the owner of an object can migrate it with `rawstor object migrate`, not only an `admin` certificate; upgrade `rawstor-mds`.
 - `rawstor object mirrors` with the number of copies the object already has replaces the members `--reconstruct` could not find.
 - `rawstor-mds --reconstruct` reads what is left of the database: it keeps the MDS's own witnesses, the addresses of members that did not answer, the placement policy and the objects it found no copy of.
+
+### Fixed
+
+- An object flush waits for earlier writes without waiting for later writes.
 
 ### Removed
 
