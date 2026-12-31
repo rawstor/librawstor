@@ -21,7 +21,7 @@ namespace rawstor {
 struct EcConfig {
     uint8_t k = 5;
     uint8_t m = 2;
-    uint32_t strip_size = 16384;    // 16 KiB default for 5+2; 4 KiB for 10+2
+    uint32_t strip_size = 16384;
     uint32_t rotation_stripes = 16; // R = 16 rotating parity
     uint64_t logical_size = 0;      // multiple of k * strip_size
 
@@ -32,17 +32,17 @@ struct EcConfig {
         return static_cast<uint64_t>(k) * strip_size;
     }
     uint64_t shard_size() const noexcept { return logical_size / k; }
-    bool valid() const noexcept {
-        if (k < 2 || m < 1 || total_shards() > 32)
+    bool valid_layout() const noexcept {
+        if (k < 2 || m < 1 || k + m > 32)
             return false;
         if (strip_size < 4096 || (strip_size % 4096) != 0 ||
             (strip_size & (strip_size - 1)) != 0)
             return false;
-        if (rotation_stripes == 0)
-            return false;
-        if (logical_size == 0 || (logical_size % stripe_bytes()) != 0)
-            return false;
-        return true;
+        return rotation_stripes != 0;
+    }
+    bool valid() const noexcept {
+        return valid_layout() && logical_size &&
+               logical_size % stripe_bytes() == 0;
     }
 };
 
