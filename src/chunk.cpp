@@ -1187,8 +1187,9 @@ public:
     uint64_t epoch_locked() const noexcept {
         return _configuration.config.epoch;
     }
-    MirrorConfig
-    configuration_locked(bool bump = false, bool joining = false) const {
+    MirrorConfig configuration_locked(
+        bool bump = false, bool joining = false, bool renew = false
+    ) const {
         MirrorConfig configuration{};
         _fill_roles(configuration);
         configuration.config.epoch = _configuration.config.epoch;
@@ -1223,6 +1224,18 @@ public:
                     break;
                 }
             }
+        }
+        if (configuration.config.resync_owner != 0 &&
+            configuration.config.resync_owner ==
+                _configuration.config.resync_owner) {
+            configuration.config.resync_renewal =
+                _configuration.config.resync_renewal;
+        }
+        if (renew && _resync && !joining) {
+            if (configuration.config.resync_renewal == UINT32_MAX) {
+                RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
+            }
+            ++configuration.config.resync_renewal;
         }
         return configuration;
     }
@@ -1561,6 +1574,8 @@ Chunk::Chunk(
     _probe_pending(false),
     _owned_syncing(static_cast<size_t>(-1)),
     _lease_member(static_cast<size_t>(-1)),
+    _lease_owner(0),
+    _lease_renewal(0),
     _lease_ballot{},
     _lease_at{},
     _lease_pending(false),
@@ -2571,7 +2586,11 @@ struct Chunk::RegisterTransport {
     std::vector<bool> accepting;
     std::vector<bool> failed;
     uint64_t observed_epoch = 0;
+    uint64_t observed_owner = 0;
+    uint32_t observed_renewal = 0;
+    RawstorObjectBallot observed_ballot{};
     bool data_first = false;
+    const RawstorObjectConfig* expired = nullptr;
     // The data members' answers to the accept round of `round_ballot`.
     rawstd::Barrier data_answered = rawstd::Barrier();
     size_t data_accepted = 0;
@@ -2612,6 +2631,16 @@ struct Chunk::RegisterTransport {
 
     MirrorConfig
     recover(const MirrorConfig& latest, rawstd::caspaxos::Ballot accepted) {
+        observed_owner = latest.config.resync_owner;
+        observed_renewal = latest.config.resync_renewal;
+        observed_ballot = {accepted.counter, accepted.proposer};
+        // Check before reconstructing roles: recovery can itself release
+        // an incomplete resync, which must not erase a later renewal.
+        if (expired &&
+            (latest.config.resync_owner != expired->resync_owner ||
+             latest.config.resync_renewal != expired->resync_renewal)) {
+            RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+        }
         observed_epoch = latest.config.epoch;
         MirrorConfig result = latest;
         result.roles.assign(
@@ -2716,6 +2745,7 @@ struct Chunk::RegisterTransport {
                 }
             }
             result.config.resync_owner = 0;
+            result.config.resync_renewal = 0;
             if (result.config.epoch == UINT64_MAX) {
                 RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
             }
@@ -2856,6 +2886,23 @@ rawstd::Task<void> Chunk::_decide(
                     return std::nullopt;
                 }
                 auto proposed = value;
+                if (proposed.config.resync_owner != 0 &&
+                    proposed.config.resync_owner ==
+                        current.config.resync_owner) {
+                    proposed.config.resync_renewal = std::max(
+                        proposed.config.resync_renewal,
+                        current.config.resync_renewal
+                    );
+                }
+                if (proposed.config.resync_owner != 0 &&
+                    proposed.config.resync_owner == transport.observed_owner) {
+                    // Role recovery can clear ownership in `current`, but
+                    // reinstating that owner must retain its latest renewal.
+                    proposed.config.resync_renewal = std::max(
+                        proposed.config.resync_renewal,
+                        transport.observed_renewal
+                    );
+                }
                 // A sync set the register has started since this value was
                 // made stays.
                 if (current.config.sync_history[1] ==
@@ -3518,6 +3565,7 @@ void Chunk::_reconcile_sync_set() {
         sizeof(configuration.config.sync_history)
     );
     configuration.config.resync_owner = current ? current->resync_owner : 0;
+    configuration.config.resync_renewal = current ? current->resync_renewal : 0;
     if (current) {
         copy_membership(configuration.config, *current);
     }
@@ -3797,12 +3845,13 @@ rawstd::Task<void> Chunk::_degrade(std::vector<size_t> idxs) {
  * Whether the joining member took the decision is reported in `joined`; its
  * failure is left to the caller.
  */
-rawstd::Task<void> Chunk::_record(bool bump, size_t joining, bool* joined) {
+rawstd::Task<void>
+Chunk::_record(bool bump, size_t joining, bool* joined, bool renew) {
     MirrorControl& c = *_control;
     MirrorConfig configuration;
     {
         std::lock_guard<std::mutex> guard(c.mutex());
-        configuration = c.configuration_locked(bump, joining > 0);
+        configuration = c.configuration_locked(bump, joining > 0, renew);
     }
     if (joined != nullptr) {
         *joined = joining > 0;
@@ -3875,7 +3924,7 @@ rawstd::Task<void> Chunk::_record(bool bump, size_t joining, bool* joined) {
             if (joining && rejoin_ended()) {
                 joining = 0;
             }
-            configuration = c.configuration_locked(bump, joining > 0);
+            configuration = c.configuration_locked(bump, joining > 0, renew);
             if (bump && joining == 0 && c.decided_roles_locked(configuration)) {
                 already = true;
             } else {
@@ -5299,6 +5348,7 @@ rawstd::Task<void> Chunk::_release_heal(size_t idx) {
             MirrorConfig next = current;
             ++next.config.epoch;
             next.config.resync_owner = 0;
+            next.config.resync_renewal = 0;
             return next;
         }
     );
@@ -5316,7 +5366,9 @@ rawstd::Task<void> Chunk::_release_heal(size_t idx) {
  * decided meanwhile, by this process or another, is not undone. The writers
  * that duplicate onto the member stop once they take the decision over.
  */
-rawstd::Task<void> Chunk::_exclude_syncing(size_t idx, bool own) {
+rawstd::Task<bool> Chunk::_exclude_syncing(
+    size_t idx, bool own, const RawstorObjectConfig* expired
+) {
     MirrorControl& c = *_control;
     std::vector<bool> accepting(_members.size(), false);
     {
@@ -5329,31 +5381,72 @@ rawstd::Task<void> Chunk::_exclude_syncing(size_t idx, bool own) {
     RegisterTransport transport{
         *this, accepting, std::vector<bool>(_members.size(), false)
     };
+    transport.expired = expired;
     const size_t n = _members.size();
-    MirrorConfig decided = co_await c.proposer().change(
-        transport,
-        [&](const MirrorConfig& current) -> std::optional<MirrorConfig> {
-            if (current.roles.size() != n ||
-                current.roles[idx] != RAWSTOR_OBJECT_MEMBER_SYNCING ||
-                (own && !c.owns(current.config.resync_owner))) {
-                return std::nullopt;
+    MirrorConfig decided;
+    try {
+        decided = co_await c.proposer().change(
+            transport,
+            [&](const MirrorConfig& current) -> std::optional<MirrorConfig> {
+                if (expired && current.config.resync_owner != 0 &&
+                    (current.config.resync_owner != expired->resync_owner ||
+                     current.config.resync_renewal !=
+                         expired->resync_renewal)) {
+                    transport.observed_owner = current.config.resync_owner;
+                    transport.observed_renewal = current.config.resync_renewal;
+                    if (const auto ballot = c.proposer().decided()) {
+                        transport.observed_ballot = {
+                            ballot->counter, ballot->proposer
+                        };
+                    }
+                    RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+                }
+                if (current.roles.size() != n ||
+                    (current.roles[idx] != RAWSTOR_OBJECT_MEMBER_SYNCING &&
+                     !(expired &&
+                       current.roles[idx] == RAWSTOR_OBJECT_MEMBER_HEALING)) ||
+                    (own && !c.owns(current.config.resync_owner))) {
+                    return std::nullopt;
+                }
+                if (current.config.epoch == UINT64_MAX) {
+                    RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
+                }
+                MirrorConfig next = current;
+                ++next.config.epoch;
+                if (current.roles[idx] == RAWSTOR_OBJECT_MEMBER_SYNCING) {
+                    next.roles[idx] = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
+                }
+                next.config.resync_owner = 0;
+                next.config.resync_renewal = 0;
+                return next;
             }
-            MirrorConfig next = current;
-            ++next.config.epoch;
-            next.roles[idx] = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
-            next.config.resync_owner = 0;
-            return next;
+        );
+    } catch (const std::system_error& e) {
+        if (expired && e.code().value() == ESTALE) {
+            // A final renewal can reach only a different copy before its
+            // owner dies. Observe it once rather than repeatedly expiring
+            // the older marker still returned by the first source.
+            _lease_member = idx;
+            _lease_owner = transport.observed_owner;
+            _lease_renewal = transport.observed_renewal;
+            _lease_ballot = transport.observed_ballot;
+            _lease_at = std::chrono::steady_clock::now();
+            co_return false;
         }
-    );
+        throw;
+    }
     std::lock_guard<std::mutex> guard(c.mutex());
     if (decided.config.epoch > c.epoch_locked()) {
         _adopt_locked(decided);
     }
+    co_return decided.config.resync_owner == 0 && decided.roles.size() == n &&
+        (decided.roles[idx] == RAWSTOR_OBJECT_MEMBER_EXCLUDED ||
+         decided.roles[idx] == RAWSTOR_OBJECT_MEMBER_HEALING);
 }
 
 /*
- * The resync a writer runs renews itself in the register while it goes on:
- * the other writers see the ballot move and know the writer is alive.
+ * The resync owner advances its durable renewal counter on a timer, so
+ * other writers can distinguish its progress from ordinary register traffic.
  */
 rawstd::Task<bool> Chunk::_resync_renew(uint64_t generation) {
     MirrorControl& c = *_control;
@@ -5367,7 +5460,7 @@ rawstd::Task<bool> Chunk::_resync_renew(uint64_t generation) {
             running = r != nullptr && r->generation() == generation;
         }
         if (running) {
-            co_await _record(false, 0);
+            co_await _record(false, 0, nullptr, true);
         }
     } catch (const std::exception& e) {
         renewed = false;
@@ -5550,10 +5643,9 @@ rawstd::DetachedTask Chunk::_completion_watch(size_t idx) {
 
 /*
  * A member that is SYNCING in the register while this Chunk runs no resync of
- * it belongs to a resync another writer runs. That writer renews the register
- * within the lease; if the ballot the register was accepted under has not
- * moved for a whole lease, the writer is gone and the member is excluded. The
- * next probe may start the resync anew.
+ * it belongs to a resync another writer runs. Its owner-controlled renewal
+ * counter must advance within the lease. Once silent for a whole lease,
+ * that owner is conditionally released; the next probe may restart the copy.
  */
 rawstd::DetachedTask Chunk::_lease_watch() {
     std::weak_ptr<void> alive = _alive;
@@ -5614,19 +5706,29 @@ rawstd::DetachedTask Chunk::_lease_watch() {
             if (!_closing && !c.superseded()) {
                 co_await _adopt();
             }
-            _lease_member = static_cast<size_t>(-1);
             co_return;
         }
         // A heal its writer released has nobody to wait for.
         if (!c.healing(idx) || meta.config.resync_owner != 0) {
             auto now = std::chrono::steady_clock::now();
+            const auto ballot =
+                std::pair(meta.accepted.counter, meta.accepted.proposer);
+            const auto observed =
+                std::pair(_lease_ballot.counter, _lease_ballot.proposer);
             if (idx != _lease_member ||
-                meta.accepted.counter != _lease_ballot.counter ||
-                meta.accepted.proposer != _lease_ballot.proposer) {
+                (meta.config.resync_owner != _lease_owner &&
+                 ballot > observed) ||
+                (meta.config.resync_owner == _lease_owner &&
+                 meta.config.resync_renewal > _lease_renewal)) {
                 _lease_member = idx;
+                _lease_owner = meta.config.resync_owner;
+                _lease_renewal = meta.config.resync_renewal;
                 _lease_ballot = meta.accepted;
                 _lease_at = now;
                 co_return;
+            }
+            if (meta.config.resync_owner == _lease_owner && ballot > observed) {
+                _lease_ballot = meta.accepted;
             }
             if (now - _lease_at <
                 std::chrono::milliseconds(rawstor_opts_mirror_resync_lease())) {
@@ -5637,7 +5739,27 @@ rawstd::DetachedTask Chunk::_lease_watch() {
                 _member_str(_members[idx]).c_str()
             );
         }
+        auto expired = meta.config;
+        if (_lease_member == idx) {
+            expired.resync_owner = _lease_owner;
+            expired.resync_renewal = _lease_renewal;
+        }
         _lease_member = static_cast<size_t>(-1);
+        bool released = false;
+        co_await _lock();
+        try {
+            if ((_state(idx) == MemberState::SYNCING || c.healing(idx)) &&
+                _resync_attached == 0) {
+                released = co_await _exclude_syncing(idx, false, &expired);
+            }
+        } catch (...) {
+            _unlock();
+            throw;
+        }
+        _unlock();
+        if (!released) {
+            co_return;
+        }
         if (c.healing(idx)) {
             size_t reference = _members.size();
             for (size_t i = 0; i < _members.size(); ++i) {
@@ -5657,16 +5779,6 @@ rawstd::DetachedTask Chunk::_lease_watch() {
             }
             co_return;
         }
-        co_await _lock();
-        try {
-            if (_state(idx) == MemberState::SYNCING && _resync_attached == 0) {
-                co_await _exclude_syncing(idx, false);
-            }
-        } catch (...) {
-            _unlock();
-            throw;
-        }
-        _unlock();
     } catch (const std::system_error& e) {
         rawstd_warning(
             "Mirror resync: watching it failed: %s\n",

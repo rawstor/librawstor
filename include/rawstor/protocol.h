@@ -658,7 +658,8 @@ struct RawstorFrameConfig {
     uint64_t resync_owner;
     uint8_t role;
     uint8_t phase; /* enum RawstorObjectMembershipPhase */
-    uint8_t reserved[6];
+    uint8_t reserved[2];
+    uint32_t resync_renewal;
     uint8_t revision[16];
     uint8_t plan_id[16];
     uint64_t plan_gen;
@@ -1149,6 +1150,7 @@ static inline int rawstor_frame_config_encode(
     out->epoch = in->epoch;
     memcpy(out->sync_history, in->sync_history, sizeof(out->sync_history));
     out->resync_owner = in->resync_owner;
+    out->resync_renewal = in->resync_renewal;
     if ((unsigned int)in->role > RAWSTOR_OBJECT_MEMBER_HEALING ||
         !rawstor_object_membership_valid(in)) {
         return EINVAL;
@@ -1170,6 +1172,7 @@ static inline int rawstor_frame_config_decode(
     out->epoch = in->epoch;
     memcpy(out->sync_history, in->sync_history, sizeof(out->sync_history));
     out->resync_owner = in->resync_owner;
+    out->resync_renewal = in->resync_renewal;
     if ((unsigned int)in->role > RAWSTOR_OBJECT_MEMBER_HEALING ||
         in->phase > RAWSTOR_OBJECT_PHASE_JOINT) {
         return EINVAL;

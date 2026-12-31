@@ -315,6 +315,7 @@ rawstd::Task<bool> PlanChange::add() {
                 memcpy(v.plan_id, _plan.plan_id.bytes, sizeof(v.plan_id));
                 v.plan_gen = _plan.generation;
                 v.resync_owner = 0;
+                v.resync_renewal = 0;
                 v.target = RawstorObjectVoterSet{};
                 memcpy(
                     v.target.revision, _plan.joint_revision.bytes,
@@ -385,6 +386,7 @@ rawstd::Task<void> PlanChange::commit() {
             v.phase = RAWSTOR_OBJECT_PHASE_JOINT;
             v.plan_gen = _plan.generation;
             v.resync_owner = 0;
+            v.resync_renewal = 0;
             begin_sync_set(v);
             return v;
         }
@@ -422,6 +424,7 @@ rawstd::Task<void> PlanChange::settle() {
             v.source = cur.target;
             v.target = RawstorObjectVoterSet{};
             v.resync_owner = 0;
+            v.resync_renewal = 0;
             return v;
         }
     );
@@ -484,6 +487,7 @@ rawstd::Task<bool> PlanChange::give_up() {
                 v.phase = RAWSTOR_OBJECT_PHASE_SETTLED;
                 v.target = RawstorObjectVoterSet{};
                 v.resync_owner = 0;
+                v.resync_renewal = 0;
                 return v;
             }
         );

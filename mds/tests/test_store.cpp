@@ -2531,6 +2531,8 @@ TEST_F(ObjectStoreTest, witness_votes_in_the_configuration_register) {
     RawstorObjectConfig config{};
     config.epoch = 8;
     config.sync_history[0] = 9;
+    config.resync_owner = 0x77;
+    config.resync_renewal = 0xfedcba98;
     config.role = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
     RawstorObjectBallot low{1, 5};
     RawstorObjectBallot high{4, 5};
@@ -2566,6 +2568,8 @@ TEST_F(ObjectStoreTest, witness_votes_in_the_configuration_register) {
     EXPECT_EQ(meta.promised.counter, 5u);
     EXPECT_EQ(meta.accepted.counter, 4u);
     EXPECT_EQ(meta.config.epoch, 8u);
+    EXPECT_EQ(meta.config.resync_owner, 0x77u);
+    EXPECT_EQ(meta.config.resync_renewal, 0xfedcba98u);
 
     EXPECT_EQ(meta.config.role, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
 }

@@ -12,7 +12,9 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <charconv>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 #include <cerrno>
@@ -389,6 +391,16 @@ std::string Backend::meta_encode(
             RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
         }
     }
+    if (c.resync_renewal != 0) {
+        char field[sizeof(":resync_renewal=") + 8];
+        snprintf(
+            field, sizeof(field), ":resync_renewal=%" PRIx32, c.resync_renewal
+        );
+        ret += field;
+        if (ret.size() >= META_MAX_SIZE) {
+            RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
+        }
+    }
     return ret;
 }
 
@@ -472,6 +484,19 @@ void Backend::meta_decode(
                 &identity->version_size, &tail
             ) == 1) {
             rest += tail;
+        }
+        std::string_view suffix(v.c_str() + consumed + rest);
+        constexpr std::string_view prefix = ":resync_renewal=";
+        if (suffix.starts_with(prefix)) {
+            suffix.remove_prefix(prefix.size());
+            auto [end, error] = std::from_chars(
+                suffix.data(), suffix.data() + suffix.size(), c.resync_renewal,
+                16
+            );
+            if (error != std::errc{} || end != suffix.data() + suffix.size()) {
+                RAWSTD_THROW_SYSTEM_ERROR(EILSEQ);
+            }
+            rest += static_cast<int>(prefix.size() + suffix.size());
         }
     }
     if (m != 12 || static_cast<size_t>(consumed + rest) != v.size() ||

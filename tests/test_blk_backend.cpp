@@ -421,6 +421,7 @@ public:
     using rawstor::blk::Backend::meta_commit;
     using rawstor::blk::Backend::meta_decode;
     using rawstor::blk::Backend::meta_encode;
+    using rawstor::blk::Backend::META_MAX_SIZE;
 };
 
 TEST(BlkBackendTest, meta_encode_decode_round_trip) {
@@ -437,6 +438,7 @@ TEST(BlkBackendTest, meta_encode_decode_round_trip) {
     c.sync_history[3] = 2;
     c.sync_history[4] = 3;
     c.resync_owner = 0x77;
+    c.resync_renewal = 0x89abcdef;
 
     promised = {0x12, 0x34};
     accepted = {0x56, 0x78};
@@ -470,6 +472,7 @@ TEST(BlkBackendTest, meta_encode_decode_round_trip) {
         EXPECT_EQ(d.sync_history[i], c.sync_history[i]);
     }
     EXPECT_EQ(d.resync_owner, 0x77u);
+    EXPECT_EQ(d.resync_renewal, 0x89abcdefu);
     EXPECT_EQ(decoded_promised.counter, 0x12u);
     EXPECT_EQ(decoded_promised.proposer, 0x34u);
     EXPECT_EQ(decoded_accepted.counter, 0x56u);
@@ -482,6 +485,94 @@ TEST(BlkBackendTest, meta_encode_decode_round_trip) {
     EXPECT_EQ(decoded_identity.size, identity.size);
     EXPECT_EQ(decoded_identity.failure_domain, identity.failure_domain);
     EXPECT_EQ(decoded_identity.stripe_width, identity.stripe_width);
+}
+
+TEST(BlkBackendTest, meta_resync_renewal_is_optional_and_follows_version_size) {
+    RawstorObjectConfig config{};
+    rawstor::blk::Backend::ChunkIdentity identity{};
+    identity.member_role = RAWSTOR_MEMBER_DATA;
+    identity.width = 1;
+    const std::string base = MetadataBackend::meta_encode(
+        RAWSTOR_OBJECT_SYNC_STATE_CLEAN, config, {}, {}, identity
+    );
+    EXPECT_EQ(base.find("resync_renewal"), std::string::npos);
+
+    for (uint64_t version_size : {uint64_t{0}, UINT64_MAX}) {
+        identity.version_size = version_size;
+        const std::string version_suffix =
+            version_size == 0 ? "" : ":version_size=ffffffffffffffff";
+        struct {
+            uint32_t renewal;
+            const char* suffix;
+        } cases[] = {
+            {0, ""},
+            {0x89abcdef, ":resync_renewal=89abcdef"},
+            {UINT32_MAX, ":resync_renewal=ffffffff"},
+        };
+        for (const auto& test : cases) {
+            config.resync_renewal = test.renewal;
+            const std::string encoded = MetadataBackend::meta_encode(
+                RAWSTOR_OBJECT_SYNC_STATE_CLEAN, config, {}, {}, identity
+            );
+            EXPECT_EQ(encoded, base + version_suffix + test.suffix);
+            EXPECT_EQ(
+                MetadataBackend::meta_commit(encoded, UINT64_MAX),
+                base + ":version_size=ffffffffffffffff" + test.suffix
+            );
+            RawstorObjectSyncStateValue state{};
+            RawstorObjectConfig decoded{};
+            decoded.resync_renewal = UINT32_MAX;
+            RawstorObjectBallot promised{}, accepted{};
+            rawstor::blk::Backend::ChunkIdentity decoded_identity{};
+            MetadataBackend::meta_decode(
+                encoded, &state, &decoded, &promised, &accepted,
+                &decoded_identity
+            );
+            EXPECT_EQ(decoded.resync_renewal, test.renewal);
+            EXPECT_EQ(decoded_identity.version_size, version_size);
+        }
+    }
+}
+
+TEST(BlkBackendTest, meta_decode_rejects_malformed_resync_renewal_suffix) {
+    RawstorObjectConfig config{};
+    rawstor::blk::Backend::ChunkIdentity identity{};
+    identity.member_role = RAWSTOR_MEMBER_DATA;
+    identity.width = 1;
+    const std::string base = MetadataBackend::meta_encode(
+        RAWSTOR_OBJECT_SYNC_STATE_CLEAN, config, {}, {}, identity
+    );
+    for (const std::string version_suffix : {"", ":version_size=1000"}) {
+        for (const std::string suffix : {
+                 ":resync_renewal=",
+                 ":resync_renewal=g",
+                 ":resync_renewal=-1",
+                 ":resync_renewal=+1",
+                 ":resync_renewal= 1",
+                 ":resync_renewal=0x1",
+                 ":resync_renewal=100000000",
+                 ":resync_renewal=1junk",
+                 ":resync_renewal=1:resync_renewal=2",
+                 ":resync_renewal=1:version_size=1000",
+                 ":resync_renewal=1:unknown=2",
+                 ":unknown=2",
+             }) {
+            SCOPED_TRACE(version_suffix + suffix);
+            RawstorObjectSyncStateValue state{};
+            RawstorObjectConfig decoded{};
+            RawstorObjectBallot promised{}, accepted{};
+            rawstor::blk::Backend::ChunkIdentity decoded_identity{};
+            try {
+                MetadataBackend::meta_decode(
+                    base + version_suffix + suffix, &state, &decoded, &promised,
+                    &accepted, &decoded_identity
+                );
+                ADD_FAILURE() << "decoded malformed suffix";
+            } catch (const std::system_error& e) {
+                EXPECT_EQ(e.code().value(), EILSEQ);
+            }
+        }
+    }
 }
 
 // A commit adds the size of the object to the record and changes nothing else.
@@ -525,6 +616,7 @@ TEST(BlkBackendTest, meta_encode_fits_the_widest_record) {
         h = ~0ull;
     }
     c.resync_owner = ~0ull;
+    c.resync_renewal = UINT32_MAX;
     promised = {~0ull, ~0ull};
     accepted = {~0ull, ~0ull};
 
@@ -545,7 +637,9 @@ TEST(BlkBackendTest, meta_encode_fits_the_widest_record) {
         &decoded_accepted, &decoded_identity
     );
 
+    EXPECT_LT(encoded.size(), MetadataBackend::META_MAX_SIZE);
     EXPECT_EQ(decoded_config.role, RAWSTOR_OBJECT_MEMBER_HEALING);
+    EXPECT_EQ(decoded_config.resync_renewal, UINT32_MAX);
 }
 
 TEST(BlkBackendTest, meta_decode_rejects_empty_string) {
@@ -665,6 +759,11 @@ namespace {
 RawstorObjectConfig widest_membership() {
     RawstorObjectConfig c{};
     c.epoch = ~0ull;
+    for (uint64_t& h : c.sync_history) {
+        h = ~0ull;
+    }
+    c.resync_owner = ~0ull;
+    c.resync_renewal = UINT32_MAX;
     c.role = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
     memset(c.revision, 0xff, sizeof(c.revision));
     c.phase = RAWSTOR_OBJECT_PHASE_JOINT;
@@ -710,6 +809,8 @@ TEST(BlkBackendTest, meta_encode_decode_round_trips_the_membership) {
         0
     );
     EXPECT_EQ(d.role, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    EXPECT_EQ(d.resync_renewal, UINT32_MAX);
+    EXPECT_LT(encoded.size(), MetadataBackend::META_MAX_SIZE);
 }
 
 // Neither side stores a membership that is not well formed: a settled value

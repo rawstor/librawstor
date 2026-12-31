@@ -190,6 +190,7 @@ protected:
     // whitespace). meta_encode() throws EINVAL for a configuration whose
     // membership is not well formed (rawstor_object_membership_valid()).
     // A nonzero version_size is one field more, ":version_size=100000".
+    // A nonzero resync_renewal adds ":resync_renewal=1" last; absent means 0.
     //
     // meta_decode() reverses meta_encode(), throwing EILSEQ if value is
     // not a well-formed encoding of the current META_FORMAT_VERSION
