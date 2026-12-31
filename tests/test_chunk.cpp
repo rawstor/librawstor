@@ -760,3 +760,85 @@ TEST(ChunkTest, all_zero_aligned_pwrite_and_pwritev_use_write_zeroes) {
         EXPECT_EQ(task.get(), 4096u);
     }
 }
+
+// sync=true writes are already durable when their callback fires, so they must
+// not mark the chunk _unflushed and trigger a redundant FLUSH round trip.
+// Conversely, a sync=true write after a sync=false write must preserve
+// _unflushed so flush() still persists the earlier non-sync write.
+TEST(ChunkTest, sync_writes_do_not_mark_chunk_unflushed) {
+    rawstor::tests::Server server(8753, 256);
+    std::unique_ptr<rawio::Queue> queue = rawio::Queue::create(256);
+
+    RawstdUUID id;
+    ASSERT_EQ(rawstd_uuid7_init(&id), 0);
+    rawstd::URI location((rawstor::tests::loc("ost", 8753)));
+
+    RawstorFrameMetaPayload clean_meta = {
+        .account_id = {},
+        .size = 1ull << 20,
+        .state = RAWSTOR_OBJECT_SYNC_STATE_CLEAN,
+        .chunk_shift = 0,
+        .width = 1,
+        .member_role = RAWSTOR_MEMBER_DATA,
+        .writers = 0,
+        .config =
+            {
+                .epoch = 0,
+                .sync_history = {0},
+                .resync_owner = 0,
+                .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
+                .phase = RAWSTOR_OBJECT_PHASE_SETTLED,
+                .reserved = {},
+                .revision = {},
+                .plan_id = {},
+                .plan_gen = 0,
+                .source = {},
+                .target = {},
+            },
+        .promised = {},
+        .accepted = {},
+        .stripe_width = 0,
+        .failure_domain = 0,
+        .version_size = 0,
+    };
+
+    rawstor::tests::Session s(server);
+    s.cmd_set_object(RAWSTOR_MAGIC, 0, 0);
+    s.cmd_meta(RAWSTOR_MAGIC, 1, 0, clean_meta);
+    s.cmd_write(RAWSTOR_MAGIC, 2, 4);
+    s.cmd_write(RAWSTOR_MAGIC, 3, 4);
+    s.cmd_write_zeroes(RAWSTOR_MAGIC, 4, 4096);
+    // Next: non-sync pwrite (cid 5), then sync pwrite (cid 6), then flush (cid
+    // 7). If any of cids 2..4 had triggered a wire FLUSH, cid alignment here
+    // would mismatch immediately.
+    s.cmd_write(RAWSTOR_MAGIC, 5, 4);
+    s.cmd_write(RAWSTOR_MAGIC, 6, 4);
+    s.cmd_flush(RAWSTOR_MAGIC, 7, 0);
+
+    std::unique_ptr<rawstor::Chunk> object =
+        run(*queue,
+            rawstor::Chunk::create(*queue, {location}, id, 0, 0, RawstdUUID{}));
+
+    const std::string data = "ping";
+    EXPECT_EQ(run(*queue, object->pwrite(data.data(), data.size(), 0, true)), 4u);
+
+    iovec iov = {const_cast<char*>(data.data()), data.size()};
+    EXPECT_EQ(
+        run(*queue, object->pwritev(&iov, 1, data.size(), 4, true)), 4u
+    );
+    EXPECT_EQ(
+        run(*queue, object->write_zeroes(4096, 4096, true, true)), 4096u
+    );
+
+    // None of the sync=true operations above should leave the chunk unflushed.
+    EXPECT_NO_THROW(run(*queue, object->flush()));
+
+    // A non-sync write followed by a sync write must still require a FLUSH.
+    EXPECT_EQ(
+        run(*queue, object->pwrite(data.data(), data.size(), 0, false)), 4u
+    );
+    EXPECT_EQ(
+        run(*queue, object->pwrite(data.data(), data.size(), 4, true)), 4u
+    );
+    EXPECT_NO_THROW(run(*queue, object->flush()));
+}

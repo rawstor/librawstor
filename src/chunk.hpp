@@ -261,11 +261,12 @@ private:
     // -- after a successful write marked itself _unflushed, since finishing
     // the ticket is what wakes the flush() waiting for it.
     rawstd::OrderedBarrier _writes;
-    // Set once a pwrite()/pwritev() call *succeeds*, cleared once flush()
-    // actually dispatches a durability op that covers it -- lets flush()
-    // (and close(), which calls it) skip that dispatch entirely when
-    // nothing written since the last flush needs it: a never-written or
-    // already-flushed object, or one whose only writes so far all failed
+    // Set once a non-sync pwrite()/pwritev()/write_zeroes() call *succeeds*,
+    // cleared once flush() actually dispatches a durability op that covers it
+    // -- lets flush() (and close(), which calls it) skip that dispatch entirely
+    // when nothing written since the last flush needs it: a never-written or
+    // already-flushed object, one whose writes were all sync=true (already
+    // durable on completion), or one whose only writes so far all failed
     // (nothing to flush() failed writes -- there's no data to make
     // durable), shouldn't pay for a round trip that would be a pure no-op.
     // Named apart from the mirror-consistency _dirty above -- this one
