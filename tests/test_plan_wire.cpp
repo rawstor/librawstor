@@ -1461,11 +1461,11 @@ struct MirroredObject {
         unsigned int width, unsigned int mds_port, unsigned int plan_lease = 0,
         uint64_t size = chunk_size,
         // One chunk that spans the object, with a chunk_size of 0.
-        bool whole = false
+        bool whole = false, uint64_t piece = 0
     ) :
         env(mds_port, mds_port + 1, extra(dirs), plan_lease) {
         spec.size = size;
-        spec.chunk_size = whole ? 0 : size;
+        spec.chunk_size = whole ? 0 : (piece ? piece : size);
         spec.width = width;
         spec.failure_domain = RAWSTOR_OBJ_DOMAIN_OST;
         rawstd_uuid_to_string(&id, &text);
@@ -1657,11 +1657,8 @@ TEST(MirrorMoveTest, a_third_copy_replaces_the_witness) {
     mirrors_change(2, 3, 3, 8888);
 }
 
-TEST(
-    MirrorMoveTest,
-    a_live_buffered_writer_follows_a_mirrors_change_with_a_version
-) {
-    MirroredObject o(2, 18242);
+void live_buffered_writer_follows_mirrors_change(size_t chunks) {
+    MirroredObject o(2, 18242, 0, chunks * chunk_size, false, chunk_size);
     const RawstdUUID version_id = make_id();
     RawstdUUIDString version;
     rawstd_uuid_to_string(&version_id, &version);
@@ -1675,17 +1672,20 @@ TEST(
     const std::string data(depth * block_size, 'w');
     size_t batches = 0;
     int write_error = 0;
-    auto changed = target.mirrors(*queue, 3, 1, 1, {}, {});
+    auto changed = target.mirrors(
+        *queue, 3, 1, rawstor_opts_reconfigure_attempts(), {}, {}
+    );
     while (!changed.done()) {
         if (write_error) {
             queue->wait();
             continue;
         }
         auto one = [&](size_t i) -> rawstd::Task<void> {
+            const uint64_t offset =
+                (i % chunks) * chunk_size + (i / chunks) * block_size;
             EXPECT_EQ(
                 co_await writer->pwrite(
-                    data.data() + i * block_size, block_size, i * block_size,
-                    false
+                    data.data() + i * block_size, block_size, offset, false
                 ),
                 block_size
             );
@@ -1698,7 +1698,7 @@ TEST(
         }
     }
     const auto result = changed.get();
-    EXPECT_EQ(result.moved, 1u);
+    EXPECT_EQ(result.moved, chunks);
     EXPECT_TRUE(result.failed.empty());
     EXPECT_GT(batches, 0u);
     EXPECT_EQ(write_error, 0);
@@ -1706,26 +1706,31 @@ TEST(
     EXPECT_EQ(
         read(*o.queue, o.object + "/" + version, RAWSTOR_READONLY), "mirror"
     );
-    for (const auto& member : o.layout().slots) {
-        if (member.member_role != RAWSTOR_MEMBER_DATA) {
-            continue;
-        }
-        rawstor::Target copy(
-            rawstd::URI::uriv((rawstor::mds::slot_location(member).str() + "/" +
-                               o.text)
-                                  .c_str())
-        );
+    const auto copies = run(*o.queue, target.slots(*o.queue));
+    ASSERT_EQ(copies.size(), 3 * chunks);
+    for (const auto& copy : copies) {
         auto reader =
             run(*o.queue,
                 copy.open(*o.queue, RAWSTOR_READONLY | RAWSTOR_FORCE));
-        std::string held(data.size(), '\0');
+        std::string held((depth / chunks) * block_size, '\0');
         EXPECT_EQ(
             run(*o.queue, reader->pread(held.data(), held.size(), 0)),
             held.size()
         );
-        EXPECT_EQ(held, data);
+        EXPECT_EQ(held, data.substr(0, held.size()));
         run(*o.queue, reader->close());
     }
+}
+
+TEST(
+    MirrorMoveTest,
+    a_live_buffered_writer_follows_a_mirrors_change_with_a_version
+) {
+    live_buffered_writer_follows_mirrors_change(1);
+}
+
+TEST(MirrorMoveTest, a_live_multichunk_writer_follows_a_mirrors_change) {
+    live_buffered_writer_follows_mirrors_change(4);
 }
 
 // A chunk_size of 0 goes through a move and a change of the number of copies,
