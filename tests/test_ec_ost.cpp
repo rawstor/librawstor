@@ -1,4 +1,6 @@
 #include "ec_chunk.hpp"
+#include "object.hpp"
+#include "target.hpp"
 
 #include <ost/server.hpp>
 
@@ -987,4 +989,102 @@ TEST(EcOstTest, KnownZeroPartialWriteFastpath) {
 
         run_task(*q, ec2.close(false));
     }
+}
+
+TEST(EcTargetTest, RejectsAmbiguousLayoutBeforeConnecting) {
+    auto q = rawio::Queue::create(16);
+    const std::string path = "/00000000-0000-7000-8000-000000000001?";
+    for (const std::string query :
+         {"ec=2+1&rot=3", "ec=2+1&strip=8192", "ec=2++1", "ec=2+1&strip=3",
+          "ec=2+1&rot=4294967296"}) {
+        rawstor::Target target(
+            {rawstd::URI("ost://127.0.0.1:1" + path + query),
+             rawstd::URI("ost://127.0.0.1:2" + path + "strip=4096&rot=2"),
+             rawstd::URI("ost://127.0.0.1:3" + path)}
+        );
+        try {
+            run_task(*q, target.spec(*q));
+            FAIL() << query;
+        } catch (const std::system_error& e) {
+            EXPECT_EQ(e.code().value(), EINVAL) << query;
+        }
+    }
+}
+
+TEST(EcTargetTest, UnalignedWriteSurvivesReopen) {
+    ShmDir shm;
+    auto shards = start_shards(shm, 3);
+    std::vector<rawstd::URI> uris;
+    for (const auto& location : shards.uris) {
+        uris.emplace_back(
+            location, "00000000-0000-7000-8000-000000000001?ec=2+1&strip=4096"
+        );
+    }
+    auto q = rawio::Queue::create(256);
+    rawstor::Target target(uris);
+    RawstorObjectSpec spec{};
+    spec.size = 65536;
+    run_task(*q, target.create(*q, spec));
+    EXPECT_EQ(run_task(*q, target.spec(*q)).size, spec.size);
+    auto object = run_task(*q, target.open(*q, 0));
+    auto data = make_pattern(5000, 23);
+    iovec vec[] = {{data.data(), 100}, {data.data() + 100, 4900}};
+    EXPECT_EQ(
+        run_task(*q, object->pwritev(vec, 2, data.size(), 8191, true)),
+        data.size()
+    );
+    run_task(*q, object->close());
+    object = run_task(*q, target.open(*q, RAWSTOR_READONLY));
+    std::vector<uint8_t> out(data.size());
+    iovec dst{out.data(), out.size()};
+    EXPECT_EQ(
+        run_task(*q, object->preadv(&dst, 1, out.size(), 8191)), out.size()
+    );
+    EXPECT_EQ(out, data);
+    run_task(*q, object->close());
+    std::vector<rawstd::URI> version_uris;
+    for (const auto& uri : uris) {
+        version_uris.emplace_back(uri, "00000000-0000-7000-8000-000000000002");
+    }
+    rawstor::Target version(version_uris);
+    // An omitted rotation interval must match explicit rot=8.
+    auto explicit_uris = uris;
+    for (size_t i = 0; i < uris.size(); ++i) {
+        explicit_uris[i] = rawstd::URI(
+            shards.uris[i],
+            "00000000-0000-7000-8000-000000000001?ec=2+1&strip=4096&rot=8"
+        );
+    }
+    rawstor::Target explicit_layout(explicit_uris);
+    object = run_task(*q, explicit_layout.open(*q, RAWSTOR_READONLY));
+    run_task(*q, object->close());
+
+    auto wrong = uris;
+    for (size_t i = 0; i < wrong.size(); ++i)
+        wrong[i] = rawstd::URI(
+            shards.uris[i],
+            "00000000-0000-7000-8000-000000000001?ec=2+1&strip=4096&rot=3"
+        );
+    rawstor::Target mismatch(wrong);
+    EXPECT_THROW(run_task(*q, mismatch.open(*q, 0)), std::system_error);
+    object = run_task(*q, target.open(*q, 0));
+    try {
+        run_task(*q, version.create_version(*q));
+        FAIL() << "snapshot accepted during a write session";
+    } catch (const std::system_error& e) {
+        EXPECT_EQ(e.code().value(), EBUSY);
+    }
+    run_task(*q, object->close());
+    run_task(*q, version.create_version(*q));
+    EXPECT_EQ(run_task(*q, target.versions(*q)).size(), 1u);
+    object = run_task(*q, target.open(*q, 0));
+    run_task(*q, object->write_zeroes(data.size(), 8191, false, true));
+    run_task(*q, object->close());
+    object = run_task(*q, version.open(*q, RAWSTOR_READONLY));
+    std::fill(out.begin(), out.end(), 0);
+    run_task(*q, object->pread(out.data(), out.size(), 8191));
+    EXPECT_EQ(out, data);
+    run_task(*q, object->close());
+    run_task(*q, version.remove(*q));
+    run_task(*q, target.remove(*q));
 }

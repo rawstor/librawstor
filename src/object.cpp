@@ -1,6 +1,7 @@
 #include "object.hpp"
 
 #include "chunk.hpp"
+#include "ec_chunk.hpp"
 #include "opts.h"
 #include "target.hpp"
 
@@ -22,6 +23,7 @@
 
 #include <cerrno>
 #include <cstddef>
+#include <cstring>
 
 namespace rawstor {
 
@@ -742,6 +744,140 @@ rawstd::Task<void> MultiChunkObject::flush() {
 
 rawstd::Task<void> MultiChunkObject::close(bool clean) {
     return _close([this] { return _open_chunks(); }, clean);
+}
+
+EcObject::EcObject(
+    rawio::Queue& queue, const RawstdUUID& id, const RawstdUUID& version_id,
+    uint64_t size, std::unique_ptr<EcChunk> chunk
+) :
+    Object(queue, id, version_id, size),
+    _chunk(std::move(chunk)) {
+}
+
+EcObject::~EcObject() = default;
+
+rawstd::Task<size_t> EcObject::pread(void* buf, size_t size, uint64_t offset) {
+    _check_range(offset, size);
+    if (size == 0) {
+        co_return 0;
+    }
+    Operation operation(_operations);
+    if ((offset & 4095ULL) == 0 && (size & 4095ULL) == 0) {
+        co_return co_await _chunk->pread(buf, size, offset);
+    }
+    const uint64_t a_off = offset & ~4095ULL;
+    const uint64_t a_end = (offset + size + 4095ULL) & ~4095ULL;
+    std::vector<uint8_t> tmp(static_cast<size_t>(a_end - a_off));
+    co_await _chunk->pread(tmp.data(), tmp.size(), a_off);
+    std::memcpy(buf, tmp.data() + (offset - a_off), size);
+    co_return size;
+}
+
+rawstd::Task<size_t>
+EcObject::preadv(iovec* iov, unsigned int niov, size_t size, uint64_t offset) {
+    _check_range(offset, size);
+    if (size == 0) {
+        co_return 0;
+    }
+    if ((offset & 4095ULL) == 0 && (size & 4095ULL) == 0) {
+        Operation operation(_operations);
+        co_return co_await _chunk->preadv(iov, niov, size, offset);
+    }
+    std::vector<uint8_t> tmp(size);
+    co_await pread(tmp.data(), size, offset);
+    if (rawstd_iovec_from_buf(iov, niov, 0, tmp.data(), size) != size) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    co_return size;
+}
+
+rawstd::Task<size_t>
+EcObject::pwrite(const void* buf, size_t size, uint64_t offset, bool sync) {
+    _check_range(offset, size);
+    if (size == 0) {
+        co_return 0;
+    }
+    Operation operation(_operations);
+    Ticket written(_writes);
+    if ((offset & 4095ULL) == 0 && (size & 4095ULL) == 0) {
+        co_return co_await _chunk->pwrite(buf, size, offset, sync);
+    }
+    // Serialize unaligned sub-4K RMW writes so concurrent sub-4K writes to the
+    // same 4K page never clobber each other (C03).
+    while (_sub4k_gate.running()) {
+        co_await _sub4k_gate.settle();
+    }
+    _sub4k_gate.begin();
+    struct GateEnd {
+        rawstd::Gate* g;
+        ~GateEnd() { g->end(); }
+    } end_guard{&_sub4k_gate};
+
+    const uint64_t a_off = offset & ~4095ULL;
+    const uint64_t a_end = (offset + size + 4095ULL) & ~4095ULL;
+    std::vector<uint8_t> tmp(static_cast<size_t>(a_end - a_off));
+    co_await _chunk->pread(tmp.data(), tmp.size(), a_off);
+    std::memcpy(tmp.data() + (offset - a_off), buf, size);
+    co_await _chunk->pwrite(tmp.data(), tmp.size(), a_off, sync);
+    co_return size;
+}
+
+rawstd::Task<size_t> EcObject::pwritev(
+    const iovec* iov, unsigned int niov, size_t size, uint64_t offset, bool sync
+) {
+    _check_range(offset, size);
+    if (size == 0) {
+        co_return 0;
+    }
+    if ((offset & 4095ULL) == 0 && (size & 4095ULL) == 0) {
+        Operation operation(_operations);
+        Ticket written(_writes);
+        co_return co_await _chunk->pwritev(iov, niov, size, offset, sync);
+    }
+    std::vector<uint8_t> tmp(size);
+    if (rawstd_iovec_to_buf(iov, niov, 0, tmp.data(), size) != size) {
+        RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+    }
+    co_return co_await pwrite(tmp.data(), size, offset, sync);
+}
+
+rawstd::Task<size_t> EcObject::discard(size_t size, uint64_t offset) {
+    _check_range(offset, size);
+    co_return size;
+}
+
+rawstd::Task<size_t> EcObject::write_zeroes(
+    size_t size, uint64_t offset, bool /*unmap*/, bool sync
+) {
+    _check_range(offset, size);
+    if (size == 0) {
+        co_return 0;
+    }
+    Operation operation(_operations);
+    Ticket written(_writes);
+    const size_t step = std::min<size_t>(size, 1024 * 1024);
+    std::vector<uint8_t> zeros(step, 0);
+    size_t done = 0;
+    while (done < size) {
+        const size_t n = std::min(step, size - done);
+        co_await pwrite(zeros.data(), n, offset + done, sync);
+        done += n;
+    }
+    co_return size;
+}
+
+rawstd::Task<void> EcObject::flush() {
+    Operation operation(_operations);
+    co_await _writes->settled();
+    co_await _chunk->flush();
+}
+
+rawstd::Task<void> EcObject::close(bool clean) {
+    co_await _operations->gate.settle();
+    if (_chunk) {
+        co_await _chunk->close(clean);
+        _chunk.reset();
+    }
 }
 
 } // namespace rawstor

@@ -573,3 +573,38 @@ unused failure domain: an OST, a DATA and witness candidate each, or the
 witness the MDS hosts itself (`rawstor-mds --advertise`), an `ost://` location
 at the MDS endpoint. With no eligible extra failure domain, placement fails
 instead of silently leaving out a witness.
+
+## Experimental direct erasure coding
+
+A direct target can name one raw-backed OST per shard. Append
+`?ec=5+2&strip=16384&rot=8` to the object URI to select five data shards
+and two parity shards. The example uses the default strip size in bytes
+and the default number of stripes between parity rotations. The object
+size must be a multiple of the data stripe size (81920 bytes here).
+Keep the URI order and parameters identical on every open. The data
+shard count must exceed the parity count so any two sets of k shards
+intersect.
+
+The object UUID determines the starting position in the ordered shard
+list. In 5+2 the layout advances two positions every eight stripes
+(640 KiB by default), so adjacent windows use different parity pairs.
+For other layouts the step is the smallest integer from m through k
+coprime to k+m, or one if none exists. This visits every position.
+A full-stripe write can combine up to 16 consecutive stripes in one
+request per available shard, even across rotations.
+
+Each physical shard reserves an extra 4096 bytes at the end for the
+layout, shard index, membership generation, current shard mask and clean
+shutdown flag. Objects created without this record must be recreated.
+A writer persists the current set before modifying stripes. A returning
+shard outside that set stays out of reads until a writable open rebuilds
+its data and parity from k current shards and flushes the result. This
+can require a full pass over the object. If fewer than k current shards
+are reachable, opening the object fails.
+
+Use one writer with exclusive access to the live object. There is no
+cross-client writer lock. Close the writer before opening a live reader
+or taking a snapshot. Both operations reject an unclean generation with
+`EBUSY`. After an interrupted session, reopen for writing to run recovery
+and close cleanly. A snapshot can be read independently of later writes
+to the live object.
