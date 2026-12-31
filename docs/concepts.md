@@ -581,10 +581,22 @@ A direct target can name one raw-backed OST per shard. Append
 and two parity shards. The example uses the default strip size in bytes
 and the default number of stripes between parity rotations. The object
 size must be a multiple of the data stripe size (81920 bytes here).
-Keep the URI order and parameters identical on every open. The shards
-do not independently verify the layout.
+Keep the URI order and parameters identical on every open. The data
+shard count must exceed the parity count so any two sets of k shards
+intersect.
 
-Use a single writer and quiesce writes before taking a snapshot. This
-experimental path has no rebuild protocol for a shard that missed writes.
-Reconnecting such a shard can return stale data even after a successful
-synchronous write. Use disposable data only.
+Each physical shard reserves an extra 4096 bytes at the end for the
+layout, shard index, membership generation, current shard mask and clean
+shutdown flag. Objects created without this record must be recreated.
+A writer persists the current set before modifying stripes. A returning
+shard outside that set stays out of reads until a writable open rebuilds
+its data and parity from k current shards and flushes the result. This
+can require a full pass over the object. If fewer than k current shards
+are reachable, opening the object fails.
+
+Use one writer with exclusive access to the live object. There is no
+cross-client writer lock. Close the writer before opening a live reader
+or taking a snapshot. Both operations reject an unclean generation with
+`EBUSY`. After an interrupted session, reopen for writing to run recovery
+and close cleanly. A snapshot can be read independently of later writes
+to the live object.

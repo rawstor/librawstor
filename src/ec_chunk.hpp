@@ -19,6 +19,7 @@
 namespace rawstor {
 
 struct EcConfig {
+    static constexpr size_t footer_size = 4096;
     uint8_t k = 5;
     uint8_t m = 2;
     uint32_t strip_size = 16384;
@@ -33,12 +34,12 @@ struct EcConfig {
     }
     uint64_t shard_size() const noexcept { return logical_size / k; }
     bool valid_layout() const noexcept {
-        if (k < 2 || m < 1 || k + m > 32)
+        if (k < 2 || m < 1 || k <= m || k + m > 32)
             return false;
         if (strip_size < 4096 || (strip_size % 4096) != 0 ||
             (strip_size & (strip_size - 1)) != 0)
             return false;
-        return rotation_stripes != 0;
+        return rotation_stripes != 0 && stripe_bytes() <= UINT32_MAX;
     }
     bool valid() const noexcept {
         return valid_layout() && logical_size &&
@@ -74,7 +75,7 @@ public:
     );
 
     // Gracefully close all open shard backends.
-    rawstd::Task<void> close();
+    rawstd::Task<void> close(bool clean = true);
 
     // Barriered recovery (Invariants 2, 4, 5, 6): bumps epoch, queries all
     // reachable undo logs, learns fresh boot_ids, cascades & rolls back
@@ -128,6 +129,13 @@ private:
     bool _readonly = false;
     EcConfig _cfg;
     rawstd::CauchyRS _rs;
+
+    uint64_t _generation = 0;
+    uint32_t _members = 0;
+    rawstd::Task<void> _load_members();
+    rawstd::Task<void> _publish_members(uint32_t members, bool clean);
+    rawstd::Task<void> _rebuild(uint32_t returning);
+    uint32_t _write_mask() const;
 
     uint32_t _epoch = 0;
     uint64_t _next_seq = 1;

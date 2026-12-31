@@ -1,6 +1,8 @@
 #include "ec_chunk.hpp"
 
+#include <rawstd/endian.h>
 #include <rawstd/gpp.hpp>
+#include <rawstd/hash.h>
 #include <rawstd/iovec.h>
 #include <rawstd/logging.h>
 #include <rawstd/zero.h>
@@ -17,6 +19,51 @@ namespace rawstor {
 namespace {
 
 constexpr uint32_t kBlockAlign = 4096;
+
+// The final allocation unit belongs to the membership protocol. Keep it
+// outside the stripe address space so undo, trim and rebuild never touch it.
+struct Footer {
+    uint64_t magic;
+    uint64_t size;
+    uint64_t generation;
+    uint32_t members;
+    uint32_t strip;
+    uint32_t rotation;
+    uint8_t k, m, index, clean;
+    uint64_t checksum;
+    uint8_t padding[EcConfig::footer_size - 48];
+};
+static_assert(sizeof(Footer) == EcConfig::footer_size);
+
+Footer footer(
+    const EcConfig& cfg, size_t i, uint64_t generation, uint32_t members,
+    bool clean
+) {
+    Footer f{};
+    f.magic = RAWSTD_LE64TOH(0x31524554534f4345ULL);
+    f.size = RAWSTD_LE64TOH(cfg.logical_size);
+    f.generation = RAWSTD_LE64TOH(generation);
+    f.members = RAWSTD_LE32TOH(members);
+    f.strip = RAWSTD_LE32TOH(cfg.strip_size);
+    f.rotation = RAWSTD_LE32TOH(cfg.rotation_stripes);
+    f.k = cfg.k;
+    f.m = cfg.m;
+    f.index = i;
+    f.clean = clean;
+    f.checksum =
+        RAWSTD_LE64TOH(rawstd_hash_scalar(&f, offsetof(Footer, checksum)));
+    return f;
+}
+
+rawstd::Task<void> write_footer(
+    Backend& be, const EcConfig& cfg, size_t i, uint64_t generation,
+    uint32_t members, bool clean
+) {
+    auto f = footer(cfg, i, generation, members, clean);
+    if (co_await be.pwrite(&f, sizeof(f), cfg.shard_size(), true, 0) !=
+        sizeof(f))
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+}
 
 struct StripeLockGuard {
     rawstd::Gate* gate = nullptr;
@@ -126,7 +173,7 @@ rawstd::Task<void> EcChunk::create(
         rawstd_uuid7_init(&eff_owner);
     }
     RawstorObjectSpec sp{};
-    sp.size = cfg.shard_size();
+    sp.size = cfg.shard_size() + cfg.footer_size;
     sp.width = 1;
     sp.chunk_size = 0;
 
@@ -139,6 +186,10 @@ rawstd::Task<void> EcChunk::create(
             co_await be->create(
                 idem, id, static_cast<uint64_t>(i), sp, RAWSTOR_MEMBER_DATA,
                 eff_owner
+            );
+            co_await be->set_object(idem, id, i, 0);
+            co_await write_footer(
+                *be, cfg, i, 1, UINT32_MAX >> (32 - cfg.total_shards()), true
             );
         } catch (...) {
             err = std::current_exception();
@@ -206,42 +257,156 @@ rawstd::Task<void> EcChunk::open(
 ) {
     _version_id = version_id;
     _readonly = readonly || !rawstd_uuid_is_nil(&version_id);
-    if (_readonly) {
-        const size_t n = _shards.size();
-        co_await rawstd::gather(n, [&](size_t i) -> rawstd::Task<void> {
-            bool failed = false;
-            try {
-                if (!_shards[i].backend) {
-                    co_await _connect_shard(i);
-                }
-                _shards[i].alive = true;
-            } catch (...) {
-                failed = true;
-            }
-            if (failed) {
-                co_await _close_shard(i);
-            }
-        });
-        if (static_cast<unsigned>(std::popcount(alive_mask())) < _cfg.k) {
-            RAWSTD_THROW_SYSTEM_ERROR(EIO);
-        }
-        co_return;
-    }
     _epoch = initial_epoch > 0 ? initial_epoch - 1 : 0;
-    co_await recover();
+    std::exception_ptr error;
+    try {
+        if (_readonly)
+            co_await _load_members();
+        else
+            co_await recover();
+    } catch (...) {
+        error = std::current_exception();
+    }
+    if (error) {
+        co_await close(false);
+        std::rethrow_exception(error);
+    }
 }
 
-rawstd::Task<void> EcChunk::close() {
-    for (size_t i = 0; i < _shards.size(); ++i) {
+rawstd::Task<void> EcChunk::close(bool clean) {
+    std::exception_ptr error;
+    if (clean && !_readonly && _members && !_needs_recover) {
+        try {
+            co_await flush();
+            co_await _publish_members(alive_mask(), true);
+        } catch (...) {
+            error = std::current_exception();
+        }
+    }
+    _members = 0;
+    for (size_t i = 0; i < _shards.size(); ++i)
         co_await _close_shard(i);
+    if (error)
+        std::rethrow_exception(error);
+}
+
+rawstd::Task<void> EcChunk::_load_members() {
+    const size_t n = _shards.size();
+    std::vector<Footer> records(n);
+    co_await rawstd::gather(n, [&](size_t i) -> rawstd::Task<void> {
+        auto& s = _shards[i];
+        auto& f = records[i];
+        bool failed = false;
+        try {
+            co_await _connect_shard(i);
+            if (co_await s.backend->pread(
+                    &f, sizeof(f), _cfg.shard_size(), 0
+                ) != sizeof(f))
+                RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        } catch (...) {
+            failed = true;
+        }
+        if (failed) {
+            co_await _close_shard(i);
+            f = {};
+        }
+    });
+
+    // Every admitted writer synchronously publishes on at least k members
+    // before modifying stripes. Since k > m, every read quorum intersects it.
+    _generation = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (!_shards[i].backend)
+            continue;
+        const auto& f = records[i];
+        const uint64_t gen = RAWSTD_LE64TOH(f.generation);
+        const auto expected =
+            footer(_cfg, i, gen, RAWSTD_LE32TOH(f.members), f.clean);
+        if (!gen || std::memcmp(&expected, &f, sizeof(f)) != 0)
+            RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+        _generation = std::max(_generation, gen);
+    }
+    _members = 0;
+    for (const auto& f : records) {
+        if (!_generation || RAWSTD_LE64TOH(f.generation) != _generation)
+            continue;
+        const uint32_t mask = RAWSTD_LE32TOH(f.members);
+        if (!mask || (_members && mask != _members))
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        if (_readonly && !f.clean)
+            RAWSTD_THROW_SYSTEM_ERROR(EBUSY);
+        _members = mask;
+    }
+    for (size_t i = 0; i < n; ++i)
+        _shards[i].alive = _shards[i].backend && (_members & (1u << i));
+    if (std::popcount(alive_mask()) < _cfg.k)
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+}
+
+rawstd::Task<void> EcChunk::_publish_members(uint32_t members, bool clean) {
+    if (std::popcount(members) < _cfg.k || _generation == UINT64_MAX)
+        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    ++_generation;
+    co_await rawstd::gather(
+        _shards.size(), [&](size_t i) -> rawstd::Task<void> {
+            if (members & (1u << i))
+                co_await write_footer(
+                    *_shards[i].backend, _cfg, i, _generation, members, clean
+                );
+        }
+    );
+    _members = members;
+}
+
+uint32_t EcChunk::_write_mask() const {
+    if (_needs_recover || !_members || alive_mask() != _members)
+        RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+    return _members;
+}
+
+rawstd::Task<void> EcChunk::_rebuild(uint32_t returning) {
+    const size_t len = _cfg.strip_size;
+    std::vector<uint8_t> data(len * _cfg.k);
+    std::vector<uint8_t> output(len * _cfg.m);
+    for (uint64_t off = 0; off < _cfg.shard_size(); off += len) {
+        uint8_t present[32], missing[32];
+        const uint8_t* inputs[32];
+        uint8_t* outputs[32];
+        uint8_t count = 0, lost = 0;
+        for (uint8_t slot = 0; slot < _shards.size(); ++slot) {
+            auto& sh = _shards[_shard_for_slot(off / len, slot)];
+            if (sh.alive && count < _cfg.k) {
+                auto* buf = data.data() + len * count;
+                if (co_await sh.backend->pread(buf, len, off, 0) != len)
+                    RAWSTD_THROW_SYSTEM_ERROR(EIO);
+                inputs[count] = buf;
+                present[count++] = slot;
+            } else if (returning & (1u << _shard_for_slot(off / len, slot))) {
+                outputs[lost] = output.data() + len * lost;
+                missing[lost++] = slot;
+            }
+        }
+        if (count != _cfg.k ||
+            !_rs.decode(present, inputs, missing, outputs, lost, len))
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        for (uint8_t j = 0; j < lost; ++j) {
+            auto& sh = _shards[_shard_for_slot(off / len, missing[j])];
+            if (co_await sh.backend->pwrite(outputs[j], len, off, false, 0) !=
+                len)
+                RAWSTD_THROW_SYSTEM_ERROR(EIO);
+        }
     }
 }
 
 rawstd::Task<void> EcChunk::recover() {
     // C07: serialize concurrent recover() calls and drain all active stripe
     // writes before bumping epoch and querying undo logs.
+    if (_readonly)
+        RAWSTD_THROW_SYSTEM_ERROR(EROFS);
     if (_recover_gate.running()) {
         co_await _recover_gate.settle();
+        if (_needs_recover)
+            RAWSTD_THROW_SYSTEM_ERROR(EIO);
         co_return;
     }
     _recover_gate.begin();
@@ -254,6 +419,8 @@ rawstd::Task<void> EcChunk::recover() {
     }
 
     const size_t n = _shards.size();
+    _needs_recover = true;
+    co_await _load_members();
     ++_epoch;
     if (_epoch == 0)
         _epoch = 1;
@@ -265,12 +432,11 @@ rawstd::Task<void> EcChunk::recover() {
         co_await rawstd::gather(n, [&](size_t i) -> rawstd::Task<void> {
             bool failed = false;
             try {
-                if (!_shards[i].backend) {
-                    co_await _connect_shard(i);
-                }
+                if (!_shards[i].backend)
+                    co_return;
                 auto rep = co_await _shards[i].backend->ec_undo_query(_epoch);
                 _shards[i].boot_id = rep.boot_id;
-                _shards[i].alive = true;
+
                 reports[i] = std::move(rep);
             } catch (...) {
                 failed = true;
@@ -299,6 +465,8 @@ rawstd::Task<void> EcChunk::recover() {
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
 
+    co_await _publish_members(amask, false);
+    uint32_t returning = 0;
     // Invariant 5: durable cumulative trimmed_seq across reachable shards.
     uint64_t max_trimmed = 0;
     uint64_t max_seen_seq = 0;
@@ -312,6 +480,14 @@ rawstd::Task<void> EcChunk::recover() {
     for (size_t i = 0; i < n; ++i) {
         if (!reports[i])
             continue;
+        if (!_shards[i].alive) {
+            returning |= 1u << i;
+            for (const auto& e : reports[i]->entries)
+                max_seen_seq = std::max(max_seen_seq, e.seq);
+            max_seen_seq = std::max(max_seen_seq, reports[i]->trimmed_seq);
+            reports[i].reset();
+            continue;
+        }
         max_trimmed = std::max(max_trimmed, reports[i]->trimmed_seq);
         max_seen_seq = std::max(max_seen_seq, reports[i]->trimmed_seq);
     }
@@ -339,7 +515,6 @@ rawstd::Task<void> EcChunk::recover() {
     std::unordered_set<uint64_t> bad_stripes;
     std::vector<uint64_t> rollback_seqs;
     uint64_t max_kept = max_trimmed;
-    uint32_t stale_mask = 0;
 
     for (const auto& [seq, info] : seqs) {
         const uint32_t expected_alive = info.write_set & amask;
@@ -359,34 +534,6 @@ rawstd::Task<void> EcChunk::recover() {
             }
         } else {
             max_kept = std::max(max_kept, seq);
-            // C01: parity shards for a stripe participate in every write
-            // (full or partial). Any alive parity shard absent from a kept
-            // write's write_set missed that write and is stale until rebuilt.
-            // Untouched data shards are legitimately absent from partial-write
-            // write_sets and must not be marked stale.
-            uint32_t parity_mask = 0;
-            for (uint64_t s : info.stripes) {
-                for (uint8_t p = 0; p < _cfg.m; ++p) {
-                    parity_mask |=
-                        (1u << _shard_for_slot(
-                             s, static_cast<uint8_t>(_cfg.k + p)
-                         ));
-                }
-            }
-            stale_mask |= (amask & parity_mask & ~info.write_set);
-        }
-    }
-
-    if (stale_mask != 0) {
-        for (size_t i = 0; i < n; ++i) {
-            if (stale_mask & (1u << i)) {
-                rawstd_warning(
-                    "EC recover: excluding stale shard %zu (missed kept "
-                    "writes)\n",
-                    i
-                );
-                co_await _close_shard(i);
-            }
         }
     }
 
@@ -403,44 +550,30 @@ rawstd::Task<void> EcChunk::recover() {
                 if (!(seqs[rseq].present_mask & (1u << i))) {
                     continue;
                 }
-                bool failed = false;
-                try {
-                    co_await _shards[i].backend->ec_rollback(
-                        _epoch, rseq, 0, /*sync=*/false
-                    );
-                } catch (...) {
-                    failed = true;
-                }
-                if (failed) {
-                    co_await _close_shard(i);
-                    co_return;
-                }
+                co_await _shards[i].backend->ec_rollback(
+                    _epoch, rseq, 0, false
+                );
             }
         });
     }
 
-    // Durable barrier + trim across all alive shards.
+    // No member may advance trim until all rollbacks have succeeded.
     co_await rawstd::gather(n, [&](size_t i) -> rawstd::Task<void> {
-        if (!_shards[i].alive || !_shards[i].backend) {
-            co_return;
-        }
-        bool failed = false;
-        try {
-            co_await _shards[i].backend->ec_rollback(
-                _epoch, 0, max_kept, /*sync=*/true
-            );
-        } catch (...) {
-            failed = true;
-        }
-        if (failed) {
-            co_await _close_shard(i);
-        }
+        if (_shards[i].alive)
+            co_await _shards[i].backend->ec_rollback(_epoch, 0, max_kept, true);
     });
-
-    if (static_cast<unsigned>(std::popcount(alive_mask())) < _cfg.k) {
-        RAWSTD_THROW_SYSTEM_ERROR(EIO);
+    if (returning) {
+        co_await _rebuild(returning);
+        for (size_t i = 0; i < n; ++i) {
+            if (returning & (1u << i))
+                co_await _shards[i].backend->ec_rollback(
+                    _epoch, 0, max_seen_seq, true
+                );
+        }
+        co_await _publish_members(amask | returning, false);
+        for (size_t i = 0; i < n; ++i)
+            _shards[i].alive = (_members & (1u << i)) != 0;
     }
-
     _durable_trimmed_seq = max_kept;
     for (auto& s : _shards) {
         s.sent_trimmed_seq = max_kept;
@@ -1044,7 +1177,7 @@ EcChunk::preadv(iovec* iov, unsigned int niov, size_t size, uint64_t offset) {
 rawstd::Task<void> EcChunk::_write_full_stripes_coalesced(
     uint64_t s0, uint32_t cnt, const uint8_t* data, bool sync
 ) {
-    const uint32_t amask = alive_mask();
+    const uint32_t amask = _write_mask();
     if (static_cast<unsigned>(std::popcount(amask)) < _cfg.k) {
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
@@ -1147,7 +1280,7 @@ rawstd::Task<void> EcChunk::_write_full_stripes_coalesced_iov(
     uint64_t s0, uint32_t cnt, const iovec* iov, unsigned int niov,
     size_t iov_byte_off, bool sync
 ) {
-    const uint32_t amask = alive_mask();
+    const uint32_t amask = _write_mask();
     if (static_cast<unsigned>(std::popcount(amask)) < _cfg.k) {
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
@@ -1335,7 +1468,7 @@ rawstd::Task<void> EcChunk::_write_full_stripes_coalesced_iov(
 rawstd::Task<void> EcChunk::_write_full_stripe(
     uint64_t stripe_idx, const uint8_t* data, bool sync
 ) {
-    const uint32_t amask = alive_mask();
+    const uint32_t amask = _write_mask();
     if (static_cast<unsigned>(std::popcount(amask)) < _cfg.k) {
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
@@ -1408,7 +1541,7 @@ rawstd::Task<void> EcChunk::_write_partial_stripe(
     uint64_t stripe_idx, uint32_t in_stripe, uint32_t len, const uint8_t* data,
     bool sync
 ) {
-    const uint32_t amask = alive_mask();
+    const uint32_t amask = _write_mask();
     if (static_cast<unsigned>(std::popcount(amask)) < _cfg.k) {
         RAWSTD_THROW_SYSTEM_ERROR(EIO);
     }
@@ -1446,11 +1579,7 @@ rawstd::Task<void> EcChunk::_write_partial_stripe(
         }
     }
 
-    // Multi-strip partial write within one stripe (S >= 2 touched data strips):
-    // collapse 2*S serial RTTs into exactly 2 RTTs under a single atomic seq:
-    //   RTT 1: parallel SWAP_DELTA (or degraded read) across all S data shards
-    //   RTT 2: parallel EC_WRITE_XOR across m parity shards (+ FLUSH on S data
-    //          shards when sync).
+    // A multi-strip update has one sequence across all data and parity shards.
     if (n_slices >= 2) {
         uint32_t write_set = 0;
         uint8_t alive_data_shards[32];
@@ -1477,7 +1606,22 @@ rawstd::Task<void> EcChunk::_write_partial_stripe(
         EcScratchBuf p_buf(static_cast<size_t>(_cfg.m) * ssz);
         std::memset(p_buf.ptr.get(), 0, static_cast<size_t>(_cfg.m) * ssz);
 
-        // RTT 1: gather deltas from all S data slices in parallel.
+        // Reconstruction must see the old data on every surviving shard.
+        // Finish it before any swap can change the inputs to the decoder.
+        for (size_t si = 0; si < n_slices; ++si) {
+            const auto& sl = slices[si];
+            if (sl.d_alive)
+                continue;
+            auto* delta = delta_buf.ptr.get() + sl.data_off;
+            co_await _read_strip_slice(
+                stripe_idx, sl.d_slot, sl.in_strip, sl.slice_len, delta, false
+            );
+            rawstd::CauchyRS::gf_mul_xor(
+                delta, data + sl.data_off, 1, sl.slice_len
+            );
+        }
+        _write_mask();
+        // Gather the surviving data deltas in parallel.
         int d_errors[32] = {};
         co_await rawstd::gather(n_slices, [&](size_t si) -> rawstd::Task<void> {
             const auto& sl = slices[si];
@@ -1502,20 +1646,6 @@ rawstd::Task<void> EcChunk::_write_partial_stripe(
                 if (err != 0) {
                     d_errors[si] = err;
                     co_await _close_shard(sl.d_shard);
-                }
-            } else {
-                try {
-                    co_await _read_strip_slice(
-                        stripe_idx, sl.d_slot, sl.in_strip, sl.slice_len,
-                        d_delta, /*lock_stripe=*/false
-                    );
-                    rawstd::CauchyRS::gf_mul_xor(
-                        d_delta, d_new, 1, sl.slice_len
-                    );
-                } catch (const std::system_error& e) {
-                    d_errors[si] = e.code().value();
-                } catch (...) {
-                    d_errors[si] = EIO;
                 }
             }
         });

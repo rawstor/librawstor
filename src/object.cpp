@@ -875,10 +875,7 @@ rawstd::Task<void> EcObject::flush() {
 rawstd::Task<void> EcObject::close(bool clean) {
     co_await _operations->gate.settle();
     if (_chunk) {
-        if (clean) {
-            co_await _chunk->flush();
-        }
-        co_await _chunk->close();
+        co_await _chunk->close(clean);
         _chunk.reset();
     }
 }

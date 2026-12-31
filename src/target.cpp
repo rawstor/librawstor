@@ -785,6 +785,9 @@ rawstd::Task<RawstorObjectSpec> resolve_ec_spec(
                 RAWSTD_THROW_SYSTEM_ERROR(ENOTCONN);
             }
             RawstorObjectSpec ret = answered->spec;
+            if (ret.size <= cfg.footer_size)
+                RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
+            ret.size -= cfg.footer_size;
             if (ret.size > UINT64_MAX / cfg.k) {
                 RAWSTD_THROW_SYSTEM_ERROR(EOVERFLOW);
             }
@@ -2273,8 +2276,16 @@ Target::create_version(rawio::Queue& queue, bool frozen) const {
     // acknowledged between that and the CoW.
     std::vector<rawstd::URI> copies;
     try {
-        for (const auto& uris :
-             chunk_uris_by_offset(parse_ec_config(_uris) ? members : _uris)) {
+        auto ec = parse_ec_config(_uris);
+        if (ec) {
+            auto locations = locations_for(_uris, 0, true);
+            ec->logical_size =
+                (co_await resolve_ec_spec(queue, locations, _id, {}, *ec)).size;
+            EcChunk head(queue, std::move(locations), _id, *ec);
+            co_await head.open(1, true);
+            co_await head.close();
+        }
+        for (const auto& uris : chunk_uris_by_offset(ec ? members : _uris)) {
             std::vector<rawstd::URI> locations;
             for (const auto& uri : uris) {
                 locations.push_back(strip_path(uri));

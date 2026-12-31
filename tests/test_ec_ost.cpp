@@ -487,9 +487,7 @@ TEST(EcOstTest, ZeroCopyFragmentedIovPwritevAndDegradedRead) {
     run_task(*q, ec.close());
 }
 
-// Known failure: a returning data shard can serve bytes from before the
-// degraded write. Recovery must exclude it until its contents are rebuilt.
-TEST(EcOstTest, DISABLED_ReturningDataShardAfterDegradedWrite) {
+TEST(EcOstTest, ReturningDataShardAfterDegradedWrite) {
     ShmDir shm;
     rawstor::EcConfig cfg{2, 1, 4096, 16, 65536};
     auto [nodes, uris] = start_shards(shm, cfg.total_shards());
@@ -507,6 +505,13 @@ TEST(EcOstTest, DISABLED_ReturningDataShardAfterDegradedWrite) {
     );
     run_task(*q, ec.close());
     nodes[0]->start(nodes[0]->port);
+    rawstor::EcChunk reader(*q, uris, id, cfg);
+    run_task(*q, reader.open(1, true));
+    std::vector<uint8_t> degraded(data.size());
+    run_task(*q, reader.pread(degraded.data(), degraded.size(), 0));
+    EXPECT_EQ(degraded, data);
+    run_task(*q, reader.close());
+
     rawstor::EcChunk reopened(*q, uris, id, cfg);
     run_task(*q, reopened.open());
     std::vector<uint8_t> out(data.size());
@@ -515,6 +520,43 @@ TEST(EcOstTest, DISABLED_ReturningDataShardAfterDegradedWrite) {
     );
     EXPECT_EQ(out, data);
     run_task(*q, reopened.close());
+}
+
+TEST(EcOstTest, RebuildAfterTrimAndRotation) {
+    ShmDir shm;
+    rawstor::EcConfig cfg{3, 1, 8192, 1, 4 * 3 * 8192};
+    auto [nodes, uris] = start_shards(shm, cfg.total_shards());
+    auto q = rawio::Queue::create(256);
+    RawstdUUID id{};
+    rawstd_uuid7_init(&id);
+    run_task(*q, rawstor::EcChunk::create(*q, uris, id, cfg));
+    rawstor::EcChunk ec(*q, uris, id, cfg);
+    run_task(*q, ec.open());
+    auto model = make_pattern(cfg.logical_size, 777);
+    run_task(*q, ec.pwrite(model.data(), model.size(), 0));
+    nodes[0]->stop();
+    run_task(*q, ec.disconnect_shard(0));
+    for (size_t i = 0; i < 24; ++i) {
+        auto block = make_pattern(16384, 80 + i);
+        const auto off = (i % 4) * cfg.stripe_bytes();
+        run_task(*q, ec.pwrite(block.data(), block.size(), off));
+        std::memcpy(model.data() + off, block.data(), block.size());
+    }
+    run_task(*q, ec.close(false));
+    EXPECT_THROW(run_task(*q, ec.open(1, true)), std::system_error);
+    run_task(*q, ec.open());
+    run_task(*q, ec.close());
+    nodes[0]->start(nodes[0]->port);
+    run_task(*q, ec.open());
+    run_task(*q, ec.close());
+    // Force reads to depend on the rebuilt data and parity after another
+    // reopen.
+    nodes[1]->stop();
+    run_task(*q, ec.open(1, true));
+    std::vector<uint8_t> out(model.size());
+    run_task(*q, ec.pread(out.data(), out.size(), 0));
+    EXPECT_EQ(out, model);
+    run_task(*q, ec.close());
 }
 
 TEST(EcTargetTest, RejectsAmbiguousLayoutBeforeConnecting) {
@@ -574,6 +616,22 @@ TEST(EcTargetTest, UnalignedWriteSurvivesReopen) {
         version_uris.emplace_back(uri, "00000000-0000-7000-8000-000000000002");
     }
     rawstor::Target version(version_uris);
+    auto wrong = uris;
+    for (size_t i = 0; i < wrong.size(); ++i)
+        wrong[i] = rawstd::URI(
+            shards.uris[i],
+            "00000000-0000-7000-8000-000000000001?ec=2+1&strip=4096&rot=3"
+        );
+    rawstor::Target mismatch(wrong);
+    EXPECT_THROW(run_task(*q, mismatch.open(*q, 0)), std::system_error);
+    object = run_task(*q, target.open(*q, 0));
+    try {
+        run_task(*q, version.create_version(*q));
+        FAIL() << "snapshot accepted during a write session";
+    } catch (const std::system_error& e) {
+        EXPECT_EQ(e.code().value(), EBUSY);
+    }
+    run_task(*q, object->close());
     run_task(*q, version.create_version(*q));
     EXPECT_EQ(run_task(*q, target.versions(*q)).size(), 1u);
     object = run_task(*q, target.open(*q, 0));
