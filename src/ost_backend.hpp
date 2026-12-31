@@ -140,6 +140,31 @@ public:
     ) override;
 
     rawstd::Task<void> flush(uint64_t epoch) override;
+
+    rawstd::Task<size_t> ec_write(
+        const void* buf, size_t size, uint64_t offset, uint32_t epoch,
+        uint64_t seq, uint32_t write_set, uint64_t trimmed_seq,
+        uint64_t boot_id, bool sync, bool zero_data = false,
+        void* out_delta_buf = nullptr
+    ) override;
+
+    rawstd::Task<size_t> ec_writev(
+        const iovec* iov, unsigned int niov, size_t size, uint64_t offset,
+        uint32_t epoch, uint64_t seq, uint32_t write_set, uint64_t trimmed_seq,
+        uint64_t boot_id, bool sync, bool zero_data = false
+    ) override;
+
+    rawstd::Task<size_t> ec_write_xor(
+        const void* delta_buf, size_t size, uint64_t offset, uint32_t epoch,
+        uint64_t seq, uint32_t write_set, uint64_t trimmed_seq,
+        uint64_t boot_id, bool sync
+    ) override;
+
+    rawstd::Task<EcUndoReport> ec_undo_query(uint32_t epoch) override;
+
+    rawstd::Task<void> ec_rollback(
+        uint32_t epoch, uint64_t seq, uint64_t trimmed_seq, bool sync
+    ) override;
 };
 
 } // namespace ost

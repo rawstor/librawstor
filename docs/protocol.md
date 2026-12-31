@@ -129,6 +129,10 @@ role), `0x01..0x1f` data (OST), `0x20..0x3f` metadata shared by OST and MDS,
 | `0x14` | `SET_OWNER` | OST / MDS (witness only) | Basic (`offset` = chunk offset, `version_id` = the new owner) | — |
 | `0x15` | `RDMA_CONNECT` | OST with RDMA negotiated | RDMA connection parameters (40 bytes) | Same layout |
 | `0x16` | `COMMIT_VERSION` | OST | Basic (`offset` = chunk offset, `version_id`, `val` = the size of the object) | — |
+| `0x17` | `EC_WRITE` | OST | EcIO and data unless ZERO | Delta if SWAP_DELTA |
+| `0x18` | `EC_WRITE_XOR` | OST | EcIO and XOR delta | — |
+| `0x19` | `EC_UNDO_QUERY` | OST | EcControl | Undo header and entries |
+| `0x1a` | `EC_ROLLBACK` | OST | EcControl | — |
 | `0x20` | Reserved | — | — | — |
 | `0x21` | `LIST_LOCATIONS` | MDS | ListLocations | Location rows |
 | `0x40` | `OBJ_CREATE` | MDS | ObjCreate | ObjCreated |
@@ -356,6 +360,23 @@ stamped write or `RESYNC` request with `-EOPNOTSUPP`.
      |                                           |          |                                |
      +-------------------------------------------+----------+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~+
 ```
+
+### EC shard operations
+
+EcIO is 56 bytes. In wire order it contains five 64-bit fields
+(`offset`, `hash`, `seq`, `trimmed_seq`, `boot_id`), three 32-bit fields
+(`epoch`, `write_set`, `len`), one flags byte and three reserved bytes.
+The write set is a bit mask of shard indices. ZERO (bit 3) omits the
+write body. SWAP_DELTA (bit 4) returns the XOR of the old and new data.
+
+EcControl is 24 bytes. Two 64-bit sequence numbers (`seq`, `trimmed_seq`)
+precede a 32-bit epoch, flags byte and three reserved bytes. A rollback
+with sequence zero only advances the trim point. SYNC requests a flush.
+
+An undo query returns a 24-byte header with 64-bit boot ID and durable
+trim point, then 32-bit fenced epoch and entry count. Each 24-byte entry
+contains a 64-bit sequence, 32-bit epoch, write set and starting allocation
+unit, 16-bit length in units, flags byte and reserved byte.
 
 ### List — 40 bytes, then the location
 
