@@ -722,9 +722,11 @@ After the sweep the owner flushes the data and decides `HEALING` →
 cost a vote, so two data copies can heal while writes continue.
 
 Writers adopt the role and owner at their next `-ESTALE`. The owner renews
-the register during the copy. If its ballot stops moving for a whole
-`mirror_resync_lease`, another writer restarts the heal with a new owner
-and epoch. The new run resets the target's record of client writes and
+the register during the copy. If its `resync_renewal` counter stops moving
+for a whole `mirror_resync_lease`, another writer restarts the heal with a
+new owner and epoch. Observation begins on writable open and spans repeated
+opens in the same process, so short sessions do not indefinitely postpone
+recovery. The new run resets the target's record of client writes and
 copies from the beginning. An owner that closes before its heal is over, having
 [waited for it](#closing-while-a-copy-runs), gives
 it up: the copy stays `HEALING` with no owner, and the next open, or a writer

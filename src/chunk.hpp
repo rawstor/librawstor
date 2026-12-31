@@ -138,6 +138,10 @@ private:
     rawstd::Task<bool> _exclude_syncing(
         size_t idx, bool own, const RawstorObjectConfig* expired = nullptr
     );
+    // With the transition lock held, sample a foreign lease before open
+    // returns.
+    rawstd::Task<void> _observe_open_recovery();
+    void _restart_released_heal(size_t idx);
     // Renews the register under which the resync `generation` runs.
     rawstd::Task<bool> _resync_renew(uint64_t generation);
     // Does so on a timer of its own, until the resync ends.
@@ -241,14 +245,7 @@ private:
     // names this process its owner until the rejoin or a release.
     size_t _owned_syncing;
 
-    // The foreign recovery run and owner-controlled renewal last observed.
-    // Consensus re-acceptance by other writers does not extend its lease.
-    size_t _lease_member;
-    uint64_t _lease_owner;
-    uint32_t _lease_renewal;
-    // Orders observations from different copies; never renews the lease.
-    RawstorObjectBallot _lease_ballot;
-    std::chrono::steady_clock::time_point _lease_at;
+    // At most one foreign recovery lease read per Chunk is outstanding.
     bool _lease_pending;
     bool _lost_pending;
 

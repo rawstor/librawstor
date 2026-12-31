@@ -42,6 +42,7 @@
 #include <sstream>
 #include <string>
 #include <system_error>
+#include <tuple>
 #include <utility>
 
 #include <fcntl.h>
@@ -1498,6 +1499,82 @@ std::shared_ptr<rawstor::MirrorControl> shared_control(
     return ret;
 }
 
+struct RecoveryLeaseObservation {
+    size_t member;
+    uint64_t owner;
+    uint32_t renewal;
+    RawstorObjectBallot ballot;
+    std::chrono::steady_clock::time_point changed;
+    std::chrono::steady_clock::time_point seen;
+};
+
+// Keep only timing evidence across short writable opens, never sessions or
+// queues. Evicting an observation conservatively restarts the lease wait.
+RecoveryLeaseObservation observe_recovery(
+    const RawstdUUID& account, const RawstdUUID& id, uint64_t offset,
+    const std::vector<rawstd::URI>& locations, size_t member,
+    const RawstorObjectConfig& config, RawstorObjectBallot ballot,
+    bool authoritative = false
+) {
+    using Key =
+        std::tuple<std::string, uint64_t, std::vector<std::string>, uint64_t>;
+    static std::mutex mutex;
+    static std::map<Key, RecoveryLeaseObservation> observations;
+    constexpr size_t limit = 512;
+    const auto now = std::chrono::steady_clock::now();
+    RecoveryLeaseObservation sample{
+        member, config.resync_owner, config.resync_renewal, ballot, now, now
+    };
+    try {
+        std::string identity(
+            reinterpret_cast<const char*>(account.bytes), sizeof(account.bytes)
+        );
+        identity.append(
+            reinterpret_cast<const char*>(id.bytes), sizeof(id.bytes)
+        );
+        std::vector<std::string> addresses;
+        addresses.reserve(locations.size());
+        for (const auto& location : locations) {
+            addresses.push_back(location.str());
+        }
+        Key key{
+            std::move(identity), offset, std::move(addresses),
+            config.sync_history[0]
+        };
+        std::lock_guard<std::mutex> guard(mutex);
+        auto it = observations.find(key);
+        if (it == observations.end()) {
+            if (observations.size() >= limit) {
+                auto oldest = std::min_element(
+                    observations.begin(), observations.end(),
+                    [](const auto& a, const auto& b) {
+                        return a.second.seen < b.second.seen;
+                    }
+                );
+                observations.erase(oldest);
+            }
+            observations.emplace(std::move(key), sample);
+            return sample;
+        }
+        auto& recorded = it->second;
+        const auto accepted = std::pair(ballot.counter, ballot.proposer);
+        const auto previous =
+            std::pair(recorded.ballot.counter, recorded.ballot.proposer);
+        if (authoritative || member != recorded.member ||
+            (sample.owner != recorded.owner && accepted > previous) ||
+            (sample.owner == recorded.owner &&
+             sample.renewal > recorded.renewal)) {
+            recorded = sample;
+        } else if (sample.owner == recorded.owner && accepted > previous) {
+            recorded.ballot = ballot;
+        }
+        recorded.seen = now;
+        return recorded;
+    } catch (const std::bad_alloc&) {
+        return sample;
+    }
+}
+
 } // namespace
 
 namespace rawstor {
@@ -1573,11 +1650,6 @@ Chunk::Chunk(
     _watch_seen(0),
     _probe_pending(false),
     _owned_syncing(static_cast<size_t>(-1)),
-    _lease_member(static_cast<size_t>(-1)),
-    _lease_owner(0),
-    _lease_renewal(0),
-    _lease_ballot{},
-    _lease_at{},
     _lease_pending(false),
     _lost_pending(false),
     _unflushed(false),
@@ -2483,6 +2555,10 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
         );
     }
 
+    if (!chunk->_readonly && chunk->_members.size() > 1) {
+        co_await chunk->_observe_open_recovery();
+    }
+
     // Start background work only once the control has been accepted.
     if (!chunk->_readonly) {
         if (chunk->_members.size() > 1) {
@@ -2530,7 +2606,6 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     if (!lost.empty()) {
         co_await chunk->_degrade(std::move(lost));
     }
-
     co_return chunk;
 }
 
@@ -5423,14 +5498,15 @@ rawstd::Task<bool> Chunk::_exclude_syncing(
         );
     } catch (const std::system_error& e) {
         if (expired && e.code().value() == ESTALE) {
-            // A final renewal can reach only a different copy before its
-            // owner dies. Observe it once rather than repeatedly expiring
-            // the older marker still returned by the first source.
-            _lease_member = idx;
-            _lease_owner = transport.observed_owner;
-            _lease_renewal = transport.observed_renewal;
-            _lease_ballot = transport.observed_ballot;
-            _lease_at = std::chrono::steady_clock::now();
+            // The register's selected marker starts a fresh lease wait,
+            // even below a cached partial renewal whose only holder failed.
+            auto renewed = *expired;
+            renewed.resync_owner = transport.observed_owner;
+            renewed.resync_renewal = transport.observed_renewal;
+            observe_recovery(
+                _owner, _id, _offset, locations(), idx, renewed,
+                transport.observed_ballot, true
+            );
             co_return false;
         }
         throw;
@@ -5641,6 +5717,88 @@ rawstd::DetachedTask Chunk::_completion_watch(size_t idx) {
     }
 }
 
+rawstd::Task<void> Chunk::_observe_open_recovery() {
+    MirrorControl& c = *_control;
+    size_t idx = _members.size();
+    std::optional<RawstorObjectMeta> sample;
+    {
+        std::lock_guard<std::mutex> guard(c.mutex());
+        if (c.superseded() || c.resync_locked() != nullptr) {
+            co_return;
+        }
+        const auto current = c.configuration_locked().config;
+        if (current.resync_owner == 0) {
+            co_return;
+        }
+        for (size_t i = 0; i < _members.size(); ++i) {
+            if (idx == _members.size() &&
+                (_state(i) == MemberState::SYNCING || c.healing_locked(i))) {
+                idx = i;
+            }
+            const Member& member = _members[i];
+            if (_state(i) == MemberState::IN_SYNC && member.reachable &&
+                member_has_config(member.meta, current) &&
+                (!sample ||
+                 std::pair(
+                     member.meta.accepted.counter, member.meta.accepted.proposer
+                 ) >
+                     std::pair(
+                         sample->accepted.counter, sample->accepted.proposer
+                     ))) {
+                sample = member.meta;
+            }
+        }
+    }
+    if (idx == _members.size() || !sample) {
+        co_return;
+    }
+    // These records have already passed open's membership and quorum checks.
+    // Save timing evidence before the caller can close this Chunk.
+    const auto observation = observe_recovery(
+        _owner, _id, _offset, locations(), idx, sample->config, sample->accepted
+    );
+    if (std::chrono::steady_clock::now() - observation.changed <
+        std::chrono::milliseconds(rawstor_opts_mirror_resync_lease())) {
+        co_return;
+    }
+    auto expired = sample->config;
+    expired.resync_owner = observation.owner;
+    expired.resync_renewal = observation.renewal;
+    try {
+        if (co_await _exclude_syncing(idx, false, &expired)) {
+            _restart_released_heal(idx);
+        }
+    } catch (const std::system_error& e) {
+        rawstd_warning(
+            "Mirror recovery: checking the lease during open failed: %s\n",
+            e.what()
+        );
+    }
+}
+
+void Chunk::_restart_released_heal(size_t idx) {
+    MirrorControl& c = *_control;
+    size_t reference = _members.size();
+    {
+        std::lock_guard<std::mutex> guard(c.mutex());
+        if (!c.healing_locked(idx) || c.resync_locked() != nullptr) {
+            return;
+        }
+        for (size_t i = 0; i < _members.size(); ++i) {
+            if (i != idx && _state(i) == MemberState::IN_SYNC &&
+                !c.healing_locked(i) && !_members[i].witness &&
+                _members[i].slot && _members[i].reachable) {
+                reference = i;
+                c.set_unhealed_locked({idx}, reference);
+                break;
+            }
+        }
+    }
+    if (reference < _members.size()) {
+        _heal_maybe_start();
+    }
+}
+
 /*
  * A member that is SYNCING in the register while this Chunk runs no resync of
  * it belongs to a resync another writer runs. Its owner-controlled renewal
@@ -5667,7 +5825,6 @@ rawstd::DetachedTask Chunk::_lease_watch() {
         }
     }
     if (idx == _members.size() || source == _members.size()) {
-        _lease_member = static_cast<size_t>(-1);
         co_return;
     }
     // Launch completion reads before awaiting the source: its response is
@@ -5697,6 +5854,9 @@ rawstd::DetachedTask Chunk::_lease_watch() {
             co_return;
         }
         const RawstorObjectMeta& meta = *answer;
+        const auto observation = observe_recovery(
+            _owner, _id, _offset, locations(), idx, meta.config, meta.accepted
+        );
         if (meta.config.epoch > c.epoch()) {
             co_await _lock();
             struct TransitionLock {
@@ -5709,28 +5869,8 @@ rawstd::DetachedTask Chunk::_lease_watch() {
             co_return;
         }
         // A heal its writer released has nobody to wait for.
-        if (!c.healing(idx) || meta.config.resync_owner != 0) {
-            auto now = std::chrono::steady_clock::now();
-            const auto ballot =
-                std::pair(meta.accepted.counter, meta.accepted.proposer);
-            const auto observed =
-                std::pair(_lease_ballot.counter, _lease_ballot.proposer);
-            if (idx != _lease_member ||
-                (meta.config.resync_owner != _lease_owner &&
-                 ballot > observed) ||
-                (meta.config.resync_owner == _lease_owner &&
-                 meta.config.resync_renewal > _lease_renewal)) {
-                _lease_member = idx;
-                _lease_owner = meta.config.resync_owner;
-                _lease_renewal = meta.config.resync_renewal;
-                _lease_ballot = meta.accepted;
-                _lease_at = now;
-                co_return;
-            }
-            if (meta.config.resync_owner == _lease_owner && ballot > observed) {
-                _lease_ballot = meta.accepted;
-            }
-            if (now - _lease_at <
+        if (!c.healing(idx) || observation.owner != 0) {
+            if (std::chrono::steady_clock::now() - observation.changed <
                 std::chrono::milliseconds(rawstor_opts_mirror_resync_lease())) {
                 co_return;
             }
@@ -5740,11 +5880,8 @@ rawstd::DetachedTask Chunk::_lease_watch() {
             );
         }
         auto expired = meta.config;
-        if (_lease_member == idx) {
-            expired.resync_owner = _lease_owner;
-            expired.resync_renewal = _lease_renewal;
-        }
-        _lease_member = static_cast<size_t>(-1);
+        expired.resync_owner = observation.owner;
+        expired.resync_renewal = observation.renewal;
         bool released = false;
         co_await _lock();
         try {
@@ -5760,25 +5897,7 @@ rawstd::DetachedTask Chunk::_lease_watch() {
         if (!released) {
             co_return;
         }
-        if (c.healing(idx)) {
-            size_t reference = _members.size();
-            for (size_t i = 0; i < _members.size(); ++i) {
-                if (i != idx && _state(i) == MemberState::IN_SYNC &&
-                    !c.healing(i) && !_members[i].witness && _members[i].slot &&
-                    _members[i].reachable) {
-                    reference = i;
-                    break;
-                }
-            }
-            if (reference < _members.size()) {
-                {
-                    std::lock_guard<std::mutex> guard(c.mutex());
-                    c.set_unhealed_locked({idx}, reference);
-                }
-                _heal_maybe_start();
-            }
-            co_return;
-        }
+        _restart_released_heal(idx);
     } catch (const std::system_error& e) {
         rawstd_warning(
             "Mirror resync: watching it failed: %s\n",
