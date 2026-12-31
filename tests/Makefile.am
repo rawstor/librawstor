@@ -88,6 +88,7 @@ test_all_LDADD = $(top_builddir)/ost/src/libost.la \
                  $(top_builddir)/mds/src/libmdsstore.la \
                  $(top_builddir)/src/librawstor.la \
                  $(SQLITE3_LIBS) \
+                 $(LIBPQ_LIBS) \
                  -lstdc++
 
 if WITH_RDMA

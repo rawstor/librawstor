@@ -17,6 +17,8 @@ namespace tests {
 class TmpDir final {
 private:
     std::filesystem::path _path;
+    std::string _pg_base_uri;
+    std::string _pg_schema;
 
 public:
     TmpDir();
@@ -27,10 +29,12 @@ public:
     TmpDir& operator=(const TmpDir&) = delete;
     TmpDir& operator=(TmpDir&&) = delete;
 
-    // The connection string of a fresh SQLite file under this directory --
-    // ObjectStore's own constructor creates the file itself, so this just
-    // names where.
+    // The connection string of a fresh database under this directory --
+    // SQLite by default, or an isolated PostgreSQL schema when
+    // RAWSTOR_MDS_TEST_PG_URI is set.
     std::string db_uri() const;
+    bool is_postgres() const noexcept { return !_pg_schema.empty(); }
+    void exec_sql(const char* sql) const;
 
     std::filesystem::path path() const { return _path; }
 };
