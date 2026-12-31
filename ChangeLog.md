@@ -65,6 +65,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Short-lived writable sessions preserve recovery lease observations so a crashed resync owner can expire across repeated opens.
 - Recovery leases expire crashed resync owners despite other writers' register traffic; upgrade clients, OSTs and MDS together and rebuild API consumers.
 - A new writer follows an active mirror resync instead of replacing its owner and interrupting the copy.
 - A read-only MDS object refreshes its copies when healing changes their epoch without changing membership instead of returning a stale file handle error.

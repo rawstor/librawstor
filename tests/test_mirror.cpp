@@ -3650,6 +3650,69 @@ TEST(MirrorResyncTest, a_new_writer_restarts_a_silent_foreign_resync) {
     object_close_clean(queue, follower);
 }
 
+void short_lived_writers(bool renew) {
+    SCOPED_TRACE(renew);
+    // Every session ends before the first periodic probe.
+    ScopedLease lease(10000, 300);
+    ForeignResync f(
+        renew ? "00000000-0000-7000-8000-000000000111"
+              : "00000000-0000-7000-8000-000000000110"
+    );
+    f.start();
+    object_close_clean(f.queue, f.object);
+    bool rejoined = false;
+    const auto until =
+        std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < until) {
+        if (renew) {
+            RawstorObjectMeta current{};
+            ASSERT_EQ(target_meta(f.queue, f.members.target(0), &current), 0);
+            ASSERT_EQ(
+                current.config.resync_owner, f.decided.config.resync_owner
+            );
+            auto heartbeat = f.decided;
+            heartbeat.config = current.config;
+            ++heartbeat.config.resync_renewal;
+            for (size_t i = 0; i < 3; ++i) {
+                ASSERT_EQ(
+                    target_set_config(
+                        f.queue, f.members.target(i), heartbeat, i
+                    ),
+                    0
+                );
+            }
+        }
+        ASSERT_EQ(target_open(f.queue, f.members.target_all(), &f.object), 0);
+        const std::string data = "after";
+        object_write(f.queue, f.object, data.data(), data.size(), 32, 0);
+        const auto close_at =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(80);
+        while (std::chrono::steady_clock::now() < close_at) {
+            rawio_wait_timeout(f.queue, 10);
+        }
+        object_close_clean(f.queue, f.object);
+        RawstorObjectMeta meta{};
+        ASSERT_EQ(target_meta(f.queue, f.members.target(2), &meta), 0);
+        if (meta.config.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC &&
+            meta.config.resync_owner == 0) {
+            rejoined = true;
+            break;
+        }
+    }
+    EXPECT_EQ(rejoined, !renew);
+    if (rejoined) {
+        EXPECT_EQ(read_file(f.members.dat(2)).substr(32, 5), "after");
+    }
+}
+
+TEST(MirrorResyncTest, short_lived_writers_share_a_foreign_resync_observation) {
+    short_lived_writers(false);
+}
+
+TEST(MirrorResyncTest, short_lived_writers_do_not_expire_an_owner_that_renews) {
+    short_lived_writers(true);
+}
+
 // The writer that heals a LOST copy vanishes in the middle: the copy is
 // syncing under its name and nobody sweeps. Another writer that goes on
 // restarts the heal once the lease is over, keeping the copy in the quorum.
