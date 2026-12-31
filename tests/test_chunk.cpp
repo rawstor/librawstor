@@ -811,6 +811,7 @@ static void check_sync_writes(bool mixed) {
                 .role = RAWSTOR_OBJECT_MEMBER_IN_SYNC,
                 .phase = RAWSTOR_OBJECT_PHASE_SETTLED,
                 .reserved = {},
+                .resync_renewal = 0,
                 .revision = {},
                 .plan_id = {},
                 .plan_gen = 0,
