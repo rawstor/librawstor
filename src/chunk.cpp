@@ -6888,7 +6888,9 @@ Chunk::pwrite(const void* buf, size_t size, uint64_t offset, bool sync) {
                 return slot.pwrite(buf, size, offset, sync, _epoch());
             }
         );
-        _unflushed = true;
+        if (!sync) {
+            _unflushed = true;
+        }
         RAWSTD_TRACE_EVENT_MESSAGE(
             trace_event, "result = %zu, error = 0\n", result
         );
@@ -6937,7 +6939,9 @@ rawstd::Task<size_t> Chunk::pwritev(
                 return slot.pwritev(iov, niov, size, offset, sync, _epoch());
             }
         );
-        _unflushed = true;
+        if (!sync) {
+            _unflushed = true;
+        }
         RAWSTD_TRACE_EVENT_MESSAGE(
             trace_event, "result = %zu, error = 0\n", result
         );
@@ -7022,7 +7026,9 @@ Chunk::write_zeroes(size_t size, uint64_t offset, bool unmap, bool sync) {
                 return slot.write_zeroes(size, offset, unmap, sync, _epoch());
             }
         );
-        _unflushed = true;
+        if (!sync) {
+            _unflushed = true;
+        }
         RAWSTD_TRACE_EVENT_MESSAGE(
             trace_event, "result = %zu, error = 0\n", result
         );
