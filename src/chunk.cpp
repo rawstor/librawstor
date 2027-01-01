@@ -4238,10 +4238,10 @@ rawstd::Task<size_t> Chunk::_fan_out_write_once(
     idxs.reserve(_members.size());
 
     ResyncTicket ticket;
-    ticket.epoch = _resync_attach_epoch;
     if (_resync_attached != 0 || _control->resync_sequence() != _resync_seen) {
         co_await _resync_enter(offset, size, ticket);
     }
+    ticket.epoch = _resync_attach_epoch;
     st->has_syncing = ticket.syncing >= 0;
 
     // Nothing is sent yet: a chunk recovered meanwhile takes this write on
@@ -4446,12 +4446,7 @@ bool Chunk::_write_settle(
 ) noexcept {
     --_writes_in_flight;
 
-    if (ticket.tracked) {
-        return _resync_leave(
-            ticket, offset, size, st.has_syncing, st.syncing_ok
-        );
-    }
-
+    // A write tracked by an earlier resync also predates this attachment.
     if (ticket.epoch != _resync_attach_epoch && _resync_untracked > 0 &&
         --_resync_untracked == 0) {
         // The last write this Chunk started before it attached to the
@@ -4462,6 +4457,11 @@ bool Chunk::_write_settle(
             r->settle_before_attach(this);
         }
         _control->wake_resync();
+    }
+    if (ticket.tracked) {
+        return _resync_leave(
+            ticket, offset, size, st.has_syncing, st.syncing_ok
+        );
     }
     return false;
 }
