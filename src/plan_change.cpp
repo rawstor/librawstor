@@ -73,6 +73,7 @@ struct PlanChange::Transport {
     // The plan is checked to be this executor's before each accept: one that
     // took it over later prepares above the ballot accepted here.
     bool fenced = false;
+    bool readable_first = false;
     size_t first_count = 0;
     size_t first_ok = 0;
     rawstd::caspaxos::Ballot round{};
@@ -214,6 +215,13 @@ struct PlanChange::Transport {
             ~Answered() { barrier.advance(); }
         } guard{answered};
         auto result = co_await accept_member(index, ballot, value, next);
+        // Departure can mark a copy LOST without changing its ballot. An
+        // accepted value on that copy cannot authorize dropping added data.
+        if (readable_first && result.ok &&
+            change._members[index]->meta.state ==
+                RAWSTOR_OBJECT_SYNC_STATE_LOST) {
+            RAWSTD_THROW_SYSTEM_ERROR(EAGAIN);
+        }
         first_ok += result.ok;
         co_return result;
     }
@@ -453,6 +461,7 @@ rawstd::Task<bool> PlanChange::give_up() {
     };
     // Only the plan's owner gives it up.
     transport.fenced = true;
+    transport.readable_first = true;
     try {
         co_await proposer.change(
             transport, [&](const Value& cur) -> std::optional<Value> {

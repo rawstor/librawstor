@@ -86,6 +86,7 @@ public:
     bool interrupt_settle = false;
     bool first_unavailable = false;
     bool first_accept_unavailable = false;
+    bool first_lost_on_accept = false;
 
     explicit PlanRegister(size_t size) : records(size) {}
 
@@ -122,6 +123,9 @@ public:
             RAWSTD_THROW_SYSTEM_ERROR(ENOTCONN);
         }
         auto& record = records.at(index);
+        if (first_lost_on_accept && index == 0) {
+            record.state = RAWSTOR_OBJECT_SYNC_STATE_LOST;
+        }
         rawstd::caspaxos::Acceptor<RawstorObjectConfig> acceptor(
             {record.promised.counter, record.promised.proposer},
             {record.accepted.counter, record.accepted.proposer}, record.config
@@ -311,6 +315,24 @@ TEST_P(PlanAbortRecoveryTest, an_abort_keeps_the_only_trusted_added_copy) {
     }
     transport.first_accept_unavailable = false;
 
+    // A departure can mark the source LOST without changing its ballot after
+    // prepare. Its accepted abort alone must not open the other voters' gate.
+    transport.first_lost_on_accept = true;
+    rawstor::PlanChange lost(*queue, plan, pointers, transport);
+    try {
+        run(*queue, lost.give_up());
+        FAIL() << "a source that became LOST authorized the abort";
+    } catch (const std::system_error& error) {
+        EXPECT_EQ(error.code().value(), EHOSTUNREACH);
+    }
+    EXPECT_EQ(transport.records[0].state, RAWSTOR_OBJECT_SYNC_STATE_LOST);
+    EXPECT_EQ(transport.records[0].config.phase, RAWSTOR_OBJECT_PHASE_SETTLED);
+    for (size_t i = 1; i < transport.records.size(); ++i) {
+        EXPECT_EQ(transport.records[i].config.phase, RAWSTOR_OBJECT_PHASE_ADD);
+    }
+    transport.first_lost_on_accept = false;
+    transport.records[0].state = RAWSTOR_OBJECT_SYNC_STATE_CLEAN;
+
     // Once a source copy is recovered, the destination may be dropped.
     rawstor::PlanChange retry(*queue, plan, pointers, transport);
     EXPECT_FALSE(run(*queue, retry.give_up()));
@@ -366,6 +388,53 @@ INSTANTIATE_TEST_SUITE_P(
         RAWSTOR_OBJECT_MEMBER_IN_SYNC
     )
 );
+
+TEST(PlanAbortTest, a_lost_single_source_cannot_authorize_an_abort) {
+    auto queue = rawio::Queue::create(16);
+    rawstor::mds::Plan plan{};
+    plan.source_revision.bytes[0] = 1;
+    plan.add_revision.bytes[0] = 2;
+    plan.plan_id.bytes[0] = 3;
+    plan.abort_revision.bytes[0] = 4;
+    plan.generation = 1;
+    std::vector<rawstor::PlanMember> members(2);
+    std::vector<rawstor::PlanMember*> pointers;
+    PlanRegister transport(members.size());
+    for (size_t i = 0; i < members.size(); ++i) {
+        members[i].source = i == 0;
+        members[i].target = i == 1;
+        members[i].role = RAWSTOR_MEMBER_DATA;
+        pointers.push_back(&members[i]);
+        auto& record = transport.records[i];
+        record.state = RAWSTOR_OBJECT_SYNC_STATE_DIRTY;
+        auto& config = record.config;
+        config.epoch = 8;
+        config.phase = RAWSTOR_OBJECT_PHASE_ADD;
+        config.role = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+        config.sync_history[0] = 20;
+        memcpy(config.revision, plan.add_revision.bytes, 16);
+        memcpy(config.plan_id, plan.plan_id.bytes, 16);
+        config.plan_gen = plan.generation;
+        memcpy(config.source.revision, plan.source_revision.bytes, 16);
+        config.source.data = 1;
+        config.source.member = members[i].source;
+        config.target.revision[0] = 5;
+        config.target.data = 1;
+        config.target.member = members[i].target;
+        record.accepted = {8, 1};
+        record.promised = {8, 1};
+    }
+    transport.first_lost_on_accept = true;
+    rawstor::PlanChange abort(*queue, plan, pointers, transport);
+    try {
+        run(*queue, abort.give_up());
+        FAIL() << "the LOST source alone counted as an abort quorum";
+    } catch (const std::system_error& error) {
+        EXPECT_EQ(error.code().value(), EHOSTUNREACH);
+    }
+    EXPECT_EQ(transport.records[0].state, RAWSTOR_OBJECT_SYNC_STATE_LOST);
+    EXPECT_EQ(transport.records[1].config.phase, RAWSTOR_OBJECT_PHASE_ADD);
+}
 
 class PlanCommitTest : public ::testing::TestWithParam<bool> {};
 
