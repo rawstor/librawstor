@@ -67,10 +67,13 @@ struct PlanChange::Transport {
     const Decision& decision;
     const uint8_t (&revision)[16];
     const std::function<RawstorObjectMemberRole(const PlanMember&)> role;
+    std::vector<bool> prepared =
+        std::vector<bool>(change._members.size(), false);
     rawstd::Barrier answered = rawstd::Barrier();
     // The plan is checked to be this executor's before each accept: one that
     // took it over later prepares above the ballot accepted here.
     bool fenced = false;
+    bool readable_first = false;
     size_t first_count = 0;
     size_t first_ok = 0;
     rawstd::caspaxos::Ballot round{};
@@ -94,6 +97,7 @@ struct PlanChange::Transport {
 
     rawstd::Task<rawstd::caspaxos::Reply<Value>>
     prepare(size_t index, rawstd::caspaxos::Ballot ballot) {
+        prepared[index] = false;
         if (!decision.accepting[index]) {
             RAWSTD_THROW_SYSTEM_ERROR(ENOTCONN);
         }
@@ -102,6 +106,7 @@ struct PlanChange::Transport {
             index, RawstorObjectBallot{ballot.counter, ballot.proposer}, meta
         );
         change._members[index]->meta = meta;
+        prepared[index] = ok;
         co_return reply(ok, meta);
     }
 
@@ -179,9 +184,8 @@ struct PlanChange::Transport {
         co_return reply(ok, meta);
     }
 
-    // The members of `first` take the value before the others do, and the
-    // others take it only if all of them did: a member that is not to hold
-    // a value the first ones lack is never ahead of them.
+    // Added commit members all take the value before the other voters do.
+    // An abort needs one readable source to take it before the other voters.
     rawstd::Task<rawstd::caspaxos::Reply<Value>> accept(
         size_t index, rawstd::caspaxos::Ballot ballot, const Value& value,
         rawstd::caspaxos::Ballot next
@@ -199,8 +203,12 @@ struct PlanChange::Transport {
             }
         }
         if (!decision.first[index]) {
-            co_await answered.at_least(static_cast<unsigned int>(first_count));
-            if (first_ok < first_count) {
+            const size_t required = readable_first ? 1 : first_count;
+            for (size_t replies = required;
+                 first_ok < required && replies <= first_count; ++replies) {
+                co_await answered.at_least(static_cast<unsigned int>(replies));
+            }
+            if (first_ok < required) {
                 RAWSTD_THROW_SYSTEM_ERROR(ENOTCONN);
             }
             co_return co_await accept_member(index, ballot, value, next);
@@ -210,6 +218,13 @@ struct PlanChange::Transport {
             ~Answered() { barrier.advance(); }
         } guard{answered};
         auto result = co_await accept_member(index, ballot, value, next);
+        // Departure can mark a copy LOST without changing its ballot. An
+        // accepted value on that copy cannot authorize dropping added data.
+        if (readable_first && result.ok &&
+            change._members[index]->meta.state ==
+                RAWSTOR_OBJECT_SYNC_STATE_LOST) {
+            RAWSTD_THROW_SYSTEM_ERROR(EAGAIN);
+        }
         first_ok += result.ok;
         co_return result;
     }
@@ -449,6 +464,7 @@ rawstd::Task<bool> PlanChange::give_up() {
     };
     // Only the plan's owner gives it up.
     transport.fenced = true;
+    transport.readable_first = true;
     try {
         co_await proposer.change(
             transport, [&](const Value& cur) -> std::optional<Value> {
@@ -464,18 +480,42 @@ rawstd::Task<bool> PlanChange::give_up() {
                     // one, of the old voters, must not stand in for.
                     throw Committed{};
                 }
-                if (mine && same(cur.revision, _plan.abort_revision.bytes)) {
-                    return std::nullopt;
-                }
+                const bool aborted =
+                    mine && same(cur.revision, _plan.abort_revision.bytes);
                 // The members as they were are given the abort revision
                 // too, also when nothing was decided yet: the MDS publishes
                 // it, and the register has to agree with what it publishes.
                 const bool untouched =
                     cur.phase == RAWSTOR_OBJECT_PHASE_SETTLED &&
                     same(cur.revision, _plan.source_revision.bytes);
-                if (!untouched &&
+                if (!aborted && !untouched &&
                     (!mine || !same(cur.revision, _plan.add_revision.bytes))) {
                     RAWSTD_THROW_SYSTEM_ERROR(ESTALE);
+                }
+                // The added copy may be the only readable one. Keep it until
+                // a current source data copy accepts the abort before the
+                // other voters, including when completing a partial abort.
+                decision.first.assign(_members.size(), false);
+                bool ready = false;
+                for (size_t i = 0; i < _members.size(); ++i) {
+                    const PlanMember& member = *_members[i];
+                    const Value& held = member.meta.config;
+                    const bool in_sync =
+                        held.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC ||
+                        (held.epoch == 0 &&
+                         held.role == RAWSTOR_OBJECT_MEMBER_UNKNOWN);
+                    if (transport.prepared[i] && member.source &&
+                        member.role == RAWSTOR_MEMBER_DATA && in_sync &&
+                        member.meta.state != RAWSTOR_OBJECT_SYNC_STATE_LOST) {
+                        decision.first[i] = true;
+                        ready = true;
+                    }
+                }
+                if (!ready) {
+                    RAWSTD_THROW_SYSTEM_ERROR(EAGAIN);
+                }
+                if (aborted) {
+                    return std::nullopt;
                 }
                 Value v = cur;
                 ++v.epoch;
