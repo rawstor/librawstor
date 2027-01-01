@@ -45,6 +45,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -1672,8 +1673,14 @@ void live_buffered_writer_follows_mirrors_change(size_t chunks) {
     const std::string data(depth * block_size, 'w');
     size_t batches = 0;
     int write_error = 0;
+    // mirrors() borrows the callbacks until its stored task completes.
+    const std::function<bool()> cancelled;
+    const std::function<void(uint64_t, uint64_t)> progress;
+    auto next_turn = [](rawio::Queue& io) -> rawstd::Task<void> {
+        co_await io.timeout(1);
+    };
     auto changed = target.mirrors(
-        *queue, 3, 1, rawstor_opts_reconfigure_attempts(), {}, {}
+        *queue, 3, 1, rawstor_opts_reconfigure_attempts(), cancelled, progress
     );
     while (!changed.done()) {
         if (write_error) {
@@ -1693,6 +1700,8 @@ void live_buffered_writer_follows_mirrors_change(size_t chunks) {
         try {
             run(*queue, rawstd::gather(depth, one));
             ++batches;
+            // Let the resync claim a region before the next eager batch.
+            run(*queue, next_turn(*queue));
         } catch (const std::system_error& error) {
             write_error = error.code().value();
         }
