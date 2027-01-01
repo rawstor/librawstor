@@ -130,6 +130,7 @@ memory:
 | Field | Meaning |
 |---|---|
 | record lock | Serializes every change of the record (`SYNC_PREPARE`, `SYNC_ACCEPT`, the copy's own `DIRTY`/`CLEAN`/`LOST`): read, decide, write back with fsync as one step |
+| configuration lock | Keeps register rounds serialized while an epoch raise releases the record lock to drain admitted writes |
 | `writers` | Sessions open for writing on the copy right now; reported in `META` |
 | `epoch`, admitted writes | Fencing, *Epoch on I/O* |
 | written ranges | While the copy's role is syncing or healing, *Resync across processes* |
@@ -341,6 +342,17 @@ admitted write may need it for the copy's `DIRTY` mark -- and decides on
 the record as it finds it once it has the lock back. A server with its copy reached through another
 server has no local copy to fence on, and refuses a stamped write with
 `-EOPNOTSUPP` rather than let it through.
+
+Register requests keep a separate per-copy configuration lock throughout the
+write drain. A competing prepare cannot invalidate an accept after its epoch
+barrier has started, and another accept cannot start a second drain generation
+before the first finishes. Session state changes still use the record lock, so
+admitted writes can complete their DIRTY transition while the barrier waits.
+
+A forwarding backend does not raise its local fence or clear LOST from the
+proposed configuration: its destination owns those transitions. The forwarding
+Slot learns its epoch from the accepted configuration returned by the destination,
+including when that destination refuses the proposal.
 
 ```mermaid
 sequenceDiagram

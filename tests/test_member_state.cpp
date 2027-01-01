@@ -626,6 +626,89 @@ TEST(MemberStateTest, ost_threads_share_copy_state_and_metadata_transitions) {
 
 namespace {
 
+void expect_metadata_rounds_wait_for_admitted_writes(bool second_accept) {
+    rawstor::tests::TmpDir dir;
+    auto data_queue = rawio::Queue::create(32);
+    auto metadata_queue = rawio::Queue::create(32);
+    const rawstd::URI location(dir.uri());
+    const RawstdUUID id = new_id();
+    const RawstdUUID owner = rawstor::tests::default_owner();
+    auto writer =
+        run(*data_queue, rawstor::Slot::create(*data_queue, location));
+    auto controller =
+        run(*metadata_queue, rawstor::Slot::create(*metadata_queue, location));
+    RawstorObjectSpec spec{};
+    spec.size = 1u << 20;
+    spec.width = 1;
+    run(*data_queue, writer->create(id, 0, spec, RAWSTOR_MEMBER_DATA, owner));
+    RawstorObjectConfig initial{};
+    initial.epoch = 1;
+    initial.sync_history[0] = 0x44;
+    initial.role = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+    RawstorObjectMeta reply{};
+    ASSERT_TRUE(
+        run(*metadata_queue,
+            controller->sync_accept(id, 0, 0, {1, 7}, {}, initial, reply))
+    );
+    run(*data_queue, writer->open({}, id, 0, 0, RawstdUUID{}));
+    const std::string warm = "warm";
+    run(*data_queue, writer->pwrite(warm.data(), warm.size(), 0, false, 1));
+    const std::string data(4096, 'w');
+    auto written = writer->pwrite(data.data(), data.size(), 4096, false, 1);
+    EXPECT_FALSE(written.done());
+
+    RawstorObjectConfig first_config = initial;
+    first_config.epoch = 2;
+    RawstorObjectMeta first_reply{};
+    const RawstorObjectBallot first_ballot{2, 7};
+    const RawstorObjectBallot second_ballot{3, 7};
+    const RawstorObjectBallot next{};
+    auto first = controller->sync_accept(
+        id, 0, 0, first_ballot, next, first_config, first_reply
+    );
+    // This record-only operation can finish once the epoch barrier lets the
+    // admitted write acquire its DIRTY-mark lock. The data queue stays paused.
+    run(*metadata_queue, controller->set_owner(id, 0, owner));
+    EXPECT_FALSE(first.done());
+    EXPECT_FALSE(written.done());
+
+    RawstorObjectMeta second_reply{};
+    RawstorObjectConfig second_config = initial;
+    second_config.epoch = 3;
+    auto second =
+        second_accept
+            ? controller->sync_accept(
+                  id, 0, 0, second_ballot, next, second_config, second_reply
+              )
+            : controller->sync_prepare(id, 0, second_ballot, second_reply);
+    // Drive the competing round without releasing the original data write.
+    run(*metadata_queue, controller->set_owner(id, 0, owner));
+    if (second_accept) {
+        EXPECT_FALSE(second.done())
+            << "new epoch accepted before an older write settled";
+    }
+    EXPECT_FALSE(written.done());
+    EXPECT_EQ(run(*data_queue, std::move(written)), data.size());
+    run(*metadata_queue, std::move(first));
+    EXPECT_TRUE(run(*metadata_queue, std::move(second)));
+
+    const auto current = run(*metadata_queue, controller->meta(id, 0)).front();
+    try {
+        EXPECT_EQ(
+            run(*data_queue,
+                writer->pwrite(
+                    data.data(), data.size(), 8192, false, current.config.epoch
+                )),
+            data.size()
+        );
+    } catch (const std::system_error& error) {
+        ADD_FAILURE() << "accepted epoch " << current.config.epoch
+                      << " was refused: " << error.what();
+    }
+    run(*data_queue, writer->close());
+    run(*metadata_queue, controller->close());
+}
+
 void expect_copy_write_requests(
     const rawstd::URI& location,
     RawstorObjectMemberRole role = RAWSTOR_OBJECT_MEMBER_SYNCING
@@ -798,6 +881,86 @@ void expect_copy_write_requests(
 }
 
 } // namespace
+
+TEST(MemberStateTest, a_prepare_cannot_leave_an_unaccepted_epoch_fenced) {
+    expect_metadata_rounds_wait_for_admitted_writes(false);
+}
+
+TEST(MemberStateTest, a_second_epoch_waits_for_every_older_admitted_write) {
+    expect_metadata_rounds_wait_for_admitted_writes(true);
+}
+
+TEST(MemberStateTest, an_ost_client_does_not_fence_an_unaccepted_epoch) {
+    rawstor::tests::ObjectEnv env(26300, 26301);
+    auto data_queue = rawio::Queue::create(32);
+    auto metadata_queue = rawio::Queue::create(32);
+    auto native_queue = rawio::Queue::create(32);
+    const rawstd::URI location(rawstor::tests::loc("ost", 26301));
+    const RawstdUUID id = new_id();
+    const RawstdUUID owner = rawstor::tests::default_owner();
+    auto native = run(
+        *native_queue,
+        rawstor::Slot::create(*native_queue, rawstd::URI(env.ost_location()))
+    );
+    RawstorObjectSpec spec{};
+    spec.size = 1u << 20;
+    spec.width = 1;
+    run(*native_queue, native->create(id, 0, spec, RAWSTOR_MEMBER_DATA, owner));
+    RawstorObjectConfig config{};
+    config.epoch = 1;
+    config.sync_history[0] = 0x44;
+    config.role = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+    RawstorObjectMeta reply{};
+    ASSERT_TRUE(run(
+        *native_queue, native->sync_accept(id, 0, 0, {1, 7}, {}, config, reply)
+    ));
+    auto writer =
+        run(*data_queue, rawstor::Slot::create(*data_queue, location));
+    auto controller =
+        run(*metadata_queue, rawstor::Slot::create(*metadata_queue, location));
+    run(*data_queue, writer->open({}, id, 0, 0, RawstdUUID{}));
+    const std::string data(4096, 'w');
+    run(*data_queue, writer->pwrite(data.data(), data.size(), 0, false, 1));
+    auto written = writer->pwrite(data.data(), data.size(), 4096, false, 1);
+    EXPECT_FALSE(written.done());
+
+    config.epoch = 2;
+    const RawstorObjectBallot proposed{2, 7};
+    const RawstorObjectBallot next{};
+    RawstorObjectMeta proposed_reply{};
+    auto accepted = controller->sync_accept(
+        id, 0, 0, proposed, next, config, proposed_reply
+    );
+    run(*metadata_queue, controller->set_owner(id, 0, owner));
+    // This request reaches the store independently of the client's register
+    // lock, as another process's prepare would.
+    RawstorObjectMeta promised{};
+    ASSERT_TRUE(
+        run(*native_queue, native->sync_prepare(id, 0, {3, 7}, promised))
+    );
+    try {
+        run(*data_queue, std::move(written));
+    } catch (const std::system_error& error) {
+        EXPECT_EQ(error.code().value(), ESTALE);
+    }
+    run(*metadata_queue, std::move(accepted));
+    const auto current = run(*native_queue, native->meta(id, 0)).front();
+    try {
+        EXPECT_EQ(
+            run(*data_queue,
+                writer->pwrite(
+                    data.data(), data.size(), 8192, false, current.config.epoch
+                )),
+            data.size()
+        );
+    } catch (const std::system_error& error) {
+        ADD_FAILURE() << "remote accepted epoch " << current.config.epoch
+                      << " was refused: " << error.what();
+    }
+    run(*data_queue, writer->close());
+    run(*metadata_queue, controller->close());
+    run(*native_queue, native->close());
+}
 
 TEST(MemberStateTest, shared_copy_fences_and_preserves_client_sectors) {
     rawstor::tests::TmpDir dir;

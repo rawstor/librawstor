@@ -256,6 +256,8 @@ public:
     );
     ~Backend();
 
+    bool forwards_register() const noexcept override final { return true; }
+
     // The destination's Slot owns the copy state.
     rawstd::Task<void> set_state(
         const RawstdUUID& id, uint64_t offset,

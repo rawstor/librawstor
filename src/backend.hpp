@@ -342,6 +342,10 @@ public:
     virtual rawstd::Task<void>
     plan_released(const RawstdUUID& plan_id, const RawstdUUID& ost_id);
 
+    // A forwarded proposal establishes its write fence at the destination.
+    // Only the accepted configuration in its reply may advance the local fence.
+    virtual bool forwards_register() const noexcept { return false; }
+
     // The two requests of the chunk's configuration register
     // (docs/multiattach.md, "The register"), applied to this copy's record
     // with the rawstd::caspaxos acceptor rules and persisted before the
