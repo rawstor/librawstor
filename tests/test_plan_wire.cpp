@@ -85,6 +85,7 @@ public:
     bool miss_commit = false;
     bool interrupt_settle = false;
     bool first_unavailable = false;
+    bool first_accept_unavailable = false;
 
     explicit PlanRegister(size_t size) : records(size) {}
 
@@ -117,7 +118,7 @@ public:
               (miss_commit && index == 1))) ||
             (interrupt_settle && config.phase == RAWSTOR_OBJECT_PHASE_SETTLED &&
              index != 3) ||
-            (first_unavailable && index == 0)) {
+            ((first_unavailable || first_accept_unavailable) && index == 0)) {
             RAWSTD_THROW_SYSTEM_ERROR(ENOTCONN);
         }
         auto& record = records.at(index);
@@ -217,6 +218,154 @@ TEST_P(PlanChangeTest, a_copy_from_an_older_sync_set_stays_excluded) {
 }
 
 INSTANTIATE_TEST_SUITE_P(Decisions, PlanChangeTest, ::testing::Bool());
+
+class PlanAbortRecoveryTest
+    : public ::testing::TestWithParam<RawstorObjectMemberRole> {};
+
+TEST_P(PlanAbortRecoveryTest, an_abort_keeps_the_only_trusted_added_copy) {
+    auto queue = rawio::Queue::create(16);
+    rawstor::mds::Plan plan{};
+    plan.source_revision.bytes[0] = 1;
+    plan.add_revision.bytes[0] = 2;
+    plan.plan_id.bytes[0] = 3;
+    plan.abort_revision.bytes[0] = 4;
+    plan.joint_revision.bytes[0] = 5;
+    plan.generation = 1;
+
+    // Two source data members, their witness, and the filled destination.
+    std::vector<rawstor::PlanMember> members(4);
+    std::vector<rawstor::PlanMember*> pointers;
+    PlanRegister transport(members.size());
+    for (size_t i = 0; i < members.size(); ++i) {
+        members[i].source = i < 3;
+        members[i].target = i != 0;
+        members[i].role = i == 2 ? RAWSTOR_MEMBER_WITNESS : RAWSTOR_MEMBER_DATA;
+        pointers.push_back(&members[i]);
+        auto& record = transport.records[i];
+        record.state = RAWSTOR_OBJECT_SYNC_STATE_CLEAN;
+        auto& config = record.config;
+        config.epoch = 8;
+        config.phase = RAWSTOR_OBJECT_PHASE_ADD;
+        config.role = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+        config.sync_history[0] = 20;
+        config.sync_history[1] = 10;
+        memcpy(config.revision, plan.add_revision.bytes, 16);
+        memcpy(config.plan_id, plan.plan_id.bytes, 16);
+        config.plan_gen = plan.generation;
+        memcpy(config.source.revision, plan.source_revision.bytes, 16);
+        config.source.data = 2;
+        config.source.witnesses = 1;
+        config.source.member = members[i].source;
+        config.target.revision[0] = 5;
+        config.target.data = 2;
+        config.target.witnesses = 1;
+        config.target.member = members[i].target;
+        record.accepted = {8, 1};
+        record.promised = {8, 1};
+    }
+    transport.records[0].config.role = GetParam();
+    transport.records[0].state = GetParam() == RAWSTOR_OBJECT_MEMBER_IN_SYNC
+                                     ? RAWSTOR_OBJECT_SYNC_STATE_LOST
+                                     : RAWSTOR_OBJECT_SYNC_STATE_CLEAN;
+    transport.records[1].config.role = RAWSTOR_OBJECT_MEMBER_EXCLUDED;
+
+    rawstor::PlanChange abort(*queue, plan, pointers, transport);
+    try {
+        run(*queue, abort.give_up());
+        FAIL() << "an abort discarded the only trusted data member";
+    } catch (const std::system_error& error) {
+        EXPECT_EQ(error.code().value(), EAGAIN);
+    }
+    for (const auto& record : transport.records) {
+        EXPECT_EQ(record.config.phase, RAWSTOR_OBJECT_PHASE_ADD);
+        EXPECT_EQ(
+            memcmp(record.config.revision, plan.add_revision.bytes, 16), 0
+        );
+    }
+
+    // A cached trusted role is not enough if that copy cannot prepare.
+    transport.records[0].config.role = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+    transport.records[0].state = RAWSTOR_OBJECT_SYNC_STATE_CLEAN;
+    members[0].meta = transport.records[0];
+    transport.first_unavailable = true;
+    rawstor::PlanChange unreachable(*queue, plan, pointers, transport);
+    try {
+        run(*queue, unreachable.give_up());
+        FAIL() << "an unreachable source authorized the abort";
+    } catch (const std::system_error& error) {
+        EXPECT_EQ(error.code().value(), EAGAIN);
+    }
+    transport.first_unavailable = false;
+
+    // Nor may the other voters settle the abort when its data accept fails.
+    transport.first_accept_unavailable = true;
+    rawstor::PlanChange missed(*queue, plan, pointers, transport);
+    try {
+        run(*queue, missed.give_up());
+        FAIL() << "the abort did not reach its trusted source";
+    } catch (const std::system_error& error) {
+        EXPECT_EQ(error.code().value(), EHOSTUNREACH);
+    }
+    for (const auto& record : transport.records) {
+        EXPECT_EQ(record.config.phase, RAWSTOR_OBJECT_PHASE_ADD);
+    }
+    transport.first_accept_unavailable = false;
+
+    // Once a source copy is recovered, the destination may be dropped.
+    rawstor::PlanChange retry(*queue, plan, pointers, transport);
+    EXPECT_FALSE(run(*queue, retry.give_up()));
+    for (size_t i = 0; i < 3; ++i) {
+        EXPECT_EQ(
+            transport.records[i].config.phase, RAWSTOR_OBJECT_PHASE_SETTLED
+        );
+        EXPECT_EQ(
+            memcmp(
+                transport.records[i].config.revision, plan.abort_revision.bytes,
+                16
+            ),
+            0
+        );
+    }
+
+    // Finding the abort revision is not permission to release the destination
+    // if recovery has since left the source without readable data.
+    transport.records[0].config.role = RAWSTOR_OBJECT_MEMBER_HEALING;
+    rawstor::PlanChange partial(*queue, plan, pointers, transport);
+    try {
+        run(*queue, partial.give_up());
+        FAIL() << "an existing abort bypassed the source check";
+    } catch (const std::system_error& error) {
+        EXPECT_EQ(error.code().value(), EAGAIN);
+    }
+    transport.records[0].config.role = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+    rawstor::PlanChange complete(*queue, plan, pointers, transport);
+    EXPECT_FALSE(run(*queue, complete.give_up()));
+
+    // An untouched initial source has UNKNOWN roles until its first decision.
+    for (size_t i = 0; i < 3; ++i) {
+        auto& record = transport.records[i];
+        record = {};
+        record.state = RAWSTOR_OBJECT_SYNC_STATE_CLEAN;
+        auto& config = record.config;
+        config.phase = RAWSTOR_OBJECT_PHASE_SETTLED;
+        memcpy(config.revision, plan.source_revision.bytes, 16);
+        memcpy(config.source.revision, plan.source_revision.bytes, 16);
+        config.source.data = 2;
+        config.source.witnesses = 1;
+        config.source.member = 1;
+    }
+    rawstor::PlanChange initial(*queue, plan, pointers, transport);
+    EXPECT_FALSE(run(*queue, initial.give_up()));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    UntrustedSource, PlanAbortRecoveryTest,
+    ::testing::Values(
+        RAWSTOR_OBJECT_MEMBER_HEALING, RAWSTOR_OBJECT_MEMBER_SYNCING,
+        RAWSTOR_OBJECT_MEMBER_EXCLUDED, RAWSTOR_OBJECT_MEMBER_UNKNOWN,
+        RAWSTOR_OBJECT_MEMBER_IN_SYNC
+    )
+);
 
 class PlanCommitTest : public ::testing::TestWithParam<bool> {};
 
@@ -1515,6 +1664,120 @@ struct MirroredObject {
         EXPECT_EQ(read(*queue, object), "again!");
     }
 };
+
+// A filled destination can be the reference while the source copies recover.
+// Cancelling the move must not release that last readable copy.
+TEST(MirrorMoveTest, an_abort_waits_for_a_trusted_source_copy) {
+    MirroredObject o(2, 18244);
+    const auto source = o.layout();
+    const auto from = rawstor::mds::slot_location(source.slots[0]);
+    const RawstdUUID operation = make_id();
+    run(*o.queue,
+        o.mds->operation_start_migrate(o.id, operation, from.str(), ""));
+    const auto plan =
+        run(*o.queue, o.mds->plan_create(o.id, 0, operation, make_id()));
+    const auto added =
+        run(*o.queue, o.mds->resolve_membership(o.id, 0, plan.add_revision));
+    const auto joint =
+        run(*o.queue, o.mds->resolve_membership(o.id, 0, plan.joint_revision));
+    size_t destination = 0;
+    while (destination < added.slots.size() && added.slots[destination].voter) {
+        ++destination;
+    }
+    ASSERT_LT(destination, added.slots.size());
+    RawstorObjectMeta before{};
+    bool recovering = false;
+    auto interrupt = [&] {
+        if (recovering) {
+            return true;
+        }
+        auto queue = rawio::Queue::create(16);
+        const auto location =
+            rawstor::mds::slot_location(added.slots[destination]);
+        rawstor::Target target(
+            rawstd::URI::uriv((location.str() + "/" + o.text + "/0").c_str())
+        );
+        try {
+            before = run(*queue, target.meta(*queue)).at(0);
+        } catch (const std::system_error&) {
+            return false;
+        }
+        if (before.config.role != RAWSTOR_OBJECT_MEMBER_IN_SYNC) {
+            return false;
+        }
+        recovering = true;
+        return true;
+    };
+    rawstor::ChunkMove executor(
+        *o.queue, rawstd::URI(o.env.location()), plan, interrupt
+    );
+    try {
+        run(*o.queue, executor.run(RawstdUUID{}));
+        FAIL() << "the move was not interrupted";
+    } catch (const std::system_error& error) {
+        EXPECT_EQ(error.code().value(), ECANCELED) << error.what();
+    }
+    ASSERT_TRUE(recovering);
+    auto recovering_config = before.config;
+    ++recovering_config.epoch;
+    memmove(
+        recovering_config.sync_history + 1, recovering_config.sync_history,
+        sizeof(recovering_config.sync_history) -
+            sizeof(recovering_config.sync_history[0])
+    );
+    recovering_config.sync_history[0] = 0x5151515151515151ull;
+    recovering_config.resync_owner = 0x77;
+    for (size_t i = 0; i < added.slots.size(); ++i) {
+        const auto& slot = added.slots[i];
+        const auto uri = rawstor::mds::slot_location(slot);
+        rawstor::Target member(
+            rawstd::URI::uriv((uri.str() + "/" + o.text + "/0").c_str())
+        );
+        const auto held = run(*o.queue, member.meta(*o.queue)).at(0);
+        recovering_config.source.member = slot.voter;
+        recovering_config.target.member = joint.slots[i].voter;
+        recovering_config.role =
+            slot.member_role == RAWSTOR_MEMBER_WITNESS || i == destination
+                ? RAWSTOR_OBJECT_MEMBER_IN_SYNC
+                : (uri.str() == from.str() ? RAWSTOR_OBJECT_MEMBER_HEALING
+                                           : RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+        const RawstorObjectBallot ballot{
+            std::max(held.promised.counter, held.accepted.counter) + 1, 7
+        };
+        RawstorObjectMeta reply{};
+        ASSERT_TRUE(
+            run(*o.queue, member.sync_accept(
+                              *o.queue, 0, ballot, {}, recovering_config, reply
+                          ))
+        );
+    }
+    EXPECT_EQ(read(*o.queue, o.object, RAWSTOR_READONLY), "mirror");
+
+    rawstor::ChunkMove abort(*o.queue, rawstd::URI(o.env.location()), plan);
+    EXPECT_THROW(run(*o.queue, abort.abort()), std::system_error);
+    EXPECT_EQ(read(*o.queue, o.object, RAWSTOR_READONLY), "mirror");
+
+    // Complete the source recovery before retrying the abort.
+    rawstor::Target trusted(
+        rawstd::URI::uriv((from.str() + "/" + o.text + "/0").c_str())
+    );
+    auto held = run(*o.queue, trusted.meta(*o.queue)).at(0);
+    auto config = held.config;
+    ++config.epoch;
+    config.role = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+    config.resync_owner = 0;
+    config.resync_renewal = 0;
+    const RawstorObjectBallot ballot{
+        std::max(held.promised.counter, held.accepted.counter) + 1, 7
+    };
+    RawstorObjectMeta reply{};
+    ASSERT_TRUE(run(
+        *o.queue, trusted.sync_accept(*o.queue, 0, ballot, {}, config, reply)
+    ));
+    rawstor::ChunkMove retry(*o.queue, rawstd::URI(o.env.location()), plan);
+    EXPECT_TRUE(run(*o.queue, retry.abort()));
+    EXPECT_EQ(read(*o.queue, o.object, RAWSTOR_READONLY), "mirror");
+}
 
 // A member the MDS has lost the address of is replaced by the object itself,
 // once it is opened for writing.

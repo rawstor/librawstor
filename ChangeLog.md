@@ -30,6 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Static builds (`--disable-shared`) are not supported.
 
+### Fixed
+
+- Aborting a membership change retains added copies until a current, readable source data copy accepts the abort.
+
 ## [0.3.9] - Unreleased
 
 ### Added

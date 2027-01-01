@@ -1036,8 +1036,11 @@ stops it cleanly; a second one leaves at once.
 - No chunk is started after the signal.
 - A chunk that has not reached its commit is given up: the conditional abort
   decision, `OBJ_PLAN_ABORT`, then the added members' volumes are released.
-  The chunk is as it was. An abort that does not reach a majority of the old
-  voters fails: it is logged, and the plan stays for another run.
+  The chunk is as it was. A current, readable source data copy must accept
+  the abort before the other voters; a recovering or LOST copy cannot satisfy
+  this check. If no such copy is available, or the abort does not reach a
+  majority of the old voters, it fails: it is logged, and the plan and added
+  copies stay for recovery and another run.
 - A chunk whose commit was decided is finished (publish, settle, close,
   release), as a decided commit cannot be undone. The command may take a few
   seconds after the signal for that.
