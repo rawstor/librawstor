@@ -166,6 +166,8 @@ rawstd::Task<std::unique_ptr<Store>> Store::open(
     if (impl.recovery_barrier_needed_) {
         if (!co_await impl.write_recovery_barrier(q))
             co_return set_status(OpenStatus::IoError);
+        // Release segments held only for verification on a retry.
+        impl.rebuild_segment_buckets();
     } else {
         if (!co_await fsync_device(q, fd))
             co_return set_status(OpenStatus::IoError);
@@ -173,7 +175,6 @@ rawstd::Task<std::unique_ptr<Store>> Store::open(
         impl.reusable_lsn_ = impl.durable_lsn_ - 1;
         impl.post_open_rollover_fence_ = true;
     }
-    impl.rebuild_allocator_from_ram();
     if (out_status)
         *out_status = OpenStatus::Ok;
     co_return store;

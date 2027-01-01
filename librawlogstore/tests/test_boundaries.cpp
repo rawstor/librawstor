@@ -1,4 +1,5 @@
 #undef NDEBUG
+#include "store_internal.hpp"
 #include "test_devices.hpp"
 #include "test_hooks.hpp"
 #include <rawlogstore/adaptive_map.hpp>
@@ -126,6 +127,154 @@ struct StoreFixture {
                                     cfg.seg_aus * cfg.au_size;
     }
 };
+
+void test_import_validation() {
+    StoreFixture f;
+    f.store.reset();
+    Superblock sb{};
+    assert(f.disk.pread_exact(0, &sb, sizeof(sb)));
+    auto batch = [&](uint64_t lsn, uint32_t flags, const void* payload,
+                     size_t bytes, uint32_t count, uint32_t blocks = 1) {
+        MetaBatchHeader hdr{};
+        hdr.magic = meta_batch_magic;
+        hdr.lsn = lsn;
+        hdr.durable_lsn = lsn - 1;
+        hdr.flags = flags;
+        hdr.record_count = count;
+        hdr.total_bytes = blocks * block_align;
+        hdr.header_and_body_hash =
+            detail::compute_batch_hash(sb.journal_seed, hdr, payload, bytes);
+        auto off = f.journal() + (lsn - 1) * block_align;
+        assert(f.disk.pwrite_exact(off, &hdr, sizeof(hdr)));
+        if (bytes)
+            assert(f.disk.pwrite_exact(off + sizeof(hdr), payload, bytes));
+    };
+    auto records = [&](std::initializer_list<MetaRecord> recs,
+                       uint32_t blocks = 1) {
+        batch(
+            1, batch_flag_normal, recs.begin(),
+            recs.size() * sizeof(MetaRecord), recs.size(), blocks
+        );
+    };
+    auto corrupt = [&] {
+        std::vector<uint8_t> before(f.disk.size()), after(f.disk.size());
+        assert(f.disk.pread_exact(0, before.data(), before.size()));
+        OpenStatus status{};
+        assert(!sync_run(f.q, Store::open(f.q, 0, f.disk.size(), &status)));
+        assert(status == OpenStatus::Corrupt);
+        assert(f.disk.pread_exact(0, after.data(), after.size()));
+        assert(before == after);
+    };
+
+    MetaRecord live{};
+    live.op = static_cast<uint8_t>(MetaOp::COMPACT_LIVE);
+    live.flags = 1;
+    live.obj_id = 1;
+    live.pba_au = 64;
+    live.len_aus = 2;
+    auto other = live;
+    other.obj_id = 2;
+    other.pba_au++;
+    records({live, other});
+    corrupt(); // Partial overlap across objects.
+    MetaRecord snap{};
+    snap.op = static_cast<uint8_t>(MetaOp::SNAP_CREATE);
+    snap.obj_id = 2;
+    auto hist = other;
+    hist.op = static_cast<uint8_t>(MetaOp::COMPACT_HIST);
+    hist.len_aus = 1;
+    hist.aux1 = 1;
+    records({live, hist, snap});
+    corrupt();
+    auto second = hist;
+    second.lba_au = 1;
+    records({hist, second, snap});
+    corrupt();
+
+    for (auto pba : {63u, 255u, UINT32_MAX}) {
+        other.pba_au = pba;
+        records({other});
+        corrupt();
+    }
+    other.op = static_cast<uint8_t>(MetaOp::PUT);
+    other.flags = 0;
+    records({other});
+    corrupt(); // Reject before attempting data verification.
+    other = live;
+    other.lba_au = UINT32_MAX - 1;
+    records({other});
+    corrupt();
+    other = live;
+    other.len_aus = 0;
+    records({other});
+    corrupt();
+    other.op = 255;
+    records({other});
+    corrupt();
+    hist.aux1 = 0;
+    records({hist});
+    corrupt();
+    MetaRecord create{};
+    create.op = static_cast<uint8_t>(MetaOp::OBJ_CREATE);
+    create.obj_id = 1;
+    create.aux1 = 1;
+    records({live, create});
+    corrupt();
+    auto trim = live;
+    trim.op = static_cast<uint8_t>(MetaOp::DISCARD);
+    trim.flags = 0;
+    records({create, trim});
+    corrupt();
+    create.aux1 = uint64_t(UINT32_MAX) + 1;
+    records({create});
+    corrupt();
+    MetaRecord link{};
+    link.op = static_cast<uint8_t>(MetaOp::LINK_NEXT_SEG);
+    for (uint64_t target : {0ULL, 4ULL, 1ULL << 32}) {
+        link.aux0 = target;
+        records({link});
+        corrupt();
+    }
+    link.aux0 = 1;
+    records({live, link});
+    corrupt();
+
+    records({live});
+    batch(2, batch_flag_normal, &link, sizeof(link), 1);
+    corrupt(); // The link makes the live range part of the META chain.
+
+    CompactDenseRegion dense{};
+    std::fill_n(dense.pba, region_aus, invalid_pba);
+    dense.pba[0] = dense.pba[1] = 64;
+    batch(1, batch_flag_dense_region, &dense, sizeof(dense), 1);
+    batch(2, batch_flag_normal, nullptr, 0, 0);
+    corrupt(); // Also validate a journal already ending in a barrier.
+
+    // A deleted snapshot no longer owns the PBA reused by another object.
+    hist.aux1 = 1;
+    auto remove = snap;
+    remove.op = static_cast<uint8_t>(MetaOp::SNAP_DELETE);
+    records({hist, snap, remove, live});
+    f.reopen();
+    f.store.reset();
+
+    // Force rollover. The discarded range spans two segments, neither of
+    // which may be reused to persist the barrier.
+    live.pba_au = 127;
+    MetaRecord discard{};
+    discard.op = static_cast<uint8_t>(MetaOp::DISCARD);
+    discard.obj_id = live.obj_id;
+    discard.len_aus = 2;
+    records({live, discard}, 63);
+    f.reopen();
+    MetaRecord rollover{};
+    assert(f.disk.pread_exact(
+        f.journal() + 63 * block_align + sizeof(MetaBatchHeader), &rollover,
+        sizeof(rollover)
+    ));
+    assert(rollover.op == link.op && rollover.aux0 == 3);
+    f.reopen();
+}
 
 void test_relocated_snapshot_history() {
     StoreFixture f(4096, 12);
@@ -581,6 +730,7 @@ void test_rejected_staging_reservation_preserves_cursor() {
 } // namespace
 
 static void test_store_boundaries() {
+    test_import_validation();
     test_relocated_snapshot_history();
     test_snapshot_listing_after_write_failure();
     test_direct_rmw();

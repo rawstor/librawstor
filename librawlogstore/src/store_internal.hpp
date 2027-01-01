@@ -1040,8 +1040,7 @@ struct Store::Impl {
     );
     struct ReplayState;
     bool apply_replay_record(const MetaRecord& rec, ReplayState& state);
-    void mark_recovered_range(uint32_t pba_au, uint16_t len_aus);
-    void rebuild_allocator_from_ram();
+    bool rebuild_allocator_from_ram();
 
     int fd_ = -1;
     uint64_t dev_size_ = 0;
