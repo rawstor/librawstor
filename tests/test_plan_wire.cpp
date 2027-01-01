@@ -2017,7 +2017,9 @@ TEST(MirrorMoveTest, a_third_copy_replaces_the_witness) {
     mirrors_change(2, 3, 3, 8888);
 }
 
-void live_buffered_writer_follows_mirrors_change(size_t chunks) {
+void live_buffered_writer_follows_mirrors_change(
+    size_t chunks, const std::vector<unsigned int>& widths = {3}
+) {
     MirroredObject o(2, 18242, 0, chunks * chunk_size, false, chunk_size);
     const RawstdUUID version_id = make_id();
     RawstdUUIDString version;
@@ -2038,36 +2040,39 @@ void live_buffered_writer_follows_mirrors_change(size_t chunks) {
     auto next_turn = [](rawio::Queue& io) -> rawstd::Task<void> {
         co_await io.timeout(1);
     };
-    auto changed = target.mirrors(
-        *queue, 3, 1, rawstor_opts_reconfigure_attempts(), cancelled, progress
-    );
-    while (!changed.done()) {
-        if (write_error) {
-            queue->wait();
-            continue;
+    for (unsigned int width : widths) {
+        auto changed = target.mirrors(
+            *queue, width, 1, rawstor_opts_reconfigure_attempts(), cancelled,
+            progress
+        );
+        while (!changed.done()) {
+            if (write_error) {
+                queue->wait();
+                continue;
+            }
+            auto one = [&](size_t i) -> rawstd::Task<void> {
+                const uint64_t offset =
+                    (i % chunks) * chunk_size + (i / chunks) * block_size;
+                EXPECT_EQ(
+                    co_await writer->pwrite(
+                        data.data() + i * block_size, block_size, offset, false
+                    ),
+                    block_size
+                );
+            };
+            try {
+                run(*queue, rawstd::gather(depth, one));
+                ++batches;
+                // Let the resync claim a region before the next eager batch.
+                run(*queue, next_turn(*queue));
+            } catch (const std::system_error& error) {
+                write_error = error.code().value();
+            }
         }
-        auto one = [&](size_t i) -> rawstd::Task<void> {
-            const uint64_t offset =
-                (i % chunks) * chunk_size + (i / chunks) * block_size;
-            EXPECT_EQ(
-                co_await writer->pwrite(
-                    data.data() + i * block_size, block_size, offset, false
-                ),
-                block_size
-            );
-        };
-        try {
-            run(*queue, rawstd::gather(depth, one));
-            ++batches;
-            // Let the resync claim a region before the next eager batch.
-            run(*queue, next_turn(*queue));
-        } catch (const std::system_error& error) {
-            write_error = error.code().value();
-        }
+        const auto result = changed.get();
+        EXPECT_EQ(result.moved, chunks);
+        EXPECT_TRUE(result.failed.empty());
     }
-    const auto result = changed.get();
-    EXPECT_EQ(result.moved, chunks);
-    EXPECT_TRUE(result.failed.empty());
     EXPECT_GT(batches, 0u);
     EXPECT_EQ(write_error, 0);
     EXPECT_NO_THROW(run(*queue, writer->close()));
@@ -2077,6 +2082,10 @@ void live_buffered_writer_follows_mirrors_change(size_t chunks) {
     const auto copies = run(*o.queue, target.slots(*o.queue));
     ASSERT_EQ(copies.size(), 3 * chunks);
     for (const auto& copy : copies) {
+        if (run(*o.queue, copy.meta(*o.queue)).front().member_role ==
+            RAWSTOR_MEMBER_WITNESS) {
+            continue;
+        }
         auto reader =
             run(*o.queue,
                 copy.open(*o.queue, RAWSTOR_READONLY | RAWSTOR_FORCE));
@@ -2099,6 +2108,10 @@ TEST(
 
 TEST(MirrorMoveTest, a_live_multichunk_writer_follows_a_mirrors_change) {
     live_buffered_writer_follows_mirrors_change(4);
+}
+
+TEST(MirrorMoveTest, a_live_multichunk_writer_follows_expansion_and_shrink) {
+    live_buffered_writer_follows_mirrors_change(4, {3, 2});
 }
 
 // A chunk_size of 0 goes through a move and a change of the number of copies,

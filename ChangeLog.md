@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Consecutive mirror recoveries no longer stall behind writes tracked by an earlier recovery.
 - Aborting a membership change retains added copies until a current, readable source data copy accepts the abort.
 
 ## [0.3.9] - Unreleased

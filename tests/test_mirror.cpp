@@ -1992,6 +1992,184 @@ TEST(MirrorResyncTest, write_failing_on_rejoining_member_degrades_it) {
     object_close_clean(queue, object);
 }
 
+TEST(MirrorResyncTest, a_new_resync_drains_its_predecessors_tracked_writes) {
+    struct ScopedOpts {
+        ScopedOpts() {
+            RawstorOpts opts{};
+            opts.mirror_probe_interval = 60000;
+            opts.mirror_resync_lease = 3000;
+            rawstor_opts_initialize(&opts);
+        }
+        ~ScopedOpts() { rawstor_opts_initialize(nullptr); }
+    } opts;
+
+    Queue queue(32);
+    Members members(5, "00000000-0000-7000-8000-0000000000b1");
+    RawstorObjectSpec spec{};
+    spec.size = 4096;
+    spec.width = 5;
+    ASSERT_EQ(target_create(queue, members.target_all(), spec), 0);
+    rawstor::tests::Configuration fresh{};
+    fresh.config.epoch = 2;
+    fresh.config.sync_history[0] = 0x1111111111111111ull;
+    fresh.config.sync_history[1] = 0x2222222222222222ull;
+    for (size_t i : {0u, 2u, 4u}) {
+        ASSERT_EQ(target_set_config(queue, members.target(i), fresh), 0);
+    }
+    rawstor::tests::Configuration older{};
+    older.config.epoch = 1;
+    older.config.sync_history[0] = fresh.config.sync_history[1];
+    ASSERT_EQ(target_set_config(queue, members.target(3), older), 0);
+
+    RawstorFrameMetaPayload peer{};
+    std::atomic<bool> first_rejoin(false);
+    std::atomic<bool> released(false);
+    std::function<void()> serve;
+    rawstor::tests::Server server(8816, 256);
+    auto s = std::make_unique<rawstor::tests::Session>(server);
+    RawstorFrameMetaPayload stale{};
+    stale.size = spec.size;
+    stale.width = spec.width;
+    stale.state = RAWSTOR_OBJECT_SYNC_STATE_CLEAN;
+    stale.member_role = RAWSTOR_MEMBER_DATA;
+    stale.config.epoch = 1;
+    stale.config.role = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+    stale.config.sync_history[0] = older.config.sync_history[0];
+    s->cmd_meta(RAWSTOR_MAGIC, 0, 0, stale);
+    s->cmd_set_object(RAWSTOR_MAGIC, 1, 0);
+    s->cmd_meta(RAWSTOR_MAGIC, 2, 0, stale);
+    s->cmd_sync_prepare(RAWSTOR_MAGIC, 3, 0, stale);
+    s->cmd_meta(RAWSTOR_MAGIC, 5, 0, stale);
+    s->cmd_sync_accept_request();
+    auto syncing = stale;
+    syncing.config.role = RAWSTOR_OBJECT_MEMBER_SYNCING;
+    s->cmd_sync_response(
+        RAWSTOR_CMD_SYNC_ACCEPT, RAWSTOR_MAGIC, 6, 0, true, syncing
+    );
+    s->cmd_write_zeroes(RAWSTOR_MAGIC, 7, spec.size);
+    s->cmd_flush(RAWSTOR_MAGIC, 8, 0);
+    s->cmd_meta(RAWSTOR_MAGIC, 9, 0, stale);
+    peer = stale;
+    peer.state = RAWSTOR_OBJECT_SYNC_STATE_DIRTY;
+    server.read(
+        "first rejoin <<<", sizeof(RawstorFrameSyncPropose),
+        [&](const void* data) {
+            peer.config = static_cast<const RawstorFrameSyncPropose*>(data)
+                              ->payload.config;
+            first_rejoin = true;
+        }
+    );
+    // Rejoin the first target only after a duplicated client write arrives,
+    // and leave that write outstanding while the second target starts.
+    s->cmd_write_request(spec.size);
+    s->cmd_sync_response(
+        RAWSTOR_CMD_SYNC_ACCEPT, RAWSTOR_MAGIC, 10, 0, true, stale
+    );
+    const std::string target =
+        members.target(0) + "," + rawstor::tests::loc("ost", 8816) +
+        "/00000000-0000-7000-8000-0000000000b1," + members.target(2) + "," +
+        members.target(3) + "," + members.target(4);
+    RawstorObject* object = nullptr;
+    ASSERT_EQ(target_open(queue, target, &object), 0);
+    auto wait = [&](auto ready) {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!ready() && std::chrono::steady_clock::now() < deadline) {
+            rawio_wait_timeout(queue, 10);
+        }
+        return ready();
+    };
+    ASSERT_TRUE(wait([&] { return first_rejoin.load(); }));
+
+    // Answer subsequent register traffic by its actual CID. A renewal of
+    // the second resync proves that it has attached before the old write
+    // is released; ordinary register traffic cannot release it early.
+    serve = [&] {
+        server.read(
+            "request head <<<", sizeof(RawstorFrameHead),
+            [&](const void* data) {
+                const auto head = *static_cast<const RawstorFrameHead*>(data);
+                const bool sync = head.cmd == RAWSTOR_CMD_SYNC_PREPARE ||
+                                  head.cmd == RAWSTOR_CMD_SYNC_ACCEPT;
+                const size_t size = sync
+                                        ? sizeof(RawstorFrameSyncProposePayload)
+                                        : sizeof(RawstorFrameBasicPayload);
+                server.read(
+                    "request payload <<<", size,
+                    [&, head, sync](const void* payload) {
+                        if (sync) {
+                            const auto& proposal = *static_cast<
+                                const RawstorFrameSyncProposePayload*>(payload);
+                            peer.promised = proposal.ballot;
+                            if (head.cmd == RAWSTOR_CMD_SYNC_ACCEPT) {
+                                peer.config = proposal.config;
+                                peer.accepted = proposal.ballot;
+                                peer.promised = proposal.next;
+                            }
+                            s->cmd_sync_response(
+                                static_cast<RawstorCommandType>(head.cmd),
+                                head.magic, head.cid, 0, true, peer
+                            );
+                            if (head.cmd == RAWSTOR_CMD_SYNC_ACCEPT &&
+                                peer.config.resync_owner != 0 &&
+                                peer.config.resync_renewal != 0 &&
+                                !released.exchange(true)) {
+                                s->cmd_write_response(
+                                    RAWSTOR_MAGIC, 11, spec.size
+                                );
+                            }
+                        } else if (head.cmd == RAWSTOR_CMD_META) {
+                            s->cmd_meta_response(head.magic, head.cid, 0, peer);
+                        } else {
+                            RawstorFrameResponse response{};
+                            response.head = head;
+                            server.write(
+                                "response >>>", &response, sizeof(response)
+                            );
+                        }
+                        if (head.cmd != RAWSTOR_CMD_RELEASE &&
+                            head.cmd != RAWSTOR_CMD_LEAVE) {
+                            serve();
+                        }
+                    }
+                );
+            }
+        );
+    };
+    serve();
+
+    bool written = false;
+    auto cb =
+        std::make_unique<std::function<void(size_t, int)>>([&](size_t result,
+                                                               int error) {
+            EXPECT_EQ(error, 0);
+            EXPECT_EQ(result, spec.size);
+            written = true;
+        });
+    std::string block(spec.size, 'W');
+    ASSERT_EQ(
+        rawstor_object_pwrite(
+            object, block.data(), block.size(), 0, false, callback, cb.get()
+        ),
+        0
+    );
+    cb.release();
+    EXPECT_TRUE(wait([&] { return written; }));
+    EXPECT_TRUE(released);
+    EXPECT_TRUE(wait([&] {
+        RawstorObjectMeta meta{};
+        return target_meta(queue, members.target(3), &meta) == 0 &&
+               meta.config.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+    }));
+    object_close_clean(queue, object);
+    RawstorObject* copy = nullptr;
+    ASSERT_EQ(target_open(queue, members.target(3), &copy), 0);
+    std::string held(spec.size, '\0');
+    object_read(queue, copy, held.data(), held.size(), 0);
+    EXPECT_EQ(held, block);
+    object_close_clean(queue, copy);
+}
+
 // A member that refuses the decision which brings it back has not rejoined:
 // it is excluded again, and the writers go on without it.
 TEST(MirrorResyncTest, member_refusing_its_rejoin_is_excluded_again) {
