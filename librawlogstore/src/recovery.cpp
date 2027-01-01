@@ -257,6 +257,7 @@ Store::Impl::replay_meta_log(rawio::Queue& q, const Superblock& sb) {
         uint32_t next_off;
         uint32_t flags;
         uint32_t linked_next_seg = invalid_seg;
+        bool valid = true;
         bool needs_verification = false;
         std::vector<MetaRecord> recs;
         std::vector<CompactDenseRegion> dense;
@@ -431,14 +432,16 @@ Store::Impl::replay_meta_log(rawio::Queue& q, const Superblock& sb) {
             if (batch.hdr.durable_lsn < proven_durable ||
                 batch.hdr.durable_lsn >= batch.hdr.lsn)
                 co_return false;
-            if (expected_lsn == UINT64_MAX ||
-                (batch.hdr.flags == batch_flag_obj_meta &&
-                 batch.hdr.record_count != 1) ||
-                (batch.hdr.flags == batch_flag_dense_region &&
-                 !batch.hdr.record_count))
+            if (expected_lsn == UINT64_MAX)
                 co_return false;
             proven_durable = batch.hdr.durable_lsn;
             auto& pb = pending.emplace_back();
+            // An earlier unproven PUT may discard this entire suffix. Record
+            // errors now, but reject only when this batch reaches the front.
+            pb.valid = (batch.hdr.flags != batch_flag_obj_meta ||
+                        batch.hdr.record_count == 1) &&
+                       (batch.hdr.flags != batch_flag_dense_region ||
+                        batch.hdr.record_count != 0);
             pb.lsn = batch.hdr.lsn;
             pb.durable_lsn = batch.hdr.durable_lsn;
             pb.seg_id = cur_seg;
@@ -453,16 +456,20 @@ Store::Impl::replay_meta_log(rawio::Queue& q, const Superblock& sb) {
                         pb.recs.begin(), pb.recs.end(), needs_data_hash
                     );
                     for (const auto& rec : pb.recs) {
-                        if (!valid_record(rec, total_data_aus_, cfg_.seg_aus))
-                            co_return false;
+                        if (!valid_record(rec, total_data_aus_, cfg_.seg_aus)) {
+                            pb.valid = false;
+                            break;
+                        }
                         if (static_cast<MetaOp>(rec.op) ==
                             MetaOp::LINK_NEXT_SEG) {
                             if (pb.recs.size() != 1 ||
                                 rec.aux0 >= total_segments_ ||
                                 visited_segs.contains(
                                     static_cast<uint32_t>(rec.aux0)
-                                ))
-                                co_return false;
+                                )) {
+                                pb.valid = false;
+                                break;
+                            }
                             next_seg = static_cast<uint32_t>(rec.aux0);
                             pb.linked_next_seg = next_seg;
                         }
@@ -485,6 +492,8 @@ Store::Impl::replay_meta_log(rawio::Queue& q, const Superblock& sb) {
             // Preserve everything behind it in journal order.
             while (!pending.empty()) {
                 const auto& front = pending.front();
+                if (!front.valid)
+                    co_return false;
                 if (front.lsn > proven_durable && front.needs_verification)
                     break;
                 if (!apply_front())
@@ -503,6 +512,8 @@ Store::Impl::replay_meta_log(rawio::Queue& q, const Superblock& sb) {
 
     // No later header can vouch for the remaining suffix.
     while (!pending.empty()) {
+        if (!pending.front().valid)
+            co_return false;
         auto status =
             co_await verify_batch_data_hashes(q, pending.front().recs);
         if (status == DataVerifyStatus::IoError) {
