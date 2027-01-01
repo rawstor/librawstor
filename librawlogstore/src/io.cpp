@@ -946,6 +946,12 @@ rawstd::Task<WriteResult> Store::Impl::write_large_direct_bytes(
     }
 
     bool trigger_flush = false;
+    const auto low_free_locked = [this] {
+        const uint64_t headroom =
+            std::max<uint64_t>(4ULL * staging_slots_, total_data_aus_ / 8);
+        return !quarantine_.empty() &&
+               free_aus_ < reserved_meta_aus_locked() + headroom;
+    };
     bool trigger_reclaim = false;
     for (;;) {
         if (compact_quiesce_.load(std::memory_order_acquire)) {
@@ -968,6 +974,7 @@ rawstd::Task<WriteResult> Store::Impl::write_large_direct_bytes(
             co_return WriteResult{EIO};
         }
         auto& obj = it->second;
+        ++unsynced_write_gen_;
         const uint8_t sidx = active_staging_;
         auto& stg = staging_[sidx];
         uint32_t cur_lba = lba_au;
@@ -991,12 +998,16 @@ rawstd::Task<WriteResult> Store::Impl::write_large_direct_bytes(
         stats_.writes_total++;
         stats_.write_aus_total += len_aus;
         bump_rmw_gen(obj_id, lba_au, len_aus);
-        const uint32_t reserved_aus = reserved_meta_aus_locked();
-        const bool low_free = !quarantine_.empty() &&
-                              free_aus_ < reserved_aus + 4u * staging_slots_;
-        if (low_free && !proactive_reclaim_in_flight_.exchange(
-                            true, std::memory_order_acq_rel
-                        )) {
+        // Amortize the two barriers over a segment of retired data (at
+        // most one staging buffer). Reclaim sooner if another write of
+        // this size would run into the metadata reserve.
+        const auto batch_aus = std::min(cfg_.seg_aus, staging_slots_);
+        const bool reclaim =
+            low_free_locked() &&
+            (quarantined_aus_ >= batch_aus || !has_data_space_locked(len_aus));
+        if (reclaim && !proactive_reclaim_in_flight_.exchange(
+                           true, std::memory_order_acq_rel
+                       )) {
             trigger_reclaim = true;
         } else {
             trigger_flush = (stg.meta.size() >= staging_slots_);
@@ -1016,6 +1027,20 @@ rawstd::Task<WriteResult> Store::Impl::write_large_direct_bytes(
                 /*reclaim_quarantine=*/true
             ))
             co_return WriteResult{EIO};
+        bool need_second_barrier = false;
+        {
+            std::shared_lock lk(mu_);
+            need_second_barrier =
+                low_free_locked() &&
+                quarantine_.front().free_after_lsn > reusable_lsn_;
+        }
+        if (need_second_barrier) {
+            if (!co_await submit_flush(
+                    q, /*do_fsync=*/true, /*drain_sub_au=*/false,
+                    /*want_seq=*/0, /*reclaim_quarantine=*/true
+                ))
+                co_return WriteResult{EIO};
+        }
     } else if (trigger_flush) {
         if (!co_await submit_flush(
                 q, /*do_fsync=*/false, /*drain_sub_au=*/false, /*want_seq=*/0,

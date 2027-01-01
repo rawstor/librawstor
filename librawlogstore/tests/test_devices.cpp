@@ -4,11 +4,29 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <poll.h>
+#include <system_error>
 #include <utility>
 
 namespace rawlog {
+
+TestTempDir::TestTempDir() {
+    // RawDevice rejects symlink components, including those in TMPDIR.
+    namespace fs = std::filesystem;
+    dir_ =
+        (fs::canonical(fs::temp_directory_path()) / "rawlogstore-test-XXXXXX")
+            .string();
+    if (!::mkdtemp(dir_.data()))
+        throw std::system_error(errno, std::generic_category(), "mkdtemp");
+}
+
+TestTempDir::~TestTempDir() {
+    std::error_code ec;
+    std::filesystem::remove_all(dir_, ec);
+}
 
 // ---------------- MockQueue ----------------
 
@@ -122,8 +140,10 @@ rawio::Awaitable<size_t>
 MockQueue::pwrite(int, const void* buf, size_t size, off_t offset, bool sync) {
     bool ok = dev_ && offset >= 0 &&
               dev_->pwrite_exact(static_cast<uint64_t>(offset), buf, size);
-    if (ok && sync)
+    if (ok && sync) {
+        ++sync_writes;
         ok = dev_->flush();
+    }
     return rawio::Awaitable<size_t>(
         this, enqueue_ready(ok ? size : 0, ok ? 0 : EIO)
     );
@@ -140,14 +160,17 @@ rawio::Awaitable<size_t> MockQueue::pwritev(
         off += iov[i].iov_len;
         total += iov[i].iov_len;
     }
-    if (ok && sync)
+    if (ok && sync) {
+        ++sync_writes;
         ok = dev_->flush();
+    }
     return rawio::Awaitable<size_t>(
         this, enqueue_ready(ok ? total : 0, ok ? 0 : EIO)
     );
 }
 
 rawio::Awaitable<int> MockQueue::fsync(int, bool) {
+    ++fsync_calls;
     bool ok = dev_ && dev_->flush();
     return rawio::Awaitable<int>(this, enqueue_ready(0, ok ? 0 : EIO));
 }
