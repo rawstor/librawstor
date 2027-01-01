@@ -113,10 +113,16 @@ valid_record(const MetaRecord& rec, uint32_t total_aus, uint32_t seg_aus) {
 }
 
 struct Store::Impl::ReplayState {
-    std::unordered_map<uint32_t, uint32_t> declared_sizes;
+    // Membership means cur_gen is resolved. A zero size means OBJ_CREATE
+    // has yet to arrive (compaction may relocate it after a PUT or snapshot).
+    std::unordered_map<uint32_t, uint32_t> resolved_objects;
     std::unordered_set<uint32_t> awaiting_meta;
     std::unordered_map<uint32_t, ObjMetaValue> deferred_obj_metas;
-    std::unordered_set<uint32_t> known_generations;
+
+    uint32_t declared_size(uint32_t id) const {
+        auto it = resolved_objects.find(id);
+        return it == resolved_objects.end() ? 0 : it->second;
+    }
 };
 
 bool Store::Impl::apply_replay_record(
@@ -125,29 +131,30 @@ bool Store::Impl::apply_replay_record(
     auto& deferred_obj_metas = state.deferred_obj_metas;
     auto ensure_obj = [&](uint32_t obj_id,
                           uint32_t min_size_aus) -> ObjectState& {
-        auto it = objects_.find(obj_id);
-        if (it == objects_.end()) {
-            ObjectState obj;
+        auto [it, inserted] = objects_.try_emplace(obj_id);
+        auto& obj = it->second;
+        if (inserted) {
             obj.id = obj_id;
-            obj.cur_gen = 0;
             obj.incarnation = next_incarnation_++;
-            obj.live.resize_aus(min_size_aus);
             auto dit = deferred_obj_metas.find(obj_id);
             if (dit != deferred_obj_metas.end()) {
                 obj.meta = std::move(dit->second);
                 deferred_obj_metas.erase(dit);
             }
-            it = objects_.emplace(obj_id, std::move(obj)).first;
-        } else if (min_size_aus > it->second.live.size_aus()) {
-            it->second.live.resize_aus(min_size_aus);
         }
-        return it->second;
+        if (min_size_aus > obj.live.size_aus())
+            obj.live.resize_aus(min_size_aus);
+        return obj;
     };
 
-    auto resolve_generation = [&](ObjectState& obj, uint32_t gen) {
-        if (!state.known_generations.insert(rec.obj_id).second)
-            return;
-        obj.cur_gen = gen;
+    auto resolve_generation = [&](ObjectState& obj, uint32_t gen,
+                                  uint32_t size = 0) {
+        auto [it, inserted] =
+            state.resolved_objects.try_emplace(rec.obj_id, size);
+        if (inserted)
+            obj.cur_gen = gen;
+        else if (size)
+            it->second = size;
     };
 
     auto op = static_cast<MetaOp>(rec.op);
@@ -157,22 +164,23 @@ bool Store::Impl::apply_replay_record(
         // the caller to reuse its id. Never inherit its data or size.
         if (state.awaiting_meta.erase(rec.obj_id)) {
             objects_.erase(rec.obj_id);
-            state.known_generations.erase(rec.obj_id);
+            state.resolved_objects.erase(rec.obj_id);
         }
-        state.declared_sizes[rec.obj_id] = static_cast<uint32_t>(rec.aux1);
         const bool had_deferred_meta = deferred_obj_metas.contains(rec.obj_id);
         auto& obj = ensure_obj(rec.obj_id, static_cast<uint32_t>(rec.aux1));
         if ((rec.flags & create_requires_meta) && !had_deferred_meta)
             state.awaiting_meta.insert(rec.obj_id);
-        resolve_generation(obj, static_cast<uint32_t>(rec.aux0));
+        resolve_generation(
+            obj, static_cast<uint32_t>(rec.aux0),
+            static_cast<uint32_t>(rec.aux1)
+        );
         if (rec.aux0 > obj.cur_gen)
             obj.cur_gen = static_cast<uint32_t>(rec.aux0);
         break;
     }
     case MetaOp::OBJ_DELETE: {
-        state.declared_sizes.erase(rec.obj_id);
         state.awaiting_meta.erase(rec.obj_id);
-        state.known_generations.erase(rec.obj_id);
+        state.resolved_objects.erase(rec.obj_id);
         objects_.erase(rec.obj_id);
         deferred_obj_metas.erase(rec.obj_id);
         break;
@@ -189,7 +197,7 @@ bool Store::Impl::apply_replay_record(
     case MetaOp::DISCARD: {
         auto it = objects_.find(rec.obj_id);
         if (it != objects_.end()) {
-            if (state.declared_sizes.contains(rec.obj_id) &&
+            if (state.declared_size(rec.obj_id) &&
                 !it->second.contains(rec.lba_au, rec.len_aus))
                 return false;
             apply_live_discard(it->second, rec.lba_au, rec.len_aus, false, 0);
@@ -567,9 +575,8 @@ Store::Impl::replay_meta_log(rawio::Queue& q, const Superblock& sb) {
     // snapshot set determines whether a version still owns its PBA.
     for (auto& [id, obj] : objects_) {
         // Compaction may relocate OBJ_CREATE after the mappings it bounds.
-        auto size = state.declared_sizes.find(id);
-        if (size != state.declared_sizes.end() &&
-            obj.live.size_aus() != size->second)
+        const auto size = state.declared_size(id);
+        if (size && obj.live.size_aus() != size)
             co_return false;
         obj.deadlists.clear();
         std::vector<DeadlistEntry> obsolete;
