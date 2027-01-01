@@ -78,7 +78,42 @@ Store::Impl::verify_batch_data_hashes(
     co_return DataVerifyStatus::Ok;
 }
 
+// Check fields before narrowing them, growing maps or reading PUT data.
+static bool
+valid_record(const MetaRecord& rec, uint32_t total_aus, uint32_t seg_aus) {
+    const bool valid_lba =
+        rec.len_aus && rec.len_aus <= UINT32_MAX - rec.lba_au;
+    const bool valid_pba = uint64_t(rec.pba_au) + rec.len_aus <= total_aus;
+    switch (static_cast<MetaOp>(rec.op)) {
+    case MetaOp::PUT:
+        return !rec.flags && valid_lba && valid_pba && rec.aux0 <= UINT32_MAX &&
+               rec.len_aus <= seg_aus - rec.pba_au % seg_aus;
+    case MetaOp::COMPACT_LIVE:
+        return rec.flags <= 1 && valid_lba && valid_pba &&
+               rec.aux0 <= UINT32_MAX;
+    case MetaOp::COMPACT_HIST:
+        return rec.flags <= 1 && rec.len_aus == 1 && valid_lba && valid_pba &&
+               rec.aux0 < rec.aux1 && rec.aux1 <= UINT32_MAX;
+    case MetaOp::DISCARD:
+        return !rec.flags && valid_lba;
+    case MetaOp::OBJ_CREATE:
+        return rec.flags <= create_requires_meta && rec.aux0 <= UINT32_MAX &&
+               rec.aux1 && rec.aux1 <= UINT32_MAX;
+    case MetaOp::SNAP_CREATE:
+        return rec.flags <= 1 && rec.aux0 < UINT32_MAX;
+    case MetaOp::SNAP_DELETE:
+        return !rec.flags && rec.aux0 < UINT32_MAX;
+    case MetaOp::OBJ_DELETE:
+    case MetaOp::LINK_NEXT_SEG:
+        return !rec.flags;
+    case MetaOp::OBJ_META:
+        return false; // Only valid as a separate blob batch.
+    }
+    return false;
+}
+
 struct Store::Impl::ReplayState {
+    std::unordered_map<uint32_t, uint32_t> declared_sizes;
     std::unordered_set<uint32_t> awaiting_meta;
     std::unordered_map<uint32_t, ObjMetaValue> deferred_obj_metas;
     std::unordered_set<uint32_t> known_generations;
@@ -124,6 +159,7 @@ bool Store::Impl::apply_replay_record(
             objects_.erase(rec.obj_id);
             state.known_generations.erase(rec.obj_id);
         }
+        state.declared_sizes[rec.obj_id] = static_cast<uint32_t>(rec.aux1);
         const bool had_deferred_meta = deferred_obj_metas.contains(rec.obj_id);
         auto& obj = ensure_obj(rec.obj_id, static_cast<uint32_t>(rec.aux1));
         if ((rec.flags & create_requires_meta) && !had_deferred_meta)
@@ -134,6 +170,7 @@ bool Store::Impl::apply_replay_record(
         break;
     }
     case MetaOp::OBJ_DELETE: {
+        state.declared_sizes.erase(rec.obj_id);
         state.awaiting_meta.erase(rec.obj_id);
         state.known_generations.erase(rec.obj_id);
         objects_.erase(rec.obj_id);
@@ -152,13 +189,14 @@ bool Store::Impl::apply_replay_record(
     case MetaOp::DISCARD: {
         auto it = objects_.find(rec.obj_id);
         if (it != objects_.end()) {
+            if (state.declared_sizes.contains(rec.obj_id) &&
+                !it->second.contains(rec.lba_au, rec.len_aus))
+                return false;
             apply_live_discard(it->second, rec.lba_au, rec.len_aus, false, 0);
         }
         break;
     }
     case MetaOp::SNAP_CREATE: {
-        if (rec.aux0 >= UINT32_MAX)
-            return false;
         auto& obj = ensure_obj(rec.obj_id, 1);
         if (!rec.flags)
             resolve_generation(obj, static_cast<uint32_t>(rec.aux0));
@@ -208,7 +246,8 @@ rawstd::Task<bool>
 Store::Impl::replay_meta_log(rawio::Queue& q, const Superblock& sb) {
     recovery_barrier_needed_ = true;
     replay_io_error_ = false;
-    if (sb.meta_tail_seg >= total_segments_)
+    if (sb.meta_tail_seg >= total_segments_ || !sb.meta_tail_lsn ||
+        sb.total_segments != total_segments_ || sb.data_offset != data_offset_)
         co_return false;
 
     struct ParsedBatch {
@@ -240,52 +279,43 @@ Store::Impl::replay_meta_log(rawio::Queue& q, const Superblock& sb) {
 
     ReplayState state;
     auto& deferred_obj_metas = state.deferred_obj_metas;
+    // Barrier rollover can only allocate whole segments. Keep even obsolete
+    // data out of its free list until a retry no longer needs to verify it.
+    std::vector<bool> retained(total_segments_);
     auto retain_range = [&](uint32_t pba, uint16_t len) {
-        if (static_cast<uint64_t>(pba) + len > total_data_aus_)
-            return false;
-        // Until the recovery barrier is durable, even overwritten or
-        // discarded data may be needed to verify the log on another open.
-        // Reuse the fresh allocator; open() rebuilds it from live state last.
-        mark_recovered_range(pba, len);
-        return true;
-    };
-    auto retain_record = [&](const MetaRecord& rec) {
-        switch (static_cast<MetaOp>(rec.op)) {
-        case MetaOp::PUT:
-        case MetaOp::COMPACT_LIVE:
-            return retain_range(rec.pba_au, rec.len_aus);
-        case MetaOp::COMPACT_HIST:
-            return retain_range(rec.pba_au, 1);
-        default:
-            return true;
-        }
+        const uint32_t last = (pba + len - 1) / cfg_.seg_aus;
+        for (uint32_t seg = pba / cfg_.seg_aus; seg <= last; ++seg)
+            retained[seg] = true;
     };
 
     auto apply_front = [&]() {
         auto& b = pending.front();
         if (b.flags == batch_flag_normal) {
             for (const auto& rec : b.recs) {
-                if (!retain_record(rec))
-                    return false;
                 if (!apply_replay_record(rec, state))
                     return false;
                 const auto op = static_cast<MetaOp>(rec.op);
                 if (op == MetaOp::PUT && rec.data_hash != 0) {
                     applied_puts.emplace_back(b.lsn, rec);
                 }
-                if (op == MetaOp::PUT || op == MetaOp::COMPACT_LIVE) {
+                if (op == MetaOp::PUT || op == MetaOp::COMPACT_LIVE ||
+                    op == MetaOp::COMPACT_HIST) {
+                    retain_range(rec.pba_au, rec.len_aus);
                     for (uint16_t i = 0; i < rec.len_aus; ++i) {
                         latest_pba_lsn[rec.pba_au + i] = b.lsn;
                     }
-                } else if (op == MetaOp::COMPACT_HIST) {
-                    latest_pba_lsn[rec.pba_au] = b.lsn;
                 }
             }
         } else if (b.flags == batch_flag_dense_region) {
             for (const auto& dr : b.dense) {
+                if (dr.has_birth_gen > 1)
+                    return false;
                 for (uint32_t pba : dr.pba) {
-                    if (pba != invalid_pba && !retain_range(pba, 1))
+                    if (pba == invalid_pba)
+                        continue;
+                    if (pba >= total_data_aus_)
                         return false;
+                    retain_range(pba, 1);
                 }
                 auto it = objects_.find(dr.obj_id);
                 if (it == objects_.end()) {
@@ -401,6 +431,12 @@ Store::Impl::replay_meta_log(rawio::Queue& q, const Superblock& sb) {
             if (batch.hdr.durable_lsn < proven_durable ||
                 batch.hdr.durable_lsn >= batch.hdr.lsn)
                 co_return false;
+            if (expected_lsn == UINT64_MAX ||
+                (batch.hdr.flags == batch_flag_obj_meta &&
+                 batch.hdr.record_count != 1) ||
+                (batch.hdr.flags == batch_flag_dense_region &&
+                 !batch.hdr.record_count))
+                co_return false;
             proven_durable = batch.hdr.durable_lsn;
             auto& pb = pending.emplace_back();
             pb.lsn = batch.hdr.lsn;
@@ -416,10 +452,20 @@ Store::Impl::replay_meta_log(rawio::Queue& q, const Superblock& sb) {
                     pb.needs_verification = std::any_of(
                         pb.recs.begin(), pb.recs.end(), needs_data_hash
                     );
-                    if (static_cast<MetaOp>(pb.recs[0].op) ==
-                        MetaOp::LINK_NEXT_SEG) {
-                        next_seg = static_cast<uint32_t>(pb.recs[0].aux0);
-                        pb.linked_next_seg = next_seg;
+                    for (const auto& rec : pb.recs) {
+                        if (!valid_record(rec, total_data_aus_, cfg_.seg_aus))
+                            co_return false;
+                        if (static_cast<MetaOp>(rec.op) ==
+                            MetaOp::LINK_NEXT_SEG) {
+                            if (pb.recs.size() != 1 ||
+                                rec.aux0 >= total_segments_ ||
+                                visited_segs.contains(
+                                    static_cast<uint32_t>(rec.aux0)
+                                ))
+                                co_return false;
+                            next_seg = static_cast<uint32_t>(rec.aux0);
+                            pb.linked_next_seg = next_seg;
+                        }
                     }
                 } else if (pb.flags == batch_flag_dense_region) {
                     pb.dense.assign(
@@ -508,7 +554,12 @@ Store::Impl::replay_meta_log(rawio::Queue& q, const Superblock& sb) {
 
     // COMPACT_HIST can precede its SNAP_CREATE, so only the final
     // snapshot set determines whether a version still owns its PBA.
-    for (auto& [_, obj] : objects_) {
+    for (auto& [id, obj] : objects_) {
+        // Compaction may relocate OBJ_CREATE after the mappings it bounds.
+        auto size = state.declared_sizes.find(id);
+        if (size != state.declared_sizes.end() &&
+            obj.live.size_aus() != size->second)
+            co_return false;
         obj.deadlists.clear();
         std::vector<DeadlistEntry> obsolete;
         obj.history.for_each([&](uint32_t lba, uint32_t pba, uint32_t bgen,
@@ -587,12 +638,13 @@ Store::Impl::replay_meta_log(rawio::Queue& q, const Superblock& sb) {
         meta_chain_.pop_back();
     }
 
-    // A recovery barrier can extend the log. Exclude its existing segments
-    // as well as the data retained above from the free segment bucket.
+    if (!rebuild_allocator_from_ram())
+        co_return false;
     if (recovery_barrier_needed_) {
-        for (const auto& entry : meta_chain_)
-            mark_meta_segment(entry.seg_id);
-        rebuild_segment_buckets();
+        for (uint32_t seg = 0; seg < total_segments_; ++seg) {
+            if (retained[seg] && !segments_[seg].live_aus)
+                bucket_remove(seg);
+        }
     }
 
     meta_head_off_ = final_off;
@@ -601,53 +653,48 @@ Store::Impl::replay_meta_log(rawio::Queue& q, const Superblock& sb) {
     co_return true;
 }
 
-void Store::Impl::mark_recovered_range(uint32_t pba_au, uint16_t len_aus) {
-    // AdaptiveMap may merge contiguous PBAs across segment boundaries.
-    for (uint16_t i = 0; i < len_aus; ++i) {
-        uint32_t p = pba_au + i;
-        uint64_t mask = 1ULL << (p & 63);
-        if ((used_bitmap_[p >> 6] & mask) == 0) {
-            used_bitmap_[p >> 6] |= mask;
-            segments_[p / cfg_.seg_aus].live_aus++;
-            --free_aus_;
-        }
-    }
-}
-
-void Store::Impl::rebuild_allocator_from_ram() {
-    std::fill(used_bitmap_.begin(), used_bitmap_.end(), 0ULL);
-    for (auto& s : segments_) {
-        s.reset_free();
-    }
-    free_aus_ = total_data_aus_;
-
+bool Store::Impl::rebuild_allocator_from_ram() {
+    // The allocator starts empty. Claim META first, then each surviving AU
+    // exactly once across all objects and snapshot versions.
     for (const auto& entry : meta_chain_)
         mark_meta_segment(entry.seg_id);
 
     std::vector<uint32_t> seg_align_or(total_segments_, 0);
-    auto record_align = [&](uint32_t pba_au, uint16_t len_aus) {
+    auto claim = [&](uint32_t pba_au, uint16_t len_aus) {
+        if (!len_aus || uint64_t(pba_au) + len_aus > total_data_aus_)
+            return false;
+        // AdaptiveMap can merge adjacent runs across segment boundaries.
         uint32_t remaining = len_aus;
         uint32_t cur = pba_au;
         while (remaining > 0) {
             uint32_t seg = cur / cfg_.seg_aus;
             uint32_t in_seg = cur % cfg_.seg_aus;
             uint32_t count = std::min(remaining, cfg_.seg_aus - in_seg);
+            for (uint32_t p = cur; p < cur + count; ++p) {
+                if (is_used_bit(p))
+                    return false;
+                used_bitmap_[p >> 6] |= 1ULL << (p & 63);
+            }
+            segments_[seg].live_aus += count;
+            free_aus_ -= count;
             seg_align_or[seg] |= (in_seg | count);
             cur += count;
             remaining -= count;
         }
+        return true;
     };
 
     for (const auto& [obj_id, obj] : objects_) {
+        bool valid = true;
         obj.live.for_each_live([&](uint32_t, uint32_t pba, uint16_t len,
                                    uint32_t) {
-            mark_recovered_range(pba, len);
-            record_align(pba, len);
+            valid = valid && claim(pba, len);
         });
         obj.history.for_each([&](uint32_t, uint32_t pba, uint32_t, uint32_t) {
-            mark_recovered_range(pba, 1);
-            record_align(pba, 1);
+            valid = valid && claim(pba, 1);
         });
+        if (!valid)
+            return false;
     }
 
     for (uint32_t s = 0; s < total_segments_; ++s) {
@@ -665,6 +712,7 @@ void Store::Impl::rebuild_allocator_from_ram() {
 
     rebuild_segment_buckets();
     reset_open_heads();
+    return true;
 }
 
 } // namespace rawlog
