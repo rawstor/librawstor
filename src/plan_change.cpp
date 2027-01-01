@@ -184,9 +184,8 @@ struct PlanChange::Transport {
         co_return reply(ok, meta);
     }
 
-    // The members of `first` take the value before the others do, and the
-    // others take it only if all of them did: a member that is not to hold
-    // a value the first ones lack is never ahead of them.
+    // Added commit members all take the value before the other voters do.
+    // An abort needs one readable source to take it before the other voters.
     rawstd::Task<rawstd::caspaxos::Reply<Value>> accept(
         size_t index, rawstd::caspaxos::Ballot ballot, const Value& value,
         rawstd::caspaxos::Ballot next
@@ -204,8 +203,12 @@ struct PlanChange::Transport {
             }
         }
         if (!decision.first[index]) {
-            co_await answered.at_least(static_cast<unsigned int>(first_count));
-            if (first_ok < first_count) {
+            const size_t required = readable_first ? 1 : first_count;
+            for (size_t replies = required;
+                 first_ok < required && replies <= first_count; ++replies) {
+                co_await answered.at_least(static_cast<unsigned int>(replies));
+            }
+            if (first_ok < required) {
                 RAWSTD_THROW_SYSTEM_ERROR(ENOTCONN);
             }
             co_return co_await accept_member(index, ballot, value, next);
@@ -506,7 +509,6 @@ rawstd::Task<bool> PlanChange::give_up() {
                         member.meta.state != RAWSTOR_OBJECT_SYNC_STATE_LOST) {
                         decision.first[i] = true;
                         ready = true;
-                        break;
                     }
                 }
                 if (!ready) {

@@ -87,6 +87,7 @@ public:
     bool first_unavailable = false;
     bool first_accept_unavailable = false;
     bool first_lost_on_accept = false;
+    rawio::Queue* second_accept_delay = nullptr;
 
     explicit PlanRegister(size_t size) : records(size) {}
 
@@ -114,6 +115,9 @@ public:
         const RawstorObjectBallot& next, const RawstorObjectConfig& config,
         RawstorObjectMeta& meta
     ) override {
+        if (second_accept_delay && index == 1) {
+            co_await second_accept_delay->timeout(1000);
+        }
         if ((config.phase == RAWSTOR_OBJECT_PHASE_JOINT &&
              ((interrupt_commit && index != 3) ||
               (miss_commit && index == 1))) ||
@@ -314,6 +318,29 @@ TEST_P(PlanAbortRecoveryTest, an_abort_keeps_the_only_trusted_added_copy) {
         EXPECT_EQ(record.config.phase, RAWSTOR_OBJECT_PHASE_ADD);
     }
     transport.first_accept_unavailable = false;
+
+    // Another readable source can authorize the abort if the first one fails.
+    const auto before_fallback = transport.records;
+    transport.records[1].config.role = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+    transport.second_accept_delay = queue.get();
+    transport.first_accept_unavailable = true;
+    rawstor::PlanChange fallback(*queue, plan, pointers, transport);
+    EXPECT_FALSE(run(*queue, fallback.give_up()));
+    EXPECT_EQ(transport.records[0].config.phase, RAWSTOR_OBJECT_PHASE_ADD);
+    EXPECT_EQ(transport.records[1].config.phase, RAWSTOR_OBJECT_PHASE_SETTLED);
+    EXPECT_EQ(transport.records[2].config.phase, RAWSTOR_OBJECT_PHASE_SETTLED);
+    transport.first_accept_unavailable = false;
+    transport.records = before_fallback;
+    transport.records[1].config.role = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+    transport.first_lost_on_accept = true;
+    rawstor::PlanChange other_source(*queue, plan, pointers, transport);
+    EXPECT_FALSE(run(*queue, other_source.give_up()));
+    EXPECT_EQ(transport.records[0].state, RAWSTOR_OBJECT_SYNC_STATE_LOST);
+    EXPECT_EQ(transport.records[1].config.phase, RAWSTOR_OBJECT_PHASE_SETTLED);
+    EXPECT_EQ(transport.records[2].config.phase, RAWSTOR_OBJECT_PHASE_SETTLED);
+    transport.first_lost_on_accept = false;
+    transport.second_accept_delay = nullptr;
+    transport.records = before_fallback;
 
     // A departure can mark the source LOST without changing its ballot after
     // prepare. Its accepted abort alone must not open the other voters' gate.
@@ -3959,7 +3986,8 @@ protected:
     std::unique_ptr<RegisteredOst> _new_ost;
 
 protected:
-    PlanEnderTest() : MoveTest(rawstor::tests::loc("ost", 8988), 200) {}
+    // The liveness lease must tolerate scheduler pauses during wire setup.
+    PlanEnderTest() : MoveTest(rawstor::tests::loc("ost", 8988), 1000) {}
 
     // The OSTs heartbeat from the start: the MDS places nothing on one it has
     // not heard from for a few intervals.
@@ -3972,6 +4000,9 @@ protected:
             "018f4e2a-0000-7000-8000-000000000002", _new.str(),
             "dc1/row1/rack1/host2", _second_store.uri()
         );
+        ASSERT_TRUE(eventually([&]() {
+            return _env.store().backend_available(_local.id);
+        }));
         prepare();
     }
 
