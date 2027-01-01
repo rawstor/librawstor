@@ -226,6 +226,15 @@ void test_import_validation() {
     trim.flags = 0;
     records({create, trim});
     corrupt();
+    // A snapshot resolves the generation before the relocated create
+    // supplies the size. The size must still bound subsequent mappings.
+    auto early_snap = snap;
+    early_snap.obj_id = create.obj_id;
+    auto relocated = create;
+    relocated.flags = 1;
+    relocated.aux0 = 1;
+    records({early_snap, relocated, live});
+    corrupt();
     create.aux1 = uint64_t(UINT32_MAX) + 1;
     records({create});
     corrupt();
