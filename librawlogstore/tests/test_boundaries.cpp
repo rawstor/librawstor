@@ -134,11 +134,12 @@ void test_import_validation() {
     Superblock sb{};
     assert(f.disk.pread_exact(0, &sb, sizeof(sb)));
     auto batch = [&](uint64_t lsn, uint32_t flags, const void* payload,
-                     size_t bytes, uint32_t count, uint32_t blocks = 1) {
+                     size_t bytes, uint32_t count, uint32_t blocks = 1,
+                     uint64_t durable_lsn = UINT64_MAX) {
         MetaBatchHeader hdr{};
         hdr.magic = meta_batch_magic;
         hdr.lsn = lsn;
-        hdr.durable_lsn = lsn - 1;
+        hdr.durable_lsn = durable_lsn == UINT64_MAX ? lsn - 1 : durable_lsn;
         hdr.flags = flags;
         hdr.record_count = count;
         hdr.total_bytes = blocks * block_align;
@@ -256,6 +257,32 @@ void test_import_validation() {
     remove.op = static_cast<uint8_t>(MetaOp::SNAP_DELETE);
     records({hist, snap, remove, live});
     f.reopen();
+    f.store.reset();
+
+    // An invalid record after an unproven PUT belongs to the discarded
+    // suffix only if that PUT fails data verification.
+    create.aux1 = 1;
+    records({create});
+    MetaRecord put{};
+    put.op = static_cast<uint8_t>(MetaOp::PUT);
+    put.obj_id = 2;
+    put.pba_au = 64;
+    put.len_aus = 1;
+    std::vector<uint8_t> data(f.cfg.au_size);
+    put.data_hash = XXH3_64bits(data.data(), data.size());
+    batch(2, batch_flag_normal, &put, sizeof(put), 1);
+    auto invalid = put;
+    invalid.pba_au = invalid_pba;
+    batch(3, batch_flag_normal, &invalid, sizeof(invalid), 1, 1, 1);
+    corrupt();
+    put.data_hash ^= 1;
+    batch(2, batch_flag_normal, &put, sizeof(put), 1);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        f.reopen();
+        std::vector<uint32_t> ids;
+        assert(f.store->list_objects(ids));
+        assert(ids == std::vector<uint32_t>{create.obj_id});
+    }
     f.store.reset();
 
     // Force rollover. The discarded range spans two segments, neither of
