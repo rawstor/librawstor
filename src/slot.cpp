@@ -264,6 +264,9 @@ struct Slot::CopyState {
     // SYNC_ACCEPT, the copy's own DIRTY/CLEAN/LOST): each reads the record,
     // decides, and writes it back with fsync as one step.
     rawthread::Lock record;
+    // Register rounds remain serialized while an epoch barrier releases record
+    // so older admitted writes can finish their DIRTY transition.
+    rawthread::Lock configuration;
     // Sessions open for writing on the copy right now. Changed only with
     // `record` held: a session joins before its first write, so a
     // departure that finds none left can mark the copy CLEAN without
@@ -582,17 +585,31 @@ Slot::_copy_state(const RawstdUUID& id, uint64_t offset, bool gone) const {
     }
     return ret;
 }
-rawstd::Task<std::shared_ptr<Slot::CopyState>>
-Slot::_lock_copy_state(const RawstdUUID& id, uint64_t offset) {
+rawstd::Task<std::shared_ptr<Slot::CopyState>> Slot::_lock_copy_state(
+    const RawstdUUID& id, uint64_t offset, bool configuration
+) {
     for (;;) {
         std::shared_ptr<CopyState> member = _copy_state(id, offset);
-        co_await member->record.lock(_queue);
+        if (configuration) {
+            co_await member->configuration.lock(_queue);
+        }
+        try {
+            co_await member->record.lock(_queue);
+        } catch (...) {
+            if (configuration) {
+                member->configuration.unlock();
+            }
+            throw;
+        }
         // The copy may have been removed while the lock was waited for: its
         // state is not the one of a copy created since.
         if (!member->removed.load(std::memory_order_acquire)) {
             co_return member;
         }
         member->record.unlock();
+        if (configuration) {
+            member->configuration.unlock();
+        }
     }
 }
 
@@ -2597,7 +2614,9 @@ rawstd::Task<bool> Slot::_sync_prepare(
     const RawstdUUID& id, uint64_t offset, const RawstorObjectBallot& ballot,
     RawstorObjectMeta& meta
 ) {
-    std::shared_ptr<CopyState> member = co_await _lock_copy_state(id, offset);
+    std::shared_ptr<CopyState> member =
+        co_await _lock_copy_state(id, offset, true);
+    RecordLockGuard configuration_guard{member->configuration};
     RecordLockGuard guard{member->record};
     std::shared_ptr<Backend> be = _get_backend();
     meta = (co_await be->meta(id, offset, RawstdUUID{})).front();
@@ -2654,9 +2673,12 @@ rawstd::Task<bool> Slot::_sync_accept(
         RAWSTD_THROW_SYSTEM_ERROR(EINVAL);
     }
 
-    std::shared_ptr<CopyState> member = co_await _lock_copy_state(id, offset);
+    std::shared_ptr<CopyState> member =
+        co_await _lock_copy_state(id, offset, true);
+    RecordLockGuard configuration_guard{member->configuration};
     RecordLockGuard guard{member->record};
     std::shared_ptr<Backend> be = _get_backend();
+    const bool local = !be->forwards_register();
     rawstd::caspaxos::Acceptor<RawstorObjectConfig> state{};
     bool ok = false;
     bool clear_lost = false;
@@ -2681,10 +2703,12 @@ rawstd::Task<bool> Slot::_sync_accept(
         ok = config.epoch >= meta.config.epoch &&
              (same || config.epoch > meta.config.epoch) &&
              state.accept(ballot_from(ballot), config, ballot_from(next));
-        clear_lost = ok && meta.state == RAWSTOR_OBJECT_SYNC_STATE_LOST &&
+        clear_lost = local && ok &&
+                     meta.state == RAWSTOR_OBJECT_SYNC_STATE_LOST &&
                      meta.member_role == RAWSTOR_MEMBER_DATA &&
                      clears_lost(meta, config, member_index);
-        again = ok && co_await member->raise_epoch(_queue, config.epoch);
+        again =
+            local && ok && co_await member->raise_epoch(_queue, config.epoch);
     }
     if (clear_lost) {
         // The copy is made durable before it stops being LOST.

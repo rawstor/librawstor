@@ -45,6 +45,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -1461,11 +1462,11 @@ struct MirroredObject {
         unsigned int width, unsigned int mds_port, unsigned int plan_lease = 0,
         uint64_t size = chunk_size,
         // One chunk that spans the object, with a chunk_size of 0.
-        bool whole = false
+        bool whole = false, uint64_t piece = 0
     ) :
         env(mds_port, mds_port + 1, extra(dirs), plan_lease) {
         spec.size = size;
-        spec.chunk_size = whole ? 0 : size;
+        spec.chunk_size = whole ? 0 : (piece ? piece : size);
         spec.width = width;
         spec.failure_domain = RAWSTOR_OBJ_DOMAIN_OST;
         rawstd_uuid_to_string(&id, &text);
@@ -1655,6 +1656,90 @@ TEST(MirrorMoveTest, the_witness_of_a_mirrored_chunk_is_replaced) {
 // 2 -> 3 copies: a copy is added and the witness, not needed any more, goes.
 TEST(MirrorMoveTest, a_third_copy_replaces_the_witness) {
     mirrors_change(2, 3, 3, 8888);
+}
+
+void live_buffered_writer_follows_mirrors_change(size_t chunks) {
+    MirroredObject o(2, 18242, 0, chunks * chunk_size, false, chunk_size);
+    const RawstdUUID version_id = make_id();
+    RawstdUUIDString version;
+    rawstd_uuid_to_string(&version_id, &version);
+    ASSERT_GT(create_version(*o.queue, o.object + "/" + version), 0);
+
+    auto queue = rawio::Queue::create(128);
+    rawstor::Target target(rawstd::URI::uriv(o.object.c_str()));
+    auto writer = run(*queue, target.open(*queue, 0));
+    constexpr size_t depth = 8;
+    constexpr size_t block_size = 4096;
+    const std::string data(depth * block_size, 'w');
+    size_t batches = 0;
+    int write_error = 0;
+    // mirrors() borrows the callbacks until its stored task completes.
+    const std::function<bool()> cancelled;
+    const std::function<void(uint64_t, uint64_t)> progress;
+    auto next_turn = [](rawio::Queue& io) -> rawstd::Task<void> {
+        co_await io.timeout(1);
+    };
+    auto changed = target.mirrors(
+        *queue, 3, 1, rawstor_opts_reconfigure_attempts(), cancelled, progress
+    );
+    while (!changed.done()) {
+        if (write_error) {
+            queue->wait();
+            continue;
+        }
+        auto one = [&](size_t i) -> rawstd::Task<void> {
+            const uint64_t offset =
+                (i % chunks) * chunk_size + (i / chunks) * block_size;
+            EXPECT_EQ(
+                co_await writer->pwrite(
+                    data.data() + i * block_size, block_size, offset, false
+                ),
+                block_size
+            );
+        };
+        try {
+            run(*queue, rawstd::gather(depth, one));
+            ++batches;
+            // Let the resync claim a region before the next eager batch.
+            run(*queue, next_turn(*queue));
+        } catch (const std::system_error& error) {
+            write_error = error.code().value();
+        }
+    }
+    const auto result = changed.get();
+    EXPECT_EQ(result.moved, chunks);
+    EXPECT_TRUE(result.failed.empty());
+    EXPECT_GT(batches, 0u);
+    EXPECT_EQ(write_error, 0);
+    EXPECT_NO_THROW(run(*queue, writer->close()));
+    EXPECT_EQ(
+        read(*o.queue, o.object + "/" + version, RAWSTOR_READONLY), "mirror"
+    );
+    const auto copies = run(*o.queue, target.slots(*o.queue));
+    ASSERT_EQ(copies.size(), 3 * chunks);
+    for (const auto& copy : copies) {
+        auto reader =
+            run(*o.queue,
+                copy.open(*o.queue, RAWSTOR_READONLY | RAWSTOR_FORCE));
+        std::string held((depth / chunks) * block_size, '\0');
+        EXPECT_EQ(
+            run(*o.queue, reader->pread(held.data(), held.size(), 0)),
+            held.size()
+        );
+        EXPECT_EQ(held, data.substr(0, held.size()));
+        run(*o.queue, reader->close());
+    }
+}
+
+TEST(
+    MirrorMoveTest,
+    a_live_buffered_writer_follows_a_mirrors_change_with_a_version
+) {
+    live_buffered_writer_follows_mirrors_change(1);
+}
+
+TEST(MirrorMoveTest, a_live_multichunk_writer_follows_a_mirrors_change) {
+    live_buffered_writer_follows_mirrors_change(4);
 }
 
 // A chunk_size of 0 goes through a move and a change of the number of copies,
@@ -3386,6 +3471,53 @@ TEST_F(MirrorsTest, a_running_writer_follows_a_commit_and_its_publication) {
     for (size_t i = 0; i < data_members; ++i) {
         EXPECT_EQ(read(*_queue, copy_target(i), RAWSTOR_FORCE), "again!")
             << _members.slots[i].location;
+    }
+}
+
+TEST_F(MirrorsTest, concurrent_buffered_writes_follow_membership_changes) {
+    auto queue = rawio::Queue::create(128);
+    rawstor::Target target(rawstd::URI::uriv(object().c_str()));
+    auto writer = run(*queue, target.open(*queue, 0));
+    run(*queue, writer->pwrite("first!", 6, 0, false));
+    constexpr size_t depth = 8;
+    constexpr size_t block_size = 4096;
+    std::string expected;
+    auto write_batch = [&](char value) {
+        std::vector<std::string> blocks;
+        expected.clear();
+        for (size_t i = 0; i < depth; ++i) {
+            blocks.emplace_back(block_size, value + static_cast<char>(i));
+            expected += blocks.back();
+        }
+        auto one = [&](size_t i) -> rawstd::Task<void> {
+            EXPECT_EQ(
+                co_await writer->pwrite(
+                    blocks[i].data(), block_size, i * block_size, false
+                ),
+                block_size
+            );
+        };
+        run(*queue, rawstd::gather(depth, one));
+    };
+
+    decide(RAWSTOR_OBJECT_PHASE_JOINT);
+    write_batch('a');
+    decide(RAWSTOR_OBJECT_PHASE_SETTLED);
+    publish();
+    write_batch('k');
+    run(*queue, writer->flush());
+    run(*queue, writer->close());
+    for (size_t i = 0; i < data_members; ++i) {
+        rawstor::Target copy(rawstd::URI::uriv(copy_target(i).c_str()));
+        auto reader =
+            run(*_queue, copy.open(*_queue, RAWSTOR_READONLY | RAWSTOR_FORCE));
+        std::string data(expected.size(), '\0');
+        EXPECT_EQ(
+            run(*_queue, reader->pread(data.data(), data.size(), 0)),
+            data.size()
+        );
+        EXPECT_EQ(data, expected) << _members.slots[i].location;
+        run(*_queue, reader->close());
     }
 }
 

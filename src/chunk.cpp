@@ -997,6 +997,12 @@ public:
     bool healing_locked(size_t member) const noexcept {
         return _configuration.roles[member] == RAWSTOR_OBJECT_MEMBER_HEALING;
     }
+    // A quorum vote does not make an unhealed copy ready for a membership
+    // change.
+    bool member_in_sync_locked(size_t member) const noexcept {
+        return state(member) == MemberState::IN_SYNC && !_unhealed[member] &&
+               !healing_locked(member);
+    }
     bool healing(size_t member) {
         std::lock_guard<std::mutex> guard(_mutex);
         return healing_locked(member);
@@ -1582,8 +1588,8 @@ namespace rawstor {
 bool Chunk::member_in_sync(const rawstd::URI& location) const noexcept {
     for (size_t i = 0; i < _members.size(); ++i) {
         if (_members[i].location.str() == location.str()) {
-            return _members[i].reachable &&
-                   _control->state(i) == MemberState::IN_SYNC;
+            std::lock_guard<std::mutex> guard(_control->mutex());
+            return _members[i].reachable && _control->member_in_sync_locked(i);
         }
     }
     return false;
