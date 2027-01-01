@@ -255,6 +255,7 @@ public:
         bool try_rdma = true
     );
     ~Backend();
+    bool receiving_replies() const noexcept override { return _receiving; }
 
     bool forwards_register() const noexcept override final { return true; }
 

@@ -43,6 +43,16 @@ struct ChunkGroup {
     RawstdUUID account;
 };
 
+// A completed copy clears only its own LOST mark. Both transitions change
+// the epoch, so a delayed decision cannot complete a different recovery.
+inline bool completes_recovery(
+    const RawstorObjectConfig& previous, const RawstorObjectConfig& next
+) noexcept {
+    return next.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC &&
+           (previous.role == RAWSTOR_OBJECT_MEMBER_SYNCING ||
+            previous.role == RAWSTOR_OBJECT_MEMBER_HEALING);
+}
+
 class Backend : public std::enable_shared_from_this<Backend> {
 private:
     rawstd::URI _location;
@@ -80,7 +90,16 @@ public:
 
     std::string str() const;
 
+    // A failed device remains attached until its handles are closed.
+    virtual bool device_faulted() const noexcept { return false; }
+
+    // An EIO reply can arrive on a fully operational connection.
+    virtual bool receiving_replies() const noexcept { return false; }
+
     inline const rawstd::URI& location() const noexcept { return _location; }
+
+    // Sessions that access the same copy share writer and fencing state.
+    virtual std::string copy_namespace() const { return location().str(); }
 
     inline int fd() const noexcept { return _fd; }
 

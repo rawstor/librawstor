@@ -75,14 +75,10 @@ RawstorObjectBallot ballot_to(const rawstd::caspaxos::Ballot& b) noexcept {
     return RawstorObjectBallot{b.counter, b.proposer};
 }
 
-// A completed copy clears only its own LOST mark. Both transitions change
-// the epoch, so a delayed decision cannot complete a different recovery.
 bool clears_lost(
     const RawstorObjectMeta& previous, const RawstorObjectConfig& next, uint8_t
 ) noexcept {
-    return next.role == RAWSTOR_OBJECT_MEMBER_IN_SYNC &&
-           (previous.config.role == RAWSTOR_OBJECT_MEMBER_SYNCING ||
-            previous.config.role == RAWSTOR_OBJECT_MEMBER_HEALING);
+    return rawstor::completes_recovery(previous.config, next);
 }
 
 // Releases a member's record lock on every way out of a coroutine.
@@ -556,7 +552,7 @@ Slot::_copy_state(const RawstdUUID& id, uint64_t offset, bool gone) const {
     static std::map<Key, std::weak_ptr<CopyState>> registry;
 
     Key key{
-        _get_backend()->location().str(),
+        _get_backend()->copy_namespace(),
         std::string(reinterpret_cast<const char*>(id.bytes), sizeof(id.bytes)),
         offset
     };
@@ -1063,7 +1059,11 @@ rawstd::Task<T> Slot::_with_retry(
 
             ++attempt;
             retrying.enter();
-            if (_abandon_retries) {
+            if (error == EIO && be->device_faulted()) {
+                // Release the faulted handle without retrying this operation.
+                give_up = true;
+                eptr = std::current_exception();
+            } else if (_abandon_retries) {
                 rawstd_warning(
                     "IO %s: error on %s: %s; attempt %u; retries abandoned; "
                     "failing...\n",
@@ -1078,6 +1078,12 @@ rawstd::Task<T> Slot::_with_retry(
                     func_name, be->str().c_str(), std::strerror(error), attempt,
                     rawstor_opts_io_attempts()
                 );
+                // Keep a live session after a server-side I/O error. Closing
+                // it here would turn the next request into ECONNRESET even
+                // when the server could still report the device failure.
+                if (error == EIO && be->receiving_replies()) {
+                    throw;
+                }
                 // Not thrown here: `be` is presumed broken exactly like any
                 // other retryable failure and still needs closing below,
                 // or it leaks its recv-multishot registration -- but
@@ -1106,6 +1112,13 @@ rawstd::Task<T> Slot::_with_retry(
             if (error != EBUSY) {
                 try {
                     co_await _lose_backend(be);
+                } catch (const std::exception& e2) {
+                    rawstd_warning(
+                        "IO %s: marking %s lost while failing: %s\n", func_name,
+                        be->str().c_str(), e2.what()
+                    );
+                }
+                try {
                     co_await be->close();
                 } catch (const std::exception& e2) {
                     rawstd_warning(
