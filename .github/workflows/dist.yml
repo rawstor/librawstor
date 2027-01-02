@@ -713,6 +713,49 @@ jobs:
         path: ~/rpmbuild/RPMS/x86_64/*.rpm
         if-no-files-found: error
 
+  deb-rawstor-proxmox:
+    needs: sources
+    runs-on: ubuntu-24.04
+    steps:
+    - name: install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y debhelper perl python3 libssl-dev libsqlite3-dev build-essential pkg-config
+    - uses: actions/download-artifact@v8
+      with:
+        name: sources
+        path: sources
+    - name: build and test package
+      run: |
+        tar -xzf sources/librawstor-*.tar.gz
+        source_dir=$(find . -maxdepth 1 -type d -name 'librawstor-*')
+        cd "$source_dir"
+        ./configure --without-python3 --without-liburing --without-rdma --without-libxxhash --disable-tests
+        make deb/rawstor-proxmox/changelog
+        cd proxmox
+        mkdir -p debian/source
+        cp ../deb/rawstor-proxmox/control debian/control
+        cp ../deb/rawstor-proxmox/compat debian/compat
+        cp ../deb/rawstor-proxmox/changelog debian/changelog
+        cp ../deb/rawstor-proxmox/format debian/source/format
+        cp ../deb/rawstor-proxmox/rules debian/rules
+        cp ../COPYING debian/copyright
+        dpkg-buildpackage -us -uc -b
+        mv ../libpve-storage-rawstor-perl_*.deb "$GITHUB_WORKSPACE/"
+    - name: inspect package
+      run: |
+        dpkg-deb --contents libpve-storage-rawstor-perl_*.deb
+        mkdir package-root
+        dpkg-deb -x libpve-storage-rawstor-perl_*.deb package-root
+        test -f package-root/usr/share/perl5/PVE/Storage/Custom/RawstorPlugin.pm
+        test -x package-root/usr/libexec/rawstor-pve
+        python3 -m py_compile package-root/usr/libexec/rawstor-pve
+    - uses: actions/upload-artifact@v7
+      with:
+        name: rawstor-proxmox.deb
+        path: libpve-storage-rawstor-perl_*.deb
+        if-no-files-found: error
+
   deb-rawstor-csi:
     needs: sources
 
@@ -1201,6 +1244,7 @@ jobs:
     - deb-python3-rawstor
     - deb-install
     - vduse-integration
+    - deb-rawstor-proxmox
     - rpm-librawstor
     - rpm-python3-rawstor
     - rpm-install
@@ -1234,6 +1278,7 @@ jobs:
     - deb-python3-rawstor
     - deb-install
     - vduse-integration
+    - deb-rawstor-proxmox
     - rpm-librawstor
     - rpm-python3-rawstor
     - rpm-install
@@ -1284,6 +1329,7 @@ jobs:
         body_path: ${{ github.workspace }}/release-notes.md
         files: |
           librawstor.deb/*
+          rawstor-proxmox.deb/*
           python3-rawstor-*.deb/*
           librawstor.rpm/*
           python3-rawstor-*.rpm/*

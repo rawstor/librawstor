@@ -36,6 +36,8 @@ if WITH_CSI
     SUBDIRS += csi
 endif
 
+SUBDIRS += proxmox
+
 
 ACLOCAL_AMFLAGS = -I m4
 
@@ -64,6 +66,10 @@ deb/rawstor-csi/changelog: $(srcdir)/ChangeLog.md $(srcdir)/.github/tools/deb-ch
 	MAINTAINER="$(MAINTAINER)" $(srcdir)/.github/tools/deb-changelog.sh rawstor-csi $(PACKAGE_VERSION_SHORT) $(PACKAGE_VERSION) $(srcdir)/ChangeLog.md $(srcdir)/changelog-authors.tsv > $@
 
 
+deb/rawstor-proxmox/changelog: $(srcdir)/ChangeLog.md $(srcdir)/.github/tools/deb-changelog.sh
+	MAINTAINER="$(MAINTAINER)" $(srcdir)/.github/tools/deb-changelog.sh rawstor-proxmox $(PACKAGE_VERSION_SHORT) $(PACKAGE_VERSION) $(srcdir)/ChangeLog.md $(srcdir)/changelog-authors.tsv > $@
+
+
 EXTRA_DIST = deb/librawstor/compat \
              deb/librawstor/format \
              deb/librawstor/librawstor.install \
@@ -89,6 +95,9 @@ EXTRA_DIST = deb/librawstor/compat \
              deb/rawstor-csi/compat \
              deb/rawstor-csi/format \
              deb/rawstor-csi/rules \
+             deb/rawstor-proxmox/compat \
+             deb/rawstor-proxmox/format \
+             deb/rawstor-proxmox/rules \
              systemd/rawstor-ost@.service \
              systemd/rawstor-vhost@.service \
              systemd/rawstor-vduse@.service \
@@ -109,7 +118,8 @@ CLEANFILES = ChangeLog \
              NEWS \
              deb/librawstor/changelog \
              deb/python3-rawstor/changelog \
-             deb/rawstor-csi/changelog
+             deb/rawstor-csi/changelog \
+             deb/rawstor-proxmox/changelog
 
 
 if ENABLE_TESTS
@@ -139,6 +149,7 @@ test: all
 	@tmp=$$(mktemp -d) && tmp=$$(cd "$$tmp" && pwd) && TMPDIR="$$tmp" $(MAKE) TMPDIR="$$tmp" test-run; res=$$?; rm -rf -- "$$tmp"; exit $$res
 
 test-run:
+	$(TEST_ENV) make -C proxmox test
 	$(TEST_ENV) make -C librawstd test
 	$(TEST_ENV) make -C librawio test
 	@if [ "x$(ENABLE_LOGSTORE)" = "xyes" ]; then \

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A Proxmox VE storage plugin manages Rawstor virtual machine disks through host VDUSE devices.
 - The OST, MDS, vhost and VDUSE systemd services report readiness before dependent units start.
 - `rawstor-csi-controller` and `rawstor-csi-node` are a CSI driver that provisions `mds://` objects as volumes and attaches them over `rawstor-vduse` units of the host.
 - OST clients and servers can use RDMA for reads and writes on a trusted storage network.

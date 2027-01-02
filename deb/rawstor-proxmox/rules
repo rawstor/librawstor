@@ -1,0 +1,12 @@
+#!/usr/bin/make -f
+
+%:
+	dh $@ --buildsystem=none
+
+override_dh_auto_test:
+	python3 -m unittest discover -s tests -p 'test_*.py'
+	perl -Itests/lib tests/plugin.t
+
+override_dh_auto_install:
+	install -D -m 0644 RawstorPlugin.pm debian/libpve-storage-rawstor-perl/usr/share/perl5/PVE/Storage/Custom/RawstorPlugin.pm
+	install -D -m 0755 rawstor-pve debian/libpve-storage-rawstor-perl/usr/libexec/rawstor-pve
