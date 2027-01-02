@@ -227,6 +227,49 @@ TEST_P(PlanChangeTest, a_copy_from_an_older_sync_set_stays_excluded) {
 
 INSTANTIATE_TEST_SUITE_P(Decisions, PlanChangeTest, ::testing::Bool());
 
+TEST(PlanAddTest, only_its_own_aborted_generation_requests_cleanup) {
+    enum class Record { own_abort, newer_owner, another_plan };
+    for (Record record :
+         {Record::own_abort, Record::newer_owner, Record::another_plan}) {
+        SCOPED_TRACE(static_cast<int>(record));
+        auto queue = rawio::Queue::create(16);
+        rawstor::mds::Plan plan{};
+        plan.source_revision.bytes[0] = 1;
+        plan.add_revision.bytes[0] = 2;
+        plan.abort_revision.bytes[0] = 3;
+        plan.plan_id.bytes[0] = 4;
+        plan.generation = 1;
+        rawstor::PlanMember member{};
+        member.role = RAWSTOR_MEMBER_DATA;
+        member.source = member.target = true;
+        PlanRegister transport(1);
+        auto& held = transport.records.front();
+        held.accepted = held.promised = {2, 1};
+        held.config.epoch = 2;
+        held.config.phase = RAWSTOR_OBJECT_PHASE_SETTLED;
+        held.config.role = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+        memcpy(held.config.revision, plan.abort_revision.bytes, 16);
+        memcpy(held.config.plan_id, plan.plan_id.bytes, 16);
+        held.config.plan_gen =
+            plan.generation + (record == Record::newer_owner);
+        if (record == Record::another_plan) {
+            held.config.plan_id[0] = 5;
+        }
+        rawstor::PlanChange change(*queue, plan, {&member}, transport);
+        try {
+            run(*queue, change.add());
+            FAIL() << "an aborted register value was accepted as an add";
+        } catch (const rawstor::PlanChange::Aborted& error) {
+            EXPECT_EQ(record, Record::own_abort);
+            EXPECT_EQ(error.code().value(), ESTALE);
+        } catch (const std::system_error& error) {
+            EXPECT_NE(record, Record::own_abort);
+            EXPECT_EQ(error.code().value(), ESTALE);
+        }
+        EXPECT_EQ(held.accepted.counter, 2u);
+    }
+}
+
 class PlanAbortRecoveryTest
     : public ::testing::TestWithParam<RawstorObjectMemberRole> {};
 

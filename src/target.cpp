@@ -1410,6 +1410,7 @@ rawstd::Task<Outcome> move_chunk(
     for (unsigned int attempt = 0; attempt < std::max(1u, attempts);
          ++attempt) {
         int error = 0;
+        bool aborted = false;
         try {
             if (!have_plan) {
                 plan =
@@ -1419,6 +1420,9 @@ rawstd::Task<Outcome> move_chunk(
             rawstor::ChunkMove move(queue, mds, plan, cancelled, dead);
             co_await move.run(account);
             co_return Outcome::MOVED;
+        } catch (const rawstor::PlanChange::Aborted& e) {
+            error = e.code().value();
+            aborted = true;
         } catch (const std::system_error& e) {
             error = e.code().value();
         }
@@ -1483,10 +1487,11 @@ rawstd::Task<Outcome> move_chunk(
                 break;
             }
         }
-        // Finish a stale plan before asking for another: its abort may be
-        // decided on the copies but not yet published by the MDS.
+        // Complete an abort found in the register before asking for another
+        // plan. Other stale decisions only refresh the plan, without undoing
+        // a writer's progress.
         if (error == ESTALE && attempt + 1 < std::max(1u, attempts)) {
-            if (have_plan) {
+            if (have_plan && aborted) {
                 try {
                     rawstor::ChunkMove move(queue, mds, plan, nullptr, dead);
                     if (!co_await move.abort() &&
