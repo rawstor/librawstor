@@ -419,6 +419,9 @@ rawstd::Task<void> ChunkMove::_copy_version(
         co_await copy->commit_version(
             _plan.object_id, _plan.offset, version_id, object_size
         );
+        // This temporary writer has finished: its departure must not mark
+        // the head lost after the live copy has been resynced.
+        co_await copy->leave();
     } catch (...) {
         error = std::current_exception();
     }

@@ -4141,6 +4141,44 @@ bool eventually(const std::function<bool()>& condition) {
     return true;
 }
 
+class VersionMoveTest : private SecondOst, public MoveTest {
+protected:
+    VersionMoveTest() : MoveTest(rawstor::tests::loc("ost", 8988)) {
+        _start_operation = false;
+    }
+
+    void SetUp() override { prepare(); }
+};
+
+// Check the head before reading it: an open for reading may heal a lost copy.
+TEST_F(VersionMoveTest, copied_versions_leave_the_destination_clean) {
+    std::vector<std::pair<std::string, std::string>> versions;
+    for (const char* data : {"first!", "second"}) {
+        write(*_queue, object(), data);
+        const RawstdUUID id = make_id();
+        RawstdUUIDString version;
+        rawstd_uuid_to_string(&id, &version);
+        ASSERT_GT(create_version(*_queue, object() + "/" + version), 0);
+        versions.emplace_back(version, data);
+    }
+    write(*_queue, object(), "latest");
+    const auto changed =
+        run(*_queue,
+            rawstor::Target(rawstd::URI::uriv(object().c_str()))
+                .migrate(*_queue, _old.str(), _new.str(), 1, 1, {}, {}));
+    ASSERT_EQ(changed.moved, 1u);
+    ASSERT_TRUE(changed.failed.empty());
+    ASSERT_TRUE(eventually([&] { return meta(_new).writers == 0; }));
+    EXPECT_EQ(meta(_new).state, RAWSTOR_OBJECT_SYNC_STATE_CLEAN);
+    EXPECT_EQ(read(*_queue, copy_target(_new), RAWSTOR_READONLY), "latest");
+    for (const auto& [version, data] : versions) {
+        EXPECT_EQ(
+            read(*_queue, copy_target(_new) + "/" + version, RAWSTOR_READONLY),
+            data
+        );
+    }
+}
+
 // A move between two OSTs that the MDS can reach through their registrars,
 // left by its executor where each test says.
 class PlanEnderTest : private SecondOst, public MoveTest {
