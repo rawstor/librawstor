@@ -312,6 +312,9 @@ rawstd::Task<bool> PlanChange::add() {
                     // stand in for.
                     throw Committed{};
                 }
+                if (mine && same(cur.revision, _plan.abort_revision.bytes)) {
+                    throw Aborted{};
+                }
                 if (mine && same(cur.revision, _plan.add_revision.bytes)) {
                     return std::nullopt;
                 }

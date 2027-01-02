@@ -12,8 +12,10 @@
 #include <rawstor/target.h>
 
 #include <functional>
+#include <system_error>
 #include <vector>
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 
@@ -95,6 +97,11 @@ private:
     Decision _decision_settle() const;
 
 public:
+    // The register contains this plan's abort: complete it before retrying.
+    struct Aborted final : std::system_error {
+        Aborted() : std::system_error(ESTALE, std::system_category()) {}
+    };
+
     // `plan`, `members` and `acceptors` must outlive this.
     PlanChange(
         rawio::Queue& queue, const mds::Plan& plan,
@@ -105,7 +112,7 @@ public:
 
     // Brings the added members in as non-voters. True when the plan's commit
     // was found under way: nothing is decided then, and commit() is what
-    // carries it on.
+    // carries it on. Throws Aborted when this plan's abort is found instead.
     rawstd::Task<bool> add();
 
     // Makes the target members the voters. EAGAIN while an added member has

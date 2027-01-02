@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Repeated membership changes finish an unpublished abort before retrying instead of exhausting their attempts with stale-plan errors.
 - Mirror resync survives register ballot contention while its copying target is busy or trails the sources.
 - Consecutive mirror recoveries no longer stall behind writes tracked by an earlier recovery.
 - Aborting a membership change retains added copies until a current, readable source data copy accepts the abort.

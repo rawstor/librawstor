@@ -227,6 +227,49 @@ TEST_P(PlanChangeTest, a_copy_from_an_older_sync_set_stays_excluded) {
 
 INSTANTIATE_TEST_SUITE_P(Decisions, PlanChangeTest, ::testing::Bool());
 
+TEST(PlanAddTest, only_its_own_aborted_generation_requests_cleanup) {
+    enum class Record { own_abort, newer_owner, another_plan };
+    for (Record record :
+         {Record::own_abort, Record::newer_owner, Record::another_plan}) {
+        SCOPED_TRACE(static_cast<int>(record));
+        auto queue = rawio::Queue::create(16);
+        rawstor::mds::Plan plan{};
+        plan.source_revision.bytes[0] = 1;
+        plan.add_revision.bytes[0] = 2;
+        plan.abort_revision.bytes[0] = 3;
+        plan.plan_id.bytes[0] = 4;
+        plan.generation = 1;
+        rawstor::PlanMember member{};
+        member.role = RAWSTOR_MEMBER_DATA;
+        member.source = member.target = true;
+        PlanRegister transport(1);
+        auto& held = transport.records.front();
+        held.accepted = held.promised = {2, 1};
+        held.config.epoch = 2;
+        held.config.phase = RAWSTOR_OBJECT_PHASE_SETTLED;
+        held.config.role = RAWSTOR_OBJECT_MEMBER_IN_SYNC;
+        memcpy(held.config.revision, plan.abort_revision.bytes, 16);
+        memcpy(held.config.plan_id, plan.plan_id.bytes, 16);
+        held.config.plan_gen =
+            plan.generation + (record == Record::newer_owner);
+        if (record == Record::another_plan) {
+            held.config.plan_id[0] = 5;
+        }
+        rawstor::PlanChange change(*queue, plan, {&member}, transport);
+        try {
+            run(*queue, change.add());
+            FAIL() << "an aborted register value was accepted as an add";
+        } catch (const rawstor::PlanChange::Aborted& error) {
+            EXPECT_EQ(record, Record::own_abort);
+            EXPECT_EQ(error.code().value(), ESTALE);
+        } catch (const std::system_error& error) {
+            EXPECT_NE(record, Record::own_abort);
+            EXPECT_EQ(error.code().value(), ESTALE);
+        }
+        EXPECT_EQ(held.accepted.counter, 2u);
+    }
+}
+
 class PlanAbortRecoveryTest
     : public ::testing::TestWithParam<RawstorObjectMemberRole> {};
 
@@ -1259,6 +1302,28 @@ protected:
         RawstorObjectMeta reply{};
         ASSERT_TRUE(
             run(*_queue, t.sync_accept(*_queue, 0, ballot, {}, config, reply))
+        );
+    }
+
+    void decide_abort(RawstorObjectMemberRole role) {
+        const RawstorObjectMeta held = meta(_old);
+        RawstorObjectConfig config = held.config;
+        ++config.epoch;
+        memcpy(
+            config.revision, _plan.abort_revision.bytes, sizeof(config.revision)
+        );
+        config.phase = RAWSTOR_OBJECT_PHASE_SETTLED;
+        config.target = {};
+        config.role = role;
+        config.resync_owner = 0;
+        config.resync_renewal = 0;
+        const RawstorObjectBallot ballot{
+            std::max(held.promised.counter, held.accepted.counter) + 1, 7
+        };
+        rawstor::Target old(rawstd::URI::uriv(copy_target(_old).c_str()));
+        RawstorObjectMeta reply{};
+        ASSERT_TRUE(
+            run(*_queue, old.sync_accept(*_queue, 0, ballot, {}, config, reply))
         );
     }
 
@@ -2670,6 +2735,53 @@ TEST_F(ExecutorTest, a_copy_left_behind_is_released_by_the_next_run) {
     run(*_queue, mds->close());
 }
 
+TEST_F(ExecutorTest, a_retry_completes_an_abort_not_published_by_the_mds) {
+    allocate_new();
+    decide(_old, RAWSTOR_OBJECT_PHASE_ADD, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    decide(_new, RAWSTOR_OBJECT_PHASE_ADD, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    decide_abort(RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    ASSERT_EQ(
+        _env.store().find_plan(_plan.plan_id)->state,
+        rawstor::mdsserver::PlanState::created
+    );
+
+    rawstor::Target target(rawstd::URI::uriv(object().c_str()));
+    const auto result =
+        run(*_queue,
+            target.migrate(*_queue, _old.str(), _new.str(), 1, 3, {}, {}));
+    EXPECT_TRUE(result.failed.empty());
+    EXPECT_EQ(result.moved, 1u);
+    EXPECT_EQ(read(*_queue, object()), "before");
+    EXPECT_EQ(read(*_queue, copy_target(_new)), "before");
+    EXPECT_TRUE(gone(_old));
+    EXPECT_EQ(
+        _env.store().find_plan(_plan.plan_id)->state,
+        rawstor::mdsserver::PlanState::aborted
+    );
+}
+
+TEST_F(ExecutorTest, a_retry_keeps_the_added_copy_without_a_trusted_source) {
+    allocate_new();
+    decide(_old, RAWSTOR_OBJECT_PHASE_ADD, RAWSTOR_OBJECT_MEMBER_IN_SYNC);
+    decide(_new, RAWSTOR_OBJECT_PHASE_ADD, RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+    decide_abort(RAWSTOR_OBJECT_MEMBER_EXCLUDED);
+
+    rawstor::Target target(rawstd::URI::uriv(object().c_str()));
+    const auto result =
+        run(*_queue,
+            target.migrate(*_queue, _old.str(), _new.str(), 1, 3, {}, {}));
+    EXPECT_EQ(result.failed, std::vector<uint64_t>{0});
+    EXPECT_EQ(result.moved, 0u);
+    EXPECT_FALSE(gone(_new));
+    EXPECT_EQ(
+        _env.store().find_plan(_plan.plan_id)->state,
+        rawstor::mdsserver::PlanState::created
+    );
+    EXPECT_EQ(
+        memcmp(meta(_new).config.revision, _plan.add_revision.bytes, 16), 0
+    );
+}
+
 // A release can temporarily keep the only destination unavailable.
 TEST_F(ExecutorTest, a_pending_copy_release_is_retried_before_placing_again) {
     allocate_new();
@@ -2900,9 +3012,9 @@ TEST_F(ExecutorTest, a_half_sent_commit_is_completed) {
     EXPECT_EQ(read(*_queue, object()), "after!");
 }
 
-// A plan whose register an abort of its earlier owner has already changed is
-// given up by the run that has it now, and the next run moves the chunk.
-TEST_F(ExecutorTest, a_plan_an_earlier_owner_aborted_is_given_up) {
+// With one attempt, completing an earlier owner's abort leaves the move
+// for the next invocation.
+TEST_F(ExecutorTest, a_single_attempt_gives_up_an_earlier_owners_abort) {
     allocate_new();
     const RawstorObjectMeta held = meta(_old);
     RawstorObjectConfig config = held.config;
@@ -2924,8 +3036,9 @@ TEST_F(ExecutorTest, a_plan_an_earlier_owner_aborted_is_given_up) {
     const rawstor::MigrateResult first =
         run(*_queue,
             rawstor::Target(rawstd::URI::uriv(object().c_str()))
-                .migrate(*_queue, _old.str(), _new.str(), 1, 3, {}, {}));
-    EXPECT_EQ(first.failed.size(), 1u);
+                .migrate(*_queue, _old.str(), _new.str(), 1, 1, {}, {}));
+    EXPECT_EQ(first.failed, std::vector<uint64_t>{0});
+    EXPECT_EQ(first.moved, 0u);
     const rawstor::MigrateResult second =
         run(*_queue,
             rawstor::Target(rawstd::URI::uriv(object().c_str()))
