@@ -2118,7 +2118,7 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
     const RawstdUUID& id, uint64_t offset, int flags,
     const RawstdUUID& version_id, std::optional<rawstd::URI> mds,
     const RawstdUUID& published, unsigned int followed,
-    std::optional<rawstd::URI> excluded, bool replaces
+    std::optional<rawstd::URI> excluded, const Chunk* replaces
 ) {
     if ((flags & ~(RAWSTOR_READONLY | RAWSTOR_FORCE)) != 0 ||
         (!rawstd_uuid_is_nil(&version_id) && (flags & RAWSTOR_READONLY) == 0)) {
@@ -2389,8 +2389,23 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::create(
             continue;
         }
         if (i < data_members || rawstd_uuid_is_nil(&version_id)) {
+            RawstdUUID session{};
+            if (replaces && i < data_members) {
+                for (const Member& member : replaces->_members) {
+                    if (member.slot && !member.witness &&
+                        member.location.canonical() ==
+                            locations[i].canonical()) {
+                        // A retained copy belongs to the same writer. Its
+                        // replacement session takes over any pending writes
+                        // when the superseded session departs without LEAVE.
+                        session = member.slot->session_id();
+                        break;
+                    }
+                }
+            }
             open_tasks[i] = open_member(
-                *slots[i], id, offset, flags, version_id, i < data_members
+                *slots[i], id, offset, flags, version_id, i < data_members,
+                session
             );
         }
     }
@@ -3769,7 +3784,7 @@ rawstd::Task<std::unique_ptr<Chunk>> Chunk::reopen() const {
     // name.
     co_return co_await create(
         _queue, locations(), _id, _offset, flags, RawstdUUID{}, _mds,
-        RawstdUUID{}, 0, std::nullopt, true
+        RawstdUUID{}, 0, std::nullopt, this
     );
 }
 

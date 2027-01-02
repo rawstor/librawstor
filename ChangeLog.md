@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Writers keep their sessions on retained mirror copies across membership changes, so retiring a superseded connection does not mark those copies lost.
 - Repeated membership changes finish an unpublished abort before retrying instead of exhausting their attempts with stale-plan errors.
 - Mirror resync survives register ballot contention while its copying target is busy or trails the sources.
 - Consecutive mirror recoveries no longer stall behind writes tracked by an earlier recovery.

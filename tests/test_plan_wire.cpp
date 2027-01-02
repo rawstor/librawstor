@@ -2179,6 +2179,43 @@ TEST(MirrorMoveTest, a_live_multichunk_writer_follows_expansion_and_shrink) {
     live_buffered_writer_follows_mirrors_change(4, {3, 2});
 }
 
+TEST(MirrorMoveTest, a_reopened_writer_takes_over_its_retained_copies) {
+    MirroredObject o(2, 18244);
+    const auto before = o.layout();
+    std::vector<rawstd::URI> locations;
+    for (const auto& slot : before.slots) {
+        locations.push_back(rawstor::mds::slot_location(slot));
+    }
+    auto writer =
+        run(*o.queue,
+            rawstor::Chunk::create(
+                *o.queue, locations, o.id, 0, 0, {},
+                rawstd::URI(o.env.location()), before.membership.revision
+            ));
+    EXPECT_EQ(run(*o.queue, writer->pwrite("writer", 6, 0, false)), 6u);
+    rawstor::Target target(rawstd::URI::uriv(o.object.c_str()));
+    const auto moved = run(*o.queue, target.mirrors(*o.queue, 3, 1, 3, {}, {}));
+    ASSERT_TRUE(moved.failed.empty());
+    ASSERT_EQ(moved.moved, 1u);
+
+    auto replacement = run(*o.queue, writer->reopen());
+    replacement->owe_flush();
+    // The replacement owns the pending writes even when the retired chunk
+    // cannot send LEAVE under its superseded configuration.
+    run(*o.queue, writer->close(false, true));
+    for (const auto& copy : run(*o.queue, target.slots(*o.queue))) {
+        const auto meta = run(*o.queue, copy.meta(*o.queue)).front();
+        EXPECT_NE(meta.state, RAWSTOR_OBJECT_SYNC_STATE_LOST);
+    }
+    run(*o.queue, replacement->close());
+    for (const auto& copy : run(*o.queue, target.slots(*o.queue))) {
+        const auto meta = run(*o.queue, copy.meta(*o.queue)).front();
+        EXPECT_EQ(meta.state, RAWSTOR_OBJECT_SYNC_STATE_CLEAN);
+        EXPECT_EQ(meta.writers, 0u);
+    }
+    EXPECT_EQ(read(*o.queue, o.object, RAWSTOR_READONLY), "writer");
+}
+
 // A chunk_size of 0 goes through a move and a change of the number of copies,
 // with a size that is not a power of two.
 TEST(MirrorMoveTest, a_one_chunk_object_of_any_size_is_moved_and_remirrored) {
