@@ -208,15 +208,21 @@ bool same_spec(
 }
 
 bool member_has_config(
-    const RawstorObjectMeta& member, const RawstorObjectConfig& config
+    const RawstorObjectConfig& member, const RawstorObjectConfig& config
 ) noexcept {
-    return member.config.epoch == config.epoch &&
-           member.config.resync_owner == config.resync_owner &&
+    return member.epoch == config.epoch &&
+           member.resync_owner == config.resync_owner &&
            memcmp(
-               member.config.sync_history, config.sync_history,
+               member.sync_history, config.sync_history,
                sizeof(config.sync_history)
            ) == 0 &&
-           rawstor_object_same_membership(&member.config, &config, 0);
+           rawstor_object_same_membership(&member, &config, 0);
+}
+
+bool member_has_config(
+    const RawstorObjectMeta& member, const RawstorObjectConfig& config
+) noexcept {
+    return member_has_config(member.config, config);
 }
 
 // Carries the membership of `from` into `to`: a health change keeps the
@@ -2742,12 +2748,38 @@ struct Chunk::RegisterTransport {
         }
         const bool undecided =
             undecided_config(*chunk._control->voters(), holders, heard);
+        size_t owned_syncing = chunk._members.size();
+        {
+            auto& control = *chunk._control;
+            std::lock_guard<std::mutex> guard(control.mutex());
+            const auto* resync = control.resync_locked();
+            if (resync && resync->announced() && !resync->heal() &&
+                !resync->committing()) {
+                const auto own = control.configuration_locked();
+                if (own.roles[resync->member()] ==
+                        RAWSTOR_OBJECT_MEMBER_SYNCING &&
+                    member_has_config(own.config, latest.config)) {
+                    owned_syncing = resync->member();
+                }
+            }
+        }
         bool incomplete = false;
         for (size_t i = 0; i < chunk._members.size(); ++i) {
             const auto& member = chunk._members[i];
             if (holds(i) &&
                 member.meta.config.role != RAWSTOR_OBJECT_MEMBER_UNKNOWN) {
                 result.roles[i] = member.meta.config.role;
+            } else if (latest.config.resync_owner != 0 && member.reachable &&
+                       (i == owned_syncing ||
+                        (heard[i] &&
+                         member.meta.config.role ==
+                             RAWSTOR_OBJECT_MEMBER_SYNCING &&
+                         member_has_config(member.meta, latest.config)))) {
+                // A source-only renewal can leave the copying target on an
+                // earlier ballot. Its matching lease identifies the same
+                // untrusted copy. A local owner knows that role without
+                // polling its busy target; neither grants an in-sync vote.
+                result.roles[i] = RAWSTOR_OBJECT_MEMBER_SYNCING;
             } else if (((undecided || (member.witness && heard[i])) &&
                         member_behind_in_sync(member.meta, latest.config)) ||
                        (heard[i] &&
